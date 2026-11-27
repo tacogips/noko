@@ -1,0 +1,7 @@
+name = "NokoSpec"
+version = "0.1.0"
+defaultTargets = ["NokoSpec"]
+
+[[lean_lib]]
+name = "NokoSpec"
+moreLeanArgs = ["-DwarningAsError=true"]
