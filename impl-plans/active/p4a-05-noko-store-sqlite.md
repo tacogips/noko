@@ -1,18 +1,18 @@
-# IMPL-04A Wave 4: noko-store-sqlite Implementation Plan
+# IMPL-04A-CONT Wave 2: noko-store-sqlite Implementation Plan
 
 **Plan ID**: `p4a-05-noko-store-sqlite`
 **Status**: Ready
 **Parent Umbrella**: `impl-plans/active/p4-session-store.md` (Tasks S3, S4, SQLite S5)
-**Depends On**: `p4a-02-noko-workflow`, `p4a-03-noko-memory`, `p4a-04-noko-session`
-**Design Reference**: `design-docs/specs/design-workflow-runner.md` (§2 Rule 5, §5.2); `design-docs/specs/architecture.md` (§3.5, §7.1); `design-docs/specs/decisions.md` (`D12`, `D15`, `D19`, `D20`, `D21`); `formal/NokoSpec/Core/SessionStore.lean`
+**Depends On**: `p4a-04-noko-session` (consumes frozen `crates/core/noko-workflow` and `crates/core/noko-memory` at HEAD `048f8cf`, plus Wave 1 `crates/core/noko-session`)
+**Design Reference**: `design-docs/specs/design-workflow-runner.md` (§2 Rule 5, §4.1, §5.2); `design-docs/specs/architecture.md` (§3.5, §7.1); `design-docs/specs/decisions.md` (`D12`, `D15`, `D19`, `D20`, `D21`); `formal/NokoSpec/Core/SessionStore.lean`
 
 ---
 
 ## 1. Intent, Context, and Ownership
 
-Implement `crates/core/noko-store-sqlite`, the unified SQLite runtime persistence layer over `<root>/runtime-message-log.sqlite` (schema generation `13`) implementing `noko-session` traits (`SessionStore`, `RuntimeTx`, `NestedInvocationStore`, `SnapshotLoader`) and a shared caller-transaction handle (`Tx<'_>`), coherent non-mutating admission preflight, `IMPL-04A-DR-07` ordinary CLI writable opens/migrations with `IMPL-04A-DES-01` autocommit `PRAGMA journal_mode` separation, `IMPL-04A-DES-02` separate `ExclusiveRootAuthority`-gated present-main legacy discard and absent-main orphan-sidecar cleanup, work-attempt terminal-write guard, content-addressed execution rows & reference-counted payload release, nested invocation journal, family deletion, definition store (consuming `noko-memory::HistoryEngine` in stored-head mode), startup identities, and bounded web summaries.
+Implement `crates/core/noko-store-sqlite`, the unified SQLite runtime persistence layer over `<root>/runtime-message-log.sqlite` (schema generation `13`) implementing `noko-session` traits (`SessionStore`, `RuntimeTx`, `NestedInvocationStore`, `SnapshotLoader`) and a shared caller-transaction handle (`Tx<'_>`), coherent non-mutating admission preflight, `IMPL-04A-DR-07` ordinary CLI writable opens/migrations with `IMPL-04A-DES-01` autocommit `PRAGMA journal_mode` separation, `IMPL-04A-DES-02` separate `ExclusiveRootAuthority`-gated present-main legacy discard and absent-main orphan-sidecar cleanup, work-attempt terminal-write guard, content-addressed execution rows & reference-counted payload release, nested invocation journal, family deletion, SQLite-local stored-head definition version-history store (`IMPL-04A-CONT-DES-01`, reusing `noko_memory::digest::{canonical_json, sha256_hex}` over `Tx<'_>`), startup identities, and bounded web summaries.
 
-`Cargo.toml`, `Cargo.lock`, and the `noko-sqlitex` probe-skip fix are already landed by Wave 1 (`p4a-01-workspace-scaffolds-sqlitex`). This worker edits ONLY `crates/core/noko-store-sqlite/{src,tests}` and its own Progress Log.
+`Cargo.toml`, `Cargo.lock`, `crates/core/noko-workflow`, `crates/core/noko-memory` (which exports `digest::{canonical_json, sha256_hex}` without a `history` module), and the `noko-sqlitex` probe-skip fix are already landed and frozen at HEAD `048f8cf`. This worker edits ONLY `crates/core/noko-store-sqlite/{src,tests}` and its own Progress Log.
 
 ### Write Ownership
 
@@ -22,7 +22,8 @@ Implement `crates/core/noko-store-sqlite`, the unified SQLite runtime persistenc
 
 ### Non-Goals and Forbidden Actions
 
-- Do NOT edit `Cargo.toml`, `Cargo.lock`, `AGENTS.md`, `CLAUDE.md`, `mise.toml`, `formal/NokoSpec/`, or any other crate.
+- Do NOT edit `Cargo.toml`, `Cargo.lock`, `AGENTS.md`, `CLAUDE.md`, `mise.toml`, `formal/NokoSpec/`, `crates/core/noko-workflow`, `crates/core/noko-memory`, or any other crate.
+- Do NOT try to import a nonexistent `noko_memory::HistoryEngine` (frozen `crates/core/noko-memory/src/lib.rs` exports `digest::{canonical_json, sha256_hex}` only; implement the SQLite-local stored-head definition history directly inside `crates/core/noko-store-sqlite` per `IMPL-04A-CONT-DES-01`). Do NOT pull memory-specific legacy schema 4..6 migration or `BEGIN EXCLUSIVE` history retirement into this crate.
 - Do NOT nest `BEGIN`, `COMMIT`, or `ROLLBACK` inside a caller-supplied `Tx<'_>`.
 - Do NOT block ordinary CLI writable opens or `gen 9..=12 -> 13` migrations on kernel-level `ExclusiveRootAuthority` (`IMPL-04A-DR-07`).
 - Do NOT weaken `ExclusiveRootAuthority` on present-main automatic legacy discard (`gen 0..=8`) or absent-main orphan-sidecar cleanup (`IMPL-04A-DES-02`, `SessionStore.lean:37-57`).
@@ -39,7 +40,7 @@ Implement `crates/core/noko-store-sqlite`, the unified SQLite runtime persistenc
 - Pinned no-follow I/O & fault hooks: `crates/foundation/noko-fsafe/src/{root.rs,hooks.rs}`.
 - Advisory `flock` & lock registry: `crates/foundation/noko-flock/src/{file_unix.rs,registry.rs}`.
 - Pure session traits/models: `crates/core/noko-session/src/{model.rs,store.rs}`.
-- Stored-head history engine: `crates/core/noko-memory/src/history/`.
+- Canonical JSON & SHA-256 helpers: `crates/core/noko-memory/src/digest.rs:{canonical_json, sha256_hex}`.
 - Formal proofs: `formal/NokoSpec/Core/SessionStore.lean`.
 
 ---
@@ -89,11 +90,15 @@ Follow `design-workflow-runner.md` §2 Rule 5 and §5.2 verbatim:
 - `delete_family_tx`: invoke `decide_family_deletion`; refuse running, pinned, or externally referenced families; atomically delete approved family rows and sweep payloads while preserving external families bit-for-bit.
 - Apply explicit `json(...)` wrapping at any SQLite subquery boundary feeding `json_array`/`json_object` (`P15`).
 
-### 3.4 Nested Invocation Journal & Auxiliary Stores (`journal.rs`, `auxiliary.rs`)
+### 3.4 Nested Invocation Journal & Auxiliary Stores (`journal.rs`, `auxiliary.rs`, `definition_history.rs`)
 
 - `journal.rs`: deterministic SHA-256 key over big-endian `u64` length-prefixed `(parent_session_id, source_step_execution_id, branch_id)`; fanout receipt uses `"fanout-join"`, communication ID is `nested-<first 32 hex>`. Phase precedence: `RecoveryRequired > Delivered > ChildTerminal > Prepared`. Idempotent identical replay, conflict on divergent reservation, at-most-once parent message delivery, child fence after recovery, refuse fence after delivery, hydrate immutable refs only after SHA-256 digest verification.
-- `auxiliary.rs`:
-  - Definition bundle store consuming `noko_memory::HistoryEngine` in `HeadMode::Stored` over shared `Tx<'_>` with pins and retention.
+- `auxiliary.rs` & `definition_history.rs`:
+  - **SQLite-local stored-head definition bundle store (`IMPL-04A-CONT-DES-01`, `IMPL-04A-CONT-DREV-02`, `design-workflow-runner.md` §4.1 & §5.2 item 6)**:
+    - Implements stored-head versioned definition history (`commit`, `undo`, `redo`, `reconstruct`, `diff`, `pin_version`, `unpin_version`, `apply_retention`, `retain_versions`) directly inside `crates/core/noko-store-sqlite` reusing `noko_memory::digest::{canonical_json, sha256_hex}` behind an internal stored-head boundary (ready for future `noko_memory::HistoryEngine` delegation without breaking callers or schema).
+    - **Verified reconstruction & fail-closed integrity**: every stored version and reconstructed link verifies its canonical sorted-key JSON SHA-256 digest and checks for cycles or missing/corrupt chain links; corruption or cycles fail closed (`StoreError::DigestMismatch` / `StoreError::InvalidHistory`) without mutating head, history, or pins.
+    - **Pinned-version retention (including abandoned redo versions)**: retention reconstructs surviving versions before deleting pruned rows and MUST preserve reconstructability and original `VersionId` for every session-pinned version — explicitly retaining pinned abandoned redo versions (materialized as detached full rows when their branch is pruned).
+    - **Caller-transaction atomicity (`Tx<'_>`)**: all head, history, pin, and retention mutations participate exclusively in the caller-supplied `Tx<'_>` (never nesting `BEGIN`/`COMMIT`/`ROLLBACK`); any failure or caller rollback leaves prior head, history chain, and session pins completely intact.
   - Startup identity triggers providing O(1) cold reads.
   - Bounded web query summaries (`1..=200`) and messages (`1..=500`), rejecting out-of-range limits.
 
@@ -113,7 +118,11 @@ Follow `design-workflow-runner.md` §2 Rule 5 and §5.2 verbatim:
   - Concurrency / drift matrix: checkpoint-and-truncate interleaving (`gen 9 -> gen 14` during staged copy) detected and never admits stale `9`; supported-to-supported drift (`gen 9 -> gen 10`) on DELETE DB rejected BEFORE `Database::open` keeping `DELETE` mode and zero `-wal`/`-shm`; post-fingerprint hot-journal caught by `SQLITE_OPEN_READ_ONLY` gate leaving `main_db` & `-journal` untouched.
   - Terminal-write guard: no-attempt bypass; pending cancellation allows non-terminal, blocks ordinary terminal, permits cancellation settlement and pending-handover `Failed(Stalled)`; terminal-to-running, changed `(status, failure_kind)`, and stale timestamp rejected; identical non-stale rewrite accepted.
   - Payload & family deletion: prefix/witness mismatch forces safe save; shared fragments & nested refs survive recursive sweep; unreferenced chains terminate; running/pinned/external-ref veto; external families bit-for-bit identical; transaction rollback.
-  - Journal & auxiliary: deterministic keys, idempotent replay vs conflict, phase precedence, single delivery, fence ordering, digest corruption rejection, definition store `HistoryEngine` stored-head pins/retention, startup identity trigger O(1) read, web limits `1..=200` and `1..=500` inclusive + out-of-range rejection.
+  - Journal & auxiliary: deterministic keys, idempotent replay vs conflict, phase precedence, single delivery, fence ordering, digest corruption rejection, startup identity trigger O(1) read, web limits `1..=200` and `1..=500` inclusive + out-of-range rejection.
+  - **Mandatory `IMPL-04A-CONT-DREV-02` definition store stored-head traces**:
+    - *Pinned abandoned redo retention*: commit `A -> B`, pin `B` for a session, undo to `A`, commit `C`, and prune the abandoned redo branch -> `B` remains reconstructable under its original `VersionId` and exact canonical content/digest (while unpinned abandoned rows are pruned).
+    - *Corrupt link / cycle detection*: tamper with a stored version digest or parent link (or introduce a cycle) -> `reconstruct` fails closed with an integrity error without mutating head, history, or pins.
+    - *Caller-transaction rollback*: execute definition commit, pin, and retention inside caller-supplied `Tx<'_>` and roll back -> prior head, history chain, and session pins remain bit-for-bit intact.
 
 ---
 
@@ -127,9 +136,10 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] All `noko-store-sqlite` modules (`policy`, `schema`, `session`, `payload`, `tx`, `journal`, `auxiliary`) implemented matching `SessionStore.lean`
+- [ ] All `noko-store-sqlite` modules (`policy`, `schema`, `session`, `payload`, `tx`, `journal`, `auxiliary`, `definition_history`) implemented matching `SessionStore.lean`
 - [ ] Ordinary CLI opens/migrations succeed under `runtime-schema.lock` with autocommit `DELETE -> WAL` transition (`IMPL-04A-DR-07`, `IMPL-04A-DES-01`)
 - [ ] Separate `ExclusiveRootAuthority`-gated present-main discard (including retained `-journal`) and absent-main orphan cleanup (no `main_db` `flock`) pass all failure-injection tests (`IMPL-04A-DES-02`)
+- [ ] SQLite-local stored-head definition store passes pinned-abandoned-redo retention, corrupt-link/cycle fail-closed reconstruction, and caller `Tx<'_>` rollback tests (`IMPL-04A-CONT-DES-01`, `IMPL-04A-CONT-DREV-02`)
 - [ ] Every `.rs` file is strictly `< 1000` lines, `unsafe_code = "forbid"`, zero `std::env`, zero `"gateway"` in diagnostics
 - [ ] All scoped verification commands pass with exit code `0`; Progress Log updated
 
@@ -140,3 +150,7 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (Step 4 Plan Creation)
 - Plan authored against accepted `design-workflow-runner.md` (§2 Rule 5, §5.2), `architecture.md` (§3.5, §7.1), `p4-session-store.md` (S3–S5), `SessionStore.lean`, `IMPL-04A-DR-07`, `IMPL-04A-DES-01`, and `IMPL-04A-DES-02`.
 - Pending Wave 4 execution after `p4a-02-noko-workflow`, `p4a-03-noko-memory`, and `p4a-04-noko-session`.
+
+### Session: 2026-11-29 (IMPL-04A-CONT Step 4 Plan Alignment)
+- Aligned plan as `IMPL-04A-CONT` Wave 2 (`dependsOn: ["p4a-04-noko-session"]`) consuming frozen `noko-workflow` and `noko-memory` at HEAD `048f8cf`.
+- Applied `IMPL-04A-CONT-DES-01` and Step 3 `IMPL-04A-CONT-DREV-02`: replaced nonexistent `noko_memory::HistoryEngine` dependency with SQLite-local stored-head definition history reusing `noko_memory::digest::{canonical_json, sha256_hex}` over caller `Tx<'_>`, binding verified link/cycle integrity, pinned abandoned redo version retention, caller-transaction rollback safety, and all three mandatory regression traces.

@@ -163,17 +163,16 @@ Decision rules (evaluated in exact order):
 
 ## 6. Backend Capability Seam (`FollowUpSender`)
 
-Adapters capable of mid-turn conversational follow-up implement an optional async trait in `noko-session::adapter`:
+Adapters capable of mid-turn conversational follow-up implement an optional object-safe async trait in `noko-session::contracts` (re-exported from `noko-session`, returning `Pin<Box<dyn Future<...> + Send + '_>>` with zero `async-trait` proc-macro dependency per `design-workflow-runner.md` §2 Rule 5):
 
 ```rust
-#[async_trait]
 pub trait FollowUpSender: Send + Sync {
-    async fn send_follow_up(
-        &self,
-        backend_session_id: &BackendSessionId,
-        message: &str,
+    fn send_follow_up<'a>(
+        &'a self,
+        backend_session_id: &'a BackendSessionId,
+        message: &'a str,
         cancel: CancellationToken,
-    ) -> Result<(), AdapterError>;
+    ) -> Pin<Box<dyn Future<Output = Result<(), AdapterError>> + Send + 'a>>;
 }
 ```
 

@@ -1,9 +1,9 @@
-# IMPL-04A Wave 3: noko-session (Pure, SQLite-Free) Implementation Plan
+# IMPL-04A-CONT Wave 1: noko-session (Pure, SQLite-Free) Implementation Plan
 
 **Plan ID**: `p4a-04-noko-session`
 **Status**: Ready
 **Parent Umbrella**: `impl-plans/active/p4-session-store.md` (Tasks S1, S2, pure S5)
-**Depends On**: `p4a-02-noko-workflow`
+**Depends On**: None within `IMPL-04A-CONT` (consumes frozen `crates/core/noko-workflow` at HEAD `048f8cf`)
 **Design Reference**: `design-docs/specs/design-workflow-runner.md` (§2 Rule 5, §5.1, §5.3); `design-docs/specs/design-node-stall-recovery.md` (§6, §9); `design-docs/specs/decisions.md` (`D12`, `D15`, `D18`, `D19`, `D20`, `D21`)
 
 ---
@@ -12,7 +12,7 @@
 
 Implement `crates/core/noko-session` as a **strictly pure, SQLite-free** crate containing session/execution/message models, pure store traits (`SessionStore`, `RuntimeTx`, `NestedInvocationStore`, `SnapshotLoader`) and in-memory `MemStore`, `_rielaInput` inbox resolution with `$rielaElidedKeys`/`$rielaSameAs` structural deduplication, runner-facing adapter/follow-up/plugin/event contracts (with object-safe `Pin<Box<dyn Future>>` async traits), 21-keyword JSON Schema output validator with pure-Rust UAX #29 grapheme-cluster counting and canonical bounded regex (fast `regex` + possessive-normalized bounded `fancy-regex`), and staged publication (`Publisher`).
 
-`Cargo.toml` and `Cargo.lock` are pre-scaffolded and frozen by Wave 1 (`p4a-01-workspace-scaffolds-sqlitex`). This worker edits ONLY `crates/core/noko-session/{src,tests}` and its own Progress Log.
+`Cargo.toml` and `Cargo.lock` are already pre-scaffolded and frozen at HEAD `048f8cf`. Wave 2 sibling plans (`p4a-05-noko-store-sqlite` and `p4a-06-noko-loop`) depend directly on the public types and traits exported here. This worker edits ONLY `crates/core/noko-session/{src,tests}` and its own Progress Log.
 
 ### Write Ownership
 
@@ -33,46 +33,51 @@ Implement `crates/core/noko-session` as a **strictly pure, SQLite-free** crate c
 
 ## 2. Repository Patterns to Follow
 
-- Object-safe `Pin<Box<dyn Future<Output = ...> + Send + '_>>` async traits (no `async-trait`): `crates/foundation/noko-clock/src/lib.rs:12-17`.
-- Leaf workflow types & plugin targets: `crates/core/noko-workflow/src/{review_finding.rs,validate/plugin.rs}`.
-- Pinned no-follow file staging: `crates/foundation/noko-fsafe/src/root.rs`.
+- Object-safe `Pin<Box<dyn Future<Output = ...> + Send + '_>>` async traits (no `async-trait`): `crates/foundation/noko-clock/src/lib.rs:Clock`.
+- Frozen workflow leaf types & plugin targets: `crates/core/noko-workflow/src/review_finding.rs:ReviewFinding`, `crates/core/noko-workflow/src/plugin.rs:AuthorizedPluginTarget`, `crates/core/noko-workflow/src/model/ids.rs:{WorkflowId, NodeId, StepId, TransitionLabel}`, `crates/core/noko-workflow/src/model/transition.rs:TransitionTarget`, `crates/core/noko-workflow/src/loop_evidence.rs:{GateResult, RecoveryLineage}`.
+- Pinned no-follow file staging: `crates/foundation/noko-fsafe/src/root.rs:Root`.
 - Umbrella contract: `impl-plans/active/p4-session-store.md` (S1 & S2).
 
 ---
 
 ## 3. Deliverables and Contracts
 
-All files under `crates/core/noko-session/src/` (split submodules so every file stays strictly `< 1000` lines):
+All files under `crates/core/noko-session/src/` (split submodules so every file stays strictly `< 1000` lines; export modules `model`, `inbox`, `store`, `contracts`, `outputschema`, `publication` from `src/lib.rs` and re-export core public types at crate root for ergonomic Wave 2 consumption):
 
 ### 3.1 Models, Inbox, and Pure Store Seam (`model.rs`, `inbox.rs`, `store.rs`)
 
 - Validated newtypes rejecting invalid values at construction:
   - `SessionId`: must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` and reject `/` and `..`.
-  - `ExecutionId`, `CommunicationId`, `BackendSessionId` (non-empty validated).
+  - `ExecutionId`, `CommunicationId`, `BackendSessionId` (non-empty validated; reject control chars / whitespace-only).
 - Algebraic status & error enums:
   - `SessionStatus::{Created, Running, Suspended, Completed, Failed, Cancelled}` with `is_terminal(&self) -> bool` (`Completed | Failed | Cancelled`).
   - `ExecutionStatus::{Running, Completed, Failed, Cancelled}`.
   - `FailureKind::{AdapterFailure, PolicyBlocked, NodeTimeout, PromptTooLarge, MaxStepsExceeded, BudgetExceeded, LoopNotConverging, Stalled, CrossWorkflowDispatchFailed, FanoutDispatchFailed, Cancelled, InvalidOutput, Unknown(String)}`.
   - `MessageLifecycleStatus::{Delivered, Consumed}`, `MessageDeliveryKind::{Direct, Broadcast, Fanout, CrossWorkflow}`.
-  - `StoreError` (typed variants consumed and implemented by `noko-store-sqlite`: `NotFound`, `InvalidId`, `IncompatibleSchemaRequiresManualDiscard { path, stamped_generation }`, `DiscardRemovalFailed { path, partial, source }`, `OrphanSidecarsPresent { path }`, `CancellationPending`, `TerminalSnapshotConflict`, `FamilyDeletionBlocked { reason }`, `InvocationConflict`, `DigestMismatch`, `ConcurrentProbeMutation`, `FutureSchemaVersion`, `Backend(String)`, etc.).
-- Domain structs (`SessionSnapshot`, `StepExecution`, `WorkflowMessage`, `NestedReservation`, `NestedInvocation`, `InvocationKey`, `ProjectionRequest`, `Projection`) and `pub use noko_workflow::review_finding::ReviewFinding;`.
-- Pure store traits (implemented by `MemStore` here and by `SqliteStore` in `noko-store-sqlite`):
+  - `StoreError` (typed variants consumed and implemented by `noko-store-sqlite`: `NotFound`, `InvalidId`, `IncompatibleSchemaRequiresManualDiscard { path: PathBuf, stamped_generation: u32 }`, `DiscardRemovalFailed { path: PathBuf, partial: bool, source: std::io::Error }`, `OrphanSidecarsPresent { path: PathBuf }`, `CancellationPending`, `TerminalSnapshotConflict`, `FamilyDeletionBlocked { reason: String }`, `InvocationConflict`, `DigestMismatch`, `ConcurrentProbeMutation`, `FutureSchemaVersion { found: u32, max_supported: u32 }`, `InvalidLimit { field: &'static str, value: usize, min: usize, max: usize }`, `InvalidHistory(String)`, `Backend(String)`).
+- Domain structs pinned for Wave 2 (`noko-store-sqlite` and `noko-loop`):
+  - `StepExecution`: `execution_id: ExecutionId`, `step_id: StepId`, `node_id: NodeId`, `attempt: u32`, `status: ExecutionStatus`, `failure_kind: Option<FailureKind>`, `failure_reason: Option<String>`, `input_snapshot: serde_json::Value`, `accepted_output: Option<serde_json::Value>`, `output_digest: Option<String>`, `started_at: DateTime<Utc>`, `completed_at: Option<DateTime<Utc>>`, `tokens: i64`, `cost: i64`, `duration_ms: i64`, `backend: Option<String>`, `metadata: serde_json::Value`.
+  - `WorkflowMessage`: `communication_id: CommunicationId`, `from_step_id: StepId`, `to_step_id: StepId`, `source_step_execution_id: ExecutionId`, `lifecycle_status: MessageLifecycleStatus`, `delivery_kind: MessageDeliveryKind`, `payload: serde_json::Value`, `created_order: u64`, `created_at: DateTime<Utc>`.
+  - `SessionSnapshot` (with `pub type Snapshot = SessionSnapshot;`): `session_id: SessionId`, `root_session_id: SessionId`, `parent_session_id: Option<SessionId>`, `workflow_id: WorkflowId`, `status: SessionStatus`, `failure_kind: Option<FailureKind>`, `current_step_id: Option<StepId>`, `created_at: DateTime<Utc>`, `updated_at: DateTime<Utc>`, `executions: Vec<StepExecution>`, `messages: Vec<WorkflowMessage>`, `variables: serde_json::Value`, `recovery_lineage: Option<noko_workflow::loop_evidence::RecoveryLineage>`, `metadata: serde_json::Value`.
+  - Nested invocation types: `NestedInvocationKind::{CrossWorkflow, DynamicWorkflow, Fanout}`, `NestedInvocationPhase::{Prepared, ChildTerminal, Delivered, RecoveryRequired}` (with `Ord` / precedence `RecoveryRequired > Delivered > ChildTerminal > Prepared`), `InvocationKey(String)`, `NestedReservation`, `NestedInvocation`.
+  - Projection types: `ProjectionRequest`, `Projection`, `ProjectionDiagnostic`, `ProjectionError`, plus `pub use noko_workflow::review_finding::ReviewFinding;`.
+- Pure store traits (implemented by `MemStore` here and by `SqliteStore` / `Tx<'_>` in `noko-store-sqlite`):
   - `SessionStore`: `load(&self, id: &SessionId) -> Result<SessionSnapshot, StoreError>`, `save(&self, snapshot: &SessionSnapshot) -> Result<(), StoreError>`.
-  - `RuntimeTx`: `save_snapshot_tx`, `load_snapshot_tx`, `delete_family_tx`.
-  - `NestedInvocationStore`: `reserve`, `load`.
-  - `SnapshotLoader`: `load_snapshot`.
+  - `RuntimeTx`: `save_snapshot_tx(&mut self, snap: &SessionSnapshot) -> Result<(), StoreError>`, `load_snapshot_tx(&self, id: &SessionId) -> Result<SessionSnapshot, StoreError>`, `delete_family_tx(&mut self, family_ids: &[SessionId]) -> Result<u64, StoreError>`.
+  - `NestedInvocationStore`: `reserve(&self, request: &NestedReservation) -> Result<NestedInvocation, StoreError>`, `load(&self, key: &InvocationKey) -> Result<Option<NestedInvocation>, StoreError>`.
+  - `SnapshotLoader`: `load_snapshot(&self, id: &SessionId) -> Result<SessionSnapshot, StoreError>`.
 - `MemStore`: thread-safe (`RwLock`) in-memory implementation matching the exact observable semantics of `SessionStore`, `NestedInvocationStore`, and `SnapshotLoader` without SQLite.
-- `inbox.rs`: `resolve_inbox(snapshot, step) -> Result<serde_json::Value, InboxError>` resolving `_rielaInput` and deduplicating identical payloads via `$rielaElidedKeys` and `$rielaSameAs` JSON Pointer references; `Snapshot::project` preserving projection diagnostics and extracting `ReviewFinding` lists.
+- `inbox.rs`: `resolve_inbox(snapshot: &SessionSnapshot, step: &StepId) -> Result<serde_json::Value, InboxError>` resolving `_rielaInput` and deduplicating identical payloads via `$rielaElidedKeys` and `$rielaSameAs` JSON Pointer references; `SessionSnapshot::project(&self, request: &ProjectionRequest) -> Result<Projection, ProjectionError>` preserving projection diagnostics and extracting `ReviewFinding` lists.
 
 ### 3.2 Runner-Facing Contracts and Events (`contracts.rs`)
 
-- Object-safe async traits returning `Pin<Box<dyn Future<Output = ...> + Send + '_>>`:
-  - `NodeAdapter::execute(&self, payload: &NodePayload) -> Pin<Box<dyn Future<Output = Result<NodeOutcome, AdapterError>> + Send + '_>>`
-  - `StdioNodeExecutor::execute_stdio(&self, payload: &NodePayload) -> Pin<Box<dyn Future<Output = Result<NodeOutcome, AdapterError>> + Send + '_>>`
-  - `FollowUpSender::send_follow_up(&self, backend_session_id: &BackendSessionId, message: &str, cancel: CancellationToken) -> Pin<Box<dyn Future<Output = Result<(), AdapterError>> + Send + '_>>`
+- Object-safe async traits returning `Pin<Box<dyn Future<Output = ...> + Send + 'a>>` (zero `async-trait` proc-macro dependency, matching `design-node-stall-recovery.md` §6 and `design-workflow-runner.md` §2 Rule 5):
+  - `NodeAdapter::execute<'a>(&'a self, payload: &'a NodePayload) -> Pin<Box<dyn Future<Output = Result<NodeOutcome, AdapterError>> + Send + 'a>>`
+  - `StdioNodeExecutor::execute_stdio<'a>(&'a self, payload: &'a NodePayload) -> Pin<Box<dyn Future<Output = Result<NodeOutcome, AdapterError>> + Send + 'a>>`
+  - `FollowUpSender::send_follow_up<'a>(&'a self, backend_session_id: &'a BackendSessionId, message: &'a str, cancel: CancellationToken) -> Pin<Box<dyn Future<Output = Result<(), AdapterError>> + Send + 'a>>`
     - Helper/guard enforcing strict target binding: requires an observed non-empty `BackendSessionId`, never substitutes `ExecutionId`, and honors child `CancellationToken` on parent cancellation, supervisor deadline, and delivery-only timeout `min(check_interval_seconds, nudge_grace_seconds)`.
 - Sync traits & contracts:
-  - `PluginResolver::resolve(&self, target: &AuthorizedPluginTarget) -> Result<PluginAction, PluginError>` (receives `AuthorizedPluginTarget` bound at preflight, never a raw name!).
+  - `PluginResolver::resolve(&self, target: &noko_workflow::plugin::AuthorizedPluginTarget) -> Result<PluginAction, PluginError>` (receives `AuthorizedPluginTarget` bound at preflight, never a raw name!).
   - `RunEndObserver`, `FinalizationAcknowledger`, `TerminalRecorder`, `AttachmentProjector`.
   - `PromptTemplate`, `NodePayload`, `ToolPolicy`, `ToolPolicyPreset`, `HandoverContract`, `SessionEnvelope`, `StepEnvelope`.
 - `RunEvent` (9 core variants + 5 D18 stall variants) with flat `camelCase` wire payload keys and `snake_case` `"type"` tags:
@@ -144,3 +149,7 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (Step 4 Plan Creation)
 - Plan authored against accepted `design-workflow-runner.md` (§2 Rule 5, §5.1, §5.3), `design-node-stall-recovery.md` (§6, §9), and `p4-session-store.md` (S1–S2).
 - Pending Wave 3 execution after `p4a-02-noko-workflow`.
+
+### Session: 2026-11-29 (IMPL-04A-CONT Step 4 Plan Alignment)
+- Aligned plan as `IMPL-04A-CONT` Wave 1 (`dependsOn: []`) consuming frozen `crates/core/noko-workflow` at HEAD `048f8cf`.
+- Updated `noko_workflow::plugin::AuthorizedPluginTarget` reference to `crates/core/noko-workflow/src/plugin.rs`, aligned `FollowUpSender` boxed-future contract with `design-node-stall-recovery.md` §6 (`IMPL-04A-CONT-DES-02`), and pinned cross-crate `SessionSnapshot`/`StepExecution`/`WorkflowMessage`/`StoreError` fields consumed by parallel Wave 2 (`p4a-05-noko-store-sqlite` and `p4a-06-noko-loop`).

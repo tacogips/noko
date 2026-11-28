@@ -1,0 +1,220 @@
+{
+  "taskId": "impl-04a-cont-session-store-loop",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "impl/p4a-workflow-memory-session-loop",
+  "baseBranch": "impl/p4a-workflow-memory-session-loop",
+  "remote": "origin",
+  "originalHead": "048f8cf98bc82c4f2a347c55df061f56d7b82522",
+  "designDocPaths": [
+    "design-docs/specs/architecture.md",
+    "design-docs/specs/design-workflow-runner.md",
+    "design-docs/specs/design-node-stall-recovery.md",
+    "design-docs/specs/decisions.md"
+  ],
+  "evidenceRoot": "tmp/impl-04a-cont-session-store-loop",
+  "acceptedDependencies": [
+    {
+      "planId": "p4a-01-workspace-scaffolds-sqlitex",
+      "planPath": "impl-plans/active/p4a-01-workspace-scaffolds-sqlitex.md",
+      "commit": "048f8cf98bc82c4f2a347c55df061f56d7b82522",
+      "provides": [
+        "Workspace wiring for crates/core/* and offline Cargo.lock",
+        "Pre-scaffolded Cargo.toml manifests for noko-session, noko-store-sqlite, and noko-loop",
+        "noko-sqlitex probe-skip fix in crates/foundation/noko-sqlitex/src/probe.rs"
+      ]
+    },
+    {
+      "planId": "p4a-02-noko-workflow",
+      "planPath": "impl-plans/active/p4a-02-noko-workflow.md",
+      "commit": "048f8cf98bc82c4f2a347c55df061f56d7b82522",
+      "provides": [
+        "Frozen crates/core/noko-workflow leaf types (loop_model, loop_evidence, review_finding, plugin::AuthorizedPluginTarget)",
+        "Frozen authored/materialized workflow models, graph helpers, and 3-boundary validators"
+      ]
+    },
+    {
+      "planId": "p4a-03-noko-memory",
+      "planPath": "impl-plans/active/p4a-03-noko-memory.md",
+      "commit": "048f8cf98bc82c4f2a347c55df061f56d7b82522",
+      "provides": [
+        "Frozen crates/core/noko-memory crate exporting digest::{canonical_json, sha256_hex}"
+      ]
+    }
+  ],
+  "reviewContext": {
+    "issueReference": "IMPL-04A-CONT",
+    "userProblem": "Complete the remaining 3 Phase 4A Core crates for noko (IMPL-04A-CONT) on top of frozen HEAD 048f8cf (where crates/core/noko-workflow, crates/core/noko-memory, and the noko-sqlitex probe fix are already implemented and passing 255/255 tests): crates/core/noko-session (pure, SQLite-free session/execution/message models, store traits, MemStore, inbox resolver, runner contracts, 21-keyword output schema + canonical bounded regex, staged publication), crates/core/noko-store-sqlite (concrete SQLite runtime persistence over runtime-message-log.sqlite gen 13 with coherent preflight, ordinary CLI opens/migrations, ExclusiveRootAuthority-gated discard/orphan cleanup, terminal-write guard, content-addressed payloads, nested invocation journal, family deletion, and SQLite-local stored-head definition history), and crates/core/noko-loop (pure loop convergence, gate-aware terminal corridor/reserve, loop policy, budgets, and supporting pure engines).",
+    "requiredOutcomes": [
+      "crates/core/noko-session is implemented as a strictly pure, SQLite-free crate matching design-workflow-runner.md, design-node-stall-recovery.md, and impl-plans/active/p4a-04-noko-session.md with pinned cross-crate types/traits for Wave 2.",
+      "crates/core/noko-store-sqlite is implemented matching design-workflow-runner.md, formal/NokoSpec/Core/SessionStore.lean, and impl-plans/active/p4a-05-noko-store-sqlite.md including SQLite-local stored-head definition history reusing noko_memory::digest::{canonical_json, sha256_hex}.",
+      "crates/core/noko-loop is implemented as a strictly pure, SQLite-free crate matching design-workflow-runner.md, formal/NokoSpec/Core/{LoopPolicy,LoopConvergence,WorkflowGraph}.lean, and impl-plans/active/p4a-06-noko-loop.md including IMPL-04A-DES-03 and IMPL-04A-CONT-DREV-01 gate-aware corridor routing/reserve.",
+      "Workspace-wide cargo fmt -- --check, cargo clippy --workspace --all-targets -- -D warnings, cargo nextest run --workspace --locked, and noko-archtest boundary checks pass with exit code 0 in serial reconciliation.",
+      "Every Rust source file stays strictly under 1000 lines with unsafe_code = \"forbid\", zero std::env in src/, and zero \"gateway\" in user-facing diagnostics."
+    ],
+    "nonGoals": [
+      "Rewriting or modifying frozen crates/core/noko-workflow, crates/core/noko-memory, Cargo.toml, Cargo.lock, AGENTS.md, CLAUDE.md, mise.toml, or formal/NokoSpec/.",
+      "Adding new external crates or SQLite dependencies/features to noko-session or noko-loop.",
+      "Implementing Phase 4B+ crates (noko-runner, noko-watchdog, CLI, GPUI, or plugins).",
+      "Pushing branches, switching branches, or merging into another branch."
+    ],
+    "constraints": [
+      "OWNER AUTHORIZATION: Rust production implementation is authorized; 5-crate split (IMPL-04A-DR-01) and EUID-owned 0700/0600 + advisory lock authority for ordinary CLI opens/migrations (IMPL-04A-DR-07) are APPROVED.",
+      "ARTIFACT ROOTS: Every dispatched child implementation item declares artifactRoots: [\"target\", \".mise/cache\"] matching writePaths.",
+      "Keep each child implementation task small and focused (1 crate per child: Wave 1 noko-session, Wave 2 parallel noko-store-sqlite and noko-loop) with strictly disjoint writePaths, empty sharedPaths, and --locked scoped verification.",
+      "Follow AGENTS.md and design-docs/specs/decisions.md (D1-D21): Rust edition 2024, CARGO_TERM_QUIET=true, no Rust file >= 1000 lines, unsafe_code = \"forbid\", zero \"gateway\" in user-facing text (D12), EnvMap isolation.",
+      "Do NOT edit Cargo.toml, Cargo.lock, AGENTS.md, CLAUDE.md, mise.toml, formal/NokoSpec/, crates/core/noko-workflow, or crates/core/noko-memory.",
+      "Write everything in English without emojis; commits carry no tool attribution, no Co-Authored-By trailer, and no private email address.",
+      "Do not push, do not switch branches, and do not merge into another branch."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "IMPL-04A-CONT-DES-01 and IMPL-04A-CONT-DREV-02: SQLite-local stored-head definition history in noko-store-sqlite reusing noko_memory::digest::{canonical_json, sha256_hex}",
+        "rationale": "Frozen crates/core/noko-memory at HEAD 048f8cf exports digest::{canonical_json, sha256_hex} without a history module. Implementing stored-head definition history directly inside noko-store-sqlite over caller-supplied Tx<'_> preserves frozen noko-memory while enforcing verified digest/cycle reconstruction, pinned abandoned-redo retention, and caller-transaction rollback atomicity."
+      },
+      {
+        "decision": "IMPL-04A-CONT-DES-02: Object-safe boxed-future FollowUpSender in noko-session aligned with design-node-stall-recovery.md Section 6",
+        "rationale": "Avoids async-trait proc-macro dependency and binds follow-ups strictly to observed non-empty BackendSessionId with child CancellationToken propagation."
+      },
+      {
+        "decision": "IMPL-04A-CONT-DES-03 and IMPL-04A-CONT-DREV-01: Gate-aware terminal corridor selector for both default stall recovery and terminal-step reserve in noko-loop",
+        "rationale": "Keeps select_terminal_corridor(graph, from, selected) as a pure topology query matching WorkflowGraph.lean while ensuring both default stall recovery (loop_guard_terminal / loop_stall) and terminal-step-reserve exclude validated loop.gates[].stepId unioned with any caller-supplied StepRole::ReviewGate metadata without modifying frozen noko-workflow/src/validate/authored.rs."
+      },
+      {
+        "decision": "IMPL-04A-DES-01, IMPL-04A-DES-02, IMPL-04A-DES-03, and IMPL-04A-DR-07 carried forward from accepted Phase 4A specs",
+        "rationale": "Preserves autocommit PRAGMA journal_mode = WAL separation, staged GenerationNoPath discard routing with separate ExclusiveRootAuthority-gated present-main discard and absent-main orphan cleanup, and LoopConvergence.lean recordGateVisit precedence (Skipped non-blocking; GateVisitsExceeded at equality >= max_gate_visits)."
+      },
+      {
+        "decision": "2-wave acyclic 1-crate-per-child DAG: Wave 1 [p4a-04-noko-session] -> Wave 2 parallel [p4a-05-noko-store-sqlite, p4a-06-noko-loop]",
+        "rationale": "noko-session defines the pure traits and domain models consumed by both noko-store-sqlite and noko-loop; running Wave 2 in parallel with disjoint writePaths maximizes throughput while preventing cross-crate signature drift."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Implement stored-head definition version history locally in noko-store-sqlite behind an internal stored-head boundary rather than modifying frozen noko-memory, enabling clean future delegation if noko-memory::history is added later.",
+      "Run per-crate --locked verification during Waves 1-2 and execute workspace-wide fmt, clippy, nextest, and noko-archtest checks during serial reconciliation.",
+      "Keep select_terminal_corridor purely topological for Lean parity and enforce review-gate exclusion in dedicated gate-aware corridor/reserve helpers."
+    ],
+    "supportedEdgeCases": [
+      "noko-session: UAX #29 extended grapheme-cluster length counting, canonical Rust regex/fancy-regex possessive-to-atomic normalization preserving escaped \\++ and character classes [a++], PatternMatchTimeout returning Err (never Rejected, never publishing), _rielaInput $rielaElidedKeys/$rielaSameAs deduplication, strict BackendSessionId binding, and all 5 D18 stall RunEvent camelCase wire payloads.",
+      "noko-store-sqlite: gen 0..=14 matrix, literal lower(substr(name, 1, 7)) <> 'sqlite_' preserving sqliteX_records, full WAL sidecar state coverage (cleanly closed absent -wal/-shm, 0-byte -wal, non-empty -wal with absent/present -shm, -shm-only without -wal), staged GenerationNoPath discard routing, separate absent-main orphan cleanup without main_db flock, autocommit DELETE -> WAL transition, work-attempt terminal-write guard, recursive payload release, nested invocation journal phase precedence, and IMPL-04A-CONT-DREV-02 definition-history traces (pinned abandoned redo retention, corrupt-link/cycle fail-closed reconstruction, caller Tx<'_> rollback).",
+      "noko-loop: IMPL-04A-DES-03 traces ([Skipped, Rejected, NeedsWork] and [Rejected, NeedsWork] at max_gate_visits = 2), GateVisitsExceeded precedence over RepeatedFindingsStall, IMPL-04A-CONT-DREV-01 gate-dependent (start -> review -> finish -> None / loop_stall) and gate-free (start -> wrapup -> finish -> Some + reserve) corridor traces, condition-aware local transition checks, boundary-aware literal contains_nested_process, component-wise write-root allowlist checks, and monotonic single-trigger budgets."
+    ],
+    "outOfScopeEdgeCases": [
+      "Authored steps[].role validation changes in frozen crates/core/noko-workflow/src/validate/authored.rs.",
+      "Memory-specific legacy schema 4..6 migration or BEGIN EXCLUSIVE history retirement inside noko-store-sqlite.",
+      "Kernel-level ExclusiveRootAuthority minting in unprivileged CLI runs (destructive legacy discard and orphan cleanup intentionally fail closed without attested authority).",
+      "Phase 4B+ runner orchestration, watchdog background tasks, CLI commands, and GPUI views."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/architecture.md",
+      "design-docs/specs/design-workflow-runner.md",
+      "design-docs/specs/design-node-stall-recovery.md",
+      "design-docs/specs/decisions.md",
+      "impl-plans/active/p4-session-store.md",
+      "impl-plans/active/p4-loop-convergence.md",
+      "impl-plans/active/p4a-04-noko-session.md",
+      "impl-plans/active/p4a-05-noko-store-sqlite.md",
+      "impl-plans/active/p4a-06-noko-loop.md",
+      "formal/NokoSpec/Core/SessionStore.lean",
+      "formal/NokoSpec/Core/LoopPolicy.lean",
+      "formal/NokoSpec/Core/LoopConvergence.lean",
+      "formal/NokoSpec/Core/WorkflowGraph.lean"
+    ]
+  },
+  "plans": [
+    {
+      "planId": "p4a-04-noko-session",
+      "planPath": "impl-plans/active/p4a-04-noko-session.md",
+      "dependsOn": [],
+      "writePaths": [
+        "crates/core/noko-session/src",
+        "crates/core/noko-session/tests",
+        "impl-plans/active/p4a-04-noko-session.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "Pure noko-session models, inbox ($rielaElidedKeys/$rielaSameAs), MemStore, object-safe boxed-future contracts (including FollowUpSender and PluginResolver binding AuthorizedPluginTarget), RunEvent (including 5 D18 stall variants), 21-keyword + UAX #29 grapheme + canonical bounded regex outputschema, and staged publication are implemented.",
+        "Zero SQLite dependencies or features exist in crates/core/noko-session.",
+        "All regex, grapheme, inbox, contract, and publication test cases in impl-plans/active/p4a-04-noko-session.md Section 4 pass.",
+        "Every .rs file is strictly < 1000 lines, unsafe_code = \"forbid\", zero std::env in src/, zero \"gateway\" in diagnostics; all scoped verification commands pass with exit code 0; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-session --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-session -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-session --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-session --locked",
+        "CARGO_TERM_QUIET=true cargo tree -p noko-session -e normal --locked"
+      ]
+    },
+    {
+      "planId": "p4a-05-noko-store-sqlite",
+      "planPath": "impl-plans/active/p4a-05-noko-store-sqlite.md",
+      "dependsOn": [
+        "p4a-04-noko-session"
+      ],
+      "writePaths": [
+        "crates/core/noko-store-sqlite/src",
+        "crates/core/noko-store-sqlite/tests",
+        "impl-plans/active/p4a-05-noko-store-sqlite.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All noko-store-sqlite modules (policy, schema, session, payload, tx, journal, auxiliary, definition_history) are implemented matching formal/NokoSpec/Core/SessionStore.lean and committed Wave 1 noko-session definitions.",
+        "Ordinary CLI opens and gen 9..=12 -> 13 migrations succeed under runtime-schema.lock with autocommit DELETE -> WAL transition (IMPL-04A-DR-07, IMPL-04A-DES-01).",
+        "Separate ExclusiveRootAuthority-gated present-main legacy discard (including retained -journal) and absent-main orphan-sidecar cleanup (without main_db flock) pass all failure-injection and WAL sidecar state tests (IMPL-04A-DES-02).",
+        "SQLite-local stored-head definition store passes pinned-abandoned-redo retention, corrupt-link/cycle fail-closed reconstruction, and caller Tx<'_> rollback tests (IMPL-04A-CONT-DES-01, IMPL-04A-CONT-DREV-02).",
+        "Every .rs file is strictly < 1000 lines, unsafe_code = \"forbid\", zero std::env in src/, zero \"gateway\" in diagnostics; all scoped verification commands pass with exit code 0; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-store-sqlite --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-store-sqlite -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-store-sqlite --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-store-sqlite --locked"
+      ]
+    },
+    {
+      "planId": "p4a-06-noko-loop",
+      "planPath": "impl-plans/active/p4a-06-noko-loop.md",
+      "dependsOn": [
+        "p4a-04-noko-session"
+      ],
+      "writePaths": [
+        "crates/core/noko-loop/src",
+        "crates/core/noko-loop/tests",
+        "impl-plans/active/p4a-06-noko-loop.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All pure noko-loop modules are implemented with zero I/O or SQLite dependencies against frozen noko-workflow and committed Wave 1 noko-session definitions.",
+        "ConvergenceTracker matches formal/NokoSpec/Core/LoopConvergence.lean (recordGateVisit) and passes both IMPL-04A-DES-03 traces ([Skipped, Rejected, NeedsWork] and [Rejected, NeedsWork] at max_gate_visits = 2).",
+        "Gate-aware corridor routing/reserve excludes loop.gates[].stepId unioned with caller-supplied StepRole::ReviewGate and passes both IMPL-04A-CONT-DREV-01 traces (start -> review -> finish -> None / loop_stall, gate-free control -> Some + reserve).",
+        "Policy, boundary-aware literal contains_nested_process, corridor/reserve, and monotonic budget behavior match formal/NokoSpec/Core/{LoopPolicy,LoopConvergence,WorkflowGraph}.lean.",
+        "Every .rs file is strictly < 1000 lines, unsafe_code = \"forbid\", zero std::env in src/, zero \"gateway\" in diagnostics; all scoped verification commands pass with exit code 0; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-loop --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-loop -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-loop --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-loop --locked",
+        "CARGO_TERM_QUIET=true cargo tree -p noko-loop -e normal --locked"
+      ]
+    }
+  ]
+}
