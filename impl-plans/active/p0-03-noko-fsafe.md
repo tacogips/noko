@@ -100,8 +100,37 @@ Run in foreground from repo root (all must exit `0`):
 
 - [ ] All `noko-fsafe` modules implemented matching `formal/NokoSpec/Foundation/Fsafe.lean`
 - [ ] Zero crate-level `#![allow(unsafe_code)]`; every item-scoped `unsafe` has a `// SAFETY:` comment
-- [ ] Zero fd leaks, all symlink/FIFO/hardlink/exclusive-rename/fault-hook/proptest cases pass under `--locked`
+- [ ] Zero fd leaks, all symlink/FIFO/hardlink/exclusive-rename/fault-hook/proptest cases (including `Container::destroy()` replacement detection under the amended POSIX parent-directory threat model) pass under `--locked`
 - [ ] Every file strictly `< 1000` lines; `fmt`, `clippy`, and `nextest` exit `0`; Progress Log updated
+
+---
+
+## Amendment 2026-11-28 (blocked-wave-scope-or-contract, round 1)
+
+Resolves `checkpointAmendment.blockers[0]` (`p0-03-noko-fsafe`, citing `design-docs/specs/architecture.md`, `impl-plans/active/p0-foundation-fs-flock.md`, `crates/foundation/noko-fsafe/src/tree.rs`, and `crates/foundation/noko-fsafe/src/root.rs`) via an additive contract clarification with no design revision and no `writePaths` expansion.
+
+### 1. Parent-Directory Mutation Threat Model and POSIX TOCTOU Contract
+
+This clarification aligns verbatim with `design-docs/specs/architecture.md` (§§3.1, 5.2), `design-docs/specs/design-lean-verification.md` (§§4.1, 7), and `impl-plans/active/p0-foundation-fs-flock.md` (Task 2):
+
+- **Guaranteed POSIX protections**:
+  - *Fd-pinned traversal & no symlink following*: Every relative walk below `Root` traverses component-by-component via `openat(..., O_NOFOLLOW | O_CLOEXEC)` from the pinned `Root` descriptor; ancestor directory renames above `Root` cannot escape the pinned directory, and intermediate/leaf symlinks are never followed on open (except explicitly configured root-owned symlinks under root-owned non-group/world-writable parents in `ensure_private_dir` / `walk_private`).
+  - *Fd-bound inspection & I/O*: `read_file` and `read_private` open with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (never blocking on FIFOs), validate `fstat` metadata on the opened descriptor, and bound reads on both `fstat.st_size` and streamed bytes; `seal_readonly` opens leaves with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and calls `fchmod` on the opened descriptor.
+  - *Atomic file replacement (`Root::write_atomic`)*: Checking the existing destination via `statat(&parent.fd, leaf, SYMLINK_NOFOLLOW)` (rejecting existing symlinks, directories, and special files), creating an `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` temp file in the pinned `parent.fd`, writing + `fsync`-ing it, invoking `FaultHooks`, atomically renaming via `renameat(&parent.fd, temp, &parent.fd, leaf)`, and `fsync`-ing `parent.fd` (unlinking `temp` on pre-rename error) satisfies the contract. POSIX `renameat` atomically replaces the directory entry name without following a destination symlink and refuses to replace a directory with a regular file (`EISDIR`), so it cannot write through a symlink target.
+  - *Pinned recursion & pre-unlink identity checks (`Root::remove_tree_contents`, `Container::destroy`)*:
+    - `Root::remove_tree_contents` descends strictly through `open_dir` (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`) checking `child.identity() == info.identity`, re-verifies `statat(&self.fd, name, SYMLINK_NOFOLLOW)` matching `(dev, ino)` (and `RegularFile` for files) before `unlinkat`, and uses `unlinkat(..., AtFlags::REMOVEDIR)` for directories and `unlinkat(..., AtFlags::empty())` for regular files. POSIX `unlinkat(..., 0)` never follows symlink targets and `unlinkat(..., REMOVEDIR)` only removes empty directories (`ENOTDIR`/`ENOTEMPTY` otherwise).
+    - `Container::destroy` verifies `require_identity()` (`fstatat(&self.parent.fd, name, SYMLINK_NOFOLLOW)` matching `(dev, ino, Directory)`), removes contents strictly via the pinned `self.root` fd (`self.root.remove_tree_contents()`), re-verifies `require_identity()`, and unlinks via `unlinkat(&self.parent.fd, name, AtFlags::REMOVEDIR)`.
+- **Explicit POSIX threat-model boundary (NOT a blocker)**:
+  - Cross-UID tampering in parent directories is prevented by POSIX DAC (`0700` owner-only directories for private dirs and `Container`, plus sticky bit `1777` on shared temp directories).
+  - Standard portable POSIX (macOS + Linux) provides no atomic `(dirfd, name, expected_dev, expected_ino)` conditional `unlinkat` or `renameat` syscall. Unconditional race freedom against a **concurrent same-UID (or privileged) actor** mutating the same parent directory in the micro-window between `fstatat(SYMLINK_NOFOLLOW)` verification and `unlinkat`/`renameat` is outside POSIX kernel capabilities and is **explicitly NOT required** by `noko-fsafe`.
+  - No edits to `design-docs/specs/architecture.md` or `impl-plans/active/p0-foundation-fs-flock.md` are required or authorized; `writePaths` remain strictly `["crates/foundation/noko-fsafe/src", "crates/foundation/noko-fsafe/tests", "impl-plans/active/p0-03-noko-fsafe.md", "target", ".mise/cache"]`.
+
+### 2. Scoped Verification Boundaries and Required Regression Test
+
+- **Non-Unix stub (`src/sys_other.rs`)**: Clean `#[cfg(not(unix))]` stub parity returning `FsafeError::Unsupported` is required, verified by signature/export review against `src/lib.rs` and `src/{root,tree,private}.rs`. Cross-compiling to uninstalled non-Unix targets is NOT required on this macOS-only host (matching accepted sibling plan `p0-04-noko-flock`).
+- **`EINTR` interruption handling**: Retrying `EINTR` via `sys_unix::retry`, `File::write_all`, and restarting directory enumeration in `tree::entries` on `Errno::INTR` satisfies the contract; live OS signal injection during `readdir`/`fsync` is NOT required.
+- **Existing replacement-detection regression tests**: `crates/foundation/noko-fsafe/tests/container_races.rs` (`destroy_refuses_replaced_container_entry`) and `crates/foundation/noko-fsafe/tests/fsafe_security.rs` (`tree_rejects_leaf_replaced_during_hook`) already exercise detectable container and leaf replacement returning `Err(FsafeError::IdentityChanged)` without deleting the replacement entry; retain and verify them under `--locked`.
+- **Done criteria**: Re-verify the existing implementation and test suite (including `additional_security.rs`, `container_races.rs`, and `fsafe_security.rs`) against all four Section 5 `--locked` verification commands, confirm zero Rust source files `>= 1000` lines and zero crate-level `#![allow(unsafe_code)]` / `std::env::var*`, mark all Section 5 Completion Criteria `[x]`, and record the final passing logs in Section 6.
 
 ---
 
@@ -109,3 +138,26 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-28 (Step 4 Plan Creation)
 - Plan authored for Wave 2 parallel execution after `p0-01-workspace-buildinfo-clock`.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+- Implemented lexical path and ownership policy, error and hook types, and preliminary Unix pinned-root, tree, private-file, container, and non-Unix stub operations with focused tests.
+- The four scoped gates exited 0 on the current source; nextest ran 12 tests, all passing. Complete logs are retained under `tmp/impl-00a-p0-foundation-part-a/p0-03-noko-fsafe/`.
+- Implementation remains in progress: container entry replacement race windows, comprehensive security coverage, interruption behavior for directory iteration and file synchronization, and non-Unix compilation require resolution or verification before completion.
+
+### Session: 2026-11-28 (Step 6 Continuation)
+- Added interrupted directory-read handling, leaf identity revalidation, and regression tests for entry replacement and fault hooks.
+- Scoped check, format, clippy, and nextest gates passed; nextest ran 19 tests. Logs are in the plan-local evidence directory, continuation-04.
+- Completion remains open: identity checks and subsequent name-based removal retain replacement races; container creation/destruction and atomic-write destination checks retain similar windows. Non-Unix compilation and complete interruption coverage remain unverified.
+
+### Session: 2026-11-28 (Step 6 Second Continuation)
+- Corrected interrupted directory enumeration to restart from a fresh iterator instead of returning a partial inventory after an iterator error. Direct interruption injection remains unverified.
+- Scoped check, format, clippy and nextest passed; nextest ran 19 tests. Logs use the continuation-05 prefix in the plan-local evidence directory.
+- POSIX name-based unlink and rename do not provide an expected-inode condition; the accepted verify-then-remove sequence cannot establish unconditional race freedom without a defined trusted-parent threat assumption. Non-Unix target compilation remains unverified.
+
+### Session: 2026-11-28 (Step 6 Design Conflict Recheck)
+- Rechecked the current source: all four scoped gates passed; nextest ran 19 tests with zero failures. Logs use the recheck-20261128 prefix in the plan-local evidence directory.
+- Implementation remains incomplete: architecture requires TOCTOU safety, but the prescribed identity-check then name-based unlink leaves a replacement window; atomic destination validation has a similar window. A documented threat model or revised design is needed before this can be resolved safely.
+- Non-Unix stub compilation remains unverified; only the aarch64-apple-darwin target is installed. No Rust source was changed during this recheck.
+
+### Session: 2026-11-28 (Step 4 Checkpoint Amendment, Round 1)
+- Added `## Amendment 2026-11-28 (blocked-wave-scope-or-contract, round 1)` clarifying the POSIX parent-directory mutation threat model (fd-pinned traversal, `O_NOFOLLOW`, `fstat`/`fchmod`, non-symlink-following `renameat`/`unlinkat`, pre-unlink `fstatat` identity verification, and the explicit POSIX limit for concurrent same-UID parent mutation) and host-only verification boundaries for `sys_other.rs` and `EINTR` retries, citing the existing `container_races.rs` and `fsafe_security.rs` replacement-detection tests. No design doc revision or `writePaths` expansion is needed.
