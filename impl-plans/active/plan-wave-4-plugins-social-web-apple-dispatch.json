@@ -1,0 +1,292 @@
+{
+  "taskId": "plan-wave-4-plugins-social-web-apple",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "plan/wave4-plugins-social-web-apple",
+  "baseBranch": "main",
+  "remote": "origin",
+  "originalHead": "1afc7f30da7c905df70a9c3c19b845efec21d87b",
+  "designDocPaths": [
+    "design-docs/specs/design-plugins-social-web-apple.md",
+    "design-docs/specs/decisions.md"
+  ],
+  "evidenceRoot": "tmp/plan-wave-4-plugins-social-web-apple",
+  "reviewContext": {
+    "issueReference": "PLAN-WAVE-4",
+    "userProblem": "Finalize the Wave 4 planning and Lean 4 formal specification deliverables for noko (Rust + GPUI port of riela and vemna under D1-D21): author all 6 Phase 3 Rust implementation plans under impl-plans/active/ covering 10 official plugins (X, Instagram, Meta Marketing, TikTok Business, Resend, Thread, Web, Webhooky, S3, Anydoc) as D20 loosely-coupled crates with dual execution plus standalone macOS Apple CLIs per D16, and implement and prove all 5 Lean 4 specification modules under formal/NokoSpec/Plugins/SocialWebApple/, wired cleanly through formal/NokoSpec/Plugins/SocialWebApple.lean and formal/NokoSpec.lean without touching formal/NokoSpec/Plugins.lean.",
+    "requiredOutcomes": [
+      "Author execution-ready Phase 3 Rust implementation plans (p3-plugin-x-instagram.md, p3-plugin-meta-tiktok.md, p3-plugin-resend-thread.md, p3-plugin-web-webhooky.md, p3-plugin-s3-anydoc.md, p3-apple-macos.md) covering 100% of vemna/riela X, Instagram, Meta Marketing, TikTok Business, Resend, Thread, Web, Webhooky, S3, Anydoc (as D20 official plugins + standalone CLIs) and Apple macOS (as D16 standalone CLI only) with D21 upstream defect fixes (W4-D21-01..W4-D21-12) and zero Rust production function bodies.",
+      "Implement and prove all 5 Lean 4.36.0 modules under formal/NokoSpec/Plugins/SocialWebApple/ (SocialTierPolicy, WebPublicIpGuard, WebhookySecurity, S3AnydocPolicy, ApplePlatformGate) with all named substantive theorems, #guard checks, zero sorry, zero admit (tactic or identifier), and zero custom axioms.",
+      "Wire all 5 Wave 4 Lean 4 modules via formal/NokoSpec/Plugins/SocialWebApple.lean and a single new import in formal/NokoSpec.lean (preserving all 9 existing imports, leaving formal/lakefile.toml unchanged, and keeping formal/NokoSpec/Plugins.lean absent) and pass cd formal && lake build under -DwarningAsError=true."
+    ],
+    "nonGoals": [
+      "Do not write Rust production code under src/ or crates/ or edit Cargo.toml or mise.toml.",
+      "Do not edit design-docs/specs/architecture.md, design-docs/specs/command.md, design-docs/specs/decisions.md, design-docs/specs/design-plugins-social-web-apple.md, AGENTS.md, CLAUDE.md, impl-plans/README.md, or formal/lakefile.toml.",
+      "Do not create or modify formal/NokoSpec/Plugins.lean (owned by Wave 3).",
+      "Do not write to read-only reference repositories /Users/taco/gits/tacogips/vemna or /Users/taco/gits/tacogips/riela.",
+      "Do not create or reference external Q&A files (design-docs/qa/*, design-docs/user-qa/*, qa-index); all clarifications remain inline in design-docs/specs/design-plugins-social-web-apple.md.",
+      "Do not ship a noko-plugin.toml for crates/plugins/apple or register any noko/apple-* or riela/apple-gateway-* workflow action (D16).",
+      "Do not push, switch branches, or merge into another branch."
+    ],
+    "constraints": [
+      "Enforce design-docs/specs/decisions.md D1-D21: D12 zero 'gateway' in user-facing CLI names/help/SDL/error prose/descriptions; D14 noko-* binary naming; D16 Apple standalone macOS CLI only with non-macOS stubs; D17 Lean 4.36.0 -DwarningAsError=true with zero sorry/admit/custom axioms; D19 optimal Rust-native architecture; D20 herdr-style noko-plugin.toml + loosely-coupled official plugin crates + dual plugin/standalone CLI execution; D21 fix upstream defects rather than porting bugs.",
+      "Wave 1 Lean plans must not cross-import sibling Wave 1 modules and must verify read-only into the repository using a mktemp -d LEAN_PATH build without running lake build until Wave 2 wave4-lean-wiring.",
+      "Each Phase 3 implementation plan must stay <= 1,000 lines, <= 8 module groups, <= 10 tasks, with zero Rust function bodies and the D17 global prerequisite header.",
+      "All output must be in English without emojis, private email addresses, or tool attribution/Co-Authored-By trailers."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "D20 strict loose coupling with approved acyclic intra-plugin tier DAG and compile-time tier isolation",
+        "rationale": "Official plugin crates may depend externally only on Layer 0 (crates/foundation/*) and Layer 1 (crates/sdk/*), never on Layer 2/4/5/6 or sibling plugins, while splitting read/write/deleter/broker tiers into separate Cargo crates and thin bins/noko-* entrypoints verified by noko-archtest."
+      },
+      {
+        "decision": "W4-DR-01: Unconditional workflow rejection of unguarded browsers and hosted scrapers in noko-web",
+        "rationale": "In ExecContext.workflowPlugin, both localBrowser(false) and hostedScraper (firecrawl, zenrows, kitesurf) fail closed with SsrfPolicyError::UnguardableBackend / SsrfPolicyError::UnguardableDelegatedBackend, and --allow-private-network is forbidden; standalone CLI retains hosted scrapers and explicit opt-in."
+      },
+      {
+        "decision": "W4-DR-02 & W4-DR-06: Anydoc direct native Rust crate on macOS + Linux over Foundation noko-fsafe strict root acquisition",
+        "rationale": "Replaces blocked wazero/WASM with direct native Rust anydoc crate plus optional operator-only NOKO_ANYDOC_BIN (rejecting workflow config.binaryPath and --anydoc-bin fail-closed), using Foundation Root::open(..., strict_no_symlink = true, hooks) and Root::read_file(&rel, max_input_bytes) with O_NOFOLLOW | O_NONBLOCK."
+      },
+      {
+        "decision": "W4-DR-03: Webhooky injective SignatureProfile framing and cross-invocation atomic replay store without MAC-injectivity axiom",
+        "rationale": "Separates noko-events relay deduplication from inbound noko-webhooky verify; proves verify_check_order_and_mac_binding for arbitrary pure macFn without custom axioms, requires NOKO_PLUGIN_STATE_DIR atomic replay store in workflow mode with retention >= 2 * max_skew, and fails closed on saturation or --no-replay-check."
+      },
+      {
+        "decision": "D16 standalone-only macOS Apple CLI boundary with cross-platform non-macOS stubs",
+        "rationale": "crates/plugins/apple ships noko-apple, noko-apple-reader, and libexec/NokoAppleNotifier.app with no noko-plugin.toml; noko-plugin fails closed on noko/apple-* and riela/apple-gateway-*; pure-Rust crates and non-macOS stubs returning AppleError::PlatformUnavailable compile cleanly on Linux."
+      },
+      {
+        "decision": "W4-PLAN-01 & W4-PLAN-02: Wave 4 cross-wave Lean wiring and explicit SsrfPolicyError::UnguardableDelegatedBackend naming",
+        "rationale": "Imports NokoSpec.Plugins.SocialWebApple directly from formal/NokoSpec.lean without creating Wave 3's formal/NokoSpec/Plugins.lean, and names SsrfPolicyError::UnguardableDelegatedBackend explicitly in wave4-plans-messaging-web.md for workflow hosted-scraper rejection."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Wave 1 Lean workers verify independently via read-only mktemp -d LEAN_PATH builds without running lake build to avoid concurrent formal/.lake contention; full lake build and umbrella wiring run serially in Wave 2 wave4-lean-wiring with formal/.lake/build declared in both writePaths and artifactRoots.",
+      "Only crates/plugins/apple permits unsafe_code = 'deny' for narrow macOS item-scoped FFI/ObjC bridges (if used alongside Swift helpers per D16); all 10 official plugin crates inherit workspace unsafe_code = 'forbid'.",
+      "Standalone CLIs preserve interactive conveniences (e.g., noko-web hosted scrapers and --allow-private-network, noko-x-reader GET retries, noko-anydoc standalone --anydoc-bin) that are strictly disabled or pinned (e.g., --retry 0) in workflow plugin mode."
+    ],
+    "supportedEdgeCases": [
+      "X CRLF byte-level streaming, pre-response NETWORK_FAILURE exit 9, legacy riela/x-gateway-read queryTemplate + providerFailure='output', x-collect 8 MiB caps and fresh_head_receipt, x-digest F5 fail-closed unset account.",
+      "Instagram literal: secret rejection, typed StoryInsights webhook decode, pre-network --yes confirmation gate, rupload.facebook.com URI validation.",
+      "Meta Marketing 4-way compile-time isolation, F2 unjournaled direct apply policyDenied before credential/HTTP, SpendSafety verifiedNonBillableTest + 0 liability cents, outcomeUnknown reconciliation, distinct-UID broker socket permissions.",
+      "TikTok Business CauseTimeout precedence over StageDNS/StageConnect preventing write retries; Resend DELETE/keyless non-retry, mutation RefuseRedirects + HTTP/1.1 non-replay, HTTPS->HTTP downgrade refusal, dual-sentinel --redact-issued; Thread RefuseRedirects preventing access_token query leaks.",
+      "Web 15 IPv4 CIDR blocklist ranges with 192.0.0.9/192.0.0.10 exception, IPv4-mapped IPv6 unwrap, all-addresses-public 1..=128 DNS pinning, guarded browser proxy subresource checks, rest RefuseRedirects + --fail-on-http-error; Webhooky close 1008 terminal exit 4, framing/skew/MAC error order, cross-process replay rejection, saturation fail-closed.",
+      "S3 STREAMING-* rejection, 7-field AES-256-GCM page tokens, POSIX strict fsync trace hooks, JoinSet shutdown drain; Anydoc 4-scenario FaultHooks TOCTOU/FIFO/growth race suite; Apple reader mutation/hidden-phone-audio denial, AppleWriteRetry unproven stopUnknown, NSMicrophoneUsageDescription plist key."
+    ],
+    "outOfScopeEdgeCases": [
+      "Rust production source implementation in src/ or crates/ and Cargo.toml/mise.toml edits (deferred to Phase 3 Rust execution after the global D17/D21 gate).",
+      "Wave 3 formal/NokoSpec/Plugins.lean umbrella file (owned by Wave 3).",
+      "Live integration tests touching real X/Instagram/Meta/TikTok/Resend/Thread/Web/Webhooky/S3 endpoints or live macOS frameworks/TCC (gated behind opt-in NOKO_TEST_LIVE_<AREA>=1)."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/design-plugins-social-web-apple.md",
+      "design-docs/specs/decisions.md",
+      "formal/NokoSpec/Common/AssocMap.lean",
+      "formal/NokoSpec/Common/ListLemmas.lean",
+      "formal/NokoSpec/Common/WriteRetry.lean",
+      "formal/NokoSpec/Foundation/Fsafe.lean",
+      "formal/NokoSpec/Protocol/GatewayKitTier.lean",
+      "formal/NokoSpec.lean",
+      "formal/lakefile.toml",
+      "impl-plans/active/wave4-plans-social.md",
+      "impl-plans/active/wave4-plans-messaging-web.md",
+      "impl-plans/active/wave4-plans-storage-apple.md",
+      "impl-plans/active/wave4-lean-social-tier.md",
+      "impl-plans/active/wave4-lean-web-guard.md",
+      "impl-plans/active/wave4-lean-webhooky.md",
+      "impl-plans/active/wave4-lean-s3-anydoc-apple.md",
+      "impl-plans/active/wave4-lean-wiring.md"
+    ]
+  },
+  "plans": [
+    {
+      "planId": "wave4-plans-social",
+      "planPath": "impl-plans/active/wave4-plans-social.md",
+      "dependsOn": [],
+      "writePaths": [
+        "impl-plans/active/p3-plugin-x-instagram.md",
+        "impl-plans/active/p3-plugin-meta-tiktok.md",
+        "impl-plans/active/wave4-plans-social.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "impl-plans/active/p3-plugin-x-instagram.md exists, follows impl-plans/templates/plan-template.md, stays <= 1,000 lines (<= 8 module groups, <= 10 tasks), covers 100% of design sections 2.1-2.2 + W4-D21-01..03 + SocialTierPolicy.lean traceability, and contains zero Rust function bodies.",
+        "impl-plans/active/p3-plugin-meta-tiktok.md exists, follows impl-plans/templates/plan-template.md, stays <= 1,000 lines (<= 8 module groups, <= 10 tasks), covers 100% of design sections 2.3-2.4 + W4-D21-04..05 + SocialTierPolicy.lean traceability, and contains zero Rust function bodies.",
+        "Both plans pass D12/D20 hygiene, zero external Q&A references, zero emojis, and zero private emails.",
+        "Only declared writePaths are created or modified and wave4-plans-social.md Progress Log is updated."
+      ],
+      "verification": [
+        "wc -l impl-plans/active/p3-plugin-x-instagram.md impl-plans/active/p3-plugin-meta-tiktok.md",
+        "! rg -n -i 'user-qa|qa-index|design-docs/qa|@tacogips\\.me' impl-plans/active/p3-plugin-x-instagram.md impl-plans/active/p3-plugin-meta-tiktok.md",
+        "rg -n 'SocialTierPolicy|providerFailure|queryTemplate|--retry 0|x-digest|x-collect|StoryInsights|rupload\\.facebook\\.com' impl-plans/active/p3-plugin-x-instagram.md",
+        "rg -n 'SocialTierPolicy|verifiedNonBillableTest|policyDenied|LOCAL_PEERCRED|SO_PEERCRED|CauseTimeout|request_id|allow_partial_success' impl-plans/active/p3-plugin-meta-tiktok.md"
+      ]
+    },
+    {
+      "planId": "wave4-plans-messaging-web",
+      "planPath": "impl-plans/active/wave4-plans-messaging-web.md",
+      "dependsOn": [],
+      "writePaths": [
+        "impl-plans/active/p3-plugin-resend-thread.md",
+        "impl-plans/active/p3-plugin-web-webhooky.md",
+        "impl-plans/active/wave4-plans-messaging-web.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "impl-plans/active/p3-plugin-resend-thread.md exists, follows impl-plans/templates/plan-template.md, stays <= 1,000 lines (<= 8 module groups, <= 10 tasks), covers 100% of design sections 3.1-3.2 + W4-D21-06..07 + SocialTierPolicy.lean traceability, and contains zero Rust function bodies.",
+        "impl-plans/active/p3-plugin-web-webhooky.md exists, follows impl-plans/templates/plan-template.md, stays <= 1,000 lines (<= 8 module groups, <= 10 tasks), covers 100% of design sections 4.1-4.2 + W4-D21-08..09 + WebPublicIpGuard.lean/WebhookySecurity.lean traceability, and contains zero Rust function bodies.",
+        "Both plans pass D12/D20 hygiene, zero external Q&A references, zero emojis, and zero private emails.",
+        "Only declared writePaths are created or modified and wave4-plans-messaging-web.md Progress Log is updated."
+      ],
+      "verification": [
+        "wc -l impl-plans/active/p3-plugin-resend-thread.md impl-plans/active/p3-plugin-web-webhooky.md",
+        "! rg -n -i 'user-qa|qa-index|design-docs/qa|@tacogips\\.me' impl-plans/active/p3-plugin-resend-thread.md impl-plans/active/p3-plugin-web-webhooky.md",
+        "rg -n 'SocialTierPolicy|allows_retry|RefuseRedirects|--redact-issued|PageQuery|access_token' impl-plans/active/p3-plugin-resend-thread.md",
+        "rg -n 'WebPublicIpGuard|WebhookySecurity|compact-state|UnguardableDelegatedBackend|--fail-on-http-error|SignatureProfile|ReplayCacheSaturated|--no-replay-check|1008' impl-plans/active/p3-plugin-web-webhooky.md"
+      ]
+    },
+    {
+      "planId": "wave4-plans-storage-apple",
+      "planPath": "impl-plans/active/wave4-plans-storage-apple.md",
+      "dependsOn": [],
+      "writePaths": [
+        "impl-plans/active/p3-plugin-s3-anydoc.md",
+        "impl-plans/active/p3-apple-macos.md",
+        "impl-plans/active/wave4-plans-storage-apple.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "impl-plans/active/p3-plugin-s3-anydoc.md exists, follows impl-plans/templates/plan-template.md, stays <= 1,000 lines (<= 8 module groups, <= 10 tasks), covers 100% of design sections 5.1-5.2 + W4-D21-10..11 + S3AnydocPolicy.lean traceability, and contains zero Rust function bodies.",
+        "impl-plans/active/p3-apple-macos.md exists, follows impl-plans/templates/plan-template.md, stays <= 1,000 lines (<= 8 module groups, <= 10 tasks), covers 100% of design sections 6.1-6.2 + W4-D21-12 + ApplePlatformGate.lean traceability, and contains zero Rust function bodies.",
+        "Both plans pass D12/D16/D20 hygiene, zero external Q&A references, zero emojis, and zero private emails.",
+        "Only declared writePaths are created or modified and wave4-plans-storage-apple.md Progress Log is updated."
+      ],
+      "verification": [
+        "wc -l impl-plans/active/p3-plugin-s3-anydoc.md impl-plans/active/p3-apple-macos.md",
+        "! rg -n -i 'user-qa|qa-index|design-docs/qa|@tacogips\\.me|open_file_nofollow' impl-plans/active/p3-plugin-s3-anydoc.md impl-plans/active/p3-apple-macos.md",
+        "rg -n 'S3AnydocPolicy|InvalidPayloadPolicy|RecoverPendingCommits|Root::open|Root::read_file|O_NONBLOCK|FaultHooks|fileMarkdown|NOKO_ANYDOC_BIN' impl-plans/active/p3-plugin-s3-anydoc.md",
+        "rg -n 'ApplePlatformGate|PlatformUnavailable|WRITE_DISABLED_IN_READER|__phone-audio-player|AppleWriteRetry|NSMicrophoneUsageDescription|NOKO_TEST_LIVE_APPLE' impl-plans/active/p3-apple-macos.md"
+      ]
+    },
+    {
+      "planId": "wave4-lean-social-tier",
+      "planPath": "impl-plans/active/wave4-lean-social-tier.md",
+      "dependsOn": [],
+      "writePaths": [
+        "formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean",
+        "impl-plans/active/wave4-lean-social-tier.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean implements all Social/Messaging tier, spend, journal, and retry models and proves all 11 named theorems plus #guard checks.",
+        "Read-only standalone Lean check under -DwarningAsError=true exits 0 with zero warnings.",
+        "Zero sorry, zero admit (tactic or identifier), zero custom axiom, and zero implemented_by.",
+        "Only declared writePaths are created or modified and wave4-lean-social-tier.md Progress Log is updated."
+      ],
+      "verification": [
+        "tmp=$(mktemp -d) && trap 'rm -rf \"$tmp\"' EXIT && mkdir -p \"$tmp/NokoSpec/Common\" \"$tmp/NokoSpec/Protocol\" && lean -o \"$tmp/NokoSpec/Common/ListLemmas.olean\" formal/NokoSpec/Common/ListLemmas.lean && lean -o \"$tmp/NokoSpec/Common/WriteRetry.olean\" formal/NokoSpec/Common/WriteRetry.lean && LEAN_PATH=\"$tmp\" lean -o \"$tmp/NokoSpec/Protocol/GatewayKitTier.olean\" formal/NokoSpec/Protocol/GatewayKitTier.lean && LEAN_PATH=\"$tmp\" lean -DwarningAsError=true formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean",
+        "! grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b|implemented_by' formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean"
+      ]
+    },
+    {
+      "planId": "wave4-lean-web-guard",
+      "planPath": "impl-plans/active/wave4-lean-web-guard.md",
+      "dependsOn": [],
+      "writePaths": [
+        "formal/NokoSpec/Plugins/SocialWebApple/WebPublicIpGuard.lean",
+        "impl-plans/active/wave4-lean-web-guard.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Plugins/SocialWebApple/WebPublicIpGuard.lean implements all IPv4/IPv6/backend/redirect/header models and proves all 10 named theorems plus #guard checks.",
+        "Read-only standalone Lean check under -DwarningAsError=true exits 0 with zero warnings.",
+        "Zero sorry, zero admit (tactic or identifier), zero custom axiom, and zero implemented_by.",
+        "Only declared writePaths are created or modified and wave4-lean-web-guard.md Progress Log is updated."
+      ],
+      "verification": [
+        "tmp=$(mktemp -d) && trap 'rm -rf \"$tmp\"' EXIT && mkdir -p \"$tmp/NokoSpec/Common\" && lean -o \"$tmp/NokoSpec/Common/ListLemmas.olean\" formal/NokoSpec/Common/ListLemmas.lean && LEAN_PATH=\"$tmp\" lean -DwarningAsError=true formal/NokoSpec/Plugins/SocialWebApple/WebPublicIpGuard.lean",
+        "! grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b|implemented_by' formal/NokoSpec/Plugins/SocialWebApple/WebPublicIpGuard.lean"
+      ]
+    },
+    {
+      "planId": "wave4-lean-webhooky",
+      "planPath": "impl-plans/active/wave4-lean-webhooky.md",
+      "dependsOn": [],
+      "writePaths": [
+        "formal/NokoSpec/Plugins/SocialWebApple/WebhookySecurity.lean",
+        "impl-plans/active/wave4-lean-webhooky.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Plugins/SocialWebApple/WebhookySecurity.lean implements all framing, HMAC check-order, atomic replay store, relay ingestion, and stream lifecycle models and proves all 10 named theorems plus #guard checks.",
+        "Read-only standalone Lean check under -DwarningAsError=true exits 0 with zero warnings.",
+        "Zero sorry, zero admit (tactic or identifier), zero custom axiom, and zero implemented_by.",
+        "Only declared writePaths are created or modified and wave4-lean-webhooky.md Progress Log is updated."
+      ],
+      "verification": [
+        "tmp=$(mktemp -d) && trap 'rm -rf \"$tmp\"' EXIT && mkdir -p \"$tmp/NokoSpec/Common\" && lean -o \"$tmp/NokoSpec/Common/AssocMap.olean\" formal/NokoSpec/Common/AssocMap.lean && LEAN_PATH=\"$tmp\" lean -DwarningAsError=true formal/NokoSpec/Plugins/SocialWebApple/WebhookySecurity.lean",
+        "! grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b|implemented_by' formal/NokoSpec/Plugins/SocialWebApple/WebhookySecurity.lean"
+      ]
+    },
+    {
+      "planId": "wave4-lean-s3-anydoc-apple",
+      "planPath": "impl-plans/active/wave4-lean-s3-anydoc-apple.md",
+      "dependsOn": [],
+      "writePaths": [
+        "formal/NokoSpec/Plugins/SocialWebApple/S3AnydocPolicy.lean",
+        "formal/NokoSpec/Plugins/SocialWebApple/ApplePlatformGate.lean",
+        "impl-plans/active/wave4-lean-s3-anydoc-apple.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Plugins/SocialWebApple/S3AnydocPolicy.lean implements all S3 and Anydoc models and proves all 9 named theorems plus #guard checks.",
+        "formal/NokoSpec/Plugins/SocialWebApple/ApplePlatformGate.lean implements all D16/platform/role/retry models and proves all 7 named theorems plus #guard checks.",
+        "Both files pass read-only standalone Lean checks under -DwarningAsError=true with exit 0 and zero warnings, zero sorry, zero admit, zero custom axiom, and zero implemented_by.",
+        "Only declared writePaths are created or modified and wave4-lean-s3-anydoc-apple.md Progress Log is updated."
+      ],
+      "verification": [
+        "tmp=$(mktemp -d) && trap 'rm -rf \"$tmp\"' EXIT && mkdir -p \"$tmp/NokoSpec/Common\" \"$tmp/NokoSpec/Foundation\" && lean -o \"$tmp/NokoSpec/Common/ListLemmas.olean\" formal/NokoSpec/Common/ListLemmas.lean && lean -o \"$tmp/NokoSpec/Common/WriteRetry.olean\" formal/NokoSpec/Common/WriteRetry.lean && lean -o \"$tmp/NokoSpec/Foundation/Fsafe.olean\" formal/NokoSpec/Foundation/Fsafe.lean && LEAN_PATH=\"$tmp\" lean -DwarningAsError=true formal/NokoSpec/Plugins/SocialWebApple/S3AnydocPolicy.lean && LEAN_PATH=\"$tmp\" lean -DwarningAsError=true formal/NokoSpec/Plugins/SocialWebApple/ApplePlatformGate.lean",
+        "! grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b|implemented_by' formal/NokoSpec/Plugins/SocialWebApple/S3AnydocPolicy.lean formal/NokoSpec/Plugins/SocialWebApple/ApplePlatformGate.lean"
+      ]
+    },
+    {
+      "planId": "wave4-lean-wiring",
+      "planPath": "impl-plans/active/wave4-lean-wiring.md",
+      "dependsOn": [
+        "wave4-lean-social-tier",
+        "wave4-lean-web-guard",
+        "wave4-lean-webhooky",
+        "wave4-lean-s3-anydoc-apple"
+      ],
+      "writePaths": [
+        "formal/NokoSpec/Plugins/SocialWebApple.lean",
+        "formal/NokoSpec.lean",
+        "formal/.lake/build",
+        "impl-plans/active/wave4-lean-wiring.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "formal/.lake/build"
+      ],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Plugins/SocialWebApple.lean imports all 5 NokoSpec.Plugins.SocialWebApple.* modules.",
+        "formal/NokoSpec.lean preserves all 9 existing imports and imports NokoSpec.Plugins.SocialWebApple while formal/lakefile.toml remains unchanged.",
+        "formal/NokoSpec/Plugins.lean does not exist.",
+        "cd formal && lake build && ! grep -rnE '\\b(sorry|admit)\\b' NokoSpec NokoSpec.lean exits 0 under -DwarningAsError=true with zero custom axioms or implemented_by in formal/NokoSpec/Plugins/SocialWebApple/.",
+        "Only declared writePaths are created or modified and wave4-lean-wiring.md Progress Log is updated."
+      ],
+      "verification": [
+        "test ! -e formal/NokoSpec/Plugins.lean",
+        "rg -n '^defaultTargets|^moreLeanArgs|^import ' formal/lakefile.toml formal/NokoSpec.lean formal/NokoSpec/Plugins/SocialWebApple.lean",
+        "cd formal && lake build && ! grep -rnE '\\b(sorry|admit)\\b' NokoSpec NokoSpec.lean",
+        "! grep -rnE '^\\s*axiom\\b|implemented_by' formal/NokoSpec/Plugins/SocialWebApple"
+      ]
+    }
+  ]
+}
