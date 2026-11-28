@@ -1,18 +1,21 @@
 # P0 Foundation: Workspace Scaffold, buildinfo, clock, redact, and archtest Implementation Plan
 
 **Plan ID**: `p0-foundation-workspace`
-**Status**: Planning (Gated by Global D17 & D21 Prerequisite)
+**Status**: Ready (Owner-Authorized for `IMPL-00A` Phase 0 Part A; split into executable child plans `p0-01-workspace-buildinfo-clock`, `p0-02-noko-redact`, `p0-07-noko-archtest`)
 **Design Reference**: `design-docs/specs/architecture.md#2-repository-and-cargo-workspace-layout`, `#31-layer-0-foundation-crates`, `#38-layer-7-release-verification-and-conformance-tooling`, `#71-binding-global-d17--d21-production-start-gate`; `design-docs/specs/dependencies.md#1-dependency-selection-principles`; `design-docs/specs/decisions.md` (`D1`-`D21`)
 **Created**: 2026-11-28
 **Last Updated**: 2026-11-28
 
 ---
 
-## 1. Intent, Context, and Global D17 & D21 Gate
+## 1. Intent, Context, and Owner Authorization (`IMPL-00A`)
 
-This plan specifies the Phase 0 Cargo workspace root conversion and the lowest-level zero-upward-dependency Foundation crates (`noko-buildinfo`, `noko-clock`, `noko-redact`) plus the workspace architectural boundary verifier (`noko-archtest`).
+This umbrella plan specifies the Phase 0 Cargo workspace root conversion and the lowest-level zero-upward-dependency Foundation crates (`noko-buildinfo`, `noko-clock`, `noko-redact`) plus the workspace architectural boundary verifier (`noko-archtest`).
 
-**Global D17 & D21 Production Start Gate**: Per `design-docs/specs/decisions.md` (`D17`, `D21`) and `design-docs/specs/architecture.md` Section 7.1, **no Rust production source file or `Cargo.toml` edit in this plan may be executed during PLAN-WAVE-1**. Execution begins only after all cross-domain migration plans, implementation plans, and Lean 4 specifications across every `vemna`/`riela` domain pass adversarial review, `cd formal && lake build` (`-DwarningAsError=true`, zero `sorry`/`admit`), and the D21 100% traceability and cutover audit (`design-docs/specs/design-verification-cutover.md`).
+**Scoped Owner Authorization (`IMPL-00A`)**: All 8 planning and Lean 4 specification waves (858 theorems across `formal/NokoSpec/`) are merged on `main`, and the project owner has explicitly authorized executing Phase 0 Part A (`IMPL-00A`) immediately while `GATE-0` and `W8-REC-06` remain open and tracked separately (`design-docs/specs/architecture.md` §§7.1–7.2). To keep each worker focused on 1–2 crates with disjoint writes, execution is decomposed into child plans:
+- Wave 1: `impl-plans/completed/p0-01-workspace-buildinfo-clock.md` (root workspace, `VERSION`, `Cargo.lock`, transitional root package, `noko-buildinfo`, `noko-clock`, and pre-scaffolded manifests for Wave 2/3 crates)
+- Wave 2: `impl-plans/completed/p0-02-noko-redact.md` (`noko-redact`)
+- Wave 3: `impl-plans/completed/p0-07-noko-archtest.md` (`noko-archtest`)
 
 ### Scope
 
@@ -35,7 +38,7 @@ This plan specifies the Phase 0 Cargo workspace root conversion and the lowest-l
 - **Files**: `Cargo.toml`, `VERSION`
 - **Contract**:
   - `VERSION`: Single-line semantic version (initial `0.1.0`) consumed by `noko-buildinfo` build script and release scripts.
-  - `Cargo.toml`: Workspace `members` starting with `crates/foundation/*`, `crates/tooling/*` (and structured for subsequent phases: `crates/sdk/*`, `crates/ai-agents/*`, `crates/plugins/*`, `crates/core/*`, `crates/services/*` including `noko-plugin`, `crates/app/*`, `crates/desktop/*`, `bins/*`; zero legacy worker binary or coupled legacy tool crate directory per `D20`), `resolver = "2"`, `[workspace.package]` (`edition = "2024"`, `rust-version = "1.99"`, `license = "MIT"`), `[workspace.lints.rust]` (`unsafe_code = "forbid"`), `[workspace.lints.clippy]` (`all = "deny"`), and centralized `[workspace.dependencies]` pinning Phase 0 crates (`tokio`, `tokio-util`, `serde`, `serde_json`, `toml`, `thiserror`, `anyhow`, `tracing`, `chrono`, `chrono-tz`, `rustix`, `libc`, `rusqlite`, `reqwest`, `http`, `hyper`, `hyper-util`, `tower`, `url`, `boa_engine`, `regex`, `fancy-regex`, `uuid`, `proptest`, `tempfile`, `wiremock`, `cargo_metadata`).
+  - `Cargo.toml`: Workspace `members = ["crates/foundation/*", "crates/tooling/*"]`, `default-members` listing `"."` plus all active Phase 0 crates, `resolver = "2"`, `[workspace.package]` (`version = "0.1.0"`, `edition = "2024"`, `rust-version = "1.100"`, `license = "MIT"`), `[workspace.lints.rust]` (`unsafe_code = "forbid"`), `[workspace.lints.clippy]` (`all = "deny"`), preserved fast build profiles (`[profile.dev]` with `debug = "line-tables-only"`, `split-debuginfo = "unpacked"`; `[profile.dev.package."*"]` with `debug = 0`; `[profile.release]`), transitional root `[package]` (`name = "noko"`, `src/lib.rs`, `src/main.rs`, inheriting `[workspace.package]` and `[lints] workspace = true` until `bins/noko` lands in Phase 7), and centralized `[workspace.dependencies]` pinning exact Rust 1.100.0-compatible versions for Phase 0 Part A crates.
 - **Pitfalls**:
   - Never use `#[allow(unsafe_code)]` inside a crate that inherits `unsafe_code = "forbid"` (`rustc` fails with `E0453`).
   - Keep root `Cargo.lock` committed and reproducible under `--locked`.
@@ -87,10 +90,10 @@ This plan specifies the Phase 0 Cargo workspace root conversion and the lowest-l
   1. **Foundation acyclicity & zero upward deps**: Crates under `crates/foundation/*` depend on NO crate outside `crates/foundation/*`, and intra-foundation edges are strictly limited to `noko-kinko -> noko-procrun`, `noko-httpx -> noko-clock`, and `noko-retry -> noko-clock`.
   2. **Compile-time tier isolation**: For every tiered binary under `bins/noko-*`, assert via `cargo metadata` that lower-tier binaries have zero transitive dependency on higher-tier crates (extensible table populated as Phase 3 binaries land).
   3. **D20 plugin loose coupling**: Assert via `cargo metadata` that crates under `crates/plugins/*` NEVER depend on `crates/core/*`, `crates/services/*`, `crates/app/*`, or `crates/desktop/*` (only Layer 0 Foundation and Layer 1 SDK/kit crates), and `crates/services/*` (including `noko-plugin` and `noko-events`) NEVER depend at compile time on `crates/plugins/*`.
-  4. **Canonical `unsafe_code` lint boundary**: Every regular workspace crate inherits `unsafe_code = "forbid"`; ONLY the five canonical audited OS/FFI bridge crates (`noko-fsafe`, `noko-flock`, `noko-procrun`, `noko-plugin-apple` macOS-gated, `noko-desktop` macOS-gated) may set `[lints.rust] unsafe_code = "deny"`; zero crates may set `unsafe_code = "allow"` or `"warn"` or contain `#![allow(unsafe_code)]`.
-  5. **Environment isolation**: Zero `std::env::var`, `std::env::var_os`, `std::env::vars`, or `std::env::set_var` calls in library crates under `crates/` outside explicitly designated composition-root/env-adapter modules.
-  6. **D12 user-facing `"gateway"` ban**: Zero occurrences of `"gateway"` (case-insensitive) in user-facing CLI help strings, `noko-buildinfo` version strings, or Homebrew manifest descriptions (`packaging/homebrew/units.toml`).
-  7. **File length limit**: Every Rust source file under `crates/` and `bins/` stays strictly under 1000 lines.
+  4. **Canonical `unsafe_code` lint boundary**: Every regular workspace crate (including the transitional root package) inherits `unsafe_code = "forbid"`; ONLY the five canonical audited OS/FFI bridge crates (`noko-fsafe`, `noko-flock`, `noko-procrun`, `noko-plugin-apple` macOS-gated, `noko-desktop` macOS-gated) may set `[lints.rust] unsafe_code = "deny"` (or remain on `"forbid"` when safe wrappers suffice); zero crates may set `unsafe_code = "allow"` or `"warn"` or contain `#![allow(unsafe_code)]`.
+  5. **Environment isolation**: Zero `std::env::var`, `std::env::var_os`, `std::env::vars`, or `std::env::set_var` calls in runtime library source trees under `crates/**/src/**/*.rs` AND the retained transitional root runtime library (`src/lib.rs` and any root library modules under `src/`, excluding binary entrypoint `src/main.rs`), while excluding compile-time `build.rs` scripts (such as `noko-buildinfo/build.rs`), integration `tests/`, and explicitly designated composition-root/env-adapter modules.
+  6. **D12 user-facing `"gateway"` ban**: Zero occurrences of `"gateway"` (case-insensitive) in user-facing CLI help strings, `noko-buildinfo` version strings, or Homebrew manifest descriptions (`packaging/homebrew/units.toml`, when present).
+  7. **File length limit**: Every Rust source file under `crates/`, `bins/`, and the retained transitional root package (`src/lib.rs`, `src/main.rs`, and any modules under `src/`) stays strictly under 1000 lines.
 
 ---
 

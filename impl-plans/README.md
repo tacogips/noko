@@ -45,9 +45,9 @@ Large features are split into multiple related plans with cross-references.
 | [w1-lean-cron-routine.md](active/w1-lean-cron-routine.md) | Ready (Wave 1 Lean 4 Executable) | `design-docs/specs/design-lean-verification.md` (#4.5, #4.6) | 2026-11-28 |
 | [w1-lean-cliargs.md](active/w1-lean-cliargs.md) | Ready (Wave 1 Lean 4 Executable) | `design-docs/specs/design-lean-verification.md` (#4.7) | 2026-11-28 |
 | [w1-lean-foundation-hub.md](active/w1-lean-foundation-hub.md) | Ready (Wave 2 Lean 4 Executable) | `design-docs/specs/design-lean-verification.md` (#3, #4) | 2026-11-28 |
-| [p0-foundation-workspace.md](active/p0-foundation-workspace.md) | Planning (Gated by D17 & D21) | `design-docs/specs/architecture.md` (#2, #3.1, #3.8, #7.1) | 2026-11-28 |
-| [p0-foundation-fs-flock.md](active/p0-foundation-fs-flock.md) | Planning (Gated by D17 & D21) | `design-docs/specs/architecture.md` (#3.1), `design-lean-verification.md` (#4.1, #4.4) | 2026-11-28 |
-| [p0-foundation-http-retry.md](active/p0-foundation-http-retry.md) | Planning (Gated by D17 & D21) | `design-docs/specs/architecture.md` (#3.1, #5.2), `design-lean-verification.md` (#4.2, #4.3) | 2026-11-28 |
+| [p0-foundation-workspace.md](active/p0-foundation-workspace.md) | In Progress (IMPL-00A child plans completed; D17/GATE-0 and Linux parity pending) | `design-docs/specs/architecture.md` (#2, #3.1, #3.8, #7.1) | 2026-11-28 |
+| [p0-foundation-fs-flock.md](active/p0-foundation-fs-flock.md) | In Progress (IMPL-00A child plans completed; D17/GATE-0 and Linux parity pending) | `design-docs/specs/architecture.md` (#3.1), `design-lean-verification.md` (#4.1, #4.4) | 2026-11-28 |
+| [p0-foundation-http-retry.md](active/p0-foundation-http-retry.md) | In Progress (IMPL-00A child plans completed; D17/GATE-0 and Linux parity pending) | `design-docs/specs/architecture.md` (#3.1, #5.2), `design-lean-verification.md` (#4.2, #4.3) | 2026-11-28 |
 | [p0-foundation-sqlite-process.md](active/p0-foundation-sqlite-process.md) | Planning (Gated by D17 & D21) | `design-docs/specs/architecture.md` (#3.1), `dependencies.md` (#2) | 2026-11-28 |
 | [p0-foundation-cron-cliargs.md](active/p0-foundation-cron-cliargs.md) | Planning (Gated by D17 & D21) | `design-docs/specs/architecture.md` (#3.1), `design-lean-verification.md` (#4.5-#4.7) | 2026-11-28 |
 | [p0-release-supply-chain.md](active/p0-release-supply-chain.md) | Planning (Gated by D17 & D21) | `design-docs/specs/architecture.md` (#3.8, #6), `command.md` (#5), `dependencies.md` (#3) | 2026-11-28 |
@@ -106,6 +106,13 @@ Large features are split into multiple related plans with cross-references.
 | [wave8-lean-audit.md](completed/wave8-lean-audit.md) | 2026-11-28 | `design-docs/specs/design-verification-cutover.md` (§5.1, §6.1–§6.2) |
 | [wave8-schedule-master.md](completed/wave8-schedule-master.md) | 2026-11-28 | `design-docs/specs/design-verification-cutover.md` (§1, §2.2, §2.5, §2.7, §7–§8), `impl-plans/SCHEDULE.md` |
 | [wave8-lean-wiring.md](completed/wave8-lean-wiring.md) | 2026-11-28 | `design-docs/specs/design-gpui-desktop.md` (§6), `design-docs/specs/design-verification-cutover.md` (§6, §7 `GATE-0`, §8 `W8-REC-06`), `formal/NokoSpec.lean` |
+| [p0-01-workspace-buildinfo-clock.md](completed/p0-01-workspace-buildinfo-clock.md) | 2026-11-28 | `design-docs/specs/architecture.md` (§§1.2, 2, 3.1, 3.8, 7.1–7.2), `design-docs/specs/dependencies.md` (§§1–2), `design-docs/specs/decisions.md` (`D12`, `D14`, `D15`, `D19`) |
+| [p0-02-noko-redact.md](completed/p0-02-noko-redact.md) | 2026-11-28 | `design-docs/specs/architecture.md` (§§3.1, 5.2), `design-docs/specs/decisions.md` (`D1`–`D13`, `D19`) |
+| [p0-03-noko-fsafe.md](completed/p0-03-noko-fsafe.md) | 2026-11-28 | `design-docs/specs/architecture.md` (§§3.1, 5.2), `design-docs/specs/dependencies.md` (§§1, 2.2), `design-docs/specs/design-lean-verification.md` (§4.1), `formal/NokoSpec/Foundation/Fsafe.lean` |
+| [p0-04-noko-flock.md](completed/p0-04-noko-flock.md) | 2026-11-28 | `design-docs/specs/architecture.md` (§§3.1, 5.2), `design-docs/specs/dependencies.md` (§§1, 2.2), `design-docs/specs/design-lean-verification.md` (§4.4), `formal/NokoSpec/Foundation/Flock.lean` |
+| [p0-05-noko-httpx.md](completed/p0-05-noko-httpx.md) | 2026-11-28 | `design-docs/specs/architecture.md` (§§3.1, 5.2), `design-docs/specs/dependencies.md` (§2.3), `design-docs/specs/design-lean-verification.md` (§4.2), `formal/NokoSpec/Foundation/Httpx.lean`, `formal/NokoSpec/Common/WriteRetry.lean` |
+| [p0-06-noko-retry.md](completed/p0-06-noko-retry.md) | 2026-11-28 | `design-docs/specs/architecture.md` (§3.1), `design-docs/specs/design-lean-verification.md` (§4.3), `formal/NokoSpec/Foundation/Retry.lean` |
+| [p0-07-noko-archtest.md](completed/p0-07-noko-archtest.md) | 2026-11-28 | `design-docs/specs/architecture.md` (§§1.2, 2, 3.8), `design-docs/specs/dependencies.md` (§1), `design-docs/specs/decisions.md` (`D12`, `D19`, `D20`) |
 
 ## Phase Dependencies (for impl-exec-auto)
 

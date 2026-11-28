@@ -1,0 +1,35 @@
+[package]
+name = "noko-httpx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+noko-clock = { path = "../noko-clock" }
+bytes = { workspace = true }
+chrono = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1", "http2"] }
+hyper-util = { workspace = true, features = ["client", "client-legacy", "http1", "http2", "tokio"] }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "time", "io-util", "sync", "rt"] }
+tokio-rustls = { workspace = true }
+tokio-util = { workspace = true }
+tower = { workspace = true, features = ["util"] }
+url = { workspace = true }
+webpki-roots = { workspace = true }
+
+[dev-dependencies]
+hyper = { workspace = true, features = ["server", "http1", "http2"] }
+proptest = { workspace = true }
+rcgen = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock = { workspace = true }
