@@ -1,0 +1,259 @@
+{
+  "taskId": "plan-wave8-gpui-schedule-cutover",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "plan/wave8-gpui-schedule-cutover",
+  "baseBranch": "main",
+  "remote": "origin",
+  "originalHead": "119adbce5e20cf74ea0fa5523531598b686a13c4",
+  "designDocPaths": [
+    "design-docs/specs/design-gpui-desktop.md",
+    "design-docs/specs/design-verification-cutover.md",
+    "design-docs/specs/decisions.md"
+  ],
+  "evidenceRoot": "tmp/plan-wave8-gpui-schedule-cutover",
+  "reviewContext": {
+    "issueReference": "PLAN-WAVE-8",
+    "userProblem": "Finalize Wave 8 (final planning and Lean 4 formal specification wave for noko): deliver the Phase 8-10 Rust implementation plans (impl-plans/active/p8-*.md, p9-*.md, p10-*.md), the master execution schedule (impl-plans/SCHEDULE.md covering all 46 plans across Phases 0-10 gated by GATE-0), and complete sorry-free Lean 4.36.0 specifications under formal/NokoSpec/Desktop/GpuiStateMachine.lean and formal/NokoSpec/Audit/TraceabilityCompleteness.lean wired through formal/NokoSpec/Desktop.lean, formal/NokoSpec/Audit.lean, and formal/NokoSpec.lean.",
+    "requiredOutcomes": [
+      "design-docs/specs/design-gpui-desktop.md specifies the complete native GPUI desktop application (noko-app) replacing Wails/WebView/Tauri/AppKit per D14/D17/D18/D19/D20/D21.",
+      "design-docs/specs/design-verification-cutover.md specifies the 100% zero-omission traceability audit against riela and vemna, consolidated upstream defect remediation ledger (D21), Lean 4 JSONL oracle + Rust proptest/storediff differential harness + opt-in Aeneas 5-kernel boundary, and GATE-0 / cutover gates.",
+      "All 5 Phase 8-10 Rust implementation plans (p8-gpui-shell-navigation.md, p8-gpui-workflow-watchdog-views.md, p8-gpui-plugins-agents-packaging.md, p9-lean-oracle-differential-tests.md, p10-cutover-verification.md) and master impl-plans/SCHEDULE.md are complete, actionable, and under 1,000 lines each.",
+      "formal/NokoSpec/Desktop/GpuiStateMachine.lean (14 theorem families) and formal/NokoSpec/Audit/TraceabilityCompleteness.lean (12 theorems), wired via Desktop.lean, Audit.lean, and NokoSpec.lean, compile cleanly with cd formal && lake build (-DwarningAsError=true) with zero sorry, zero admit, zero prohibited attributes, and strict {propext, Classical.choice, Quot.sound} axioms."
+    ],
+    "nonGoals": [
+      "Writing Rust production code in src/ or crates/, or editing Cargo.toml or mise.toml.",
+      "Editing design-docs/specs/architecture.md, command.md, decisions.md, AGENTS.md, or CLAUDE.md.",
+      "Creating external Q&A files under design-docs/qa/* or qa-index.",
+      "Writing to read-only reference repositories /Users/taco/gits/tacogips/vemna or /Users/taco/gits/tacogips/riela.",
+      "Reintroducing Wails, Tauri, WKWebView, WebKitGTK, AppKit legacy windows (A9/A7), Kaiba/Monja touchpoints (A10/S10), Apple workflow plugins (D16), or user-facing gateway terminology (D12).",
+      "Pushing branches, switching branches, or merging branches."
+    ],
+    "constraints": [
+      "PLANNING + LEAN 4 SPECIFICATION PHASE ONLY: no src/ Rust production code or Cargo.toml edits.",
+      "Write strictly within declared per-plan writePaths inside targetScope.",
+      "Follow design-docs/specs/decisions.md (D1-D21), including D12, D14, D15, D16, D17, D18, D19, D20, and D21.",
+      "Wave 1 Lean 4 plans verify standalone with cd formal && lake env lean -DwarningAsError=true (no parallel lake build); Wave 2 wave8-lean-wiring runs full serial cd formal && lake build and strict Wave 8 Check A/B/C audit.",
+      "Every Wave 8 Lean 4 module must compile under Lean 4.36.0 with -DwarningAsError=true, zero sorry, zero admit (neither tactic nor function/constructor name), zero @[implemented_by]/@[extern]/unsafe/custom axiom/bv_decide, and strictly {propext, Classical.choice, Quot.sound} axioms.",
+      "Each Phase 8-10 impl-plans/active/p*.md plan and impl-plans/SCHEDULE.md stays under 1,000 lines with signatures, data shapes, invariants, pitfalls, test matrices, and verification commands (no full Rust function bodies).",
+      "Write everything in English with zero emojis, no tool attribution, no Co-Authored-By trailers, and no private email addresses."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "Native GPUI desktop architecture (crates/desktop/noko-desktop + crates/app/noko-app-core + bins/noko-app) with isolated Tokio RuntimeBridge (D14, D17, D19)",
+        "rationale": "Replaces Wails/WebView/Tauri/AppKit and base64 stdio bridges with direct in-process typed channels, 16 ms frame coalescing, ring-buffered viewers, and single-owner AppHostActor optimistic revision serialization."
+      },
+      {
+        "decision": "Retain optional loopback p8-app-host-web HTTP/GraphQL host in noko-app-core::host_web + noko-server while replacing Wails DesktopHandler() WebView transport",
+        "rationale": "Preserves browser CSRF/profile/409 security, machine-client API-key GraphQL (with 25s long-held subscriptions), synchronous AssistantConfiguration, and disjoint /api/v1 routes without embedding a WebView."
+      },
+      {
+        "decision": "Enforce C-P8-02 clean default-profile initialization with optional operator-requested D12/D14/D20-compliant starter templates",
+        "rationale": "Avoids unconditionally preinstalling legacy riela-app or gmail-gateway-* bootstrap packages while offering noko/* workflow IDs, NOKO_* env names, and zero gateway prose only on explicit operator onboarding request."
+      },
+      {
+        "decision": "Strict single-component ProfileName contract with parse_strict CRUD enforcement and owner-ready-scoped activation policy with deferred pending_launch_route",
+        "rationale": "Prevents path traversal or silent fallback to default on profile CRUD, and ensures pre-ownership/shutdown window actions never bypass owner lock or open windows prematurely."
+      },
+      {
+        "decision": "Runner-authoritative policy-bound D18 manual watchdog controls with zero cap override and full DirectServer passkey device exchange lifecycle",
+        "rationale": "Aligns GPUI manual nudge and handover-restart buttons strictly with NodeStallWatchdog.lean arbitration and shared caps, and guarantees zeroized in-memory device_secret with generation/origin guards against stale poll token installation."
+      },
+      {
+        "decision": "Two-tier Lean 4 <-> Rust JSONL oracle + proptest/storediff differential harness, opt-in Aeneas 5-kernel boundary, and independent requiredIds/requiredDefectIds extraction in noko-audit",
+        "rationale": "Keeps standard cargo nextest runnable without Lean/Swift/Go, prevents summary-derived blind spots in completeness audits via 5 mandatory negative regression tests, and preserves the strict 3-axiom allowlist with W8-REC-06 tracked as an explicit GATE-0 owner-scope prerequisite."
+      },
+      {
+        "decision": "Two-wave fanout with 5 disjoint Wave 1 plans and 2 Wave 2 plans (wave8-schedule-master and serial wave8-lean-wiring with formal/.lake/build artifactRoot)",
+        "rationale": "All 19 writePaths are strictly pairwise disjoint with empty sharedPaths; Wave 1 Lean plans typecheck read-only against prebuilt .oleans before Wave 2 wires Desktop.lean/Audit.lean/NokoSpec.lean and runs serial lake build."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Wave 1 Lean 4 modules verify standalone via lake env lean -DwarningAsError=true against prebuilt NokoSpec.Core.NodeStallWatchdog and Std without running parallel lake build, deferring serial lake build to Wave 2 wave8-lean-wiring.",
+      "impl-plans/SCHEDULE.md accurately references the 9 Phase 5-7 plans on sibling planning branches plan/wave6-work-pkg-registry and plan/wave7-server-cli-bots-ask as awaiting merge at GATE-0 rather than fabricating local copies.",
+      "Full-tree GATE-0 strict Check A axiom pass remains contingent on owner-scope disposition of preexisting Wave 4 W8-REC-06 (3 WebPublicIpGuard bv_decide theorems), while Wave 8's own NokoSpec.Desktop and NokoSpec.Audit modules strictly pass under {propext, Classical.choice, Quot.sound}."
+    ],
+    "supportedEdgeCases": [
+      "ProfileName strict rejection of empty string, '.', '..', '../prod', 'a/b', 'a\\\\b', NUL, and leading/trailing punctuation while allowing 'team.a' and forbidding silent 'default' fallback in CRUD.",
+      "Pre-ownership and shutdown window open/hide deferral or no-op enforcement, MenuController deferred rebuild while open and 3-row warning cap + overflow_count, and fit_window strict monitor work-area containment and idempotence.",
+      "Manual watchdog nudge rejection at max_nudges == 0, exhausted cap, StallStrategy::Rerun, unbound session, stale execution_id, cancelled run, or expired deadline, plus zero cap override on manual handover restart.",
+      "DirectServer passkey device exchange cancellation, unmount, quit, or target switch zeroizing device_secret and blocking stale poll completions.",
+      "D16 rejection of Apple standalone tools as workflow plugins, D20 pinned executable immutability, Unlink preserving source directory (delete_source_dir = false), and Update disabled for Linked plugins.",
+      "noko-audit negative regressions failing on deleted cli:voice devices, deleted hostweb:machine-apikey-graphql, duplicated TraceRow.id, deleted P2 defect, or deleted W2-D21-08 defect."
+    ],
+    "outOfScopeEdgeCases": [
+      "Rust crate compilation, Cargo.toml workspace edits, and runtime execution of Phase 8-10 code (deferred until after GATE-0 closes).",
+      "Modifying preexisting Wave 4 WebPublicIpGuard.lean (W8-REC-06) or merging sibling planning branches plan/wave6-work-pkg-registry and plan/wave7-server-cli-bots-ask."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/design-gpui-desktop.md",
+      "design-docs/specs/design-verification-cutover.md",
+      "design-docs/specs/decisions.md",
+      "design-docs/specs/command.md",
+      "design-docs/specs/design-lean-verification.md",
+      "formal/NokoSpec.lean",
+      "formal/lakefile.toml",
+      "formal/NokoSpec/Core/NodeStallWatchdog.lean",
+      "formal/NokoSpec/Common/ListLemmas.lean"
+    ]
+  },
+  "plans": [
+    {
+      "planId": "wave8-p8-plans-shell-watchdog",
+      "planPath": "impl-plans/active/wave8-p8-plans-shell-watchdog.md",
+      "dependsOn": [],
+      "writePaths": [
+        "impl-plans/active/p8-gpui-shell-navigation.md",
+        "impl-plans/active/p8-gpui-workflow-watchdog-views.md",
+        "impl-plans/active/wave8-p8-plans-shell-watchdog.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "impl-plans/active/p8-gpui-shell-navigation.md authored (< 1,000 lines) covering GPUI shell, Tokio RuntimeBridge, two-phase owner startup/shutdown, ProfileName strict contract, retained host_web + p8-app-instance-importer enforcing C-P8-02 (clean default-profile init + optional operator-requested D12/D14/D20 starter templates with noko/* IDs, NOKO_* env names, zero gateway prose), MenuController, fit_window, qualified DesktopRoute, orthogonal DesktopConnectionMode vs ActiveRemoteFilter, test matrix, and Lean traceability.",
+        "impl-plans/active/p8-gpui-workflow-watchdog-views.md authored (< 1,000 lines) covering Workflows/WorkflowStudio, OpsDeck/Sessions, policy-bound runner-authoritative D18 Watchdog panel, Tasks/Routines/Events/Instances views, test matrix, and Lean traceability.",
+        "Verification commands pass with exit status 0 and Progress Log in impl-plans/active/wave8-p8-plans-shell-watchdog.md updated."
+      ],
+      "verification": [
+        "test -s impl-plans/active/p8-gpui-shell-navigation.md && test -s impl-plans/active/p8-gpui-workflow-watchdog-views.md && test \"$(wc -l < impl-plans/active/p8-gpui-shell-navigation.md)\" -lt 1000 && test \"$(wc -l < impl-plans/active/p8-gpui-workflow-watchdog-views.md)\" -lt 1000",
+        "rg -n 'ProfileName|parse_strict|host_web|C-P8-02|DesktopConnectionMode|ActiveRemoteFilter|fit_window|MenuController|pending_launch_route|GpuiStateMachine\\.lean' impl-plans/active/p8-gpui-shell-navigation.md",
+        "rg -n 'decide_manual_nudge|decide_manual_handover_restart|nudgeEligible|max_nudges|handover_restarts|WorkflowStudio|WatchdogMonitor|NodeStallWatchdog\\.lean|GpuiStateMachine\\.lean' impl-plans/active/p8-gpui-workflow-watchdog-views.md"
+      ]
+    },
+    {
+      "planId": "wave8-p8-plans-plugins-packaging",
+      "planPath": "impl-plans/active/wave8-p8-plans-plugins-packaging.md",
+      "dependsOn": [],
+      "writePaths": [
+        "impl-plans/active/p8-gpui-plugins-agents-packaging.md",
+        "impl-plans/active/wave8-p8-plans-plugins-packaging.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "impl-plans/active/p8-gpui-plugins-agents-packaging.md authored (< 1,000 lines) covering D20 Plugins Manager (D16 Apple exclusion, delete_source_dir=false Unlink, pinned executable), Bots 5-lane board, Ask Noko drawer & 5 confirmed action cards, Models/Remotes/Settings, full DirectServer Passkey Device Exchange (PendingDeviceLogin), macOS Noko.app + noko-app cask + Linux desktop packaging, test matrix, and Lean traceability.",
+        "Verification commands pass with exit status 0 and Progress Log in impl-plans/active/wave8-p8-plans-plugins-packaging.md updated."
+      ],
+      "verification": [
+        "test -s impl-plans/active/p8-gpui-plugins-agents-packaging.md && test \"$(wc -l < impl-plans/active/p8-gpui-plugins-agents-packaging.md)\" -lt 1000",
+        "rg -n 'noko-plugin\\.toml|delete_source_dir|D16|PendingDeviceLogin|deviceSecret|device/cancel|Confirm this code|Noko\\.app|noko-app|NOKO_PACKAGING_DRY_RUN|GpuiStateMachine\\.lean' impl-plans/active/p8-gpui-plugins-agents-packaging.md"
+      ]
+    },
+    {
+      "planId": "wave8-p9-p10-plans-oracle-cutover",
+      "planPath": "impl-plans/active/wave8-p9-p10-plans-oracle-cutover.md",
+      "dependsOn": [],
+      "writePaths": [
+        "impl-plans/active/p9-lean-oracle-differential-tests.md",
+        "impl-plans/active/p10-cutover-verification.md",
+        "impl-plans/active/wave8-p9-p10-plans-oracle-cutover.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "impl-plans/active/p9-lean-oracle-differential-tests.md authored (< 1,000 lines) covering JSONL oracle (noko-oracle), formal/Audit.lean + NokoSpec.AuditFixture, noko-formal-harness (proptest + storediff + staleness manifest), opt-in Aeneas 5-kernel boundary, zero-Swift interop fixtures, and test matrix.",
+        "impl-plans/active/p10-cutover-verification.md authored (< 1,000 lines) covering noko-audit, independent required_ids/required_defect_ids derivation, all 5 negative regression tests, surface/D12/D16/D20/release gates (W3-AMEND-01), px-docs gate, cross-platform/security/live verification, and TraceabilityCompleteness.lean traceability.",
+        "Verification commands pass with exit status 0 and Progress Log in impl-plans/active/wave8-p9-p10-plans-oracle-cutover.md updated."
+      ],
+      "verification": [
+        "test -s impl-plans/active/p9-lean-oracle-differential-tests.md && test -s impl-plans/active/p10-cutover-verification.md && test \"$(wc -l < impl-plans/active/p9-lean-oracle-differential-tests.md)\" -lt 1000 && test \"$(wc -l < impl-plans/active/p10-cutover-verification.md)\" -lt 1000",
+        "rg -n 'noko-oracle|formal/Audit\\.lean|Lean\\.ConstantInfo\\.isUnsafe|NokoSpec\\.AuditFixture|storediff|NOKO_FORMAL_ORACLE|formal:aeneas|p9-conformance-riela-interop' impl-plans/active/p9-lean-oracle-differential-tests.md",
+        "rg -n 'noko-audit|required_ids|required_defect_ids|hostweb:machine-apikey-graphql|W2-D21-08|cli:voice devices|px-docs|W3-AMEND-01|TraceabilityCompleteness\\.lean' impl-plans/active/p10-cutover-verification.md"
+      ]
+    },
+    {
+      "planId": "wave8-lean-gpui",
+      "planPath": "impl-plans/active/wave8-lean-gpui.md",
+      "dependsOn": [],
+      "writePaths": [
+        "formal/NokoSpec/Desktop/GpuiStateMachine.lean",
+        "impl-plans/active/wave8-lean-gpui.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Desktop/GpuiStateMachine.lean authored under namespace NokoSpec.Desktop.GpuiStateMachine importing NokoSpec.Core.NodeStallWatchdog with all 8 domain model sections and all 14 mandatory theorem families proved cleanly.",
+        "Standalone cd formal && lake env lean -DwarningAsError=true NokoSpec/Desktop/GpuiStateMachine.lean passes with zero warnings, zero sorry/admit, and zero prohibited attributes/axioms/bv_decide.",
+        "Progress Log in impl-plans/active/wave8-lean-gpui.md updated."
+      ],
+      "verification": [
+        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Desktop/GpuiStateMachine.lean",
+        "cd formal && if grep -rnE '\\b(sorry|admit)\\b' NokoSpec/Desktop/GpuiStateMachine.lean; then exit 1; else rc=$?; test \"$rc\" -eq 1; fi",
+        "cd formal && if rg -n '@\\[.*(implemented_by|extern).*\\]|^\\s*(private\\s+)?axiom\\b|^\\s*unsafe\\b|\\bbv_decide\\b' NokoSpec/Desktop/GpuiStateMachine.lean; then exit 1; else rc=$?; test \"$rc\" -eq 1; fi"
+      ]
+    },
+    {
+      "planId": "wave8-lean-audit",
+      "planPath": "impl-plans/active/wave8-lean-audit.md",
+      "dependsOn": [],
+      "writePaths": [
+        "formal/NokoSpec/Audit/TraceabilityCompleteness.lean",
+        "impl-plans/active/wave8-lean-audit.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Audit/TraceabilityCompleteness.lean authored under namespace NokoSpec.Audit.TraceabilityCompleteness with all domain types, decision predicates, and all 12 mandatory theorems proved cleanly.",
+        "Standalone cd formal && lake env lean -DwarningAsError=true NokoSpec/Audit/TraceabilityCompleteness.lean passes with zero warnings, zero sorry/admit, and zero prohibited attributes/axioms/bv_decide.",
+        "Progress Log in impl-plans/active/wave8-lean-audit.md updated."
+      ],
+      "verification": [
+        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Audit/TraceabilityCompleteness.lean",
+        "cd formal && if grep -rnE '\\b(sorry|admit)\\b' NokoSpec/Audit/TraceabilityCompleteness.lean; then exit 1; else rc=$?; test \"$rc\" -eq 1; fi",
+        "cd formal && if rg -n '@\\[.*(implemented_by|extern).*\\]|^\\s*(private\\s+)?axiom\\b|^\\s*unsafe\\b|\\bbv_decide\\b' NokoSpec/Audit/TraceabilityCompleteness.lean; then exit 1; else rc=$?; test \"$rc\" -eq 1; fi"
+      ]
+    },
+    {
+      "planId": "wave8-schedule-master",
+      "planPath": "impl-plans/active/wave8-schedule-master.md",
+      "dependsOn": [
+        "wave8-p8-plans-shell-watchdog",
+        "wave8-p8-plans-plugins-packaging",
+        "wave8-p9-p10-plans-oracle-cutover"
+      ],
+      "writePaths": [
+        "impl-plans/SCHEDULE.md",
+        "impl-plans/active/wave8-schedule-master.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "impl-plans/SCHEDULE.md authored (< 1,000 lines, target < 450 lines) referencing all 46 Rust implementation plans (37 local verified on disk + 9 sibling-branch plans on plan/wave6-work-pkg-registry and plan/wave7-server-cli-bots-ask), 52 Lean 4 modules, GATE-0 (with W8-REC-01 and W8-REC-06), IMPL-00..IMPL-10, and Mermaid critical-path DAG.",
+        "Verification commands pass with exit status 0 and Progress Log in impl-plans/active/wave8-schedule-master.md updated."
+      ],
+      "verification": [
+        "test -s impl-plans/SCHEDULE.md && test \"$(wc -l < impl-plans/SCHEDULE.md)\" -lt 1000",
+        "for p in p0-foundation-workspace.md p0-foundation-fs-flock.md p0-foundation-http-retry.md p0-foundation-sqlite-process.md p0-foundation-cron-cliargs.md p0-release-supply-chain.md p1-acp-protocol.md p1-gatewaykit-graphql.md p1-oauth-googleauth.md p2-aiagents-core-drivers.md p2-aiagents-codex-antigravity.md p2-aiagents-agent-cli-embed.md p3-plugin-gmail.md p3-plugin-ganalytics-gdocs-gcal.md p3-plugin-gmarketing-gservice.md p3-plugin-ocr-youtube.md p3-plugin-notion-wrike.md p3-plugin-x-instagram.md p3-plugin-meta-tiktok.md p3-plugin-resend-thread.md p3-plugin-web-webhooky.md p3-plugin-s3-anydoc.md p3-apple-macos.md p4-workflow-model-validate.md p4-memory-history.md p4-session-store.md p4-loop-convergence.md p4-runner-core.md p4-node-stall-recovery.md p4-runner-nested-fanout.md p4-distributed-controller-worker.md p4-specialist-surface-observe.md p8-gpui-shell-navigation.md p8-gpui-workflow-watchdog-views.md p8-gpui-plugins-agents-packaging.md p9-lean-oracle-differential-tests.md p10-cutover-verification.md; do test -s \"impl-plans/active/$p\" && rg -Fq \"$p\" impl-plans/SCHEDULE.md || exit 1; done",
+        "for sp in p5-work-runtime.md p5-dirtxn-retention.md p5-pkg-registry.md p6-server-http-graphql.md p6-sandbox-publicweb.md p6-plugin-host-catalog.md p7-cli-noko-root.md p7-bots-pairing.md p7-ask-routing.md; do rg -Fq \"$sp\" impl-plans/SCHEDULE.md || exit 1; done && rg -n 'GATE-0|W8-REC-01|W8-REC-06|IMPL-00|IMPL-10|plan/wave6-work-pkg-registry|plan/wave7-server-cli-bots-ask' impl-plans/SCHEDULE.md"
+      ]
+    },
+    {
+      "planId": "wave8-lean-wiring",
+      "planPath": "impl-plans/active/wave8-lean-wiring.md",
+      "dependsOn": [
+        "wave8-lean-gpui",
+        "wave8-lean-audit"
+      ],
+      "writePaths": [
+        "formal/NokoSpec/Desktop.lean",
+        "formal/NokoSpec/Audit.lean",
+        "formal/NokoSpec.lean",
+        "formal/.lake/build",
+        "impl-plans/active/wave8-lean-wiring.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "formal/.lake/build"
+      ],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Desktop.lean and formal/NokoSpec/Audit.lean created with exact module imports, and formal/NokoSpec.lean updated preserving all 12 existing imports verbatim while appending import NokoSpec.Desktop and import NokoSpec.Audit.",
+        "Serial cd formal && lake build (-DwarningAsError=true), fail-fast Check C scans (sorry, non-Routine admit, prohibited attributes), and strict Wave 8 Check A/B audit over NokoSpec.Desktop.* and NokoSpec.Audit.* pass with exit status 0 and 0 violations under {propext, Classical.choice, Quot.sound}.",
+        "Progress Log in impl-plans/active/wave8-lean-wiring.md updated."
+      ],
+      "verification": [
+        "rg -qx 'import NokoSpec\\.Desktop\\.GpuiStateMachine' formal/NokoSpec/Desktop.lean && rg -qx 'import NokoSpec\\.Audit\\.TraceabilityCompleteness' formal/NokoSpec/Audit.lean && rg -qx 'import NokoSpec\\.Desktop' formal/NokoSpec.lean && rg -qx 'import NokoSpec\\.Audit' formal/NokoSpec.lean",
+        "cd formal && lake build && (if grep -rnE '\\bsorry\\b' NokoSpec NokoSpec.lean; then exit 1; else rc=$?; test \"$rc\" -eq 1; fi) && (if rg -n --glob '!Routine.lean' '\\badmit\\b' NokoSpec NokoSpec.lean; then exit 1; else rc=$?; test \"$rc\" -eq 1; fi) && (if rg -n '@\\[.*(implemented_by|extern).*\\]|^\\s*(private\\s+)?axiom\\b|^\\s*unsafe\\b' NokoSpec NokoSpec.lean; then exit 1; else rc=$?; test \"$rc\" -eq 1; fi)",
+        "cd formal && lake env lean --stdin <<'EOF'\nimport Lean\nimport NokoSpec\n\nopen Lean in\n#eval show MetaM Unit from do\n  let env ← getEnv\n  let allowed : List Name := [`propext, `Classical.choice, `Quot.sound]\n  let mut checked : Nat := 0\n  let mut bad : Array String := #[]\n  for (name, cinfo) in env.constants.map₁.toList ++ env.constants.map₂.toList do\n    let s := name.toString\n    if (s.startsWith \"NokoSpec.Desktop.\" || s.startsWith \"NokoSpec.Audit.\") && !name.isInternal && !name.isInternalDetail then\n      if !s.endsWith \".ctorIdx\" && !s.endsWith \".ctorIdx._impl\" then\n        checked := checked + 1\n        if cinfo.isUnsafe then bad := bad.push s!\"unsafe: {name}\"\n        if isExtern env name then bad := bad.push s!\"extern: {name}\"\n        if let some impl := Compiler.getImplementedBy? env name then\n          bad := bad.push s!\"implemented_by: {name} -> {impl}\"\n        match cinfo with\n        | .axiomInfo _ => bad := bad.push s!\"custom_axiom: {name}\"\n        | .thmInfo _ =>\n          let axs ← collectAxioms name\n          for ax in axs do\n            if !allowed.contains ax then\n              bad := bad.push s!\"disallowed_axiom: {name} uses {ax}\"\n        | _ => pure ()\n  if checked == 0 then throwError \"no Wave 8 declarations found\"\n  if bad.isEmpty then IO.println s!\"WAVE-8 STRICT AUDIT PASS: checked {checked} Desktop/Audit decls, 0 violations\"\n  else throwError (String.intercalate \"\\n\" bad.toList)\nEOF"
+      ]
+    }
+  ]
+}

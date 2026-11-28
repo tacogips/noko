@@ -15,6 +15,7 @@ Implementation plans bridge design documents (what to build) and actual code (ho
 ```
 impl-plans/
 ├── README.md              # This file
+├── SCHEDULE.md            # Master Rust implementation schedule (GATE-0 + IMPL-00..IMPL-10)
 ├── active/                # Currently active implementation plans
 │   └── <feature>.md       # One file per feature being implemented
 ├── completed/             # Completed implementation plans (archive)
@@ -67,6 +68,11 @@ Large features are split into multiple related plans with cross-references.
 | [p5-work-runtime.md](active/p5-work-runtime.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-work-pkg-registry.md` (#2, #7.1) | 2026-11-28 |
 | [p5-dirtxn-retention.md](active/p5-dirtxn-retention.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-work-pkg-registry.md` (#3, #4, #7.2, #7.3) | 2026-11-28 |
 | [p5-pkg-registry.md](active/p5-pkg-registry.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-work-pkg-registry.md` (#5, #6, #7.4) | 2026-11-28 |
+| [p8-gpui-shell-navigation.md](active/p8-gpui-shell-navigation.md) | Ready (Gated by GATE-0) | `design-docs/specs/design-gpui-desktop.md` (§2–§4.1, §6–§8), `design-docs/specs/design-verification-cutover.md` (§2.2.2, §2.6) | 2026-11-28 |
+| [p8-gpui-workflow-watchdog-views.md](active/p8-gpui-workflow-watchdog-views.md) | Ready (Gated by GATE-0) | `design-docs/specs/design-gpui-desktop.md` (§4.2–§4.3, §4.6, §6–§8), `design-docs/specs/decisions.md` (D18) | 2026-11-28 |
+| [p8-gpui-plugins-agents-packaging.md](active/p8-gpui-plugins-agents-packaging.md) | Ready (Gated by GATE-0) | `design-docs/specs/design-gpui-desktop.md` (§4.4–§4.5, §4.7–§4.8, §5–§8), `design-docs/specs/decisions.md` (D12, D14, D16, D20) | 2026-11-28 |
+| [p9-lean-oracle-differential-tests.md](active/p9-lean-oracle-differential-tests.md) | Ready (Gated by GATE-0) | `design-docs/specs/design-verification-cutover.md` (§4, §7), `design-docs/specs/design-lean-verification.md` | 2026-11-28 |
+| [p10-cutover-verification.md](active/p10-cutover-verification.md) | Ready (Gated by GATE-0) | `design-docs/specs/design-verification-cutover.md` (§3–§7), `design-docs/specs/decisions.md` (D12, D14–D21) | 2026-11-28 |
 
 ## Completed Plans
 
@@ -93,6 +99,13 @@ Large features are split into multiple related plans with cross-references.
 | [w6-lean-retention-policy.md](completed/w6-lean-retention-policy.md) | 2026-11-28 | `design-docs/specs/design-work-pkg-registry.md` (#4, #7.3) |
 | [w6-lean-pkg-registry-resolve.md](completed/w6-lean-pkg-registry-resolve.md) | 2026-11-28 | `design-docs/specs/design-work-pkg-registry.md` (#5.2, #6.4, #7.4) |
 | [w6-lean-runtime-hub.md](completed/w6-lean-runtime-hub.md) | 2026-11-28 | `design-docs/specs/design-work-pkg-registry.md` (#7, #7.5) |
+| [wave8-p8-plans-shell-watchdog.md](completed/wave8-p8-plans-shell-watchdog.md) | 2026-11-28 | `design-docs/specs/design-gpui-desktop.md` (§1–§4.6, §6–§8), `design-docs/specs/design-verification-cutover.md` (§2.2.2, §2.6) |
+| [wave8-p8-plans-plugins-packaging.md](completed/wave8-p8-plans-plugins-packaging.md) | 2026-11-28 | `design-docs/specs/design-gpui-desktop.md` (§4.4–§4.5, §4.7–§4.8, §5–§8), `design-docs/specs/design-verification-cutover.md` (§2.2.2, §2.5–§2.6) |
+| [wave8-p9-p10-plans-oracle-cutover.md](completed/wave8-p9-p10-plans-oracle-cutover.md) | 2026-11-28 | `design-docs/specs/design-verification-cutover.md` (§1–§8), `design-docs/specs/design-lean-verification.md` |
+| [wave8-lean-gpui.md](completed/wave8-lean-gpui.md) | 2026-11-28 | `design-docs/specs/design-gpui-desktop.md` (§3, §4.1, §4.3, §4.7–§4.8, §6.1–§6.2) |
+| [wave8-lean-audit.md](completed/wave8-lean-audit.md) | 2026-11-28 | `design-docs/specs/design-verification-cutover.md` (§5.1, §6.1–§6.2) |
+| [wave8-schedule-master.md](completed/wave8-schedule-master.md) | 2026-11-28 | `design-docs/specs/design-verification-cutover.md` (§1, §2.2, §2.5, §2.7, §7–§8), `impl-plans/SCHEDULE.md` |
+| [wave8-lean-wiring.md](completed/wave8-lean-wiring.md) | 2026-11-28 | `design-docs/specs/design-gpui-desktop.md` (§6), `design-docs/specs/design-verification-cutover.md` (§6, §7 `GATE-0`, §8 `W8-REC-06`), `formal/NokoSpec.lean` |
 
 ## Phase Dependencies (for impl-exec-auto)
 

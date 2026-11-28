@@ -12,3 +12,5 @@ import NokoSpec.Plugins.SocialWebApple
 import NokoSpec.Core
 import NokoSpec.Runtime
 import NokoSpec.Services
+import NokoSpec.Desktop
+import NokoSpec.Audit
