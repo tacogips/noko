@@ -29,6 +29,11 @@ Apply these standards when:
 - **How to split**: Prefer clear module boundaries around features, adapters, domain logic, test fixtures, or cohesive helpers. Keep public APIs stable with `mod` organization and `pub use` facades when callers already import from an established path.
 - **Agents**: When editing or reviewing code, if a touched file is **1000+ lines**, treat splitting as **in scope** for the task unless the user explicitly excludes it.
 
+## Worktree & Build Cache Hygiene
+
+- **Shared build caches**: When using `git worktree` for parallel tasks or branches, share `SCCACHE_DIR` and `CARGO_HOME` from the main repository cache so third-party crates are reused via `sccache` instead of rebuilt per worktree.
+- **Mandatory post-merge cleanup**: Immediately after merging a worktree branch into the target branch, delete the worktree's `target/` directory and remove the worktree (`rm -rf <worktree>/target && git worktree remove <worktree> && rm -rf <worktree>`). Never leave stale worktrees or per-worktree `target/` directories on disk.
+
 ## Quick Reference
 
 ### Must-Use Patterns
