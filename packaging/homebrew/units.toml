@@ -1,0 +1,309 @@
+# Wave 1 release catalog. Each unit is one archive.
+
+[[units]]
+name = "noko"
+kind = "formula"
+standalone_only = true
+binaries = ["noko"]
+formulas = ["noko"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Workflow orchestration and plugin runtime CLI"
+libexec = []
+tier_forbids = {}
+
+[[units]]
+name = "noko-app"
+kind = "cask"
+standalone_only = true
+binaries = ["noko-app"]
+formulas = []
+targets = ["darwin-arm64"]
+version_command = "--version"
+description = "Native GPUI desktop application for noko"
+libexec = []
+tier_forbids = {}
+
+[[units]]
+name = "noko-ai-agents"
+kind = "formula"
+standalone_only = true
+binaries = ["noko-ai-agents"]
+formulas = ["noko-ai-agents"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Multi-vendor AI agent CLI and ACP host"
+libexec = []
+tier_forbids = {}
+
+[[units]]
+name = "noko-x"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/x"
+binaries = ["noko-x-reader", "noko-x-writer"]
+formulas = ["noko-x-reader", "noko-x-writer"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "version"
+description = "Tier-isolated X read and write CLI and plugin tools"
+libexec = []
+tier_forbids = { "noko-x-reader" = ["noko-plugin-x-write"], "noko-x-writer" = ["noko-plugin-x-read"] }
+
+[[units]]
+name = "noko-gmail"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/gmail"
+binaries = ["noko-gmail-reader", "noko-gmail-sender", "noko-gmail-draft", "noko-gmail-threads", "noko-gmail-message-box"]
+formulas = ["noko-gmail-reader", "noko-gmail-sender", "noko-gmail-draft", "noko-gmail-threads", "noko-gmail-message-box"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Tier-isolated Gmail CLI and plugin tools"
+libexec = []
+tier_forbids = { "noko-gmail-reader" = ["noko-plugin-gmail-outbound", "noko-plugin-gmail-draft", "noko-plugin-gmail-send", "noko-plugin-gmail-mailbox", "noko-plugin-gmail-ingest"], "noko-gmail-draft" = ["noko-plugin-gmail-send", "noko-plugin-gmail-mailbox", "noko-plugin-gmail-ingest"], "noko-gmail-sender" = ["noko-plugin-gmail-mailbox", "noko-plugin-gmail-ingest"], "noko-gmail-threads" = ["noko-plugin-gmail-outbound", "noko-plugin-gmail-draft", "noko-plugin-gmail-send", "noko-plugin-gmail-ingest"], "noko-gmail-message-box" = ["noko-plugin-gmail-outbound", "noko-plugin-gmail-draft", "noko-plugin-gmail-send", "noko-plugin-gmail-mailbox"] }
+
+[[units]]
+name = "noko-google-service"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/google-service"
+binaries = ["noko-google-service-reader", "noko-google-service-writer", "noko-google-service-admin", "noko-google-service-deleter", "noko-google-service-auth"]
+formulas = ["noko-google-service-reader", "noko-google-service-writer", "noko-google-service-admin", "noko-google-service-deleter", "noko-google-service-auth"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Tier-isolated Google Cloud and Workspace CLI and plugin tools"
+libexec = []
+tier_forbids = { "noko-google-service-auth" = ["noko-plugin-gservice-read", "noko-plugin-gservice-write", "noko-plugin-gservice-remove", "noko-plugin-gservice-admin"], "noko-google-service-reader" = ["noko-plugin-gservice-write", "noko-plugin-gservice-remove", "noko-plugin-gservice-admin"], "noko-google-service-writer" = ["noko-plugin-gservice-remove", "noko-plugin-gservice-admin"], "noko-google-service-deleter" = ["noko-plugin-gservice-write", "noko-plugin-gservice-admin"], "noko-google-service-admin" = ["noko-plugin-gservice-write", "noko-plugin-gservice-remove"] }
+
+[[units]]
+name = "noko-google-analytics"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/google-analytics"
+binaries = ["noko-google-analytics-reader", "noko-google-analytics-writer", "noko-google-analytics-admin"]
+formulas = ["noko-google-analytics-reader", "noko-google-analytics-writer", "noko-google-analytics-admin"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Tier-isolated Google Analytics CLI and plugin tools"
+libexec = []
+tier_forbids = { "noko-google-analytics-reader" = ["noko-plugin-ganalytics-write", "noko-plugin-ganalytics-admin"], "noko-google-analytics-writer" = ["noko-plugin-ganalytics-admin"] }
+
+[[units]]
+name = "noko-google-documents"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/google-documents"
+binaries = ["noko-google-docs-reader", "noko-google-docs-writer", "noko-google-sheet-reader", "noko-google-sheet-writer", "noko-google-drive-reader", "noko-google-drive-writer"]
+formulas = ["noko-google-docs-reader", "noko-google-docs-writer", "noko-google-sheet-reader", "noko-google-sheet-writer", "noko-google-drive-reader", "noko-google-drive-writer"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Tier-isolated Google Docs, Sheets, and Drive CLI and plugin tools"
+libexec = []
+tier_forbids = { "noko-google-docs-reader" = ["noko-plugin-gdocs-write"], "noko-google-sheet-reader" = ["noko-plugin-gdocs-write"], "noko-google-drive-reader" = ["noko-plugin-gdocs-write"] }
+
+[[units]]
+name = "noko-google-calendar"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/google-calendar"
+binaries = ["noko-google-calendar-reader", "noko-google-calendar-writer"]
+formulas = ["noko-google-calendar-reader", "noko-google-calendar-writer"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Tier-isolated Google Calendar CLI and plugin tools"
+libexec = []
+tier_forbids = { "noko-google-calendar-reader" = ["noko-plugin-gcalendar-write"] }
+
+[[units]]
+name = "noko-google-marketing"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/google-marketing"
+binaries = ["noko-google-marketing-reader", "noko-google-marketing-writer", "noko-google-marketing-deleter", "noko-google-marketing-admin"]
+formulas = ["noko-google-marketing-reader", "noko-google-marketing-writer", "noko-google-marketing-deleter", "noko-google-marketing-admin"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Tier-isolated Google Marketing CLI and plugin tools"
+libexec = []
+tier_forbids = { "noko-google-marketing-reader" = ["noko-plugin-gmarketing-write", "noko-plugin-gmarketing-remove", "noko-plugin-gmarketing-admin"], "noko-google-marketing-writer" = ["noko-plugin-gmarketing-read", "noko-plugin-gmarketing-remove", "noko-plugin-gmarketing-admin"], "noko-google-marketing-deleter" = ["noko-plugin-gmarketing-read", "noko-plugin-gmarketing-write", "noko-plugin-gmarketing-admin"], "noko-google-marketing-admin" = ["noko-plugin-gmarketing-read", "noko-plugin-gmarketing-write", "noko-plugin-gmarketing-remove"] }
+
+[[units]]
+name = "noko-google-document-ocr"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/google-document-ocr"
+binaries = ["noko-google-document-ocr"]
+formulas = ["noko-google-document-ocr"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Google Document OCR CLI and plugin tool"
+libexec = []
+tier_forbids = {}
+
+[[units]]
+name = "noko-notion"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/notion"
+binaries = ["noko-notion-reader", "noko-notion-writer"]
+formulas = ["noko-notion-reader", "noko-notion-writer"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Tier-isolated Notion CLI and plugin tools"
+libexec = []
+tier_forbids = { "noko-notion-reader" = ["noko-plugin-notion-write"] }
+
+[[units]]
+name = "noko-youtube"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/youtube"
+binaries = ["noko-youtube"]
+formulas = ["noko-youtube"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "YouTube data and transcript CLI and plugin tool"
+libexec = []
+tier_forbids = {}
+
+[[units]]
+name = "noko-wrike"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/wrike"
+binaries = ["noko-wrike-reader", "noko-wrike-writer", "noko-wrike-admin"]
+formulas = ["noko-wrike-reader", "noko-wrike-writer", "noko-wrike-admin"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Tier-isolated Wrike CLI and plugin tools"
+libexec = []
+tier_forbids = { "noko-wrike-reader" = ["noko-plugin-wrike-write", "noko-plugin-wrike-admin"], "noko-wrike-writer" = ["noko-plugin-wrike-admin"] }
+
+[[units]]
+name = "noko-apple"
+kind = "formula"
+standalone_only = true
+binaries = ["noko-apple", "noko-apple-reader"]
+formulas = ["noko-apple", "noko-apple-reader"]
+targets = ["darwin-arm64"]
+version_command = "--version"
+description = "Standalone macOS Apple Calendar, Reminders, Notes, Mail, and Notification CLI tools"
+libexec = ["NokoAppleNotifier.app"]
+tier_forbids = { "noko-apple-reader" = ["noko-plugin-apple-write", "noko-plugin-apple-cli-full"] }
+
+[[units]]
+name = "noko-s3"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/s3"
+binaries = ["noko-s3"]
+formulas = ["noko-s3"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "S3-compatible object storage CLI and plugin tool"
+libexec = []
+tier_forbids = {}
+
+[[units]]
+name = "noko-web"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/web"
+binaries = ["noko-web"]
+formulas = ["noko-web"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Web extraction, strategy-learning, and SSRF-guarded fetch CLI and plugin tool"
+libexec = []
+tier_forbids = {}
+
+[[units]]
+name = "noko-webhooky"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/webhooky"
+binaries = ["noko-webhooky"]
+formulas = ["noko-webhooky"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Webhook ingress and relay CLI and event plugin tool"
+libexec = []
+tier_forbids = {}
+
+[[units]]
+name = "noko-anydoc"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/anydoc"
+binaries = ["noko-anydoc"]
+formulas = ["noko-anydoc"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Document conversion CLI and plugin tool"
+libexec = []
+tier_forbids = {}
+
+[[units]]
+name = "noko-resend"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/resend"
+binaries = ["noko-resend-reader", "noko-resend-writer"]
+formulas = ["noko-resend-reader", "noko-resend-writer"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Tier-isolated Resend email CLI and plugin tools"
+libexec = []
+tier_forbids = { "noko-resend-reader" = ["noko-plugin-resend-write", "noko-plugin-resend-cli-writer"], "noko-resend-writer" = ["noko-plugin-resend-cli-reader"] }
+
+[[units]]
+name = "noko-thread"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/thread"
+binaries = ["noko-thread-reader", "noko-thread-writer"]
+formulas = ["noko-thread-reader", "noko-thread-writer"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Tier-isolated Threads CLI and plugin tools"
+libexec = []
+tier_forbids = { "noko-thread-reader" = ["noko-plugin-thread-write", "noko-plugin-thread-cli-writer"], "noko-thread-writer" = ["noko-plugin-thread-read", "noko-plugin-thread-cli-reader"] }
+
+[[units]]
+name = "noko-instagram"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/instagram"
+binaries = ["noko-instagram-reader", "noko-instagram-writer"]
+formulas = ["noko-instagram-reader", "noko-instagram-writer"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Tier-isolated Instagram CLI and plugin tools"
+libexec = []
+tier_forbids = { "noko-instagram-reader" = ["noko-plugin-instagram-write", "noko-plugin-instagram-cli-writer"], "noko-instagram-writer" = ["noko-plugin-instagram-read", "noko-plugin-instagram-cli-reader"] }
+
+[[units]]
+name = "noko-meta-marketing"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/meta-marketing"
+binaries = ["noko-meta-marketing-reader", "noko-meta-marketing-writer", "noko-meta-marketing-deleter", "noko-meta-marketing-trusted-head-broker"]
+formulas = ["noko-meta-marketing-reader", "noko-meta-marketing-writer", "noko-meta-marketing-deleter", "noko-meta-marketing-trusted-head-broker"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Tier-isolated Meta Marketing CLI, spend-safe broker, and plugin tools"
+libexec = []
+tier_forbids = { "noko-meta-marketing-reader" = ["noko-plugin-meta-write", "noko-plugin-meta-deleter", "noko-plugin-meta-journal", "noko-plugin-meta-trustedhead"], "noko-meta-marketing-writer" = ["noko-plugin-meta-read", "noko-plugin-meta-deleter"], "noko-meta-marketing-deleter" = ["noko-plugin-meta-read", "noko-plugin-meta-write", "noko-plugin-meta-journal", "noko-plugin-meta-trustedhead"], "noko-meta-marketing-trusted-head-broker" = ["noko-plugin-meta-core", "noko-plugin-meta-read", "noko-plugin-meta-write", "noko-plugin-meta-deleter", "noko-plugin-meta-journal"] }
+
+[[units]]
+name = "noko-tiktok-business"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/tiktok-business"
+binaries = ["noko-tiktok-business-reader", "noko-tiktok-business-writer"]
+formulas = ["noko-tiktok-business-reader", "noko-tiktok-business-writer"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Tier-isolated TikTok Business CLI and plugin tools"
+libexec = []
+tier_forbids = { "noko-tiktok-business-reader" = ["noko-plugin-tiktok-write", "noko-plugin-tiktok-cli-writer"], "noko-tiktok-business-writer" = ["noko-plugin-tiktok-read", "noko-plugin-tiktok-cli-reader"] }

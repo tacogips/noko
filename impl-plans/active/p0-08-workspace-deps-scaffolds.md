@@ -1,7 +1,7 @@
 # IMPL-00B Wave 1: Workspace Dependencies, Phase 0B Crate Scaffolds, Lockfile, and Archtest Alignment
 
 **Plan ID**: `p0-08-workspace-deps-scaffolds`
-**Status**: Ready (Wave 1 — IMPL-00B Owner-Authorized)
+**Status**: In Progress (implementation complete; review and commit pending)
 **Parent Umbrellas**: `impl-plans/active/p0-foundation-sqlite-process.md`, `impl-plans/active/p0-foundation-cron-cliargs.md`, `impl-plans/active/p0-release-supply-chain.md`
 **Depends On**: None
 **Design Reference**: `design-docs/specs/architecture.md` (§§1.2, 2, 3.1, 3.8, 7.1–7.2); `design-docs/specs/dependencies.md` (§§1–2); `design-docs/specs/decisions.md` (`D12`, `D15`, `D19`, `D20`)
@@ -115,11 +115,12 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] Root `Cargo.toml` pins `rusqlite`, `chrono-tz`, `boa_engine`, `fancy-regex`, and `regex` with `=`, preserves `[profile.dev]`/`[profile.dev.package."*"]`/`[profile.release]`, and includes all 9 new crates in `default-members`
-- [ ] All 9 Phase 0B member `Cargo.toml` manifests and compiling `src/lib.rs` stubs exist with exact `[lints]` boundaries
-- [ ] `Cargo.lock` committed cleanly and passes `cargo check --workspace --all-targets --locked`
-- [ ] `noko-archtest` enforces the 6 acyclic `FoundationDeps` edges and passes `cargo nextest run -p noko-archtest --locked`
-- [ ] Resolved third-party crate versions (and `boa_engine` interruption API notes) recorded inline in Section 6 Progress Log
+- [x] Root `Cargo.toml` pins `rusqlite`, `chrono-tz`, `boa_engine`, `fancy-regex`, and `regex` with `=`, preserves `[profile.dev]`/`[profile.dev.package."*"]`/`[profile.release]`, and includes all 9 new crates in `default-members`
+- [x] All 9 Phase 0B member `Cargo.toml` manifests and compiling `src/lib.rs` stubs exist with exact `[lints]` boundaries
+- [x] `Cargo.lock` generated and passes `cargo check --workspace --all-targets --locked`
+- [ ] Commit `Cargo.lock` after downstream review and finalization
+- [x] `noko-archtest` enforces the 6 acyclic `FoundationDeps` edges and passes `cargo nextest run -p noko-archtest --locked`
+- [x] Resolved third-party crate versions (and `boa_engine` interruption API notes) recorded inline in Section 6 Progress Log
 
 ---
 
@@ -128,3 +129,9 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-28 (Step 4 Plan Creation)
 - Plan authored against accepted `architecture.md`, `dependencies.md`, and `design-lean-verification.md` under scoped `IMPL-00B` authorization.
 - Pending Wave 1 execution.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+- Added nine workspace member manifests and compiling stubs, six allowed foundation dependency edges and synthetic positive/negative boundary tests.
+- Pinned `boa_engine = 0.22.0`, `chrono-tz = 0.10.4`, `fancy-regex = 0.20.2`, `regex = 1.13.2`, and `rusqlite = 0.43.0`; lockfile contains no `aws-lc-rs`. Bundled SQLite successfully executed JSONB, FTS5, and generated-column probes.
+- Boa 0.22.0 exposes `Context::runtime_limits_mut().set_loop_iteration_limit(u64)` and recursion/stack limits; no cancellation callback was identified in its source. Downstream JS implementation owns cancellation behavior.
+- Locked workspace check, scoped fmt and clippy passed; `noko-archtest` nextest passed 13 tests. Formal review and commit remain downstream workflow steps.

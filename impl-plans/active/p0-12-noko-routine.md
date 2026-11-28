@@ -1,7 +1,7 @@
 # IMPL-00B Wave 2: noko-routine Implementation Plan
 
 **Plan ID**: `p0-12-noko-routine`
-**Status**: Ready (Wave 2 — IMPL-00B Owner-Authorized)
+**Status**: In Progress (implementation complete; review pending)
 **Parent Umbrella**: `impl-plans/active/p0-foundation-cron-cliargs.md`
 **Depends On**: `p0-08-workspace-deps-scaffolds`
 **Design Reference**: `design-docs/specs/architecture.md` (§3.1, §7.1); `design-docs/specs/command.md` (§4.10); `design-docs/specs/design-lean-verification.md` (§4.6); `formal/NokoSpec/Foundation/Routine.lean`
@@ -95,9 +95,9 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] All modules (`lib`, `error`, `overlap`, `record`) implemented with `unsafe_code = "forbid"`, zero `std::env` in `src/`, and zero SQLite dependencies
-- [ ] Exact behavioral parity with `formal/NokoSpec/Foundation/Routine.lean` and `command.md` §4.10
-- [ ] Every file strictly `< 1000` lines; check `--lib`, fmt, clippy `-D warnings`, and nextest `--locked` exit `0`; Progress Log updated
+- [x] All modules (`lib`, `error`, `overlap`, `record`) implemented with `unsafe_code = "forbid"`, zero `std::env` in `src/`, and zero SQLite dependencies
+- [x] Exact behavioral parity with `formal/NokoSpec/Foundation/Routine.lean` and `command.md` §4.10
+- [x] Every file strictly `< 1000` lines; check `--lib`, fmt, clippy `-D warnings`, and nextest `--locked` exit `0`; Progress Log updated
 
 ---
 
@@ -106,3 +106,8 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-28 (Step 4 Plan Creation)
 - Plan authored against accepted `architecture.md`, `command.md` §4.10, `Routine.lean`, and `p0-foundation-cron-cliargs.md`.
 - Pending Wave 2 execution after `p0-08-workspace-deps-scaffolds`.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+- Implemented overlap resolution, admission and queue promotion, routine records, and validation with unit and property coverage.
+- Scoped check, fmt, clippy, and nextest gates passed; nextest ran 5 tests. Logs are under `tmp/impl-00b-p0-foundation-part-b/p0-12-noko-routine/`.
+- The specified `u32` uncapped active counter saturates at `u32::MAX`; Lean uses unbounded naturals. Formal review and serial integration remain downstream.

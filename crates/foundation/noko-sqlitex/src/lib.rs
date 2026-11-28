@@ -1,0 +1,15 @@
+//! SQLite connection, admission, and migration utilities.
+mod conn;
+mod error;
+mod migrate;
+mod options;
+mod probe;
+mod value;
+
+pub use conn::{Database, Txn};
+pub use error::SqlitexError;
+pub use migrate::{Migration, MigrationReport, Migrator};
+pub use options::{OpenMode, SqliteOptions};
+pub use probe::{probe_features, probe_wal};
+pub use rusqlite::TransactionBehavior;
+pub use value::SqlValue;

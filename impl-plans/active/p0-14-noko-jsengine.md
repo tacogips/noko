@@ -1,7 +1,7 @@
 # IMPL-00B Wave 2: noko-jsengine Implementation Plan
 
 **Plan ID**: `p0-14-noko-jsengine`
-**Status**: Ready (Wave 2 — IMPL-00B Owner-Authorized)
+**Status**: In Progress (Wave 2 — IMPL-00B Owner-Authorized)
 **Parent Umbrella**: `impl-plans/active/p0-foundation-cron-cliargs.md`
 **Depends On**: `p0-08-workspace-deps-scaffolds`
 **Design Reference**: `design-docs/specs/architecture.md` (§3.1, §7.1); `design-docs/specs/dependencies.md` (§2.2); `design-docs/specs/design-verification-cutover.md` (`P4`, `P10`)
@@ -95,10 +95,10 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] All modules (`lib`, `error`, `boa`) implemented with `unsafe_code = "forbid"`, zero `std::env` in `src/`, and zero `boa_engine` types in public API
-- [ ] `(() => { while (true) {} })()` returns `JsError::Interrupted` under small budget and bare `while(true){}` returns `JsError::Syntax` (`IMPL-00B-DESIGN-04`)
-- [ ] Context isolation, strict boolean checking, and byte limits verified
-- [ ] Every file strictly `< 1000` lines; check `--lib`, fmt, clippy `-D warnings`, and nextest `--locked` exit `0`; Progress Log updated
+- [x] All modules (`lib`, `error`, `boa`) implemented with `unsafe_code = "forbid"`, zero `std::env` in `src/`, and zero `boa_engine` types in public API
+- [x] `(() => { while (true) {} })()` returns `JsError::Interrupted` under small budget and bare `while(true){}` returns `JsError::Syntax` (`IMPL-00B-DESIGN-04`)
+- [x] Context isolation, strict boolean checking, and byte limits verified
+- [x] Every file strictly `< 1000` lines; check `--lib`, fmt, clippy `-D warnings`, and nextest `--locked` exit `0`; Progress Log updated
 
 ---
 
@@ -107,3 +107,8 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-28 (Step 4 Plan Creation)
 - Plan authored against accepted `architecture.md` §3.1 (`IMPL-00B-DESIGN-04`), `p0-foundation-cron-cliargs.md`, and `P4`/`P10`.
 - Pending Wave 2 execution after `p0-08-workspace-deps-scaffolds`.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+- Implemented isolated Boa expression evaluation, strict booleans, input caps, cooperative opcode budgets, and cancellation and deadline checks between execution yields.
+- Scoped check, fmt, clippy, and nextest passed; nextest ran 4 tests. Logs: `tmp/impl-00b-p0-foundation-part-b/p0-14-noko-jsengine/`.
+- Limitation: Boa 0.22 cannot preempt parsing, compilation, or a native built-in during a single execution step. Hard interruption across those operations requires an approved execution isolation or engine change. Formal review and integration remain downstream.

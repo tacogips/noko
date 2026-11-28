@@ -1,7 +1,7 @@
 # IMPL-00B Wave 2: noko-cliargs Implementation Plan
 
 **Plan ID**: `p0-13-noko-cliargs`
-**Status**: Ready (Wave 2 — IMPL-00B Owner-Authorized)
+**Status**: In Progress (Step 6 implemented; formal review pending)
 **Parent Umbrella**: `impl-plans/active/p0-foundation-cron-cliargs.md`
 **Depends On**: `p0-08-workspace-deps-scaffolds`
 **Design Reference**: `design-docs/specs/architecture.md` (§3.1, §7.1); `design-docs/specs/command.md` (§2); `design-docs/specs/design-lean-verification.md` (§4.7); `formal/NokoSpec/Foundation/CliArgs.lean`
@@ -102,9 +102,9 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] All modules (`lib`, `error`, `scanner`, `remote`, `common`) implemented with `unsafe_code = "forbid"` and zero `std::env` in `src/`
-- [ ] `Token::ShortFlag(String)` matches `formal/NokoSpec/Foundation/CliArgs.lean` including the 4-token `["-ab", "-h", "--", "-ab"]` regression (`IMPL-00B-DESIGN-03`)
-- [ ] Every file strictly `< 1000` lines; check `--lib`, fmt, clippy `-D warnings`, and nextest `--locked` exit `0`; Progress Log updated
+- [x] All modules (`lib`, `error`, `scanner`, `remote`, `common`) implemented with `unsafe_code = "forbid"` and zero `std::env` in `src/`
+- [x] `Token::ShortFlag(String)` matches `formal/NokoSpec/Foundation/CliArgs.lean` including the 4-token `["-ab", "-h", "--", "-ab"]` regression (`IMPL-00B-DESIGN-03`)
+- [x] Every file strictly `< 1000` lines; check `--lib`, fmt, clippy `-D warnings`, and nextest `--locked` exit `0`; Progress Log updated
 
 ---
 
@@ -113,3 +113,8 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-28 (Step 4 Plan Creation)
 - Plan authored against accepted `architecture.md`, `design-lean-verification.md` §4.7 (`IMPL-00B-DESIGN-03`), `CliArgs.lean`, and `p0-foundation-cron-cliargs.md`.
 - Pending Wave 2 execution after `p0-08-workspace-deps-scaffolds`.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+- Implemented scanner, errors, common enums, and remote selection with Lean parity, including the four-token regression and property tests.
+- Scoped library check, formatting, clippy, and nextest passed; nextest ran 7 tests with 0 failures. Logs: `tmp/impl-00b-p0-foundation-part-b/p0-13-noko-cliargs/final-{check,fmt,clippy,nextest}.log`.
+- Formal integrity and adversarial reviews and integration remain downstream.

@@ -86,6 +86,31 @@ fn graph_rules() {
 }
 
 #[test]
+fn foundation_edges_are_explicitly_allowed_or_rejected() {
+    for (source, target, allowed) in [
+        ("noko-kinko", "noko-procrun", true),
+        ("noko-kinko", "noko-redact", true),
+        ("noko-httpx", "noko-clock", true),
+        ("noko-retry", "noko-clock", true),
+        ("noko-procrun", "noko-clock", true),
+        ("noko-routine", "noko-clock", true),
+        ("noko-routine", "noko-sqlitex", false),
+        ("noko-cron", "noko-procrun", false),
+    ] {
+        let graph = WorkspaceGraph::new(vec![
+            package(source, &format!("crates/foundation/{source}"), &[target]),
+            package(target, &format!("crates/foundation/{target}"), &[]),
+        ]);
+        let violations = rules::check_graph(&graph);
+        assert_eq!(
+            has(&violations, RuleId::FoundationDeps),
+            !allowed,
+            "{source} -> {target}: {violations:?}"
+        );
+    }
+}
+
+#[test]
 fn lint_and_literal_controls() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

@@ -143,11 +143,11 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] `packaging/homebrew/units.toml` exists with exact Wave 1 baseline (24 units, 55 binaries, 54 formulas, 1 cask, zero `"gateway"`, D16/D20 compliant)
-- [ ] `noko-release-units` (`lib`, `manifest`, `validate`, `render`, `triage`) implemented with `unsafe_code = "forbid"` and zero `std::env` in `src/`
-- [ ] All live manifest, synthetic 4-check catalog, rendering, and Task 2 pure triage selftest tests pass
-- [ ] Deferred Tasks 2–4 external infrastructure (`deny.toml`, `scripts/*.sh`, `noko-formal-harness`, `noko-testgate`) NOT created here
-- [ ] Every file strictly `< 1000` lines; check `--lib`, fmt, clippy `-D warnings`, and nextest `--locked` exit `0`; Progress Log updated
+- [x] `packaging/homebrew/units.toml` exists with exact Wave 1 baseline (24 units, 55 binaries, 54 formulas, 1 cask, zero `"gateway"`, D16/D20 compliant)
+- [x] `noko-release-units` (`lib`, `manifest`, `validate`, `render`, `triage`) implemented with `unsafe_code = "forbid"` and zero `std::env` in `src/`
+- [x] All live manifest, synthetic 4-check catalog, rendering, and Task 2 pure triage selftest tests pass
+- [x] Deferred Tasks 2–4 external infrastructure (`deny.toml`, `scripts/*.sh`, `noko-formal-harness`, `noko-testgate`) NOT created here
+- [x] Every file strictly `< 1000` lines; check `--lib`, fmt, clippy `-D warnings`, and nextest `--locked` exit `0`; Progress Log updated
 
 ---
 
@@ -156,3 +156,13 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-28 (Step 4 Plan Creation)
 - Plan authored against accepted `architecture.md` §§3.8, 7.1 (`IMPL-00B-DESIGN-01`), `command.md` §5, `dependencies.md` §3, and `p0-release-supply-chain.md`.
 - Pending Wave 2 execution after `p0-08-workspace-deps-scaffolds`.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+- Implemented the Wave 1 catalog, manifest and workspace validation, Homebrew rendering, and pure triage evaluator with injected environment.
+- Scoped check, fmt, clippy, and nextest passed; nextest ran 4 tests with 0 failures. Logs and edit intentions are in `tmp/impl-00b-p0-foundation-part-b/p0-16-noko-release-units/`.
+- Formal integrity, adversarial, and integration review remain downstream; deferred release infrastructure remains outside this plan.
+
+### Session: 2026-11-28 (Test Integrity Revision)
+- Addressed P0-16-TRIAGE-01: valid accepted advisories match for either reachability value; invalid reachability still fails validation. Added direct and populated-table regression assertions.
+- The focused regression reproduced the prior failure; refreshed scoped check, fmt, clippy, and nextest all passed (4 tests, 0 failures). Revision logs are in `tmp/impl-00b-p0-foundation-part-b/p0-16-noko-release-units/`.
+- Independent integrity and adversarial re-review remains downstream.

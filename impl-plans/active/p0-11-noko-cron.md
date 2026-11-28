@@ -1,7 +1,7 @@
 # IMPL-00B Wave 2: noko-cron Implementation Plan
 
 **Plan ID**: `p0-11-noko-cron`
-**Status**: Ready (Wave 2 — IMPL-00B Owner-Authorized)
+**Status**: In Progress (implementation complete; review pending)
 **Parent Umbrella**: `impl-plans/active/p0-foundation-cron-cliargs.md`
 **Depends On**: `p0-08-workspace-deps-scaffolds`
 **Design Reference**: `design-docs/specs/architecture.md` (§3.1, §7.1); `design-docs/specs/design-lean-verification.md` (§4.5); `formal/NokoSpec/Foundation/Cron.lean`; `design-docs/specs/design-verification-cutover.md` (`F9`)
@@ -101,9 +101,9 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] All modules (`lib`, `error`, `parse`, `schedule`, `previous`) implemented with `unsafe_code = "forbid"` and zero `std::env` in `src/`
-- [ ] Matches `formal/NokoSpec/Foundation/Cron.lean` including `15s` accepted / `45s` rejected (`IMPL-00B-DESIGN-02`), strict `< before`, DOM-OR-DOW, and `F9` `America/St_Johns` 2010 DST
-- [ ] Every file strictly `< 1000` lines; check `--lib`, fmt, clippy `-D warnings`, and nextest `--locked` exit `0`; Progress Log updated
+- [x] All modules (`lib`, `error`, `parse`, `schedule`, `previous`) implemented with `unsafe_code = "forbid"` and zero `std::env` in `src/`
+- [x] Matches `formal/NokoSpec/Foundation/Cron.lean` including `15s` accepted / `45s` rejected (`IMPL-00B-DESIGN-02`), strict `< before`, DOM-OR-DOW, and `F9` `America/St_Johns` 2010 DST
+- [x] Every file strictly `< 1000` lines; check `--lib`, fmt, clippy `-D warnings`, and nextest `--locked` exit `0`; Progress Log updated
 
 ---
 
@@ -112,3 +112,13 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-28 (Step 4 Plan Creation)
 - Plan authored against accepted `architecture.md`, `design-lean-verification.md` §4.5 (`IMPL-00B-DESIGN-02`), `Cron.lean`, and `p0-foundation-cron-cliargs.md`.
 - Pending Wave 2 execution after `p0-08-workspace-deps-scaffolds`.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+- Implemented the six-field parser, divisor-validated shorthand, matching, and bounded timezone-aware previous occurrence search. UTC candidates are compared across local dates to handle folds crossing midnight.
+- Added parser, cutoff, DST, leap-day, and brute-force property regression tests. All four scoped check, fmt, clippy, and nextest commands passed; nextest ran 4 tests. Evidence is in `tmp/impl-00b-p0-foundation-part-b/p0-11-noko-cron/`.
+- Formal integrity, adversarial, and integration reviews and final commit remain downstream.
+
+### Session: 2026-11-28 (Test Integrity Revision)
+- Addressed p0-11-ti-01 with explicit St Johns cross-midnight fold cutoffs and 48-hour oracle comparisons, plus a multi-field property test with bounded witnesses across four zones and DST transitions.
+- Addressed p0-11-ti-02 with exact shorthand outputs and matching controls, including negative DOM/DOW and 5-7 weekday range assertions. The 1s schedule matches every valid timestamp.
+- Refreshed the four scoped verification gates: all exited 0; nextest passed 7 tests. Logs: `tmp/impl-00b-p0-foundation-part-b/p0-11-noko-cron/ti-{check,fmt,clippy,nextest}-2.log`. Independent review remains pending.

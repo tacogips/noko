@@ -120,10 +120,10 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] All modules (`lib`, `error`, `command`, `runner_unix`, `runner_other`, `proctree`, `interactive`) implemented with zero `#![allow(unsafe_code)]`, item-scoped `unsafe` ONLY in Unix `pre_exec` with `// SAFETY:`, and zero `std::env` in `src/`
-- [ ] `ProcessRunner`, `CommandSpec`, `RunResult`, `ProcrunError`, `StreamKind`, `TerminationProfile` match the Wave 3 `p0-17-noko-kinko` contract
-- [ ] Kill barrier (`survivors == 0`), `P5` bounded drain, output caps, and `fd 3+` inheritance verified
-- [ ] Every file strictly `< 1000` lines; check `--lib`, fmt, clippy `-D warnings`, and nextest `--locked` exit `0`; Progress Log updated
+- [x] All modules (`lib`, `error`, `command`, `runner_unix`, `runner_other`, `proctree`, `interactive`) implemented with zero `#![allow(unsafe_code)]`, item-scoped `unsafe` ONLY in Unix `pre_exec` with `// SAFETY:`, and zero `std::env` in `src/`
+- [x] `ProcessRunner`, `CommandSpec`, `RunResult`, `ProcrunError`, `StreamKind`, `TerminationProfile` match the Wave 3 `p0-17-noko-kinko` contract
+- [x] Kill barrier (`survivors == 0`), `P5` bounded drain, output caps, and `fd 3+` inheritance verified
+- [x] Every file strictly `< 1000` lines; check `--lib`, fmt, clippy `-D warnings`, and nextest `--locked` exit `0`; Progress Log updated
 
 ---
 
@@ -132,3 +132,13 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-28 (Step 4 Plan Creation)
 - Plan authored against accepted `architecture.md` §3.1, `p0-foundation-sqlite-process.md`, and `P5`.
 - Pending Wave 2 execution after `p0-08-workspace-deps-scaffolds`.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+- Implemented the scoped process runner, platform stub, interactive lifecycle, and regression tests, including forced descriptor collision and an escaped pipe holder.
+- Scoped library check, format check, Clippy, and nextest passed under `--locked` where applicable; nextest ran 11 tests successfully. A transient sccache failure on the first final check passed on retry. Complete logs are in `tmp/impl-00b-p0-foundation-part-b/p0-10-noko-procrun/`.
+- Formal test-integrity, adversarial, and integration reviews and finalization remain downstream.
+
+### Session: 2026-11-28 (Adversarial Review Revision)
+- PROCRUN-ADV-001: bounded combined retained output and line buffering by `output_limit` while continuing pipe drains.
+- PROCRUN-ADV-002: cleared process-group ownership after successful interactive shutdown; repeat shutdown is idempotent and Drop signals only owned groups.
+- Both focused regressions failed before the fixes and passed afterward. Scoped check, fmt, clippy, nextest (13 passed), and noko-archtest nextest (13 passed) exited 0. Logs are in `tmp/impl-00b-p0-foundation-part-b/p0-10-noko-procrun/`. Independent re-review remains pending.

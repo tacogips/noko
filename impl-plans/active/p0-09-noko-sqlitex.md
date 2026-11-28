@@ -1,7 +1,7 @@
 # IMPL-00B Wave 2: noko-sqlitex Implementation Plan
 
 **Plan ID**: `p0-09-noko-sqlitex`
-**Status**: Ready (Wave 2 — IMPL-00B Owner-Authorized)
+**Status**: In Progress (implementation complete; review pending)
 **Parent Umbrella**: `impl-plans/active/p0-foundation-sqlite-process.md`
 **Depends On**: `p0-08-workspace-deps-scaffolds`
 **Design Reference**: `design-docs/specs/architecture.md` (§§3.1, 5.2, 7.1); `design-docs/specs/dependencies.md` (§2.2); `design-docs/specs/design-lean-verification.md` (§6.1); `design-docs/specs/design-verification-cutover.md` (`P2`, `P11`, `P15`)
@@ -112,10 +112,10 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] All modules (`lib`, `error`, `options`, `value`, `conn`, `migrate`, `probe`) implemented with `unsafe_code = "forbid"` and zero `std::env` in `src/`
-- [ ] Pre-PRAGMA generation admission verified (future-generation preserves bytes/DELETE/sidecars; supported-generation enables WAL)
-- [ ] `P15` bundled-SQLite JSON subtype subquery-boundary regression and `P11` `sqlite3_interrupt` tests pass
-- [ ] Every file strictly `< 1000` lines; check `--lib`, fmt, clippy `-D warnings`, and nextest `--locked` exit `0`; Progress Log updated
+- [x] All modules (`lib`, `error`, `options`, `value`, `conn`, `migrate`, `probe`) implemented with `unsafe_code = "forbid"` and zero `std::env` in `src/`
+- [x] Pre-PRAGMA generation admission verified (future-generation preserves bytes/DELETE/sidecars; supported-generation enables WAL)
+- [x] `P15` bundled-SQLite JSON subtype subquery-boundary regression and `P11` `sqlite3_interrupt` tests pass
+- [x] Every file strictly `< 1000` lines; check `--lib`, fmt, clippy `-D warnings`, and nextest `--locked` exit `0`; Progress Log updated
 
 ---
 
@@ -124,3 +124,14 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-28 (Step 4 Plan Creation)
 - Plan authored against accepted `architecture.md` §3.1 (`IMPL-00B-DESIGN-05`, `IMPL-00B-DESIGN-06`), `dependencies.md`, and `p0-foundation-sqlite-process.md`.
 - Pending Wave 2 execution after `p0-08-workspace-deps-scaffolds`.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+- Implemented SQLite connection options, generation admission, migrations, probes, transaction sharing, value binding, and cancellation watcher.
+- Added 10 regression tests including P11, P15, lock timeout, read-only and symlink behavior.
+- Scoped check, fmt, clippy, and nextest passed; nextest ran 10 tests. Evidence is under `tmp/impl-00b-p0-foundation-part-b/p0-09-noko-sqlitex/`.
+- Formal integrity and adversarial review remain downstream. Raw rusqlite APIs retain rusqlite error types; typed transaction methods map cancellation.
+
+### Session: 2026-11-28 (Adversarial Review Repairs)
+- Corrected lazy read-only fallback and feature error propagation (F1), repeated cancellation interrupts and synchronized rollback (F2), and migration generation checks under the immediate transaction (F3).
+- Added regression coverage for immutable WAL reads, sidecar rejection, cancellation rollback, concurrent migration and future-generation races.
+- Final scoped check, fmt, clippy and nextest passed; nextest ran 15 tests. Evidence: `tmp/impl-00b-p0-foundation-part-b/p0-09-noko-sqlitex/*-final-4.log`. Independent review of repairs remains pending.

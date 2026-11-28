@@ -1,7 +1,7 @@
 # IMPL-00B Wave 2: noko-regexpx Implementation Plan
 
 **Plan ID**: `p0-15-noko-regexpx`
-**Status**: Ready (Wave 2 — IMPL-00B Owner-Authorized)
+**Status**: In Progress (Wave 2 — IMPL-00B Owner-Authorized)
 **Parent Umbrella**: `impl-plans/active/p0-foundation-cron-cliargs.md`
 **Depends On**: `p0-08-workspace-deps-scaffolds`
 **Design Reference**: `design-docs/specs/architecture.md` (§3.1, §7.1); `design-docs/specs/dependencies.md` (§2.2); `design-docs/specs/design-verification-cutover.md` (`P1`)
@@ -98,6 +98,11 @@ Run in foreground from repo root (all must exit `0`):
 ---
 
 ## 6. Progress Log
+
+### Session: 2026-11-28 (Step 6 Implementation)
+- Implemented the wrapper, dialect scanner, and behavioral tests in the assigned crate.
+- The required `(a+)+b` limit assertion fails: the pinned engine delegates this expression to its linear matcher and returns `Ok(false)`. The exact acceptance requirement remains unresolved; verification results are recorded in plan-local evidence.
+- Formal review and integration remain downstream.
 
 ### Session: 2026-11-28 (Step 4 Plan Creation)
 - Plan authored against accepted `architecture.md` §3.1, `p0-foundation-cron-cliargs.md`, and `P1`.

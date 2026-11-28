@@ -1,7 +1,7 @@
 # IMPL-00B Wave 3: noko-kinko Implementation Plan
 
 **Plan ID**: `p0-17-noko-kinko`
-**Status**: Ready (Wave 3 — IMPL-00B Owner-Authorized)
+**Status**: In Progress (implementation complete; review pending)
 **Parent Umbrella**: `impl-plans/active/p0-foundation-sqlite-process.md`
 **Depends On**: `p0-08-workspace-deps-scaffolds`, `p0-10-noko-procrun`
 **Design Reference**: `design-docs/specs/architecture.md` (§§3.1, 5.2, 7.1); `design-docs/specs/design-verification-cutover.md` (`P7`); read-only reference `/Users/taco/gits/tacogips/vemna/internal/kinko/{kinko.go,errors.go,kinko_test.go}` (verified against `kinko 0.1.8`..`0.1.11`)
@@ -120,10 +120,10 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] `noko-kinko` (`lib`, `error`) implemented with `unsafe_code = "forbid"` and zero `std::env` in `src/`
-- [ ] Pre-spawn key AND newline-in-value guards (`P7`, `IMPL-00B-DESIGN-07`) reject invalid inputs with zero `ProcessRunner` calls
-- [ ] Valid secrets streamed strictly over `stdin`, stderr scrubbed via `noko-redact`, and source-backed `kinko 0.1.11` exit-code classification verified
-- [ ] Every file strictly `< 1000` lines; check `--lib`, fmt, clippy `-D warnings`, and nextest `--locked` exit `0`; Progress Log updated
+- [x] `noko-kinko` (`lib`, `error`) implemented with `unsafe_code = "forbid"` and zero `std::env` in `src/`
+- [x] Pre-spawn key AND newline-in-value guards (`P7`, `IMPL-00B-DESIGN-07`) reject invalid inputs with zero `ProcessRunner` calls
+- [x] Valid secrets streamed strictly over `stdin`, stderr scrubbed via `noko-redact`, and source-backed `kinko 0.1.11` exit-code classification verified
+- [x] Every file strictly `< 1000` lines; check `--lib`, fmt, clippy `-D warnings`, and nextest `--locked` exit `0`; Progress Log updated
 
 ---
 
@@ -132,3 +132,8 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-28 (Step 4 Plan Creation)
 - Plan authored against accepted `architecture.md` §3.1 (`IMPL-00B-DESIGN-07`), `p0-foundation-sqlite-process.md`, `P7`, and verified read-only reference `/Users/taco/gits/tacogips/vemna/internal/kinko/{kinko.go,kinko_test.go}` (`kinko 0.1.8`..`0.1.11`).
 - Pending Wave 3 execution after `p0-08-workspace-deps-scaffolds` and `p0-10-noko-procrun`.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+- Implemented the scoped client, validation, exact exit markers, stdin transport, redaction and counting-mock regressions. Short and whitespace-only active secrets are scrubbed; unrepresentable timeouts fail before spawn.
+- Scoped check, fmt, clippy and nextest passed; nextest ran 5 tests (5 passed). Complete logs: `tmp/impl-00b-p0-foundation-part-b/p0-17-noko-kinko/final-{0,1,2,3}.log`.
+- Formal integrity, adversarial and serial integration reviews remain downstream.
