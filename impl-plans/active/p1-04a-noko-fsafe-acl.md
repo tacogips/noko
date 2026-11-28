@@ -1,7 +1,7 @@
 # IMPL-01B Wave 1: crates/foundation/noko-fsafe ACL Helpers Plan
 
 **Plan ID**: `p1-04a-noko-fsafe-acl`
-**Status**: Ready (Wave 1, parallelizable with `p1-04-noko-oauth`)
+**Status**: In Progress (implementation complete; formal review pending)
 **Parent Umbrella**: `impl-plans/active/p1-oauth-googleauth.md`
 **Depends On**: None (builds directly on landed Phase 0 Part A `noko-fsafe` at HEAD `b481f5c`)
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (Intro, §§1.1, 4.2, 8.1, 8.2 items 1, 6, 7); `design-docs/specs/decisions.md` (`D1`–`D21`)
@@ -149,11 +149,11 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] `has_extended_acl` (Option A) and `staging_parent_acl_safe` (Option 3A) implemented in `crates/foundation/noko-fsafe/src/` and re-exported under `#[cfg(unix)]` from `src/lib.rs`.
-- [ ] Zero edits to `Cargo.toml`, `Cargo.lock`, `crates/foundation/noko-fsafe/Cargo.toml`, or `src/sys_other.rs`.
-- [ ] Every `.rs` file in `crates/foundation/noko-fsafe` is strictly `< 1000` lines; zero crate-level `#![allow(unsafe_code)]`; item-scoped `#[allow(unsafe_code)]` with `// SAFETY:` only on macOS `fgetattrlist`; zero duplicate `NOTSUP`/`OPNOTSUPP` match arms.
-- [ ] All pure-Rust Darwin `kauth_filesec` parser tests, Linux `EOPNOTSUPP`/absence/present classifier tests, and live platform ACL tests pass under locked `nextest`.
-- [ ] All 4 verification commands above exit `0`; Progress Log updated below.
+- [x] `has_extended_acl` (Option A) and `staging_parent_acl_safe` (Option 3A) implemented in `crates/foundation/noko-fsafe/src/` and re-exported under `#[cfg(unix)]` from `src/lib.rs`.
+- [x] Zero edits to `Cargo.toml`, `Cargo.lock`, `crates/foundation/noko-fsafe/Cargo.toml`, or `src/sys_other.rs`.
+- [x] Every `.rs` file in `crates/foundation/noko-fsafe` is strictly `< 1000` lines; zero crate-level `#![allow(unsafe_code)]`; item-scoped `#[allow(unsafe_code)]` with `// SAFETY:` only on macOS `fgetattrlist`; zero duplicate `NOTSUP`/`OPNOTSUPP` match arms.
+- [x] All pure-Rust Darwin `kauth_filesec` parser tests, Linux `EOPNOTSUPP`/absence/present classifier tests, and live platform ACL tests pass under locked `nextest`.
+- [x] All 4 verification commands above exit `0`; Progress Log updated below.
 
 ---
 
@@ -162,3 +162,9 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29
 - **Status**: Planned (Wave 1 child plan authored for `IMPL-01B` covering owner-approved Option A and Option 3A, plus Step 3 `IMPL01B-DESIGN-LINUX-ACL-UNVERIFIABLE` fail-closed `EOPNOTSUPP` propagation).
 - **Notes**: Parallelizable with `p1-04-noko-oauth`; blocks `p1-05-noko-google-auth`.
+
+### Session: 2026-11-29 — implementation
+- **Status**: Implementation complete; formal review and workflow finalization pending.
+- **Changes**: Added Unix ACL helpers, fail-closed Darwin parser and Linux classifier, and platform tests.
+- **Verification**: All four plan commands passed on macOS using `CARGO_TARGET_DIR=target/p1-04a-acl`; locked nextest passed 29 of 29 tests. Complete logs: `tmp/impl-01b-p1-sdk-oauth-googleauth/p1-04a-noko-fsafe-acl/{check,fmt,clippy,nextest}-run-03.log`.
+- **Notes**: Linux syscall execution requires a Linux runner; classifier tests run on macOS. Existing macOS `fd_path` unsafe bridge remains unchanged.

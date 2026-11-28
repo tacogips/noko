@@ -163,10 +163,10 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] All modules (`error`, `product`, `env`, `storage`, `client_config`, `callback`, `gcloud`, `bootstrap`, `http_auth`) implemented under `crates/sdk/noko-google-auth/src/`.
-- [ ] Every `.rs` file is strictly `< 1000` lines; zero `unsafe`; zero `std::env::*` in `src/`; D12 clean.
-- [ ] All 13 storage & refresh-lock security regressions (including missing/existing profile under isolated `umask 0477`, `0500` replacement, foreign sticky `01777`, staging-parent vs credential/lock ACL split, live macOS deny-delete `$HOME` staging acceptance vs final-dir/file refusal, injected `EOPNOTSUPP` refusal before `mkdirat`/secret I/O/lock init, `nlink == 1` Btrfs, persistent `0600` lock convergence & ancestor swap, `0400`/`0644`, `1_048_576`/`1_048_577`, pre-publication `fchmod` failure, post-`fstat` growth stopping at `1_048_577`), 17-step bootstrap, `WriteRetry` + 401 refresh + stalled-body cancel, and `proptest` suites pass under locked `nextest`.
-- [ ] All 4 verification commands above exit `0`; Progress Log updated below.
+- [x] All modules (`error`, `product`, `env`, `storage`, `client_config`, `callback`, `gcloud`, `bootstrap`, `http_auth`) implemented under `crates/sdk/noko-google-auth/src/`.
+- [x] Every `.rs` file is strictly `< 1000` lines; zero `unsafe`; zero `std::env::*` in `src/`; D12 clean.
+- [x] All 13 storage & refresh-lock security regressions (including missing/existing profile under isolated `umask 0477`, `0500` replacement, foreign sticky `01777`, staging-parent vs credential/lock ACL split, live macOS deny-delete `$HOME` staging acceptance vs final-dir/file refusal, injected `EOPNOTSUPP` refusal before `mkdirat`/secret I/O/lock init, `nlink == 1` Btrfs, persistent `0600` lock convergence & ancestor swap, `0400`/`0644`, `1_048_576`/`1_048_577`, pre-publication `fchmod` failure, post-`fstat` growth stopping at `1_048_577`), 17-step bootstrap, `WriteRetry` + 401 refresh + stalled-body cancel, and `proptest` suites pass under locked `nextest`.
+- [x] All 4 verification commands above exit `0`; Progress Log updated below.
 
 ---
 
@@ -179,3 +179,25 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29
 - **Status**: Normalized for `IMPL-01B` Wave 2 (depends on `p1-04a-noko-fsafe-acl` and `p1-04-noko-oauth`).
 - **Notes**: Wired Option A (`has_extended_acl`) and Option 3A (`staging_parent_acl_safe`), fail-closed Linux `EOPNOTSUPP` refusal before `mkdirat`/secret I/O/lock init, staged `umask 0477` missing-directory creation, `nlink == 1` Btrfs compatibility, descriptor-pinned `<token_leaf>.lock` via `LockFile::from_file`, and post-header stalled-body cancellation in `HttpxAuthTransport`.
+
+### Session: 2026-11-29 — implementation in progress
+- **Status**: In Progress. Implemented initial product, environment, storage, client, callback, process, bootstrap, and HTTP authentication modules with focused tests, including descriptor-pinned refresh and ACL regressions.
+- **Remaining**: Complete and verify the exact 17-step bootstrap and option matrix, resolve service-account HTTP token provider support and legacy path integration, and audit all required security and property cases. Linux-specific syscall paths require a Linux runner for live coverage. Completion criteria remain unchecked pending the full implementation and final verification.
+- **Evidence**: Focused moving-tree logs are in `tmp/impl-01b-p1-sdk-oauth-googleauth/p1-05-noko-google-auth/`; final scoped checks are recorded separately.
+- **Scoped verification**: Final source check, format, and all-target clippy each exited 0; locked nextest passed 69 tests with no failures or skips. Complete logs are `final-check-03.log`, `final-fmt-03.log`, `final-clippy-03.log`, and `final-nextest-03.log` in the evidence directory above.
+- **Outstanding**: The complete bootstrap decision matrix and marketing sub-product default profile selection remain unverified or incomplete. Service-account HTTP token acquisition is unsupported. Live Linux syscall tests and live granting/inheritable/other-right staging ACL cases have not been run; post-metadata growth and the bounded-consumption limit are covered separately.
+
+### Session: 2026-11-29 — continuation
+- Added marketing sub-product default-profile selection, explicit-profile precedence, service-account bootstrap pass-through, isolated native logout, and a success-only native-login sentinel. Added bootstrap flow tests for guarded revoke, cleanup, token injection, and legacy binding handling.
+- Added live macOS granting, inheritable, and other-right staging ACL refusal tests and a combined post-`fstat` growth and bounded-consumption regression. The earlier notes about those missing tests and service-account token exchange are superseded: the accepted bootstrap contract specifies explicit credential pass-through.
+- Final scoped check, format, and all-target clippy exited 0; locked nextest passed 79 tests with no failures or skips. Logs: `final-check-04.log`, `final-fmt-04.log`, `final-clippy-04.log`, and `final-nextest-04.log` in the evidence directory above.
+- **Remaining**: The complete 17-step option and profile matrix has not been established, and live Linux-specific syscalls require a Linux runner. Completion criteria remain unchecked pending verification of the complete assigned contract.
+
+### Session: 2026-11-29 — bootstrap and transport verification
+- Added targeted checks for the ordered bootstrap branches, corrected callback validation ordering and explicit-profile context, and added generated retry/redirect and wiremock replay/cancellation tests. These supersede the earlier bootstrap verification gap; the tests cover the required decision branches, not every possible option combination.
+- Final scoped check, format, clippy and locked nextest exited 0; nextest passed 91 tests with no failures or skips. Evidence: `final-check-06.log`, `final-fmt-06.log`, `final-clippy-06.log`, `final-nextest-06.log` in the plan evidence directory.
+- Live Linux-specific syscalls require a Linux runner, as recorded in the accepted design tradeoff. Formal reviews and workspace integration remain downstream.
+
+### Session: 2026-11-29 — test-integrity revisions
+- Added deterministic concurrent lock publication, complete product scope assertions, middleware failure/forwarding and custom-client tests, and a live invalid-then-valid callback regression for `IMPL01B-GAUTH-LOCK-RACE-TEST-01`, `IMPL01B-GAUTH-SCOPE-MATRIX-TEST-01`, `IMPL01B-GAUTH-BOOTSTRAP-MIDDLEWARE-TEST-01`, and `IMPL01B-GAUTH-CALLBACK-200-TEST-01`.
+- Final scoped check, format, clippy and locked nextest exited 0; nextest passed 99 tests with no failures or skips. Complete logs: `review-final-check-01.log`, `review-final-fmt-01.log`, `review-final-clippy-03.log`, `review-final-nextest-01.log` under the plan evidence directory. Independent review remains pending.

@@ -178,10 +178,10 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] All modules (`secret`, `error`, `pkce`, `codec`, `listener`, `token`, `browser`) implemented under `crates/sdk/noko-oauth/src/`.
-- [ ] Every `.rs` file is strictly `< 1000` lines; zero `unsafe`; zero `std::env::*`; zero `rustix`; zero provider URLs; D12 clean.
-- [ ] `TryRngCore` + `os_rng` entropy error propagation, RFC 7636 S256 vector, full-class `3xx` (`300`, `302`, `304`), post-header stalled-body cancellation, redaction-before-truncation, `TokioProcessSpawner` grace-cancel & detach tests, and all `proptest` suites pass under locked `nextest`.
-- [ ] All 4 verification commands above exit `0`; Progress Log updated below.
+- [x] All modules (`secret`, `error`, `pkce`, `codec`, `listener`, `token`, `browser`) implemented under `crates/sdk/noko-oauth/src/`.
+- [x] Every `.rs` file is strictly `< 1000` lines; zero `unsafe`; zero `std::env::*`; zero `rustix`; zero provider URLs; D12 clean.
+- [x] `TryRngCore` + `os_rng` entropy error propagation, RFC 7636 S256 vector, full-class `3xx` (`300`, `302`, `304`), post-header stalled-body cancellation, redaction-before-truncation, `TokioProcessSpawner` grace-cancel & detach tests, and all `proptest` suites pass under locked `nextest`.
+- [x] All 4 verification commands above exit `0`; Progress Log updated below.
 
 ---
 
@@ -194,3 +194,11 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29
 - **Status**: Normalized for `IMPL-01B` Wave 1 (parallelizable with `p1-04a-noko-fsafe-acl`).
 - **Notes**: Updated `src/token.rs` for full-class `3xx` rejection (`300`, `302`, `304`) before body handling and post-header stalled-body cancellation, and normalized `TokioProcessSpawner` to frozen `tokio::process::Command` alone (zero `rustix`, `kill_on_drop(false)`, `500ms` launch grace + cancel kill).
+
+### Session: 2026-11-29 (implementation)
+- **Status**: Implementation complete; formal review and integration remain downstream.
+- **Notes**: Implemented the seven OAuth modules and scoped regression/property tests. Offline locked library check, scoped formatting and clippy passed; locked nextest passed 23 tests. Complete logs are in `tmp/impl-01b-p1-sdk-oauth-googleauth/p1-04-noko-oauth/`.
+
+### Session: 2026-11-29 (redaction review revision)
+- **Finding**: `IMPL01B-OAUTH-REDACT-ESCAPE-01` addressed by registering percent-encoded secrets and structurally redacting JSON errors before truncation.
+- **Verification**: Scoped offline locked library check, formatting, and clippy passed; locked nextest passed 25 tests with zero failures or skips. Logs and source checksums are in `tmp/impl-01b-p1-sdk-oauth-googleauth/p1-04-noko-oauth/` (`revision-check-*.log`, `revision-source-01.sha256`). Independent review remains pending.
