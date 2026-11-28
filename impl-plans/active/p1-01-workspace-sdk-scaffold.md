@@ -1,7 +1,7 @@
 # IMPL-01 Wave 1: Phase 1 SDK Workspace Wiring and Crate Scaffold
 
 **Plan ID**: `p1-01-workspace-sdk-scaffold`
-**Status**: Ready (Wave 1 — Owner-Authorized for `IMPL-01`)
+**Status**: In Progress (implementation complete; review pending)
 **Parent Umbrellas**: `impl-plans/active/p1-acp-protocol.md`, `impl-plans/active/p1-gatewaykit-graphql.md`, `impl-plans/active/p1-oauth-googleauth.md`
 **Depends On**: None
 **Design Reference**: `design-docs/specs/architecture.md` (§§1.1, 2, 3.2, 7.1–7.2); `design-docs/specs/dependencies.md` (§§1, 2.3); `design-docs/specs/design-aiagents-acp.md` (§§1.1, 8.1–8.2); `design-docs/specs/decisions.md` (`D1`–`D21`)
@@ -105,10 +105,10 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] Root `Cargo.toml` wires `"crates/sdk/*"`, adds all 4 crates to `default-members`, promotes the 6 already-locked crates to `[workspace.dependencies]`, and preserves build profiles verbatim.
-- [ ] All 4 `crates/sdk/*/Cargo.toml` manifests and compiling `src/lib.rs` stubs exist and inherit `[lints] workspace = true`.
-- [ ] `Cargo.lock` updated strictly offline and verified with `--locked`.
-- [ ] All 4 verification commands above exit `0`; Progress Log updated below.
+- [x] Root `Cargo.toml` wires `"crates/sdk/*"`, adds all 4 crates to `default-members`, promotes the 6 already-locked crates to `[workspace.dependencies]`, and preserves build profiles verbatim.
+- [x] All 4 `crates/sdk/*/Cargo.toml` manifests and compiling `src/lib.rs` stubs exist and inherit `[lints] workspace = true`.
+- [x] `Cargo.lock` updated strictly offline and verified with `--locked`.
+- [x] All 4 verification commands above exit `0`; Progress Log updated below.
 
 ---
 
@@ -117,3 +117,7 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-28
 - **Status**: Planned (Wave 1 child plan authored for `IMPL-01`).
 - **Notes**: Ready for execution.
+
+### Session: 2026-11-28 — Implementation
+- **Status**: Scaffold implemented; formal review pending.
+- **Notes**: Added the four SDK workspace manifests and stubs, preserved existing profiles and package metadata, and resolved the lockfile offline. The four required checks passed; the architecture suite ran 12 tests with no failures. Stub dependency warnings are expected until downstream implementation.

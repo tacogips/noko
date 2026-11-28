@@ -1,7 +1,7 @@
 # IMPL-01 Wave 2: crates/sdk/noko-tool-kit Implementation Plan
 
 **Plan ID**: `p1-03-noko-tool-kit`
-**Status**: Ready (Wave 2 — Parallelizable with `p1-02-noko-acp`)
+**Status**: In Progress (Wave 2 — Parallelizable with `p1-02-noko-acp`)
 **Parent Umbrella**: `impl-plans/active/p1-gatewaykit-graphql.md`
 **Depends On**: `p1-01-workspace-sdk-scaffold`
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§§1.1–1.2, 3, 6, 7.2, 8.1); `design-docs/specs/dependencies.md` (§2.3); `design-docs/specs/decisions.md` (`D12`, `D14`, `D15`, `D19`, `D20`, `D21`); `formal/NokoSpec/Protocol/{GatewayKitTier,GatewayKitGqlBudget}.lean`
@@ -116,3 +116,10 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-28
 - **Status**: Planned (Wave 2 child plan authored for `IMPL-01`).
 - **Notes**: Ready for execution after `p1-01-workspace-sdk-scaffold`.
+
+### Session: 2026-11-28 — implementation in progress
+- **Status**: In progress. Initial module and test files were added; integration and complete behavioral coverage remain pending.
+- **Verification**: All four scoped commands passed; locked nextest ran 43 tests. Complete logs are in `tmp/impl-01-p1-sdk-acp-kit-oauth/p1-03-noko-tool-kit/verify-{check,fmt,clippy,nextest}-07.log`.
+- **Known gaps**: Generated budget properties do not yet cover every required cap. Result object serialization uses sorted JSON map keys rather than document order. Additional semantic review of nested JSON/custom-scalar variables and duplicate input-object fields remains necessary.
+- **Notes**: Formal review and workflow finalization follow the implementation phase.
+- **Ownership gap**: Preserving observable JSON object order with the existing `Envelope.data: Option<serde_json::Value>` API requires `serde_json/preserve_order`, which is not enabled in the frozen dependency configuration. The manifest and lockfile are outside this plan's write paths. A checkpoint amendment for those paths or an accepted ordered-response API decision is needed.

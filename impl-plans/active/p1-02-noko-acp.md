@@ -1,7 +1,7 @@
 # IMPL-01 Wave 2: crates/sdk/noko-acp Implementation Plan
 
 **Plan ID**: `p1-02-noko-acp`
-**Status**: Ready (Wave 2 — Parallelizable with `p1-03-noko-tool-kit`)
+**Status**: In Progress (Wave 2 — Parallelizable with `p1-03-noko-tool-kit`)
 **Parent Umbrella**: `impl-plans/active/p1-acp-protocol.md`
 **Depends On**: `p1-01-workspace-sdk-scaffold`
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§§1.1–1.2, 2, 6, 7.2, 8.1); `design-docs/specs/decisions.md` (`D12`, `D14`, `D15`, `D19`, `D20`, `D21`); `formal/NokoSpec/Protocol/{AcpWire,AcpStateMachine}.lean`
@@ -103,3 +103,20 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-28
 - **Status**: Planned (Wave 2 child plan authored for `IMPL-01`).
 - **Notes**: Ready for execution after `p1-01-workspace-sdk-scaffold`.
+
+### Session: 2026-11-28 — partial implementation
+- **Status**: In progress; completion criteria remain unchecked.
+- **Implemented**: Initial wire framing and classification, three-state patches, and protocol version selection.
+- **Remaining**: Transport, connection, versioned types, full server and client, in-process pairing, lifecycle and property suites, and all completion verification.
+- **Notes**: Package verification and formal review remain necessary; the current components do not constitute a complete ACP implementation.
+- **Partial verification**: Four package commands exited 0; nextest ran 5 tests. Required lifecycle and property coverage is still absent.
+
+### Continuation: 2026-11-28
+- **Implemented**: Split-lock stream and in-memory transports, bidirectional connection primitives, negotiation and turn admission state, client update and tracking primitives, partial shared and versioned schemas, and generated-input property tests.
+- **Remaining**: Complete typed v1/v2 schemas, server dispatch and capabilities, client connection and negotiation, in-process pairing, and the full lifecycle and race test suites. Completion criteria remain unchecked.
+- **Verification**: Package gates and current test counts are recorded in plan-local continuation logs; passing partial tests do not establish lifecycle completion.
+
+### Second continuation: 2026-11-28
+- **Implemented**: Initial client negotiation and request routing, server version and capability dispatch, in-process pairing, further versioned wire types, cancellation/shutdown tests, in-process tests, and tool-status properties.
+- **Verification**: The four package commands exited 0; nextest ran 36 tests. Evidence is in the plan-local `*-cont2-final-02.log` files.
+- **Remaining**: Complete typed schemas and full server lifecycle semantics, verify capability paths and downgrade fallback, integrate prompt tracking, and implement and verify all 14 v1 and 23 v2 lifecycle cases. Criteria remain unchecked.
