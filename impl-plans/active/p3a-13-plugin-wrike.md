@@ -1,7 +1,7 @@
 # IMPL-03A Wave 3H: Official Plugin — Wrike (5 Libs, 3 Tier Binaries, Manifest)
 
 **Plan ID**: `p3a-13-plugin-wrike`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p3-plugin-notion-wrike.md`
 **Depends On**: `p3a-02-workspace-plugin-scaffold`
 **Design Reference**: `design-docs/specs/design-plugins-google-productivity.md` (§§1, 4.2, 5 `D21-11`, 6.2); `formal/NokoSpec/Plugins/Productivity/WrikeTier.lean`
@@ -85,3 +85,16 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (Step 4 Planning)
 - **Status**: Ready for Wave 3 execution after `p3a-02`.
+
+### Session: 2026-11-29 (Step 6, partial)
+- **Status**: In Progress. Added preliminary core policy primitives and focused unit tests.
+- **Partial-source verification**: Scoped offline format and Clippy checks passed; scoped nextest passed 4 tests. These checks do not establish acceptance of the unfinished plugin.
+- **Remaining**: Implement the full core transport, file sink, GraphQL, authentication and SDK; all tier capabilities and clients; CLI and binaries; and complete all acceptance verification. The completion criteria remain unchecked.
+
+### Session: 2026-11-29 (Step 6 continuation)
+- Added tier capability metadata and executor-backed clients, bounded correlation traversal, authentication configuration and token-store seam, GraphQL parse limits, and CLI parsing and local search.
+- **Remaining**: Concrete transport, exclusive file sink, GraphQL execution and SDL, OAuth flow, deletion confirmation integration, complete typed clients, and end-to-end CLI execution and verification. The completion criteria remain unchecked.
+
+### Session: 2026-11-29 (Step 6 second continuation)
+- Added bounded HTTP transport, tier-specific SDL, deletion confirmation and specialist task helpers. The exclusive file sink currently fails closed.
+- **Remaining**: Safe exclusive file publication, operational GraphQL executor and CLI, OAuth, retries, complete typed clients, and acceptance verification. The completion criteria remain unchecked.

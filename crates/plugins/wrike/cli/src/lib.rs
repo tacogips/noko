@@ -1,0 +1,349 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+/// Overrides that must never be supplied on the command line.
+pub const FORBIDDEN_FLAGS: [&str; 19] = [
+    "--redirect-uri",
+    "--callback-url",
+    "--identity-label",
+    "--keychain-label",
+    "--certificate",
+    "--private-key",
+    "--insecure",
+    "--allow-insecure",
+    "--trust-bypass",
+    "--no-verify",
+    "--mock-transport",
+    "--fixture",
+    "--fixtures",
+    "--test-mode",
+    "--base-url",
+    "--api-host",
+    "--token",
+    "--access-token",
+    "--client-secret",
+];
+
+/// Parsed invocation, independent of permission tiers.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    Version,
+    Graphql {
+        action: String,
+        argument: Option<String>,
+        options: BTreeMap<String, String>,
+    },
+    Auth {
+        action: String,
+    },
+}
+
+/// Parse arguments excluding the executable name.
+pub fn parse(arguments: &[String]) -> Result<Command, String> {
+    let mut positional = Vec::new();
+    let mut options = BTreeMap::new();
+    let mut index = 0;
+    while index < arguments.len() {
+        let arg = &arguments[index];
+        if FORBIDDEN_FLAGS.iter().any(|flag| {
+            arg == flag
+                || arg
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.starts_with('='))
+        }) {
+            return Err(
+                "Credential, host, certificate, and test overrides are not supported.".into(),
+            );
+        }
+        if arg == "--help" || arg == "-h" {
+            return Ok(Command::Help);
+        }
+        if arg == "--version" {
+            return Ok(Command::Version);
+        }
+        if arg == "--pretty" || arg == "--include-referenced-types" {
+            if options.insert(arg.clone(), String::new()).is_some() {
+                return Err(format!("Duplicate option: {arg}"));
+            }
+        } else if [
+            "--variables",
+            "--variables-file",
+            "--kinds",
+            "--limit",
+            "--select",
+        ]
+        .contains(&arg.as_str())
+        {
+            index += 1;
+            let value = arguments
+                .get(index)
+                .filter(|value| !value.starts_with("--"))
+                .ok_or_else(|| format!("Missing value for {arg}"))?;
+            if options.insert(arg.clone(), value.clone()).is_some() {
+                return Err(format!("Duplicate option: {arg}"));
+            }
+        } else if arg.starts_with('-') && arg != "-" {
+            return Err(format!("Unknown option: {arg}"));
+        } else {
+            positional.push(arg.clone());
+        }
+        index += 1;
+    }
+    if positional.is_empty() {
+        return Ok(Command::Help);
+    }
+    match positional.as_slice() {
+        [group, action]
+            if group == "auth"
+                && ["oauth2", "status", "logout"].contains(&action.as_str())
+                && options.keys().all(|key| key == "--pretty") =>
+        {
+            Ok(Command::Auth {
+                action: action.clone(),
+            })
+        }
+        [group, action, rest @ ..] if group == "graphql" => {
+            let (count, allowed): (usize, &[&str]) = match action.as_str() {
+                "query" => (1, &["--pretty", "--variables"]),
+                "query-file" => (1, &["--pretty", "--variables-file"]),
+                "schema" => (0, &["--pretty"]),
+                "search" => (
+                    1,
+                    &[
+                        "--pretty",
+                        "--kinds",
+                        "--limit",
+                        "--include-referenced-types",
+                    ],
+                ),
+                "operation" => (
+                    1,
+                    &["--pretty", "--variables", "--variables-file", "--select"],
+                ),
+                _ => return Err("Unknown graphql subcommand.".into()),
+            };
+            if rest.len() != count
+                || options.keys().any(|key| !allowed.contains(&key.as_str()))
+                || (options.contains_key("--variables") && options.contains_key("--variables-file"))
+            {
+                return Err("Invalid arguments for graphql command.".into());
+            }
+            if options.get("--limit").is_some_and(|value| {
+                value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|limit| *limit > 0)
+                    .is_none()
+            }) {
+                return Err("Limit must be a positive integer.".into());
+            }
+            Ok(Command::Graphql {
+                action: action.clone(),
+                argument: rest.first().cloned(),
+                options,
+            })
+        }
+        _ => Err("Use graphql or auth with a supported subcommand.".into()),
+    }
+}
+
+/// Run a tier's CLI frame; operations without an executor fail closed.
+pub fn run(tier: &str, arguments: &[String], metadata: &[serde_json::Value], schema: &str) -> i32 {
+    match parse(arguments) {
+        Ok(Command::Help) => {
+            println!(
+                "Wrike {tier}\nUsage: graphql query|query-file|schema|search|operation; auth oauth2|status|logout"
+            );
+            0
+        }
+        Ok(Command::Version) => {
+            println!("noko-wrike-{tier} {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        Ok(Command::Graphql { action, .. }) if action == "schema" => {
+            print!("{schema}");
+            0
+        }
+        Ok(Command::Graphql {
+            action,
+            argument: Some(pattern),
+            options,
+        }) if action == "search" => match search(&pattern, &options, metadata) {
+            Ok(matches) => {
+                let output = if options.contains_key("--pretty") {
+                    serde_json::to_string_pretty(&matches)
+                } else {
+                    serde_json::to_string(&matches)
+                };
+                match output {
+                    Ok(output) => {
+                        println!("{output}");
+                        0
+                    }
+                    Err(_) => {
+                        eprintln!("Unable to serialize search results.");
+                        70
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                2
+            }
+        },
+        Ok(Command::Graphql {
+            action,
+            argument: Some(document),
+            ..
+        }) if action == "query" || action == "query-file" => match preflight(&action, &document) {
+            Ok(()) => {
+                eprintln!("Query execution is not yet available.");
+                70
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                2
+            }
+        },
+        Ok(_) => {
+            eprintln!("This operation is not yet available.");
+            70
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            2
+        }
+    }
+}
+
+/// Validate a document before any credentials or remote operations are accessed.
+pub fn preflight(action: &str, document: &str) -> Result<(), String> {
+    use std::io::Read;
+    let text = if action == "query-file" {
+        let file =
+            std::fs::File::open(document).map_err(|_| "Unable to open query file.".to_owned())?;
+        let mut bytes = Vec::new();
+        file.take((noko_plugin_wrike_core::graphql::MAX_DOCUMENT_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "Unable to read query file.".to_owned())?;
+        String::from_utf8(bytes).map_err(|_| "Query file must be UTF-8.".to_owned())?
+    } else {
+        document.to_owned()
+    };
+    noko_plugin_wrike_core::graphql::parse(&text)
+        .map(|_| ())
+        .map_err(|_| "Invalid GraphQL document.".to_owned())
+}
+
+/// Search the available tier's root operations without accessing credentials or the network.
+pub fn search(
+    pattern: &str,
+    options: &BTreeMap<String, String>,
+    metadata: &[serde_json::Value],
+) -> Result<Vec<serde_json::Value>, String> {
+    if options.contains_key("--include-referenced-types") {
+        return Err("Referenced type search is not yet available.".into());
+    }
+    let regex = regex::Regex::new(pattern).map_err(|_| "Invalid search expression.".to_owned())?;
+    let kinds = options
+        .get("--kinds")
+        .map(|value| value.split(',').map(str::trim).collect::<Vec<_>>());
+    if kinds.as_ref().is_some_and(|values| {
+        values
+            .iter()
+            .any(|value| !["query", "mutation"].contains(value))
+    }) {
+        return Err("Only query and mutation search is available.".into());
+    }
+    let limit = options
+        .get("--limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(usize::MAX);
+    Ok(metadata
+        .iter()
+        .filter(|item| {
+            let Some(field) = item.get("field").and_then(serde_json::Value::as_str) else {
+                return false;
+            };
+            let kind = if item
+                .get("operationClass")
+                .and_then(serde_json::Value::as_str)
+                == Some("read")
+            {
+                "query"
+            } else {
+                "mutation"
+            };
+            regex.is_match(field) && kinds.as_ref().is_none_or(|values| values.contains(&kind))
+        })
+        .take(limit)
+        .cloned()
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preflight_validates_queries_and_bounds_files() {
+        assert!(preflight("query", "{ tasks { id } }").is_ok());
+        assert!(preflight("query", "{").is_err());
+        let file = tempfile::NamedTempFile::new().expect("temporary file");
+        std::fs::write(
+            file.path(),
+            " ".repeat(noko_plugin_wrike_core::graphql::MAX_DOCUMENT_BYTES + 1),
+        )
+        .expect("write fixture");
+        assert!(preflight("query-file", file.path().to_str().expect("utf8 path")).is_err());
+    }
+    #[test]
+    fn searches_only_supplied_metadata_and_selected_kind() {
+        let metadata = vec![
+            serde_json::json!({"field":"tasks", "operationClass":"read"}),
+            serde_json::json!({"field":"updateTask", "operationClass":"write"}),
+        ];
+        let options = BTreeMap::from([("--kinds".to_owned(), "query".to_owned())]);
+        let matches = search("(?i)task", &options, &metadata).expect("valid search");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["field"], "tasks");
+        assert!(search("[", &options, &metadata).is_err());
+    }
+    #[test]
+    fn rejects_forbidden_overrides_even_with_values() {
+        for flag in FORBIDDEN_FLAGS {
+            assert!(parse(&[format!("{flag}=secret")]).is_err());
+        }
+    }
+    #[test]
+    fn parses_and_validates_commands() {
+        let args = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| (*item).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(matches!(
+            parse(&args(&["graphql", "query", "{ tasks { id } }"])),
+            Ok(Command::Graphql { .. })
+        ));
+        assert!(
+            parse(&args(&[
+                "graphql",
+                "operation",
+                "tasks",
+                "--variables",
+                "{}",
+                "--variables-file",
+                "v.json"
+            ]))
+            .is_err()
+        );
+        assert!(parse(&args(&["graphql", "search", "task", "--limit", "0"])).is_err());
+        assert!(matches!(
+            parse(&args(&["auth", "status"])),
+            Ok(Command::Auth { .. })
+        ));
+    }
+}

@@ -4,12 +4,16 @@ use crate::{
     metadata::{Package, WorkspaceGraph},
     scan, violation,
 };
-use std::{collections::HashSet, fs, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::Path,
+};
 
 fn under(p: &Package, prefix: &str) -> bool {
     p.path.starts_with(prefix)
 }
-fn tier(name: &str) -> Option<u8> {
+fn bin_tier(name: &str) -> Option<u8> {
     let suffix = name.rsplit('-').next()?;
     match suffix {
         "reader" | "read" => Some(0),
@@ -19,9 +23,66 @@ fn tier(name: &str) -> Option<u8> {
     }
 }
 
+fn plugin_dep_tier(p: &Package) -> Option<u8> {
+    if !under(p, "crates/plugins") {
+        return None;
+    }
+    match p.name.rsplit('-').next()? {
+        "reader" | "read" => Some(0),
+        "writer" | "write" | "draft" | "outbound" => Some(1),
+        "sender" | "send" | "remove" | "delete" | "deleter" | "admin" | "broker" | "mailbox"
+        | "ingest" => Some(2),
+        _ => None,
+    }
+}
+
+fn plugin_family(path: &Path) -> Option<&str> {
+    let relative = path.strip_prefix("crates/plugins").ok()?;
+    let mut components = relative.components();
+    let family = components.next()?.as_os_str().to_str()?;
+    components.next()?;
+    Some(family)
+}
+
+#[derive(serde::Deserialize)]
+struct UnitsManifest {
+    units: Vec<Unit>,
+}
+
+#[derive(serde::Deserialize)]
+struct Unit {
+    #[serde(default)]
+    tier_forbids: BTreeMap<String, Vec<String>>,
+}
+
+/// Load per-binary forbidden dependencies from the release catalog when present.
+pub fn load_tier_forbids(root: &Path) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
+    let path = root.join("packaging/homebrew/units.toml");
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let manifest: UnitsManifest = toml::from_str(&fs::read_to_string(path)?)?;
+    let mut forbids: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for unit in manifest.units {
+        for (binary, dependencies) in unit.tier_forbids {
+            forbids.entry(binary).or_default().extend(dependencies);
+        }
+    }
+    Ok(forbids)
+}
+
 /// Check dependency rules against a graph, including transitive tier dependencies.
 #[must_use]
 pub fn check_graph(graph: &WorkspaceGraph) -> Vec<ArchViolation> {
+    check_graph_with_forbids(graph, &BTreeMap::new())
+}
+
+/// Check graph rules and explicit per-binary dependency forbids.
+#[must_use]
+pub fn check_graph_with_forbids(
+    graph: &WorkspaceGraph,
+    tier_forbids: &BTreeMap<String, Vec<String>>,
+) -> Vec<ArchViolation> {
     let mut result = Vec::new();
     for p in &graph.packages {
         for name in &p.dependencies {
@@ -56,6 +117,7 @@ pub fn check_graph(graph: &WorkspaceGraph) -> Vec<ArchViolation> {
                 .iter()
                 .any(|x| under(dep, x)))
                 || (under(p, "crates/services") && under(dep, "crates/plugins"))
+                || matches!((plugin_family(&p.path), plugin_family(&dep.path)), (Some(a), Some(b)) if a != b)
             {
                 result.push(violation(
                     RuleId::PluginCoupling,
@@ -64,23 +126,30 @@ pub fn check_graph(graph: &WorkspaceGraph) -> Vec<ArchViolation> {
                 ));
             }
         }
-        if under(p, "bins")
-            && let Some(level) = tier(&p.name)
-        {
+        if under(p, "bins") {
+            let level = bin_tier(&p.name);
+            let forbidden = tier_forbids.get(&p.name);
             let mut pending = p.dependencies.clone();
             let mut seen = HashSet::new();
             while let Some(name) = pending.pop() {
                 if !seen.insert(name.clone()) {
                     continue;
                 }
-                if tier(&name).is_some_and(|t| t > level) {
-                    result.push(violation(
-                        RuleId::TierIsolation,
-                        &p.path,
-                        format!("{} transitively depends on higher tier {}", p.name, name),
-                    ));
-                }
                 if let Some(dep) = graph.packages.iter().find(|x| x.name == name) {
+                    if forbidden.is_some_and(|names| names.contains(&name))
+                        || level.is_some_and(|level| {
+                            plugin_dep_tier(dep).is_some_and(|tier| tier > level)
+                        })
+                    {
+                        result.push(violation(
+                            RuleId::TierIsolation,
+                            &p.path,
+                            format!(
+                                "{} transitively depends on forbidden tier dependency {}",
+                                p.name, name
+                            ),
+                        ));
+                    }
                     pending.extend(dep.dependencies.iter().cloned());
                 }
             }

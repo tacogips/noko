@@ -1,0 +1,24 @@
+id = "google-document-ocr"
+name = "Google Document Ocr"
+version = "0.1.0"
+min_noko_version = "0.1.0"
+description = "Google Document Ocr integration"
+platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+
+[[actions]]
+name = "read"
+executable = "noko-google-document-ocr-reader"
+workflow_ids = ["noko/google-document-ocr-read"]
+host_scopes = []
+
+[[actions]]
+name = "write"
+executable = "noko-google-document-ocr-writer"
+workflow_ids = ["noko/google-document-ocr-write"]
+host_scopes = []
+
+[[actions]]
+name = "delete"
+executable = "noko-google-document-ocr-deleter"
+workflow_ids = ["noko/google-document-ocr-delete"]
+host_scopes = []

@@ -42,7 +42,8 @@ pub fn check_workspace_with_config(
     config: &ArchConfig,
 ) -> anyhow::Result<Vec<ArchViolation>> {
     let graph = metadata::WorkspaceGraph::load(root)?;
-    let mut violations = rules::check_graph(&graph);
+    let forbids = rules::load_tier_forbids(root)?;
+    let mut violations = rules::check_graph_with_forbids(&graph, &forbids);
     violations.extend(rules::unsafe_code_boundary(root, &graph)?);
     violations.extend(scan::check_files(root, config)?);
     Ok(violations)

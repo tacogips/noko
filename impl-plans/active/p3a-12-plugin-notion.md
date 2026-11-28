@@ -1,7 +1,7 @@
 # IMPL-03A Wave 3G: Official Plugin — Notion (4 Libs, 2 Tier Binaries, Manifest)
 
 **Plan ID**: `p3a-12-plugin-notion`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p3-plugin-notion-wrike.md`
 **Depends On**: `p3a-02-workspace-plugin-scaffold`
 **Design Reference**: `design-docs/specs/design-plugins-google-productivity.md` (§§1, 4.1, 5 `D21-10`, 6.2); `formal/NokoSpec/Plugins/Productivity/NotionTier.lean`
@@ -91,3 +91,16 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (Step 4 Planning)
 - **Status**: Ready for Wave 3 execution after `p3a-02`.
+
+### Session: 2026-11-29 (Step 6 Implementation, partial)
+- Added core operation catalog, filename and failure classification helpers, confined upload-root validation, and publish chunking helpers.
+- Focused core and write tests passed (8 tests); helpers are not yet connected to provider dispatch.
+- Remaining: read and mutation resolvers, upload and publish integration, partial-write handling, CLI and tier binaries, hardened server, and full acceptance verification.
+
+### Session: 2026-11-29 (Step 6 continuation 1, partial)
+- Added fixed-origin transport, read request planning and composite read helpers, direct mutation dispatch, upload and legacy validation, page-path helpers, and an initial loopback CLI and tier adapters.
+- Remaining: complete legacy upload and publish orchestration, deferred block IDs and rich-text overflow, connect composite read operations, and complete CLI and GraphQL behavior and behavioral verification.
+
+### Session: 2026-11-29 (Step 6 continuation 2, partial)
+- Connected legacy workflow dispatch, confined uploads, publish paths and deferred children, attachment processing, rich-text splitting, composite reads, and standalone root flags.
+- Remaining: complete GraphQL projection, multiple root fields, complex literals, template rendering and workflow response envelope; verify complete upload and publish behavior end to end offline.

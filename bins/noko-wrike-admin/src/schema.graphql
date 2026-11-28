@@ -1,0 +1,902 @@
+# Wrike admin schema
+
+type PageInfo {
+  resultCount: Int!
+  nextPageToken: String
+}
+
+"""Result of a destructive operation. Contains the confirmed deleted id."""
+type DeletionPayload {
+  deletedId: ID!
+}
+
+input PageInput {
+  pageSize: Int
+  nextPageToken: String
+}
+
+"""Selects exactly one reviewed relation. It never accepts a path."""
+input ScopeInput {
+  accountId: ID
+  categoryId: ID
+  folderId: ID
+  projectId: ID
+  spaceId: ID
+  taskId: ID
+  userId: ID
+}
+
+enum AttachmentPreviewSize {
+  w44
+  w100
+  w200
+  w300
+  w400
+  h400
+}
+
+enum ContactHistoryField {
+  billRate
+  costRate
+}
+
+enum FolderHistoryField {
+  plannedCost
+  plannedFees
+  actualCost
+  actualFees
+  budget
+}
+
+enum SpaceAccessType {
+  Personal
+  Private
+  Public
+}
+
+enum TaskHistoryField {
+  plannedCost
+  plannedFees
+  actualCost
+  actualFees
+}
+
+enum TaskImportance {
+  High
+  Normal
+  Low
+}
+
+enum TaskImportanceInput {
+  High
+  Normal
+  Low
+}
+
+enum TaskStatus {
+  Active
+  Completed
+  Deferred
+  Cancelled
+}
+
+enum TaskStatusInput {
+  Active
+  Completed
+  Deferred
+  Cancelled
+}
+
+enum UserRole {
+  User
+  Collaborator
+}
+
+enum WebhookStatus {
+  Active
+  Suspended
+}
+
+input CopyFolderInput {
+  copyAssignees: Boolean
+  copyAttachments: Boolean
+  copyDescriptions: Boolean
+  folderId: ID!
+  parentId: ID!
+  title: String!
+}
+
+input CreateCommentInput {
+  plainText: Boolean
+  text: String!
+}
+
+input CreateCustomFieldInput {
+  shareIds: [ID!]
+  spaceId: ID
+  title: String!
+  type: String!
+}
+
+input CreateFolderInput {
+  description: String
+  parentFolderId: ID!
+  shareIds: [ID!]
+  title: String!
+}
+
+input CreateGroupInput {
+  memberIds: [ID!]
+  parentId: ID
+  title: String!
+}
+
+input CreateProjectInput {
+  description: String
+  endDate: String
+  ownerIds: [ID!]
+  parentFolderId: ID!
+  startDate: String
+  title: String!
+}
+
+input CreateSpaceInput {
+  accessType: SpaceAccessType
+  description: String
+  memberIds: [ID!]
+  title: String!
+}
+
+input CreateTaskInput {
+  description: String
+  folderId: ID!
+  followerIds: [ID!]
+  importance: TaskImportanceInput
+  responsibleIds: [ID!]
+  status: TaskStatusInput
+  title: String!
+}
+
+input CreateTimelogInput {
+  categoryId: ID
+  comment: String!
+  hours: Float!
+  taskId: ID!
+  trackedDate: String!
+}
+
+input CreateWebhookInput {
+  events: [String!]
+  hookUrl: String!
+  recursive: Boolean
+  secret: String
+}
+
+input CreateWorkflowInput {
+  name: String!
+}
+
+input DeleteAttachmentInput {
+  attachmentId: ID!
+}
+
+input DeleteCommentInput {
+  commentId: ID!
+}
+
+input DeleteFolderInput {
+  folderId: ID!
+}
+
+input DeleteGroupInput {
+  groupId: ID!
+}
+
+input DeleteProjectInput {
+  projectId: ID!
+}
+
+input DeleteSpaceInput {
+  spaceId: ID!
+}
+
+input DeleteTaskInput {
+  taskId: ID!
+}
+
+input DeleteTimelogInput {
+  timelogId: ID!
+}
+
+input DeleteWebhookInput {
+  webhookId: ID!
+}
+
+input InstantRangeInput {
+  end: String
+  start: String
+}
+
+input UpdateAccountInput {
+  metadata: String
+}
+
+input UpdateAttachmentInput {
+  attachmentId: ID!
+  filePath: String!
+}
+
+input UpdateCommentInput {
+  commentId: ID!
+  plainText: Boolean
+  text: String!
+}
+
+input UpdateContactInput {
+  companyName: String
+  contactId: ID!
+  jobRoleId: ID
+  location: String
+  phone: String
+  title: String
+}
+
+input UpdateCustomFieldInput {
+  addShareIds: [ID!]
+  customFieldId: ID!
+  removeShareIds: [ID!]
+  title: String
+}
+
+input UpdateFolderInput {
+  addShareIds: [ID!]
+  description: String
+  folderId: ID!
+  removeShareIds: [ID!]
+  title: String
+}
+
+input UpdateGroupInput {
+  addMemberIds: [ID!]
+  groupId: ID!
+  removeMemberIds: [ID!]
+  title: String
+}
+
+input UpdateProjectInput {
+  description: String
+  endDate: String
+  ownerIds: [ID!]
+  projectId: ID!
+  startDate: String
+  title: String
+}
+
+input UpdateSpaceInput {
+  addMemberIds: [ID!]
+  archived: Boolean
+  description: String
+  removeMemberIds: [ID!]
+  spaceId: ID!
+  title: String
+}
+
+input UpdateTaskInput {
+  addResponsibleIds: [ID!]
+  customStatusId: ID
+  description: String
+  importance: TaskImportanceInput
+  removeResponsibleIds: [ID!]
+  status: TaskStatusInput
+  taskId: ID!
+  title: String
+}
+
+input UpdateTimelogInput {
+  categoryId: ID
+  comment: String
+  hours: Float
+  timelogId: ID!
+  trackedDate: String
+}
+
+input UpdateUserInput {
+  external: Boolean
+  role: UserRole
+  userId: ID!
+}
+
+input UpdateWebhookStatusInput {
+  status: WebhookStatus!
+  webhookId: ID!
+}
+
+input UpdateWorkflowInput {
+  hidden: Boolean
+  name: String
+  workflowId: ID!
+}
+
+input UploadFolderAttachmentInput {
+  filePath: String!
+  folderId: ID!
+}
+
+input UploadTaskAttachmentInput {
+  filePath: String!
+  taskId: ID!
+}
+
+type AccessRole {
+  id: ID!
+  title: String
+  description: String
+}
+
+type Account {
+  id: ID!
+  name: String
+  dateFormat: String
+  firstDayOfWeek: String
+  workDays: [String!]
+  rootFolderId: ID
+  recycleBinId: ID
+  createdDate: String
+  subscription: AccountSubscription
+  metadata: [MetadataEntry!]
+}
+
+type AccountSubscription {
+  type: String
+  suspended: Boolean
+  paid: Boolean
+  userLimit: Int
+  expiryDate: String
+}
+
+type Attachment {
+  id: ID!
+  authorId: ID
+  name: String
+  createdDate: String
+  version: Int
+  type: String
+  contentType: String
+  size: Int
+  taskId: ID
+  folderId: ID
+  commentId: ID
+  currentAttachmentId: ID
+  previewUrl: String
+  url: String
+  width: Int
+  height: Int
+}
+
+type AttachmentDownloadURL {
+  id: ID!
+  url: String
+  name: String
+  contentType: String
+  size: Int
+}
+
+type BudgetMetricHistoryItem {
+  value: Float!
+  startDate: String!
+  endDate: String
+}
+
+type BudgetRateHistoryItem {
+  rateValue: Float
+  startDate: String
+  endDate: String
+  rateSource: String
+}
+
+type Comment {
+  id: ID!
+  authorId: ID
+  text: String
+  createdDate: String
+  updatedDate: String
+  taskId: ID
+  folderId: ID
+  type: String
+}
+
+type Contact {
+  id: ID!
+  firstName: String
+  lastName: String
+  type: String
+  profiles: [ContactProfile!]
+  avatarUrl: String
+  timezone: String
+  locale: String
+  deleted: Boolean
+  memberIds: [ID!]
+  metadata: [MetadataEntry!]
+  myTeam: Boolean
+  title: String
+  companyName: String
+  phone: String
+  location: String
+}
+
+type ContactChangeHistory {
+  id: ID!
+  billRateHistory: [BudgetRateHistoryItem!]
+  costRateHistory: [BudgetRateHistoryItem!]
+}
+
+type ContactProfile {
+  accountId: ID
+  email: String
+  role: String
+  external: Boolean
+  admin: Boolean
+  owner: Boolean
+}
+
+type CustomField {
+  id: ID!
+  accountId: ID
+  title: String
+  type: String
+  spaceId: ID
+  sharedIds: [ID!]
+  settings: CustomFieldSettings
+}
+
+type CustomFieldSettings {
+  inheritanceType: String
+  decimalPlaces: Int
+  useThousandsSeparator: Boolean
+  aggregation: String
+  currency: String
+  values: [String!]
+  allowOtherValues: Boolean
+  readOnly: Boolean
+}
+
+type CustomFieldValue {
+  id: ID!
+  value: String
+}
+
+type CustomStatus {
+  id: ID!
+  name: String
+  standardName: Boolean
+  color: String
+  standard: Boolean
+  group: String
+  hidden: Boolean
+}
+
+type DownloadedFile {
+  path: String!
+  byteCount: Int!
+  contentType: String
+}
+
+type Folder {
+  id: ID!
+  accountId: ID
+  title: String
+  createdDate: String
+  updatedDate: String
+  description: String
+  sharedIds: [ID!]
+  parentIds: [ID!]
+  childIds: [ID!]
+  superParentIds: [ID!]
+  scope: String
+  hasAttachments: Boolean
+  permalink: String
+  workflowId: ID
+  space: Boolean
+  color: String
+  project: ProjectDetail
+  customFields: [CustomFieldValue!]
+  metadata: [MetadataEntry!]
+}
+
+type FolderChangeHistory {
+  id: ID!
+  project: FolderProjectHistory
+}
+
+type FolderProjectHistory {
+  plannedCost: [BudgetMetricHistoryItem!]
+  plannedFees: [BudgetMetricHistoryItem!]
+  actualCost: [BudgetMetricHistoryItem!]
+  actualFees: [BudgetMetricHistoryItem!]
+  budget: [BudgetMetricHistoryItem!]
+}
+
+type Group {
+  id: ID!
+  accountId: ID
+  title: String
+  memberIds: [ID!]
+  childIds: [ID!]
+  parentIds: [ID!]
+  avatarUrl: String
+  myTeam: Boolean
+  metadata: [MetadataEntry!]
+}
+
+type MetadataEntry {
+  key: String!
+  value: String
+}
+
+type Project {
+  id: ID!
+  accountId: ID
+  title: String
+  createdDate: String
+  updatedDate: String
+  description: String
+  sharedIds: [ID!]
+  parentIds: [ID!]
+  childIds: [ID!]
+  superParentIds: [ID!]
+  scope: String
+  hasAttachments: Boolean
+  permalink: String
+  workflowId: ID
+  space: Boolean
+  color: String
+  project: ProjectDetail
+  customFields: [CustomFieldValue!]
+  metadata: [MetadataEntry!]
+}
+
+type ProjectDetail {
+  authorId: ID
+  ownerIds: [ID!]
+  customStatusId: ID
+  startDate: String
+  endDate: String
+  createdDate: String
+  completedDate: String
+  contractType: String
+}
+
+type Space {
+  id: ID!
+  title: String
+  avatarUrl: String
+  accessType: String
+  archived: Boolean
+  guestRoleId: ID
+  defaultProjectWorkflowId: ID
+  defaultTaskWorkflowId: ID
+  description: String
+  members: [SpaceMember!]
+}
+
+type SpaceMember {
+  id: ID!
+  accessRoleId: ID
+  manager: Boolean
+}
+
+type Task {
+  id: ID!
+  accountId: ID
+  title: String
+  description: String
+  briefDescription: String
+  status: String
+  importance: String
+  createdDate: String
+  updatedDate: String
+  completedDate: String
+  dates: TaskDates
+  scope: String
+  authorIds: [ID!]
+  responsibleIds: [ID!]
+  customStatusId: ID
+  hasAttachments: Boolean
+  permalink: String
+  priority: String
+  followedByMe: Boolean
+  followerIds: [ID!]
+  superTaskIds: [ID!]
+  subTaskIds: [ID!]
+  dependencyIds: [ID!]
+  parentIds: [ID!]
+  superParentIds: [ID!]
+  sharedIds: [ID!]
+  customFields: [CustomFieldValue!]
+  metadata: [MetadataEntry!]
+}
+
+type TaskChangeHistory {
+  id: ID!
+  plannedCost: [BudgetMetricHistoryItem!]
+  plannedFees: [BudgetMetricHistoryItem!]
+  actualCost: [BudgetMetricHistoryItem!]
+  actualFees: [BudgetMetricHistoryItem!]
+}
+
+type TaskDates {
+  type: String
+  duration: Int
+  start: String
+  due: String
+  workOnWeekends: Boolean
+}
+
+type Timelog {
+  id: ID!
+  taskId: ID
+  userId: ID
+  categoryId: ID
+  billingType: String
+  hours: Float
+  createdDate: String
+  updatedDate: String
+  trackedDate: String
+  comment: String
+  approvalStatus: String
+  exportStatus: String
+}
+
+type User {
+  id: ID!
+  firstName: String
+  lastName: String
+  type: String
+  profiles: [ContactProfile!]
+  avatarUrl: String
+  timezone: String
+  locale: String
+  deleted: Boolean
+  me: Boolean
+  memberIds: [ID!]
+  myTeam: Boolean
+  title: String
+  companyName: String
+  phone: String
+  location: String
+}
+
+type UserType {
+  id: ID!
+  title: String
+  licenseType: String
+}
+
+type Webhook {
+  id: ID!
+  accountId: ID
+  folderId: ID
+  spaceId: ID
+  hookUrl: String
+  status: String
+  events: [String!]
+  recursive: Boolean
+}
+
+type Workflow {
+  id: ID!
+  name: String
+  standard: Boolean
+  hidden: Boolean
+  customStatuses: [CustomStatus!]
+}
+
+type TaskConnection {
+  nodes: [Task!]!
+  pageInfo: PageInfo!
+}
+
+type TimelogConnection {
+  nodes: [Timelog!]!
+  pageInfo: PageInfo!
+}
+
+type AccountPayload {
+  account: Account!
+}
+
+type AttachmentPayload {
+  attachment: Attachment!
+}
+
+type CommentPayload {
+  comment: Comment!
+}
+
+type ContactPayload {
+  contact: Contact!
+}
+
+type CustomFieldPayload {
+  customField: CustomField!
+}
+
+type FolderPayload {
+  folder: Folder!
+}
+
+type GroupPayload {
+  group: Group!
+}
+
+type ProjectPayload {
+  project: Project!
+}
+
+type SpacePayload {
+  space: Space!
+}
+
+type TaskPayload {
+  task: Task!
+}
+
+type TimelogPayload {
+  timelog: Timelog!
+}
+
+type UserPayload {
+  user: User!
+}
+
+type WebhookPayload {
+  webhook: Webhook!
+}
+
+type WorkflowPayload {
+  workflow: Workflow!
+}
+
+type Query {
+  """Lists the access roles available in the current account. Capability: accessRoles.list."""
+  accessRoles: [AccessRole!]!
+  """Returns the current Wrike account. Capability: account.get."""
+  account: Account
+  """Returns one attachment's metadata by its opaque identifier. Capability: attachments.get."""
+  attachment(id: ID!): Attachment
+  """Downloads one attachment's content to destination. The path must not already exist; an existing file is never replaced. Capability: attachments.download."""
+  attachmentDownload(destination: String!, id: ID!): DownloadedFile!
+  """Returns a time-limited download URL for one attachment. No bytes are transferred. Capability: attachments.url."""
+  attachmentDownloadUrl(id: ID!): AttachmentDownloadURL
+  """Downloads one attachment's preview to destination. The path must not already exist; an existing file is never replaced. Capability: attachments.preview."""
+  attachmentPreview(destination: String!, id: ID!, size: AttachmentPreviewSize): DownloadedFile!
+  """Lists attachment metadata for the account, a folder, a project, or a task. Capability: attachments.list."""
+  attachments(createdDate: String, scope: ScopeInput, versions: Boolean, withUrls: Boolean): [Attachment!]!
+  """Returns one comment by its opaque identifier. Capability: comments.get."""
+  comment(id: ID!): Comment
+  """Lists comments for the account, a folder, a project, or a task. Capability: comments.list."""
+  comments(createdDate: InstantRangeInput, limit: Int, plainText: Boolean, scope: ScopeInput, types: [String!]): [Comment!]!
+  """Returns one contact by its opaque identifier. Capability: contacts.get."""
+  contact(id: ID!): Contact
+  """Lists contacts in the current account, optionally filtered by type. Capability: contacts.list."""
+  contacts(deleted: Boolean, me: Boolean, types: [String!]): [Contact!]!
+  """Returns bill and cost rate history for the given contacts. Capability: contacts.history."""
+  contactsHistory(fields: [ContactHistoryField!], ids: [ID!]!, updatedDate: InstantRangeInput): [ContactChangeHistory!]!
+  """Returns one custom field definition by its opaque identifier. Capability: customFields.get."""
+  customField(id: ID!): CustomField
+  """Lists custom field definitions for the account or a space. Capability: customFields.list."""
+  customFields(scope: ScopeInput): [CustomField!]!
+  """Returns one folder by its opaque identifier. Capability: folders.get."""
+  folder(id: ID!): Folder
+  """Lists folders for the account, a space, or a parent folder. Capability: folders.list."""
+  folders(deleted: Boolean, descendants: Boolean, metadata: String, permalink: String, scope: ScopeInput, updatedDate: InstantRangeInput): [Folder!]!
+  """Returns budget-metric history for the given folders or projects. Capability: folders.history."""
+  foldersHistory(fields: [FolderHistoryField!], ids: [ID!]!, updatedDate: InstantRangeInput): [FolderChangeHistory!]!
+  """Returns one user group by its opaque identifier. Capability: groups.get."""
+  group(id: ID!): Group
+  """Lists user groups in the current account. Capability: groups.list."""
+  groups(metadata: String): [Group!]!
+  """Returns one project by its opaque identifier. Capability: projects.get."""
+  project(id: ID!): Project
+  """Lists projects for the account, a space, or a parent folder. Capability: projects.list."""
+  projects(deleted: Boolean, descendants: Boolean, metadata: String, permalink: String, project: Boolean, scope: ScopeInput, updatedDate: InstantRangeInput): [Project!]!
+  """Returns one space by its opaque identifier. Capability: spaces.get."""
+  space(id: ID!): Space
+  """Lists spaces in the current account. Capability: spaces.list."""
+  spaces(accessTypes: [String!], title: String, userIsMember: Boolean, withArchived: Boolean): [Space!]!
+  """Returns one task by its opaque identifier. Capability: tasks.get."""
+  task(id: ID!): Task
+  """Searches tasks in the account, a folder, a project, or a space. Capability: tasks.list."""
+  tasks(descendants: Boolean, importance: TaskImportance, page: PageInput, responsibles: [ID!], scope: ScopeInput, status: TaskStatus, subTasks: Boolean, title: String, updatedDate: InstantRangeInput): TaskConnection
+  """Returns budget-metric history for the given tasks. Capability: tasks.history."""
+  tasksHistory(fields: [TaskHistoryField!], ids: [ID!]!, updatedDate: InstantRangeInput): [TaskChangeHistory!]!
+  """Returns one timelog by its opaque identifier. Capability: timelogs.get."""
+  timelog(id: ID!): Timelog
+  """Lists timelogs for the account, a user, a folder, a project, a task, or a category. Capability: timelogs.list."""
+  timelogs(billingTypes: [String!], descendants: Boolean, me: Boolean, page: PageInput, plainText: Boolean, scope: ScopeInput, trackedDate: String, updatedDate: InstantRangeInput): TimelogConnection
+  """Returns one user by its opaque identifier. Capability: users.get."""
+  user(id: ID!): User
+  """Lists the user types configured for the current account. Capability: users.types.list."""
+  userTypes: [UserType!]!
+  """Returns one webhook registration by its opaque identifier. Capability: webhooks.get."""
+  webhook(id: ID!): Webhook
+  """Lists webhook registrations visible to this API application. Capability: webhooks.list."""
+  webhooks: [Webhook!]!
+  """Lists the workflows configured for the current account. Capability: workflows.list."""
+  workflows: [Workflow!]!
+}
+
+type Mutation {
+  """Copies a folder into an explicit parent folder. Capability: folders.copy."""
+  copyFolder(input: CopyFolderInput!): FolderPayload
+  """Creates a comment on an explicit task, folder, or project. Capability: comments.create."""
+  createComment(input: CreateCommentInput!, scope: ScopeInput!): CommentPayload
+  """Creates an account or space custom field. Capability: customFields.create."""
+  createCustomField(input: CreateCustomFieldInput!): CustomFieldPayload
+  """Creates a folder under an explicit parent folder. Capability: folders.create."""
+  createFolder(input: CreateFolderInput!): FolderPayload
+  """Creates a user group with an explicit member list. Capability: groups.create."""
+  createGroup(input: CreateGroupInput!): GroupPayload
+  """Creates a project under an explicit parent folder. Capability: projects.create."""
+  createProject(input: CreateProjectInput!): ProjectPayload
+  """Creates a space. Capability: spaces.create."""
+  createSpace(input: CreateSpaceInput!): SpacePayload
+  """Creates a task in an explicit folder or project. Capability: tasks.create."""
+  createTask(input: CreateTaskInput!): TaskPayload
+  """Records a timelog entry against an explicit task. Capability: timelogs.create."""
+  createTimelog(input: CreateTimelogInput!): TimelogPayload
+  """Registers a webhook for the account, a folder, a project, or a space. Capability: webhooks.create."""
+  createWebhook(input: CreateWebhookInput!, scope: ScopeInput): WebhookPayload
+  """Creates an account workflow. Capability: workflows.create."""
+  createWorkflow(input: CreateWorkflowInput!): WorkflowPayload
+  """DESTRUCTIVE. Deletes one attachment. Capability: attachments.delete."""
+  deleteAttachment(input: DeleteAttachmentInput!): DeletionPayload
+  """DESTRUCTIVE. Deletes one comment. Capability: comments.delete."""
+  deleteComment(input: DeleteCommentInput!): DeletionPayload
+  """DESTRUCTIVE. Deletes one folder, moving it and its descendants to the Recycle Bin. Capability: folders.delete."""
+  deleteFolder(input: DeleteFolderInput!): DeletionPayload
+  """DESTRUCTIVE. Deletes one user group. Capability: groups.delete."""
+  deleteGroup(input: DeleteGroupInput!): DeletionPayload
+  """DESTRUCTIVE. Deletes one project, moving it and its descendants to the Recycle Bin. Capability: projects.delete."""
+  deleteProject(input: DeleteProjectInput!): DeletionPayload
+  """DESTRUCTIVE. Deletes one space. Capability: spaces.delete."""
+  deleteSpace(input: DeleteSpaceInput!): DeletionPayload
+  """DESTRUCTIVE. Deletes one task. Capability: tasks.delete."""
+  deleteTask(input: DeleteTaskInput!): DeletionPayload
+  """DESTRUCTIVE. Deletes one timelog entry. Capability: timelogs.delete."""
+  deleteTimelog(input: DeleteTimelogInput!): DeletionPayload
+  """DESTRUCTIVE. Deletes one webhook registration. Capability: webhooks.delete."""
+  deleteWebhook(input: DeleteWebhookInput!): DeletionPayload
+  """Updates account-level metadata. Capability: account.update."""
+  updateAccount(input: UpdateAccountInput!): AccountPayload
+  """Uploads a new version of an existing attachment. Capability: attachments.update."""
+  updateAttachment(input: UpdateAttachmentInput!): AttachmentPayload
+  """Updates a comment's text. Capability: comments.update."""
+  updateComment(input: UpdateCommentInput!): CommentPayload
+  """Updates one contact's profile fields. Capability: contacts.update."""
+  updateContact(input: UpdateContactInput!): ContactPayload
+  """Updates a custom field definition or its named sharing. Capability: customFields.update."""
+  updateCustomField(input: UpdateCustomFieldInput!): CustomFieldPayload
+  """Updates a folder's fields or named sharing. Capability: folders.update."""
+  updateFolder(input: UpdateFolderInput!): FolderPayload
+  """Updates a user group's title or named membership. Capability: groups.update."""
+  updateGroup(input: UpdateGroupInput!): GroupPayload
+  """Updates a project's fields. Capability: projects.update."""
+  updateProject(input: UpdateProjectInput!): ProjectPayload
+  """Updates a space's fields or named membership. Capability: spaces.update."""
+  updateSpace(input: UpdateSpaceInput!): SpacePayload
+  """Updates a task's fields or named assignees. Capability: tasks.update."""
+  updateTask(input: UpdateTaskInput!): TaskPayload
+  """Updates a timelog entry. Capability: timelogs.update."""
+  updateTimelog(input: UpdateTimelogInput!): TimelogPayload
+  """Updates one user's account role. Capability: users.update."""
+  updateUser(input: UpdateUserInput!): UserPayload
+  """Suspends or reactivates a webhook registration. Capability: webhooks.update."""
+  updateWebhookStatus(input: UpdateWebhookStatusInput!): WebhookPayload
+  """Updates an account workflow. Capability: workflows.update."""
+  updateWorkflow(input: UpdateWorkflowInput!): WorkflowPayload
+  """Uploads a local file as a folder or project attachment. Capability: attachments.upload.folder."""
+  uploadFolderAttachment(input: UploadFolderAttachmentInput!): AttachmentPayload
+  """Uploads a local file as a task attachment. Capability: attachments.upload.task."""
+  uploadTaskAttachment(input: UploadTaskAttachmentInput!): AttachmentPayload
+}

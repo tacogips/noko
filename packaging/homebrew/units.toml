@@ -99,7 +99,7 @@ targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
 version_command = "--version"
 description = "Tier-isolated Google Docs, Sheets, and Drive CLI and plugin tools"
 libexec = []
-tier_forbids = { "noko-google-docs-reader" = ["noko-plugin-gdocs-write"], "noko-google-sheet-reader" = ["noko-plugin-gdocs-write"], "noko-google-drive-reader" = ["noko-plugin-gdocs-write"] }
+tier_forbids = { "noko-google-docs-reader" = ["noko-plugin-gdocs-write"], "noko-google-sheet-reader" = ["noko-plugin-gdocs-write"], "noko-google-drive-reader" = ["noko-plugin-gdocs-write"], "noko-google-docs-writer" = ["noko-plugin-gdocs-read"], "noko-google-sheet-writer" = ["noko-plugin-gdocs-read"], "noko-google-drive-writer" = ["noko-plugin-gdocs-read"] }
 
 [[units]]
 name = "noko-google-calendar"
@@ -112,7 +112,7 @@ targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
 version_command = "--version"
 description = "Tier-isolated Google Calendar CLI and plugin tools"
 libexec = []
-tier_forbids = { "noko-google-calendar-reader" = ["noko-plugin-gcalendar-write"] }
+tier_forbids = { "noko-google-calendar-reader" = ["noko-plugin-gcal-write"] }
 
 [[units]]
 name = "noko-google-marketing"
@@ -132,13 +132,13 @@ name = "noko-google-document-ocr"
 kind = "formula"
 standalone_only = false
 plugin_dir = "crates/plugins/google-document-ocr"
-binaries = ["noko-google-document-ocr"]
-formulas = ["noko-google-document-ocr"]
+binaries = ["noko-google-document-ocr-reader", "noko-google-document-ocr-writer", "noko-google-document-ocr-deleter", "noko-google-document-ocr"]
+formulas = ["noko-google-document-ocr-reader", "noko-google-document-ocr-writer", "noko-google-document-ocr-deleter", "noko-google-document-ocr"]
 targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
 version_command = "--version"
-description = "Google Document OCR CLI and plugin tool"
+description = "Tier-isolated Google Document OCR CLI and plugin tools"
 libexec = []
-tier_forbids = {}
+tier_forbids = { "noko-google-document-ocr-reader" = ["noko-plugin-gocr-write", "noko-plugin-gocr-delete"], "noko-google-document-ocr-writer" = ["noko-plugin-gocr-delete"], "noko-google-document-ocr-deleter" = ["noko-plugin-gocr-write"] }
 
 [[units]]
 name = "noko-notion"
@@ -158,13 +158,13 @@ name = "noko-youtube"
 kind = "formula"
 standalone_only = false
 plugin_dir = "crates/plugins/youtube"
-binaries = ["noko-youtube"]
-formulas = ["noko-youtube"]
+binaries = ["noko-youtube-reader", "noko-youtube"]
+formulas = ["noko-youtube-reader", "noko-youtube"]
 targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
 version_command = "--version"
-description = "YouTube data and transcript CLI and plugin tool"
+description = "Tier-isolated YouTube data and transcript CLI and plugin tools"
 libexec = []
-tier_forbids = {}
+tier_forbids = { "noko-youtube-reader" = ["noko-plugin-youtube-write"] }
 
 [[units]]
 name = "noko-wrike"

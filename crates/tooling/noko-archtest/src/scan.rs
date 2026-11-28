@@ -424,6 +424,22 @@ pub fn check_files(root: &Path, config: &ArchConfig) -> anyhow::Result<Vec<ArchV
             }
         }
     }
+    let plugins = root.join("crates/plugins");
+    if plugins.exists() {
+        for entry in fs::read_dir(plugins)? {
+            let manifest = entry?.path().join("noko-plugin.toml");
+            if manifest.is_file() {
+                let metadata: toml::Value = fs::read_to_string(&manifest)?.parse()?;
+                if description_has_banned_word(&metadata) {
+                    out.push(violation(
+                        RuleId::GatewayBan,
+                        manifest.strip_prefix(root)?,
+                        "prohibited plugin description wording",
+                    ));
+                }
+            }
+        }
+    }
     let units = root.join("packaging/homebrew/units.toml");
     if units.exists() {
         let metadata: toml::Value = fs::read_to_string(&units)?.parse()?;

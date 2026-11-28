@@ -83,3 +83,13 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (Step 4 Planning)
 - **Status**: Ready for Wave 3 execution after `p3a-02`.
+
+### Session: 2026-11-29 (Step 6 partial implementation)
+- **Status**: In Progress. Added local mutation safety checks, manager-link progress state, OAuth scope selection, and fail-closed help/version entrypoints with focused unit tests.
+- **Remaining**: Product REST clients, profile configuration, secure token storage, OAuth operations, catalog, mutation builders and network dispatch, tier command handling, and complete behavioral verification. Completion criteria remain unchecked.
+- **Review**: Formal integrity and adversarial review are downstream; no acceptance is claimed.
+
+### Session: 2026-11-29 (Step 6 continuation)
+- **Status**: In Progress. Added tier command routes, scoped OAuth and private storage integration, profile validation for explicitly configured profiles, product reader requests, campaign and removal operations, manager-link and customer-client operations, catalog entries, and focused tests.
+- **Verification**: Scoped offline formatting and clippy passed; nextest passed 30 tests. Logs are in `tmp/impl-03a-p3a-plugins-google-productivity/p3a-08-plugin-google-marketing/check-agent-12-{fmt,clippy,nextest}.log`.
+- **Outstanding**: Full manager-link validation remains unresolved because a validate-only invitation does not create the resource required by lookup and acceptance. Default profile discovery, complete catalog and reader coverage, and end-to-end OAuth/provider behavior require further verification. Both completion criteria remain unchecked.

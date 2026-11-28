@@ -1,7 +1,7 @@
 # IMPL-03A Wave 3A: Layer 1 `noko-google-auth` `Rs256Signer` & Structured `OAuthClient`
 
 **Plan ID**: `p3a-03-google-auth-extensions`
-**Status**: Ready
+**Status**: In Progress
 **Depends On**: `p3a-02-workspace-plugin-scaffold`
 **Design Reference**: `design-docs/specs/architecture.md` (§3.2); `design-docs/specs/design-plugins-google-productivity.md` (§§2.1, 3.6, 3.7, 5 `D21-08`/`D21-09`, 8.5); `formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean`
 
@@ -90,8 +90,8 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] `Rs256Signer` (PKCS#8 + PKCS#1, `ring` + `base64` + `zeroize`) and `OAuthClient` (pre-truncation `invalid_rapt` classification) implemented and re-exported from `crates/sdk/noko-google-auth/src/lib.rs`.
-- [ ] All unit/wiremock tests pass; every `.rs` file `< 1000` lines; zero `unsafe`; zero `std::env::var*`; Progress Log updated below.
+- [x] `Rs256Signer` (PKCS#8 + PKCS#1, `ring` + `base64` + `zeroize`) and `OAuthClient` (pre-truncation `invalid_rapt` classification) implemented and re-exported from `crates/sdk/noko-google-auth/src/lib.rs`.
+- [x] All unit/wiremock tests pass; every `.rs` file `< 1000` lines; zero `unsafe`; zero `std::env::var*`; Progress Log updated below.
 
 ---
 
@@ -99,3 +99,11 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (Step 4 Planning)
 - **Status**: Ready for Wave 3A execution after `p3a-02-workspace-plugin-scaffold`.
+
+### Session: 2026-11-29 (Step 6 Implementation)
+- Implemented in-process PKCS#8/PKCS#1 RS256 signing and structured OAuth exchanges with pre-truncation reauthentication classification and redacted diagnostics.
+- Package-scoped offline fmt and clippy passed; nextest passed 103 tests. Formal review and integration remain downstream.
+
+### Session: 2026-11-29 (Test Integrity Revision)
+- Corrected secret-only redaction and strict PEM footer handling; added OAuth success, error, redaction, and RS256 regression coverage for P3A-03-F1, F2, and F3.
+- Offline package fmt and clippy passed; nextest passed 107 tests with none skipped. Independent review remains pending.

@@ -1,0 +1,42 @@
+id = "google-documents"
+name = "Google Documents"
+version = "0.1.0"
+min_noko_version = "0.1.0"
+description = "Google Documents integration"
+platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+
+[[actions]]
+name = "docs-read"
+executable = "noko-google-docs-reader"
+workflow_ids = ["noko/google-docs-read", "riela/google-docs-gateway-read"]
+host_scopes = []
+
+[[actions]]
+name = "docs-write"
+executable = "noko-google-docs-writer"
+workflow_ids = ["noko/google-docs-write", "riela/google-docs-gateway-write"]
+host_scopes = []
+
+[[actions]]
+name = "sheet-read"
+executable = "noko-google-sheet-reader"
+workflow_ids = ["noko/google-sheet-read", "riela/google-sheet-gateway-read"]
+host_scopes = []
+
+[[actions]]
+name = "sheet-write"
+executable = "noko-google-sheet-writer"
+workflow_ids = ["noko/google-sheet-write", "riela/google-sheet-gateway-write"]
+host_scopes = []
+
+[[actions]]
+name = "drive-read"
+executable = "noko-google-drive-reader"
+workflow_ids = ["noko/google-drive-read", "riela/google-drive-gateway-read"]
+host_scopes = []
+
+[[actions]]
+name = "drive-write"
+executable = "noko-google-drive-writer"
+workflow_ids = ["noko/google-drive-write", "riela/google-drive-gateway-write"]
+host_scopes = []

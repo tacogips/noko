@@ -89,3 +89,9 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (Step 4 Planning)
 - **Status**: Ready for Wave 3 execution after `p3a-02`.
+
+### Session: 2026-11-29 (Step 6 partial implementation)
+- **Status**: Blocked; completion criteria remain open.
+- Added partial core, read and write implementations, upload state-machine tests, and preliminary CLI and binary bindings. Provider operations, authentication and CLI integration remain incomplete.
+- Secure staged download/export cleanup requires a pinned removal primitive that `noko-fsafe::Root` does not expose. The foundation crate is outside this plan's write paths; resume after an approved primitive is provided or the authorized scope is amended.
+- Focused tests and final scoped verification are recorded under `tmp/impl-03a-p3a-plugins-google-productivity/p3a-06-plugin-google-documents/`; formal reviews remain downstream.

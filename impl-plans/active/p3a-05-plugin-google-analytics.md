@@ -1,7 +1,7 @@
 # IMPL-03A Wave 3B: Official Plugin — Google Analytics (5 Libs, 3 Tier Binaries, Manifest)
 
 **Plan ID**: `p3a-05-plugin-google-analytics`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md`
 **Depends On**: `p3a-02-workspace-plugin-scaffold`
 **Design Reference**: `design-docs/specs/design-plugins-google-productivity.md` (§§1, 2, 3.2, 5 `D21-01`/`D21-03`/`D21-04`, 6.2); `formal/NokoSpec/Plugins/Google/DocsCalendarMutate.lean`; `formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean`
@@ -91,3 +91,17 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (Step 4 Planning)
 - **Status**: Ready for Wave 3 execution after `p3a-02`.
+
+### Session: 2026-11-29 (Step 6 Implementation)
+- Added a standalone D21-03 failure classifier and focused tests. It is not yet connected to API execution.
+- The capability catalog, GraphQL preparation and execution, storage, tier implementations, and CLI binaries remain outstanding. Completion criteria remain unchecked.
+- Scoped formatting passed and nextest passed 2 tests. Scoped clippy failed on an unused import in sibling `crates/sdk/noko-google-auth/src/rs256.rs`; logs are under `tmp/impl-03a-p3a-plugins-google-productivity/p3a-05-plugin-google-analytics/`.
+
+### Session: 2026-11-29 (Step 6 Continuation)
+- Added privilege names, profile collision validation, bounded preflight, resource and endpoint guards, secret and scope helpers, and a `gaAccount` resolver with tests.
+- The other 118 reader and 169 mutation capabilities, full runtime, auth and storage integration, CLI and binaries remain outstanding. The account resolver still lacks refresh and retry. Completion criteria remain unchecked.
+- The earlier sibling clippy error cleared on the moving shared tree; final scoped checks are recorded in the plan-local evidence directory.
+
+### Session: 2026-11-29 (Step 6 Second Continuation)
+- Connected two reader queries and a partial CLI and three binaries, and added error mapping and a delete confirmation guard.
+- The remaining 117 reader and 169 mutation capabilities, stored credential bootstrap, retry and refresh, complete CLI and delete integration remain outstanding. Completion criteria remain unchecked.

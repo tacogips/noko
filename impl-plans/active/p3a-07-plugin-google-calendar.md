@@ -1,7 +1,7 @@
 # IMPL-03A Wave 3D: Official Plugin — Google Calendar (4 Libs, 2 Tier Binaries, Manifest)
 
 **Plan ID**: `p3a-07-plugin-google-calendar`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md`
 **Depends On**: `p3a-02-workspace-plugin-scaffold`
 **Design Reference**: `design-docs/specs/design-plugins-google-productivity.md` (§§1, 2, 3.4, 5 `D21-01`/`D21-06`, 6.2); `formal/NokoSpec/Plugins/Google/DocsCalendarMutate.lean`; `formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean`
@@ -83,3 +83,14 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (Step 4 Planning)
 - **Status**: Ready for Wave 3 execution after `p3a-02`.
+
+### Session: 2026-11-29 (Step 6 Implementation)
+- **Status**: In Progress; completion criteria remain open.
+- Added partial method-first authorization, retry classification, and a single-shot Calendar read client.
+- Configuration, token storage and migration, validators, GraphQL, complete read and write operations, hosted CLI, tier binaries, and integration remain outstanding. Retry classification is not wired to HTTP dispatch.
+- Formal review and final integration follow implementation and verification.
+
+### Session: 2026-11-29 (Step 6 Continuation 1)
+- Added a partial mutation client, basic CLI and tier entry points, and a restricted GraphQL scanner. The scanner is not connected to execution.
+- Configuration, hosted authentication, raw API, bounded file inputs, dry run, validators, cache pruning and provider integration tests remain open.
+- The HTTP foundation exposes dispatch evidence but no typed transport cause; the writer currently fails closed for transport errors rather than performing the required eligible retries. Resolving the full cause contract requires an authorized foundation change or an approved alternative.

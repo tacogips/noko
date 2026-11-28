@@ -1,0 +1,24 @@
+id = "wrike"
+name = "Wrike"
+version = "0.1.0"
+min_noko_version = "0.1.0"
+description = "Wrike integration"
+platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+
+[[actions]]
+name = "read"
+executable = "noko-wrike-reader"
+workflow_ids = ["noko/wrike-read", "riela/wrike-gateway-read"]
+host_scopes = []
+
+[[actions]]
+name = "write"
+executable = "noko-wrike-writer"
+workflow_ids = ["noko/wrike-write", "riela/wrike-gateway-write"]
+host_scopes = []
+
+[[actions]]
+name = "admin"
+executable = "noko-wrike-admin"
+workflow_ids = ["noko/wrike-admin", "riela/wrike-gateway-admin"]
+host_scopes = []

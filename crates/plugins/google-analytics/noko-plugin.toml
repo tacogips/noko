@@ -1,0 +1,24 @@
+id = "google-analytics"
+name = "Google Analytics"
+version = "0.1.0"
+min_noko_version = "0.1.0"
+description = "Google Analytics integration"
+platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+
+[[actions]]
+name = "read"
+executable = "noko-google-analytics-reader"
+workflow_ids = ["noko/google-analytics-read", "riela/google-analytics-gateway-read"]
+host_scopes = []
+
+[[actions]]
+name = "write"
+executable = "noko-google-analytics-writer"
+workflow_ids = ["noko/google-analytics-write", "riela/google-analytics-gateway-write"]
+host_scopes = []
+
+[[actions]]
+name = "admin"
+executable = "noko-google-analytics-admin"
+workflow_ids = ["noko/google-analytics-admin", "riela/google-analytics-gateway-admin"]
+host_scopes = []

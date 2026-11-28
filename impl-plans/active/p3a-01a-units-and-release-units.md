@@ -1,7 +1,7 @@
 # IMPL-03A Wave 1A: Release Catalog W3-AMEND-01 & Manifest-Binding Validation
 
 **Plan ID**: `p3a-01a-units-and-release-units`
-**Status**: Ready
+**Status**: In Progress
 **Depends On**: None
 **Design Reference**: `design-docs/specs/architecture.md` (§§3.4, 3.8, 6, 7.1); `design-docs/specs/command.md` (§5); `design-docs/specs/design-plugins-google-productivity.md` (§§1.4, 3.3, 3.4, 3.7, 4.3, 8.7); `design-docs/specs/decisions.md` (`D12`, `D14`, `D19`, `D20`)
 
@@ -107,9 +107,9 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] `packaging/homebrew/units.toml` updated to 24 units / 59 binaries / 58 formulas / 1 cask with `noko-plugin-gcal-write`, Google Docs disjoint writer forbids, and OCR/YouTube tier binaries & forbids.
-- [ ] `validate_manifest`, `validate_present_workspace_catalog`, and `validate_w3_amend_01_bindings` implemented with positive and negative full-binary substitution tests.
-- [ ] All 3 verification commands exit `0`; zero `Cargo.toml`/`Cargo.lock` edits; Progress Log updated below.
+- [x] `packaging/homebrew/units.toml` updated to 24 units / 59 binaries / 58 formulas / 1 cask with `noko-plugin-gcal-write`, Google Docs disjoint writer forbids, and OCR/YouTube tier binaries & forbids.
+- [x] `validate_manifest`, `validate_present_workspace_catalog`, and `validate_w3_amend_01_bindings` implemented with positive and negative full-binary substitution tests.
+- [x] All 3 verification commands exit `0`; zero `Cargo.toml`/`Cargo.lock` edits; Progress Log updated below.
 
 ---
 
@@ -117,3 +117,8 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (Step 4 Planning)
 - **Status**: Ready for Wave 1A execution.
+
+### Session: 2026-11-29 (Step 6 Implementation)
+- Updated release catalog and incremental workspace and W3-AMEND-01 binding validation, with positive and negative fixtures.
+- Offline package format and clippy checks passed; nextest passed 5 tests. No Cargo manifests or lockfile were edited.
+- Formal reviews and workflow finalization remain downstream.

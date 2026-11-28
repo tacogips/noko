@@ -1,0 +1,18 @@
+id = "google-calendar"
+name = "Google Calendar"
+version = "0.1.0"
+min_noko_version = "0.1.0"
+description = "Google Calendar integration"
+platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+
+[[actions]]
+name = "read"
+executable = "noko-google-calendar-reader"
+workflow_ids = ["noko/google-calendar-read"]
+host_scopes = []
+
+[[actions]]
+name = "write"
+executable = "noko-google-calendar-writer"
+workflow_ids = ["noko/google-calendar-write"]
+host_scopes = []

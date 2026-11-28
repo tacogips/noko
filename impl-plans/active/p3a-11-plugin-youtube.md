@@ -87,3 +87,10 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (Step 4 Planning)
 - **Status**: Ready for Wave 3 execution after `p3a-02`.
+
+### Session: 2026-11-29 (Step 6, partial implementation)
+- Added a bounded, redirect-refusing transport, fixed-authority Data API read request, private token-file byte storage, decimal timeout, credential source and timestamp conversion, secret-value scrubbing, read-side payload and ID guards, upload policy guards, and tier-independent command recognition with focused unit tests.
+- Both binaries provide help/version and direct access-token read requests; the reader rejects write commands before credential access. Subscription insert/delete library requests check write scope and authenticated channel and make a single mutation attempt. Added resource/error models and a privacy mutation that also checks video ownership.
+- Added a guarded resumable video upload with one session attempt, bounded chunks, trusted session URL checks and acknowledged-range validation; positive upload and no-retry integration evidence remains outstanding.
+- Added an injected PKCE loopback login and one-attempt token refresh, and a guarded one-attempt multipart caption insertion.
+- Remaining: OAuth credential persistence and CLI integration, token parsing, migration and single-flight refresh, complete Data API operations, collect execution, write/auth/collect CLI dispatch, positive mutation integration tests, and full plan verification. Completion criteria remain open.

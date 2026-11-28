@@ -1,7 +1,7 @@
 # IMPL-03A Wave 2: Workspace Wiring, Plugin Manifests & 88-Crate Scaffold
 
 **Plan ID**: `p3a-02-workspace-plugin-scaffold`
-**Status**: Ready
+**Status**: In Progress
 **Depends On**: `p3a-01a-units-and-release-units`, `p3a-01b-archtest-boundaries`
 **Design Reference**: `design-docs/specs/architecture.md` (§§2, 3.2, 3.4, 3.8, 7.1); `design-docs/specs/command.md` (§5); `design-docs/specs/design-plugins-google-productivity.md` (§§1.1–1.4, 2, 3, 4, 8.7–8.8)
 
@@ -138,9 +138,9 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] Root `Cargo.toml` and `Cargo.lock` updated offline with all 52 plugin library crates and 36 binaries while preserving `[profile.dev]` and `[profile.dev.package."*"]`.
-- [ ] All 10 `noko-plugin.toml` manifests match design §1.4 and pass `noko-release-units` live + `W3-AMEND-01` checks.
-- [ ] All 4 verification commands exit `0`; Progress Log updated below.
+- [x] Root `Cargo.toml` and `Cargo.lock` updated offline with all 52 plugin library crates and 36 binaries while preserving `[profile.dev]` and `[profile.dev.package."*"]`.
+- [x] All 10 `noko-plugin.toml` manifests match design §1.4 and pass `noko-release-units` live + `W3-AMEND-01` checks.
+- [x] All 4 verification commands exit `0`; Progress Log updated below.
 
 ---
 
@@ -148,3 +148,14 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (Step 4 Planning)
 - **Status**: Ready for Wave 2 execution after Wave 1 completes.
+
+### Session: 2026-11-29 (Step 6 Implementation)
+- Scaffolded 52 library packages, 36 binary packages, and 10 plugin manifests with the frozen tier dependency graph and W3-AMEND-01 action bindings.
+- Updated workspace members, default members, Google auth dependencies, and Cargo.lock offline; preserved development profiles.
+- All four required offline verification commands passed; architecture and release-unit nextest: 22 passed, 0 failed. Logs are under `tmp/impl-03a-p3a-plugins-google-productivity/p3a-02-workspace-plugin-scaffold/`.
+- Formal review and workflow finalization remain downstream.
+
+### Session: 2026-11-29 (P3A-02-F1 Review Revision)
+- Relocated all 52 library packages to the tier directories owned by downstream plans and updated workspace, sibling, and binary dependency paths without changing package names or tier edges.
+- Dispatch path parity is 52/52; external lockfile packages and all 10 accepted Wave 1 files are unchanged. All four required offline checks passed; nextest ran 22 tests with 22 passed and 0 failed. Revision evidence is recorded under `tmp/impl-03a-p3a-plugins-google-productivity/p3a-02-workspace-plugin-scaffold/`.
+- Independent review of this revision remains pending.

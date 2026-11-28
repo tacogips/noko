@@ -1,7 +1,7 @@
 # IMPL-03A Wave 1B: `noko-archtest` Tier-Isolation & Sibling-Plugin Alignment
 
 **Plan ID**: `p3a-01b-archtest-boundaries`
-**Status**: Ready
+**Status**: In Progress
 **Depends On**: None
 **Design Reference**: `design-docs/specs/architecture.md` (§§1.2, 3.8); `design-docs/specs/design-plugins-google-productivity.md` (§§1.1, 1.2, 8.8); `design-docs/specs/decisions.md` (`D12`, `D19`, `D20`)
 
@@ -87,8 +87,8 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] `rules.rs`, `lib.rs`, and `scan.rs` updated for tier-neutral SDK/auth helpers, manifest-driven `tier_forbids`, sibling-plugin isolation, and `noko-plugin.toml` `GatewayBan`.
-- [ ] All new boundary tests pass alongside `live_workspace`; zero `Cargo.toml`/`Cargo.lock` edits; Progress Log updated below.
+- [x] `rules.rs`, `lib.rs`, and `scan.rs` updated for tier-neutral SDK/auth helpers, manifest-driven `tier_forbids`, sibling-plugin isolation, and `noko-plugin.toml` `GatewayBan`.
+- [x] All new boundary tests pass alongside `live_workspace`; zero `Cargo.toml`/`Cargo.lock` edits; Progress Log updated below.
 
 ---
 
@@ -96,3 +96,8 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (Step 4 Planning)
 - **Status**: Ready for Wave 1B execution.
+
+### Session: 2026-11-29 (Step 6 Implementation)
+- **Status**: Implementation complete; formal review and workflow finalization remain downstream.
+- **Changes**: Added scoped tier classification, manifest forbids, sibling isolation, manifest description scanning, and boundary fixtures.
+- **Verification**: Scoped offline format and Clippy checks passed; nextest passed 17 tests including `live_workspace`. No Cargo manifest or lockfile edits were made by this plan.
