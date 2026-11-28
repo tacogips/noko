@@ -1,18 +1,25 @@
 # P0 Foundation: noko-cron, noko-routine, noko-cliargs, noko-jsengine, and noko-regexpx Implementation Plan
 
 **Plan ID**: `p0-foundation-cron-cliargs`
-**Status**: Planning (Gated by Global D17 Prerequisite)
-**Design Reference**: `design-docs/specs/architecture.md#31-layer-0-foundation-crates`; `design-docs/specs/dependencies.md#22-filesystem-locking-process-and-storage`; `design-docs/specs/design-lean-verification.md#45-foundationcronlean`, `#46-foundationroutinelean`, `#47-foundationcliargslean`
+**Status**: Ready (IMPL-00B Owner-Authorized — Delegated to Child Plans `p0-08`, `p0-11`, `p0-12`, `p0-13`, `p0-14`, `p0-15`)
+**Design Reference**: `design-docs/specs/architecture.md#31-layer-0-foundation-crates`, `#71-binding-global-d17--d21-production-start-gate`; `design-docs/specs/dependencies.md#22-filesystem-locking-process-and-storage`; `design-docs/specs/design-lean-verification.md#45-foundationcronlean`, `#46-foundationroutinelean`, `#47-foundationcliargslean`
 **Created**: 2026-11-28
 **Last Updated**: 2026-11-28
 
 ---
 
-## 1. Intent, Context, and Global D17 Gate
+## 1. Intent, Context, and Scoped IMPL-00B Authorization
 
-This plan specifies the remaining five pure-Rust Foundation crates: `noko-cron`, `noko-routine` (SQLite-free overlap policy and routine domain types), `noko-cliargs`, `noko-jsengine`, and `noko-regexpx`, governed by `formal/NokoSpec/Foundation/{Cron,Routine,CliArgs}.lean`.
+This umbrella plan specifies the remaining five pure-Rust Foundation crates: `noko-cron`, `noko-routine` (SQLite-free overlap policy and routine domain types), `noko-cliargs`, `noko-jsengine`, and `noko-regexpx`, governed by `formal/NokoSpec/Foundation/{Cron,Routine,CliArgs}.lean`.
 
-**Global D17 Production Start Gate**: Per `design-docs/specs/decisions.md` (`D17`), **no Rust code or `Cargo.toml` edit in this plan executes during PLAN-WAVE-1**. Implementation begins only after the global cross-domain gate is satisfied and `p0-foundation-workspace.md` lands.
+**Scoped Owner Authorization (`IMPL-00B`)**: Per `design-docs/specs/architecture.md` §7.1, the project owner's scoped `IMPL-00B` authorization **supersedes the Wave 1 Global D17/D21 gate wording** for the enumerated `IMPL-00B` deliverables while `GATE-0` and `W8-REC-06` remain open and tracked separately. Execution is decomposed into focused child plans: `p0-08-workspace-deps-scaffolds` (Wave 1) and parallel Wave 2 plans `p0-11-noko-cron`, `p0-12-noko-routine`, `p0-13-noko-cliargs`, `p0-14-noko-jsengine`, and `p0-15-noko-regexpx`.
+
+### Authoritative Design Corrections Incorporated from Step 3 Review
+
+- **Task 1 (`noko-cron`)**: Under `Cron.lean::validateEvery`, `"15s"` succeeds (`60 % 15 == 0`) while `"45s"` MUST be rejected with `InvalidEveryShorthand` (`60 % 45 == 15`); include `America/St_Johns` 2010 fall-back DST (`F9`).
+- **Task 2 (`noko-routine`)**: `RoutineRecord` fields match `design-docs/specs/command.md` Section 4.10 (correcting the Section 4.9 typo below) using `noko_clock::InstantUtc`.
+- **Task 3 (`noko-cliargs`)**: `Token::ShortFlag(String)` supersedes `ShortFlag(char)` below, preserving the full suffix after `-` and `scanAll_length`; test `["-ab", "-h", "--", "-ab"] -> [ShortFlag("ab"), ShortFlag("h"), Terminator, Positional("-ab")]` with `is_help_token` true only on `ShortFlag("h")`.
+- **Task 4 (`noko-jsengine`)**: `(() => { while (true) {} })()` is the authoritative `P10` runaway-interruption expression returning `JsError::Interrupted` under a small execution limit; bare `while(true){}` in expression position is separately asserted to return `JsError::Syntax`.
 
 ### Scope
 
@@ -55,14 +62,14 @@ This plan specifies the remaining five pure-Rust Foundation crates: `noko-cron`,
   - Struct `ResolvedOverlap { pub policy: OverlapPolicy, pub source: OverlapSource, pub max_queued_runs: Option<u32>, pub max_concurrent_runs: Option<u32> }`
   - Function `resolve_overlap(binding: Option<&OverlapSettings>, workflow: Option<&OverlapSettings>) -> Result<ResolvedOverlap, RoutineError>` (binding wins; default `Skip`; caps `< 1` rejected; mismatched caps ignored; `Queue` defaults `max_queued_runs = Some(1)`).
   - Struct `OverlapState { pub active: u32, pub queued: u32 }` and `OverlapDecision { StartNow, SkipRun, CancelAndStart, Enqueue, RejectQueueFull }` with `admit(&mut self, resolved: &ResolvedOverlap) -> OverlapDecision` and `complete_one(&mut self, resolved: &ResolvedOverlap) -> bool`.
-  - Struct `RoutineRecord` (fields matching `command.md` Section 4.9 including optional `bot_id`), `RoutineStatus { Active, Disabled, Completed }`, `RoutineFilter` (`limit: 1..=1000`), and `record_run_completion(record: &mut RoutineRecord, at: InstantUtc)` (never moves `last_run_at` backward; increments `run_count` by 1).
+  - Struct `RoutineRecord` (fields matching `command.md` Section 4.10 including optional `bot_id`, using `noko_clock::InstantUtc`), `RoutineStatus { Active, Disabled, Completed }`, `RoutineFilter` (`limit: 1..=1000`), and `record_run_completion(record: &mut RoutineRecord, at: InstantUtc)` (never moves `last_run_at` backward; increments `run_count` by 1).
 
 ### Task 3: `noko-cliargs` — Flag Scanner Primitives and Remote Selector Validation
 
 - **Files**: `crates/foundation/noko-cliargs/Cargo.toml`, `crates/foundation/noko-cliargs/src/{lib.rs,error.rs,scanner.rs,remote.rs,common.rs}`
 - **Lean Contract**: `formal/NokoSpec/Foundation/CliArgs.lean` (`Token`, `Scanner`, `nextToken`, `consumeValue`, `RemoteSelector`, `validateRemoteSelector`).
 - **Public API**:
-  - Enum `Token`: `LongFlag(String)`, `ShortFlag(char)`, `AttachedValue { flag: String, value: String }`, `Terminator`, `Positional(String)`.
+  - Enum `Token`: `LongFlag(String)`, `ShortFlag(String)` (preserving full short-flag suffix matching `CliArgs.lean`), `AttachedValue { flag: String, value: String }`, `Terminator`, `Positional(String)`.
   - Struct `Scanner<'a>` over `&'a [String]`: `next_token(&mut self) -> Option<Token>`, `peek(&self) -> Option<Token>`, `consume_value(&mut self, reject_leading_dash: bool) -> Result<String, CliArgsError>`, `rest(&mut self) -> Vec<String>` (everything after `--` returned verbatim as positionals, never flags or help).
   - Shared CLI enums: `OutputFormat { Jsonl, Json, Text, Table }`, `Scope { Auto, Project, User, All }` (rejecting `"direct"`).
   - Enum `RemoteSelector { Local, Named(String), AllRemotes }` and `validate_remote_selector(remote: Option<&str>, all_remotes: bool) -> Result<RemoteSelector, CliArgsError>` (rejects mutual conflict, empty name, and `"*"`).
@@ -92,19 +99,20 @@ This plan specifies the remaining five pure-Rust Foundation crates: `noko-cron`,
 - **`noko-cron`**:
   - `0 0 9 * * *` at `2026-10-27T12:00:00Z` -> `2026-10-27T09:00:00Z` in `UTC`, `2026-10-27T00:00:00Z` in `Asia/Tokyo`.
   - `* * * * * *` in `UTC`: integral `2026-10-27T10:00:00Z` -> `09:59:59Z`; fractional `2026-10-27T10:00:00.5Z` -> `10:00:00Z`.
-  - `America/New_York` DST spring-forward missing time (`2026-03-08 02:30`) and fall-back repeated time (`2026-11-01 01:30`).
+  - `America/New_York` DST spring-forward missing time (`2026-03-08 02:30`), fall-back repeated time (`2026-11-01 01:30`), and `America/St_Johns` 2010 fall-back DST (`F9`).
   - Leap day (`0 0 0 29 2 *` at `2028-02-29T00:00:00Z` -> `2024-02-29T00:00:00Z`); impossible `0 0 0 31 2 *` -> `None`.
-  - `expression_every`: `"45s"`, `"15m"`, `"6h"`, `"30"` succeed; `"7m"`, `"0m"`, `"5d"`, `""` fail.
+  - `expression_every`: `"15s"`, `"15m"`, `"6h"`, `"30"` succeed; `"45s"`, `"7m"`, `"0m"`, `"5d"`, `""` fail (`InvalidEveryShorthand`).
 - **`noko-routine`**:
   - Binding overrides workflow; omitted defaults to `Skip`; cap `0` or `-1` fails; `max_queued_runs` ignored under `Skip`; `Queue` defaults `max_queued_runs = Some(1)`.
   - `OverlapState` never exceeds `max_concurrent_runs` or `max_queued_runs`; `complete_one` drains queued run losslessly.
   - `record_run_completion` with earlier timestamp preserves later `last_run_at` and still increments `run_count`.
 - **`noko-cliargs`**:
+  - Four-token short-flag/help/terminator regression: `["-ab", "-h", "--", "-ab"]` -> `[ShortFlag("ab"), ShortFlag("h"), Terminator, Positional("-ab")]` (length 4; `is_help_token` true only on `ShortFlag("h")`).
   - Tokens after `--` always classified as `Positional` (never `--help` or flag).
   - `--opt=-val` succeeds; `--opt -val` fails when `reject_leading_dash = true`.
   - `validate_remote_selector`: `(--remote foo, all_remotes=true)` -> error; `(--remote "*", false)` -> error; `(--remote "", false)` -> error; `(--remote foo, false)` -> `Named("foo")`.
 - **`noko-jsengine`**:
-  - `true`/`false` pass; `1`, `"x"`, `null`, `undefined` -> `JsError::NonBoolean`; `while(true){}` -> `JsError::Interrupted` within budget; global mutation in call 1 is absent in call 2.
+  - `true`/`false` pass; `1`, `"x"`, `null`, `undefined` -> `JsError::NonBoolean`; syntactically valid nonterminating expression `(() => { while (true) {} })()` -> `JsError::Interrupted` within small budget; malformed bare `while(true){}` -> `JsError::Syntax`; global mutation in call 1 is absent in call 2.
 - **`noko-regexpx`**:
   - Positive/negative lookahead, lookbehind, backreferences, multi-byte UTF-8 byte-offset accuracy, catastrophic backtracking pattern `(a+)+b` -> `BacktrackLimitExceeded`.
 
