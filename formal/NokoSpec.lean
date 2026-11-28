@@ -10,3 +10,4 @@ import NokoSpec.Agents
 import NokoSpec.Plugins
 import NokoSpec.Plugins.SocialWebApple
 import NokoSpec.Core
+import NokoSpec.Services

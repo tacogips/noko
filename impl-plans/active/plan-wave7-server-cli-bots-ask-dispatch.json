@@ -1,0 +1,264 @@
+{
+  "taskId": "plan-wave7-server-cli-bots-ask",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "plan/wave7-server-cli-bots-ask",
+  "baseBranch": "main",
+  "remote": "origin",
+  "originalHead": "934b5264830fb709f55054314da2ef43a0eb704b",
+  "designDocPaths": [
+    "design-docs/specs/design-server-cli-bots-ask.md",
+    "design-docs/specs/decisions.md",
+    "design-docs/specs/command.md"
+  ],
+  "evidenceRoot": "tmp/plan-wave7-server-cli-bots-ask",
+  "reviewContext": {
+    "issueReference": "PLAN-WAVE-7",
+    "userProblem": "Finalize the Wave 7 Phase 6 and Phase 7 Rust design for the HTTP/GraphQL server (axum + async-graphql), sandbox/publicweb, D20 herdr-style simple plugin host and catalog, primary noko CLI/daemon/events runtime, Chat Bots, Pairing/Remotes, and Ask Noko; author all 6 Phase 6 & 7 Rust implementation plans (impl-plans/active/p6-*.md, p7-*.md); and author and verify all 5 sorry-free Lean 4 specification and proof modules under formal/NokoSpec/Services/ wired through formal/NokoSpec/Services.lean and formal/NokoSpec.lean.",
+    "requiredOutcomes": [
+      "design-docs/specs/design-server-cli-bots-ask.md and all 6 p6-*.md / p7-*.md Rust implementation plans cover 100% of vemna/riela Server, Sandbox, PublicWeb, Plugin Host (D20 herdr-style), CLI, Bots, Pairing, and Ask capabilities with D21 upstream defect fixes.",
+      "All 5 Lean 4 modules under formal/NokoSpec/Services/ (PluginSystem, ServerAuthSandbox, PublicWebPolicy, BotPairingAuth, AskRouterPolicy) wired through formal/NokoSpec/Services.lean and formal/NokoSpec.lean compile cleanly with cd formal && lake build (-DwarningAsError=true) and contain zero sorry and zero admit tactics."
+    ],
+    "nonGoals": [
+      "Writing Rust production code in src/ or editing Cargo.toml or mise.toml.",
+      "Editing design-docs/specs/architecture.md, command.md, decisions.md, AGENTS.md, or CLAUDE.md.",
+      "Writing to read-only reference repositories /Users/taco/gits/tacogips/vemna or /Users/taco/gits/tacogips/riela.",
+      "Creating external Q&A files under design-docs/qa/* (clarifications C1-C4 are recorded inline in design-docs/specs/design-server-cli-bots-ask.md).",
+      "Exposing /note or GET /note/register, kaiba/* plugins, Apple built-in workflow plugins (D16), dead GraphQL stub fields (U-P7-04), gateway terminology in user-facing text (D12), or dlopen/custom RPC addon workers (D20).",
+      "Pushing branches, switching branches, or merging branches."
+    ],
+    "constraints": [
+      "PLANNING + LEAN 4 SPECIFICATION PHASE ONLY: zero Rust production code in src/ and zero Cargo.toml edits.",
+      "Write strictly within declared per-plan writePaths inside targetScope.",
+      "Follow design-docs/specs/decisions.md (D1-D21), including D12, D14, D16, D17, D18, D19, D20, and D21.",
+      "Wave 1 Lean 4 plans verify standalone with cd formal && lake env lean -DwarningAsError=true (no parallel lake build); Wave 2 wave7-lean-wiring runs full serial cd formal && lake build with artifactRoots=[\"formal/.lake/build\"].",
+      "Every Lean 4 module under formal/NokoSpec/Services/ must compile under Lean 4.36.0 with -DwarningAsError=true, contain zero sorry and zero admit (and avoid naming functions admit), and prove substantive non-vacuous theorems.",
+      "Each Phase 6/7 Rust implementation plan (p6-*.md, p7-*.md) stays under 1,000 lines (target < 600 lines) with module trees, Rust trait/struct/enum signatures, invariants, pitfalls, test matrices, verification commands, and Lean traceability (no full Rust function bodies).",
+      "Write everything in English with zero emojis, no tool attribution, no Co-Authored-By trailers, and no private email addresses."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "D20 herdr-style manifest-and-subprocess plugin host with mandatory noko-sandbox PluginIpc confinement and dual-transport auth (W7-DES-02, U-P6-08, U-P7-07)",
+        "rationale": "Replaces dlopen/custom JSON-RPC addon workers with noko-plugin.toml manifests (top-level metadata keys, [[build]], [[actions]], [[events]], [[startup]], logs/<id>/plugin.jsonl), mandatory non-none sandbox confinement excluding reserved owner paths even under ancestor mounts, separated HostPaths control.sock vs plugin/plugin-api.sock, and Stage 1 noko_plg_ HTTP bearer dispatch with unconditional 403 on owner-control ops and zero fallthrough."
+      },
+      {
+        "decision": "Selected-operation-only 5 MiB HTTP envelope and 4 MiB decoded reportAttempt cap (W7-DES-01)",
+        "rationale": "Prevents unselected reportAttempt operations or mixed-root selected operations from widening the 2 MiB GraphQL body limit while accommodating valid <= 4 MiB reportAttempt-only mutations inside a 5 MiB HTTP envelope."
+      },
+      {
+        "decision": "Pure-Rust noko-publicweb with C1 RFC 6890 IPv4 exceptions and offline mediated browser reader (W7-DES-04, U-P6-07, U-P6-11)",
+        "rationale": "Eliminates C FFI (libcurl/libxml2), enforces identical is_public_ip classification (including 192.0.0.9 and 192.0.0.10 exceptions) across HTTP, Browser, and PublicWebPolicy.lean, blocks DOCTYPE/DTD XML, and routes all browser navigations/subresources/redirects through guarded GET/HEAD fetches with WebRTC/WebTransport/WebSocket/service workers disabled."
+      },
+      {
+        "decision": "Three-Phase Provisional-Activation pairing commit with per-peer lockout, audit rotation carry-forward, and uncertainty-over-commit Startup Reconciliation (W7-DES-05, U-P6-02, U-P7-08)",
+        "rationale": "Eliminates cross-client global slot burn DoS and prevents any provisional or unaudited grant from being usable by any live reader or after crash/restart, while giving redeem_uncertain strict precedence over redeem_committed."
+      },
+      {
+        "decision": "Total anti-re-forwarding for paired grants and multi-shape positive peer identity verification (W7-DES-06, U-P7-12)",
+        "rationale": "Blocks paired callers from reaching host-held remote credentials via non-local selectors and requires >=1 positive identity signal (X-Noko-Server-Id, extensions.origin, payload origin) with all signals matching record.server_id before returning data or updating metadata."
+      },
+      {
+        "decision": "Host-authenticated AskTurnAuthority across mcp and rounds plus retention-aware action-attributable crash recovery (W7-DES-07, W7-DES-08, U-P7-06, U-P7-09, U-P7-13)",
+        "rationale": "Guarantees identical authorization and {name, serverName, connection} remote_list projection across MCP and rounds without trusting child UID or tool args, and classifies unattributed states or incomplete lookups in prunable workflow_runtime_sessions as absorbing Indeterminate with zero automatic replay."
+      },
+      {
+        "decision": "Two-wave fanout with 7 disjoint Wave 1 plans and 1 serial Wave 2 Lean wiring plan",
+        "rationale": "All 22 writePaths are strictly disjoint with sharedPaths=[]; Wave 1 Lean modules typecheck standalone via lake env lean -DwarningAsError=true against prebuilt NokoSpec/Common .oleans before Wave 2 wires Services.lean/NokoSpec.lean and runs serial cd formal && lake build."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Wave 1 Lean 4 modules stay standalone over Lean core/Std and NokoSpec.Common.* without cross-NokoSpec.Services.* imports so all 4 Lean child plans can typecheck in parallel without .lake/build lock contention.",
+      "Phase 6 and Phase 7 Rust plans specify module trees, trait/struct/enum signatures, invariants, pitfalls, test matrices, verification commands, and Lean traceability without full Rust function bodies to keep planning decoupled from Rust coding."
+    ],
+    "supportedEdgeCases": [
+      "RFC 6890 globally reachable IPv4 anycast exceptions 192.0.0.9 and 192.0.0.10 allowed inside blocked 192.0.0.0/24 across HTTP, Browser, and PublicWebPolicy.lean (C1).",
+      "Unselected reportAttempt operation or mixed-root selected operation above 2 MiB rejected with 413/PAYLOAD_TOO_LARGE (W7-DES-01).",
+      "Revoked or unknown noko_plg_ bearer tokens return 401 with zero fallthrough to ApiKeyStore, owner, or anonymous principal (W7-DES-02).",
+      "Passkey pending ceremonies (<= 256), device codes (<= 256), and active sessions (<= 1024) stay isolated and bounded, with immediate revocation on revokeUser/revokeCredential (U-P6-10).",
+      "Pairing redeem_uncertain overrides earlier redeem_committed during Startup Reconciliation, revoking the grant while preserving code.used_at (W7-DES-05).",
+      "Ask crash recovery preserves existing session retention (delete_family_tx) by classifying prunableLookupIncomplete and unattributedOrUncertain as absorbing Indeterminate with zero automatic replay (W7-DES-08)."
+    ],
+    "outOfScopeEdgeCases": [
+      "Rust crate compilation, Cargo.toml workspace edits, and runtime Rust test execution (deferred to Phase 6/7 Rust implementation wave).",
+      "kaiba/* plugins, /note SPA routes, Apple macOS tools as built-in workflow plugins (D16), standalone LINE SDK (supported via custom/webhooky/plugin per C2), and dead upstream GraphQL stub fields (U-P7-04)."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/design-server-cli-bots-ask.md",
+      "design-docs/specs/decisions.md",
+      "design-docs/specs/command.md",
+      "formal/NokoSpec.lean",
+      "formal/lakefile.toml",
+      "formal/NokoSpec/Common/AssocMap.lean",
+      "formal/NokoSpec/Common/ListLemmas.lean",
+      "formal/NokoSpec/Common/Rel.lean"
+    ]
+  },
+  "plans": [
+    {
+      "planId": "wave7-plans-p6-server-sandbox",
+      "planPath": "impl-plans/active/wave7-plans-p6-server-sandbox.md",
+      "dependsOn": [],
+      "writePaths": [
+        "impl-plans/active/p6-server-http-graphql.md",
+        "impl-plans/active/p6-sandbox-publicweb.md",
+        "impl-plans/active/wave7-plans-p6-server-sandbox.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "impl-plans/active/p6-server-http-graphql.md authored (< 1000 lines) covering all 98 GraphQL roots, host surface profiles, selected-operation sizing (W7-DES-01), Stage 1 noko_plg_ bearer dispatch (W7-DES-02), Provisional/Active/Revoked ApiKeyStore (W7-DES-05), X-Noko-Server-Id (W7-DES-06), passkeys, worker router, telemetry, hooks, test matrix, and ServerAuthSandbox.lean traceability.",
+        "impl-plans/active/p6-sandbox-publicweb.md authored (< 1000 lines) covering noko-sandbox (PluginIpc, reserved owner path exclusion, direct fd-3 BPF, Seatbelt, Container, admission pool, node worker) and noko-publicweb (C1 IP classifier, pinned DNS/TLS, DOCTYPE rejection, mediated offline browser reader W7-DES-04, Exa discovery), test matrix, and Lean traceability.",
+        "Verification command exits 0 and Progress Log in impl-plans/active/wave7-plans-p6-server-sandbox.md is updated."
+      ],
+      "verification": [
+        "test -s impl-plans/active/p6-server-http-graphql.md && test -s impl-plans/active/p6-sandbox-publicweb.md && wc -l impl-plans/active/p6-server-http-graphql.md impl-plans/active/p6-sandbox-publicweb.md && rg -n 'reportAttempt|5 MiB|noko_plg_|PluginInvocationRegistry|Provisional|X-Noko-Server-Id|ServerAuthSandbox\\.lean' impl-plans/active/p6-server-http-graphql.md && rg -n 'PluginIpc|192\\.0\\.0\\.9|offline=True|route_web_socket|getpeername|DOCTYPE|PublicWebPolicy\\.lean|ServerAuthSandbox\\.lean' impl-plans/active/p6-sandbox-publicweb.md"
+      ]
+    },
+    {
+      "planId": "wave7-plans-p6-plugin-p7-cli",
+      "planPath": "impl-plans/active/wave7-plans-p6-plugin-p7-cli.md",
+      "dependsOn": [],
+      "writePaths": [
+        "impl-plans/active/p6-plugin-host-catalog.md",
+        "impl-plans/active/p7-cli-noko-root.md",
+        "impl-plans/active/wave7-plans-p6-plugin-p7-cli.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "impl-plans/active/p6-plugin-host-catalog.md authored (< 1000 lines) covering D20 manifest/lifecycle/confinement/dual-transport auth, all 66 built-ins + complete 29-row external descriptor table (W7-DES-03), noko-adapter, test matrix, and PluginSystem.lean traceability.",
+        "impl-plans/active/p7-cli-noko-root.md authored (< 1000 lines) covering HostPaths dual sockets (W7-DES-02), daemon/editor runtime, noko-events (U-P7-01, U-P7-02, webhooky), all 35 noko CLI subcommands (U-P7-04, U-P7-10), test matrix, and Lean traceability.",
+        "Verification command exits 0 and Progress Log in impl-plans/active/wave7-plans-p6-plugin-p7-cli.md is updated."
+      ],
+      "verification": [
+        "test -s impl-plans/active/p6-plugin-host-catalog.md && test -s impl-plans/active/p7-cli-noko-root.md && wc -l impl-plans/active/p6-plugin-host-catalog.md impl-plans/active/p7-cli-noko-root.md && rg -n 'noko-plugin\\.toml|SandboxUnavailable|noko_plg_|riela/gmail-gateway-draft|riela/gmail-gateway-sender|PermissionLifetime|PluginSystem\\.lean' impl-plans/active/p6-plugin-host-catalog.md && rg -n 'HostPaths|control\\.sock|plugin/plugin-api\\.sock|event_root_relative|ignore_self|require_mention|noko-webhooky|serve pairing revoke|PluginSystem\\.lean' impl-plans/active/p7-cli-noko-root.md"
+      ]
+    },
+    {
+      "planId": "wave7-plans-p7-bots-ask",
+      "planPath": "impl-plans/active/wave7-plans-p7-bots-ask.md",
+      "dependsOn": [],
+      "writePaths": [
+        "impl-plans/active/p7-bots-pairing.md",
+        "impl-plans/active/p7-ask-routing.md",
+        "impl-plans/active/wave7-plans-p7-bots-ask.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "impl-plans/active/p7-bots-pairing.md authored (< 1000 lines) covering noko-bot, noko-modelcatalog, noko-pairing (per-peer lockout, Three-Phase Provisional-Activation commit, audit rotation carry-forward, Uncertainty-Over-Commit Startup Reconciliation, total 98-root ScopePolicy), noko-remote (anti-re-forwarding, multi-shape positive peer identity W7-DES-06), test matrix, and Lean traceability.",
+        "impl-plans/active/p7-ask-routing.md authored (< 1000 lines) covering exact 18 tools, host-authenticated AskTurnAuthority across mcp and rounds (W7-DES-07), remote_list projection, 5 confirmed actions with scope propagation and retention-aware action-attributable crash recovery (W7-DES-08), test matrix, and AskRouterPolicy.lean traceability.",
+        "Verification command exits 0 and Progress Log in impl-plans/active/wave7-plans-p7-bots-ask.md is updated."
+      ],
+      "verification": [
+        "test -s impl-plans/active/p7-bots-pairing.md && test -s impl-plans/active/p7-ask-routing.md && wc -l impl-plans/active/p7-bots-pairing.md impl-plans/active/p7-ask-routing.md && rg -n 'Provisional|redeem_intent|redeem_committed|redeem_uncertain|serve pairing list|serve pairing revoke|X-Noko-Server-Id|remote_identity_unverifiable|remote_forwarding_forbidden|BotPairingAuth\\.lean' impl-plans/active/p7-bots-pairing.md && rg -n 'AskTurnAuthority|turn_auth_token|bot_board|remote_list|Indeterminate|delete_family_tx|ask-action:|AskRouterPolicy\\.lean' impl-plans/active/p7-ask-routing.md"
+      ]
+    },
+    {
+      "planId": "wave7-lean-plugin-system",
+      "planPath": "impl-plans/active/wave7-lean-plugin-system.md",
+      "dependsOn": [],
+      "writePaths": [
+        "formal/NokoSpec/Services/PluginSystem.lean",
+        "impl-plans/active/wave7-lean-plugin-system.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Services/PluginSystem.lean authored with all 14 mandatory theorem families proved cleanly without sorry or admit.",
+        "Standalone Lean verification command passes with exit status 0 under -DwarningAsError=true.",
+        "Progress Log in impl-plans/active/wave7-lean-plugin-system.md is updated."
+      ],
+      "verification": [
+        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Services/PluginSystem.lean && ! grep -rnE '\\b(sorry|admit)\\b' NokoSpec/Services/PluginSystem.lean"
+      ]
+    },
+    {
+      "planId": "wave7-lean-server-publicweb",
+      "planPath": "impl-plans/active/wave7-lean-server-publicweb.md",
+      "dependsOn": [],
+      "writePaths": [
+        "formal/NokoSpec/Services/ServerAuthSandbox.lean",
+        "formal/NokoSpec/Services/PublicWebPolicy.lean",
+        "impl-plans/active/wave7-lean-server-publicweb.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Services/ServerAuthSandbox.lean authored with all 6 mandatory theorem families proved cleanly without sorry or admit.",
+        "formal/NokoSpec/Services/PublicWebPolicy.lean authored with all 6 mandatory theorem families proved cleanly without sorry or admit.",
+        "Standalone Lean verification command passes with exit status 0 under -DwarningAsError=true.",
+        "Progress Log in impl-plans/active/wave7-lean-server-publicweb.md is updated."
+      ],
+      "verification": [
+        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Services/ServerAuthSandbox.lean && lake env lean -DwarningAsError=true NokoSpec/Services/PublicWebPolicy.lean && ! grep -rnE '\\b(sorry|admit)\\b' NokoSpec/Services/ServerAuthSandbox.lean NokoSpec/Services/PublicWebPolicy.lean"
+      ]
+    },
+    {
+      "planId": "wave7-lean-bot-pairing",
+      "planPath": "impl-plans/active/wave7-lean-bot-pairing.md",
+      "dependsOn": [],
+      "writePaths": [
+        "formal/NokoSpec/Services/BotPairingAuth.lean",
+        "impl-plans/active/wave7-lean-bot-pairing.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Services/BotPairingAuth.lean authored with all 10 mandatory theorem families proved cleanly without sorry or admit.",
+        "Standalone Lean verification command passes with exit status 0 under -DwarningAsError=true.",
+        "Progress Log in impl-plans/active/wave7-lean-bot-pairing.md is updated."
+      ],
+      "verification": [
+        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Services/BotPairingAuth.lean && ! grep -rnE '\\b(sorry|admit)\\b' NokoSpec/Services/BotPairingAuth.lean"
+      ]
+    },
+    {
+      "planId": "wave7-lean-ask-router",
+      "planPath": "impl-plans/active/wave7-lean-ask-router.md",
+      "dependsOn": [],
+      "writePaths": [
+        "formal/NokoSpec/Services/AskRouterPolicy.lean",
+        "impl-plans/active/wave7-lean-ask-router.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Services/AskRouterPolicy.lean authored with all 8 mandatory theorem families proved cleanly without sorry or admit.",
+        "Standalone Lean verification command passes with exit status 0 under -DwarningAsError=true.",
+        "Progress Log in impl-plans/active/wave7-lean-ask-router.md is updated."
+      ],
+      "verification": [
+        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Services/AskRouterPolicy.lean && ! grep -rnE '\\b(sorry|admit)\\b' NokoSpec/Services/AskRouterPolicy.lean"
+      ]
+    },
+    {
+      "planId": "wave7-lean-wiring",
+      "planPath": "impl-plans/active/wave7-lean-wiring.md",
+      "dependsOn": [
+        "wave7-lean-plugin-system",
+        "wave7-lean-server-publicweb",
+        "wave7-lean-bot-pairing",
+        "wave7-lean-ask-router"
+      ],
+      "writePaths": [
+        "formal/NokoSpec/Services.lean",
+        "formal/NokoSpec.lean",
+        "formal/.lake/build",
+        "impl-plans/active/wave7-lean-wiring.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "formal/.lake/build"
+      ],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Services.lean created with all 5 NokoSpec.Services.* imports.",
+        "formal/NokoSpec.lean updated retaining all 11 pre-existing imports and adding import NokoSpec.Services.",
+        "Full serial verification gate passes with exit status 0, zero warnings, zero sorry across NokoSpec, and zero admit in NokoSpec/Services.",
+        "Progress Log in impl-plans/active/wave7-lean-wiring.md is updated."
+      ],
+      "verification": [
+        "rg -qx 'import NokoSpec\\.Services' formal/NokoSpec.lean && (for m in PluginSystem ServerAuthSandbox PublicWebPolicy BotPairingAuth AskRouterPolicy; do rg -qx \"import NokoSpec\\.Services\\.${m}\" formal/NokoSpec/Services.lean || exit 1; done) && (cd formal && lake build && ! grep -rnE '\\bsorry\\b' NokoSpec NokoSpec.lean && ! grep -rnE '\\badmit\\b' NokoSpec/Services NokoSpec/Services.lean)"
+      ]
+    }
+  ]
+}
