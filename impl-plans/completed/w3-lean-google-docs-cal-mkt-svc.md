@@ -1,7 +1,7 @@
 # Wave 3 Lean 4 Specification: Docs/Calendar/Analytics Mutate and Marketing/Service Policy
 
 **Plan ID**: `w3-lean-google-docs-cal-mkt-svc`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (Parallelizable; zero dependencies)
 **Design Reference**: `design-docs/specs/design-plugins-google-productivity.md#32-google-analytics-cratespluginsgoogle-analytics`, `#33-google-documents-docs-sheets-and-drive-cratespluginsgoogle-documents`, `#34-google-calendar-cratespluginsgoogle-calendar`, `#35-google-marketing-cratespluginsgoogle-marketing`, `#36-google-service-cratespluginsgoogle-service`, `#62-per-module-models-and-required-proved-theorems`
 **Created**: 2026-11-28
@@ -130,14 +130,22 @@ Run in foreground from workspace root (read-only against `formal/.lake`):
 
 ### Completion Criteria
 
-- [ ] `formal/NokoSpec/Plugins/Google/DocsCalendarMutate.lean` implements all required Documents/Drive, Analytics, and Calendar models, all 4 theorem groups, and `#guard` checks
-- [ ] `formal/NokoSpec/Plugins/Google/MarketingServicePolicy.lean` implements all required Marketing and Service models, all 4 theorem groups, and `#guard` checks
-- [ ] Both files pass `lake env lean -DwarningAsError=true` with zero warnings and pass the fail-closed forbidden-construct scan (`test "$s" -eq 1`)
-- [ ] Progress Log below updated by the implementing worker without modifying `NokoSpec.lean`, `Plugins.lean`, `Google.lean`, `src/`, or `Cargo.toml`
+- [x] `formal/NokoSpec/Plugins/Google/DocsCalendarMutate.lean` implements all required Documents/Drive, Analytics, and Calendar models, all 4 theorem groups, and `#guard` checks
+- [x] `formal/NokoSpec/Plugins/Google/MarketingServicePolicy.lean` implements all required Marketing and Service models, all 4 theorem groups, and `#guard` checks
+- [x] Both files pass `lake env lean -DwarningAsError=true` with zero warnings and pass the fail-closed forbidden-construct scan (`test "$s" -eq 1`)
+- [x] Progress Log below updated by the implementing worker without modifying `NokoSpec.lean`, `Plugins.lean`, `Google.lean`, `src/`, or `Cargo.toml`
 
 ---
 
 ## 5. Progress Log
+
+### Session: 2026-11-28 (Test Integrity Revision)
+**Tasks Completed**: Addressed W3-TI-001 by including the read crate in Service admin, correcting the tier exclusion theorem for that permitted sharing, and adding an executable isolation guard. Re-ran the scoped Lean and forbidden-construct checks.
+**Notes**: Independent re-review remains downstream.
+
+### Session: 2026-11-28 (Wave 1 Implementation)
+**Tasks Completed**: Implemented both assigned Lean modules, their domain proofs and executable guards. The combined warning-as-error Lean check and fail-closed forbidden-construct scan both passed.
+**Notes**: Formal review and Wave 2 hub wiring remain downstream.
 
 ### Session: 2026-11-28 (Wave 3 Plan Creation)
 **Tasks Completed**: Plan authored against accepted `design-docs/specs/design-plugins-google-productivity.md`.

@@ -435,9 +435,9 @@ To keep every plan concise (`< 400` lines per `impl-plans/README.md`) and every 
 | `p3-plugin-ocr-youtube.md` | `crates/plugins/{google-document-ocr,youtube}` (6 binaries: 4 OCR + 2 YouTube + `collect` action + 2 `noko-plugin.toml`; see `W3-AMEND-01`) | `Plugins.Google.GoogleOAuthScope`, `Plugins.Productivity.OcrYoutubePolicy` |
 | `p3-plugin-notion-wrike.md` | `crates/plugins/{notion,wrike}` (5 binaries + `publishPage`/`uploadLocalFile`/`publish-blocks` & specialist tracker actions + 2 `noko-plugin.toml`) | `Plugins.Productivity.{NotionTier,WrikeTier}` |
 
-### 7.2 Four Wave 3 Lean 4 Child Plans (`Status: Ready (Wave 3 Lean 4 Executable)`)
+### 7.2 Four Wave 3 Lean 4 Child Plans (`Status: Completed`)
 
-| Child Plan (`impl-plans/active/`) | Deliverables | Parallelizable |
+| Child Plan (`impl-plans/completed/`) | Deliverables | Parallelizable |
 |---|---|---|
 | `w3-lean-google-gmail-oauth.md` | `formal/NokoSpec/Plugins/Google/GmailTier.lean`, `formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean` | Yes |
 | `w3-lean-google-docs-cal-mkt-svc.md` | `formal/NokoSpec/Plugins/Google/DocsCalendarMutate.lean`, `formal/NokoSpec/Plugins/Google/MarketingServicePolicy.lean` | Yes |

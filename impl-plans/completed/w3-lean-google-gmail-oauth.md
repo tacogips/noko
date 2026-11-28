@@ -1,7 +1,7 @@
 # Wave 3 Lean 4 Specification: Gmail Tier and Google OAuth Scope
 
 **Plan ID**: `w3-lean-google-gmail-oauth`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (Parallelizable; zero dependencies)
 **Design Reference**: `design-docs/specs/design-plugins-google-productivity.md#31-gmail-cratespluginsgmail`, `#5-upstream-defect-remediation-ledger-d21`, `#6-lean-4-formal-specifications-formalnokospecplugins`
 **Created**: 2026-11-28
@@ -108,10 +108,10 @@ Run in foreground from workspace root (read-only against `formal/.lake`):
 
 ### Completion Criteria
 
-- [ ] `formal/NokoSpec/Plugins/Google/GmailTier.lean` implements all required models, all 4 theorem groups, and `#guard` checks
-- [ ] `formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean` implements all required models, all 4 theorem groups, and `#guard` checks
-- [ ] Both files pass `lake env lean -DwarningAsError=true` with zero warnings and pass the fail-closed forbidden-construct scan (`test "$s" -eq 1`)
-- [ ] Progress Log below updated by the implementing worker without modifying `NokoSpec.lean`, `Plugins.lean`, `Google.lean`, `src/`, or `Cargo.toml`
+- [x] `formal/NokoSpec/Plugins/Google/GmailTier.lean` implements all required models, all 4 theorem groups, and `#guard` checks
+- [x] `formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean` implements all required models, all 4 theorem groups, and `#guard` checks
+- [x] Both files pass `lake env lean -DwarningAsError=true` with zero warnings and pass the fail-closed forbidden-construct scan (`test "$s" -eq 1`)
+- [x] Progress Log below updated by the implementing worker without modifying `NokoSpec.lean`, `Plugins.lean`, `Google.lean`, `src/`, or `Cargo.toml`
 
 ---
 
@@ -119,6 +119,10 @@ Run in foreground from workspace root (read-only against `formal/.lake`):
 
 ### Session: 2026-11-28 (Wave 3 Plan Creation)
 **Tasks Completed**: Plan authored against accepted `design-docs/specs/design-plugins-google-productivity.md`.
+
+### Session: 2026-11-28 (Wave 1 Implementation)
+**Tasks Completed**: Implemented Gmail tier, preflight, mutation retry and journal recovery models and proofs; implemented Google OAuth scopes, credential selection, collision rejection and bootstrap models and proofs. Both scoped Lean checks and the fail-closed forbidden-construct scan passed.
+**Notes**: Independent integrity and adversarial reviews and Wave 2 import wiring and full build remain downstream. Evidence is under `tmp/noko-plan-wave-3/w3-lean-google-gmail-oauth/`.
 
 ## Related Plans
 

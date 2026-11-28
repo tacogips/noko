@@ -1,7 +1,7 @@
 # Wave 3 Lean 4 Specification: Notion Tier and Wrike Tier
 
 **Plan ID**: `w3-lean-productivity-notion-wrike`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (Parallelizable; zero dependencies)
 **Design Reference**: `design-docs/specs/design-plugins-google-productivity.md#41-notion-cratespluginsnotion`, `#42-wrike-cratespluginswrike`, `#5-upstream-defect-remediation-ledger-d21`, `#62-per-module-models-and-required-proved-theorems`
 **Created**: 2026-11-28
@@ -99,14 +99,18 @@ Run in foreground from workspace root (read-only against `formal/.lake`):
 
 ### Completion Criteria
 
-- [ ] `formal/NokoSpec/Plugins/Productivity/NotionTier.lean` implements all required models, all 6 theorem groups, and `#guard` checks
-- [ ] `formal/NokoSpec/Plugins/Productivity/WrikeTier.lean` implements all required models, all 5 theorem groups, and `#guard` checks
-- [ ] Both files pass `lake env lean -DwarningAsError=true` with zero warnings and pass the fail-closed forbidden-construct scan (`test "$s" -eq 1`)
-- [ ] Progress Log below updated by the implementing worker without modifying `NokoSpec.lean`, `Plugins.lean`, `Productivity.lean`, `src/`, or `Cargo.toml`
+- [x] `formal/NokoSpec/Plugins/Productivity/NotionTier.lean` implements all required models, all 6 theorem groups, and `#guard` checks
+- [x] `formal/NokoSpec/Plugins/Productivity/WrikeTier.lean` implements all required models, all 5 theorem groups, and `#guard` checks
+- [x] Both files pass `lake env lean -DwarningAsError=true` with zero warnings and pass the fail-closed forbidden-construct scan (`test "$s" -eq 1`)
+- [x] Progress Log below updated by the implementing worker without modifying `NokoSpec.lean`, `Plugins.lean`, `Productivity.lean`, `src/`, or `Cargo.toml`
 
 ---
 
 ## 5. Progress Log
+
+### Session: 2026-11-28 (Wave 1 implementation)
+**Tasks Completed**: Implemented both leaf models, theorem groups, and executable guards. The combined warning-as-error Lean check and fail-closed scan passed; logs are under `tmp/noko-plan-wave-3/w3-lean-productivity-notion-wrike/`.
+**Notes**: Formal review and Wave 2 hub wiring remain downstream.
 
 ### Session: 2026-11-28 (Wave 3 Plan Creation)
 **Tasks Completed**: Plan authored against accepted `design-docs/specs/design-plugins-google-productivity.md`.

@@ -5,3 +5,4 @@ import NokoSpec.Common.WriteRetry
 import NokoSpec.Common.GoogleTokenSource
 import NokoSpec.Common.TomlSubset
 import NokoSpec.Foundation
+import NokoSpec.Plugins

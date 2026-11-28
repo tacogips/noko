@@ -1,7 +1,7 @@
 # Wave 3 Lean 4 Specification: OCR/YouTube Policy, Plugin Hubs, and Full Lake Build Verification
 
 **Plan ID**: `w3-lean-productivity-ocr-yt-hubs`
-**Status**: Ready (Depends on Wave 1 Lean Plans)
+**Status**: Completed
 **Wave**: 2 (Serial integration after all 3 Wave 1 Lean plans complete)
 **Design Reference**: `design-docs/specs/design-plugins-google-productivity.md#37-google-document-ocr-cratespluginsgoogle-document-ocr`, `#43-youtube-cratespluginsyoutube`, `#6-lean-4-formal-specifications-formalnokospecplugins`, `#8-inline-clarifications-and-resolved-dispositions`
 **Created**: 2026-11-28
@@ -97,10 +97,10 @@ Run in foreground from workspace root:
 
 ### Completion Criteria
 
-- [ ] `formal/NokoSpec/Plugins/Productivity/OcrYoutubePolicy.lean` implements all required OCR and YouTube models, all 3 theorem groups, and `#guard` checks
-- [ ] All 4 hub/root files (`Google.lean`, `Productivity.lean`, `Plugins.lean`, `NokoSpec.lean`) wire all 10 exact import edges while preserving existing `Common` and `Foundation` imports
-- [ ] Full §8 fail-closed gate (11 files, 10 import edges, `lake build` with `-DwarningAsError=true`, global `\bsorry\b` exit `1`, Wave 3 `\b(sorry|admit)\b` exit `1`) and custom-axiom scan exit `0`
-- [ ] Progress Log below updated by the implementing worker
+- [x] `formal/NokoSpec/Plugins/Productivity/OcrYoutubePolicy.lean` implements all required OCR and YouTube models, all 3 theorem groups, and `#guard` checks
+- [x] All 4 hub/root files (`Google.lean`, `Productivity.lean`, `Plugins.lean`, `NokoSpec.lean`) wire all 10 exact import edges while preserving existing `Common` and `Foundation` imports
+- [x] Full §8 fail-closed gate (11 files, 10 import edges, `lake build` with `-DwarningAsError=true`, global `\bsorry\b` exit `1`, Wave 3 `\b(sorry|admit)\b` exit `1`) and custom-axiom scan exit `0`
+- [x] Progress Log below updated by the implementing worker
 
 ---
 
@@ -108,6 +108,9 @@ Run in foreground from workspace root:
 
 ### Session: 2026-11-28 (Wave 3 Plan Creation)
 **Tasks Completed**: Plan authored for Wave 2 `OcrYoutubePolicy.lean`, plugin hub wiring, and full §8 fail-closed `lake build` verification.
+
+### Session: 2026-11-28 (Wave 2 implementation)
+**Tasks Completed**: Implemented OCR and YouTube policy models, proofs and guards; wired all plugin imports; `cd formal && lake build` passed with warnings treated as errors. The full §8 fail-closed integration gate and custom-axiom/escape scan both passed (exit 0); formal review remains downstream.
 
 ## Amendment 2026-11-28 (blocked-wave-scope-or-contract, round 1)
 
