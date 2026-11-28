@@ -1,0 +1,81 @@
+# Wave 1 Lean 4 Specification: Foundation Cron and Routine
+
+**Plan ID**: `w1-lean-cron-routine`
+**Status**: Ready
+**Wave**: 1 (Parallelizable; zero dependencies)
+**Design Reference**: `design-docs/specs/design-lean-verification.md#45-foundationcronlean`, `#46-foundationroutinelean`; `design-docs/specs/architecture.md#31-layer-0-foundation-crates`
+**Created**: 2026-11-28
+**Last Updated**: 2026-11-28
+
+---
+
+## 1. Intent, Context, and Scope
+
+Author complete, warning-free, zero-`sorry` Lean 4.36.0 formal specifications and machine-checked proofs for `NokoSpec.Foundation.Cron` (six-field timezone-aware cron matching, shorthand `every` validation, and strict-cutoff `previousOccurrence` with calendar-relative nine-year lower bound) and `NokoSpec.Foundation.Routine` (event overlap policy resolution, bounded overlap state machine, and monotonic routine run completion), governing `noko-cron` and `noko-routine`.
+
+### Scope and Write Ownership
+
+- **Write Paths**: `formal/NokoSpec/Foundation/Cron.lean`, `formal/NokoSpec/Foundation/Routine.lean`, `impl-plans/active/w1-lean-cron-routine.md`
+- **Shared Paths**: None (do NOT edit `formal/NokoSpec/Foundation.lean` or `formal/NokoSpec.lean`; Wave 2 `w1-lean-foundation-hub` wires those imports).
+- **Non-Goals / Forbidden Changes**:
+  - Do NOT edit `src/`, `Cargo.toml`, `mise.toml`, `AGENTS.md`, `CLAUDE.md`, `formal/NokoSpec/Common/*`, or read-only reference repos.
+  - Do NOT run `lake build` concurrently from Wave 1 (use read-only `lake env lean -DwarningAsError=true`).
+  - Do NOT use `sorry`, `admit`, custom `axiom`, `@[implemented_by]`, or Mathlib imports.
+
+### Existing Patterns to Imitate
+
+- `formal/NokoSpec/Common/ListLemmas.lean:fold_invariant` and `formal/NokoSpec/Common/TomlSubset.lean:#guard` — clean executable Lean 4.36.0 definitions, total recursion, and `#guard` checks under `-DwarningAsError=true`.
+
+---
+
+## 2. Target Files, Symbols, and Proof Obligations
+
+### Deliverable 1: `formal/NokoSpec/Foundation/Cron.lean` (`namespace NokoSpec.Foundation.Cron`)
+
+| Category | Required Symbols / Signatures |
+|----------|-------------------------------|
+| Cron & timezone model | `def maximumCatchUpSeconds : Nat := 3600`; `def searchHorizonYears : Nat := 9`; `normalizeDow (d : Nat) : Nat` (`7 -> 0`, else `d % 7`); `inductive EveryUnit \| seconds \| minutes \| hours`; `everyModulus : EveryUnit -> Nat` (`60`, `60`, `24`); `validateEvery (unit : EveryUnit) (n : Nat) : Bool`; `structure LocalDateTime` (`second minute hour dayOfMonth month dayOfWeek : Nat`); `structure Schedule` (`seconds minutes hours daysOfMonth months daysOfWeek : List Nat`, `domRestricted dowRestricted : Bool`); `matches (sched : Schedule) (dt : LocalDateTime) : Bool` (DOM-OR-DOW when both restricted); `abbrev ZoneProjection := Int -> LocalDateTime`; `structure Cutoff` (`epochSec : Int`, `subsecNanos : Nat`); `maxCandidateSec (before : Cutoff) : Int := if before.subsecNanos > 0 then before.epochSec else before.epochSec - 1`; `minCandidateSec (horizonLower : Cutoff) : Int := if horizonLower.subsecNanos == 0 then horizonLower.epochSec else horizonLower.epochSec + 1`; `previousOccurrence (sched : Schedule) (toLocal : ZoneProjection) (before horizonLower : Cutoff) : Option Int` (descending search over `[minCandidateSec horizonLower, maxCandidateSec before]` using `Nat` span `(maxCandidateSec before - minCandidateSec horizonLower + 1).toNat`); pure Gregorian `utcProjection : ZoneProjection` and `fixedOffsetProjection (offsetSec : Int) : ZoneProjection := fun t => utcProjection (t + offsetSec)` |
+| Proved theorems | 1. **DOW normalization**: `normalizeDow_seven : normalizeDow 7 = 0` and `normalizeDow_lt_seven (d : Nat) : normalizeDow d < 7`. 2. **Shorthand divisor soundness**: `validateEvery_iff` — `validateEvery unit n = true ↔ n > 0 ∧ everyModulus unit % n = 0`. 3. **DOM-OR-DOW semantics**: `matches_both_restricted_iff` (when both `domRestricted` and `dowRestricted` are `true`, day matching holds iff DOM matches OR DOW matches) and `matches_single_restricted`. 4. **Strict soundness & maximality (`some t`)**: `previousOccurrence_some_bounds` (`minCandidateSec horizonLower ≤ t ∧ t ≤ maxCandidateSec before`, plus corollary `before.subsecNanos = 0 -> t < before.epochSec`), `previousOccurrence_some_matches` (`matches sched (toLocal t) = true`), and `previousOccurrence_some_maximal` (`∀ t', t < t' -> t' ≤ maxCandidateSec before -> matches sched (toLocal t') = false`). 5. **Exact `none` completeness**: `previousOccurrence_none_iff` — `previousOccurrence sched toLocal before horizonLower = none ↔ ∀ t, minCandidateSec horizonLower ≤ t -> t ≤ maxCandidateSec before -> matches sched (toLocal t) = false`. 6. **Integral vs fractional cutoff & timezone discrimination**: `previousOccurrence_always_integral` (for always-matching schedule with non-empty horizon and `before.subsecNanos = 0`, returns `some (before.epochSec - 1)`); `previousOccurrence_always_fractional` (with `before.subsecNanos > 0`, returns `some before.epochSec`); and `previousOccurrence_utc_vs_tokyo` proving for `0 0 9 * * *` at cutoff `1793102400` (`2026-10-27T12:00:00Z`) that `utcProjection` returns `some 1793091600` (`2026-10-27T09:00:00Z`) while `fixedOffsetProjection 32400` (`Asia/Tokyo`) returns `some 1793059200` (`2026-10-27T00:00:00Z`). |
+
+### Deliverable 2: `formal/NokoSpec/Foundation/Routine.lean` (`namespace NokoSpec.Foundation.Routine`)
+
+| Category | Required Symbols / Signatures |
+|----------|-------------------------------|
+| Overlap & routine model | `inductive OverlapPolicy \| skip \| cancelRunning \| queue \| concurrent`; `inductive OverlapSource \| binding \| workflow \| default`; `structure OverlapSettings` (`policy : Option OverlapPolicy`, `maxQueuedRuns : Option Int`, `maxConcurrentRuns : Option Int`); `inductive OverlapError \| invalidMaxQueued \| invalidMaxConcurrent`; `structure ResolvedOverlap` (`policy : OverlapPolicy`, `source : OverlapSource`, `maxQueuedRuns : Option Nat`, `maxConcurrentRuns : Option Nat`); `resolveOverlap (binding workflow : Option OverlapSettings) : Except OverlapError ResolvedOverlap` (binding overrides workflow; default `skip`; `queue` defaults `maxQueuedRuns = some 1`; explicit caps `< 1` rejected; mismatched caps ignored); `structure OverlapState` (`active : Nat`, `queued : Nat`); `inductive OverlapDecision \| startNow \| skipRun \| cancelAndStart \| enqueue \| rejectQueueFull`; `maxActiveOf (r : ResolvedOverlap) : Nat`; `maxQueuedOf (r : ResolvedOverlap) : Nat`; `ValidOverlapState (r : ResolvedOverlap) (s : OverlapState) : Prop`; `admit (r : ResolvedOverlap) (s : OverlapState) : OverlapState × OverlapDecision`; `completeOne (r : ResolvedOverlap) (s : OverlapState) : OverlapState`; `structure RoutineCompletion` (`lastRunAt : Option Int`, `runCount : Nat`); `recordRunCompletion (c : RoutineCompletion) (atSec : Int) : RoutineCompletion` |
+| Proved theorems | 1. **Precedence**: `resolveOverlap_binding_wins` (non-`none` binding policy sets `source = .binding`) and `resolveOverlap_default_skip` (both `none` yields `.ok` with `policy = .skip`, `source = .default`). 2. **Cap validation**: `resolveOverlap_rejects_nonpositive_queue_cap` (under `.queue`, `maxQueuedRuns = some n` with `n ≤ 0` returns `.error .invalidMaxQueued`), `resolveOverlap_rejects_nonpositive_concurrent_cap`, and `resolveOverlap_ignores_mismatched_cap` (under `.skip`, `maxQueuedRuns` is normalized to `none`). 3. **Concurrency & queue bounds**: `admit_preserves_valid` and `completeOne_preserves_valid` (starting from `{ active := 0, queued := 0 }`, every reachable state satisfies `active ≤ maxActiveOf r ∧ queued ≤ maxQueuedOf r`). 4. **Lossless queue draining**: `completeOne_drains_queue` — when `s.active > 0` and `s.queued > 0`, `completeOne r s` decrements `queued` by `1` and keeps `active` unchanged (transitioning one queued run into active without dropping runs or exceeding bounds). 5. **Completion monotonicity**: `recordRunCompletion_monotone` (`oldLast ≤ newLast` whenever `c.lastRunAt = some oldLast`) and `recordRunCompletion_increments_count` (`(recordRunCompletion c t).runCount = c.runCount + 1`). |
+
+---
+
+## 3. Key Pitfalls and Edge Cases
+
+- **`Cron.previousOccurrence` recursion and speed (W1-DESIGN-07)**: Write a tiny structural-recursion helper `searchDown (pred : Int -> Bool) (cur : Int) : Nat -> Option Int` taking `remaining : Nat` (`remaining = (hi - lo + 1).toNat` when `lo ≤ hi`, else `0`). That makes the induction for soundness, maximality, and exact `none` completeness 10 lines long, and for the `utc_vs_tokyo` proof (where the search hits a match within 3-12 hours = 10,800-43,200 seconds, or using a 1-day test horizon of 86,400 seconds / direct theorem via `previousOccurrence_some_maximal`!), **NEVER** try `decide` over a 9-year second loop! Instead, prove `previousOccurrence_utc_vs_tokyo` cleanly using a direct witness + maximality / small-step lemma or `utcProjection` algebraic arithmetic so `lake env lean` finishes in `< 2` seconds!
+- **Gregorian `utcProjection` accuracy**: Use Howard Hinnant's exact civil-from-days algorithm (`z := floorDiv epochSec 86400 + 719468`) with `dayOfWeek := (floorDiv epochSec 86400 + 4).emod 7` (where `0 = Sunday`, `2 = Tuesday` for `2026-10-27`) and verify `utcProjection 1793102400`, `1793091600`, and `1793059200` with `#guard`!
+- **`Routine.resolveOverlap` mismatched cap check**: Validate any explicitly provided `maxQueuedRuns` (`≤ 0 -> .error .invalidMaxQueued`) and `maxConcurrentRuns` (`≤ 0 -> .error .invalidMaxConcurrent`) first, then ignore valid mismatched caps by normalizing them to `none` in `ResolvedOverlap` (e.g., `maxQueuedRuns = some 5` under `.skip` succeeds with `maxQueuedRuns = none`), matching `design-docs/specs/design-lean-verification.md` Section 4.6 theorem 2.
+
+---
+
+## 4. Verification Commands and Completion Criteria
+
+Run in foreground from workspace root (read-only against `formal/.lake`):
+
+1. `cd formal && lake env lean -DwarningAsError=true NokoSpec/Foundation/Cron.lean && lake env lean -DwarningAsError=true NokoSpec/Foundation/Routine.lean` -> exits `0` with zero warnings and zero errors.
+2. `! grep -rnE '\b(sorry|admit)\b|^\s*axiom\b|implemented_by' formal/NokoSpec/Foundation/Cron.lean formal/NokoSpec/Foundation/Routine.lean` -> exits `0` (zero matches).
+
+### Completion Criteria
+
+- [ ] `formal/NokoSpec/Foundation/Cron.lean` implements `Schedule`, `ZoneProjection`, `Cutoff`, `previousOccurrence`, and all 6 required theorem groups (including UTC vs Tokyo discrimination and integral/fractional cutoffs) + `#guard` checks
+- [ ] `formal/NokoSpec/Foundation/Routine.lean` implements `resolveOverlap`, `OverlapState` admission/drain, `recordRunCompletion`, and all 5 required theorem groups + `#guard` checks
+- [ ] Both files pass `lake env lean -DwarningAsError=true` with zero warnings, zero `sorry`/`admit`, zero custom axioms
+- [ ] Progress Log below updated by the implementing worker
+
+---
+
+## 5. Progress Log
+
+### Session: 2026-11-28 (Wave 1 Plan Creation)
+**Tasks Completed**: Plan authored for Wave 1 fanout execution incorporating Step 3 W1-DESIGN-07 refinements.
+
+## Related Plans
+
+- **Next**: `w1-lean-foundation-hub.md` (Wave 2)
+- **Governs**: `p0-foundation-cron-cliargs.md`

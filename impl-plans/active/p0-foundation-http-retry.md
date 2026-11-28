@@ -1,0 +1,139 @@
+# P0 Foundation: noko-httpx and noko-retry Implementation Plan
+
+**Plan ID**: `p0-foundation-http-retry`
+**Status**: Planning (Gated by Global D17 Prerequisite)
+**Design Reference**: `design-docs/specs/architecture.md#31-layer-0-foundation-crates`, `#52-security-invariants`; `design-docs/specs/dependencies.md#23-http-graphql-webauthn-crypto-and-web-parsing`; `design-docs/specs/design-lean-verification.md#42-foundationhttpxlean`, `#43-foundationretrylean`
+**Created**: 2026-11-28
+**Last Updated**: 2026-11-28
+
+---
+
+## 1. Intent, Context, and Global D17 Gate
+
+This plan specifies `noko-httpx` (ephemeral fail-closed HTTP client seam, body-replay-safe redirect policies, SSRF connect-time IP guard seam, bounded body readers, `Retry-After` parsing, and positive-evidence transport dispatch classification) and `noko-retry` (idempotent-only saturating exponential backoff with jitter and cancellation), governed by `formal/NokoSpec/Foundation/Httpx.lean`, `formal/NokoSpec/Foundation/Retry.lean`, and `formal/NokoSpec/Common/WriteRetry.lean`.
+
+**Global D17 Production Start Gate**: Per `design-docs/specs/decisions.md` (`D17`), **no Rust code or `Cargo.toml` edit in this plan executes during PLAN-WAVE-1**. Implementation begins only after the global cross-domain gate is satisfied and `p0-foundation-workspace.md` lands.
+
+### Scope
+
+- **Included**: `crates/foundation/noko-httpx` and `crates/foundation/noko-retry` (both inheriting `[lints] workspace = true` with `unsafe_code = "forbid"`).
+- **Excluded**: Per-tool error envelopes, concrete API host allowlists, and domain retry-safe method sets (owned by Layer 3 tool crates); RSS/Atom/HTML parsing (`noko-publicweb` / `noko-tool-web`).
+
+### Non-Goals and Pitfalls to Avoid
+
+- NEVER enable cookie jars or shared default connection pools across clients in `noko-httpx`.
+- NEVER follow body-preserving `307`/`308` redirects when `resend_body == false` (even to an allowlisted HTTPS host) — refuse with `HttpxError::RedirectRefused` and send zero requests to the redirect target.
+- NEVER classify an admitted failed request as `Outcome::NotDispatched` without positive pre-handoff failure evidence (`dns`, `connect`, or `tls`) and zero connection hand-over; missing observer, pooled keep-alive reuse without pre-handoff proof, or late unobserved cancellation MUST classify as `Outcome::Unknown`.
+- NEVER retry non-idempotent operations (`idempotent == false`) in `noko-retry`.
+
+---
+
+## 2. Deliverables and Module Specifications
+
+### Task 1: `noko-httpx` — Ephemeral Client, Redirect Policies, SSRF Seam, and Bounded Bodies
+
+- **Files**: `crates/foundation/noko-httpx/Cargo.toml`, `crates/foundation/noko-httpx/src/{lib.rs,error.rs,client.rs,redirect.rs,ssrf.rs,body.rs,retry_after.rs}`
+- **Lean Contract**: `formal/NokoSpec/Foundation/Httpx.lean` (`RedirectRules`, `RefuseRedirects`, `AllowHosts`, `FollowRedirects`).
+- **Public API**:
+  - Enum `HttpxError` (`thiserror::Error`): `BodyTooLarge { limit: u64 }`, `RedirectRefused { reason: RedirectRefusalReason }`, `SsrfBlocked { ip: IpAddr }`, `Cancelled`, `Transport { failure: DispatchFailure, #[source] source: Box<dyn Error + Send + Sync> }`.
+  - Struct `RedirectRules`: `hosts: Vec<String>`, `same_host_only: bool`, `keep_credentials_on_same_host: bool`, `resend_body: bool` (default `false`), `sensitive_headers: Vec<HeaderName>`, `max_redirects: usize` (default `10`).
+  - Enum `RedirectPolicy`: `RefuseRedirects` (default), `Follow(RedirectRules)`. Helper constructor `RedirectPolicy::allow_hosts(hosts)` sets `resend_body = false`, `same_host_only = false`, `keep_credentials_on_same_host = false`.
+  - Trait `IpGuard: Send + Sync` (`fn validate_ip(&self, ip: IpAddr) -> Result<(), HttpxError>`) plus `PublicIpGuard` rejecting loopback, RFC1918, link-local (`169.254.0.0/16`, `fe80::/10`), ULA (`fc00::/7`), CGNAT (`100.64.0.0/10`), multicast, and unspecified addresses at connect time on every hop.
+  - Struct `ClientOptions`: `timeout: Option<Duration>`, `header_timeout: Option<Duration>`, `redirect: RedirectPolicy`, `ip_guard: Option<Arc<dyn IpGuard>>`, `use_proxy_from_env: bool` (default `false`).
+  - Trait `HttpDoer: Send + Sync` (test injection seam) and `HttpxClient` wrapping an ephemeral `reqwest`/`hyper` client (`rustls`, no cookie store, `no_proxy` unless opted in).
+  - Bounded readers: `read_body(resp, limit: u64) -> Result<Vec<u8>, HttpxError>` (reading `limit + 1` bytes triggers `BodyTooLarge` and discards partial bytes) and `read_body_prefix(resp, limit: u64) -> Result<(Vec<u8>, bool), HttpxError>` (keeps prefix, drains rest).
+  - `Retry-After` parser: `RetryAfterAbove { RejectAbove, ClampAbove }` and `parse_retry_after(headers, now: InstantUtc, max_delay: Duration, above: RetryAfterAbove) -> Option<Duration>` supporting delta-seconds and IMF-fixdate HTTP dates.
+  - Header helper: `keep_headers(headers, names) -> HeaderMap`.
+
+### Task 2: `noko-httpx` — Positive-Evidence Transport Observer and Dispatch Classification
+
+- **Files**: `crates/foundation/noko-httpx/src/{dispatch.rs,stage.rs,observer.rs}`
+- **Lean Contract**: `formal/NokoSpec/Foundation/Httpx.lean` (`Stage`, `Outcome`, `Event`, `Tracker`, `classify`, `notDispatched`, `outcome`) and `Common/WriteRetry.lean`.
+- **Public API**:
+  - Ordered enum `Stage`: `None < Dns < Connect < Tls < RequestWriting < RequestWritten < Response`.
+  - Enum `Outcome`: `NotDispatched`, `Rejected`, `Unknown`.
+  - Struct `DispatchFailure { pub stage: Stage, pub last_stage: Stage, pub bytes_written: bool, pub reused_conn: bool, pub status: Option<u16> }` with methods `not_dispatched(&self) -> bool` and `outcome(&self) -> Outcome`.
+  - Struct `DispatchTracker` attached to the custom `hyper`/`tower` connector/dispatcher layer per request:
+    - Records `pre_canceled`, `observer_attached`, `ever_handed_over`, `pre_handoff_failure_observed`, `best_stage`, and current attempt `Stage`.
+    - Enforces exact `Foundation.Httpx` partition on failure (`status = None`):
+      1. `pre_canceled == true && !ever_handed_over` (zero transport attempts admitted) -> `Outcome::NotDispatched` regardless of `observer_attached`.
+      2. `!pre_canceled && observer_attached && !ever_handed_over && pre_handoff_failure_observed && stage <= Stage::Tls` -> `Outcome::NotDispatched`.
+      3. All other failures (`ever_handed_over == true`, `!observer_attached` on admitted request, pooled connection reuse without pre-handoff failure proof, late unobserved cancellation) -> `bytes_written = true`, `Outcome::Unknown` (never retry-safe for writes).
+    - On any received HTTP response (`status = Some(code)`) -> `stage = Stage::Response`, `Outcome::Rejected`.
+
+### Task 3: `noko-retry` — Backoff, Jitter, and Cancellation-Aware Retry Loop
+
+- **Files**: `crates/foundation/noko-retry/Cargo.toml`, `crates/foundation/noko-retry/src/{lib.rs,policy.rs,jitter.rs,loop_exec.rs}`
+- **Lean Contract**: `formal/NokoSpec/Foundation/Retry.lean` (`Policy`, `Jitter`, `Verdict`, `StopReason`, `backoff`, `next`, `run`).
+- **Public API**:
+  - Enum `Jitter`: `None`, `Deterministic { fraction_bps: u32 }` (additive wrike-style `delay + delay * fraction * ((attempt + 1) % 3) / 2`), `Uniform { lo_bps: u32, hi_bps: u32, sample: Arc<dyn Fn() -> f64 + Send + Sync> }` (whole-ms truncation).
+  - Struct `RetryPolicy`: `max_attempts: u32` (clamped `>= 1`), `base_delay: Duration`, `max_delay: Option<Duration>` (`Some(Duration::ZERO)` caps at zero; `None` means uncapped), `max_elapsed: Option<Duration>`, `max_exponent: u32`, `jitter: Jitter`.
+  - Struct `Verdict { pub retryable: bool, pub retry_after: Option<Duration> }`.
+  - Enum `StopReason`: `NotStarted`, `NonRetryable`, `RetryDisabled`, `RetryExhausted`, `MethodNotRetryable`, `Canceled`, `Succeeded`.
+  - Struct `RetryStats { pub request_attempts: u32, pub retry_attempts: u32, pub backoff_total: Duration, pub stop_reason: StopReason }`.
+  - Pure functions matching `Foundation.Retry`: `Policy::backoff(&self, attempt: u32) -> Duration`, `Policy::next(&self, attempt: u32, idempotent: bool, verdict: &Verdict, elapsed: Duration) -> (Duration, StopReason)`.
+  - Async driver: `execute<T, E, F, Fut>(clock: &dyn Clock, cancel: CancellationToken, policy: &RetryPolicy, idempotent: bool, classify: impl Fn(&E) -> Verdict, op: F) -> (Result<T, E>, RetryStats)`.
+
+---
+
+## 3. Invariants and Required Test Cases
+
+- **`noko-httpx` redirect & body tests** (using local `wiremock` / `axum` test servers):
+  - Response `Set-Cookie` is NOT echoed on subsequent requests from the same client.
+  - Default `RefuseRedirects` returns `3xx` unfollowed.
+  - `AllowHosts` strips `Authorization`, `Proxy-Authorization`, `Cookie`, and caller `sensitive_headers` on eligible bodyless `301`/`302`/`303` hops; rejects `http://`, URL userinfo (`https://u:p@host`), unlisted hosts, and `> 10` hops.
+  - **Mandatory 307/308 body-replay test**: `POST` with non-empty body to allowlisted HTTPS server returning `307` or `308` -> fails with `HttpxError::RedirectRefused` and records **zero requests** arriving at the redirect target.
+  - `read_body` exact at `limit` -> `Ok`; `limit + 1` -> `Err(BodyTooLarge)`.
+  - `parse_retry_after`: delta-seconds, IMF-fixdate, past date, invalid header, above `max_delay` under `RejectAbove` vs `ClampAbove`.
+- **`noko-httpx` dispatch classification tests**:
+  - **Pre-admission cancellation**: `CancellationToken` already cancelled before transport admission (no observer attached) -> zero transport attempts and `Outcome::NotDispatched`.
+  - **Observed pre-handoff failure**: DNS/connect refusal observed by transport observer with zero hand-over -> `Outcome::NotDispatched`.
+  - **Late/post-admission cancellation & pooled reuse**: cancellation observed after transport admission with no observer, or dropped response after pooled connection checkout / HTTP/2 `connHandedOver` -> `Outcome::Unknown` and zero write retries under `WriteRetry`.
+  - Stage monotonicity property test (`proptest`) over random observer event sequences across multiple attempts.
+- **`noko-retry` tests** (using `noko-clock::FakeClock`):
+  - `idempotent = false` -> executes exactly 1 attempt, `StopReason::MethodNotRetryable`, zero sleeps.
+  - Pre-cancelled `CancellationToken` -> 0 attempts, `StopReason::NotStarted`.
+  - `max_delay = Some(Duration::ZERO)` -> every computed backoff is `0`.
+  - Huge `attempt` / `base_delay` -> saturates cleanly at `max_delay` / `Duration::MAX`, never panics or wraps.
+  - `Retry-After` exceeding `max_elapsed - elapsed` -> stops immediately with `StopReason::RetryExhausted`.
+  - Cancellation during backoff sleep -> stops cleanly with `StopReason::Canceled`.
+
+---
+
+## 4. Module Status and Dependencies
+
+| Task / Module | Target Path | Depends On | Status |
+|---------------|-------------|------------|--------|
+| `noko-httpx` client, redirect, SSRF, body | `crates/foundation/noko-httpx/src/{client,redirect,ssrf,body,retry_after}.rs` | `p0-foundation-workspace`, `Foundation/Httpx.lean` | NOT_STARTED |
+| `noko-httpx` transport observer & classifier | `crates/foundation/noko-httpx/src/{dispatch,stage,observer}.rs` | Task 1 | NOT_STARTED |
+| `noko-retry` policy, jitter, async loop | `crates/foundation/noko-retry/src/*.rs` | `p0-foundation-workspace`, `Foundation/Retry.lean` | NOT_STARTED |
+
+---
+
+## 5. Verification Commands and Completion Criteria
+
+Executed only after the global D17 gate is satisfied:
+
+- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-httpx -p noko-retry` -> all unit, mock-server, and `proptest` suites pass.
+- `CARGO_TERM_QUIET=true cargo clippy -p noko-httpx -p noko-retry --all-targets -- -D warnings` -> exits `0`.
+- `CARGO_TERM_QUIET=true cargo nextest run -p noko-archtest` -> confirms `unsafe_code = "forbid"` and Foundation boundary compliance.
+
+### Completion Criteria
+
+- [ ] Global D17 cross-domain gate satisfied before execution
+- [ ] `noko-httpx` enforces 307/308 body-replay refusal, SSRF IP guard seam, and positive-evidence `NotDispatched` / fail-closed `Unknown` classification
+- [ ] `noko-retry` matches `Foundation/Retry.lean` saturating backoff, jitter, and idempotent-only invariants
+- [ ] All tests, `proptest` suites, clippy, and archtest pass on macOS and Linux
+
+---
+
+## 6. Progress Log
+
+### Session: 2026-11-28 (Wave 1 Planning)
+**Tasks Completed**: Plan authored against accepted design docs (`architecture.md`, `dependencies.md`, `design-lean-verification.md`).
+**Blockers**: Execution gated by Global D17 Prerequisite.
+
+## Related Plans
+
+- **Depends On**: `p0-foundation-workspace.md`, `w1-lean-httpx-retry.md`, Global D17 gate
+- **Next**: `p0-foundation-sqlite-process.md`, `p0-foundation-cron-cliargs.md`

@@ -1,0 +1,106 @@
+# Dependencies and Supply-Chain Governance
+
+This document defines the Rust crate selection for the **noko** workspace (`D15`, `D17`, `D19`, `D20`, `D21`) and the mandatory supply-chain security and vulnerability triage policy.
+
+> **Planning Phase Note**: During PLAN-WAVE-1, `Cargo.toml` and `mise.toml` remain unmodified. Crate versions are pinned centrally into root `[workspace.dependencies]` only after the global `D17`/`D21` gate passes and Phase 0 workspace conversion (`impl-plans/active/p0-foundation-workspace.md`) executes.
+
+---
+
+## 1. Dependency Selection Principles
+
+1. **Workspace-centralized versions**: Every third-party crate is declared once in root `[workspace.dependencies]` and inherited via `workspace = true` in member manifests. Parallel feature tasks do not edit root `Cargo.toml` ad hoc.
+2. **Pure-Rust preference for portability**: Prefer pure-Rust implementations (`rustls`, `boa_engine`, `fancy-regex`, `quick-xml`, `ring`/RustCrypto) and bundled `rusqlite` over system C libraries so macOS and Linux builds stay reproducible without system package drift.
+3. **Compile-time tier and D20 plugin isolation**: Never rely on Cargo feature flags alone to separate read vs write/admin tiers in a shared binary crate (Cargo unifies features across workspace targets). Tier separation is enforced via distinct plugin library crates under `crates/plugins/*` and thin `bins/noko-*` binary crates verified via `cargo metadata`, while `noko-archtest` also verifies D20 loose coupling (official plugins depend only on Layer 0/1 crates, never on `crates/core/*`, `crates/services/*`, `crates/app/*`, or `crates/desktop/*`).
+4. **Minimal `unsafe` surface (compilable crate-boundary lint)**: Workspace `[workspace.lints.rust]` sets `unsafe_code = "forbid"`, inherited via `[lints] workspace = true` by all regular crates (Rust rejects local `#[allow(unsafe_code)]` under `forbid` with `E0453`). Exactly five audited OS/FFI bridge crates—`noko-fsafe`, `noko-flock`, `noko-procrun`, `noko-plugin-apple` (`#[cfg(target_os = "macos")]` only), and `noko-desktop` (`#[cfg(target_os = "macos")]` only)—override `[lints.rust]` to `unsafe_code = "deny"` at the crate manifest boundary so narrow, item-scoped `#[allow(unsafe_code)]` blocks with `// SAFETY:` comments can compile. Voice capture (`noko voice`) uses safe `cpal` + `hound` or a macOS Swift subprocess helper (`D16`) and requires no `unsafe` exception. Crate-level `#![allow(unsafe_code)]` is forbidden everywhere and audited by `noko-archtest`.
+5. **Toolchain alignment**: Rust edition `2024` (with `rust-version` tracking the `mise.toml` pinned toolchain, currently `1.99.1`), `cargo-nextest`, `cargo-audit`, `cargo-deny`, `gitleaks`, and Lean `4.36.0`.
+
+---
+
+## 2. Workspace Crate Selection by Layer
+
+### 2.1 Core Runtime, Async, and Serialization
+
+| Capability | Selected Crate(s) | Key Features / Usage | Rationale & Rejected Alternatives |
+|------------|-------------------|----------------------|-----------------------------------|
+| Async runtime | `tokio`, `tokio-util`, `futures` | `rt-multi-thread`, `macros`, `sync`, `time`, `process`, `signal`, `net`, `io-util`; `CancellationToken`, `TaskTracker` | Industry-standard structured concurrency (`D19`); integrates natively with `axum`, `reqwest`, and GPUI background bridges. |
+| Serialization | `serde`, `serde_json`, `toml` | `derive`; `toml` for `units.toml`, config parsing, and `noko-plugin.toml` manifests (`D20`) | Idiomatic strongly-typed Rust serde replaces Go `jsonvalue`/`swiftjson`/`codable` emulation (`D15`). |
+| CLI parsing | `clap` + `noko-cliargs` | `derive`, `env`, `wrap_help` | Compile-time typed subcommand tree and consistent `--help` exit `0`; `noko-cliargs` handles specialized scanner rules (`--` terminator, leading-dash value guard). |
+| Error handling | `thiserror` (libs), `anyhow` (bins/tooling) | Typed error enums in all library crates | Eliminates sentinel error strings and enables exhaustive matching (`D19`). |
+| Observability & OTel | `tracing`, `tracing-subscriber`, `opentelemetry`, `opentelemetry-otlp`, `tracing-opentelemetry` | Structured spans, JSON/text formatting, OTLP export | Unified structured logging and OpenTelemetry export (`NOKO_OTEL_*`). |
+| Identifiers & text | `uuid` (`v4`, `v7`), `chrono`, `chrono-tz`, `unicode-segmentation`, `hex`, `base64` | Grapheme-cluster length counting (`unicode-segmentation`), IANA TZ cron evaluation (`chrono-tz`) | Matches grapheme-cluster output-schema caps without porting Swift's `String` internals. |
+
+### 2.2 Filesystem, Locking, Process, and Storage (Phase 0 Foundation)
+
+| Capability | Selected Crate(s) | Key Features / Usage | Rationale & Rejected Alternatives |
+|------------|-------------------|----------------------|-----------------------------------|
+| POSIX syscalls (`noko-fsafe`, `noko-flock`, `noko-procrun`) | `rustix` (+ `libc` only for darwin-only `F_GETPATH` / `RENAME_EXCL`) | `fs`, `process`, `param`, `io` | Safe, typed wrappers around `openat(O_NOFOLLOW)`, `fstat`, `fchmod`, `flock`, `renameat_with`, and process groups with minimal `unsafe`. |
+| Embedded SQLite (`noko-sqlitex`) | `rusqlite` | `bundled`, `modern_sqlite`, `backup`, `functions`, `vtab` | Bundles modern SQLite with JSONB, FTS5, generated columns, WAL, and direct control over `SQLITE_OPEN_NOFOLLOW`, `SQLITE_CANTOPEN`, `PRAGMA user_version`, and synchronous shared-connection transactions. Chosen over `sqlx` because `noko` uses local embedded SQLite with explicit generation migrations and deterministic `storediff` snapshots rather than async client-server SQL pooling. |
+| Archives (`noko-pkgmanager`) | `tar`, `flate2`, `zip` | `.nokopkg` / `.rielapkg` packing, unpacking, and release `.tar.gz` creation | Pure Rust; no external `tar`/`unzip` subprocess dependencies. |
+| Embedded JS (`noko-jsengine`) | `boa_engine` | Sandboxed pure-Rust ECMAScript boolean filter engine | Pure Rust (no C/bindgen cross-compilation issues on macOS/Linux), supports runtime loop/instruction limits and clean isolation behind the `JsFilterEngine` trait. |
+| Regex (`noko-regexpx`, internal) | `regex` (internal), `fancy-regex` (user patterns) | Linear-time default; lookaround/backreferences with backtracking caps for user patterns | Prevents ReDoS on fixed internal patterns while supporting user lookaround patterns with bounded backtracking. |
+
+### 2.3 HTTP, GraphQL, WebAuthn, Crypto, and Web Parsing
+
+| Capability | Selected Crate(s) | Key Features / Usage | Rationale & Rejected Alternatives |
+|------------|-------------------|----------------------|-----------------------------------|
+| HTTP client (`noko-httpx`, tools) | `reqwest`, `http`, `hyper`, `hyper-util`, `tower`, `url` | `rustls-tls`, `json`, `stream`, `multipart`, `http2`, `default-features = false` | Pure-Rust TLS (`rustls`), ephemeral no-cookie clients, fail-closed redirect policies (refusing body-preserving `307`/`308` under `AllowHosts`), custom DNS/connect-time SSRF IP guard, and a custom `hyper`/`tower` transport observer seam that positively records pre-handoff DNS/connect/TLS failures while defaulting to `Outcome::Unknown` whenever connection hand-over occurred or dispatch evidence is missing/ambiguous across pooled or reused connections. |
+| HTTP server (`noko-server`) | `axum`, `tower`, `tower-http` | Routing, middleware, CSRF, request limits, static asset serving | Idiomatic Tokio/Hyper server stack (`D19`). |
+| GraphQL (`noko-graphql`, `noko-tool-kit`) | `async-graphql`, `async-graphql-axum` | Strongly-typed SDL generation, query execution, Axum integration | Eliminates hand-written GraphQL executor boilerplate while guaranteeing every exposed schema field is backed by a real resolver. |
+| Passkeys (`noko-server`, `auth`) | `webauthn-rs` | FIDO2 / WebAuthn registration and authentication | Audited Rust WebAuthn implementation replacing `swift-webauthn` / `go-webauthn`. |
+| Cryptography & signing | `ring` (or `sha2`, `hmac`, `rsa`, `pkcs8`), `rand`, `zeroize` | SHA-256 digests, AWS SigV4 HMAC, in-process RS256 JWT signing for Google OCR, cryptographic pairing codes, zeroizing secret buffers | Pure-Rust / audited crypto; eliminates external `openssl` subprocess calls. |
+| XML, Feeds, HTML (`noko-publicweb`, `noko-web`) | `quick-xml`, `feed-rs`, `scraper` | RSS/Atom feed parsing and HTML text extraction | Pure Rust; replaces `CRielaXML2` (`libxml2`). |
+| JSON Schema (`noko-session`) | `jsonschema` | Workflow output schema validation | Standards-compliant Draft 2020-12 validation integrated with grapheme-cluster length checks. |
+
+### 2.4 Native Desktop GUI and macOS Integration (D16, D17)
+
+| Capability | Selected Crate(s) | Platform | Rationale |
+|------------|-------------------|----------|-----------|
+| Native GPU Desktop UI (`noko-desktop`, `noko-app`) | `gpui` | macOS (Metal), Linux (Vulkan/Blade) | Native Rust GPU-accelerated UI framework (`Entity`, `Context`, `EventEmitter`, `Render`, `Task`) replacing Wails/Tauri/WebView (`D17`, `D19`). Pinned to a verified release/revision in workspace `Cargo.toml`. |
+| macOS desktop shell & tray | `objc2`, `objc2-foundation`, `objc2-app-kit` (or `tray-icon` where appropriate) | `#[cfg(target_os = "macos")]` | Native macOS menu bar item, login item, and notification hooks; cleanly compiled out on Linux. |
+| Standalone macOS Apple CLI tools (`noko-plugin-apple`: `noko-apple`, `noko-apple-reader`) | Minimal Swift helpers (`EventKit`, `UserNotifications`, `Contacts`, `CoreAudio`) or `objc2` bridges | `#[cfg(target_os = "macos")]` only (`D16`) | Explicitly permitted by `D16`; non-macOS stubs ensure `cargo build --workspace` succeeds on Linux with zero Apple framework dependencies. Not a workflow plugin. |
+| Voice capture (`noko voice`) | `cpal` (or macOS CoreAudio/Swift helper) + `hound` (WAV PCM writer) | `#[cfg(target_os = "macos")]` | Clean 16-bit 16 kHz mono WAV recording with clean non-macOS `unavailable` stub. |
+
+### 2.5 Testing and Verification Dev-Dependencies
+
+| Capability | Selected Crate / Tool | Usage |
+|------------|-----------------------|-------|
+| Test runner | `cargo-nextest` | Fast parallel test execution (`mise run test`). |
+| Property-based testing | `proptest` | Seeded input generation for Lean 4 differential oracle tests (`noko-formal-harness`). |
+| HTTP & filesystem test doubles | `wiremock`, `tempfile`, `cargo_metadata` | Deterministic HTTP stub servers, temp workspaces, and workspace dependency-graph tier checks (`noko-archtest`). |
+
+---
+
+## 3. Supply-Chain Security and Vulnerability Triage Policy
+
+### 3.1 Automated Gates
+
+1. **`mise run audit`**: Runs `cargo audit` against the RustSec Advisory Database and `cargo deny check` (`deny.toml`) covering advisories, approved OSI licenses (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MPL-2.0`, `Unicode-3.0`, `Zlib`), banned crates, and duplicate/git source restrictions.
+2. **Override / fixture isolation**: Production `mise run audit` rejects any test/fixture override environment variables (`NOKO_AUDIT_INPUT`, `NOKO_AUDIT_NOW`, `NOKO_AUDIT_TRIAGE_FILE`) with an explicit stderr diagnostic. Self-tests of the triage evaluator run only under a separate `mise run audit:selftest` task.
+3. **Lockfile integrity**: CI and release builds run with `--locked` (`cargo build --locked`, `cargo nextest run --locked`) and fail on unpinned or drifted dependencies.
+4. **Secret scanning**: `gitleaks` runs via pre-commit and CI; secret-dependent local commands run via `kinko exec`.
+
+### 3.2 Vulnerability Triage Rules
+
+- Any new **reachable** RustSec vulnerability (`RUSTSEC-YYYY-NNNN`) fails `mise run audit` and CI.
+- Every triaged finding is recorded in the **Active Triage Table** below with:
+  - Crate name and version
+  - Exact advisory ID matching `^RUSTSEC-[0-9]{4}-[0-9]{4,}$` (no wildcards)
+  - Reachability in `noko`'s dependency/call graph (`yes` / `no`)
+  - Action (`upgrade`, `replace`, or `accept`)
+  - Concrete, non-empty justification
+  - Explicit finite ISO-8601 review/expiry date (`YYYY-MM-DD`)
+- Only an `accept` row suppresses an active advisory, and ONLY while `Review Date >= current UTC date` with a non-empty reason and exact advisory ID. Expired or malformed rows, active `upgrade`/`replace` rows, or scanner errors fail the gate.
+
+### 3.3 Active Vulnerability Triage Table
+
+| Crate | Advisory | Reachable | Action | Reason | Review Date |
+|-------|----------|-----------|--------|--------|-------------|
+| (none recorded yet; populated once Phase 0 workspace crates and `Cargo.lock` are audited via `mise run audit`) | - | - | - | - | - |
+
+---
+
+## 4. References
+
+- [architecture.md](architecture.md) — Layered Cargo workspace crate graph
+- [decisions.md](decisions.md) — Binding decisions `D15`, `D16`, `D17`, `D19`, `D20`, `D21`
+- [design-lean-verification.md](design-lean-verification.md) — Lean 4.36.0 toolchain and zero-Mathlib policy
