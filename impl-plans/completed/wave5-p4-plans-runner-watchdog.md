@@ -1,7 +1,7 @@
 # Wave 5 Child Plan: Phase 4 Plans for Runner Core & Node Stall Recovery (D18)
 
 **Plan ID**: `wave5-p4-plans-runner-watchdog`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Design References**: `design-docs/specs/design-workflow-runner.md` (§2, §7, §11, §12, §13), `design-docs/specs/design-node-stall-recovery.md` (§1–§11), `design-docs/specs/decisions.md` (D1–D21)
 **Created**: 2026-11-28
@@ -92,14 +92,25 @@ Expected evidence: both files exist and are non-empty, each line count is `< 100
 ---
 
 ## Completion Criteria
-- [ ] `impl-plans/active/p4-runner-core.md` written covering `noko-runner` core, isolation boundary, pre-persist admission, `AuthorizedPluginTarget`, E1 harness, test matrices, and `RunnerCore.lean` traceability.
-- [ ] `impl-plans/active/p4-node-stall-recovery.md` written covering all D18 & D21 (`U-P4-01`..`U-P4-04`, `U-P4-10`, W5-DES-05) watchdog specs, fake-clock test matrices, and `NodeStallWatchdog.lean` traceability.
-- [ ] Verification command passes with exit status `0` and both files under 1,000 lines.
-- [ ] Progress Log updated.
+- [x] `impl-plans/active/p4-runner-core.md` written covering `noko-runner` core, isolation boundary, pre-persist admission, `AuthorizedPluginTarget`, E1 harness, test matrices, and `RunnerCore.lean` traceability.
+- [x] `impl-plans/active/p4-node-stall-recovery.md` written covering all D18 & D21 (`U-P4-01`..`U-P4-04`, `U-P4-10`, W5-DES-05) watchdog specs, fake-clock test matrices, and `NodeStallWatchdog.lean` traceability.
+- [x] Verification command passes with exit status `0` and both files under 1,000 lines.
+- [x] Progress Log updated.
 
 ## Progress Log
 
 ### Session: 2026-11-28 (Plan Created)
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
+**Blockers**: None.
+
+### Session: 2026-11-28 (Implementation)
+**Tasks Completed**: Authored runner core and node stall recovery Phase 4 plans aligned with the accepted designs.
+**Verification**: Assigned gate passed (exit 0); runner plan 123 lines, watchdog plan 126 lines.
+**Tasks In Progress**: Downstream formal reviews and finalization remain pending.
+**Blockers**: None.
+
+### Session: 2026-11-28 (Adversarial Review Revision)
+**Tasks Completed**: W5-RW-001: aligned `FollowUpSender` with `noko-session::adapter` and specified per-delivery cooperative cancellation.
+**Verification**: Static plan gate, signature regression and line-limit checks passed (exit 0); runner plan 123 lines and watchdog plan 128 lines. Independent review remains pending.
 **Blockers**: None.

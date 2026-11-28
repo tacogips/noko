@@ -1,7 +1,7 @@
 # Wave 5 Child Plan: Lean 4 Core Specifications for NestedFanout & DistributedLeaseFence
 
 **Plan ID**: `wave5-lean-nested-distributed`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Design References**: `design-docs/specs/design-workflow-runner.md` (§8, §9, §11), `design-docs/specs/decisions.md` (D17, D19, D20, D21)
 **Created**: 2026-11-28
@@ -100,14 +100,19 @@ Expected evidence: exit status `0`, zero warnings/errors, zero `sorry`/`admit`.
 ---
 
 ## Completion Criteria
-- [ ] `formal/NokoSpec/Core/NestedFanout.lean` authored with all mandatory theorems proved cleanly.
-- [ ] `formal/NokoSpec/Core/DistributedLeaseFence.lean` authored with all 12 mandatory theorem families (including W5-DES-01 expected-job completeness) proved cleanly.
-- [ ] Both files pass `lake env lean -DwarningAsError=true` with zero warnings and zero `sorry`/`admit`.
-- [ ] Progress Log updated.
+- [x] `formal/NokoSpec/Core/NestedFanout.lean` authored with all mandatory theorems proved cleanly.
+- [x] `formal/NokoSpec/Core/DistributedLeaseFence.lean` authored with all 12 mandatory theorem families (including W5-DES-01 expected-job completeness) proved cleanly.
+- [x] Both files pass `lake env lean -DwarningAsError=true` with zero warnings and zero `sorry`/`admit`.
+- [x] Progress Log updated.
 
 ## Progress Log
 
 ### Session: 2026-11-28 (Plan Created)
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
+**Blockers**: None.
+
+### Session: 2026-11-28 (Implementation)
+**Tasks Completed**: Authored both standalone models and proved the required nested and distributed theorem families, including expected-job completeness. The prescribed standalone warning-as-error and proof-placeholder checks passed.
+**Tasks In Progress**: Formal review and serial downstream wiring remain with later workflow steps.
 **Blockers**: None.

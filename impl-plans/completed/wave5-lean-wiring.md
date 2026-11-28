@@ -1,7 +1,7 @@
 # Wave 5 Child Plan: Lean 4 Core Module Aggregation & Root Wiring
 
 **Plan ID**: `wave5-lean-wiring`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 2 (serial, depends on all 6 Wave 1 `wave5-lean-*` plans)
 **Depends On**: `wave5-lean-workflow`, `wave5-lean-session-store`, `wave5-lean-loop`, `wave5-lean-runner-watchdog`, `wave5-lean-nested-distributed`, `wave5-lean-specialist`
 **Design References**: `design-docs/specs/design-workflow-runner.md` (§11), `design-docs/specs/design-node-stall-recovery.md` (§11), `design-docs/specs/decisions.md` (D17, D21)
@@ -86,7 +86,7 @@ Expected evidence:
 ## Completion Criteria
 - [x] `formal/NokoSpec/Core.lean` created with all 10 `NokoSpec.Core.*` imports.
 - [x] `formal/NokoSpec.lean` updated retaining all 6 `NokoSpec.Common.*` imports and adding `import NokoSpec.Core`.
-- [ ] Full verification gate passes with exit status `0`, zero warnings, and zero `sorry`/`admit`.
+- [x] Full verification gate passes with exit status `0`, zero warnings, and zero `sorry`/`admit`.
 - [x] Progress Log updated.
 
 ---
@@ -135,4 +135,9 @@ Expected evidence:
 ### Session: 2026-11-28 (Checkpoint Amendment Round 2)
 **Tasks Completed**: Added `Amendment 2026-11-28 (blocked-wave-scope-or-contract, round 2)` authorizing `formal/.lake/build` in `writePaths` and `artifactRoots`, and moved Wave 5 accepted plan `wave5-p4-plans-workflow-memory` to `acceptedDependencies` in `impl-plans/active/plan-wave5-workflow-runner-watchdog-dispatch.json`.
 **Tasks In Progress**: Ready for Step 5 review, amended checkpoint commit, and sole redispatch of `wave5-lean-wiring` to execute the full serial `cd formal && lake build` verification gate.
+**Blockers**: None.
+
+### Session: 2026-11-28 (Serial Verification)
+**Tasks Completed**: The full serial import, Lake build, and proof-placeholder gate passed with exit status 0 and no warnings; complete output is in `tmp/plan-wave5-workflow-runner-watchdog/wave5-lean-wiring/full-gate-redispatch.log`. All six Common imports and ten Core imports remain present.
+**Tasks In Progress**: Downstream review.
 **Blockers**: None.

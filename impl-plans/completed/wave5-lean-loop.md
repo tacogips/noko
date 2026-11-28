@@ -1,7 +1,7 @@
 # Wave 5 Child Plan: Lean 4 Core Specifications for LoopPolicy & LoopConvergence
 
 **Plan ID**: `wave5-lean-loop`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Design References**: `design-docs/specs/design-workflow-runner.md` (§6, §8.4, §11), `design-docs/specs/decisions.md` (D17, D19, D21)
 **Created**: 2026-11-28
@@ -79,14 +79,24 @@ Expected evidence: exit status `0`, zero warnings/errors, zero `sorry`/`admit`.
 ---
 
 ## Completion Criteria
-- [ ] `formal/NokoSpec/Core/LoopPolicy.lean` authored with all mandatory theorems proved cleanly.
-- [ ] `formal/NokoSpec/Core/LoopConvergence.lean` authored with all mandatory theorems proved cleanly.
-- [ ] Both files pass `lake env lean -DwarningAsError=true` with zero warnings and zero `sorry`/`admit`.
-- [ ] Progress Log updated.
+- [x] `formal/NokoSpec/Core/LoopPolicy.lean` authored with all mandatory theorems proved cleanly.
+- [x] `formal/NokoSpec/Core/LoopConvergence.lean` authored with all mandatory theorems proved cleanly.
+- [x] Both files pass `lake env lean -DwarningAsError=true` with zero warnings and zero `sorry`/`admit`.
+- [x] Progress Log updated.
 
 ## Progress Log
 
 ### Session: 2026-11-28 (Plan Created)
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
+**Blockers**: None.
+
+### Session: 2026-11-28 (Implementation)
+**Tasks Completed**: Authored standalone loop policy and convergence modules, with boundary matching, budget emission, set-based convergence, routing, reserve, and proofs. Standalone warning-as-error verification and proof-placeholder scan passed.
+**Tasks In Progress**: Formal review and downstream serial wiring.
+**Blockers**: None.
+
+### Session: 2026-11-28 (Proof continuation)
+**Tasks Completed**: Proved general rejection for delimiter-free commands longer than the target and general acceptance for standalone and delimiter-surrounded nonempty targets. Both modules passed standalone warning-as-error verification and the proof-placeholder scan.
+**Tasks In Progress**: Formal review and downstream serial wiring.
 **Blockers**: None.

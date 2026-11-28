@@ -1,7 +1,7 @@
 # Wave 5 Child Plan: Lean 4 Core Specification for SpecialistStore
 
 **Plan ID**: `wave5-lean-specialist`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Design References**: `design-docs/specs/design-workflow-runner.md` (§10.1, §11), `design-docs/specs/decisions.md` (D17, D19, D21)
 **Created**: 2026-11-28
@@ -39,7 +39,7 @@ This module formalizes the pure request router (`settle`) and the relational spe
   - `SpecialistDecision` (`specialistId : String`, `kind : DecisionKind`).
   - `RoutingOutcome`: `status | routingClarification | newWork (owner : String) | needsClarification | unclaimed`.
   - `priorityRank (priority : List String) (id : String) : Nat` (index in `priority`, or `priority.length` if unlisted), with total strict order `betterClaimant` (lower `priorityRank`, ties broken lexicographically by `id`).
-  - `settle (route : RouteKind) (decisions : List SpecialistDecision) (eligible : List String) (priority : List String) : RoutingOutcome` implementing exact §10.1 rules (`status`/`cancel` routes always return `.status`; ineligible decisions ignored; `status` + `claim` -> `.routingClarification`; claimants -> `.newWork (bestClaimant)`; else `.needsClarification` if any `clarify`, else `.unclaimed`).
+  - `settle (route : RouteKind) (decisions : List SpecialistDecision) (eligible : List String) (priority : List String) : RoutingOutcome` implementing exact §10.1 rules (`status`/`cancel` routes always return `.status`; ineligible decisions ignored; `status` + `claim` -> `.routingClarification`; `status` without `claim` -> `.status` even with `clarify`; claimants -> `.newWork (bestClaimant)`; else `.needsClarification` if any `clarify`, else `.unclaimed`).
 - **Part 2 — Relational Store Invariants**:
   - **Optimistic Concurrency**: `TaskRow` (`version : Nat`, `owner : String`, `active : Bool`), `mutateTask (expectedVersion : Nat) (row : TaskRow) : Except Unit TaskRow` (fails with `.error ()` on `expectedVersion ≠ row.version`, increments `version` by `1` on success).
   - **Owner Capacity Cap**: `assignTask` checks `ownerActiveCount owner rows < capacity` before adding an active task.
@@ -79,13 +79,23 @@ Expected evidence: exit status `0`, zero warnings/errors, zero `sorry`/`admit`.
 ---
 
 ## Completion Criteria
-- [ ] `formal/NokoSpec/Core/SpecialistStore.lean` authored with all 10 mandatory theorem families proved cleanly.
-- [ ] Passes `lake env lean -DwarningAsError=true` with zero warnings and zero `sorry`/`admit`.
-- [ ] Progress Log updated.
+- [x] `formal/NokoSpec/Core/SpecialistStore.lean` authored with all 10 mandatory theorem families proved cleanly.
+- [x] Passes `lake env lean -DwarningAsError=true` with zero warnings and zero `sorry`/`admit`.
+- [x] Progress Log updated.
 
 ## Progress Log
 
 ### Session: 2026-11-28 (Plan Created)
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
+**Blockers**: None.
+
+### Session: 2026-11-28 (Implementation)
+**Tasks Completed**: Authored the standalone router and specialist store model, all ten theorem families, lease and monitor fencing lemmas, and concrete routing examples. Standalone warning-as-error and forbidden-token checks passed.
+**Tasks In Progress**: Independent review and downstream module wiring.
+**Blockers**: None.
+
+### Session: 2026-11-28 (W5-SPEC-01 Revision)
+**Tasks Completed**: Corrected work-route status settlement, proved status without claim independently of clarification, and added status-only and status-plus-clarify examples. Standalone Lean and axiom verification are recorded in the plan-local revision logs.
+**Tasks In Progress**: Independent re-review, integration-owned design prose reconciliation, and downstream module wiring.
 **Blockers**: None.

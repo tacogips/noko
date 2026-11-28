@@ -1,7 +1,7 @@
 # Wave 5 Child Plan: Lean 4 Core Specifications for WorkflowGraph & WorkflowValidate
 
 **Plan ID**: `wave5-lean-workflow`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Design References**: `design-docs/specs/design-workflow-runner.md` (§3, §11), `design-docs/specs/design-node-stall-recovery.md` (§2, §3), `design-docs/specs/decisions.md` (D17, D18, D19, D20, D21)
 **Created**: 2026-11-28
@@ -91,14 +91,20 @@ Expected evidence: exit status `0`, zero warnings/errors from Lean 4.36.0, zero 
 ---
 
 ## Completion Criteria
-- [ ] `formal/NokoSpec/Core/WorkflowGraph.lean` authored with all mandatory definitions and theorems proved cleanly.
-- [ ] `formal/NokoSpec/Core/WorkflowValidate.lean` authored with all mandatory definitions and theorems proved cleanly.
-- [ ] Both files pass `lake env lean -DwarningAsError=true` with zero warnings and zero `sorry`/`admit`.
-- [ ] Progress Log updated.
+- [x] `formal/NokoSpec/Core/WorkflowGraph.lean` authored with all mandatory definitions and theorems proved cleanly.
+- [x] `formal/NokoSpec/Core/WorkflowValidate.lean` authored with all mandatory definitions and theorems proved cleanly.
+- [x] Both files pass `lake env lean -DwarningAsError=true` with zero warnings and zero `sorry`/`admit`.
+- [x] Progress Log updated.
 
 ## Progress Log
 
 ### Session: 2026-11-28 (Plan Created)
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
+**Blockers**: None.
+
+### Session: 2026-11-28 (Implementation)
+**Tasks Completed**: Authored both standalone workflow specifications and their required proofs. The graph corridor derives sink reachability from its transitions; validation covers target closure, plugin authorization, and stall policy inheritance.
+**Verification**: The prescribed standalone Lean and no-placeholder command passed with exit status 0; complete log: `tmp/plan-wave5-workflow-runner-watchdog/wave5-lean-workflow/verification.log`.
+**Downstream**: Formal review and Wave 2 serial wiring remain with later workflow steps.
 **Blockers**: None.

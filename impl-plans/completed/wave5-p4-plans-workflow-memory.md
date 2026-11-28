@@ -1,7 +1,7 @@
 # Wave 5 Child Plan: Phase 4 Plans for Workflow Model/Validation & Memory/History
 
 **Plan ID**: `wave5-p4-plans-workflow-memory`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Design References**: `design-docs/specs/design-workflow-runner.md` (§1, §2, §3, §4, §12, §13), `design-docs/specs/design-node-stall-recovery.md` (§2, §3), `design-docs/specs/decisions.md` (D1–D21)
 **Created**: 2026-11-28
@@ -93,10 +93,10 @@ Expected evidence: both files exist and are non-empty, each line count is `< 100
 ---
 
 ## Completion Criteria
-- [ ] `impl-plans/active/p4-workflow-model-validate.md` written with complete `noko-workflow` crate specs, D12/D16/D18/D19/D20/D21 compliance, `AuthorizedPluginTarget` contract, test matrix, and verification commands.
-- [ ] `impl-plans/active/p4-memory-history.md` written with complete `noko-memory` crate specs, schema/pragma profiles, `HistoryEngine`, `KvStore`, `WriteIntentStore`, `RetrievalCache`, `RoutineStore`, retention/GC, test matrix, and verification commands.
-- [ ] Verification command passes with exit status `0` and both files under 1,000 lines.
-- [ ] Progress Log below updated with session notes and verification output.
+- [x] `impl-plans/active/p4-workflow-model-validate.md` written with complete `noko-workflow` crate specs, D12/D16/D18/D19/D20/D21 compliance, `AuthorizedPluginTarget` contract, test matrix, and verification commands.
+- [x] `impl-plans/active/p4-memory-history.md` written with complete `noko-memory` crate specs, schema/pragma profiles, `HistoryEngine`, `KvStore`, `WriteIntentStore`, `RetrievalCache`, `RoutineStore`, retention/GC, test matrix, and verification commands.
+- [x] Verification command passes with exit status `0` and both files under 1,000 lines.
+- [x] Progress Log below updated with session notes and verification output.
 
 ---
 
@@ -122,3 +122,8 @@ Expected evidence: both files exist and are non-empty, each line count is `< 100
 **Tasks Completed**: Added `Amendment 2026-11-28 (blocked-wave-scope-or-contract, round 1)` establishing `workflowMode: "issue-resolution"` and clarifying that the Wave 5 `src/`/`Cargo.toml` restriction is a deliverable scope constraint rather than a Step 6 workflow-mode block.
 **Tasks In Progress**: Ready for Step 5 review, amended checkpoint commit, and redispatch in parallel with `wave5-lean-wiring`.
 **Blockers**: None.
+
+### Session: 2026-11-28 (Workflow and Memory Plans)
+**Tasks Completed**: Authored both scoped Phase 4 plans and their contracts, test matrices, and future implementation verification commands.
+**Verification**: Assigned document gate exited 0; workflow plan 115 lines and memory plan 137 lines. Complete output: `tmp/plan-wave5-workflow-runner-watchdog/wave5-p4-plans-workflow-memory/verification-final.log`.
+**Blockers**: None. Phase 4 Rust implementation and formal review are downstream.

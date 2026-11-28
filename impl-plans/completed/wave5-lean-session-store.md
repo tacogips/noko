@@ -1,7 +1,7 @@
 # Wave 5 Child Plan: Lean 4 Core Specification for SessionStore
 
 **Plan ID**: `wave5-lean-session-store`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Design References**: `design-docs/specs/design-workflow-runner.md` (§5.2, §11, §12 `U-P4-09`), `design-docs/specs/decisions.md` (D17, D19, D21)
 **Created**: 2026-11-28
@@ -108,13 +108,24 @@ Expected evidence: exit status `0`, zero warnings/errors, zero `sorry`/`admit`.
 ---
 
 ## Completion Criteria
-- [ ] `formal/NokoSpec/Core/SessionStore.lean` authored with all 4 invariant families and all mandatory theorems proved cleanly.
-- [ ] Passes `lake env lean -DwarningAsError=true` with zero warnings and zero `sorry`/`admit`.
-- [ ] Progress Log updated.
+- [x] `formal/NokoSpec/Core/SessionStore.lean` authored with all 4 invariant families and all mandatory theorems proved cleanly.
+- [x] Passes `lake env lean -DwarningAsError=true` with zero warnings and zero `sorry`/`admit`.
+- [x] Progress Log updated.
 
 ## Progress Log
 
 ### Session: 2026-11-28 (Plan Created)
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
+**Blockers**: None.
+
+### Session: 2026-11-28 (Implementation In Progress)
+**Tasks Completed**: Added models for migration and discard, terminal-write decisions, bounded payload sweeping, and family deletion; proved migration examples, authority and main-unlink guards, selected terminal guards, direct-reference preservation, and external-session preservation.
+**Tasks In Progress**: Prove partial-discard and clean-success consequences, strengthen family blocking theorem to derive the decision from each concrete running/pinned/external condition, and verify all exact theorem contracts. The module is not complete.
+**Blockers**: None identified. Formal review and integration are downstream.
+
+### Session: 2026-11-28 (Implementation Continuation)
+**Tasks Completed**: Proved partial-discard retirement and fresh-store blocking, clean discard success, and the sidecar-failure outcome. Strengthened family deletion blocking to derive rejection and table preservation from the running, pinned, and external-reference conditions. Preserved fragment edges whose sources were not removed.
+**Verification**: Standalone Lean warning-as-error and forbidden-placeholder scan passed; complete log: `tmp/plan-wave5-workflow-runner-watchdog/wave5-lean-session-store/continuation-verification.log`.
+**Tasks In Progress**: Formal review and serial integration are downstream.
 **Blockers**: None.

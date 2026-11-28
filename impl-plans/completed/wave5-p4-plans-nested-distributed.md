@@ -1,7 +1,7 @@
 # Wave 5 Child Plan: Phase 4 Plans for Nested/Fanout Runner & Distributed Controller/Worker
 
 **Plan ID**: `wave5-p4-plans-nested-distributed`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Design References**: `design-docs/specs/design-workflow-runner.md` (§2, §8, §9, §11, §12, §13), `design-docs/specs/decisions.md` (D1–D21)
 **Created**: 2026-11-28
@@ -95,14 +95,20 @@ Expected evidence: both files exist and are non-empty, each line count is `< 100
 ---
 
 ## Completion Criteria
-- [ ] `impl-plans/active/p4-runner-nested-fanout.md` written covering nested journal, cross/dynamic/fanout dispatch, loop guard, rerun/history, git finalization, operator cancel, test matrices, and `NestedFanout.lean` traceability.
-- [ ] `impl-plans/active/p4-distributed-controller-worker.md` written covering controller fencing, W5-DES-01 expected-job stop-proof, W5-DES-02 default-deny worker `allowed_plugins`, two-process worker tests, and `DistributedLeaseFence.lean` traceability.
-- [ ] Verification command passes with exit status `0` and both files under 1,000 lines.
-- [ ] Progress Log updated.
+- [x] `impl-plans/active/p4-runner-nested-fanout.md` written covering nested journal, cross/dynamic/fanout dispatch, loop guard, rerun/history, git finalization, operator cancel, test matrices, and `NestedFanout.lean` traceability.
+- [x] `impl-plans/active/p4-distributed-controller-worker.md` written covering controller fencing, W5-DES-01 expected-job stop-proof, W5-DES-02 default-deny worker `allowed_plugins`, two-process worker tests, and `DistributedLeaseFence.lean` traceability.
+- [x] Verification command passes with exit status `0` and both files under 1,000 lines.
+- [x] Progress Log updated.
 
 ## Progress Log
 
 ### Session: 2026-11-28 (Plan Created)
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
+**Blockers**: None.
+
+### Session: 2026-11-28 (Implementation)
+**Tasks Completed**: Authored both Phase 4 plans with design contracts, test matrices, and Lean traceability.
+**Verification**: Required command passed; plans are 117 and 109 lines.
+**Tasks In Progress**: Formal review follows in the workflow.
 **Blockers**: None.

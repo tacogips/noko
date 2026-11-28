@@ -1,7 +1,7 @@
 # Wave 5 Child Plan: Phase 4 Plan for Specialist Store, Control Surface & Observability
 
 **Plan ID**: `wave5-p4-plans-specialist-surface`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Design References**: `design-docs/specs/design-workflow-runner.md` (§2, §10, §11, §12, §13), `design-docs/specs/decisions.md` (D1–D21)
 **Created**: 2026-11-28
@@ -74,9 +74,9 @@ Expected evidence: file exists and is non-empty, line count `< 1000`, and `rg` e
 ---
 
 ## Completion Criteria
-- [ ] `impl-plans/active/p4-specialist-surface-observe.md` written covering `noko-specialist`, `noko-observe`, `noko-surface`, D12/D16/D20/D21 (`U-P4-07`) compliance, test matrices, and `SpecialistStore.lean` traceability.
-- [ ] Verification command passes with exit status `0` and file under 1,000 lines.
-- [ ] Progress Log updated.
+- [x] `impl-plans/active/p4-specialist-surface-observe.md` written covering `noko-specialist`, `noko-observe`, `noko-surface`, D12/D16/D20/D21 (`U-P4-07`) compliance, test matrices, and `SpecialistStore.lean` traceability.
+- [x] Verification command passes with exit status `0` and file under 1,000 lines.
+- [x] Progress Log updated.
 
 ## Progress Log
 
@@ -84,3 +84,8 @@ Expected evidence: file exists and is non-empty, line count `< 1000`, and `rg` e
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
 **Blockers**: None.
+
+### Session: 2026-11-28 (Implementation)
+**Tasks Completed**: Authored the Phase 4 specialist, observability and surface plan with test matrices, dependency boundaries and Lean traceability.
+**Verification**: The assigned nonempty, line-count and required-term gate passed; the plan is below 1,000 lines.
+**Blockers**: None for this authoring task. Independent review and finalization are downstream.

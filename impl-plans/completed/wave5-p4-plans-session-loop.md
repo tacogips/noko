@@ -1,7 +1,7 @@
 # Wave 5 Child Plan: Phase 4 Plans for Session/SQLite Store & Loop Convergence
 
 **Plan ID**: `wave5-p4-plans-session-loop`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Design References**: `design-docs/specs/design-workflow-runner.md` (§2, §5, §6, §11, §12, §13), `design-docs/specs/decisions.md` (D1–D21)
 **Created**: 2026-11-28
@@ -93,10 +93,10 @@ Expected evidence: both files exist and are non-empty, each line count is `< 100
 ---
 
 ## Completion Criteria
-- [ ] `impl-plans/active/p4-session-store.md` written covering `noko-session` and `noko-store-sqlite`, all relational invariants, W5-DES-03/06/07/08 contracts, test matrices, and verification commands.
-- [ ] `impl-plans/active/p4-loop-convergence.md` written covering `noko-loop` pure engines, test matrices, and Lean traceability.
-- [ ] Verification command passes with exit status `0` and both files under 1,000 lines.
-- [ ] Progress Log updated.
+- [x] `impl-plans/active/p4-session-store.md` written covering `noko-session` and `noko-store-sqlite`, all relational invariants, W5-DES-03/06/07/08 contracts, test matrices, and verification commands.
+- [x] `impl-plans/active/p4-loop-convergence.md` written covering `noko-loop` pure engines, test matrices, and Lean traceability.
+- [x] Verification command passes with exit status `0` and both files under 1,000 lines.
+- [x] Progress Log updated.
 
 ## Progress Log
 
@@ -104,3 +104,12 @@ Expected evidence: both files exist and are non-empty, each line count is `< 100
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
 **Blockers**: None.
+
+### Session: 2026-11-28 (Step 6)
+**Tasks Completed**: Authored session/store and loop convergence Phase 4 plans; recorded their invariant and test matrices, signatures and verification commands.
+**Verification**: Assigned nonempty, line-count and contract-token gate recorded in plan-local evidence.
+**Blockers**: None. Formal review, integration and finalization remain downstream.
+
+### Session: 2026-11-28 (Adversarial review revision)
+**Tasks Completed**: Corrected F-SESS-01/02 and F-LOOP-01/02: follow-up binding and cancellation, workflow-owned leaf types, and selected-transition signatures. Re-ran the assigned static gate and finding-specific assertions.
+**Review**: Independent re-review and integration remain downstream.

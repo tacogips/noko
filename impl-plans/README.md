@@ -39,13 +39,32 @@ Large features are split into multiple related plans with cross-references.
 
 | Plan | Status | Design Reference | Last Updated |
 |------|--------|------------------|--------------|
-| (No active plans yet) | - | - | - |
+| [p4-workflow-model-validate.md](active/p4-workflow-model-validate.md) | Ready | `design-docs/specs/design-workflow-runner.md` (§1–§3), `design-docs/specs/design-node-stall-recovery.md` (§2–§3) | 2026-11-28 |
+| [p4-memory-history.md](active/p4-memory-history.md) | Ready | `design-docs/specs/design-workflow-runner.md` (§4) | 2026-11-28 |
+| [p4-session-store.md](active/p4-session-store.md) | Ready | `design-docs/specs/design-workflow-runner.md` (§5) | 2026-11-28 |
+| [p4-loop-convergence.md](active/p4-loop-convergence.md) | Ready | `design-docs/specs/design-workflow-runner.md` (§6) | 2026-11-28 |
+| [p4-runner-core.md](active/p4-runner-core.md) | Ready | `design-docs/specs/design-workflow-runner.md` (§7) | 2026-11-28 |
+| [p4-node-stall-recovery.md](active/p4-node-stall-recovery.md) | Ready | `design-docs/specs/design-node-stall-recovery.md` (§1–§11), `design-docs/specs/decisions.md` (D18) | 2026-11-28 |
+| [p4-runner-nested-fanout.md](active/p4-runner-nested-fanout.md) | Ready | `design-docs/specs/design-workflow-runner.md` (§8) | 2026-11-28 |
+| [p4-distributed-controller-worker.md](active/p4-distributed-controller-worker.md) | Ready | `design-docs/specs/design-workflow-runner.md` (§9) | 2026-11-28 |
+| [p4-specialist-surface-observe.md](active/p4-specialist-surface-observe.md) | Ready | `design-docs/specs/design-workflow-runner.md` (§10) | 2026-11-28 |
 
 ## Completed Plans
 
 | Plan | Completed | Design Reference |
 |------|-----------|------------------|
-| (No completed plans yet) | - | - |
+| [wave5-p4-plans-workflow-memory.md](completed/wave5-p4-plans-workflow-memory.md) | 2026-11-28 | `design-docs/specs/design-workflow-runner.md` (§1–§4, §12–§13), `design-docs/specs/design-node-stall-recovery.md` (§2–§3) |
+| [wave5-p4-plans-session-loop.md](completed/wave5-p4-plans-session-loop.md) | 2026-11-28 | `design-docs/specs/design-workflow-runner.md` (§2, §5–§6, §11–§13) |
+| [wave5-p4-plans-runner-watchdog.md](completed/wave5-p4-plans-runner-watchdog.md) | 2026-11-28 | `design-docs/specs/design-workflow-runner.md` (§2, §7, §11–§13), `design-docs/specs/design-node-stall-recovery.md` (§1–§11) |
+| [wave5-p4-plans-nested-distributed.md](completed/wave5-p4-plans-nested-distributed.md) | 2026-11-28 | `design-docs/specs/design-workflow-runner.md` (§2, §8–§9, §11–§13) |
+| [wave5-p4-plans-specialist-surface.md](completed/wave5-p4-plans-specialist-surface.md) | 2026-11-28 | `design-docs/specs/design-workflow-runner.md` (§2, §10–§13) |
+| [wave5-lean-workflow.md](completed/wave5-lean-workflow.md) | 2026-11-28 | `design-docs/specs/design-workflow-runner.md` (§3, §11), `design-docs/specs/design-node-stall-recovery.md` (§2–§3) |
+| [wave5-lean-session-store.md](completed/wave5-lean-session-store.md) | 2026-11-28 | `design-docs/specs/design-workflow-runner.md` (§5.2, §11–§12) |
+| [wave5-lean-loop.md](completed/wave5-lean-loop.md) | 2026-11-28 | `design-docs/specs/design-workflow-runner.md` (§6, §8.4, §11) |
+| [wave5-lean-runner-watchdog.md](completed/wave5-lean-runner-watchdog.md) | 2026-11-28 | `design-docs/specs/design-workflow-runner.md` (§7, §11–§12), `design-docs/specs/design-node-stall-recovery.md` (§4–§7, §10–§11) |
+| [wave5-lean-nested-distributed.md](completed/wave5-lean-nested-distributed.md) | 2026-11-28 | `design-docs/specs/design-workflow-runner.md` (§8–§9, §11) |
+| [wave5-lean-specialist.md](completed/wave5-lean-specialist.md) | 2026-11-28 | `design-docs/specs/design-workflow-runner.md` (§10.1, §11) |
+| [wave5-lean-wiring.md](completed/wave5-lean-wiring.md) | 2026-11-28 | `design-docs/specs/design-workflow-runner.md` (§11), `formal/NokoSpec.lean`, `formal/NokoSpec/Core.lean` |
 
 ## Phase Dependencies (for impl-exec-auto)
 

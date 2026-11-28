@@ -1,7 +1,7 @@
 # Wave 5 Child Plan: Lean 4 Core Specifications for RunnerCore & NodeStallWatchdog (D18)
 
 **Plan ID**: `wave5-lean-runner-watchdog`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Design References**: `design-docs/specs/design-workflow-runner.md` (§7, §11, §12 `U-P4-10`), `design-docs/specs/design-node-stall-recovery.md` (§4, §5, §6, §7.3, §10, §11), `design-docs/specs/decisions.md` (D17, D18, D19, D21)
 **Created**: 2026-11-28
@@ -101,14 +101,26 @@ Expected evidence: exit status `0`, zero warnings/errors, zero `sorry`/`admit`.
 ---
 
 ## Completion Criteria
-- [ ] `formal/NokoSpec/Core/RunnerCore.lean` authored with all mandatory theorems proved cleanly.
-- [ ] `formal/NokoSpec/Core/NodeStallWatchdog.lean` authored with all 11 mandatory theorem families proved cleanly (including W5-DES-05 `decideDeliveryFailureAction`).
-- [ ] Both files pass `lake env lean -DwarningAsError=true` with zero warnings and zero `sorry`/`admit`.
-- [ ] Progress Log updated.
+- [x] `formal/NokoSpec/Core/RunnerCore.lean` authored with all mandatory theorems proved cleanly.
+- [x] `formal/NokoSpec/Core/NodeStallWatchdog.lean` authored with all 11 mandatory theorem families proved cleanly (including W5-DES-05 `decideDeliveryFailureAction`).
+- [x] Both files pass `lake env lean -DwarningAsError=true` with zero warnings and zero `sorry`/`admit`.
+- [x] Progress Log updated.
 
 ## Progress Log
 
 ### Session: 2026-11-28 (Plan Created)
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
+**Blockers**: None.
+
+### Session: 2026-11-28 (Implementation)
+**Tasks Completed**: Implemented the watchdog decision and delivery-failure model and its theorem families. Implemented runner budget, outcome race, replay, spill selection, and compaction termination/nonincrease.
+**Tasks In Progress**: Prove the prompt-compaction budget bound from a substantive total-reducible-bytes premise, and combine it with the other compaction properties in the required theorem. Runner completion remains unchecked.
+**Verification**: The plan standalone Lean command passed with exit status 0; rerun it after completing the missing proof.
+**Blockers**: None identified; proof work remains.
+
+### Session: 2026-11-28 (Compaction Proof Continuation)
+**Tasks Completed**: Proved spill selection eligibility and provenance, reducible-byte conservation across removal, and the budget bound when total eligible reductions cover the excess. Combined the bound with termination and nonincrease in `prompt_compaction_terminates_and_bounds`.
+**Tasks In Progress**: None in this implementation phase. Formal review and downstream wiring remain pending.
+**Verification**: The standalone Lean command passed on the completed source with exit status 0 and no warnings or forbidden tokens.
 **Blockers**: None.
