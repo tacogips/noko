@@ -1,0 +1,93 @@
+# IMPL-03A Wave 4C: Official Plugin — Google Document OCR (6 Libs, 4 Binaries, Manifest)
+
+**Plan ID**: `p3a-10-plugin-google-document-ocr`
+**Status**: Ready
+**Parent Umbrella**: `impl-plans/active/p3-plugin-ocr-youtube.md`
+**Depends On**: `p3a-02-workspace-plugin-scaffold`, `p3a-03-google-auth-extensions`
+**Design Reference**: `design-docs/specs/design-plugins-google-productivity.md` (§§1, 2.1, 3.7, 5 `D21-02`/`D21-09`, 6.2, 8.7); `formal/NokoSpec/Plugins/Productivity/OcrYoutubePolicy.lean`; `formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean`
+
+---
+
+## 1. Intent, Context, and Ownership
+
+Implement the Rust-native **Google Document OCR** official plugin under `crates/plugins/google-document-ocr/` (6 library crates + `noko-plugin.toml`) and its 4 CLI binaries (`bins/noko-google-document-ocr-{reader,writer,deleter}/` pinned by `noko-plugin.toml` per `W3-AMEND-01` + full standalone `bins/noko-google-document-ocr/`), with in-process `Rs256Signer` JWT auth and `outcomeUnknown: true` on `writer`/`deleter` transport or `5xx` error envelopes (`D21-09`).
+
+### Write Ownership
+
+- **writePaths**: `crates/plugins/google-document-ocr/noko-plugin.toml`, `crates/plugins/google-document-ocr/core/src`, `crates/plugins/google-document-ocr/core/tests`, `crates/plugins/google-document-ocr/auth/src`, `crates/plugins/google-document-ocr/auth/tests`, `crates/plugins/google-document-ocr/read/src`, `crates/plugins/google-document-ocr/read/tests`, `crates/plugins/google-document-ocr/write/src`, `crates/plugins/google-document-ocr/write/tests`, `crates/plugins/google-document-ocr/delete/src`, `crates/plugins/google-document-ocr/delete/tests`, `crates/plugins/google-document-ocr/cli/src`, `crates/plugins/google-document-ocr/cli/tests`, `bins/noko-google-document-ocr-reader/src`, `bins/noko-google-document-ocr-writer/src`, `bins/noko-google-document-ocr-deleter/src`, `bins/noko-google-document-ocr/src`, `impl-plans/active/p3a-10-plugin-google-document-ocr.md`, `target`, `.mise/cache`
+- **sharedPaths**: `[]`
+- **artifactRoots**: `target`, `.mise/cache`
+
+### Non-Goals and Forbidden Actions
+
+- Do NOT modify `Cargo.toml`, `Cargo.lock`, any crate `Cargo.toml`, `crates/sdk/*`, `crates/foundation/*`, `crates/tooling/*`, or sibling `crates/plugins/*`.
+- Do NOT pin full `noko-google-document-ocr` to any restricted action in `noko-plugin.toml` (`W3-AMEND-01`).
+- Do NOT spawn `/usr/bin/openssl` or write temp key files — reuse `noko_google_auth::Rs256Signer` (`D21-09`).
+- Do NOT use `unsafe`, `std::env::var*` in library crates, or `"gateway"` in user-facing output (`D12`). Keep every `.rs` file strictly `< 1000` lines.
+
+---
+
+## 2. Repository Patterns to Follow
+
+- Shared RS256 signer & OAuth client: `crates/sdk/noko-google-auth/src/{rs256.rs:Rs256Signer, oauth_client.rs:OAuthClient, env.rs:ExternalSource, storage/provider.rs}`.
+- Browser OAuth seam: `crates/sdk/noko-oauth/src/browser.rs:{BrowserOpener, PlatformBrowserOpener, TokioProcessSpawner}`.
+- Formal invariants: `formal/NokoSpec/Plugins/Productivity/OcrYoutubePolicy.lean`.
+
+---
+
+## 3. Deliverables and Contracts
+
+1. **`noko-plugin-gocr-core`** (`crates/plugins/google-document-ocr/core/src/`):
+   - Embedded Document AI discovery catalog (`v1`: 42 methods, `v1beta3`: 48 methods; 90 methods total verified by SHA-256 via `ring::digest::SHA256`, stored as compact JSON/data inside `core/src/` so `< 1000`-line limit holds on all `.rs` files).
+   - `OcrCapability` classifier (`DELETE` or `*.batchDeleteDocuments` -> `Deleter`; `GET` or `*.listDocuments` -> `Reader`; else -> `Writer`).
+   - Path-template expander & parameter validator (`locations/<x>` consistency with `--location`, host `documentai.googleapis.com` for `global` else `<location>-documentai.googleapis.com`).
+   - Raw-JSON-preserving envelope, single-attempt `RefuseRedirects` transport, diagnostic sanitizer (`<= 1 MiB`, depth `<= 32`, 12 sensitive keys, live token/`Bearer`/PEM scrubbing), error/exit codes (`0..=6`), and `outcomeUnknown: true` marker on `writer`/`deleter` transport or `5xx` error envelopes (`D21-09`, zero retries). Zero write/delete execution helpers in `core`.
+2. **`noko-plugin-gocr-auth`** (`core`):
+   - 5-source external credential selector (`ACCESS_TOKEN`, `TOKEN_STORE_JSON`, `TOKEN_STORE_PATH`, `SERVICE_ACCOUNT_JSON`, `SERVICE_ACCOUNT_PATH` with per-credential prefix shadowing and conflict error), `noko-fsafe` `PinStrict` + `RequireSingleLink` storage, service-account JWT provider (`exp = iat + 3600`, 60s margin) over `noko_google_auth::Rs256Signer`, interactive `auth login|logout|status|revoke` via `noko-google-auth`.
+3. **`noko-plugin-gocr-read`** (`core, auth`):
+   - Read-only method execution (`GET` / `*.listDocuments`), `AllPages` reader-only pagination (query-token & body-token, `<= 10_000` pages, initial page token rejected, repeated token error), and `WaitForOperation` read-only poller (`sleep = min(interval, remaining)`, per-request timeout `min(120s, remaining)`, operation name stability check, stops at `now >= deadline`).
+4. **`noko-plugin-gocr-write`** (`core, auth, read`):
+   - Write method execution, `DocumentBody` textual `rawDocument` splice (refusing existing top-level `rawDocument`/`inlineDocument`/`gcsDocument`), `ProcessDocument`, and `CallAndWait` (submits once, polls via `read::WaitForOperation`).
+5. **`noko-plugin-gocr-delete`** (`core, auth, read`):
+   - `DELETE` and `*.batchDeleteDocuments` execution.
+6. **`noko-plugin-gocr-cli` & 4 Thin Binaries**:
+   - Tier-free CLI parser (`methods`, `discovery`, `auth ...`, `reader|writer|deleter METHOD`), envelopes, hosted `noko-google-auth` runner, `OcrTierDispatcher` trait.
+   - 4 thin binaries: `noko-google-document-ocr-reader` (`core,auth,read,cli`), `noko-google-document-ocr-writer` (`core,auth,read,write,cli`), `noko-google-document-ocr-deleter` (`core,auth,read,delete,cli`), and full standalone `noko-google-document-ocr` (`core,auth,read,write,delete,cli`).
+
+---
+
+## 4. Key Pitfalls and Test Cases
+
+- **Pitfalls**:
+  - `noko-plugin-gocr-core` MUST hold embedded discovery JSON as JSON files loaded via `include_str!` (not a >1000-line `.rs` array!).
+  - Live tests MUST gate strictly on `NOKO_TEST_LIVE_UNIT` (`1`, `all`, or `google-document-ocr`).
+- **Test Cases (input -> expected)**:
+  - Discovery catalog -> exact 42 `v1` + 48 `v1beta3` = 90 methods with matching SHA-256.
+  - `DELETE` or `*.batchDeleteDocuments` invoked via `reader` or `writer` -> denied before credential load / network I/O.
+  - `DocumentBody` splice when body contains `rawDocument`, `inlineDocument`, or `gcsDocument` -> rejected locally.
+  - `AllPages` with initial `pageToken`, repeated token, `> 10_000` pages, or non-reader method -> rejected deterministically.
+  - `WaitForOperation` with `FakeClock` -> `sleep <= remaining`, per-request timeout `<= min(120s, remaining)`, stops at `now >= deadline`, rejects changed operation name.
+  - Service-account JWT -> `exp == iat + 3600`, signed in-process via `Rs256Signer`, 0 `openssl` calls.
+  - `writer`/`deleter` transport or `5xx` failure -> error envelope includes `outcomeUnknown: true`, 0 retries.
+  - All 4 binaries `--help`/`--version` -> zero `"gateway"` substrings.
+
+---
+
+## 5. Verification Commands and Completion Criteria
+
+Run in foreground from repo root (all must exit `0`):
+- `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-gocr-core -p noko-plugin-gocr-auth -p noko-plugin-gocr-read -p noko-plugin-gocr-write -p noko-plugin-gocr-delete -p noko-plugin-gocr-cli -p noko-google-document-ocr-reader -p noko-google-document-ocr-writer -p noko-google-document-ocr-deleter -p noko-google-document-ocr -- --check`
+- `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-gocr-core -p noko-plugin-gocr-auth -p noko-plugin-gocr-read -p noko-plugin-gocr-write -p noko-plugin-gocr-delete -p noko-plugin-gocr-cli -p noko-google-document-ocr-reader -p noko-google-document-ocr-writer -p noko-google-document-ocr-deleter -p noko-google-document-ocr --all-targets --locked -- -D warnings`
+- `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-gocr-core -p noko-plugin-gocr-auth -p noko-plugin-gocr-read -p noko-plugin-gocr-write -p noko-plugin-gocr-delete -p noko-plugin-gocr-cli -p noko-google-document-ocr-reader -p noko-google-document-ocr-writer -p noko-google-document-ocr-deleter -p noko-google-document-ocr --locked`
+
+### Completion Criteria
+
+- [ ] All 6 OCR library crates, 4 binaries, and `noko-plugin.toml` implemented and tested offline `--locked`.
+- [ ] D21-09, W3-AMEND-01, OcrYoutubePolicy, D12, EnvMap isolation, and `< 1000`-line limits verified; Progress Log updated below.
+
+---
+
+## 6. Progress Log
+
+### Session: 2026-11-29 (Step 4 Planning)
+- **Status**: Ready for Wave 4 execution after `p3a-02` and `p3a-03`.

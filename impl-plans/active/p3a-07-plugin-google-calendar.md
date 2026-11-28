@@ -1,0 +1,85 @@
+# IMPL-03A Wave 3D: Official Plugin — Google Calendar (4 Libs, 2 Tier Binaries, Manifest)
+
+**Plan ID**: `p3a-07-plugin-google-calendar`
+**Status**: Ready
+**Parent Umbrella**: `impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md`
+**Depends On**: `p3a-02-workspace-plugin-scaffold`
+**Design Reference**: `design-docs/specs/design-plugins-google-productivity.md` (§§1, 2, 3.4, 5 `D21-01`/`D21-06`, 6.2); `formal/NokoSpec/Plugins/Google/DocsCalendarMutate.lean`; `formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean`
+
+---
+
+## 1. Intent, Context, and Ownership
+
+Implement the Rust-native **Google Calendar** official plugin under `crates/plugins/google-calendar/` (4 library crates + `noko-plugin.toml`) and its 2 compile-time tier-isolated CLI binaries (`bins/noko-google-calendar-{reader,writer}/`), enforcing `D21-06` method-first raw `calendarAPI` classification and strictly disjoint positive-evidence mutation retry semantics.
+
+### Write Ownership
+
+- **writePaths**: `crates/plugins/google-calendar/noko-plugin.toml`, `crates/plugins/google-calendar/core/src`, `crates/plugins/google-calendar/core/tests`, `crates/plugins/google-calendar/read/src`, `crates/plugins/google-calendar/read/tests`, `crates/plugins/google-calendar/write/src`, `crates/plugins/google-calendar/write/tests`, `crates/plugins/google-calendar/cli/src`, `crates/plugins/google-calendar/cli/tests`, `bins/noko-google-calendar-reader/src`, `bins/noko-google-calendar-writer/src`, `impl-plans/active/p3a-07-plugin-google-calendar.md`, `target`, `.mise/cache`
+- **sharedPaths**: `[]`
+- **artifactRoots**: `target`, `.mise/cache`
+
+### Non-Goals and Forbidden Actions
+
+- Do NOT modify `Cargo.toml`, `Cargo.lock`, any crate `Cargo.toml`, `crates/sdk/*`, `crates/foundation/*`, `crates/tooling/*`, or sibling `crates/plugins/*`.
+- Do NOT link `noko-plugin-gcal-write` into `bins/noko-google-calendar-reader`.
+- Do NOT use `unsafe`, `std::env::var*` in library crates, or `"gateway"` in user-facing surfaces (`D12`). Keep `NOKO_GOOGLE_CALENDAR_*` -> `GOOGLE_CALENDAR_GATEWAY_*` -> `CALENDAR_GATEWAY_*` env fallback internal only.
+- Keep every `.rs` file strictly `< 1000` lines.
+
+---
+
+## 2. Repository Patterns to Follow
+
+- Storage, scopes, and bootstrap: `crates/sdk/noko-google-auth/src/{storage/provider.rs, product.rs:scopes_for, bootstrap.rs}`.
+- Browser OAuth seam: `crates/sdk/noko-oauth/src/browser.rs:{BrowserOpener, PlatformBrowserOpener, TokioProcessSpawner}`.
+- Positive-evidence HTTP dispatch: `crates/foundation/noko-httpx/src/{dispatch.rs:DispatchFailure, stage.rs:Stage, redirect.rs:RedirectPolicy}`.
+
+---
+
+## 3. Deliverables and Contracts
+
+1. **`noko-plugin-gcal-core`** (`crates/plugins/google-calendar/core/src/`):
+   - 12 error codes, 7 exit codes (`0..=6`), `CalendarMode { Reader, Writer }`, TOML subset config (`[storage]`, `[write_retry]`, `[[credentials]]`, `[[accounts]]`, `[[calendars]]` alias; env `NOKO_GOOGLE_CALENDAR_*` -> `GOOGLE_CALENDAR_GATEWAY_*` -> `CALENDAR_GATEWAY_*`).
+   - `noko-fsafe` `PinStrict` + `RequireSingleLink` token store + one-time migration, validators (event search, freeBusy, recurrence/reminders), Calendar v3 models/cursors, GraphQL text scanner (single root field, no aliases/fragments/directives/variables/introspection).
+   - Method-first `raw_api_token_use(method, access) -> TokenUse` (`D21-06`: every non-`GET` method is unconditionally `TokenUse::Write` regardless of `access = "read"` or path `/freeBusy` / `*/watch`; `GET` is `TokenUse::Read` for `"auto"`/`"read"` and `TokenUse::Write` for `"write"`; reader mode rejects all `TokenUse::Write` with `WRITE_DISABLED`, 0 API calls).
+   - Strictly disjoint positive-evidence `cal_write_retry` (`DocsCalendarMutate.lean`, `D21-01`/`D21-06`):
+     - Reads are single-shot; mutations use `RefuseRedirects`.
+     - `status = Some(s)`: `429` or qualifying all-rate-limit `403` (`1..=16` entries, `<= 64 KiB` body) retries up to `max_retries` (`0..=5`, default `3`) iff `Retry-After <= 60s`; `5xx` -> `MUTATION_OUTCOME_UNKNOWN` (exit 5, 0 retries); other `3xx`/`4xx` -> terminal (`401/403` auth, `404` `EVENT_NOT_FOUND`, `410` `SYNC_TOKEN_EXPIRED`, else `PROVIDER_API_ERROR` exit 6).
+     - `status = None`: requires `failure.not_dispatched() == true` and `cause ∉ {Timeout, Canceled, Reset}` at ANY stage including `Stage::Dns`; allows retry strictly on `(Stage::Dns, {NoSuchHost, DnsTemporary, NetworkUnreachable, Other})` or `(Stage::Connect, {ConnectionRefused, NetworkUnreachable})`; all other cases -> `MUTATION_OUTCOME_UNKNOWN` (exit 5, 0 retries).
+2. **`noko-plugin-gcal-read`** (`core` only): `calendarList`, `events list|get`, typed GraphQL `freeBusy` (`calendar.freebusy` scope), read-level raw `calendarAPI`, `0700` confined cache prune.
+3. **`noko-plugin-gcal-write`** (`core, read`): `event create|update|delete` (UUID v4 conference request IDs), write-level raw `calendarAPI`, dry-run `MutationPreview`.
+4. **`noko-plugin-gcal-cli` & 2 Thin Binaries**: Shared CLI parser, bounded `noko-fsafe` input loaders, hosted `noko-google-auth` runner; `bins/noko-google-calendar-{reader,writer}/src/main.rs`.
+
+---
+
+## 4. Key Pitfalls and Test Cases
+
+- **Pitfalls**:
+  - NEVER classify a `POST /freeBusy` raw `calendarAPI` call as read-level (only the typed GraphQL `freeBusy` query is reader-allowed with `calendar.freebusy` scope).
+  - NEVER retry `(Stage::Dns, Cause::Other)` when `observer_attached == false` (`not_dispatched == false`) or `(Stage::Dns, Timeout | Canceled | Reset)` even when `not_dispatched == true`.
+- **Test Cases (input -> expected)**:
+  - Raw `calendarAPI` `POST /freeBusy` with `access = "read"` in `Reader` mode -> `WRITE_DISABLED`, 0 API calls; typed GraphQL `freeBusy` in `Reader` mode -> allowed with `calendar.freebusy`.
+  - Unobserved DNS fallback (`not_dispatched = false`, `Cause::Other`) -> `MUTATION_OUTCOME_UNKNOWN`, 0 retries.
+  - `(Stage::Dns, Timeout | Canceled | Reset)` with `not_dispatched = true` -> `MUTATION_OUTCOME_UNKNOWN`, 0 retries; `(Stage::Dns, NoSuchHost)` with `not_dispatched = true` -> retries up to `max_retries`.
+  - HTTP `429` with `Retry-After: 10` -> retries; `Retry-After: 61` -> stops; `500` -> `MUTATION_OUTCOME_UNKNOWN`, 0 retries; `410` -> `SYNC_TOKEN_EXPIRED`.
+  - Both binaries `--help` / `--version` -> zero `"gateway"` substrings.
+
+---
+
+## 5. Verification Commands and Completion Criteria
+
+Run in foreground from repo root (all must exit `0`):
+- `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-gcal-core -p noko-plugin-gcal-read -p noko-plugin-gcal-write -p noko-plugin-gcal-cli -p noko-google-calendar-reader -p noko-google-calendar-writer -- --check`
+- `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-gcal-core -p noko-plugin-gcal-read -p noko-plugin-gcal-write -p noko-plugin-gcal-cli -p noko-google-calendar-reader -p noko-google-calendar-writer --all-targets --locked -- -D warnings`
+- `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-gcal-core -p noko-plugin-gcal-read -p noko-plugin-gcal-write -p noko-plugin-gcal-cli -p noko-google-calendar-reader -p noko-google-calendar-writer --locked`
+
+### Completion Criteria
+
+- [ ] All 4 Google Calendar library crates, 2 tier binaries, and `noko-plugin.toml` implemented and tested offline `--locked`.
+- [ ] D21-01, D21-06, D12, EnvMap isolation, and `< 1000`-line limits verified; Progress Log updated below.
+
+---
+
+## 6. Progress Log
+
+### Session: 2026-11-29 (Step 4 Planning)
+- **Status**: Ready for Wave 3 execution after `p3a-02`.

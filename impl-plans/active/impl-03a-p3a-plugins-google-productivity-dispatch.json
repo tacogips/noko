@@ -1,0 +1,642 @@
+{
+  "taskId": "impl-03a-p3a-plugins-google-productivity",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "impl/p3a-plugins-google-productivity",
+  "baseBranch": "impl/p3a-plugins-google-productivity",
+  "remote": "origin",
+  "originalHead": "dac9723fe1b2be3350e6898bc27f8bc70079c52c",
+  "designDocPaths": [
+    "design-docs/specs/architecture.md",
+    "design-docs/specs/command.md",
+    "design-docs/specs/design-plugins-google-productivity.md",
+    "design-docs/specs/decisions.md"
+  ],
+  "evidenceRoot": "tmp/impl-03a-p3a-plugins-google-productivity",
+  "reviewContext": {
+    "issueReference": "IMPL-03A",
+    "userProblem": "Implement Phase 3A Official Plugins (Google & Productivity): deliver all 10 loosely-coupled official plugins (Gmail, Google Analytics, Google Docs/Sheets/Drive, Google Calendar, Google Marketing, Google Service, Google Document OCR, YouTube, Notion, Wrike) as 52 internal library subcrates under crates/plugins/<plugin>/<subcrate>/ with declarative herdr-style noko-plugin.toml manifests and 36 compile-time tier-isolated standalone noko-* CLI binaries under bins/ (D14/D20), reconciling owner-authorized W3-AMEND-01 for OCR and YouTube and satisfying all Lean 4 formal policies and D21-01..D21-12 security/reliability fixes.",
+    "requiredOutcomes": [
+      "Reconcile packaging/homebrew/units.toml and crates/tooling/noko-release-units for W3-AMEND-01 (24 units, 59 binaries, 58 Homebrew formulas, 1 cask) with validate_present_workspace_catalog and validate_w3_amend_01_bindings rejecting full-binary substitution and wrong/missing action names.",
+      "Update crates/tooling/noko-archtest for tier-neutral SDK/auth helpers, manifest-driven tier_forbids enforcement, sibling-plugin isolation, and noko-plugin.toml GatewayBan.",
+      "Wire all 10 plugin manifests, 52 library subcrates, and 36 thin tier-isolated binaries into root Cargo.toml and offline-frozen Cargo.lock while preserving [profile.dev] and [profile.dev.package.\"*\"] verbatim.",
+      "Extend crates/sdk/noko-google-auth with pure-in-process Rs256Signer (ring + base64 + zeroize) and pre-truncation structured OAuthClient (D21-08 invalid_rapt classification).",
+      "Implement all 10 Google & Productivity official plugins (52 library crates, 36 binaries, 10 noko-plugin.toml manifests) strictly following design-docs/specs/design-plugins-google-productivity.md, decisions.md (D1-D21), and all 7 Lean 4 specs.",
+      "CARGO_TERM_QUIET=true cargo fmt -- --check, CARGO_TERM_QUIET=true cargo clippy --workspace --all-targets -- -D warnings, and CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --workspace --locked all pass with exit code 0.",
+      "noko-archtest boundaries pass and no Rust source file exceeds 999 lines (strictly < 1000 lines)."
+    ],
+    "nonGoals": [
+      "Editing AGENTS.md, CLAUDE.md, mise.toml, or formal/NokoSpec/.",
+      "Writing to /Users/taco/gits/tacogips/vemna or /Users/taco/gits/tacogips/riela.",
+      "Adding uncached third-party crates or performing network fetches during Cargo builds.",
+      "Building deprecated single-binary aliases google-documents or google-marketing (D14, D15, D21-07).",
+      "Implementing later-phase plugins (social, web, apple, storage) or noko core runtime internals.",
+      "Creating external Q&A files under design-docs/user-qa/.",
+      "Pushing branches, switching branches, or merging into another branch."
+    ],
+    "constraints": [
+      "OWNER AUTHORIZATION: Rust production implementation is explicitly authorized; reconcile W3-AMEND-01 (compile-time tier binaries for OCR & YouTube) cleanly without blocking on further owner rulings.",
+      "ARTIFACT ROOTS: Every dispatched child implementation item declares artifactRoots: [\"target\", \".mise/cache\"] matching writePaths entries.",
+      "Preserve fast dev build profiles in root Cargo.toml ([profile.dev] and [profile.dev.package.\"*\"]).",
+      "Follow AGENTS.md and design-docs/specs/decisions.md (D1-D21): Rust edition 2024, CARGO_TERM_QUIET=true, no Rust file >= 1000 lines, unsafe_code = \"forbid\", zero \"gateway\" in user-facing text (D12), EnvMap isolation (zero std::env::var* in library crates; only bin main.rs snapshots env), D20 herdr-style noko-plugin.toml + dual plugin/standalone CLI execution.",
+      "Keep each child implementation task small and focused (1 plugin per child, strictly disjoint writePaths per wave, frozen Cargo.toml/Cargo.lock after Wave 2) with offline --locked verification.",
+      "Write everything in English without emojis. Commits carry no tool attribution, no Co-Authored-By line, and no private email address."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "Four-wave acyclic DAG across 14 child plans: Wave 1 (p3a-01a, p3a-01b) -> Wave 2 (p3a-02 88-crate scaffold + Cargo.toml/Cargo.lock freeze) -> Wave 3 (p3a-03 google-auth extensions + 7 independent plugins) -> Wave 4 (p3a-04 gmail, p3a-09 google-service, p3a-10 google-document-ocr)",
+        "rationale": "Updating release-units and archtest in Wave 1 and freezing all Cargo.toml manifests and Cargo.lock in Wave 2 guarantees 100% disjoint writePaths and strict CARGO_NET_OFFLINE=true --locked execution across all 11 parallel implementation plans in Waves 3 and 4."
+      },
+      {
+        "decision": "W3-AMEND-01 compile-time tier binaries for OCR (reader, writer, deleter + full standalone) and YouTube (reader + full standalone) with manifest-binding enforcement",
+        "rationale": "Preserves D14/D20 compile-time least-privilege isolation for plugin workflow actions while keeping full standalone binaries for direct operator CLI use, enforced by validate_w3_amend_01_bindings and noko-archtest."
+      },
+      {
+        "decision": "Layer 1 noko-google-auth extensions (in-process Rs256Signer on ring/base64/zeroize and pre-truncation OAuthClient)",
+        "rationale": "Eliminates /usr/bin/openssl subprocesses and temp key files across google-service and google-document-ocr, and classifies invalid_grant + invalid_rapt before diagnostic truncation (D21-08) without cross-plugin coupling."
+      },
+      {
+        "decision": "Mandatory frozen Layer 0/1 and workspace dependencies in Wave 2 scaffold for all 52 library subcrates and 36 binaries",
+        "rationale": "Prevents any Wave 3 or Wave 4 worker from needing to edit Cargo.toml or Cargo.lock while strictly preserving every plugin's compile-time tier DAG and zero cross-plugin coupling."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Five umbrella plans (impl-plans/active/p3-plugin-*.md) retain high-level plugin design traceability while delegating execution to 14 single-responsibility child plans (impl-plans/active/p3a-*.md).",
+      "All third-party dependencies are strictly restricted to already-locked offline workspace crates (ring, base64, zeroize, tokio, wiremock, proptest, etc.); no new external crates are introduced.",
+      "Live external Google/Notion/Wrike API integration tests are gated behind NOKO_TEST_LIVE_UNIT so default offline --locked nextest runs hermetically against wiremock and unit fixtures."
+    ],
+    "supportedEdgeCases": [
+      "W3-AMEND-01 negative fixtures rejecting full-binary substitution (noko-google-document-ocr / noko-youtube) and wrong/missing action names for restricted OCR/YouTube actions.",
+      "noko-archtest accepting tier-neutral crates/sdk/noko-google-auth and noko-plugin-gocr-auth while enforcing manifest-driven tier_forbids (including disjoint gdocs writers, gmarketing tiers, gservice-auth, OCR, YouTube) and sibling-plugin isolation.",
+      "Pre-truncation D21-08 invalid_grant + invalid_rapt classification even with 2000-char error_description, plus PKCS#8 and PKCS#1 multi-byte DER Rs256Signer signing.",
+      "Positive-evidence non-GET mutation retry and outcomeUnknown invariants across Gmail (D21-01/D21-04), Google Analytics (D21-03/D21-04), Google Docs/Drive resumable upload 308 offset state machine (D21-05), Google Calendar method-first raw calendarAPI (D21-06), Google Marketing plan/validate/apply and 500M micros cap, Google Service HMAC single-use billing replay marker (D21-08), OCR WaitForOperation and AllPages (D21-09), YouTube 64 MiB cap and legacy Apple Reference Date migration (D21-12), Notion confined localFileRoots and partial-write disposition (D21-10), and Wrike checked i64 coercion and specialist reconciliation (D21-11)."
+    ],
+    "outOfScopeEdgeCases": [
+      "Live network calls to Google, YouTube, Notion, or Wrike endpoints during default offline test runs.",
+      "Deprecated standalone aliases google-documents and google-marketing.",
+      "Non-Phase-3A plugins (Meta, TikTok, X, S3, Web, Apple) and core noko runtime/GPUI layers."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/architecture.md",
+      "design-docs/specs/command.md",
+      "design-docs/specs/design-plugins-google-productivity.md",
+      "design-docs/specs/decisions.md",
+      "impl-plans/active/p3-plugin-gmail.md",
+      "impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md",
+      "impl-plans/active/p3-plugin-gmarketing-gservice.md",
+      "impl-plans/active/p3-plugin-ocr-youtube.md",
+      "impl-plans/active/p3-plugin-notion-wrike.md",
+      "impl-plans/active/p3a-01a-units-and-release-units.md",
+      "impl-plans/active/p3a-01b-archtest-boundaries.md",
+      "impl-plans/active/p3a-02-workspace-plugin-scaffold.md",
+      "impl-plans/active/p3a-03-google-auth-extensions.md",
+      "impl-plans/active/p3a-04-plugin-gmail.md",
+      "impl-plans/active/p3a-05-plugin-google-analytics.md",
+      "impl-plans/active/p3a-06-plugin-google-documents.md",
+      "impl-plans/active/p3a-07-plugin-google-calendar.md",
+      "impl-plans/active/p3a-08-plugin-google-marketing.md",
+      "impl-plans/active/p3a-09-plugin-google-service.md",
+      "impl-plans/active/p3a-10-plugin-google-document-ocr.md",
+      "impl-plans/active/p3a-11-plugin-youtube.md",
+      "impl-plans/active/p3a-12-plugin-notion.md",
+      "impl-plans/active/p3a-13-plugin-wrike.md",
+      "formal/NokoSpec/Plugins/Google/DocsCalendarMutate.lean",
+      "formal/NokoSpec/Plugins/Google/GmailTier.lean",
+      "formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean",
+      "formal/NokoSpec/Plugins/Google/MarketingServicePolicy.lean",
+      "formal/NokoSpec/Plugins/Productivity/NotionTier.lean",
+      "formal/NokoSpec/Plugins/Productivity/OcrYoutubePolicy.lean",
+      "formal/NokoSpec/Plugins/Productivity/WrikeTier.lean"
+    ]
+  },
+  "plans": [
+    {
+      "planId": "p3a-01a-units-and-release-units",
+      "planPath": "impl-plans/active/p3a-01a-units-and-release-units.md",
+      "dependsOn": [],
+      "writePaths": [
+        "packaging/homebrew/units.toml",
+        "crates/tooling/noko-release-units/src",
+        "crates/tooling/noko-release-units/tests",
+        "impl-plans/active/p3a-01a-units-and-release-units.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "packaging/homebrew/units.toml updated to 24 units / 59 binaries / 58 formulas / 1 cask with noko-plugin-gcal-write, Google Docs disjoint writer forbids, and OCR/YouTube tier binaries and forbids.",
+        "validate_manifest, validate_present_workspace_catalog, and validate_w3_amend_01_bindings implemented preserving TierRule with positive and negative full-binary substitution and wrong/missing action.name tests.",
+        "All 3 verification commands exit 0; zero Cargo.toml/Cargo.lock edits; Progress Log updated in impl-plans/active/p3a-01a-units-and-release-units.md."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-release-units -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-release-units --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-release-units --locked"
+      ]
+    },
+    {
+      "planId": "p3a-01b-archtest-boundaries",
+      "planPath": "impl-plans/active/p3a-01b-archtest-boundaries.md",
+      "dependsOn": [],
+      "writePaths": [
+        "crates/tooling/noko-archtest/src",
+        "crates/tooling/noko-archtest/tests",
+        "impl-plans/active/p3a-01b-archtest-boundaries.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "rules.rs, lib.rs, and scan.rs updated for tier-neutral SDK/auth helpers, manifest-driven tier_forbids, sibling-plugin isolation, and noko-plugin.toml GatewayBan.",
+        "All new boundary tests pass alongside live_workspace; zero Cargo.toml/Cargo.lock edits; Progress Log updated in impl-plans/active/p3a-01b-archtest-boundaries.md."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-archtest -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-archtest --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest --locked"
+      ]
+    },
+    {
+      "planId": "p3a-02-workspace-plugin-scaffold",
+      "planPath": "impl-plans/active/p3a-02-workspace-plugin-scaffold.md",
+      "dependsOn": [
+        "p3a-01a-units-and-release-units",
+        "p3a-01b-archtest-boundaries"
+      ],
+      "writePaths": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/sdk/noko-google-auth/Cargo.toml",
+        "crates/plugins",
+        "bins",
+        "impl-plans/active/p3a-02-workspace-plugin-scaffold.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "Root Cargo.toml and Cargo.lock updated offline with all 52 plugin library crates and 36 binaries while preserving [profile.dev] and [profile.dev.package.\"*\"] and adding base64/ring/zeroize to crates/sdk/noko-google-auth/Cargo.toml.",
+        "All 10 noko-plugin.toml manifests match design section 1.4 and pass noko-release-units live + W3-AMEND-01 checks; all 52 library crates and 36 binaries freeze their mandatory Layer 0/1, workspace, and exact tier DAG dependencies.",
+        "All 4 verification commands exit 0; Progress Log updated in impl-plans/active/p3a-02-workspace-plugin-scaffold.md."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo check --workspace --all-targets --locked",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy --workspace --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest -p noko-release-units --locked"
+      ]
+    },
+    {
+      "planId": "p3a-03-google-auth-extensions",
+      "planPath": "impl-plans/active/p3a-03-google-auth-extensions.md",
+      "dependsOn": [
+        "p3a-02-workspace-plugin-scaffold"
+      ],
+      "writePaths": [
+        "crates/sdk/noko-google-auth/src",
+        "crates/sdk/noko-google-auth/tests",
+        "impl-plans/active/p3a-03-google-auth-extensions.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "Rs256Signer (PKCS#8 + PKCS#1, ring + base64 + zeroize) and OAuthClient (pre-truncation invalid_rapt classification) implemented and re-exported from crates/sdk/noko-google-auth/src/lib.rs.",
+        "All unit/wiremock tests pass; every .rs file < 1000 lines; zero unsafe; zero std::env::var*; Progress Log updated in impl-plans/active/p3a-03-google-auth-extensions.md."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-google-auth -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-google-auth --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-google-auth --locked"
+      ]
+    },
+    {
+      "planId": "p3a-05-plugin-google-analytics",
+      "planPath": "impl-plans/active/p3a-05-plugin-google-analytics.md",
+      "dependsOn": [
+        "p3a-02-workspace-plugin-scaffold"
+      ],
+      "writePaths": [
+        "crates/plugins/google-analytics/noko-plugin.toml",
+        "crates/plugins/google-analytics/core/src",
+        "crates/plugins/google-analytics/core/tests",
+        "crates/plugins/google-analytics/read/src",
+        "crates/plugins/google-analytics/read/tests",
+        "crates/plugins/google-analytics/write/src",
+        "crates/plugins/google-analytics/write/tests",
+        "crates/plugins/google-analytics/admin/src",
+        "crates/plugins/google-analytics/admin/tests",
+        "crates/plugins/google-analytics/cli/src",
+        "crates/plugins/google-analytics/cli/tests",
+        "bins/noko-google-analytics-reader/src",
+        "bins/noko-google-analytics-writer/src",
+        "bins/noko-google-analytics-admin/src",
+        "impl-plans/active/p3a-05-plugin-google-analytics.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 5 Google Analytics library crates, 3 tier binaries, and noko-plugin.toml implemented and tested offline --locked.",
+        "D21-03, D21-04, D12, EnvMap isolation, and < 1000-line limits verified; Progress Log updated in impl-plans/active/p3a-05-plugin-google-analytics.md."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-ganalytics-core -p noko-plugin-ganalytics-read -p noko-plugin-ganalytics-write -p noko-plugin-ganalytics-admin -p noko-plugin-ganalytics-cli -p noko-google-analytics-reader -p noko-google-analytics-writer -p noko-google-analytics-admin -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-ganalytics-core -p noko-plugin-ganalytics-read -p noko-plugin-ganalytics-write -p noko-plugin-ganalytics-admin -p noko-plugin-ganalytics-cli -p noko-google-analytics-reader -p noko-google-analytics-writer -p noko-google-analytics-admin --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-ganalytics-core -p noko-plugin-ganalytics-read -p noko-plugin-ganalytics-write -p noko-plugin-ganalytics-admin -p noko-plugin-ganalytics-cli -p noko-google-analytics-reader -p noko-google-analytics-writer -p noko-google-analytics-admin --locked"
+      ]
+    },
+    {
+      "planId": "p3a-06-plugin-google-documents",
+      "planPath": "impl-plans/active/p3a-06-plugin-google-documents.md",
+      "dependsOn": [
+        "p3a-02-workspace-plugin-scaffold"
+      ],
+      "writePaths": [
+        "crates/plugins/google-documents/noko-plugin.toml",
+        "crates/plugins/google-documents/core/src",
+        "crates/plugins/google-documents/core/tests",
+        "crates/plugins/google-documents/read/src",
+        "crates/plugins/google-documents/read/tests",
+        "crates/plugins/google-documents/write/src",
+        "crates/plugins/google-documents/write/tests",
+        "crates/plugins/google-documents/cli/src",
+        "crates/plugins/google-documents/cli/tests",
+        "bins/noko-google-docs-reader/src",
+        "bins/noko-google-docs-writer/src",
+        "bins/noko-google-sheet-reader/src",
+        "bins/noko-google-sheet-writer/src",
+        "bins/noko-google-drive-reader/src",
+        "bins/noko-google-drive-writer/src",
+        "impl-plans/active/p3a-06-plugin-google-documents.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 4 Google Documents library crates, 6 disjoint binaries, and noko-plugin.toml implemented and tested offline --locked.",
+        "D21-05, D21-07, D12, EnvMap isolation, and < 1000-line limits verified; Progress Log updated in impl-plans/active/p3a-06-plugin-google-documents.md."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-gdocs-core -p noko-plugin-gdocs-read -p noko-plugin-gdocs-write -p noko-plugin-gdocs-cli -p noko-google-docs-reader -p noko-google-docs-writer -p noko-google-sheet-reader -p noko-google-sheet-writer -p noko-google-drive-reader -p noko-google-drive-writer -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-gdocs-core -p noko-plugin-gdocs-read -p noko-plugin-gdocs-write -p noko-plugin-gdocs-cli -p noko-google-docs-reader -p noko-google-docs-writer -p noko-google-sheet-reader -p noko-google-sheet-writer -p noko-google-drive-reader -p noko-google-drive-writer --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-gdocs-core -p noko-plugin-gdocs-read -p noko-plugin-gdocs-write -p noko-plugin-gdocs-cli -p noko-google-docs-reader -p noko-google-docs-writer -p noko-google-sheet-reader -p noko-google-sheet-writer -p noko-google-drive-reader -p noko-google-drive-writer --locked"
+      ]
+    },
+    {
+      "planId": "p3a-07-plugin-google-calendar",
+      "planPath": "impl-plans/active/p3a-07-plugin-google-calendar.md",
+      "dependsOn": [
+        "p3a-02-workspace-plugin-scaffold"
+      ],
+      "writePaths": [
+        "crates/plugins/google-calendar/noko-plugin.toml",
+        "crates/plugins/google-calendar/core/src",
+        "crates/plugins/google-calendar/core/tests",
+        "crates/plugins/google-calendar/read/src",
+        "crates/plugins/google-calendar/read/tests",
+        "crates/plugins/google-calendar/write/src",
+        "crates/plugins/google-calendar/write/tests",
+        "crates/plugins/google-calendar/cli/src",
+        "crates/plugins/google-calendar/cli/tests",
+        "bins/noko-google-calendar-reader/src",
+        "bins/noko-google-calendar-writer/src",
+        "impl-plans/active/p3a-07-plugin-google-calendar.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 4 Google Calendar library crates, 2 tier binaries, and noko-plugin.toml implemented and tested offline --locked.",
+        "D21-01, D21-06, D12, EnvMap isolation, and < 1000-line limits verified; Progress Log updated in impl-plans/active/p3a-07-plugin-google-calendar.md."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-gcal-core -p noko-plugin-gcal-read -p noko-plugin-gcal-write -p noko-plugin-gcal-cli -p noko-google-calendar-reader -p noko-google-calendar-writer -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-gcal-core -p noko-plugin-gcal-read -p noko-plugin-gcal-write -p noko-plugin-gcal-cli -p noko-google-calendar-reader -p noko-google-calendar-writer --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-gcal-core -p noko-plugin-gcal-read -p noko-plugin-gcal-write -p noko-plugin-gcal-cli -p noko-google-calendar-reader -p noko-google-calendar-writer --locked"
+      ]
+    },
+    {
+      "planId": "p3a-08-plugin-google-marketing",
+      "planPath": "impl-plans/active/p3a-08-plugin-google-marketing.md",
+      "dependsOn": [
+        "p3a-02-workspace-plugin-scaffold"
+      ],
+      "writePaths": [
+        "crates/plugins/google-marketing/noko-plugin.toml",
+        "crates/plugins/google-marketing/core/src",
+        "crates/plugins/google-marketing/core/tests",
+        "crates/plugins/google-marketing/read/src",
+        "crates/plugins/google-marketing/read/tests",
+        "crates/plugins/google-marketing/write/src",
+        "crates/plugins/google-marketing/write/tests",
+        "crates/plugins/google-marketing/remove/src",
+        "crates/plugins/google-marketing/remove/tests",
+        "crates/plugins/google-marketing/admin/src",
+        "crates/plugins/google-marketing/admin/tests",
+        "crates/plugins/google-marketing/cli/src",
+        "crates/plugins/google-marketing/cli/tests",
+        "bins/noko-google-marketing-reader/src",
+        "bins/noko-google-marketing-writer/src",
+        "bins/noko-google-marketing-deleter/src",
+        "bins/noko-google-marketing-admin/src",
+        "impl-plans/active/p3a-08-plugin-google-marketing.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 6 Google Marketing library crates, 4 disjoint binaries, and noko-plugin.toml implemented and tested offline --locked.",
+        "MarketingServicePolicy/GoogleOAuthScope invariants, D21-07, D12, EnvMap isolation, and < 1000-line limits verified; Progress Log updated in impl-plans/active/p3a-08-plugin-google-marketing.md."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-gmarketing-core -p noko-plugin-gmarketing-read -p noko-plugin-gmarketing-write -p noko-plugin-gmarketing-remove -p noko-plugin-gmarketing-admin -p noko-plugin-gmarketing-cli -p noko-google-marketing-reader -p noko-google-marketing-writer -p noko-google-marketing-deleter -p noko-google-marketing-admin -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-gmarketing-core -p noko-plugin-gmarketing-read -p noko-plugin-gmarketing-write -p noko-plugin-gmarketing-remove -p noko-plugin-gmarketing-admin -p noko-plugin-gmarketing-cli -p noko-google-marketing-reader -p noko-google-marketing-writer -p noko-google-marketing-deleter -p noko-google-marketing-admin --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-gmarketing-core -p noko-plugin-gmarketing-read -p noko-plugin-gmarketing-write -p noko-plugin-gmarketing-remove -p noko-plugin-gmarketing-admin -p noko-plugin-gmarketing-cli -p noko-google-marketing-reader -p noko-google-marketing-writer -p noko-google-marketing-deleter -p noko-google-marketing-admin --locked"
+      ]
+    },
+    {
+      "planId": "p3a-11-plugin-youtube",
+      "planPath": "impl-plans/active/p3a-11-plugin-youtube.md",
+      "dependsOn": [
+        "p3a-02-workspace-plugin-scaffold"
+      ],
+      "writePaths": [
+        "crates/plugins/youtube/noko-plugin.toml",
+        "crates/plugins/youtube/core/src",
+        "crates/plugins/youtube/core/tests",
+        "crates/plugins/youtube/read/src",
+        "crates/plugins/youtube/read/tests",
+        "crates/plugins/youtube/write/src",
+        "crates/plugins/youtube/write/tests",
+        "crates/plugins/youtube/cli/src",
+        "crates/plugins/youtube/cli/tests",
+        "bins/noko-youtube-reader/src",
+        "bins/noko-youtube/src",
+        "impl-plans/active/p3a-11-plugin-youtube.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 4 YouTube library crates, 2 binaries, and noko-plugin.toml implemented and tested offline --locked.",
+        "D21-12, W3-AMEND-01, OcrYoutubePolicy, D12, EnvMap isolation, and < 1000-line limits verified; Progress Log updated in impl-plans/active/p3a-11-plugin-youtube.md."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-youtube-core -p noko-plugin-youtube-read -p noko-plugin-youtube-write -p noko-plugin-youtube-cli -p noko-youtube-reader -p noko-youtube -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-youtube-core -p noko-plugin-youtube-read -p noko-plugin-youtube-write -p noko-plugin-youtube-cli -p noko-youtube-reader -p noko-youtube --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-youtube-core -p noko-plugin-youtube-read -p noko-plugin-youtube-write -p noko-plugin-youtube-cli -p noko-youtube-reader -p noko-youtube --locked"
+      ]
+    },
+    {
+      "planId": "p3a-12-plugin-notion",
+      "planPath": "impl-plans/active/p3a-12-plugin-notion.md",
+      "dependsOn": [
+        "p3a-02-workspace-plugin-scaffold"
+      ],
+      "writePaths": [
+        "crates/plugins/notion/noko-plugin.toml",
+        "crates/plugins/notion/core/src",
+        "crates/plugins/notion/core/tests",
+        "crates/plugins/notion/read/src",
+        "crates/plugins/notion/read/tests",
+        "crates/plugins/notion/write/src",
+        "crates/plugins/notion/write/tests",
+        "crates/plugins/notion/cli/src",
+        "crates/plugins/notion/cli/tests",
+        "bins/noko-notion-reader/src",
+        "bins/noko-notion-writer/src",
+        "impl-plans/active/p3a-12-plugin-notion.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 4 Notion library crates, 2 tier binaries, and noko-plugin.toml implemented and tested offline --locked.",
+        "D21-10, NotionTier, confined upload roots, loopback serve, D12, EnvMap isolation, and < 1000-line limits verified; Progress Log updated in impl-plans/active/p3a-12-plugin-notion.md."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-notion-core -p noko-plugin-notion-read -p noko-plugin-notion-write -p noko-plugin-notion-cli -p noko-notion-reader -p noko-notion-writer -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-notion-core -p noko-plugin-notion-read -p noko-plugin-notion-write -p noko-plugin-notion-cli -p noko-notion-reader -p noko-notion-writer --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-notion-core -p noko-plugin-notion-read -p noko-plugin-notion-write -p noko-plugin-notion-cli -p noko-notion-reader -p noko-notion-writer --locked"
+      ]
+    },
+    {
+      "planId": "p3a-13-plugin-wrike",
+      "planPath": "impl-plans/active/p3a-13-plugin-wrike.md",
+      "dependsOn": [
+        "p3a-02-workspace-plugin-scaffold"
+      ],
+      "writePaths": [
+        "crates/plugins/wrike/noko-plugin.toml",
+        "crates/plugins/wrike/core/src",
+        "crates/plugins/wrike/core/tests",
+        "crates/plugins/wrike/read/src",
+        "crates/plugins/wrike/read/tests",
+        "crates/plugins/wrike/write/src",
+        "crates/plugins/wrike/write/tests",
+        "crates/plugins/wrike/admin/src",
+        "crates/plugins/wrike/admin/tests",
+        "crates/plugins/wrike/cli/src",
+        "crates/plugins/wrike/cli/tests",
+        "bins/noko-wrike-reader/src",
+        "bins/noko-wrike-writer/src",
+        "bins/noko-wrike-admin/src",
+        "impl-plans/active/p3a-13-plugin-wrike.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 5 Wrike library crates, 3 tier binaries, and noko-plugin.toml implemented and tested offline --locked.",
+        "D21-11, WrikeTier, specialist reconciliation, D12, EnvMap isolation, and < 1000-line limits verified; Progress Log updated in impl-plans/active/p3a-13-plugin-wrike.md."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-wrike-core -p noko-plugin-wrike-read -p noko-plugin-wrike-write -p noko-plugin-wrike-admin -p noko-plugin-wrike-cli -p noko-wrike-reader -p noko-wrike-writer -p noko-wrike-admin -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-wrike-core -p noko-plugin-wrike-read -p noko-plugin-wrike-write -p noko-plugin-wrike-admin -p noko-plugin-wrike-cli -p noko-wrike-reader -p noko-wrike-writer -p noko-wrike-admin --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-wrike-core -p noko-plugin-wrike-read -p noko-plugin-wrike-write -p noko-plugin-wrike-admin -p noko-plugin-wrike-cli -p noko-wrike-reader -p noko-wrike-writer -p noko-wrike-admin --locked"
+      ]
+    },
+    {
+      "planId": "p3a-04-plugin-gmail",
+      "planPath": "impl-plans/active/p3a-04-plugin-gmail.md",
+      "dependsOn": [
+        "p3a-02-workspace-plugin-scaffold",
+        "p3a-03-google-auth-extensions"
+      ],
+      "writePaths": [
+        "crates/plugins/gmail/noko-plugin.toml",
+        "crates/plugins/gmail/core/src",
+        "crates/plugins/gmail/core/tests",
+        "crates/plugins/gmail/read/src",
+        "crates/plugins/gmail/read/tests",
+        "crates/plugins/gmail/outbound/src",
+        "crates/plugins/gmail/outbound/tests",
+        "crates/plugins/gmail/draft/src",
+        "crates/plugins/gmail/draft/tests",
+        "crates/plugins/gmail/send/src",
+        "crates/plugins/gmail/send/tests",
+        "crates/plugins/gmail/mailbox/src",
+        "crates/plugins/gmail/mailbox/tests",
+        "crates/plugins/gmail/ingest/src",
+        "crates/plugins/gmail/ingest/tests",
+        "crates/plugins/gmail/cli/src",
+        "crates/plugins/gmail/cli/tests",
+        "bins/noko-gmail-reader/src",
+        "bins/noko-gmail-draft/src",
+        "bins/noko-gmail-sender/src",
+        "bins/noko-gmail-threads/src",
+        "bins/noko-gmail-message-box/src",
+        "impl-plans/active/p3a-04-plugin-gmail.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 8 Gmail library crates, 5 tier binaries, and noko-plugin.toml implemented and tested offline --locked.",
+        "D21-01, D21-02, D21-04, D12, EnvMap isolation, and < 1000-line file limits verified; Progress Log updated in impl-plans/active/p3a-04-plugin-gmail.md."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-gmail-core -p noko-plugin-gmail-read -p noko-plugin-gmail-outbound -p noko-plugin-gmail-draft -p noko-plugin-gmail-send -p noko-plugin-gmail-mailbox -p noko-plugin-gmail-ingest -p noko-plugin-gmail-cli -p noko-gmail-reader -p noko-gmail-draft -p noko-gmail-sender -p noko-gmail-threads -p noko-gmail-message-box -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-gmail-core -p noko-plugin-gmail-read -p noko-plugin-gmail-outbound -p noko-plugin-gmail-draft -p noko-plugin-gmail-send -p noko-plugin-gmail-mailbox -p noko-plugin-gmail-ingest -p noko-plugin-gmail-cli -p noko-gmail-reader -p noko-gmail-draft -p noko-gmail-sender -p noko-gmail-threads -p noko-gmail-message-box --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-gmail-core -p noko-plugin-gmail-read -p noko-plugin-gmail-outbound -p noko-plugin-gmail-draft -p noko-plugin-gmail-send -p noko-plugin-gmail-mailbox -p noko-plugin-gmail-ingest -p noko-plugin-gmail-cli -p noko-gmail-reader -p noko-gmail-draft -p noko-gmail-sender -p noko-gmail-threads -p noko-gmail-message-box --locked"
+      ]
+    },
+    {
+      "planId": "p3a-09-plugin-google-service",
+      "planPath": "impl-plans/active/p3a-09-plugin-google-service.md",
+      "dependsOn": [
+        "p3a-02-workspace-plugin-scaffold",
+        "p3a-03-google-auth-extensions"
+      ],
+      "writePaths": [
+        "crates/plugins/google-service/noko-plugin.toml",
+        "crates/plugins/google-service/core/src",
+        "crates/plugins/google-service/core/tests",
+        "crates/plugins/google-service/read/src",
+        "crates/plugins/google-service/read/tests",
+        "crates/plugins/google-service/write/src",
+        "crates/plugins/google-service/write/tests",
+        "crates/plugins/google-service/remove/src",
+        "crates/plugins/google-service/remove/tests",
+        "crates/plugins/google-service/admin/src",
+        "crates/plugins/google-service/admin/tests",
+        "crates/plugins/google-service/cli/src",
+        "crates/plugins/google-service/cli/tests",
+        "bins/noko-google-service-reader/src",
+        "bins/noko-google-service-writer/src",
+        "bins/noko-google-service-deleter/src",
+        "bins/noko-google-service-admin/src",
+        "bins/noko-google-service-auth/src",
+        "impl-plans/active/p3a-09-plugin-google-service.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 6 Google Service library crates, 5 tier binaries, and noko-plugin.toml implemented and tested offline --locked.",
+        "All D21-02, D21-08, MarketingServicePolicy, D12, EnvMap isolation, and < 1000-line limits verified; Progress Log updated in impl-plans/active/p3a-09-plugin-google-service.md."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-gservice-core -p noko-plugin-gservice-read -p noko-plugin-gservice-write -p noko-plugin-gservice-remove -p noko-plugin-gservice-admin -p noko-plugin-gservice-cli -p noko-google-service-reader -p noko-google-service-writer -p noko-google-service-deleter -p noko-google-service-admin -p noko-google-service-auth -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-gservice-core -p noko-plugin-gservice-read -p noko-plugin-gservice-write -p noko-plugin-gservice-remove -p noko-plugin-gservice-admin -p noko-plugin-gservice-cli -p noko-google-service-reader -p noko-google-service-writer -p noko-google-service-deleter -p noko-google-service-admin -p noko-google-service-auth --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-gservice-core -p noko-plugin-gservice-read -p noko-plugin-gservice-write -p noko-plugin-gservice-remove -p noko-plugin-gservice-admin -p noko-plugin-gservice-cli -p noko-google-service-reader -p noko-google-service-writer -p noko-google-service-deleter -p noko-google-service-admin -p noko-google-service-auth --locked"
+      ]
+    },
+    {
+      "planId": "p3a-10-plugin-google-document-ocr",
+      "planPath": "impl-plans/active/p3a-10-plugin-google-document-ocr.md",
+      "dependsOn": [
+        "p3a-02-workspace-plugin-scaffold",
+        "p3a-03-google-auth-extensions"
+      ],
+      "writePaths": [
+        "crates/plugins/google-document-ocr/noko-plugin.toml",
+        "crates/plugins/google-document-ocr/core/src",
+        "crates/plugins/google-document-ocr/core/tests",
+        "crates/plugins/google-document-ocr/auth/src",
+        "crates/plugins/google-document-ocr/auth/tests",
+        "crates/plugins/google-document-ocr/read/src",
+        "crates/plugins/google-document-ocr/read/tests",
+        "crates/plugins/google-document-ocr/write/src",
+        "crates/plugins/google-document-ocr/write/tests",
+        "crates/plugins/google-document-ocr/delete/src",
+        "crates/plugins/google-document-ocr/delete/tests",
+        "crates/plugins/google-document-ocr/cli/src",
+        "crates/plugins/google-document-ocr/cli/tests",
+        "bins/noko-google-document-ocr-reader/src",
+        "bins/noko-google-document-ocr-writer/src",
+        "bins/noko-google-document-ocr-deleter/src",
+        "bins/noko-google-document-ocr/src",
+        "impl-plans/active/p3a-10-plugin-google-document-ocr.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 6 OCR library crates, 4 binaries, and noko-plugin.toml implemented and tested offline --locked.",
+        "D21-09, W3-AMEND-01, OcrYoutubePolicy, D12, EnvMap isolation, and < 1000-line limits verified; Progress Log updated in impl-plans/active/p3a-10-plugin-google-document-ocr.md."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-gocr-core -p noko-plugin-gocr-auth -p noko-plugin-gocr-read -p noko-plugin-gocr-write -p noko-plugin-gocr-delete -p noko-plugin-gocr-cli -p noko-google-document-ocr-reader -p noko-google-document-ocr-writer -p noko-google-document-ocr-deleter -p noko-google-document-ocr -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-gocr-core -p noko-plugin-gocr-auth -p noko-plugin-gocr-read -p noko-plugin-gocr-write -p noko-plugin-gocr-delete -p noko-plugin-gocr-cli -p noko-google-document-ocr-reader -p noko-google-document-ocr-writer -p noko-google-document-ocr-deleter -p noko-google-document-ocr --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-gocr-core -p noko-plugin-gocr-auth -p noko-plugin-gocr-read -p noko-plugin-gocr-write -p noko-plugin-gocr-delete -p noko-plugin-gocr-cli -p noko-google-document-ocr-reader -p noko-google-document-ocr-writer -p noko-google-document-ocr-deleter -p noko-google-document-ocr --locked"
+      ]
+    }
+  ]
+}

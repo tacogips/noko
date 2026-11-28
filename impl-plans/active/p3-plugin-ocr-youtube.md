@@ -1,23 +1,23 @@
 # P3 Official Plugins: Google Document OCR and YouTube Implementation Plan
 
 **Plan ID**: `p3-plugin-ocr-youtube`
-**Status**: Planning (Gated by Global D17 & D21 Prerequisite + `W3-AMEND-01` Packaging Activation)
+**Status**: Ready (Umbrella — IMPL-03A Owner-Authorized & W3-AMEND-01 Reconciled; Delegated to Child Plans `p3a-10-plugin-google-document-ocr`, `p3a-11-plugin-youtube`)
 **Design Reference**: `design-docs/specs/design-plugins-google-productivity.md#37-google-document-ocr-cratespluginsgoogle-document-ocr`, `#43-youtube-cratespluginsyoutube`, `#5-upstream-defect-remediation-ledger-d21`, `#62-per-module-models-and-required-proved-theorems`, `#8-inline-clarifications-and-resolved-dispositions`
 **Created**: 2026-11-28
-**Last Updated**: 2026-11-28
+**Last Updated**: 2026-11-29
 
 ---
 
-## 1. Intent, Context, and Global D17/D21 Gate
+## 1. Intent, Context, and IMPL-03A Owner Authorization
 
-This plan specifies two compile-time tier-isolated official plugins governed by `OcrYoutubePolicy.lean` and `GoogleOAuthScope.lean`:
+This umbrella plan specifies two compile-time tier-isolated official plugins governed by `OcrYoutubePolicy.lean` and `GoogleOAuthScope.lean`:
 
 1. **Google Document OCR** (`crates/plugins/google-document-ocr/`, unit `noko-google-document-ocr`, **4 binaries**: compile-time-isolated `noko-google-document-ocr-{reader,writer,deleter}` pinned by plugin actions + full standalone CLI `noko-google-document-ocr`)
 2. **YouTube** (`crates/plugins/youtube/`, unit `noko-youtube`, **2 binaries**: compile-time-isolated `noko-youtube-reader` pinned by `read` & `collect` actions + full standalone CLI `noko-youtube` pinned only by `write`)
 
-**Total**: 2 workspace plugin packages, 2 `noko-plugin.toml` manifests, 2 archive units, and **6 standalone/plugin binaries** (incorporating the 4 compile-time-isolated tier executables tracked under protected-baseline amendment `W3-AMEND-01` in design §8 before packaging activation).
+**Total**: 2 workspace plugin packages, 2 `noko-plugin.toml` manifests, 2 archive units, and **6 standalone/plugin binaries** (with `W3-AMEND-01` owner-authorized and reconciled in `architecture.md`, `command.md`, and `design-plugins-google-productivity.md`).
 
-**Global D17 & D21 Production Start Gate**: Per `design-docs/specs/decisions.md` (`D17`, `D21`), **no Rust code or `Cargo.toml` edit in this plan executes during PLAN-WAVE-3**. Implementation starts only after all Wave 3 Lean 4 specifications (`OcrYoutubePolicy.lean`, `GoogleOAuthScope.lean`), Phase 0-2 Foundation/SDK crates, and owner approval of `W3-AMEND-01` (updating protected `architecture.md`, `command.md`, and `packaging/homebrew/units.toml`) land.
+**Scoped Owner Authorization (`IMPL-03A`)**: Per `design-docs/specs/architecture.md` §7.1, the project owner's scoped `IMPL-03A` authorization supersedes the earlier pre-implementation D17/D21 gate and `W3-AMEND-01` blocker notes. Execution is delegated to focused 1-plugin child plans `p3a-10-plugin-google-document-ocr.md` and `p3a-11-plugin-youtube.md` (with `p3a-01a` reconciling `units.toml`/`noko-release-units` and `p3a-03` delivering Layer 1 `Rs256Signer`/`OAuthClient`).
 
 ### Non-Goals and Pitfalls to Avoid
 

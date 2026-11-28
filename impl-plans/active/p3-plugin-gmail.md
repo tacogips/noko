@@ -1,18 +1,18 @@
 # P3 Official Plugin: Gmail Implementation Plan
 
 **Plan ID**: `p3-plugin-gmail`
-**Status**: Planning (Gated by Global D17 & D21 Prerequisite)
+**Status**: Ready (Umbrella — IMPL-03A Owner-Authorized; Delegated to Child Plans `p3a-01a`, `p3a-01b`, `p3a-02`, `p3a-03`, `p3a-04-plugin-gmail`)
 **Design Reference**: `design-docs/specs/design-plugins-google-productivity.md#1-cross-plugin-architectural-contract-d12-d14-d15-d19-d20-d21`, `#2-shared-google-auth-and-plugin-sdk-boundaries`, `#31-gmail-cratespluginsgmail`, `#5-upstream-defect-remediation-ledger-d21`, `#62-per-module-models-and-required-proved-theorems`
 **Created**: 2026-11-28
-**Last Updated**: 2026-11-28
+**Last Updated**: 2026-11-29
 
 ---
 
-## 1. Intent, Context, and Global D17/D21 Gate
+## 1. Intent, Context, and IMPL-03A Owner Authorization
 
-This plan specifies the Rust-native **Gmail** official plugin under `crates/plugins/gmail/`, shipping **1 archive unit (`noko-gmail`)**, **1 declarative `noko-plugin.toml` manifest**, and **5 compile-time tier-isolated standalone/plugin CLI binaries** (`noko-gmail-reader`, `noko-gmail-draft`, `noko-gmail-sender`, `noko-gmail-threads`, `noko-gmail-message-box`), including higher-order read-only workflow actions `collect` (`noko/gmail-collect`) and `digest` (`noko/gmail-digest`) pinned strictly to `noko-gmail-reader`.
+This umbrella plan specifies the Rust-native **Gmail** official plugin under `crates/plugins/gmail/`, shipping **1 archive unit (`noko-gmail`)**, **1 declarative `noko-plugin.toml` manifest**, and **5 compile-time tier-isolated standalone/plugin CLI binaries** (`noko-gmail-reader`, `noko-gmail-draft`, `noko-gmail-sender`, `noko-gmail-threads`, `noko-gmail-message-box`), including higher-order read-only workflow actions `collect` (`noko/gmail-collect`) and `digest` (`noko/gmail-digest`) pinned strictly to `noko-gmail-reader`.
 
-**Global D17 & D21 Production Start Gate**: Per `design-docs/specs/decisions.md` (`D17`, `D21`), **no Rust code or `Cargo.toml` edit in this plan executes during PLAN-WAVE-3**. Implementation starts only after all Wave 3 Lean 4 specifications (`formal/NokoSpec/Plugins/Google/GmailTier.lean`, `formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean`) and Phase 0-2 Foundation/SDK prerequisites (`noko-fsafe`, `noko-flock`, `noko-httpx`, `noko-retry`, `noko-procrun`, `noko-clock`, `noko-redact`, `noko-cliargs`, `noko-tool-kit`, `noko-google-auth`, `noko-oauth`) land.
+**Scoped Owner Authorization (`IMPL-03A`)**: Per `design-docs/specs/architecture.md` §7.1, the project owner's scoped `IMPL-03A` authorization supersedes the earlier pre-implementation D17/D21 gate note. Execution is delegated to focused child plan `impl-plans/active/p3a-04-plugin-gmail.md` (after `p3a-01a`, `p3a-01b`, `p3a-02`, and `p3a-03`). Per accepted `design-plugins-google-productivity.md` §2.1, shared Layer 1 auth uses live `noko-google-auth` (`FsafePrivateStorage`, `StoredTokenProvider`, `HttpxAuthTransport`, `AuthMiddleware`, `OAuthClient`) and `noko-oauth` (`LoopbackListener`, `BrowserOpener` / `PlatformBrowserOpener<TokioProcessSpawner>`), superseding earlier references to `FileCredentialStore`/`OAuthCredentialVault`.
 
 ### Scope and Architectural Boundaries (`D12`, `D14`, `D19`, `D20`, `D21`)
 
@@ -26,7 +26,7 @@ This plan specifies the Rust-native **Gmail** official plugin under `crates/plug
 
 ### Non-Goals and Pitfalls to Avoid
 
-- NEVER depend on `crates/core/*`, `crates/services/*`, `crates/app/*`, `crates/desktop/*`, or any sibling `crates/plugins/*` crate (shared `FileCredentialStore`/`OAuthCredentialVault`/`OAuthClient` live in Layer 1 `noko-google-auth`).
+- NEVER depend on `crates/core/*`, `crates/services/*`, `crates/app/*`, `crates/desktop/*`, or any sibling `crates/plugins/*` crate (shared `FsafePrivateStorage`/`StoredTokenProvider`/`OAuthClient` live in Layer 1 `noko-google-auth` and `LoopbackListener`/`BrowserOpener`/`PlatformBrowserOpener<TokioProcessSpawner>` live in `noko-oauth`).
 - NEVER rely on Cargo feature flags inside a single shared library for tier isolation — enforce structural crate separation so `noko-gmail-reader` has zero transitive dependency on `outbound`, `draft`, `send`, `mailbox`, or `ingest`.
 - NEVER run `noko-google-auth` bootstrap before credential-free commands or local GraphQL preflight (`D21-04`).
 - NEVER share HTTP/2 or keep-alive pools on mutation requests — use a dedicated HTTP/1-only non-pooled (`pool_max_idle_per_host(0)`), `RefuseRedirects`, non-rewindable-body transport (`D21-01`).
