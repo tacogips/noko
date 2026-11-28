@@ -49,12 +49,16 @@ impl Target {
 }
 #[derive(Debug, Clone, Deserialize)]
 pub struct TierRule {
+    #[serde(default)]
+    pub name: String,
     pub executable: String,
     #[serde(default)]
     pub workflow_ids: Vec<String>,
 }
 #[derive(Debug, Clone, Deserialize)]
 pub struct PluginManifestRef {
+    #[serde(default)]
+    pub description: Option<String>,
     pub id: String,
     #[serde(default)]
     pub actions: Vec<TierRule>,

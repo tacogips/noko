@@ -10,6 +10,9 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+base64 = { workspace = true }
+ring = { workspace = true }
+zeroize = { workspace = true }
 noko-clock = { path = "../../foundation/noko-clock" }
 noko-flock = { path = "../../foundation/noko-flock" }
 noko-fsafe = { path = "../../foundation/noko-fsafe" }

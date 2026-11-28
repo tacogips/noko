@@ -1,0 +1,34 @@
+[package]
+name = "noko-google-docs-writer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+noko-buildinfo = { path = "../../crates/foundation/noko-buildinfo" }
+noko-cliargs = { path = "../../crates/foundation/noko-cliargs" }
+noko-clock = { path = "../../crates/foundation/noko-clock" }
+noko-flock = { path = "../../crates/foundation/noko-flock" }
+noko-fsafe = { path = "../../crates/foundation/noko-fsafe" }
+noko-httpx = { path = "../../crates/foundation/noko-httpx" }
+noko-redact = { path = "../../crates/foundation/noko-redact" }
+noko-retry = { path = "../../crates/foundation/noko-retry" }
+noko-tool-kit = { path = "../../crates/sdk/noko-tool-kit" }
+noko-oauth = { path = "../../crates/sdk/noko-oauth" }
+noko-google-auth = { path = "../../crates/sdk/noko-google-auth" }
+anyhow = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-util = { workspace = true }
+noko-plugin-gdocs-core = { path = "../../crates/plugins/google-documents/core" }
+noko-plugin-gdocs-write = { path = "../../crates/plugins/google-documents/write" }
+noko-plugin-gdocs-cli = { path = "../../crates/plugins/google-documents/cli" }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock = { workspace = true }

@@ -1,16 +1,16 @@
 # P3 Official Plugins: Google Analytics, Google Documents, and Google Calendar Implementation Plan
 
 **Plan ID**: `p3-plugin-ganalytics-gdocs-gcal`
-**Status**: Planning (Gated by Global D17 & D21 Prerequisite)
+**Status**: Ready (Umbrella — IMPL-03A Owner-Authorized; Delegated to Child Plans `p3a-05-plugin-google-analytics`, `p3a-06-plugin-google-documents`, `p3a-07-plugin-google-calendar`)
 **Design Reference**: `design-docs/specs/design-plugins-google-productivity.md#32-google-analytics-cratespluginsgoogle-analytics`, `#33-google-documents-docs-sheets-and-drive-cratespluginsgoogle-documents`, `#34-google-calendar-cratespluginsgoogle-calendar`, `#5-upstream-defect-remediation-ledger-d21`, `#62-per-module-models-and-required-proved-theorems`
 **Created**: 2026-11-28
-**Last Updated**: 2026-11-28
+**Last Updated**: 2026-11-29
 
 ---
 
-## 1. Intent, Context, and Global D17/D21 Gate
+## 1. Intent, Context, and IMPL-03A Owner Authorization
 
-This plan specifies three official Google plugins sharing Layer 1 `noko-google-auth` and governed by `DocsCalendarMutate.lean` and `GoogleOAuthScope.lean`:
+This umbrella plan specifies three official Google plugins sharing Layer 1 `noko-google-auth` and governed by `DocsCalendarMutate.lean` and `GoogleOAuthScope.lean`:
 
 1. **Google Analytics** (`crates/plugins/google-analytics/`, unit `noko-google-analytics`, **3 binaries**: `noko-google-analytics-{reader,writer,admin}`)
 2. **Google Documents — Docs, Sheets, Drive** (`crates/plugins/google-documents/`, unit `noko-google-documents`, **6 disjoint binaries**: `noko-google-{docs,sheet,drive}-{reader,writer}`)
@@ -18,7 +18,7 @@ This plan specifies three official Google plugins sharing Layer 1 `noko-google-a
 
 **Total**: 3 workspace plugin packages, 3 `noko-plugin.toml` manifests, 3 archive units, and **11 standalone/plugin binaries**.
 
-**Global D17 & D21 Production Start Gate**: Per `design-docs/specs/decisions.md` (`D17`, `D21`), **no Rust code or `Cargo.toml` edit in this plan executes during PLAN-WAVE-3**. Implementation starts only after all Wave 3 Lean 4 specifications (`DocsCalendarMutate.lean`, `GoogleOAuthScope.lean`) and Phase 0-2 Foundation/SDK crates land.
+**Scoped Owner Authorization (`IMPL-03A`)**: Per `design-docs/specs/architecture.md` §7.1, the project owner's scoped `IMPL-03A` authorization supersedes the earlier pre-implementation D17/D21 gate note. Execution is delegated to focused 1-plugin child plans `p3a-05-plugin-google-analytics.md`, `p3a-06-plugin-google-documents.md`, and `p3a-07-plugin-google-calendar.md` (after `p3a-01a`, `p3a-01b`, and `p3a-02`).
 
 ### Non-Goals and Pitfalls to Avoid
 

@@ -1,0 +1,36 @@
+id = "google-service"
+name = "Google Service"
+version = "0.1.0"
+min_noko_version = "0.1.0"
+description = "Google Service integration"
+platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+
+[[actions]]
+name = "read"
+executable = "noko-google-service-reader"
+workflow_ids = ["noko/google-service-read", "riela/google-service-gateway-read"]
+host_scopes = []
+
+[[actions]]
+name = "write"
+executable = "noko-google-service-writer"
+workflow_ids = ["noko/google-service-write", "riela/google-service-gateway-write"]
+host_scopes = []
+
+[[actions]]
+name = "delete"
+executable = "noko-google-service-deleter"
+workflow_ids = ["noko/google-service-delete"]
+host_scopes = []
+
+[[actions]]
+name = "admin"
+executable = "noko-google-service-admin"
+workflow_ids = ["noko/google-service-admin"]
+host_scopes = []
+
+[[actions]]
+name = "auth"
+executable = "noko-google-service-auth"
+workflow_ids = ["noko/google-service-auth"]
+host_scopes = []

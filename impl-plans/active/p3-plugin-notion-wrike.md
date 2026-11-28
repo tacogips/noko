@@ -1,23 +1,23 @@
 # P3 Official Plugins: Notion and Wrike Implementation Plan
 
 **Plan ID**: `p3-plugin-notion-wrike`
-**Status**: Planning (Gated by Global D17 & D21 Prerequisite)
+**Status**: Ready (Umbrella — IMPL-03A Owner-Authorized; Delegated to Child Plans `p3a-12-plugin-notion`, `p3a-13-plugin-wrike`)
 **Design Reference**: `design-docs/specs/design-plugins-google-productivity.md#41-notion-cratespluginsnotion`, `#42-wrike-cratespluginswrike`, `#5-upstream-defect-remediation-ledger-d21`, `#62-per-module-models-and-required-proved-theorems`
 **Created**: 2026-11-28
-**Last Updated**: 2026-11-28
+**Last Updated**: 2026-11-29
 
 ---
 
-## 1. Intent, Context, and Global D17/D21 Gate
+## 1. Intent, Context, and IMPL-03A Owner Authorization
 
-This plan specifies two cross-platform Productivity official plugins governed by `NotionTier.lean` and `WrikeTier.lean`:
+This umbrella plan specifies two cross-platform Productivity official plugins governed by `NotionTier.lean` and `WrikeTier.lean`:
 
 1. **Notion** (`crates/plugins/notion/`, unit `noko-notion`, **2 binaries**: `noko-notion-{reader,writer}`, including version-1 `publishPage` & `uploadLocalFile` interception, `publish-blocks`, and hardened loopback `serve`)
 2. **Wrike** (`crates/plugins/wrike/`, unit `noko-wrike`, **3 binaries**: `noko-wrike-{reader,writer,admin}`, including specialist tracker outbox & 10-page read-only reconciliation compatibility)
 
 **Total**: 2 workspace plugin packages, 2 `noko-plugin.toml` manifests, 2 archive units, and **5 standalone/plugin binaries**.
 
-**Global D17 & D21 Production Start Gate**: Per `design-docs/specs/decisions.md` (`D17`, `D21`), **no Rust code or `Cargo.toml` edit in this plan executes during PLAN-WAVE-3**. Implementation starts only after all Wave 3 Lean 4 specifications (`NotionTier.lean`, `WrikeTier.lean`) and Phase 0-2 Foundation/SDK crates land.
+**Scoped Owner Authorization (`IMPL-03A`)**: Per `design-docs/specs/architecture.md` §7.1, the project owner's scoped `IMPL-03A` authorization supersedes the earlier pre-implementation D17/D21 gate note. Execution is delegated to focused 1-plugin child plans `p3a-12-plugin-notion.md` and `p3a-13-plugin-wrike.md` (after `p3a-01a`, `p3a-01b`, and `p3a-02`).
 
 ### Non-Goals and Pitfalls to Avoid
 

@@ -561,3 +561,167 @@ fn unused_forbidden_environment_imports_are_rejected() {
         RuleId::EnvIsolation
     ));
 }
+
+#[test]
+fn plugin_tiers_and_manifest_forbids() {
+    use std::collections::BTreeMap;
+    let graph = WorkspaceGraph::new(vec![
+        package(
+            "noko-gmail-reader",
+            "bins/noko-gmail-reader",
+            &["noko-google-auth"],
+        ),
+        package("noko-google-auth", "crates/sdk/noko-google-auth", &[]),
+        package(
+            "noko-google-document-ocr-reader",
+            "bins/noko-google-document-ocr-reader",
+            &["noko-plugin-gocr-auth"],
+        ),
+        package(
+            "noko-plugin-gocr-auth",
+            "crates/plugins/google-document-ocr/auth",
+            &[],
+        ),
+        package(
+            "noko-plugin-gocr-write",
+            "crates/plugins/google-document-ocr/write",
+            &[],
+        ),
+        package(
+            "noko-plugin-gocr-delete",
+            "crates/plugins/google-document-ocr/delete",
+            &[],
+        ),
+        package(
+            "noko-google-docs-writer",
+            "bins/noko-google-docs-writer",
+            &["noko-plugin-gdocs-read"],
+        ),
+        package(
+            "noko-plugin-gdocs-read",
+            "crates/plugins/google-documents/read",
+            &[],
+        ),
+        package(
+            "noko-google-service-auth",
+            "bins/noko-google-service-auth",
+            &["noko-plugin-gservice-read"],
+        ),
+        package(
+            "noko-plugin-gservice-read",
+            "crates/plugins/google-service/read",
+            &[],
+        ),
+    ]);
+    assert!(!has(&rules::check_graph(&graph), RuleId::TierIsolation));
+    let mut modified = graph.clone();
+    let reader = modified
+        .packages
+        .iter_mut()
+        .find(|p| p.name == "noko-google-document-ocr-reader")
+        .unwrap();
+    reader.dependencies.extend([
+        "noko-plugin-gocr-write".into(),
+        "noko-plugin-gocr-delete".into(),
+    ]);
+    let forbids = BTreeMap::from([
+        (
+            "noko-google-docs-writer".into(),
+            vec!["noko-plugin-gdocs-read".into()],
+        ),
+        (
+            "noko-google-service-auth".into(),
+            vec!["noko-plugin-gservice-read".into()],
+        ),
+        (
+            "noko-google-document-ocr-reader".into(),
+            vec!["noko-plugin-gocr-write".into()],
+        ),
+    ]);
+    let violations = rules::check_graph_with_forbids(&modified, &forbids);
+    let tier: Vec<_> = violations
+        .iter()
+        .filter(|v| v.rule == RuleId::TierIsolation)
+        .collect();
+    assert_eq!(tier.len(), 4, "{tier:?}");
+    for name in [
+        "noko-plugin-gocr-write",
+        "noko-plugin-gocr-delete",
+        "noko-plugin-gdocs-read",
+        "noko-plugin-gservice-read",
+    ] {
+        assert_eq!(tier.iter().filter(|v| v.message.contains(name)).count(), 1);
+    }
+}
+
+#[test]
+fn tier_forbids_load_and_transitive_cycles() {
+    let temp = tempfile::tempdir().unwrap();
+    assert!(rules::load_tier_forbids(temp.path()).unwrap().is_empty());
+    write(
+        temp.path(),
+        "packaging/homebrew/units.toml",
+        "[[units]]\ntier_forbids = { binary = ['blocked'] }\n[[units]]\ntier_forbids = { binary = ['also-blocked'] }\n",
+    );
+    let forbids = rules::load_tier_forbids(temp.path()).unwrap();
+    assert_eq!(forbids["binary"], ["blocked", "also-blocked"]);
+    let graph = WorkspaceGraph::new(vec![
+        package("binary", "bins/binary", &["middle"]),
+        package("middle", "crates/plugins/example/core", &["blocked"]),
+        package("blocked", "crates/plugins/example/read", &["middle"]),
+    ]);
+    let violations = rules::check_graph_with_forbids(&graph, &forbids);
+    assert_eq!(
+        violations
+            .iter()
+            .filter(|v| v.rule == RuleId::TierIsolation)
+            .count(),
+        1
+    );
+    write(
+        temp.path(),
+        "packaging/homebrew/units.toml",
+        "[[units]]\ntier_forbids = { binary = 'invalid' }\n",
+    );
+    assert!(rules::load_tier_forbids(temp.path()).is_err());
+}
+
+#[test]
+fn sibling_plugin_isolation() {
+    let graph = WorkspaceGraph::new(vec![
+        package("gmail-core", "crates/plugins/gmail/core", &["service-core"]),
+        package("gmail-read", "crates/plugins/gmail/read", &["gmail-core"]),
+        package("service-core", "crates/plugins/google-service/core", &[]),
+    ]);
+    let violations = rules::check_graph(&graph);
+    let coupling: Vec<_> = violations
+        .iter()
+        .filter(|v| v.rule == RuleId::PluginCoupling)
+        .collect();
+    assert_eq!(coupling.len(), 1);
+    assert!(
+        coupling[0].message.contains("gmail-core") && coupling[0].message.contains("service-core")
+    );
+}
+
+#[test]
+fn plugin_manifest_description_wording() {
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        temp.path(),
+        "crates/plugins/gmail/noko-plugin.toml",
+        "description = 'Gmail gateway'\n",
+    );
+    let violations = scan::check_files(temp.path(), &ArchConfig::default()).unwrap();
+    assert!(violations.iter().any(|v| v.rule == RuleId::GatewayBan
+        && v.path == Path::new("crates/plugins/gmail/noko-plugin.toml")));
+    write(
+        temp.path(),
+        "crates/plugins/gmail/noko-plugin.toml",
+        "description = 'Gmail client'\ninternal = 'gateway'\n",
+    );
+    assert!(!has(
+        &scan::check_files(temp.path(), &ArchConfig::default()).unwrap(),
+        RuleId::GatewayBan
+    ));
+}

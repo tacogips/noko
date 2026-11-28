@@ -1,0 +1,96 @@
+//! Google Ads single-shot transport for mutations.
+use bytes::Bytes;
+use noko_google_auth::SecretString;
+use std::{future::Future, pin::Pin};
+use tokio_util::sync::CancellationToken;
+
+/// Transport failure without credential or response-body details.
+#[derive(Debug, thiserror::Error)]
+pub enum AdsError {
+    #[error("invalid Google Ads request")]
+    InvalidRequest,
+    #[error("Google Ads request failed")]
+    Transport,
+    #[error("Google Ads returned HTTP {0}")]
+    Status(u16),
+    #[error("invalid Google Ads response")]
+    InvalidResponse,
+}
+
+/// An injectable, single-attempt Google Ads request sender.
+pub trait AdsTransport: Send + Sync {
+    fn post<'a>(
+        &'a self,
+        customer: &'a str,
+        method: &'a str,
+        body: serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, AdsError>> + Send + 'a>>;
+}
+
+/// Google Ads HTTP transport with fixed provider origin and credentials.
+pub struct AdsHttpTransport {
+    client: noko_httpx::HttpxClient,
+    access_token: SecretString,
+    developer_token: SecretString,
+    cancel: CancellationToken,
+}
+impl AdsHttpTransport {
+    #[must_use]
+    pub fn new(
+        access_token: SecretString,
+        developer_token: SecretString,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            client: crate::http::single_shot_client(),
+            access_token,
+            developer_token,
+            cancel,
+        }
+    }
+}
+impl AdsTransport for AdsHttpTransport {
+    fn post<'a>(
+        &'a self,
+        customer: &'a str,
+        method: &'a str,
+        body: serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, AdsError>> + Send + 'a>> {
+        Box::pin(async move {
+            if customer.is_empty()
+                || !customer.bytes().all(|b| b.is_ascii_digit())
+                || method.is_empty()
+                || !method
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b':')
+                || self.access_token.is_empty()
+                || self.developer_token.is_empty()
+            {
+                return Err(AdsError::InvalidRequest);
+            }
+            let separator = if method.starts_with(':') { "" } else { "/" };
+            let url = format!(
+                "https://googleads.googleapis.com/v25/customers/{customer}{separator}{method}"
+            );
+            let payload = serde_json::to_vec(&body).map_err(|_| AdsError::InvalidRequest)?;
+            let request = http::Request::post(url)
+                .header(
+                    http::header::AUTHORIZATION,
+                    format!("Bearer {}", self.access_token.expose_secret()),
+                )
+                .header("developer-token", self.developer_token.expose_secret())
+                .header("login-customer-id", customer)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Bytes::from(payload))
+                .map_err(|_| AdsError::InvalidRequest)?;
+            let response =
+                crate::http::execute(&self.client, request, &self.cancel, 8 * 1024 * 1024)
+                    .await
+                    .map_err(|_| AdsError::Transport)?;
+            if !response.status.is_success() {
+                return Err(AdsError::Status(response.status.as_u16()));
+            }
+            serde_json::from_slice(&response.body).map_err(|_| AdsError::InvalidResponse)
+        })
+    }
+}

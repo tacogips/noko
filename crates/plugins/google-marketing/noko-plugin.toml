@@ -1,0 +1,30 @@
+id = "google-marketing"
+name = "Google Marketing"
+version = "0.1.0"
+min_noko_version = "0.1.0"
+description = "Google Marketing integration"
+platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+
+[[actions]]
+name = "read"
+executable = "noko-google-marketing-reader"
+workflow_ids = ["noko/google-marketing-read"]
+host_scopes = []
+
+[[actions]]
+name = "write"
+executable = "noko-google-marketing-writer"
+workflow_ids = ["noko/google-marketing-write"]
+host_scopes = []
+
+[[actions]]
+name = "delete"
+executable = "noko-google-marketing-deleter"
+workflow_ids = ["noko/google-marketing-delete"]
+host_scopes = []
+
+[[actions]]
+name = "admin"
+executable = "noko-google-marketing-admin"
+workflow_ids = ["noko/google-marketing-admin"]
+host_scopes = []

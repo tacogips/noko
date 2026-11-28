@@ -1,0 +1,24 @@
+id = "notion"
+name = "Notion"
+version = "0.1.0"
+min_noko_version = "0.1.0"
+description = "Notion integration"
+platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+
+[[actions]]
+name = "read"
+executable = "noko-notion-reader"
+workflow_ids = ["noko/notion-read", "riela/notion-gateway-read"]
+host_scopes = []
+
+[[actions]]
+name = "write"
+executable = "noko-notion-writer"
+workflow_ids = ["noko/notion-write", "riela/notion-gateway-write"]
+host_scopes = []
+
+[[actions]]
+name = "publish-blocks"
+executable = "noko-notion-writer"
+workflow_ids = ["noko/notion-publish-blocks"]
+host_scopes = []

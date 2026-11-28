@@ -3,7 +3,10 @@ use noko_release_units::{
     manifest::{Manifest, Target, load_manifest},
     render::{render_cask, render_formula},
     triage::{FORBIDDEN_OVERRIDE_ENV_VARS, TriageRow, evaluate_audit, parse_triage_table},
-    validate::{validate_manifest, validate_workspace_catalog},
+    validate::{
+        validate_manifest, validate_present_workspace_catalog, validate_w3_amend_01_bindings,
+        validate_workspace_catalog,
+    },
 };
 use std::{collections::BTreeMap, path::Path};
 fn manifest() -> Manifest {
@@ -23,6 +26,21 @@ fn row() -> TriageRow {
 fn live_and_mutated_catalog() {
     let m = manifest();
     assert!(validate_manifest(&m).is_ok(), "{:?}", validate_manifest(&m));
+    assert_eq!(
+        (
+            m.units.len(),
+            m.units.iter().map(|u| u.binaries.len()).sum::<usize>(),
+            m.units.iter().map(|u| u.formulas.len()).sum::<usize>()
+        ),
+        (24, 59, 58)
+    );
+    assert_eq!(
+        m.units
+            .iter()
+            .filter(|u| u.kind == noko_release_units::manifest::UnitKind::Cask)
+            .count(),
+        1
+    );
     let mut bad = m.clone();
     bad.units[0].description = "gateway".into();
     assert!(validate_manifest(&bad).is_err());
@@ -106,6 +124,10 @@ fn homebrew_rendering() {
     .map(|t| (t, "a".repeat(64)))
     .collect();
     for name in [
+        "noko-google-document-ocr-reader",
+        "noko-google-document-ocr",
+        "noko-youtube-reader",
+        "noko-youtube",
         "noko-gmail-reader",
         "noko-x-reader",
         "noko-webhooky",
@@ -200,4 +222,90 @@ fn audit_triage() {
     let rows = parse_triage_table(&source).unwrap();
     assert!(rows.is_empty());
     assert!(evaluate_audit(empty, &rows, today, &[], true).is_ok());
+}
+
+#[test]
+fn incremental_catalog_and_tier_bindings() {
+    let m = manifest();
+    let tmp = tempfile::tempdir().unwrap();
+    let bins = tmp.path().join("bins");
+    let plugins = tmp.path().join("plugins");
+    assert!(validate_present_workspace_catalog(&m, &bins, &plugins).is_ok());
+    std::fs::create_dir_all(&bins).unwrap();
+    std::fs::create_dir_all(&plugins).unwrap();
+    assert!(validate_present_workspace_catalog(&m, &bins, &plugins).is_ok());
+    for name in [
+        "noko-google-document-ocr-reader",
+        "noko-google-document-ocr-writer",
+        "noko-google-document-ocr-deleter",
+        "noko-google-document-ocr",
+        "noko-youtube-reader",
+        "noko-youtube",
+    ] {
+        std::fs::create_dir_all(bins.join(name)).unwrap();
+    }
+    let ocr = "id='ocr'\n[[actions]]\nname='read'\nexecutable='noko-google-document-ocr-reader'\nworkflow_ids=['noko/google-document-ocr-read']\n[[actions]]\nname='write'\nexecutable='noko-google-document-ocr-writer'\nworkflow_ids=['noko/google-document-ocr-write']\n[[actions]]\nname='delete'\nexecutable='noko-google-document-ocr-deleter'\nworkflow_ids=['noko/google-document-ocr-delete']\n";
+    let youtube = "id='youtube'\n[[actions]]\nname='read'\nexecutable='noko-youtube-reader'\nworkflow_ids=['noko/youtube-read','riela/youtube-gateway-read']\n[[actions]]\nname='collect'\nexecutable='noko-youtube-reader'\nworkflow_ids=['noko/youtube-collect','riela/youtube-collect']\n[[actions]]\nname='write'\nexecutable='noko-youtube'\nworkflow_ids=['noko/youtube-write']\n";
+    for (dir, text) in [("google-document-ocr", ocr), ("youtube", youtube)] {
+        std::fs::create_dir_all(plugins.join(dir)).unwrap();
+        std::fs::write(plugins.join(dir).join("noko-plugin.toml"), text).unwrap();
+    }
+    assert!(
+        validate_present_workspace_catalog(&m, &bins, &plugins).is_ok(),
+        "{:?}",
+        validate_present_workspace_catalog(&m, &bins, &plugins)
+    );
+    for (dir, original, variants) in [
+        (
+            "google-document-ocr",
+            ocr,
+            vec![
+                ocr.replace(
+                    "noko-google-document-ocr-reader'",
+                    "noko-google-document-ocr'",
+                ),
+                ocr.replace(
+                    "noko-google-document-ocr-writer'",
+                    "noko-google-document-ocr'",
+                ),
+                ocr.replace(
+                    "noko-google-document-ocr-deleter'",
+                    "noko-google-document-ocr'",
+                ),
+                ocr.replace("name='read'", "name='fetch'"),
+                ocr.replace("name='read'\n", ""),
+            ],
+        ),
+        (
+            "youtube",
+            youtube,
+            vec![
+                youtube.replacen("noko-youtube-reader'", "noko-youtube'", 1),
+                youtube.replace(
+                    "name='collect'\nexecutable='noko-youtube-reader'",
+                    "name='collect'\nexecutable='noko-youtube'",
+                ),
+                youtube.replace("name='collect'", "name='fetch'"),
+                youtube.replace("name='read'\n", ""),
+            ],
+        ),
+    ] {
+        let path = plugins.join(dir).join("noko-plugin.toml");
+        for bad in variants {
+            std::fs::write(&path, bad).unwrap();
+            assert!(validate_w3_amend_01_bindings(&plugins).is_err());
+            assert!(validate_present_workspace_catalog(&m, &bins, &plugins).is_err());
+        }
+        std::fs::write(path, original).unwrap();
+    }
+    std::fs::create_dir_all(bins.join("unknown")).unwrap();
+    assert!(validate_present_workspace_catalog(&m, &bins, &plugins).is_err());
+    assert!(
+        validate_present_workspace_catalog(
+            &m,
+            Path::new("../../../bins"),
+            Path::new("../../../crates/plugins")
+        )
+        .is_ok()
+    );
 }

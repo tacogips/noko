@@ -1,29 +1,29 @@
 # P3 Official Plugins: Google Marketing and Google Service Implementation Plan
 
 **Plan ID**: `p3-plugin-gmarketing-gservice`
-**Status**: Planning (Gated by Global D17 & D21 Prerequisite)
+**Status**: Ready (Umbrella — IMPL-03A Owner-Authorized; Delegated to Child Plans `p3a-08-plugin-google-marketing`, `p3a-09-plugin-google-service`)
 **Design Reference**: `design-docs/specs/design-plugins-google-productivity.md#2-shared-google-auth-and-plugin-sdk-boundaries`, `#35-google-marketing-cratespluginsgoogle-marketing`, `#36-google-service-cratespluginsgoogle-service`, `#5-upstream-defect-remediation-ledger-d21`, `#62-per-module-models-and-required-proved-theorems`
 **Created**: 2026-11-28
-**Last Updated**: 2026-11-28
+**Last Updated**: 2026-11-29
 
 ---
 
-## 1. Intent, Context, and Global D17/D21 Gate
+## 1. Intent, Context, and IMPL-03A Owner Authorization
 
-This plan specifies two official Google plugins governed by `MarketingServicePolicy.lean` and `GoogleOAuthScope.lean`:
+This umbrella plan specifies two official Google plugins governed by `MarketingServicePolicy.lean` and `GoogleOAuthScope.lean`:
 
 1. **Google Marketing** (`crates/plugins/google-marketing/`, unit `noko-google-marketing`, **4 strictly disjoint binaries**: `noko-google-marketing-{reader,writer,deleter,admin}`)
 2. **Google Service** (`crates/plugins/google-service/`, unit `noko-google-service`, **5 tier-isolated binaries**: `noko-google-service-{reader,writer,deleter,admin,auth}`)
 
 **Total**: 2 workspace plugin packages, 2 `noko-plugin.toml` manifests, 2 archive units, and **9 standalone/plugin binaries**.
 
-**Global D17 & D21 Production Start Gate**: Per `design-docs/specs/decisions.md` (`D17`, `D21`), **no Rust code or `Cargo.toml` edit in this plan executes during PLAN-WAVE-3**. Implementation starts only after all Wave 3 Lean 4 specifications (`MarketingServicePolicy.lean`, `GoogleOAuthScope.lean`) and Phase 0-2 Foundation/SDK crates (including Layer 1 `noko-google-auth`'s in-process `Rs256Signer`, `FileCredentialStore`, `OAuthCredentialVault`, and `OAuthClient`) land.
+**Scoped Owner Authorization (`IMPL-03A`)**: Per `design-docs/specs/architecture.md` §7.1, the project owner's scoped `IMPL-03A` authorization supersedes the earlier pre-implementation D17/D21 gate note. Execution is delegated to focused 1-plugin child plans `p3a-08-plugin-google-marketing.md` and `p3a-09-plugin-google-service.md` (with `p3a-03-google-auth-extensions.md` delivering Layer 1 `Rs256Signer` on workspace-pinned `ring` + `base64` + `zeroize` and pre-truncation structured `OAuthClient` per accepted design §2.1, superseding earlier references to `FileCredentialStore`, `OAuthCredentialVault`, and `rsa`/`pkcs8`/`sha2`).
 
 ### Non-Goals and Pitfalls to Avoid
 
 - NEVER link sibling tier crates across `noko-google-marketing-{reader,writer,deleter,admin}` (all 4 are mutually disjoint) or across `noko-google-service-{auth,reader,writer,deleter,admin}` (`admin` links `read` + `admin` only, forbidding `write` and `remove`).
 - NEVER build the deprecated `google-marketing` reader alias (`D14`, `D15`, `D21-07`).
-- NEVER spawn `/usr/bin/openssl` or write temporary private-key files for service-account JWT signing — use `noko-google-auth::Rs256Signer` (`rsa` + `pkcs8` + `sha2` + `zeroize`, `D21-08`).
+- NEVER spawn `/usr/bin/openssl` or write temporary private-key files for service-account JWT signing — use `noko-google-auth::Rs256Signer` (workspace-pinned `ring` + `base64` + `zeroize`, `D21-08`).
 - NEVER invoke macOS Keychain (`KEYCHAIN`) in Google Service (`D15`, `D19`, `D21-02`); `persistenceBackend` reports `"FILE"` or `"CUSTOM"` on both macOS and Linux.
 - NEVER consume the Billing Admin `consumed-<planId>` replay marker on a failed validation/signature/expiry/fingerprint check, and NEVER issue `PUT /v1/<project>/billingInfo` before exclusively creating the `consumed-<planId>` marker (`noko-fsafe` `0700`/`0600`).
 - NEVER repeat an earlier completed step during multi-step `manager-links link apply` if step 2 or 3 fails, and NEVER retry mutations across either plugin (empty retry-safe set, `RefuseRedirects`).
@@ -49,7 +49,7 @@ This plan specifies two official Google plugins governed by `MarketingServicePol
 ### Task 2: Google Service (`crates/plugins/google-service/`)
 
 - **Crates** (`unsafe_code = "forbid"`):
-  - `noko-plugin-gservice-core`: 14 error codes & exits (`0..=6`), recursive token/key redactor, strict lossless JSON value codec (rejecting duplicate keys, invalid numbers, lone surrogates, nesting `> 4096`), 31 resource/input validators (Service Usage, IAM, Projects, API Keys, Billing, Quotas including `>= -1`, 17 OAuth scope aliases, 5 service aliases), shared call plumbing (`RefuseRedirects`, empty retry-safe set, multi-token `Scrubber`, read-only GET operation poller with injected `Clock` checking deadline before AND after every `sleep = min(interval, remaining)` per `D21-08`), service-account & external credential loaders reusing Layer 1 `noko-google-auth` (`Rs256Signer`, `FileCredentialStore`, `OAuthCredentialVault`, and `OAuthClient` with `invalid_grant` + `invalid_rapt` -> `AUTH_REQUIRED` `{ oauthError, oauthErrorSubtype, reauthenticationRequired: true, automaticRetry: false }` per `D21-08`).
+  - `noko-plugin-gservice-core`: 14 error codes & exits (`0..=6`), recursive token/key redactor, strict lossless JSON value codec (rejecting duplicate keys, invalid numbers, lone surrogates, nesting `> 4096`), 31 resource/input validators (Service Usage, IAM, Projects, API Keys, Billing, Quotas including `>= -1`, 17 OAuth scope aliases, 5 service aliases), shared call plumbing (`RefuseRedirects`, empty retry-safe set, multi-token `Scrubber`, read-only GET operation poller with injected `Clock` checking deadline before AND after every `sleep = min(interval, remaining)` per `D21-08`), service-account & external credential loaders reusing Layer 1 `noko-google-auth` (`FsafePrivateStorage`, `StoredTokenProvider`, `Rs256Signer` on `ring` + `base64` + `zeroize`, and pre-truncation structured `OAuthClient` mapping `invalid_grant` + `invalid_rapt` -> `AUTH_REQUIRED` `{ oauthError, oauthErrorSubtype, reauthenticationRequired: true, automaticRetry: false }` per `D21-08`) and `noko-oauth` (`LoopbackListener`, `BrowserOpener` / `PlatformBrowserOpener<TokioProcessSpawner>`).
   - `noko-plugin-gservice-read` (`core` only): `services list|get`, `operations get`, `iam permissions test` (canonical `/v3/<project>:testIamPermissions`, fixing stray slash per `D21-08`), `api-keys list|get` (with fixed `429`/`RESOURCE_EXHAUSTED` -> `RATE_LIMITED` and `5xx` -> `PROVIDER_ERROR` mapping per `D21-08`), `billing accounts list|get`, `billing projects get`, `quotas limits|usage|overrides list`.
   - `noko-plugin-gservice-write` (`core` only; forbids `remove`/`admin`): `projects create` (rejecting `--billing-account` and directing operators to `noko-google-service-admin`), `services enable|disable|batch-enable`, `api-keys create|restrict|get-key-string`, `quotas overrides create|update`.
   - `noko-plugin-gservice-remove` (`core` only; forbids `write`/`admin`): `projects delete|undelete`, `api-keys delete|undelete`, `quotas overrides delete`.
