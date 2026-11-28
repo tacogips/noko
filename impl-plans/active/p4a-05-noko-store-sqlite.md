@@ -1,7 +1,7 @@
 # IMPL-04A-CONT Wave 2: noko-store-sqlite Implementation Plan
 
 **Plan ID**: `p4a-05-noko-store-sqlite`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p4-session-store.md` (Tasks S3, S4, SQLite S5)
 **Depends On**: `p4a-04-noko-session` (consumes frozen `crates/core/noko-workflow` and `crates/core/noko-memory` at HEAD `048f8cf`, plus Wave 1 `crates/core/noko-session`)
 **Design Reference**: `design-docs/specs/design-workflow-runner.md` (§2 Rule 5, §4.1, §5.2); `design-docs/specs/architecture.md` (§3.5, §7.1); `design-docs/specs/decisions.md` (`D12`, `D15`, `D19`, `D20`, `D21`); `formal/NokoSpec/Core/SessionStore.lean`
@@ -154,3 +154,8 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (IMPL-04A-CONT Step 4 Plan Alignment)
 - Aligned plan as `IMPL-04A-CONT` Wave 2 (`dependsOn: ["p4a-04-noko-session"]`) consuming frozen `noko-workflow` and `noko-memory` at HEAD `048f8cf`.
 - Applied `IMPL-04A-CONT-DES-01` and Step 3 `IMPL-04A-CONT-DREV-02`: replaced nonexistent `noko_memory::HistoryEngine` dependency with SQLite-local stored-head definition history reusing `noko_memory::digest::{canonical_json, sha256_hex}` over caller `Tx<'_>`, binding verified link/cycle integrity, pinned abandoned redo version retention, caller-transaction rollback safety, and all three mandatory regression traces.
+
+### Session: 2026-11-29 (IMPL-04A-CONT Step 6 Partial Implementation)
+- Added policy, admission, persistence, journal, auxiliary, and stored-head history modules and focused tests. Completion criteria remain open pending full contract verification.
+- Populated generation 9–12 databases fail closed: the assigned artifacts do not specify their historical layouts or data-preserving migration steps. Obtain authoritative layouts and migration rules before enabling those migrations.
+- Authority attestation integration, read-only admission, prepared-schema cache, lock-directory fallback, and the full WAL, fault-injection, and interleaving matrix remain incomplete. Formal review and commit remain downstream.

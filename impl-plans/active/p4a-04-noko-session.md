@@ -1,7 +1,7 @@
 # IMPL-04A-CONT Wave 1: noko-session (Pure, SQLite-Free) Implementation Plan
 
 **Plan ID**: `p4a-04-noko-session`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p4-session-store.md` (Tasks S1, S2, pure S5)
 **Depends On**: None within `IMPL-04A-CONT` (consumes frozen `crates/core/noko-workflow` at HEAD `048f8cf`)
 **Design Reference**: `design-docs/specs/design-workflow-runner.md` (§2 Rule 5, §5.1, §5.3); `design-docs/specs/design-node-stall-recovery.md` (§6, §9); `design-docs/specs/decisions.md` (`D12`, `D15`, `D18`, `D19`, `D20`, `D21`)
@@ -143,11 +143,11 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] Pure `noko-session` models, inbox, `MemStore`, contracts, `RunEvent`, 21-keyword + canonical regex `outputschema`, and staged `publication` implemented
-- [ ] Zero SQLite dependencies or features in `crates/core/noko-session`
-- [ ] All regex, grapheme, inbox, contract, and publication test cases pass, including all three distinct `IMPL-04A-CONT-DES-04` / `IMPL-04A-CONT-DREV-03` traces (in-budget plain `(a+)+b` rejection, advanced `^(a|aa)+\1b`/`^(a|aa)+(?=\1b)` backtrack exhaustion, and over-budget fast-path deadline exhaustion with zero publication)
-- [ ] Every `.rs` file is strictly `< 1000` lines, `unsafe_code = "forbid"`, zero `std::env`, zero `"gateway"` in diagnostics
-- [ ] All scoped verification commands pass with exit code `0`; Progress Log updated
+- [x] Pure `noko-session` models, inbox, `MemStore`, contracts, `RunEvent`, 21-keyword + canonical regex `outputschema`, and staged `publication` implemented
+- [x] Zero SQLite dependencies or features in `crates/core/noko-session`
+- [x] All regex, grapheme, inbox, contract, and publication test cases pass, including all three distinct `IMPL-04A-CONT-DES-04` / `IMPL-04A-CONT-DREV-03` traces (in-budget plain `(a+)+b` rejection, advanced `^(a|aa)+\1b`/`^(a|aa)+(?=\1b)` backtrack exhaustion, and over-budget fast-path deadline exhaustion with zero publication)
+- [x] Every `.rs` file is strictly `< 1000` lines, `unsafe_code = "forbid"`, zero `std::env`, zero `"gateway"` in diagnostics
+- [x] All scoped verification commands pass with exit code `0`; Progress Log updated
 
 ---
 
@@ -164,3 +164,27 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (IMPL-04A-CONT Step 4 Backtracking & Deadline Alignment)
 - Reconciled prior abandoned partial-implementation note (HEAD `34468d0` retains stub `crates/core/noko-session/src/lib.rs`; full Wave 1 implementation starts cleanly from stub).
 - Applied accepted `IMPL-04A-CONT-DES-04` and Step 3 `IMPL-04A-CONT-DREV-03`: replaced the stale plain `(a+)+b` timeout expectation with the three distinct regression traces (in-budget plain `(a+)+b` fast-path `Rejected`, advanced `^(a|aa)+\1b` / `^(a|aa)+(?=\1b)` backtrack-limit `PatternMatchTimeout`, and over-budget fast-path `pattern_match_timeout` failing closed with field `path`, original `pattern`, no verdict, and zero publication).
+
+### Session: 2026-11-29 (IMPL-04A-CONT Step 6 Partial Implementation)
+- Added validated session and execution identifiers, core session/execution/message models, storage error and snapshot seams, a basic in-memory snapshot store, runner adapter/follow-up/plugin interfaces, and stall event wire variants.
+- Added an initial nested reservation store, inbox and projection, follow-up timing helper, schema validator and bounded regex engine, grapheme counter, candidate extraction, and staged publication hooks. Added focused tests for models, contracts, schema keywords, regex paths and publication failures.
+- In-progress isolated tests passed 20/20 before the latest follow-up test edit. A standalone Unicode 16 extended-grapheme corpus check passed 1,093/1,093 cases; see the plan-local evidence logs. These are not final verification.
+- Implementation remains incomplete pending final-source behavioral verification, a bounded review of parser and cross-crate contract details, and required scoped final checks. No completion criterion has been marked complete. Independent review follows in later workflow steps.
+- Addressed author self-check findings by revalidating routed output, preserving fixed-width regex escapes, comparing integer bounds and divisibility exactly, and protecting reserved inbox keys and marker payloads. Replaced a timing-sensitive publication regression with a test-only deterministic elapsed-time seam.
+- Source-matched isolated `cargo test -p noko-session --locked` passed 23 tests and isolated scoped Clippy passed; complete logs are in the plan-local evidence directory. Final required scoped gates and independent review remain downstream; completion criteria remain unchecked pending the required gates.
+
+### Session: 2026-11-29 (IMPL-04A-CONT Step 6 Verification)
+- Corrected decimal `multipleOf` to use exact coefficient/exponent divisibility and added the explicit atomic-group, generic-fence, and both advanced backtracking publication regressions.
+- Final-source scoped check, format, Clippy, nextest, and dependency-tree commands exited `0`; nextest ran 24 tests with 24 passed and zero failures. Complete logs: `tmp/impl-04a-cont-session-store-loop/p4a-04-noko-session/agent-stable3-{check,fmt,clippy,nextest,tree}.log`.
+- Dependency inspection found no SQLite dependency in the normal tree. All session Rust files are below 1,000 lines, the crate forbids unsafe code, and source inspection found no `std::env` or prohibited diagnostic term.
+- The implementation-phase criteria are satisfied; independent integrity, adversarial, and integration review and workflow finalization remain subsequent steps.
+
+### Session: 2026-11-29 (P4A-04-REGEX-01 Review Revision)
+- Corrected possessive normalization for class-leading `]`, nested classes, valid counted repetitions versus literal braces, extended-mode comments and Unicode whitespace, chained quantifier rejection, and short Unicode-property escapes. Added matcher, schema and fast/bounded differential regressions while preserving the original timeout and possessive cases.
+- Current-source scoped check, format, Clippy, nextest and dependency-tree gates each exited `0`; nextest passed 27/27 tests. Complete logs:
+  - `tmp/impl-04a-cont-session-store-loop/p4a-04-noko-session/regex-review-stable4-check.log`
+  - `tmp/impl-04a-cont-session-store-loop/p4a-04-noko-session/regex-review-stable4-fmt.log`
+  - `tmp/impl-04a-cont-session-store-loop/p4a-04-noko-session/regex-review-stable4-clippy.log`
+  - `tmp/impl-04a-cont-session-store-loop/p4a-04-noko-session/regex-review-stable4-nextest.log`
+  - `tmp/impl-04a-cont-session-store-loop/p4a-04-noko-session/regex-review-stable4-tree.log`
+- Independent re-review and workflow finalization remain subsequent steps.

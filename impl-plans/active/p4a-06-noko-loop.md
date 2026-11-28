@@ -1,7 +1,7 @@
 # IMPL-04A-CONT Wave 2: noko-loop Implementation Plan
 
 **Plan ID**: `p4a-06-noko-loop`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p4-loop-convergence.md`
 **Depends On**: `p4a-04-noko-session` (consumes frozen `crates/core/noko-workflow` at HEAD `048f8cf` plus Wave 1 `crates/core/noko-session`)
 **Design Reference**: `design-docs/specs/design-workflow-runner.md` (§6, §8.4); `design-docs/specs/decisions.md` (`D12`, `D15`, `D19`, `D21`); `formal/NokoSpec/Core/LoopPolicy.lean`; `formal/NokoSpec/Core/LoopConvergence.lean`; `formal/NokoSpec/Core/WorkflowGraph.lean`
@@ -133,12 +133,12 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] All pure `noko-loop` modules implemented with zero I/O or SQLite dependencies
-- [ ] `ConvergenceTracker` matches `LoopConvergence.lean` (`recordGateVisit`) and passes both `IMPL-04A-DES-03` traces (`[Skipped, Rejected, NeedsWork]` and `[Rejected, NeedsWork]`)
-- [ ] Gate-aware corridor routing/reserve excludes `loop.gates[].stepId` + caller-supplied `StepRole::ReviewGate` and passes both `IMPL-04A-CONT-DREV-01` traces (`start -> review -> finish` -> `None`, gate-free control -> `Some` + reserve)
-- [ ] Policy, boundary matcher, corridor/reserve, and budget behavior match `LoopPolicy.lean`, `LoopConvergence.lean`, and `WorkflowGraph.lean`
-- [ ] Every `.rs` file is strictly `< 1000` lines, `unsafe_code = "forbid"`, zero `std::env`, zero `"gateway"` in diagnostics
-- [ ] All scoped verification commands pass with exit code `0`; Progress Log updated
+- [x] All pure `noko-loop` modules implemented with zero I/O or SQLite dependencies
+- [x] `ConvergenceTracker` matches `LoopConvergence.lean` (`recordGateVisit`) and passes both `IMPL-04A-DES-03` traces (`[Skipped, Rejected, NeedsWork]` and `[Rejected, NeedsWork]`)
+- [x] Gate-aware corridor routing/reserve excludes `loop.gates[].stepId` + caller-supplied `StepRole::ReviewGate` and passes both `IMPL-04A-CONT-DREV-01` traces (`start -> review -> finish` -> `None`, gate-free control -> `Some` + reserve)
+- [x] Policy, boundary matcher, corridor/reserve, and budget behavior match `LoopPolicy.lean`, `LoopConvergence.lean`, and `WorkflowGraph.lean`
+- [x] Every `.rs` file is strictly `< 1000` lines, `unsafe_code = "forbid"`, zero `std::env`, zero `"gateway"` in diagnostics
+- [x] All scoped verification commands pass with exit code `0`; Progress Log updated
 
 ---
 
@@ -151,3 +151,19 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (IMPL-04A-CONT Step 4 Plan Alignment)
 - Aligned plan as `IMPL-04A-CONT` Wave 2 (`dependsOn: ["p4a-04-noko-session"]`) consuming frozen `noko-workflow` at HEAD `048f8cf`.
 - Applied `IMPL-04A-CONT-DES-03` and Step 3 `IMPL-04A-CONT-DREV-01`: pinned `BlockingFinding` fingerprint parity with `ReviewFinding`, required gate-aware corridor selection (excluding `loop.gates[].stepId` unioned with any caller-supplied `StepRole::ReviewGate`, honoring `selected` overrides, condition checks, and dispatch guards) for both default stall recovery and terminal-step reserve while keeping `select_terminal_corridor` as a pure topology query, and added the `start -> review -> finish` and gate-free control regression traces.
+
+### Session: 2026-11-29 (IMPL-04A-CONT Step 6 Implementation)
+- Implemented pure loop engines and regression coverage in `crates/core/noko-loop/src/` and `crates/core/noko-loop/tests/`, including both binding convergence and gate-aware corridor traces.
+- Corrected author self-check findings for policy-blocked gates, routing flags, and budget phases; added focused regressions.
+- Scoped check, fmt, clippy, nextest (15 passed), and dependency tree passed; complete `final3-*.log` evidence is under `tmp/impl-04a-cont-session-store-loop/p4a-06-noko-loop/`.
+- Formal integrity and adversarial review and serial integration remain downstream.
+
+### Session: 2026-11-29 (Step 6 Test-Integrity Repairs)
+- Addressed `P4A-06-TEST-01` with allowed and denied backend, network, redaction, and nested-process assertions through both policy entry points.
+- Addressed `P4A-06-TEST-02` with exact budget kind/action assertions and routing correction and no-op assertions; preserved existing tests.
+- All five scoped gates passed on the revised source; nextest passed 17 tests. Complete `review-repair-*.log` files are under `tmp/impl-04a-cont-session-store-loop/p4a-06-noko-loop/`. Independent re-review remains pending.
+
+### Session: 2026-11-29 (Step 7 Adversarial Repairs)
+- Addressed `P4A-06-ADV-01`: permit gate-free terminal work after a stalled review gate while excluding downstream and sink gates; added routing and reserve-boundary regressions.
+- Addressed `P4A-06-ADV-02`: preserve partial gate counts and itemwise findings and residual risks; malformed data produces diagnostics and fails acceptance closed. Added focused regressions.
+- All five scoped gates passed on the revised source, including 21 nextest tests; complete `adv-final2-*.log` evidence is under `tmp/impl-04a-cont-session-store-loop/p4a-06-noko-loop/`. Independent re-review remains pending.
