@@ -67,6 +67,10 @@
       {
         "decision": "Amendment 2026-11-28 round 1: align dispatch manifest workflowMode to issue-resolution for remaining Wave 5 plans",
         "rationale": "Resolved workflow admission blockers for wave5-p4-plans-workflow-memory and wave5-lean-wiring after wave-004 reported blocked-wave-scope-or-contract due to workflowMode=design-and-implement; preserved Wave 5 deliverable scope constraints (no src/ or Cargo.toml edits) and recorded all 10 completed Wave 1 plans in acceptedDependencies."
+      },
+      {
+        "decision": "Amendment 2026-11-28 round 2: authorize formal/.lake/build as artifactRoot for wave5-lean-wiring and record wave5-p4-plans-workflow-memory in acceptedDependencies",
+        "rationale": "Resolved wave-006 blocked-wave-scope-or-contract blocker where running the required serial cd formal && lake build verification gate writes generated Lake build artifacts under formal/.lake/build while artifactRoots was empty; moved Wave 5 accepted plan wave5-p4-plans-workflow-memory into acceptedDependencies so wave5-lean-wiring is the sole remaining pending plan."
       }
     ],
     "intentionalTradeoffs": [
@@ -157,30 +161,15 @@
       "planPath": "impl-plans/active/wave5-lean-specialist.md",
       "commit": "1fc324467288f61feff08c47222fa1166876423e",
       "provides": "Lean 4 module formal/NokoSpec/Core/SpecialistStore.lean"
-    }
-  ],
-  "plans": [
+    },
     {
       "planId": "wave5-p4-plans-workflow-memory",
       "planPath": "impl-plans/active/wave5-p4-plans-workflow-memory.md",
-      "dependsOn": [],
-      "writePaths": [
-        "impl-plans/active/p4-workflow-model-validate.md",
-        "impl-plans/active/p4-memory-history.md",
-        "impl-plans/active/wave5-p4-plans-workflow-memory.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "impl-plans/active/p4-workflow-model-validate.md written with complete noko-workflow crate specs, D12/D16/D18/D19/D20/D21 compliance, AuthorizedPluginTarget contract, test matrix, and verification commands.",
-        "impl-plans/active/p4-memory-history.md written with complete noko-memory crate specs, schema/pragma profiles, HistoryEngine, KvStore, WriteIntentStore, RetrievalCache, RoutineStore, retention/GC, test matrix, and verification commands.",
-        "Verification command passes with exit status 0 and both files under 1,000 lines.",
-        "Progress Log in impl-plans/active/wave5-p4-plans-workflow-memory.md updated with session notes and verification output."
-      ],
-      "verification": [
-        "test -s impl-plans/active/p4-workflow-model-validate.md && test -s impl-plans/active/p4-memory-history.md && wc -l impl-plans/active/p4-workflow-model-validate.md impl-plans/active/p4-memory-history.md && rg -n 'AuthorizedPluginTarget|ResolvedPluginAction|StallRecoveryPolicy|WorkflowInstalledAddonRequirements|WorkflowGraph|WorkflowValidate' impl-plans/active/p4-workflow-model-validate.md && rg -n 'HistoryEngine|WriteIntentStore|RetrievalCache|x-plugin-|RoutineStore|MemorySnapshot' impl-plans/active/p4-memory-history.md"
-      ]
-    },
+      "commit": "366366a8c26fbae5bbf0c70da316bf6e25356621",
+      "provides": "Phase 4 Rust plans impl-plans/active/p4-workflow-model-validate.md and impl-plans/active/p4-memory-history.md"
+    }
+  ],
+  "plans": [
     {
       "planId": "wave5-lean-wiring",
       "planPath": "impl-plans/active/wave5-lean-wiring.md",
@@ -195,10 +184,13 @@
       "writePaths": [
         "formal/NokoSpec/Core.lean",
         "formal/NokoSpec.lean",
+        "formal/.lake/build",
         "impl-plans/active/wave5-lean-wiring.md"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "formal/.lake/build"
+      ],
       "acceptanceCriteria": [
         "formal/NokoSpec/Core.lean created with all 10 NokoSpec.Core.* imports.",
         "formal/NokoSpec.lean updated retaining all 6 NokoSpec.Common.* imports and adding import NokoSpec.Core.",
