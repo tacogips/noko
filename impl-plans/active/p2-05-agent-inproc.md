@@ -1,128 +1,130 @@
-# IMPL-02 Wave 3: Dual-Stack ACP Agent, Bridges, and In-Process Host
+# IMPL-02-CONT-v2 Wave 1: Dual-Stack ACP Agent, Unified v2 Settlement & Error Frames, and In-Process Host
 
 **Plan ID**: `p2-05-agent-inproc`
-**Status**: In Progress
+**Status**: In Progress (Normalized for `IMPL-02-CONT-v2`)
 **Parent Umbrella**: `impl-plans/active/p2-aiagents-agent-cli-embed.md`
-**Depends On**: `p2-01-workspace-core-contracts`, `p2-02-routing-policy`
-**Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§§1.1 item 3, 5.1, 5.5, 7.2, 8.1 item 3); `formal/NokoSpec/Protocol/AcpStateMachine.lean`; `formal/NokoSpec/Agents/AgentDriverPolicy.lean`
+**Depends On**: `[]` (`p2-01-workspace-core-contracts` and `p2-02-routing-policy` are already landed in HEAD)
+**Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§§1.1 item 3, 2.2, 2.5, 5.1, 5.5, 7.2, 8.1 item 3); `formal/NokoSpec/Protocol/AcpStateMachine.lean`; `formal/NokoSpec/Agents/AgentDriverPolicy.lean`
 
 ---
 
 ## 1. Intent, Context, and Ownership
 
-Implement the vendor-agnostic dual-stack ACP v1/v2 `Agent`, `StreamBridge`, connection-bounded `PermissionBridge` (`src/agent/`), and the embeddable `inproc::Host` with `CancellingClientHandler` and shared-budget 4-step `Host::close(timeout)` (`src/inproc/`) inside `crates/ai-agents/noko-ai-agents`. Depends ONLY on `core`, `routing::mcp` (`validate_mcp_servers`), `executor` (`Arc<dyn Executor>`, never importing any vendor driver), and landed `noko-acp` (zero edits to `noko-acp`). Runs in parallel with `p2-06`, `p2-07`, `p2-08`, and `p2-09` in Wave 3 with strictly disjoint `writePaths`.
+Complete the vendor-agnostic dual-stack ACP v1/v2 `Agent`, `StreamBridge`, connection-bounded `PermissionBridge` (`crates/ai-agents/noko-ai-agents/src/agent/`), and embeddable `inproc::Host` with `CancellingClientHandler` (`crates/ai-agents/noko-ai-agents/src/inproc/`). Current HEAD already implements the core host, `CancellingClientHandler`, `StreamBridge`, `PermissionBridge`, and 13 integration tests in `tests/agent_inproc.rs` (990 lines). This plan completes the remaining contracts:
+
+1. **Unified v2 turn outcome classification, tool-call settlement, and embedded error frame (`IMPL02-CONT-P205-V2-ERROR-STOP-REASON`, `IMPL02-DES-P205-CANCEL-SETTLEMENT`)**: Fix `Agent::run_turn` (`src/agent/session.rs:466-480`) and `map_error` (`src/agent/session.rs:76-89`) so one v2 outcome drives both `StreamBridge::settle` and `state_update(idle)`, preserving structured `AgentError`/`CodexError` codes and omitting `_meta` on error/cancel while preserving v1 behavior unchanged.
+2. **Remaining session lifecycle & concurrency contracts**: Concurrent v1 `session/prompt` rejection (`-32600`), idempotent `session/close` / `session/delete` (keeping closed sessions listed/resumable; v2 close waiting for active turn cancellation + final updates + `state_update(idle, cancelled)`), `session/list` `cwd` filter + opaque base64 cursor pagination (`noko_acp::types::shared::{encode_list_cursor, decode_list_cursor}`), and `session/resume` with v2 `replayFrom: {"type":"start"}`.
+3. **Standard Cargo multi-file test split under `< 1000` lines**: Replace the 990-line `tests/agent_inproc.rs` with `tests/agent_inproc/main.rs` + focused submodules (deleting `tests/agent_inproc.rs`) so `--test agent_inproc` remains intact and every `.rs` file stays strictly `< 1000` lines under `noko-archtest`.
+
+Runs in parallel with `p2-09-codex-driver` in Wave 1 with strictly disjoint source `writePaths`.
 
 ### Write Ownership
 
-- **writePaths**: `crates/ai-agents/noko-ai-agents/src/agent`, `crates/ai-agents/noko-ai-agents/src/inproc`, `crates/ai-agents/noko-ai-agents/tests/agent_inproc.rs`, `impl-plans/active/p2-05-agent-inproc.md`, `target`, `.mise/cache`
+- **writePaths**: `crates/ai-agents/noko-ai-agents/src/agent`, `crates/ai-agents/noko-ai-agents/src/inproc`, `crates/ai-agents/noko-ai-agents/tests/agent_inproc.rs`, `crates/ai-agents/noko-ai-agents/tests/agent_inproc`, `impl-plans/active/p2-05-agent-inproc.md`, `target`, `.mise/cache`
 - **sharedPaths**: `[]`
 - **artifactRoots**: `target`, `.mise/cache`
 
 ### Non-Goals and Forbidden Actions
 
-- Do NOT modify `crates/sdk/noko-acp/*`, `Cargo.toml`, `Cargo.lock`, `src/lib.rs`, `src/core/`, `src/driver/`, or sibling Wave 2 modules.
+- Do NOT modify `crates/sdk/noko-acp/*`, `Cargo.toml`, `Cargo.lock`, `src/lib.rs`, `src/core/`, `src/driver/`, `src/utilities/`, `src/cli/`, `bins/`, `AGENTS.md`, `CLAUDE.md`, `mise.toml`, or `formal/NokoSpec/`.
 - Do NOT import any `driver::*` module from `src/agent/` or `src/inproc/` (acyclic layering rule in `design-aiagents-acp.md` §1.1).
-- Do NOT auto-close `MemoryPipe` on turn completion or turn error; keep `host_shutdown` uncancelled until `Host::close` is invoked.
-- Do NOT call `std::env::*` anywhere under `src/`; keep every `.rs` file `< 1000` lines.
+- Do NOT change v1 `session/prompt` error/cancel/success wire behavior, existing tool-call monotonicity/ordering, or `inproc::Host` non-auto-close semantics.
+- Do NOT call `std::env::*` anywhere under `src/`; keep every `.rs` file strictly `< 1000` lines; do NOT use worktrees, branch switches, or concurrent git commands.
+- Perform fresh reads before editing any file, verify pre/post changes cleanly, and edit only this plan's Progress Log.
 
 ---
 
 ## 2. Repository Patterns to Follow
 
-- `noko_acp::server::{Server, V1Agent, V2Agent, AgentConn}` and `TurnCoordinator`: `crates/sdk/noko-acp/src/server/{router,turn}.rs`.
-- `noko_acp::conn::Conn` (`call`, `notify`, `close` polling semantics, `pending` map): `crates/sdk/noko-acp/src/conn.rs:131-193,223-292`.
-- `noko_acp::client::{Client, ClientHandler, UpdateHub, V2TurnTracker}` (inline `on_session_update_v1/v2` and fresh-token `elicitation/complete`): `crates/sdk/noko-acp/src/client.rs:34-198,301-355`.
-- `noko_acp::in_process::InProcess`: `crates/sdk/noko-acp/src/in_process.rs:13-41`.
+- `noko_acp::types::v2::V2StateUpdate` (`state`, `stop_reason`, `error: Option<Value>`, `extra_fields`): `crates/sdk/noko-acp/src/types/v2.rs:55-65`.
+- `noko_acp::wire::AcpError` (`code: i64`, `message: String`, `data: Option<Value>`): `crates/sdk/noko-acp/src/wire.rs:108-123`.
+- `noko_acp::types::shared::{encode_list_cursor, decode_list_cursor}`: `crates/sdk/noko-acp/src/types/shared.rs:185-207`.
+- `noko_acp::client::V2TurnTracker` (`final_idle` retention): `crates/sdk/noko-acp/src/client.rs:308-355`.
+- `noko_acp::server::{Server, V1Agent, V2Agent, turn::TurnCoordinator}`: `crates/sdk/noko-acp/src/server/{router,turn}.rs`.
+- Existing agent/host code: `crates/ai-agents/noko-ai-agents/src/agent/{mod,session,stream,permission}.rs` and `crates/ai-agents/noko-ai-agents/src/inproc/{mod,handler}.rs`.
 
 ---
 
 ## 3. Deliverables and Pinned Contracts
 
-### 3.1 Dual-Stack ACP `Agent` and Bridges (`crates/ai-agents/noko-ai-agents/src/agent/`)
+### 3.1 Structured Error Mapping & Unified v2 Turn Outcome (`src/agent/session.rs`)
 
-Split across `mod.rs`, `session.rs`, `stream.rs`, `permission.rs`:
-- Wire metadata constants confined to `agent`: `V1_META_KEY = "agentGateway"`, `V2_META_KEY = "io.github.tacogips/agentGateway"`.
-- `pub struct AgentConfig { pub default_vendor: Vendor, pub default_config: SessionConfig, pub permission_cancel_grace: Duration /* default 250ms */ }`.
-- `pub struct Agent`:
-  - `pub fn new(executor: Arc<dyn Executor>, clock: Arc<dyn Clock>, config: AgentConfig) -> Arc<Self>`
-  - `pub fn attach_conn(&self, conn: noko_acp::conn::Conn)`: sets a `tokio::sync::watch::Sender<Option<ConnState>>` gate awaited before any outbound notification/call so pre-buffered stdio frames on multi-threaded runtimes never race attachment.
-  - Implements BOTH `noko_acp::server::V1Agent` and `noko_acp::server::V2Agent` over one `tokio::sync::Mutex<SessionTable>`:
-    - `initialize`: v1 MUST advertise `agentCapabilities.sessionCapabilities.list` (non-null/true) and v2 MUST advertise `agentCapabilities.session.delete` (non-null/true) so `noko_acp::server::Server` (`crates/sdk/noko-acp/src/server/router.rs:174-175`) admits v1 `session/list` and v2 `session/delete`.
-    - `session/new`: extracts `_meta.<key>.vendorSessionId` and `_meta.permissionMode`, parses `mcpServers`, calls `crate::routing::mcp::validate_mcp_servers(AcpMcpMode::V1 | AcpMcpMode::V2, vendor, &servers)` to validate (v1 silently ignores non-MCP vendors; v2 rejects non-MCP vendors, relative `command`, duplicate names, or non-stdio types with `-32602`), and populates `SessionConfig.mcp_servers`.
-    - Supports `session/prompt` (v1 blocking; v2 atomic admission via `noko_acp::server::turn::TurnCoordinator` honoring FIFO held queue, `idempotencyKey`, `cancel_before_insert` -> `-32800`, and `cancel_after_insert` -> settled `messageId` once), `session/cancel`, `session/close`, `session/delete`, `session/list`, `session/resume`, and `session/set_config_option`.
-    - `pub async fn close(&self) -> Result<(), AgentError>`: cancels all active turn tokens, closes every open vendor `Session`, and propagates any `CodexError::HomeKept` **unwrapped** (never converting it into a generic string or discarding it behind another error).
-    - `pub fn is_permission_abandoned(&self) -> bool`: reports connection taint state for owner teardown.
-- `StreamBridge` (`stream.rs`):
-  - Scopes tool call and plan IDs per turn (`t<n>-<id>`), deduplicates growing `ResponseSnapshot` against emitted `TextDelta`s, enforces monotonic `ToolCallStatus` rank (`pending -> in_progress -> completed|failed`), settles all open tool calls at turn end, and emits `usage_update` ONLY when BOTH context `used` and attributed window `size` are known.
-  - Sends `"session/update"` via `conn.notify(...)` on `Conn`'s single FIFO writer channel.
-- `PermissionBridge` (`permission.rs`, implementing `ClientHandle` per session/turn):
-  - **Connection-wide single-slot admission gate** (owned per attached `Conn` inside `ConnState`):
-    - `permission_slot: Arc<tokio::sync::Semaphore>` (capacity **`1`**) paired with `permission_abandoned: Arc<AtomicBool>` (`false` initially).
-    - If session `PermissionMode::None` -> returns `PermissionDecision::Cancelled` immediately without touching `permission_slot` or `Conn`.
-    - Before calling `conn.call("session/request_permission", ...)`, acquires `permission_slot` raced against caller `cancel.cancelled()` (`tokio::select!`):
-      - If `cancel` fires while waiting on `permission_slot` -> immediately returns `PermissionDecision::Cancelled` (zero RPC enqueued, zero `Conn.pending` entry).
-      - Immediately AFTER acquiring `permission_slot` and BEFORE calling `conn.call`, checks `permission_abandoned.load(Ordering::Acquire)`: if `true`, flushes preceding stream updates, drops permit immediately with ZERO `conn.call`, and returns `PermissionDecision::Cancelled`.
-      - If `false`: flushes preceding stream updates (guaranteeing strict stream-before-permission wire order on `Conn`'s single FIFO writer), brackets v2 with `requires_action` before call and `running` after, and invokes `conn.call(&req_cancel, "session/request_permission", params)` while holding `permission_slot`.
-    - **Responsive reply / post-cancel timely reply**: `conn.call` finishes (removing entry from `Conn.pending`), `permission_abandoned` stays `false`, post-cancel approvals are ignored (always returning `Cancelled`), and `permission_slot` is released so other sessions proceed.
-    - **Silent-peer grace expiry**: when caller `cancel` triggers, cancels `req_cancel` (sending `$/cancel_request`) and races `conn.call` against `clock.sleep(permission_cancel_grace)`. If grace expires without peer reply:
-      1. Drop the `conn.call` future (at most **1** unresolved sender in `Conn.pending`).
-      2. Execute `permission_abandoned.store(true, Ordering::Release)` **BEFORE** dropping/releasing `permission_slot`.
-      3. Return `PermissionDecision::Cancelled` (allowing turn settlement and v2 `state_update(idle, cancelled)` without auto-closing the pipe). Queued waiters wake, observe `permission_abandoned == true`, drop the permit with zero `conn.call`, and settle to `Cancelled`.
+- **`map_error(error: AgentError) -> AcpError`**:
+  - `AgentError::Cancelled` -> `-32800` (`ErrorCode::RequestCancelled`).
+  - `AgentError::InvalidParams(m)` | `AgentError::UnsupportedProtocolVersion(m)` | `AgentError::Codex(CodexError::InvalidParams(m))` -> `-32602` (`ErrorCode::InvalidParams`).
+  - `AgentError::Codex(CodexError::AuthFileNotFound(p))` -> `-32602` (`ErrorCode::InvalidParams`, preserving non-secret message).
+  - `AgentError::UnsupportedCapability { code, message }` | `AgentError::Protocol { code, message }` | `AgentError::Transport { code, message, .. }` | `AgentError::Codex(CodexError::Protocol { code, message })` -> `AcpError { code, message, data: None }`.
+  - `AgentError::Codex(CodexError::Transport(m))` -> `AcpError { code: -32012, message: m, data: None }`.
+  - `AgentError::Codex(CodexError::EphemeralDead)` -> `AcpError { code: -32012, message: "session process exited".into(), data: None }`.
+  - All other errors -> `-32603` (`ErrorCode::InternalError`).
+- **Unified v2 Turn Outcome Classification, Settlement, and Idle Frame (`Agent::run_turn`)**:
+  - Preserve v1 (`v2 == false`) behavior unchanged (`bridge.settle(result.is_ok()).await?;`, return `result`).
+  - On v2 (`v2 == true`), classify ONE terminal outcome **BEFORE** calling `StreamBridge::settle`:
+    1. **Cancellation** (highest precedence): `turn_cancel.is_cancelled()` OR `matches!(&result, Err(AgentError::Cancelled))` OR `matches!(&result, Ok(r) if r.stop_reason == "cancelled")`. Note: BOTH errors raised while aborting cancelled work AND `Ok` results carrying `stop_reason == "cancelled"` or returning after `turn_cancel` fired classify strictly as Cancellation (never CleanCompletion and never Failure).
+    2. **CleanCompletion**: `Ok(r)` where NOT cancelled (`!turn_cancel.is_cancelled()` and `r.stop_reason != "cancelled"`).
+    3. **Failure**: `Err(err)` where `!turn_cancel.is_cancelled()`.
+  - Drive BOTH `StreamBridge::settle` AND `state_update(idle)` from that single classified outcome, emitting all settlement `tool_call_update` frames strictly **BEFORE** `state_update(idle)`:
+    - `CleanCompletion(r)`: `bridge.settle(true)` (open tools settle as `"completed"`), then emit `session/update` with `update = { "sessionUpdate": "state_update", "state": "idle", "stopReason": r.stop_reason, "_meta": { "io.github.tacogips/agentGateway": ResultMeta } }` (NO `"error"` key).
+    - `Cancelled`: `bridge.settle(false)` (open tools settle as `"failed"`), then emit `session/update` with `update = { "sessionUpdate": "state_update", "state": "idle", "stopReason": "cancelled" }` (omit BOTH `"error"` AND `"_meta"`).
+    - `Failure(err)`: `bridge.settle(false)` (open tools settle as `"failed"`), then emit `session/update` with `update = { "sessionUpdate": "state_update", "state": "idle", "stopReason": "error", "error": serde_json::to_value(map_error(err)) }` (omit `"_meta"` completely; NEVER emit `"_meta": {"io.github.tacogips/agentGateway": null}`).
+  - Retain `ResultMeta` fields (`vendor`, `model`, `resultText`, `vendorSessionId`, `usage`) and preserve `Agent::close` returning unwrapped `AgentError::Codex(CodexError::HomeKept { .. })`.
 
-### 3.2 In-Process Host & `CancellingClientHandler` (`crates/ai-agents/noko-ai-agents/src/inproc/`)
+### 3.2 Remaining Session Lifecycle Contracts (`src/agent/session.rs`, `src/agent/mod.rs`)
 
-Split across `mod.rs`, `handler.rs`:
-- `pub struct HostOptions { pub env: EnvMap, pub agent_config: AgentConfig, pub pipe_capacity: usize, pub clock: Arc<dyn Clock>, pub decorator: Option<Arc<dyn noko_acp::transport::TransportDecorator>> }` (requires explicit `EnvMap`; FFI/builder seam `try_with_optional_env(Option<EnvMap>)` returns `Err(AgentError::EnvNotProvided)` on `None`, accepting `Some(EnvMap::new())`).
-- `CancellingClientHandler` (`handler.rs`):
-  - Holds `inner: Arc<dyn noko_acp::client::ClientHandler>` and `host_shutdown: CancellationToken`.
-  - `on_session_update_v1(&self, update)`: `tokio::select! { biased; () = self.host_shutdown.cancelled() => {}, () = self.inner.on_session_update_v1(update) => {} }` (preserves exact callback-before-subscriber order when `host_shutdown` is uncancelled; immediately drops pending update callback on shutdown).
-  - `on_session_update_v2(&self, update)`: same `tokio::select!` against `self.host_shutdown.cancelled()`.
-  - `handle_request(&self, cancel, method, params)`: `tokio::select! { biased; () = cancel.cancelled() => cancelled_reply(method), () = self.host_shutdown.cancelled() => cancelled_reply(method), res = self.inner.handle_request(cancel.clone(), method, params) => res }` (covers BOTH SDK per-request `cancel` AND `host_shutdown` for enabled v2 `elicitation/complete`'s fresh unlinked token!).
-- `pub struct Host`:
-  - `pub fn new(executor: Arc<dyn Executor>, handler: Arc<dyn noko_acp::client::ClientHandler>, options: HostOptions) -> Self`: wraps `handler` in `CancellingClientHandler`, pairs `Server` and `Client` via `InProcess::new`, and calls `agent.attach_conn(inproc.agent.conn.clone())` immediately.
-  - `pub fn client(&self) -> &noko_acp::client::Client`
-  - `pub async fn close(&self, timeout: Duration) -> Result<(), AgentError>` (idempotent via internal `Mutex`/state):
-    - Records shared `deadline = clock.now() + timeout`, immediately triggers `host_shutdown.cancel()`.
-    - Runs strictly in 4 ordered steps bounded by `remaining = deadline.saturating_duration_since(clock.now())`:
-      1. `agent.close()` (captures any unwrapped `CodexError::HomeKept`; if `agent.is_permission_abandoned()` or step 1 hits budget, initiates `server_conn.close()`).
-      2. `client.close()` (**ALWAYS polled at least once** even if `remaining == 0`, so `Conn::close` executes `self.0.closed.cancel()` unconditionally!).
-      3. Await server connection exit then `server_conn.close()` (**ALWAYS polled at least once** even if `remaining == 0`).
-      4. Await client read-loop/teardown completion within remaining budget.
-    - **Return precedence**: unwrapped `CodexError::HomeKept` from step 1 ALWAYS wins over any close timeout; otherwise returns `Ok(())` if all 4 steps complete within `timeout` or `Err(AgentError::CloseTimeout)` if budget expired.
+Split helper logic into a submodule under `src/agent/` if `session.rs` approaches ~750 lines (every `.rs` file MUST remain strictly `< 1000` lines):
+- **Concurrent v1 `session/prompt` rejection**: Reject a second overlapping v1 `session/prompt` on the same session immediately with `-32600` (`ErrorCode::InvalidRequest`) instead of queuing behind the session mutex.
+- **Idempotent `session/close` and `session/delete`**:
+  - Unknown or already-closed `sessionId` returns `{}` (idempotent).
+  - `session/close` marks session inactive (retaining it for `session/list` and `session/resume`): on v1 cancels any in-flight prompt, closes idle executor, and replies `{}` immediately; on v2 drops held prompts (`-32800`), cancels active foreground turn, awaits active turn completion (final updates + `state_update(idle, cancelled)`), closes executor, and replies `{}`.
+  - `session/delete` executes the same version-appropriate close sequence and permanently removes the session record (idempotent `{}`).
+- **`session/list` filtering & pagination**: Filter by exact normalized `cwd` when supplied; sort by `updatedAt` desc then `sessionId` asc; paginate 50 entries/page using `noko_acp::types::shared::{encode_list_cursor, decode_list_cursor}` (malformed/invalid cursor -> `-32602`).
+- **`session/resume` & v2 `replayFrom`**:
+  - Reattaches an existing closed/active session (preserving `sessionId` and config/history); unknown session -> `-32002`.
+  - On v2, validate optional `replayFrom` (accept `{"type":"start"}`; reject unsupported types with `-32602`): when `"start"`, synchronously emit retained messages + `replay_complete`, followed by current `state_update` and `session_info_update` before responding.
+
+### 3.3 Multi-File Integration Test Target (`crates/ai-agents/noko-ai-agents/tests/agent_inproc/`)
+
+- Delete `crates/ai-agents/noko-ai-agents/tests/agent_inproc.rs` and replace it with a standard Cargo multi-file integration test target `crates/ai-agents/noko-ai-agents/tests/agent_inproc/main.rs` declaring focused submodules (e.g., `mod common; mod lifecycle; mod permissions; mod shutdown; mod v2_errors;`) so `--test agent_inproc` executes all existing 13 tests plus all new regressions while keeping every `.rs` file well below 1000 lines (target `< 400` lines per file).
 
 ---
 
 ## 4. Key Pitfalls and Test Cases
 
 - **Pitfalls**:
-  - Checking `permission_abandoned` BEFORE acquiring `permission_slot` lets two overlapping sessions both pass and leave 2 abandoned entries in `Conn.pending`. You MUST acquire `permission_slot` first, check `permission_abandoned`, and on grace expiry store `permission_abandoned = true` BEFORE releasing `permission_slot`.
-  - `noko_acp::conn::Conn::close()` is an `async fn` that only runs `self.0.closed.cancel()` when polled! Skipping `client.close()` or `server_conn.close()` when `remaining == 0` leaves `Conn` uncancelled. Poll each close future at least once before returning on budget expiry.
-  - `ClientIngress::on_notify` runs `on_session_update_v1/v2` with NO token and `elicitation/complete` with `CancellationToken::new()`; racing ONLY `handle_request` against `cancel` hangs `Host::close`. `CancellingClientHandler` MUST race ALL three callbacks against `host_shutdown`.
-  - Wrapping `CodexError::HomeKept` into `AgentError::Internal(err.to_string())` breaks the unwrapped `HomeKept` contract; preserve `AgentError::Codex(CodexError::HomeKept { .. })` verbatim.
-- **Test cases (`crates/ai-agents/noko-ai-agents/tests/agent_inproc.rs`)**:
-  - Dual-stack v1 & v2 negotiation, `initialize` capability advertisement admitting v1 `session/list` and v2 `session/delete` through `noko_acp::server::Server`, `session/new` metadata (`agentGateway` vs `io.github.tacogips/agentGateway`), v1/v2 `session/new` `mcpServers` pass-through (v1 ignores non-MCP vendors; v2 rejects non-MCP vendors, relative paths, and duplicate names with `-32602`; valid stdio servers reach `SessionConfig.mcp_servers`), v2 held-prompt FIFO & idempotency, `StreamBridge` `t<n>-` scoping, monotonic status, `usage_update` gating.
-  - Stream-before-permission FIFO barrier -> `session/update` arrives strictly before `session/request_permission`.
-  - **Two-session overlapping silent-peer regression** -> two sessions on one initialized connection request permission concurrently against a silent peer; only 1 RPC is sent on wire while session 2 waits on `permission_slot`; cancelling waiter settles immediately with 0 RPCs; expiring active slot's grace sets `permission_abandoned = true` before release so queued waiter observes abandonment and settles to `Cancelled` with strictly `<= 1` abandoned sender in `Conn.pending`; sequential repeated turns also send 0 RPCs; late approvals never grant cancelled turns; owner `conn.close()` drains cleanly.
-  - **Multi-session healthy-reuse control** -> responsive peer handles sequential and overlapping two-session permission turns without setting `permission_abandoned`.
-  - **Embedded `ClientHandler` shutdown regressions (all 3 callback paths with drop-guard + read-loop exit assertions)**:
-    1. Cancellation-ignoring `session/request_permission` future (`pending()`) -> drop guard fires, client/server loops exit within `Host::close(timeout)`, unwrapped `CodexError::HomeKept` propagates when scripted on close.
-    2. Inline `on_session_update_v1` and `on_session_update_v2` futures (`pending()`) -> drop guard fires on `Host::close`, loops exit cleanly; healthy control preserves callback-before-subscriber wire order.
-    3. Enabled v2 `elicitation/complete` future (`pending()`) ignoring fresh unlinked token -> drop guard fires on `Host::close`, loops exit cleanly.
-  - `Host::close` 4-step ordering, idempotency on repeated close, zero-budget close still polling both ACP closes, and `CloseTimeout` vs unwrapped `HomeKept` precedence.
+  - Calling `bridge.settle(result.is_ok())` before classifying v2 cancellation marks pending tools `"completed"` on a cancelled-`Ok` turn right before `state_update(idle, cancelled)`; ALWAYS classify the single v2 outcome first and drive both `settle` and `state_update(idle)` from it.
+  - Emitting `"_meta": { "io.github.tacogips/agentGateway": null }` on error or cancellation breaks clean v2 idle frames; omit `_meta` entirely unless `CleanCompletion`.
+  - Keeping BOTH `tests/agent_inproc.rs` AND `tests/agent_inproc/main.rs` causes Cargo to fail with a duplicate `agent_inproc` target; delete `tests/agent_inproc.rs` when creating `tests/agent_inproc/main.rs`.
+  - Waiting on `entry.session.lock().await` before checking v1 busy state queues concurrent v1 prompts instead of rejecting with `-32600`; check/set a v1 in-flight flag before awaiting the session lock.
+- **Required Test Cases (`crates/ai-agents/noko-ai-agents/tests/agent_inproc/*.rs`)**:
+  - Retain ALL 13 existing regressions (v1 `session/list` capability, v2 `session/delete` capability, `HomeKept` preservation & zero-budget precedence, two-session silent-peer permission overlap, all 3 embedded `ClientHandler` shutdown drop-guard cases, v2 MCP + `set_config_option`, FIFO held prompts, `StreamBridge` scoping/dedup/usage gating).
+  - **v2 unified settlement & embedded error frame regressions (`v2_errors.rs`)**:
+    1. Non-cancellation driver error (`AgentError::Protocol { code: -32010, message }`, `AgentError::Codex(CodexError::Transport(_))`, `AgentError::InvalidParams(_)`) with an open pending tool call -> emits `tool_call_update(status: "failed")` strictly BEFORE `state_update(idle, stopReason: "error", error: { code, message })` preserving exact code (`-32010`, `-32012`, `-32602`) and omitting `_meta`; `V2TurnTracker::final_idle()` captures `error` intact.
+    2. Cancelled-`Ok` form A: mock v2 driver leaves a tool call pending and returns `Ok(TurnResult { stop_reason: "cancelled", .. })` -> emits `tool_call_update(status: "failed")` strictly BEFORE `state_update(idle, stopReason: "cancelled")` with both `error` and `_meta` absent.
+    3. Cancelled-`Ok` form B: `session/cancel` cancels `turn_cancel` while a tool call is pending and mock still returns `Ok(TurnResult { stop_reason: "end_turn", .. })` -> emits `tool_call_update(status: "failed")` strictly BEFORE `state_update(idle, stopReason: "cancelled")` with both `error` and `_meta` absent.
+    4. Abort-error cancellation: `session/cancel` fires and aborted driver returns `Err(AgentError::Transport { code: -32010, .. })` with pending tool call -> emits `tool_call_update(status: "failed")` strictly BEFORE `state_update(idle, stopReason: "cancelled")` with both `error` and `_meta` absent.
+    5. Clean completion control with pending tool call -> emits `tool_call_update(status: "completed")` strictly BEFORE `state_update(idle, stopReason: "end_turn", _meta: ...)` with `error` absent.
+    6. v1 error/cancel/success control -> v1 RPC error propagation and v1 `stopReason` remain unchanged.
+  - **Remaining lifecycle & permission regressions (`lifecycle.rs`, `permissions.rs`)**:
+    - Stream-before-permission wire order -> `session/update` arrives strictly before `session/request_permission`.
+    - Healthy multi-session overlapping permission reuse -> responsive peer serves sequential and overlapping two-session permission prompts without setting `permission_abandoned`.
+    - Concurrent v1 `session/prompt` on same session -> second call rejected with `-32600`.
+    - `session/close` / `session/delete` idempotency -> unknown/already-closed succeed `{}`; closed session remains listed and resumable; deleted session is removed; v2 `session/close` waits for active turn `state_update(idle, cancelled)`.
+    - `session/list` `cwd` filter & cursor pagination -> invalid cursor yields `-32602`; valid cursor paginates deterministically.
+    - `session/resume` & v2 `replayFrom: {"type":"start"}` -> emits retained history + `replay_complete` + `state_update` + `session_info_update`; unsupported `replayFrom` yields `-32602`.
 
 ---
 
 ## 5. Verification Commands and Completion Criteria
 
 Run in foreground from repo root (all must exit `0`; scoped strictly to owned files/target):
-- `rustfmt --edition 2024 --check crates/ai-agents/noko-ai-agents/src/agent/*.rs crates/ai-agents/noko-ai-agents/src/inproc/*.rs crates/ai-agents/noko-ai-agents/tests/agent_inproc.rs`
+- `rustfmt --edition 2024 --check crates/ai-agents/noko-ai-agents/src/agent/*.rs crates/ai-agents/noko-ai-agents/src/inproc/*.rs crates/ai-agents/noko-ai-agents/tests/agent_inproc/*.rs`
 - `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-ai-agents --test agent_inproc --locked -- -D warnings`
 - `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-ai-agents --test agent_inproc --locked`
 
 ### Completion Criteria
 
-- [ ] `src/agent/` and `src/inproc/` implement all pinned contracts with zero `driver::*` imports, zero edits to `noko-acp`, zero `std::env` calls, and every `.rs` file `< 1000` lines.
-- [ ] All unit and integration regressions (including two-session overlap, all 3 embedded callback drop-guard cases, and unwrapped `HomeKept`) pass in `tests/agent_inproc.rs` under `--locked`.
+- [ ] `src/agent/` and `src/inproc/` implement unified v2 outcome classification/settlement/embedded-error rendering, structured `map_error`, and all session lifecycle contracts with zero `driver::*` imports, zero edits to `noko-acp`, zero `std::env` calls, and every `.rs` file `< 1000` lines.
+- [ ] `tests/agent_inproc.rs` is migrated to `tests/agent_inproc/main.rs` + submodules (every file `< 1000` lines, `--test agent_inproc` preserved), and all existing 13 tests plus all new v2 error/cancelled-Ok/lifecycle/permission regressions pass under `--locked`.
 - [ ] All 3 verification commands exit `0`; Progress Log updated below.
 
 ---
@@ -153,3 +155,7 @@ Run in foreground from repo root (all must exit `0`; scoped strictly to owned fi
 - Enforced absolute cwd for new sessions and suppressed updates after terminal tool status. Added cwd, terminal status, plan ID and tool settlement assertions.
 - Scoped rustfmt, offline locked Clippy and nextest exited 0; 13 tests passed. Logs: `tmp/impl-02-p2-aiagents/p2-05-agent-inproc/check-agent-{fmt,clippy,nextest}-07.log`.
 - **Remaining**: Session close/delete/resume/list semantics, concurrent v1 prompt rejection, v2 replay, healthy permission reuse and stream-before-permission regressions remain incomplete. The test file is 990 lines; additional test organization requires an authorized test path while preserving the less-than-1000-line limit. Completion criteria remain unchecked.
+
+### Session: 2026-11-29 — Step 4 plan normalization (`IMPL-02-CONT-v2`)
+- **Status**: Ready (Wave 1 parallel with `p2-09-codex-driver`).
+- **Notes**: Normalized against accepted `design-docs/specs/design-aiagents-acp.md` §§5.5 and 8.1 (`IMPL02-CONT-P205-V2-ERROR-STOP-REASON`, `IMPL02-DES-P205-CANCEL-SETTLEMENT`), added `crates/ai-agents/noko-ai-agents/tests/agent_inproc` to `writePaths` for standard Cargo multi-file test split keeping `--test agent_inproc` intact and every file `< 1000` lines, and pinned structured `map_error`, unified v2 settlement/idle classification, and all missing lifecycle/permission/v2-error regressions.

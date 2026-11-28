@@ -1,0 +1,223 @@
+{
+  "taskId": "impl-02-cont-v2-p2-aiagents",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "impl/p2-aiagents",
+  "baseBranch": "impl/p2-aiagents",
+  "remote": "origin",
+  "originalHead": "35701cb2202c83b34bea0aae121bc829523ac6fe",
+  "designDocPaths": [
+    "design-docs/specs/design-aiagents-acp.md",
+    "design-docs/specs/command.md",
+    "design-docs/specs/decisions.md",
+    "formal/NokoSpec/Agents/AgentDriverPolicy.lean",
+    "formal/NokoSpec/Agents/CodexIsolatedResume.lean",
+    "formal/NokoSpec/Protocol/AcpStateMachine.lean"
+  ],
+  "evidenceRoot": "tmp/impl-02-cont-v2-p2-aiagents",
+  "acceptedDependencies": [
+    {
+      "planId": "p2-01-workspace-core-contracts",
+      "planPath": "impl-plans/active/p2-01-workspace-core-contracts.md",
+      "commit": "35701cb2202c83b34bea0aae121bc829523ac6fe",
+      "provides": "Workspace wiring, offline Cargo.lock, noko-ai-agents and noko-ai-agents-cli crate manifests, module tree, core types/errors, EnvMap, and Executor/Session traits."
+    },
+    {
+      "planId": "p2-02-routing-policy",
+      "planPath": "impl-plans/active/p2-02-routing-policy.md",
+      "commit": "35701cb2202c83b34bea0aae121bc829523ac6fe",
+      "provides": "Vendor routing, readiness checks, tool-policy presets, disabled Codex features, and fail-closed trusted template resolution."
+    },
+    {
+      "planId": "p2-03-proc-lineexchange",
+      "planPath": "impl-plans/active/p2-03-proc-lineexchange.md",
+      "commit": "35701cb2202c83b34bea0aae121bc829523ac6fe",
+      "provides": "Bounded process-group spawn/termination (spawn_piped_group, terminate_process_group), 16 MiB BoundedLineFramer, 2 KiB StderrTail, and LineExchange."
+    },
+    {
+      "planId": "p2-04-httpturn-transport",
+      "planPath": "impl-plans/active/p2-04-httpturn-transport.md",
+      "commit": "35701cb2202c83b34bea0aae121bc829523ac6fe",
+      "provides": "HttpxTransport, WriteRetry gate, SSE framing, and redaction-before-truncation HTTP streaming turn engine."
+    },
+    {
+      "planId": "p2-06-cli-drivers",
+      "planPath": "impl-plans/active/p2-06-cli-drivers.md",
+      "commit": "35701cb2202c83b34bea0aae121bc829523ac6fe",
+      "provides": "ClaudeCodeDriver, CursorDriver, and AntigravityDriver implementations."
+    },
+    {
+      "planId": "p2-07-http-vendors",
+      "planPath": "impl-plans/active/p2-07-http-vendors.md",
+      "commit": "35701cb2202c83b34bea0aae121bc829523ac6fe",
+      "provides": "OpenAiDriver, AnthropicDriver, GeminiDriver, OpenRouterDriver, and CursorApiDriver implementations."
+    },
+    {
+      "planId": "p2-08-http-utilities",
+      "planPath": "impl-plans/active/p2-08-http-utilities.md",
+      "commit": "35701cb2202c83b34bea0aae121bc829523ac6fe",
+      "provides": "HTTP-backed utilities::models, utilities::decisions, and utilities::transcription."
+    }
+  ],
+  "reviewContext": {
+    "issueReference": "IMPL-02-CONT-v2",
+    "userProblem": "Complete the remaining Phase 2 AI Agents deliverables on impl/p2-aiagents after IMPL-02 Waves 1-3 (35701cb): (1) fix p2-05-agent-inproc unified v2 turn outcome classification, tool-call settlement, structured error mapping, embedded error frame rendering, and remaining session lifecycle contracts; (2) complete p2-09-codex-driver isolated CODEX_HOME provisioning, fail-closed guarded auth write-back, CodexDriver Executor, and stdio appserver::read_rate_limits with owner-boundary cancellation; and (3) implement p2-10-usage-dispatch-cli-bin stdio-only utilities::usage, total injective 9-vendor driver::dispatch MultiVendorExecutor, embeddable noko-cliargs/noko-buildinfo cli library, and thin standalone binary bins/noko-ai-agents/src/main.rs.",
+    "requiredOutcomes": [
+      "p2-05-agent-inproc v2 unified turn outcome classification, tool-call settlement, embedded error frame rendering, structured map_error, and remaining lifecycle/permission regressions are implemented and verified.",
+      "p2-09-codex-driver CodexDriver Executor, isolated CODEX_HOME provisioning, fail-closed guarded auth write-back, concurrent approvals, and stdio appserver::read_rate_limits helper with owner-boundary cancellation are fully implemented and tested.",
+      "p2-10-usage-dispatch-cli-bin utilities::usage (stdio-only ClaudeCode and Codex), driver::dispatch (9-vendor MultiVendorExecutor), cli (noko-cliargs/noko-buildinfo with --permissions+--agent exit-2 rule, echo decorator, v1/v2 negotiation, bounded 10s teardown), and bins/noko-ai-agents/src/main.rs are fully implemented and tested.",
+      "CARGO_TERM_QUIET=true cargo fmt -- --check, CARGO_TERM_QUIET=true cargo clippy --workspace --all-targets -- -D warnings, CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --workspace --locked, and noko-archtest all pass with exit code 0 and zero Rust files reaching 1000 lines."
+    ],
+    "nonGoals": [
+      "Implementing OpenCode (explicitly OUT OF SCOPE; exact 9 vendors in AgentDriverPolicy.lean only).",
+      "Implementing legacy codex exec fallback or requiring NOKO_TEST_LIVE_CODEX=1 for CI/plan completion.",
+      "Adding clap, reqwest, async-trait, or modifying Cargo.toml, Cargo.lock, src/lib.rs, or Phase 0/Phase 1 crates.",
+      "Editing AGENTS.md, CLAUDE.md, mise.toml, or formal/NokoSpec/, writing outside this repository, creating external Q&A files, pushing, switching branches, or merging into another branch."
+    ],
+    "constraints": [
+      "OWNER AUTHORIZATION: Edits to p2-05 (src/agent, src/inproc, tests/agent_inproc*), p2-09 (src/driver/codex, tests/codex_driver*), and p2-10 (src/utilities/usage, src/driver/dispatch, src/cli, tests/cli_and_usage*, bins/noko-ai-agents/src/main.rs, bins/noko-ai-agents/tests/cli_binary.rs) are explicitly authorized.",
+      "ARTIFACT ROOTS: Every dispatched child implementation plan declares artifactRoots: [\"target\", \".mise/cache\"] matching writePaths entries.",
+      "Preserve fast dev build profiles in root Cargo.toml ([profile.dev] and [profile.dev.package.\"*\"]).",
+      "Follow AGENTS.md and design-docs/specs/decisions.md (D1-D21): Rust edition 2024, CARGO_TERM_QUIET=true, every .rs file strictly < 1000 lines, unsafe_code = \"forbid\", zero \"gateway\" in user-facing text (D12), EnvMap isolation (no std::env::* inside crates/ai-agents/noko-ai-agents/src/; only bins/noko-ai-agents/src/main.rs snapshots env/args), no clap/reqwest/async-trait, and --permissions with --agent rejected with exit 2 before spawn/session in either flag order.",
+      "Write everything in English without emojis. Commits carry no tool attribution, no Co-Authored-By line, and no private email address."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "Two-wave DAG: Wave 1 parallel (p2-05-agent-inproc, p2-09-codex-driver) -> Wave 2 serial (p2-10-usage-dispatch-cli-bin)",
+        "rationale": "Wave 1 plans have 100% disjoint source, test, and plan writePaths; Wave 2 runs alone after both Wave 1 contracts land (p2-05 v2 error frame rendering and p2-09 CodexDriver::new + appserver::read_rate_limits) and runs package-level + noko-archtest gates."
+      },
+      {
+        "decision": "Unified v2 turn outcome classification before StreamBridge::settle and structured map_error (IMPL02-CONT-P205-V2-ERROR-STOP-REASON, IMPL02-DES-P205-CANCEL-SETTLEMENT)",
+        "rationale": "Classifying one terminal v2 outcome (Cancellation > CleanCompletion > Failure) before calling StreamBridge::settle ensures cancelled-Ok and abort-error turns settle open tools as failed before state_update(idle, cancelled), preserves structured AgentError/CodexError codes on error frames, and omits _meta on error/cancel while leaving v1 unchanged."
+      },
+      {
+        "decision": "Owner-boundary cancellation in appserver::read_rate_limits across both initialize and account/rateLimits/read (IMPL02-DES-P209-RATE-LIMITS-CANCEL)",
+        "rationale": "Because noko_acp::Conn::call awaits peer reply/closure and Dialect::codex_app_server() disables $/cancel_request, racing both Conn::call futures against cancel.cancelled() via tokio::select! prevents hangs against silent peers and guarantees bounded conn.close(), terminate_process_group, and child reaping."
+      },
+      {
+        "decision": "Standard Cargo multi-file integration test targets under < 1000 lines per file",
+        "rationale": "Replacing single-file integration tests (tests/agent_inproc.rs, tests/codex_driver.rs, and optionally tests/cli_and_usage.rs) with directory targets (<name>/main.rs + submodules) preserves cargo --test <name> while complying with noko-archtest FileLengthLimit."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "p2-09 appserver::read_rate_limits returns raw JSON over stdio while usage window normalization stays in p2-10 utilities::usage to keep Wave 1 and Wave 2 ownership cleanly separated.",
+      "Opt-in live Codex sign-off checks remain gated behind NOKO_TEST_LIVE_CODEX=1 so all plan and CI verification is 100% deterministic and offline."
+    ],
+    "supportedEdgeCases": [
+      "v2 non-cancellation driver errors, cancelled-Ok form A (stop_reason == \"cancelled\"), cancelled-Ok form B (turn_cancel fired before Ok), abort-error cancellation, clean completion, and unchanged v1 RPC error/cancel/success behavior.",
+      "Concurrent v1 session/prompt rejection (-32600), idempotent session/close and session/delete, session/list cwd filter and opaque base64 cursor pagination (-32602 on invalid cursor), and session/resume with v2 replayFrom: {\"type\":\"start\"}.",
+      "All 10 Codex homeauth regression cases including replaced destination directory (staged_user_home_identity mismatch for both digest b and digest r), cross-XDG_STATE_HOME lock convergence, fail-closed AclProbe Ok(true)/Err(EOPNOTSUPP), 32 MiB stdout framing, non-JSON-RPC banner filtering, and read_rate_limits silent-peer cancellation at both initialize and account/rateLimits/read.",
+      "CLI --permissions + --agent exit-2 rejection in both flag orders before spawn/session, noko-cliargs bare '-' stdin sentinel handling for --prompt - and --prompt-blocks -, --prompt-blocks - precedence, embedded vs external resume metadata, v2 error rendering to stderr with exit 1, raw NDJSON echo to stdout, and bounded 10s teardown."
+    ],
+    "outOfScopeEdgeCases": [
+      "OpenCode vendor support (exact 9 vendors in AgentDriverPolicy.lean only).",
+      "Legacy codex exec fallback and non-Unix native ACL/process-group implementations.",
+      "Changes to noko-acp, noko-fsafe, noko-flock, Cargo.toml, Cargo.lock, or Phase 3-10 crates."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/design-aiagents-acp.md",
+      "design-docs/specs/command.md",
+      "design-docs/specs/decisions.md",
+      "formal/NokoSpec/Agents/AgentDriverPolicy.lean",
+      "formal/NokoSpec/Agents/CodexIsolatedResume.lean",
+      "formal/NokoSpec/Protocol/AcpStateMachine.lean",
+      "impl-plans/active/p2-05-agent-inproc.md",
+      "impl-plans/active/p2-09-codex-driver.md",
+      "impl-plans/active/p2-10-usage-dispatch-cli-bin.md"
+    ]
+  },
+  "plans": [
+    {
+      "planId": "p2-05-agent-inproc",
+      "planPath": "impl-plans/active/p2-05-agent-inproc.md",
+      "dependsOn": [],
+      "writePaths": [
+        "crates/ai-agents/noko-ai-agents/src/agent",
+        "crates/ai-agents/noko-ai-agents/src/inproc",
+        "crates/ai-agents/noko-ai-agents/tests/agent_inproc.rs",
+        "crates/ai-agents/noko-ai-agents/tests/agent_inproc",
+        "impl-plans/active/p2-05-agent-inproc.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "src/agent/ and src/inproc/ implement unified v2 outcome classification/settlement/embedded-error rendering, structured map_error, and all session lifecycle contracts with zero driver::* imports, zero edits to noko-acp, zero std::env calls, and every .rs file < 1000 lines.",
+        "tests/agent_inproc.rs is migrated to tests/agent_inproc/main.rs + submodules (every file < 1000 lines, --test agent_inproc preserved), and all existing 13 tests plus all new v2 error/cancelled-Ok/lifecycle/permission regressions pass under --locked.",
+        "All 3 verification commands exit 0 and the Progress Log in impl-plans/active/p2-05-agent-inproc.md is updated."
+      ],
+      "verification": [
+        "rustfmt --edition 2024 --check crates/ai-agents/noko-ai-agents/src/agent/*.rs crates/ai-agents/noko-ai-agents/src/inproc/*.rs crates/ai-agents/noko-ai-agents/tests/agent_inproc/*.rs",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-ai-agents --test agent_inproc --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-ai-agents --test agent_inproc --locked"
+      ]
+    },
+    {
+      "planId": "p2-09-codex-driver",
+      "planPath": "impl-plans/active/p2-09-codex-driver.md",
+      "dependsOn": [],
+      "writePaths": [
+        "crates/ai-agents/noko-ai-agents/src/driver/codex",
+        "crates/ai-agents/noko-ai-agents/tests/codex_driver.rs",
+        "crates/ai-agents/noko-ai-agents/tests/codex_driver",
+        "impl-plans/active/p2-09-codex-driver.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "src/driver/codex/ implements all submodules (translate, home, homeauth, appserver including read_rate_limits with owner-boundary cancellation, approvals, session, mod re-exporting CodexDriver) with zero unsafe, zero std::env, and every .rs file < 1000 lines.",
+        "tests/codex_driver.rs is migrated to tests/codex_driver/main.rs + submodules (every file < 1000 lines, --test codex_driver preserved), and all 10 homeauth cases, ACL/EOPNOTSUPP checks, 32 MiB framing tests, read_rate_limits responsive + 2 silent-peer cancellation tests, approval tests, crash recovery tests, and proptest suites pass deterministically under --locked with unset NOKO_TEST_LIVE_CODEX.",
+        "All 3 verification commands exit 0 and the Progress Log in impl-plans/active/p2-09-codex-driver.md is updated."
+      ],
+      "verification": [
+        "rustfmt --edition 2024 --check crates/ai-agents/noko-ai-agents/src/driver/codex/*.rs crates/ai-agents/noko-ai-agents/tests/codex_driver/*.rs",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-ai-agents --test codex_driver --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-ai-agents --test codex_driver --locked"
+      ]
+    },
+    {
+      "planId": "p2-10-usage-dispatch-cli-bin",
+      "planPath": "impl-plans/active/p2-10-usage-dispatch-cli-bin.md",
+      "dependsOn": [
+        "p2-05-agent-inproc",
+        "p2-09-codex-driver"
+      ],
+      "writePaths": [
+        "crates/ai-agents/noko-ai-agents/src/utilities/usage",
+        "crates/ai-agents/noko-ai-agents/src/driver/dispatch",
+        "crates/ai-agents/noko-ai-agents/src/cli",
+        "crates/ai-agents/noko-ai-agents/tests/cli_and_usage.rs",
+        "crates/ai-agents/noko-ai-agents/tests/cli_and_usage",
+        "bins/noko-ai-agents/src/main.rs",
+        "bins/noko-ai-agents/tests/cli_binary.rs",
+        "impl-plans/active/p2-10-usage-dispatch-cli-bin.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "utilities::usage, driver::dispatch, cli, and bins/noko-ai-agents/src/main.rs are implemented with zero clap/reqwest/async-trait, zero std::env in library src/, zero \"gateway\" in user-facing output, and every .rs file < 1000 lines.",
+        "All library and compiled-binary integration tests pass under --locked (including end-to-end v2 embedded error frame rendering via p2-05 and Codex stdio usage via p2-09) and noko-archtest passes with 0 violations.",
+        "All 4 verification commands exit 0 and the Progress Log in impl-plans/active/p2-10-usage-dispatch-cli-bin.md is updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-ai-agents -p noko-ai-agents-cli -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-ai-agents -p noko-ai-agents-cli --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-ai-agents -p noko-ai-agents-cli --locked",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest --locked"
+      ]
+    }
+  ]
+}
