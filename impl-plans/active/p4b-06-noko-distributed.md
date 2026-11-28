@@ -1,7 +1,7 @@
 # IMPL-04B Wave 3: Distributed Controller, Queued Dispatcher, and Confined Worker (noko-distributed)
 
 **Plan ID**: `p4b-06-noko-distributed`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p4-distributed-controller-worker.md` (Tasks D1–D5)
 **Depends On**: `p4b-02-noko-session-contracts`
 **Design Reference**: `design-docs/specs/design-workflow-runner.md` (§2 Rule 6, §7.1 Placed Execution, §9.1–9.3); `design-docs/specs/decisions.md` (`D12`, `D15`, `D19`, `D20`, `D21`); `formal/NokoSpec/Core/DistributedLeaseFence.lean`
@@ -14,13 +14,14 @@ Implement `crates/core/noko-distributed` (strictly SQLite-free) providing the fi
 
 ### Write Ownership
 
-- **writePaths**: `crates/core/noko-distributed/src`, `crates/core/noko-distributed/tests`, `impl-plans/active/p4b-06-noko-distributed.md`, `target`, `.mise/cache`
+- **writePaths**: `crates/core/noko-distributed/src`, `crates/core/noko-distributed/tests`, `crates/core/noko-session/src/contracts.rs`, `crates/core/noko-session/tests/phase4b_contracts.rs`, `impl-plans/active/p4b-06-noko-distributed.md`, `target`, `.mise/cache`
 - **sharedPaths**: `[]`
 - **artifactRoots**: `target`, `.mise/cache`
 
 ### Non-Goals and Forbidden Actions
 
-- Do NOT edit `Cargo.toml`, `Cargo.lock`, `crates/core/noko-workflow/`, or any other crate.
+- Do NOT edit `Cargo.toml`, `Cargo.lock`, `crates/core/noko-workflow/`, or any file outside `crates/core/noko-distributed/{src,tests}` and the two exact Round 1 amendment files (`crates/core/noko-session/src/contracts.rs`, `crates/core/noko-session/tests/phase4b_contracts.rs`).
+- Do NOT modify `PluginExecutionRequest` struct fields or break existing `PluginExecutor::execute` implementations in `noko-session` or downstream crates.
 - Do NOT add SQLite dependencies to `noko-distributed`.
 - Do NOT delegate worker plugin authorization to `noko_workflow::plugin::bind_plugin` (`IMPL-04B-DR-01`); implement worker-owned `canonical_id` uniqueness selection strictly before inspecting job commitments.
 - Do NOT materialize ANY artifact file or mutate the controller snapshot before validating the entire artifact export contract.
@@ -88,9 +89,9 @@ Organize into focused submodules under `crates/core/noko-distributed/src/` (`lib
        - For placed workflow plugin jobs (typed `NodeRequest` plugin jobs): require `preflight_plugin_target` to be `Some(claimed)` AND structurally equal to `verified_target` (omission or version/digest/package/action/kind drift -> `PolicyBlocked`).
        - For non-workflow/raw direct worker plugin jobs: if a claimed target descriptor is present, require structural equality with `verified_target`; if `version`/`integrity_digest` commitment is present, require `ManifestAction` with exact match.
     6. Require **both** `resolver.is_some()` AND `executor.is_some()` (`PolicyBlocked` if either absent).
-    7. Call `resolver.resolve(&verified_target)` and verify returned `PluginAction.target == verified_target` (any error or mismatch -> `PolicyBlocked` with zero `PluginExecutor` calls), then call `executor.execute(&verified_target, &request)`.
+    7. Call `resolver.resolve(&verified_target)` and verify returned `PluginAction.target == verified_target` (any error or mismatch -> `PolicyBlocked` with zero `PluginExecutor` calls and zero plugin events emitted), then call `executor.execute_with_events(&verified_target, &request, plugin_event_sink)` (which defaults to `executor.execute(&verified_target, &request)` for implementations without streaming events).
     8. Reject any plugin output containing `runtime_finalization_token` with `FailureKind::PolicyBlocked`.
-- `WorkerLoop`: registers, claims, renews lease at `lease / 3` via injected `Clock`, batches `<= 16` events, cancels immediately on `StaleLease`/`StaleWorker`, completes, and acknowledges stop at most once on cancellation.
+- `WorkerLoop`: registers, claims, renews lease at `lease / 3` via injected `Clock`, batches `<= 16` events (for operator non-plugin/raw jobs AND authorized plugin jobs via `PluginEventSink` bridged to the bounded `WorkerEventSender`), cancels immediately on `StaleLease`/`StaleWorker`, completes, and acknowledges stop at most once on cancellation.
 
 ---
 
@@ -116,17 +117,51 @@ Organize into focused submodules under `crates/core/noko-distributed/src/` (`lib
 ## 5. Verification Commands and Completion Criteria
 
 Run in foreground from repo root (all must exit `0`):
-- `CARGO_TERM_QUIET=true cargo check -p noko-distributed --all-targets --locked`
-- `CARGO_TERM_QUIET=true cargo fmt -p noko-distributed -- --check`
-- `CARGO_TERM_QUIET=true cargo clippy -p noko-distributed --all-targets --locked -- -D warnings`
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-distributed --locked`
+- `CARGO_TERM_QUIET=true cargo check -p noko-session -p noko-distributed --all-targets --locked`
+- `CARGO_TERM_QUIET=true cargo fmt -p noko-session -p noko-distributed -- --check`
+- `CARGO_TERM_QUIET=true cargo clippy -p noko-session -p noko-distributed --all-targets --locked -- -D warnings`
+- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-session -p noko-distributed --locked`
+- `CARGO_TERM_QUIET=true cargo tree --locked --all-features -p noko-session -e normal` -> confirms zero SQLite / `libsqlite3-sys` dependencies.
 - `CARGO_TERM_QUIET=true cargo tree --locked --all-features -p noko-distributed -e normal` -> confirms zero SQLite / `libsqlite3-sys` dependencies.
 
 ### Completion Criteria
 
-- [ ] All D1–D5 modules (`model`, `store`, `artifact`, `controller`, `dispatch`, `worker`) implemented matching `DistributedLeaseFence.lean`
-- [ ] All `W5-DES-01`, `W5-DES-02`, `W5-DES-04`, `IMPL-04B-DR-01`, and `IMPL-04B-DR-04` regressions and two-process integration tests pass
+- [ ] Additive `PluginExecutionEvent`, `PluginEventSink`, and defaulted `PluginExecutor::execute_with_events` implemented in `crates/core/noko-session/src/contracts.rs` without breaking `PluginExecutionRequest` or existing `PluginExecutor` impls
+- [ ] All D1–D5 modules (`model`, `store`, `artifact`, `controller`, `dispatch`, `worker`) implemented matching `DistributedLeaseFence.lean`, including authorized plugin event relay through `WorkerLoop`
+- [ ] All `W5-DES-01`, `W5-DES-02`, `W5-DES-04`, `IMPL-04B-DR-01`, `IMPL-04B-DR-04`, isolated aggregate artifact-byte limit, capacity/crash boundary, plugin-event relay, and real two-process lock-contention + end-to-end integration tests pass
 - [ ] Every `.rs` file is `< 1000` lines, `unsafe_code = "forbid"`, zero `std::env` in `src/`; Progress Log updated
+
+---
+
+## Amendment 2026-11-29 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker Resolved**: `p4b-06-noko-distributed` reported that `PluginExecutor` in `crates/core/noko-session/src/contracts.rs` had no event-producing seam for relaying plugin execution events through `WorkerLoop`, and `crates/core/noko-session/src/contracts.rs` was outside `p4b-06` `writePaths`.
+- **Authorized Extra `writePaths`**: Added exact repository-relative files `crates/core/noko-session/src/contracts.rs` and `crates/core/noko-session/tests/phase4b_contracts.rs` to `p4b-06-noko-distributed` (zero `Cargo.toml`/`Cargo.lock` edits; `p4b-03-noko-store-sqlite-extensions` ordered after `p4b-06` via `dependsOn` to avoid any concurrent `noko-session` compilation clash).
+- **Additive Session Contract (`crates/core/noko-session/src/contracts.rs`)**:
+  ```rust
+  #[derive(Debug, Clone, PartialEq)]
+  pub struct PluginExecutionEvent {
+      pub kind: String,
+      pub payload: Value,
+  }
+  pub trait PluginEventSink: Send + Sync {
+      fn emit<'a>(&'a self, event: PluginExecutionEvent) -> AdapterFuture<'a, ()>;
+  }
+  // Defaulted method added to existing PluginExecutor trait (preserves object safety & existing impls):
+  // fn execute_with_events<'a>(
+  //     &'a self,
+  //     target: &'a AuthorizedPluginTarget,
+  //     request: &'a PluginExecutionRequest,
+  //     _events: Option<std::sync::Arc<dyn PluginEventSink>>,
+  // ) -> AdapterFuture<'a, NodeOutcome> { self.execute(target, request) }
+  ```
+  - Uses existing `AdapterFuture<'a, ()>` and `std::sync::Arc` with ZERO new dependencies in `crates/core/noko-session/Cargo.toml`.
+  - `WorkerExecutor::execute_plugin_with_events` bridges `Option<WorkerEventSender>` to `Option<Arc<dyn PluginEventSink>>` (mapping closed channel to `AdapterError`) and calls `executor.execute_with_events(&target, request, sink)` strictly AFTER authorization and `resolver.resolve(&target)` succeed (denied plugins still produce zero resolver calls, zero executor calls, and zero relayed events).
+- **Remaining Plan §4 Verification Items to Complete in This Run**:
+  - Add object-safety + event-emission regression in `crates/core/noko-session/tests/phase4b_contracts.rs` covering `PluginExecutor::execute_with_events` (both default delegation and streaming `PluginEventSink`).
+  - Add `WorkerLoop` plugin event relay test (including `> 16` events batched into `<= 16`/call with contiguous `seq`, and zero events relayed on `PolicyBlocked` denial) in `crates/core/noko-distributed/tests/worker_events.rs`.
+  - Isolate the `512 KiB` aggregate artifact-byte limit independently from the `1 MiB` encoded payload limit (e.g., multiple small/medium artifacts whose raw byte sum exceeds `512 KiB` while encoded JSON stays below `1 MiB`, asserting `InvalidJob` with zero files written and zero snapshot mutation).
+  - Add independent two-process lock contention test (spawned child binary via `std::env::current_exe()` in `tests/` contending on `<file>.lock` and verifying all updates survive without corruption) plus crash-around-temp/rename recovery verification, then clear the incomplete status once all completion criteria pass.
 
 ---
 
@@ -135,3 +170,20 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (Step 4 Plan Creation)
 - Plan authored against accepted `design-docs/specs/design-workflow-runner.md` (§2 Rule 6, §7.1, §9, `IMPL-04B-DR-01`, `IMPL-04B-DR-04`), `impl-plans/active/p4-distributed-controller-worker.md`, and `formal/NokoSpec/Core/DistributedLeaseFence.lean`.
 - Pending Wave 3 execution after `p4b-02-noko-session-contracts`.
+
+### Session: 2026-11-29 (Step 6 Partial Implementation)
+- Added initial job models, target serialization, store and artifact primitives, worker authorization, and fencing decisions with focused tests.
+- D1–D5 remain incomplete: file-backed controller and archive, stop proof, queued dispatch, worker loop, and required integration and regression coverage still need implementation. Completion criteria remain unchecked.
+
+### Session: 2026-11-29 (Step 6 Continuation 1)
+- Added file-backed controller transitions, archive and locked stop-proof integration, queued dispatch, worker loop, and focused controller, worker, subprocess, stop-proof, dispatch, target round-trip and artifact tests.
+- Completion criteria remain open: complete capacity and crash behavior, full event and worker regression matrix, dispatcher cancellation timeout coverage, and formal lease-fence conformance still require work and verification.
+- Fixed a cancellation/completion race and worker placement selection; final scoped check, format, clippy, nextest (28 passed), and dependency-tree gates passed. Archive orphan capacity accounting and unsupported raw/non-plugin execution remain unresolved.
+
+### Session: 2026-11-29 (Step 6 Continuation 2)
+- Added operator-owned raw and non-plugin execution, archive inventory and capacity preflight, cancellation timeout and authorization regressions.
+- Scoped check, format, clippy, nextest (39 passed), and dependency tree gates passed. Completion criteria remain open pending the full capacity, crash and artifact rejection matrix and final lease-fence conformance review.
+
+### Session: 2026-11-29 (Step 6 Redispatch)
+- Added operator event relay with bounded batches and group-aware registration, plus controller artifact rejection, capacity, archive and persisted fencing regressions.
+- Scoped pre-format checks passed except formatting; 46 tests passed. Final-source verification follows. Completion remains open: the full capacity and crash matrix, independent process lock contention, and plugin event production are not established.
