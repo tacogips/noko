@@ -16,8 +16,9 @@ Implement `crates/tooling/noko-archtest`, the automated architectural boundary v
 
 ### Write Ownership
 
-- **writePaths**: `crates/tooling/noko-archtest/src`, `crates/tooling/noko-archtest/tests`, `impl-plans/active/p0-07-noko-archtest.md`
+- **writePaths**: `crates/tooling/noko-archtest/src`, `crates/tooling/noko-archtest/tests`, `impl-plans/active/p0-07-noko-archtest.md`, `target`, `.mise/cache`
 - **sharedPaths**: `[]`
+- **artifactRoots**: `target`, `.mise/cache` (gitignored Cargo/rustc/mise build and cache outputs)
 
 ### Non-Goals and Forbidden Actions
 
@@ -51,7 +52,7 @@ Implement `crates/tooling/noko-archtest`, the automated architectural boundary v
 2. **Compile-time tier isolation (`RuleId::TierIsolation`)**: For tiered binaries under `bins/noko-*`, lower-tier binaries have zero transitive dependency on higher-tier crates (extensible tier table; vacuously clean when `bins/` is absent in Phase 0, enforced on synthetic graphs).
 3. **D20 plugin loose coupling (`RuleId::PluginCoupling`)**: Packages under `crates/plugins/*` never depend on `crates/core/*`, `crates/services/*`, `crates/app/*`, or `crates/desktop/*`, and `crates/services/*` never depend on `crates/plugins/*` (vacuously clean when absent in Phase 0, enforced on synthetic graphs).
 4. **Canonical `unsafe_code` lint boundary (`RuleId::UnsafeCodeBoundary`)**: Every regular workspace crate (including the transitional root package) must inherit `unsafe_code = "forbid"` (via `[lints] workspace = true` with root `[workspace.lints.rust] unsafe_code = "forbid"`, or explicit `unsafe_code = "forbid"`); ONLY the five canonical audited bridge crates (`noko-fsafe`, `noko-flock`, `noko-procrun`, `noko-plugin-apple`, `noko-desktop`) may set `unsafe_code = "deny"` (or remain on `"forbid"`). Zero crates may set `"allow"`/`"warn"` or contain `#![allow(unsafe_code)]` in any `.rs` file.
-5. **Environment isolation (`RuleId::EnvIsolation`)**: Zero `std::env::var`, `std::env::var_os`, `std::env::vars`, or `std::env::set_var` calls in runtime library source trees under `crates/**/src/**/*.rs` AND the retained transitional root runtime library (`src/lib.rs` and any root library modules under `src/`, excluding binary entrypoint `src/main.rs`). Explicitly excludes compile-time `build.rs` scripts (such as `noko-buildinfo/build.rs` reading `TARGET`), integration `tests/`, and configured composition-root/env-adapter modules.
+5. **Environment isolation (`RuleId::EnvIsolation`)**: Zero `std::env::var`, `std::env::var_os`, `std::env::vars`, `std::env::vars_os`, or `std::env::set_var` calls in runtime library source trees under `crates/**/src/**/*.rs` AND the retained transitional root runtime library (`src/lib.rs` and any root library modules under `src/`, excluding binary entrypoint `src/main.rs`). Explicitly excludes compile-time `build.rs` scripts (such as `noko-buildinfo/build.rs` reading `TARGET`), integration `tests/`, and configured composition-root/env-adapter modules.
 6. **D12 user-facing `"gateway"` ban (`RuleId::GatewayBan`)**: Zero case-insensitive occurrences of `"gateway"` in `noko-buildinfo` version strings, user-facing CLI help strings, or `packaging/homebrew/units.toml` descriptions (when `units.toml` exists; vacuously clean when absent in Phase 0, enforced on synthetic fixtures).
 7. **File length limit (`RuleId::FileLengthLimit`)**: Every `.rs` file strictly `< 1000` lines across `crates/`, `bins/`, and retained transitional root package sources (`src/lib.rs`, `src/main.rs`, and any modules under `src/`).
 
@@ -71,7 +72,7 @@ Implement `crates/tooling/noko-archtest`, the automated architectural boundary v
   - Synthetic Rule 2 violation: reader binary depending transitively on writer crate -> `RuleId::TierIsolation` naming binary and forbidden dep.
   - Synthetic Rule 3 violation: `crates/plugins/x` depending on `crates/core/noko-runner`, and `crates/services/noko-plugin` depending on `crates/plugins/x` -> `RuleId::PluginCoupling`.
   - Synthetic Rule 4 violation: non-bridge crate with `unsafe_code = "deny"`, or any crate containing actual code attribute `#![allow(unsafe_code)]` -> `RuleId::UnsafeCodeBoundary`; a string literal or comment containing `"#![allow(unsafe_code)]"` -> zero false positives.
-  - Synthetic Rule 5 violation: actual `std::env::var(...)` call in `crates/foundation/foo/src/lib.rs` -> `RuleId::EnvIsolation`; actual `std::env::var(...)` call in root `src/lib.rs` -> `RuleId::EnvIsolation`; string literal or comment containing `"std::env::var"` in library code -> zero false positives; `std::env::var("TARGET")` in `build.rs` -> allowed (no violation).
+  - Synthetic Rule 5 violation: actual `std::env::var(...)` call in `crates/foundation/foo/src/lib.rs` -> `RuleId::EnvIsolation`; actual `std::env::var(...)` and actual `std::env::vars_os()` calls in root `src/lib.rs` -> `RuleId::EnvIsolation`; string literal or comment containing `"std::env::var"` or `"std::env::vars_os"` in library code -> zero false positives; `std::env::var("TARGET")` in `build.rs` -> allowed (no violation).
   - Synthetic Rule 6 violation: `"gateway"` in `packaging/homebrew/units.toml` description or `noko-buildinfo` version text -> `RuleId::GatewayBan`.
   - Synthetic Rule 7 violation: 1000-line `.rs` file in `crates/foundation/foo/src/big.rs` -> `RuleId::FileLengthLimit`; 1000-line root `src/main.rs` and `src/lib.rs` -> `RuleId::FileLengthLimit`.
 
@@ -97,3 +98,6 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-28 (Step 4 Plan Creation)
 - Plan authored for Wave 3 execution after Waves 1–2, synchronized with Step 3 finding `IMPL00A-DES-02`.
+
+### Session: 2026-11-28 (Step 4 Plan Reconciliation)
+- Added `std::env::vars_os` to Rule 5 (`RuleId::EnvIsolation`) with real-call rejection fixture and literal-only control (`IMPL00A-DES-ARCHTEST-VARS-OS`), and declared `artifactRoots: ["target", ".mise/cache"]`.

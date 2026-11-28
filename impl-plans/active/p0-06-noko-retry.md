@@ -16,8 +16,9 @@ Implement `crates/foundation/noko-retry`: idempotent-only retry policy, integer-
 
 ### Write Ownership
 
-- **writePaths**: `crates/foundation/noko-retry/src`, `crates/foundation/noko-retry/tests`, `impl-plans/active/p0-06-noko-retry.md`
+- **writePaths**: `crates/foundation/noko-retry/src`, `crates/foundation/noko-retry/tests`, `impl-plans/active/p0-06-noko-retry.md`, `target`, `.mise/cache`
 - **sharedPaths**: `[]`
+- **artifactRoots**: `target`, `.mise/cache` (gitignored Cargo/rustc/mise build and cache outputs)
 
 ### Non-Goals and Forbidden Actions
 

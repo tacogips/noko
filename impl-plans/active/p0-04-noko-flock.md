@@ -16,8 +16,9 @@ Implement `crates/foundation/noko-flock`: POSIX advisory `flock(2)` file locks (
 
 ### Write Ownership
 
-- **writePaths**: `crates/foundation/noko-flock/src`, `crates/foundation/noko-flock/tests`, `impl-plans/active/p0-04-noko-flock.md`
+- **writePaths**: `crates/foundation/noko-flock/src`, `crates/foundation/noko-flock/tests`, `impl-plans/active/p0-04-noko-flock.md`, `target`, `.mise/cache`
 - **sharedPaths**: `[]`
+- **artifactRoots**: `target`, `.mise/cache` (gitignored Cargo/rustc/mise build and cache outputs)
 
 ### Non-Goals and Forbidden Actions
 

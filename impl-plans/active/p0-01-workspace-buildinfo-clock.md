@@ -16,8 +16,9 @@ The project owner explicitly authorized starting `IMPL-00A` Phase 0 Part A now w
 
 ### Write Ownership
 
-- **writePaths**: `Cargo.toml`, `VERSION`, `Cargo.lock`, `src/lib.rs`, `src/main.rs`, `crates/foundation/noko-buildinfo`, `crates/foundation/noko-clock`, `crates/foundation/noko-redact/Cargo.toml`, `crates/foundation/noko-redact/src/lib.rs`, `crates/foundation/noko-fsafe/Cargo.toml`, `crates/foundation/noko-fsafe/src/lib.rs`, `crates/foundation/noko-flock/Cargo.toml`, `crates/foundation/noko-flock/src/lib.rs`, `crates/foundation/noko-httpx/Cargo.toml`, `crates/foundation/noko-httpx/src/lib.rs`, `crates/foundation/noko-retry/Cargo.toml`, `crates/foundation/noko-retry/src/lib.rs`, `crates/tooling/noko-archtest/Cargo.toml`, `crates/tooling/noko-archtest/src/lib.rs`, `impl-plans/active/p0-01-workspace-buildinfo-clock.md`
+- **writePaths**: `Cargo.toml`, `VERSION`, `Cargo.lock`, `src/lib.rs`, `src/main.rs`, `crates/foundation/noko-buildinfo`, `crates/foundation/noko-clock`, `crates/foundation/noko-redact/Cargo.toml`, `crates/foundation/noko-redact/src/lib.rs`, `crates/foundation/noko-fsafe/Cargo.toml`, `crates/foundation/noko-fsafe/src/lib.rs`, `crates/foundation/noko-flock/Cargo.toml`, `crates/foundation/noko-flock/src/lib.rs`, `crates/foundation/noko-httpx/Cargo.toml`, `crates/foundation/noko-httpx/src/lib.rs`, `crates/foundation/noko-retry/Cargo.toml`, `crates/foundation/noko-retry/src/lib.rs`, `crates/tooling/noko-archtest/Cargo.toml`, `crates/tooling/noko-archtest/src/lib.rs`, `impl-plans/active/p0-01-workspace-buildinfo-clock.md`, `target`, `.mise/cache`
 - **sharedPaths**: `[]`
+- **artifactRoots**: `target`, `.mise/cache` (gitignored Cargo/rustc/mise build and cache outputs; recorded as bounded digest manifests rather than full-content snapshots)
 
 ### Non-Goals and Forbidden Actions
 

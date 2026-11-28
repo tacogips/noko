@@ -16,8 +16,9 @@ Implement `crates/foundation/noko-httpx`: ephemeral fail-closed HTTP client seam
 
 ### Write Ownership
 
-- **writePaths**: `crates/foundation/noko-httpx/src`, `crates/foundation/noko-httpx/tests`, `impl-plans/active/p0-05-noko-httpx.md`
+- **writePaths**: `crates/foundation/noko-httpx/src`, `crates/foundation/noko-httpx/tests`, `impl-plans/active/p0-05-noko-httpx.md`, `target`, `.mise/cache`
 - **sharedPaths**: `[]`
+- **artifactRoots**: `target`, `.mise/cache` (gitignored Cargo/rustc/mise build and cache outputs)
 
 ### Non-Goals and Forbidden Actions
 
@@ -58,8 +59,8 @@ Implement `crates/foundation/noko-httpx`: ephemeral fail-closed HTTP client seam
 ## 4. Key Pitfalls and Required Test Cases
 
 - **Exact Lean 4 alignment (`Httpx.lean` + `WriteRetry.lean`)**:
-  - `AllowHosts(hosts)` MUST check `hosts.contains(target_host)` first (case-insensitive host normalization), refusing with zero forwarded requests whenever `hosts` is empty or target is unlisted, and applies `same_host_only = false`, `keep_credentials_on_same_host = false`, `resend_body = false`, `max_redirects = 10`.
-  - `Follow(rules)` with `rules.hosts.is_empty()` imposes no host-list restriction while still enforcing HTTPS-only, `!has_userinfo`, `hop_count < rules.max_redirects`, `same_host_only`, `307`/`308` body-replay refusal when `carries_body && !rules.resend_body`, and header stripping (`authorization`, `proxy-authorization`, `cookie` + `sensitive_headers`) unless `keep_credentials_on_same_host && origin_host == target_host`.
+  - **Canonical effective HTTPS authority normalization (`IMPL00A-DES-REDIRECT-AUTHORITY`)**: Map every HTTPS origin/target URL and every allowlist entry in `hosts` to canonical `<lowercase-host>:<effective-port>` (ASCII-lowercased host, bracketed IPv6 literal such as `[::1]:8443`, omitted HTTPS port normalized to `443`; empty, port-`0`, or malformed entries fail closed and never match). Explicit `host:port` entries match ONLY that exact port and never authorize another port; portless `host` entries normalize to `<lowercase-host>:443` and never authorize non-`443` ports. Both `same_host_only` and `keep_credentials_on_same_host` compare canonical effective HTTPS origin authorities (`origin_authority == target_authority`), NOT hostname alone: `https://example.test` and `https://example.test:443` share `example.test:443`, whereas any port change (`https://example.test:443` -> `https://example.test:8443`) is cross-origin and MUST strip `Authorization`, `Proxy-Authorization`, `Cookie`, and caller `sensitive_headers` on an otherwise eligible hop.
+  - **`AllowHosts` vs `Follow` and hop limits (`IMPL00A-DES-REDIRECT-HOP-LIMIT`)**: `AllowHosts(hosts)` checks `normalized_hosts.contains(target_authority)` first, refusing with `Err(HttpxError::RedirectRefused)` and zero forwarded requests whenever `hosts` is empty or the normalized target authority is unlisted, and applies fixed `max_redirects = 10` (refusing at `hop_count >= 10`), `same_host_only = false`, `keep_credentials_on_same_host = false`, `resend_body = false`. `Follow(rules)` with `rules.hosts.is_empty()` imposes no host-list restriction while enforcing HTTPS-only, `!has_userinfo`, configurable `hop_count < rules.max_redirects` (default `10`, refusing whenever `hop_count >= rules.max_redirects`), `same_host_only` (comparing effective HTTPS origin authority), `307`/`308` body-replay refusal when `carries_body && !rules.resend_body`, and header stripping (`authorization`, `proxy-authorization`, `cookie` + `sensitive_headers`) unless `keep_credentials_on_same_host && origin_authority == target_authority`.
   - `DispatchTracker::classify`: `ever_handed_over` is sticky across attempts; `AttemptStart` resets `pre_handoff_failure_observed = false` and `cur = Attempt::default()`; `DnsDone(false) | ConnectDone(false) | TlsFailed` sets `pre_handoff_failure_observed = true`; `ConnHandedOver(reused)` sets `ever_handed_over = true` and advances stage to `RequestWriting`.
   - `PublicIpGuard` MUST reject IPv4 loopback, RFC1918, link-local (`169.254.0.0/16`), CGNAT (`100.64.0.0/10`), multicast, broadcast, unspecified, reserved/doc ranges, AND IPv6 loopback, unspecified, ULA (`fc00::/7`), link-local (`fe80::/10`), multicast, AND IPv4-mapped IPv6 (`::ffff:0:0/96`) checked against IPv4 rules.
   - `read_body`: stop reading as soon as `limit + 1` bytes arrive, drop partial buffer, return `Err(HttpxError::BodyTooLarge { limit })`.
@@ -67,8 +68,12 @@ Implement `crates/foundation/noko-httpx`: ephemeral fail-closed HTTP client seam
 - **Test cases (input -> expected)**:
   - `Set-Cookie` from `wiremock` server -> NOT echoed on subsequent requests from same `HttpxClient`.
   - Default `RefuseRedirects` -> returns `3xx` response unfollowed.
-  - `AllowHosts([])` on eligible bodyless HTTPS `302` -> `Err(HttpxError::RedirectRefused)` with zero forwarded requests; `Follow(RedirectRules::default())` (empty `hosts`) on same eligible HTTPS `302` -> follows while stripping `Authorization`/`Proxy-Authorization`/`Cookie` and rejecting `http://`, userinfo, and `> 10` hops.
-  - **Mandatory 307/308 body-replay test (live loopback TLS via `rcgen` + `hyper` + `tokio-rustls`)**: `POST` with non-empty body to allowlisted HTTPS origin returning `307` and `308` -> `Err(HttpxError::RedirectRefused)` and **zero requests** received by the redirect target server.
+  - `AllowHosts([])` on eligible bodyless HTTPS `302` -> `Err(HttpxError::RedirectRefused)` with zero forwarded requests; `Follow(RedirectRules::default())` (empty `hosts`) on same eligible HTTPS `302` -> follows while stripping `Authorization`/`Proxy-Authorization`/`Cookie` and rejecting `http://`, userinfo, and `hop_count >= 10`.
+  - **Cross-port credential & allowlist authority tests (`IMPL00A-DES-REDIRECT-AUTHORITY`)**:
+    - Bodyless HTTPS `302` from `https://example.test:443` to `https://example.test:8443` under `Follow` (empty `hosts`, `same_host_only = false`, `keep_credentials_on_same_host = true`) -> follows hop while stripping `Authorization`, `Proxy-Authorization`, `Cookie`, and caller `sensitive_headers`; same effective origin `https://example.test` -> `https://example.test:443` -> retains them.
+    - Bodyless HTTPS `302` to `https://example.test:8443` under `AllowHosts(["example.test:443"])` and separately under `AllowHosts(["example.test"])` -> `Err(HttpxError::RedirectRefused)` with zero forwarded requests.
+  - **Hop-limit boundary tests (`IMPL00A-DES-REDIRECT-HOP-LIMIT`)**: `Follow` with `max_redirects = 11` permits an eligible hop at `hop_count = 10` and refuses at `hop_count = 11`; default `Follow` (`max_redirects = 10`) and `AllowHosts` refuse at `hop_count = 10`.
+  - **Mandatory 307/308 body-replay test (live loopback TLS via `rcgen` + `hyper` + `tokio-rustls`)**: `POST` with non-empty body to port-qualified allowlisted HTTPS origin (`AllowHosts([format!("127.0.0.1:{target_port}")])` or `localhost:{target_port}`) returning `307` and `308` -> `Err(HttpxError::RedirectRefused)` and **zero requests** received by the redirect target server.
   - `PublicIpGuard` on `127.0.0.1`, `10.0.0.1`, `169.254.169.254`, `100.64.0.1`, `::1`, `fc00::1`, `fe80::1`, `::ffff:127.0.0.1` -> `Err(SsrfBlocked)`; on `93.184.216.34` / `2606:2800:220:1::1` -> `Ok(())`; live dial to loopback with `PublicIpGuard` enabled -> blocked at connect time before TCP dial.
   - `read_body` at exact `limit` -> `Ok`; `limit + 1` -> `Err(BodyTooLarge)`; `read_body_prefix` on oversize -> `Ok((prefix_of_len_limit, true))`.
   - `parse_retry_after`: delta-seconds, IMF-fixdate, past date, malformed string, above `max_delay` under `RejectAbove` vs `ClampAbove`.
@@ -88,7 +93,7 @@ Run in foreground from repo root (all must exit `0`):
 ### Completion Criteria
 
 - [ ] All `noko-httpx` modules implemented matching `formal/NokoSpec/Foundation/Httpx.lean` and `Common/WriteRetry.lean`
-- [ ] Mandatory 307/308 HTTPS body-replay, `AllowHosts([])` refusal, SSRF IP guard, and positive-evidence `DispatchTracker` tests pass under `--locked`
+- [ ] Canonical effective HTTPS authority normalization, cross-port credential stripping, port-qualified allowlist refusal, hop-limit boundaries (`Follow` configurable default `10`, `AllowHosts` fixed `10`), mandatory `307`/`308` HTTPS body-replay refusal, `AllowHosts([])` refusal, SSRF IP guard, and positive-evidence `DispatchTracker` tests pass under `--locked`
 - [ ] Every file strictly `< 1000` lines; zero `unsafe`; zero `std::env` in `src/`; `fmt`, `clippy`, `nextest` exit `0`; Progress Log updated
 
 ---
@@ -97,3 +102,6 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-28 (Step 4 Plan Creation)
 - Plan authored for Wave 2 parallel execution after `p0-01-workspace-buildinfo-clock`, synchronized with Step 3 finding `IMPL00A-DES-03`.
+
+### Session: 2026-11-28 (Step 4 Plan Reconciliation)
+- Synchronized with accepted design findings `IMPL00A-DES-REDIRECT-AUTHORITY` (canonical `<lowercase-host>:<effective-port>` authority normalization and cross-port credential/allowlist counterexamples) and `IMPL00A-DES-REDIRECT-HOP-LIMIT` (configurable `Follow` hop limit defaulting to `10` vs fixed `10` for `AllowHosts`), and declared `artifactRoots: ["target", ".mise/cache"]`.

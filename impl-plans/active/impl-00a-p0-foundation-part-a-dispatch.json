@@ -2,9 +2,9 @@
   "taskId": "impl-00a-p0-foundation-part-a",
   "workflowMode": "issue-resolution",
   "implementationBranch": "impl/p0-workspace-fs-http",
-  "baseBranch": "main",
+  "baseBranch": "impl/p0-workspace-fs-http",
   "remote": "origin",
-  "originalHead": "0164451d6683acbf9a40f068bd3c3062a2ddfe44",
+  "originalHead": "4cb0d94fc451f84783412f5407b74ba3ad8ad17c",
   "designDocPaths": [
     "design-docs/specs/architecture.md",
     "design-docs/specs/dependencies.md",
@@ -32,9 +32,10 @@
     ],
     "constraints": [
       "OWNER AUTHORIZATION: Start Rust production implementation for IMPL-00A now without blocking on GATE-0 or W8-REC-06.",
+      "ARTIFACT ROOTS: Every dispatched child implementation item declares artifactRoots: [\"target\", \".mise/cache\"] (matching writePaths) so gitignored cargo/rustc/mise build artifacts are authorized and never treated as blockers.",
       "Preserve fast dev/release build profiles in root Cargo.toml verbatim.",
       "Follow AGENTS.md and design-docs/specs/decisions.md (D1-D21): Rust edition 2024 (rustc 1.100.0 via mise), CARGO_TERM_QUIET=true, no Rust file >= 1000 lines, unsafe_code = \"forbid\" at workspace lint level (only audited bridge crates noko-fsafe and noko-flock may override to \"deny\"), zero \"gateway\" in user-facing text (D12).",
-      "Keep each child implementation plan focused (1-2 crates per child) with strictly disjoint writePaths within parallel waves and --locked verification in Waves 2-3.",
+      "Keep each child implementation plan focused (1-2 crates per child) with strictly disjoint source writePaths within parallel waves and --locked verification in Waves 2-3.",
       "Use ring (not aws-lc-rs) for rustls, tokio-rustls, and rcgen to avoid CMake/NASM build drift.",
       "Write everything in English with zero emojis, no tool attribution, no Co-Authored-By trailers, and no private email addresses."
     ],
@@ -48,16 +49,16 @@
         "rationale": "Preserves unmodified mise.toml task compatibility (cargo build, cargo check, cargo run, cargo clippy, cargo nextest) while supporting --workspace invocations and fast dev profiles."
       },
       {
-        "decision": "Pin ring backend across rustls, tokio-rustls, and rcgen and include tokio \"macros\" in non-dev dependencies where needed",
-        "rationale": "Avoids aws-lc-rs CMake/NASM build drift and ensures --lib checks succeed cleanly without dev-dependency feature unification."
+        "decision": "Direct hyper/hyper-util/tower + tokio-rustls/rustls (ring) transport with no ambient proxy reads, canonical effective HTTPS authority normalization (<lowercase-host>:<effective-port>), and configurable Follow hop limit (default 10) vs fixed-10 AllowHosts",
+        "rationale": "Avoids aws-lc-rs CMake/NASM drift and reqwest opacity, prevents cross-port credential leakage and allowlist bypass, and aligns 1-to-1 with formal/NokoSpec/Foundation/Httpx.lean."
       },
       {
         "decision": "Strict Lean 4 parity for noko-fsafe (Fsafe.lean), noko-flock (Flock.lean), noko-httpx (Httpx.lean + WriteRetry.lean), and noko-retry (Retry.lean)",
-        "rationale": "Guarantees exact alignment on split_rel(\"\"), check_owner_policy precedence, re-entrant HeldToken/LockRegistry semantics, AllowHosts([]) refusal, 307/308 body-replay refusal, positive-evidence DispatchTracker, 2^62 ms saturation, basis-point jitter, and Retry-After exhaustion."
+        "rationale": "Guarantees exact alignment on split_rel(\"\"), check_owner_policy precedence, re-entrant HeldToken/LockRegistry semantics, canonical authority comparison, AllowHosts([]) refusal, 307/308 body-replay refusal, positive-evidence DispatchTracker, 2^62 ms saturation, basis-point jitter, and Retry-After exhaustion."
       },
       {
-        "decision": "Comment- and string-literal-aware source scanning in noko-archtest Rules 4 and 5 without exempting noko-archtest/src/ wholesale",
-        "rationale": "Prevents false positives on pattern literals in noko-archtest while still enforcing Rule 4 (#![allow(unsafe_code)]) and Rule 5 (std::env::var*) across all library crates and transitional root src/lib.rs."
+        "decision": "Comment- and string-literal-aware source scanning in noko-archtest Rules 4 and 5 (covering std::env::{var,var_os,vars,vars_os,set_var}) without exempting noko-archtest/src/ wholesale",
+        "rationale": "Prevents false positives on pattern literals in noko-archtest while still enforcing Rule 4 (#![allow(unsafe_code)]) and Rule 5 ambient environment isolation across all library crates and transitional root src/lib.rs."
       }
     ],
     "intentionalTradeoffs": [
@@ -71,9 +72,9 @@
       "noko-redact longest-first overlapping secret replacement, invalid UTF-8 raw-byte redaction without panicking, non-leaking Debug, and case/separator-normalized sensitive JSON keys.",
       "noko-fsafe split_rel(\"\") == Ok(vec![]), split_leaf(\"\") == Err(InvalidPath), O_NONBLOCK FIFO rejection as SpecialFile, hard-link rejection, exclusive rename onto existing target, macOS /var -> /private/var root-owned symlink handling, fault-hook temp cleanup, and zero fd leaks.",
       "noko-flock cross-process exclusion, Shared/Exclusive matrix, out-of-order re-entrant guard drop, forged/stale/cross-registry HeldToken -> InvalidHolder, same-holder Shared->Exclusive contention, cancellation cleanup, and zero fd leaks.",
-      "noko-httpx AllowHosts([]) refusing all redirects with zero forwarded requests, live loopback HTTPS 307/308 body-replay refusal, PublicIpGuard IPv4/IPv6/IPv4-mapped SSRF blocking, bounded read_body limit+1 rejection, Retry-After RejectAbove vs ClampAbove, and positive-evidence DispatchTracker classification.",
+      "noko-httpx canonical effective HTTPS authority (<lowercase-host>:<effective-port>) cross-port credential stripping (https://example.test:443 -> :8443 under Follow) and port-qualified allowlist refusal (AllowHosts([\"example.test:443\"]) refusing :8443), Follow max_redirects = 11 allowing hop 10 and refusing 11 vs default 10 / AllowHosts fixed 10, AllowHosts([]) refusing all redirects with zero forwarded requests, live loopback HTTPS 307/308 body-replay refusal, PublicIpGuard IPv4/IPv6/IPv4-mapped SSRF blocking, bounded read_body limit+1 rejection, Retry-After RejectAbove vs ClampAbove, and positive-evidence DispatchTracker classification.",
       "noko-retry NonRetryable before MethodNotRetryable precedence, MAX_DURATION_MS = 2^62 ms saturation without overflow, RetryPolicy::backoff deterministic jitter scaling (125/300/400 ms at attempts 0/1/2), Retry-After elapsed-budget exhaustion without clamping, and cancelled sleep not added to backoff_total.",
-      "noko-archtest Rule 4/5 comment and string-literal awareness, build.rs and tests/ exemptions, root src/lib.rs Rule 5 coverage, and root src/{lib,main}.rs Rule 7 line-limit coverage."
+      "noko-archtest Rule 4/5 comment and string-literal awareness including std::env::vars_os real-call rejection and literal-only control, build.rs and tests/ exemptions, root src/lib.rs Rule 5 coverage, and root src/{lib,main}.rs Rule 7 line-limit coverage."
     ],
     "outOfScopeEdgeCases": [
       "Non-Unix OS native syscall implementations for noko-fsafe and noko-flock (clean compiling Unsupported stubs are in scope; full Windows implementation is out of scope).",
@@ -120,10 +121,15 @@
         "crates/foundation/noko-retry/src/lib.rs",
         "crates/tooling/noko-archtest/Cargo.toml",
         "crates/tooling/noko-archtest/src/lib.rs",
-        "impl-plans/active/p0-01-workspace-buildinfo-clock.md"
+        "impl-plans/active/p0-01-workspace-buildinfo-clock.md",
+        "target",
+        ".mise/cache"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
       "acceptanceCriteria": [
         "Root VERSION (0.1.0), workspace Cargo.toml (preserving fast dev/release profiles and transitional root noko package), and Cargo.lock are created and resolve cleanly under --locked.",
         "All 6 Wave 2/3 member manifests and minimal compiling src/lib.rs stubs exist with exact [lints] boundaries (unsafe_code = \"deny\" only for noko-fsafe and noko-flock; workspace = true for others) and ring-only TLS/rcgen dependencies.",
@@ -147,10 +153,15 @@
       "writePaths": [
         "crates/foundation/noko-redact/src",
         "crates/foundation/noko-redact/tests",
-        "impl-plans/active/p0-02-noko-redact.md"
+        "impl-plans/active/p0-02-noko-redact.md",
+        "target",
+        ".mise/cache"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
       "acceptanceCriteria": [
         "Redactor, is_sensitive_key, redact_str, redact_bytes, and redact_json are implemented across crates/foundation/noko-redact/src/{lib,json}.rs with non-leaking Debug and longest-first replacement.",
         "All unit and proptest cases (overlapping secrets, min_secret_len, nested sensitive JSON keys, invalid UTF-8 bytes) pass under --locked.",
@@ -173,10 +184,15 @@
       "writePaths": [
         "crates/foundation/noko-fsafe/src",
         "crates/foundation/noko-fsafe/tests",
-        "impl-plans/active/p0-03-noko-fsafe.md"
+        "impl-plans/active/p0-03-noko-fsafe.md",
+        "target",
+        ".mise/cache"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
       "acceptanceCriteria": [
         "All noko-fsafe modules (lib, error, path, hooks, sys_unix, sys_other, root, tree, private) are implemented matching formal/NokoSpec/Foundation/Fsafe.lean.",
         "Zero crate-level #![allow(unsafe_code)]; every item-scoped unsafe has an explicit // SAFETY: comment; zero std::env::var* in src/.",
@@ -199,10 +215,15 @@
       "writePaths": [
         "crates/foundation/noko-flock/src",
         "crates/foundation/noko-flock/tests",
-        "impl-plans/active/p0-04-noko-flock.md"
+        "impl-plans/active/p0-04-noko-flock.md",
+        "target",
+        ".mise/cache"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
       "acceptanceCriteria": [
         "LockFile (Unix + non-Unix stub) and injected LockRegistry / HeldToken / LockGuard are implemented matching formal/NokoSpec/Foundation/Flock.lean.",
         "Zero crate-level #![allow(unsafe_code)], zero thread-local/global static registries, and zero std::env in src/.",
@@ -225,13 +246,18 @@
       "writePaths": [
         "crates/foundation/noko-httpx/src",
         "crates/foundation/noko-httpx/tests",
-        "impl-plans/active/p0-05-noko-httpx.md"
+        "impl-plans/active/p0-05-noko-httpx.md",
+        "target",
+        ".mise/cache"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
       "acceptanceCriteria": [
         "All noko-httpx modules (lib, error, stage, observer, dispatch, redirect, ssrf, body, retry_after, client) are implemented matching formal/NokoSpec/Foundation/Httpx.lean and Common/WriteRetry.lean.",
-        "Mandatory live loopback HTTPS 307/308 body-replay refusal, AllowHosts([]) refusal, no-cookie-jar, PublicIpGuard SSRF, bounded body, Retry-After, positive-evidence DispatchTracker, and proptest suites pass under --locked.",
+        "Canonical effective HTTPS authority normalization (<lowercase-host>:<effective-port>), cross-port credential stripping (https://example.test:443 -> :8443 under Follow), port-qualified allowlist refusal (AllowHosts([\"example.test:443\"]) refusing :8443), hop-limit boundaries (Follow configurable default 10, AllowHosts fixed 10), mandatory live loopback HTTPS 307/308 body-replay refusal, AllowHosts([]) refusal, no-cookie-jar, PublicIpGuard SSRF, bounded body, Retry-After, positive-evidence DispatchTracker, and proptest suites pass under --locked.",
         "Every file is strictly < 1000 lines with zero unsafe and zero std::env in src/; check --lib, fmt, clippy -D warnings, and nextest exit 0; Progress Log updated."
       ],
       "verification": [
@@ -250,10 +276,15 @@
       "writePaths": [
         "crates/foundation/noko-retry/src",
         "crates/foundation/noko-retry/tests",
-        "impl-plans/active/p0-06-noko-retry.md"
+        "impl-plans/active/p0-06-noko-retry.md",
+        "target",
+        ".mise/cache"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
       "acceptanceCriteria": [
         "noko-retry (lib, jitter, policy, loop_exec) is implemented matching formal/NokoSpec/Foundation/Retry.lean (stop-reason precedence, MAX_DURATION_MS = 2^62 ms cap, basis-point jitter, Retry-After exhaustion, pre-sleep/mid-sleep cancellation accounting).",
         "All unit, FakeClock, deterministic jitter (125/300/400 ms backoff and 125/150/100 ms isolated helper), and proptest cases pass under --locked.",
@@ -280,13 +311,18 @@
       "writePaths": [
         "crates/tooling/noko-archtest/src",
         "crates/tooling/noko-archtest/tests",
-        "impl-plans/active/p0-07-noko-archtest.md"
+        "impl-plans/active/p0-07-noko-archtest.md",
+        "target",
+        ".mise/cache"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
       "acceptanceCriteria": [
-        "All 7 architectural boundary rules are implemented in crates/tooling/noko-archtest/src/{lib,metadata,rules,scan}.rs with comment- and string-literal-aware scanning for Rules 4 and 5.",
-        "Live Phase 0 workspace passes all 7 rules cleanly and every synthetic violation fixture (including root src/lib.rs Rule 5 and root src/{lib,main}.rs Rule 7) is rejected with clear diagnostics.",
+        "All 7 architectural boundary rules are implemented in crates/tooling/noko-archtest/src/{lib,metadata,rules,scan}.rs with comment- and string-literal-aware scanning for Rules 4 and 5 (including std::env::{var,var_os,vars,vars_os,set_var}).",
+        "Live Phase 0 workspace passes all 7 rules cleanly and every synthetic violation fixture (including root src/lib.rs Rule 5 var and vars_os real-call rejections with literal-only controls, plus root src/{lib,main}.rs Rule 7) is rejected with clear diagnostics.",
         "Every file is strictly < 1000 lines with zero unsafe and zero std::env in src/; check --lib, fmt, clippy -D warnings, and nextest exit 0; Progress Log updated."
       ],
       "verification": [

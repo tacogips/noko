@@ -43,7 +43,7 @@ This document defines the Rust crate selection for the **noko** workspace (`D15`
 
 | Capability | Selected Crate(s) | Key Features / Usage | Rationale & Rejected Alternatives |
 |------------|-------------------|----------------------|-----------------------------------|
-| HTTP client (`noko-httpx`, tools) | `reqwest`, `http`, `hyper`, `hyper-util`, `tower`, `url` | `rustls-tls`, `json`, `stream`, `multipart`, `http2`, `default-features = false` | Pure-Rust TLS (`rustls`), ephemeral no-cookie clients, fail-closed redirect policies (refusing body-preserving `307`/`308` under `AllowHosts`), custom DNS/connect-time SSRF IP guard, and a custom `hyper`/`tower` transport observer seam that positively records pre-handoff DNS/connect/TLS failures while defaulting to `Outcome::Unknown` whenever connection hand-over occurred or dispatch evidence is missing/ambiguous across pooled or reused connections. |
+| HTTP client (`noko-httpx`, tools) | `hyper`, `hyper-util`, `http`, `http-body-util`, `tower`, `rustls`, `tokio-rustls`, `rustls-pki-types`, `webpki-roots`, `url` (plus `reqwest` if needed by later higher-layer tools) | `rustls` and `tokio-rustls` pinned with `default-features = false` + `ring` + `tls12` (never `aws-lc-rs`); `hyper` `client`/`http1`/`http2` | Pure-Rust TLS (`rustls` on `ring` to avoid `aws-lc-rs` CMake/NASM build drift), ephemeral no-cookie clients, fail-closed redirect policies (refusing body-preserving `307`/`308` under `AllowHosts` and `AllowHosts([])`), custom DNS/connect-time SSRF IP guard, and a custom `hyper`/`tower` transport observer seam that positively records pre-handoff DNS/connect/TLS failures while defaulting to `Outcome::Unknown` whenever connection hand-over occurred or dispatch evidence is missing/ambiguous across pooled or reused connections. |
 | HTTP server (`noko-server`) | `axum`, `tower`, `tower-http` | Routing, middleware, CSRF, request limits, static asset serving | Idiomatic Tokio/Hyper server stack (`D19`). |
 | GraphQL (`noko-graphql`, `noko-tool-kit`) | `async-graphql`, `async-graphql-axum` | Strongly-typed SDL generation, query execution, Axum integration | Eliminates hand-written GraphQL executor boilerplate while guaranteeing every exposed schema field is backed by a real resolver. |
 | Passkeys (`noko-server`, `auth`) | `webauthn-rs` | FIDO2 / WebAuthn registration and authentication | Audited Rust WebAuthn implementation replacing `swift-webauthn` / `go-webauthn`. |
@@ -66,7 +66,7 @@ This document defines the Rust crate selection for the **noko** workspace (`D15`
 |------------|-----------------------|-------|
 | Test runner | `cargo-nextest` | Fast parallel test execution (`mise run test`). |
 | Property-based testing | `proptest` | Seeded input generation for Lean 4 differential oracle tests (`noko-formal-harness`). |
-| HTTP & filesystem test doubles | `wiremock`, `tempfile`, `cargo_metadata` | Deterministic HTTP stub servers, temp workspaces, and workspace dependency-graph tier checks (`noko-archtest`). |
+| HTTP & filesystem test doubles | `wiremock`, `rcgen` (`default-features = false` with `ring`, never `aws-lc-rs`), `tempfile`, `cargo_metadata` | Deterministic HTTP and loopback HTTPS TLS stub servers (for `noko-httpx` 307/308 conformance), temp workspaces, and workspace dependency-graph tier checks (`noko-archtest`). |
 
 ---
 

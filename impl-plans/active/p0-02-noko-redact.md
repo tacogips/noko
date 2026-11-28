@@ -16,8 +16,9 @@ Implement `crates/foundation/noko-redact`, the Phase 0 secret-redaction library 
 
 ### Write Ownership
 
-- **writePaths**: `crates/foundation/noko-redact/src`, `crates/foundation/noko-redact/tests`, `impl-plans/active/p0-02-noko-redact.md`
+- **writePaths**: `crates/foundation/noko-redact/src`, `crates/foundation/noko-redact/tests`, `impl-plans/active/p0-02-noko-redact.md`, `target`, `.mise/cache`
 - **sharedPaths**: `[]`
+- **artifactRoots**: `target`, `.mise/cache` (gitignored Cargo/rustc/mise build and cache outputs)
 
 ### Non-Goals and Forbidden Actions
 

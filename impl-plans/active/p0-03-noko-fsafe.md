@@ -16,8 +16,9 @@ Implement `crates/foundation/noko-fsafe`: symlink- and TOCTOU-safe fd-pinned fil
 
 ### Write Ownership
 
-- **writePaths**: `crates/foundation/noko-fsafe/src`, `crates/foundation/noko-fsafe/tests`, `impl-plans/active/p0-03-noko-fsafe.md`
+- **writePaths**: `crates/foundation/noko-fsafe/src`, `crates/foundation/noko-fsafe/tests`, `impl-plans/active/p0-03-noko-fsafe.md`, `target`, `.mise/cache`
 - **sharedPaths**: `[]`
+- **artifactRoots**: `target`, `.mise/cache` (gitignored Cargo/rustc/mise build and cache outputs)
 
 ### Non-Goals and Forbidden Actions
 
