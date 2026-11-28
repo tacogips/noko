@@ -1,7 +1,7 @@
 # IMPL-02 Wave 3: CLI Vendor Drivers (CliTurn, Claude Code, Cursor CLI, Antigravity)
 
 **Plan ID**: `p2-06-cli-drivers`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrellas**: `impl-plans/active/p2-aiagents-core-drivers.md`, `impl-plans/active/p2-aiagents-codex-antigravity.md`
 **Depends On**: `p2-01-workspace-core-contracts`, `p2-02-routing-policy`, `p2-03-proc-lineexchange`
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§§1.1, 5.2, 5.4, 8.1 item 3); `formal/NokoSpec/Agents/AgentDriverPolicy.lean`
@@ -94,9 +94,9 @@ Run in foreground from repo root (all must exit `0`; scoped strictly to owned fi
 
 ### Completion Criteria
 
-- [ ] `cliturn`, `claudecode`, `cursor`, and `antigravity` drivers implemented with every `.rs` file `< 1000` lines and zero `std::env` calls.
-- [ ] All unit, `proptest`, and mock-CLI integration tests in `tests/cli_drivers.rs` pass under `--locked`.
-- [ ] All 3 verification commands exit `0`; Progress Log updated below.
+- [x] `cliturn`, `claudecode`, `cursor`, and `antigravity` drivers implemented with every `.rs` file `< 1000` lines and zero `std::env` calls.
+- [x] All unit, `proptest`, and mock-CLI integration tests in `tests/cli_drivers.rs` pass under `--locked`.
+- [x] All 3 verification commands exit `0`; Progress Log updated below.
 
 ---
 
@@ -105,3 +105,11 @@ Run in foreground from repo root (all must exit `0`; scoped strictly to owned fi
 ### Session: 2026-11-29
 - **Status**: Planned (Wave 3 parallel child plan authored for `IMPL-02`).
 - **Notes**: Disjoint from Wave 3 siblings `p2-07`, `p2-08`, `p2-09`.
+
+### Session: 2026-11-29 implementation
+- Implemented the shared CLI turn session and Claude Code, Cursor, and Antigravity drivers with mock CLI and property tests.
+- Scoped rustfmt and offline locked clippy passed; offline locked nextest passed 8/8. Complete logs: `tmp/impl-02-p2-aiagents/p2-06-cli-drivers/check-agent-matrix-{fmt,clippy,nextest}.log`. Formal review remains pending.
+
+### Session: 2026-11-29 adversarial revision
+- Addressed P2-06-ADV-001, P2-06-ADV-002, and P2-06-ADV-003 with cancellation-safe delivery, cumulative usage events, and Cursor child-environment redaction; added regression coverage.
+- Scoped rustfmt and offline locked clippy passed; offline locked nextest passed 10/10. Complete logs: `tmp/impl-02-p2-aiagents/p2-06-cli-drivers/check-agent-revision-{fmt,clippy,nextest}.log`. Independent review remains pending.

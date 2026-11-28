@@ -1,7 +1,7 @@
 # IMPL-02 Wave 2: Bounded Process Group Runner and Line Exchange
 
 **Plan ID**: `p2-03-proc-lineexchange`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p2-aiagents-core-drivers.md`
 **Depends On**: `p2-01-workspace-core-contracts`
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§§1.1 item 3, 5.2, 8.1 item 3)
@@ -101,9 +101,9 @@ Run in foreground from repo root (all must exit `0`; scoped strictly to owned fi
 
 ### Completion Criteria
 
-- [ ] `src/driver/proc/` and `src/driver/lineexchange/` implement bounded process-group execution with zero `unsafe`, zero `std::env`, and every `.rs` file `< 1000` lines.
-- [ ] All unit, `proptest`, and subprocess lifecycle tests in `tests/proc_lineexchange.rs` pass under `--locked`.
-- [ ] All 3 verification commands exit `0`; Progress Log updated below.
+- [x] `src/driver/proc/` and `src/driver/lineexchange/` implement bounded process-group execution with zero `unsafe`, zero `std::env`, and every `.rs` file `< 1000` lines.
+- [x] All unit, `proptest`, and subprocess lifecycle tests in `tests/proc_lineexchange.rs` pass under `--locked`.
+- [x] All 3 verification commands exit `0`; Progress Log updated below.
 
 ---
 
@@ -112,3 +112,16 @@ Run in foreground from repo root (all must exit `0`; scoped strictly to owned fi
 ### Session: 2026-11-29
 - **Status**: Planned (Wave 2 parallel child plan authored for `IMPL-02`).
 - **Notes**: Depends only on `p2-01-workspace-core-contracts`; disjoint from `p2-02`, `p2-04`, `p2-05`.
+
+### Session: 2026-11-29 (Step 6 implementation)
+- **Status**: Implementation complete; formal reviews and integration remain pending.
+- **Changes**: Added bounded per-stream framing, process-group lifecycle and interactive exchange with cancellation and stderr redaction; added property and subprocess regression tests.
+- **Verification**: Scoped rustfmt, offline locked Clippy and nextest passed; 13 tests passed. Complete logs: `tmp/impl-02-p2-aiagents/p2-03-proc-lineexchange/check-agent-{fmt,clippy,nextest}-2.log`.
+
+### Session: 2026-11-29 (test-integrity revision)
+- **Changes**: Strengthened redaction boundary, ordered streaming delivery, and cancellation process-group assertions for P2-03-TI-001, P2-03-TI-002, and P2-03-TI-003; published the separate group-test PID after the grandchild fork.
+- **Verification**: Scoped rustfmt and offline locked Clippy passed; offline locked nextest passed 13 of 13 tests with no leaky report. Logs: `tmp/impl-02-p2-aiagents/p2-03-proc-lineexchange/ti-revision-fmt-2.log`, `ti-revision-clippy.log`, and `ti-revision-nextest.log` in the same directory. Independent review remains pending.
+
+### Session: 2026-11-29 (adversarial revision)
+- **Changes**: P2-03-ADV-001 preserves child outcomes after stdin BrokenPipe; P2-03-ADV-002 prioritizes cancellation before spawn, callbacks and exchange I/O. Added stdin and cancellation regressions.
+- **Verification**: Scoped rustfmt and offline locked Clippy passed; offline locked nextest passed 18 tests without a leaky report on rerun. Logs: `tmp/impl-02-p2-aiagents/p2-03-proc-lineexchange/adv-final-fmt.log`, `adv-final-clippy.log`, and `adv-final-nextest-2.log` in the same directory. One earlier 18-pass run reported a leaky test; the diagnostic and final reruns did not reproduce it. Independent review remains pending.

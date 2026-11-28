@@ -1,7 +1,7 @@
 # IMPL-02 Wave 2: HTTP Transport, Bounded SSE Streaming, and WriteRetry Gate
 
 **Plan ID**: `p2-04-httpturn-transport`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p2-aiagents-core-drivers.md`
 **Depends On**: `p2-01-workspace-core-contracts`
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§§1.1 item 2, 5.2, 6, 7.1, 8.1 item 3); `formal/NokoSpec/Common/WriteRetry.lean`
@@ -102,9 +102,9 @@ Run in foreground from repo root (all must exit `0`; scoped strictly to owned fi
 
 ### Completion Criteria
 
-- [ ] `src/driver/httpturn/` implements `HttpxTransport`, `WriteRetry` gate, SSE framing, and redaction-before-truncation with zero `reqwest`, zero `std::env`, and every `.rs` file `< 1000` lines.
-- [ ] All unit, `wiremock`, and `proptest` cases in `tests/httpturn_transport.rs` pass under `--locked`.
-- [ ] All 3 verification commands exit `0`; Progress Log updated below.
+- [x] `src/driver/httpturn/` implements `HttpxTransport`, `WriteRetry` gate, SSE framing, and redaction-before-truncation with zero `reqwest`, zero `std::env`, and every `.rs` file `< 1000` lines.
+- [x] All unit, `wiremock`, and `proptest` cases in `tests/httpturn_transport.rs` pass under `--locked`.
+- [x] All 3 verification commands exit `0`; Progress Log updated below.
 
 ---
 
@@ -113,3 +113,8 @@ Run in foreground from repo root (all must exit `0`; scoped strictly to owned fi
 ### Session: 2026-11-29
 - **Status**: Planned (Wave 2 parallel child plan authored for `IMPL-02`).
 - **Notes**: Depends only on `p2-01-workspace-core-contracts`; disjoint from `p2-02`, `p2-03`, `p2-05`.
+
+### Session: 2026-11-29 — implementation
+- **Status**: Implementation and scoped verification complete; formal review pending.
+- **Changes**: Added HTTP transport, conservative retry, bounded SSE framing, and redacted error excerpts with focused integration and property tests.
+- **Verification**: All three plan commands exited 0; nextest ran 11 tests with 11 passing. Complete logs: `tmp/impl-02-p2-aiagents/p2-04-httpturn-transport/final-{fmt,clippy,nextest}.log`.

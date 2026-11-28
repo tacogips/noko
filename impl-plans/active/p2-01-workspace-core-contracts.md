@@ -1,7 +1,7 @@
 # IMPL-02 Wave 1: Workspace Wiring, Core Contracts, Env, and Executor Seams
 
 **Plan ID**: `p2-01-workspace-core-contracts`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrellas**: `impl-plans/active/p2-aiagents-core-drivers.md`, `impl-plans/active/p2-aiagents-codex-antigravity.md`, `impl-plans/active/p2-aiagents-agent-cli-embed.md`
 **Depends On**: None
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§§1.1, 1.2, 5.1, 6, 7.2, 8.1 item 3, 8.2 item 8); `design-docs/specs/architecture.md` (§§1.2, 2, 3.3, 7.1, 7.2); `design-docs/specs/decisions.md` (`D1`–`D21`); `formal/NokoSpec/Agents/AgentDriverPolicy.lean`
@@ -152,9 +152,9 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] Root `Cargo.toml` wires `"crates/ai-agents/*"` and `"bins/*"`, appends both crates to `default-members`, preserves build profiles verbatim, and updates `Cargo.lock` strictly offline.
-- [ ] `crates/ai-agents/noko-ai-agents/Cargo.toml`, `bins/noko-ai-agents/Cargo.toml`, stub `bins/noko-ai-agents/src/main.rs`, frozen module tree, `core/`, `env.rs`, and `executor.rs` are implemented with every `.rs` file `< 1000` lines.
-- [ ] All 5 verification commands exit `0`; Progress Log updated below.
+- [x] Root `Cargo.toml` wires `"crates/ai-agents/*"` and `"bins/*"`, appends both crates to `default-members`, preserves build profiles verbatim, and updates `Cargo.lock` strictly offline.
+- [x] `crates/ai-agents/noko-ai-agents/Cargo.toml`, `bins/noko-ai-agents/Cargo.toml`, stub `bins/noko-ai-agents/src/main.rs`, frozen module tree, `core/`, `env.rs`, and `executor.rs` are implemented with every `.rs` file `< 1000` lines.
+- [x] All 5 verification commands exit `0`; Progress Log updated below.
 
 ---
 
@@ -163,3 +163,19 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29
 - **Status**: Planned (Wave 1 child plan authored for `IMPL-02`).
 - **Notes**: Ready for execution.
+
+### Session: 2026-11-29 (implementation)
+- **Status**: Implementation complete; formal review remains pending.
+- **Completed**: Workspace and offline lockfile wiring, frozen module stubs, core contracts, environment resolution, executor seams, and core contract tests.
+- **Verification**: All five section 5 commands exited 0; core contracts passed 10 tests and architecture checks passed 13 tests. Nextest marked one architecture test leaky. Complete final logs are in `tmp/impl-02-p2-aiagents/p2-01-workspace-core-contracts/` with `-final2-verification.log` suffix.
+- **Notes**: The predeclared downstream dependencies generate Cargo unused-dependency warnings. Dependent plans and formal reviews remain pending.
+
+### Session: 2026-11-29 (test integrity revision P2-01-TI-001)
+- **Completed**: Strengthened the readiness test with temporary executable and non-executable fixtures, restored CWD via a drop guard, and covered empty and populated PATH, executable permissions, and protocol-first precedence.
+- **Verification**: All five section 5 commands exited 0 on the revised source; core contracts passed 10 tests and architecture checks passed 13 tests. Complete logs: `tmp/impl-02-p2-aiagents/p2-01-workspace-core-contracts/ti001-check.log`, `ti001-fmt.log`, `ti001-clippy.log`, `ti001-core.log`, and `ti001-archtest.log` in the same directory.
+- **Review**: Independent re-review remains pending.
+
+### Session: 2026-11-29 (integration review revision)
+- **Completed**: Resolved IMPL02-W1-ENV-VENDOR-ALIASES for all four CLI vendors and IMPL02-W1-SCRIPTED-PERMISSION-CANCEL by completing cooperative permission cleanup before returning cancellation. Added regression coverage for aliases, conflicts, precedence, cleanup, and suppressed later events.
+- **Verification**: All five section 5 commands exited 0; core contracts passed 12 tests and architecture checks passed 13 tests. Complete logs are `tmp/impl-02-p2-aiagents/p2-01-workspace-core-contracts/revision-check.log`, `revision-fmt.log`, `revision-clippy.log`, `revision-core.log`, and `revision-archtest.log` in the same directory.
+- **Review**: Independent re-review remains pending.

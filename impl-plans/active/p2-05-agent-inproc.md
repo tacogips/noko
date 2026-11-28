@@ -1,7 +1,7 @@
 # IMPL-02 Wave 3: Dual-Stack ACP Agent, Bridges, and In-Process Host
 
 **Plan ID**: `p2-05-agent-inproc`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p2-aiagents-agent-cli-embed.md`
 **Depends On**: `p2-01-workspace-core-contracts`, `p2-02-routing-policy`
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§§1.1 item 3, 5.1, 5.5, 7.2, 8.1 item 3); `formal/NokoSpec/Protocol/AcpStateMachine.lean`; `formal/NokoSpec/Agents/AgentDriverPolicy.lean`
@@ -132,3 +132,24 @@ Run in foreground from repo root (all must exit `0`; scoped strictly to owned fi
 ### Session: 2026-11-29
 - **Status**: Planned (Wave 3 parallel child plan authored for `IMPL-02`).
 - **Notes**: Depends on `p2-01-workspace-core-contracts` and `p2-02-routing-policy`; disjoint from Wave 3 siblings `p2-06`, `p2-07`, `p2-08`, `p2-09`.
+
+### Session: 2026-11-29 — implementation in progress
+- **Status**: In Progress. Added initial dual-stack agent, permission and stream bridges, embedded host, cancellation-aware callbacks, and focused integration tests.
+- **Remaining**: Complete and verify the pinned session configuration, v2 admission and stream contracts, two-session permission behavior, and embedded shutdown/read-loop regressions. The implementation is not accepted or complete.
+- **Evidence**: Per-edit intentions and snapshots are in `tmp/impl-02-p2-aiagents/p2-05-agent-inproc/`. Offline library compilation was reported successful in `agent-check-attempt-07.log`.
+- **Scoped verification**: Final source `rustfmt`, offline locked Clippy, and offline locked nextest exited 0; nextest ran 5 tests, all passed. Complete logs: `tmp/impl-02-p2-aiagents/p2-05-agent-inproc/check-agent-{fmt,clippy,nextest}-02.log`. These tests do not yet establish all required regressions.
+
+### Session: 2026-11-29 — continuation 1
+- Corrected host shutdown ordering and zero-budget polling; scoped permission tool IDs and active cancellation registration.
+- Added host callback, permission shutdown, configuration, admission, MCP and zero-budget tests. Scoped rustfmt, offline locked Clippy, and nextest exited 0; nextest passed 9 tests. Logs: `tmp/impl-02-p2-aiagents/p2-05-agent-inproc/check-agent-{fmt,clippy,nextest}-04.log`.
+- **Remaining**: Host-level elicitation read-loop and HomeKept versus expired-budget precedence regressions, plus complete held-prompt, stream and permission behavioral coverage. Completion criteria remain unchecked.
+
+### Session: 2026-11-29 — continuation 2
+- Preserved terminal tool status on later updates and woke held v2 admissions during close. Added host elicitation shutdown, zero-budget HomeKept precedence, held FIFO and stream bridge regressions.
+- Scoped rustfmt, offline locked Clippy and nextest exited 0; all 13 integration tests passed. Logs: `tmp/impl-02-p2-aiagents/p2-05-agent-inproc/check-agent-{fmt,clippy,nextest}-06.log`.
+- **Remaining**: Verify all pinned contracts and missing cases, including healthy overlapping permission reuse, stream-before-permission ordering, plan ID scoping and tool settlement. Completion criteria remain unchecked.
+
+### Session: 2026-11-29 — further implementation
+- Enforced absolute cwd for new sessions and suppressed updates after terminal tool status. Added cwd, terminal status, plan ID and tool settlement assertions.
+- Scoped rustfmt, offline locked Clippy and nextest exited 0; 13 tests passed. Logs: `tmp/impl-02-p2-aiagents/p2-05-agent-inproc/check-agent-{fmt,clippy,nextest}-07.log`.
+- **Remaining**: Session close/delete/resume/list semantics, concurrent v1 prompt rejection, v2 replay, healthy permission reuse and stream-before-permission regressions remain incomplete. The test file is 990 lines; additional test organization requires an authorized test path while preserving the less-than-1000-line limit. Completion criteria remain unchecked.

@@ -1,7 +1,7 @@
 # IMPL-02 Wave 3: HTTP Vendor Drivers (OpenAI, Anthropic, Gemini, OpenRouter, Cursor API)
 
 **Plan ID**: `p2-07-http-vendors`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p2-aiagents-core-drivers.md`
 **Depends On**: `p2-01-workspace-core-contracts`, `p2-02-routing-policy`, `p2-04-httpturn-transport`
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§§1.1, 5.2, 6, 8.1 item 3); `formal/NokoSpec/Common/WriteRetry.lean`
@@ -79,13 +79,28 @@ Run in foreground from repo root (all must exit `0`; scoped strictly to owned fi
 
 ### Completion Criteria
 
-- [ ] All 5 HTTP vendor drivers implemented atop `driver::httpturn` with zero `reqwest`, zero `std::env`, and every `.rs` file `< 1000` lines.
-- [ ] All vendor protocol, redaction, `WriteRetry`, and `CursorApiOptions` tests in `tests/http_vendors.rs` pass under `--locked`.
-- [ ] All 3 verification commands exit `0`; Progress Log updated below.
+- [x] All 5 HTTP vendor drivers implemented atop `driver::httpturn` with zero `reqwest`, zero `std::env`, and every `.rs` file `< 1000` lines.
+- [x] All vendor protocol, redaction, `WriteRetry`, and `CursorApiOptions` tests in `tests/http_vendors.rs` pass under `--locked`.
+- [x] All 3 verification commands exit `0`; Progress Log updated below.
 
 ---
 
 ## 6. Progress Log
+
+### Session: 2026-11-29 (adversarial revision)
+- Addressed P2-07-ADV-001, P2-07-ADV-002, and P2-07-ADV-003 with canonical stop reasons, protocol and policy preflight, and redacted streaming error handling that preserves session IDs; added regressions for each.
+- Scoped rustfmt and offline locked clippy passed; offline locked nextest passed 16 tests. Complete logs: `tmp/impl-02-p2-aiagents/p2-07-http-vendors/adv-revision-20261129-{fmt,clippy,nextest}.log`. Independent re-review remains downstream.
+
+### Session: 2026-11-29 (encoded credential redaction)
+- Registered Gemini form-encoded credentials for redaction and added a transport-error regression for spaces and plus signs.
+- Scoped rustfmt and offline locked clippy passed; offline locked nextest passed 13 tests. Complete logs: `tmp/impl-02-p2-aiagents/p2-07-http-vendors/encoded-key-final-{fmt,clippy,nextest}.log`. Formal reviews remain downstream.
+
+### Session: 2026-11-29 (implementation)
+- Implemented the five HTTP drivers and scoped protocol, retry, redaction, Cursor options, and incremental streaming regressions.
+- Scoped rustfmt passed and offline locked nextest passed 12 tests; see `tmp/impl-02-p2-aiagents/p2-07-http-vendors/check-agent-02-{fmt,nextest}.log`.
+- Scoped clippy exited 101 on `clippy::collapsible_if` in sibling-owned `src/inproc/mod.rs:125`; see `tmp/impl-02-p2-aiagents/p2-07-http-vendors/check-agent-02-clippy.log`. Rerun after the sibling repair. Formal reviews remain downstream.
+- Continuation reran the exact scoped clippy command; it still exited 101 on the same sibling-owned warning. Complete log: `tmp/impl-02-p2-aiagents/p2-07-http-vendors/continuation-01-clippy.log`.
+- A later rerun exposed a test mutex guard held across awaits; scoped the guard without removing assertions. Final scoped rustfmt and offline locked clippy passed, and nextest passed all 12 tests. Logs: `tmp/impl-02-p2-aiagents/p2-07-http-vendors/continuation-02-final-{fmt,clippy,nextest}.log`. Formal reviews remain downstream.
 
 ### Session: 2026-11-29
 - **Status**: Planned (Wave 3 parallel child plan authored for `IMPL-02`).

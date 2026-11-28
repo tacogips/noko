@@ -1,7 +1,7 @@
 # IMPL-02 Wave 2: Provider Routing, MCP Mapping, Tool-Policy Presets, and Trusted Templates
 
 **Plan ID**: `p2-02-routing-policy`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p2-aiagents-core-drivers.md`
 **Depends On**: `p2-01-workspace-core-contracts`
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§§1.1, 1.2, 5.1, 7.2, 8.1 item 3); `formal/NokoSpec/Agents/AgentDriverPolicy.lean` (lines 87–93, 135–191)
@@ -102,9 +102,9 @@ Run in foreground from repo root (all must exit `0`; scoped strictly to owned fi
 
 ### Completion Criteria
 
-- [ ] `src/routing/` and `src/policy/` implement all pinned contracts with every `.rs` file `< 1000` lines and zero `std::env` calls.
-- [ ] All unit and `proptest` cases in `tests/routing_policy.rs` pass under `--locked`.
-- [ ] All 3 verification commands exit `0`; Progress Log updated below.
+- [x] `src/routing/` and `src/policy/` implement all pinned contracts with every `.rs` file `< 1000` lines and zero `std::env` calls.
+- [x] All unit and `proptest` cases in `tests/routing_policy.rs` pass under `--locked`.
+- [x] All 3 verification commands exit `0`; Progress Log updated below.
 
 ---
 
@@ -113,3 +113,8 @@ Run in foreground from repo root (all must exit `0`; scoped strictly to owned fi
 ### Session: 2026-11-29
 - **Status**: Planned (Wave 2 parallel child plan authored for `IMPL-02`).
 - **Notes**: Depends only on `p2-01-workspace-core-contracts`; disjoint from `p2-03`, `p2-04`, `p2-05`.
+
+### Session: 2026-11-29 — implementation
+- Implemented provider routing, MCP validation and rendering, tool-policy presets, and trusted template resolution; added seven routing and policy tests including property tests.
+- Scoped rustfmt, offline locked clippy, and offline locked nextest passed (7 tests); complete logs: `tmp/impl-02-p2-aiagents/p2-02-routing-policy/{fmt-final2,clippy-final2,test-final2}.log`.
+- Formal test-integrity and adversarial reviews and serial integration review remain downstream.

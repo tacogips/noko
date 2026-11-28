@@ -1,7 +1,7 @@
 # IMPL-02 Wave 3: Non-ACP HTTP Utilities (Models/Pricing, Decisions, Transcription)
 
 **Plan ID**: `p2-08-http-utilities`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p2-aiagents-agent-cli-embed.md`
 **Depends On**: `p2-01-workspace-core-contracts`, `p2-02-routing-policy`, `p2-04-httpturn-transport`
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§§1.1, 5.5, 6, 7.2, 8.1 item 3, 8.2 item 5); `formal/NokoSpec/Agents/AgentDriverPolicy.lean` (lines 192–228); `formal/NokoSpec/Common/WriteRetry.lean`
@@ -96,9 +96,9 @@ Run in foreground from repo root (all must exit `0`; scoped strictly to owned fi
 
 ### Completion Criteria
 
-- [ ] `models`, `decisions`, `transcription`, and `assets/model-prices.json` implemented with zero `reqwest`, zero `std::env`, and every `.rs` file `< 1000` lines.
-- [ ] All unit and `proptest` suites in `tests/http_utilities.rs` pass under `--locked`.
-- [ ] All 3 verification commands exit `0`; Progress Log updated below.
+- [x] `models`, `decisions`, `transcription`, and `assets/model-prices.json` implemented with zero `reqwest`, zero `std::env`, and every `.rs` file `< 1000` lines.
+- [x] All unit and `proptest` suites in `tests/http_utilities.rs` pass under `--locked`.
+- [x] All 3 verification commands exit `0`; Progress Log updated below.
 
 ---
 
@@ -107,3 +107,17 @@ Run in foreground from repo root (all must exit `0`; scoped strictly to owned fi
 ### Session: 2026-11-29
 - **Status**: Planned (Wave 3 parallel child plan authored for `IMPL-02`).
 - **Notes**: Disjoint from Wave 3 siblings `p2-06`, `p2-07`, `p2-09`.
+
+### Session: 2026-11-29 — Implementation
+- **Status**: Implementation complete; formal review and combined-tree integration remain downstream.
+- **Notes**: Implemented model pricing and cache fallback, replay-safe decisions, and provider-specific transcription with validation and redaction. The decisions adapter prevents retries for unwritten `Sending` failures; shared transport behavior requires integration review.
+- **Self-check**: Corrected invalid decision protocol handling and strengthened oversized-response, pricing fallback, and invalid-response assertions.
+- **Verification**: Scoped rustfmt and offline locked clippy exited 0; offline locked nextest passed 14 tests. Complete logs: `tmp/impl-02-p2-aiagents/p2-08-http-utilities/check-agent-final3-fmt.log`, `check-agent-final3-clippy.log`, and `check-agent-final3-nextest.log` in the same directory.
+
+### Session: 2026-11-29 — Test-integrity revision
+- **Changes**: Addressed P2-08-TI-001 through P2-08-TI-003 with boundary-prefix redaction assertions, missing-file validation ordering, partitioned property inputs, and deterministic classification precedence tests. Preserved existing tests.
+- **Verification**: Scoped rustfmt and offline locked clippy exited 0; offline locked nextest passed 16 tests. Complete logs: `tmp/impl-02-p2-aiagents/p2-08-http-utilities/check-agent-ti-revision-fmt.log`, `check-agent-ti-revision-clippy.log`, and `check-agent-ti-revision-nextest.log` in the same directory. Independent review remains pending.
+
+### Session: 2026-11-29 — Adversarial revision
+- **Changes**: Addressed P2-08-ADV-001 with vendor-specific model authentication and Cursor API base URL; addressed P2-08-ADV-002 with provider error signal extraction and regression tests for classification and Retry-After.
+- **Verification**: Scoped rustfmt and offline locked clippy exited 0; offline locked nextest passed 18 tests. Complete logs: `tmp/impl-02-p2-aiagents/p2-08-http-utilities/check-agent-adv-revision-fmt.log`, `check-agent-adv-revision-clippy.log`, and `check-agent-adv-revision-nextest.log` in the same directory. Independent review remains pending.

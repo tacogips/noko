@@ -150,3 +150,21 @@ Run in foreground from repo root (all must exit `0`; scoped strictly to owned fi
 ### Session: 2026-11-29
 - **Status**: Planned (Wave 3 parallel child plan authored for `IMPL-02`).
 - **Notes**: Disjoint from Wave 3 siblings `p2-06`, `p2-07`, `p2-08`.
+
+### Session: 2026-11-29 (partial implementation)
+- **Status**: In Progress. Added preliminary ingress filtering, argument translation, pinned-descriptor validation helpers, and focused tests.
+- **Remaining**: Complete isolated home provisioning and guarded auth write-back, app-server lifecycle, approvals, crash recovery, full translation coverage, and the required regression matrix. All completion criteria remain open.
+- **Evidence**: Per-edit intentions and verification logs are under `tmp/impl-02-p2-aiagents/p2-09-codex-driver/`.
+
+### Session: 2026-11-29 (continuation 1)
+- **Status**: In Progress. Added bounded ACL-checked credential candidate validation, zeroized bytes, SHA-256 digest classification, and focused tests.
+- **Remaining**: Isolated home provisioning, coordinated publication and cleanup, approvals, app-server/session lifecycle, crash recovery, and the full required regression matrix. Completion criteria remain open.
+
+### Session: 2026-11-29 (continuation 2)
+- **Status**: In Progress. Added preliminary fail-closed approval response mapping and focused tests.
+- **Remaining**: Concurrent approval dispatch and elicitation, secure home provisioning and guarded write-back, app-server/session lifecycle, crash recovery, and the required full regression matrix. Completion criteria remain open.
+
+### Session: 2026-11-29 (translation revision)
+- **Status**: In Progress. Reject inline values on no-value switches without exposing those values; added a regression covering bare and invalid inline forms.
+- **Verification**: Scoped rustfmt and offline locked clippy passed; offline locked nextest passed 8 tests with `NOKO_TEST_LIVE_CODEX` unset. Complete logs are under `tmp/impl-02-p2-aiagents/p2-09-codex-driver/translation-revision-*-20261129.log`.
+- **Remaining**: Secure home provisioning and guarded write-back, app-server and session lifecycle, concurrent approvals, crash recovery, remaining translation behavior, and the full required regression matrix. All completion criteria remain open.

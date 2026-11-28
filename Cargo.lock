@@ -1242,6 +1242,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "noko-ai-agents"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "chrono",
+ "http",
+ "http-body-util",
+ "hyper",
+ "noko-acp",
+ "noko-buildinfo",
+ "noko-cliargs",
+ "noko-clock",
+ "noko-flock",
+ "noko-fsafe",
+ "noko-httpx",
+ "noko-procrun",
+ "noko-redact",
+ "noko-retry",
+ "proptest",
+ "ring",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "url",
+ "uuid",
+ "wiremock",
+ "zeroize",
+]
+
+[[package]]
+name = "noko-ai-agents-cli"
+version = "0.1.0"
+dependencies = [
+ "noko-ai-agents",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "noko-archtest"
 version = "0.1.0"
 dependencies = [

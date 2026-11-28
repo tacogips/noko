@@ -1,0 +1,46 @@
+[package]
+name = "noko-ai-agents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+noko-acp = { path = "../../sdk/noko-acp" }
+noko-buildinfo = { path = "../../foundation/noko-buildinfo" }
+noko-cliargs = { path = "../../foundation/noko-cliargs" }
+noko-clock = { path = "../../foundation/noko-clock" }
+noko-flock = { path = "../../foundation/noko-flock" }
+noko-fsafe = { path = "../../foundation/noko-fsafe" }
+noko-httpx = { path = "../../foundation/noko-httpx" }
+noko-procrun = { path = "../../foundation/noko-procrun" }
+noko-redact = { path = "../../foundation/noko-redact" }
+noko-retry = { path = "../../foundation/noko-retry" }
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+ring.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio-util.workspace = true
+url.workspace = true
+zeroize.workspace = true
+hyper = { workspace = true, features = ["client", "http1", "http2"] }
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+uuid = { workspace = true, features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process"] }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock.workspace = true

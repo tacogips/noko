@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/foundation/*", "crates/sdk/*", "crates/tooling/*"]
+members = ["crates/foundation/*", "crates/sdk/*", "crates/ai-agents/*", "crates/tooling/*", "bins/*"]
 default-members = [
     ".",
     "crates/foundation/noko-buildinfo",
@@ -24,6 +24,8 @@ default-members = [
     "crates/foundation/noko-jsengine",
     "crates/foundation/noko-regexpx",
     "crates/tooling/noko-release-units",
+    "crates/ai-agents/noko-ai-agents",
+    "bins/noko-ai-agents",
 ]
 
 [workspace.package]
