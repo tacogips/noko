@@ -1,0 +1,734 @@
+{
+  "taskId": "impl-03b-p3b-plugins-social-web-apple",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "impl/p3b-plugins-social-web-apple",
+  "baseBranch": "impl/p3b-plugins-social-web-apple",
+  "remote": "origin",
+  "originalHead": "8ea04bbb8817a730f2053f0dd5b07f92b92133c2",
+  "designDocPaths": [
+    "design-docs/specs/architecture.md",
+    "design-docs/specs/command.md",
+    "design-docs/specs/dependencies.md",
+    "design-docs/specs/design-plugins-social-web-apple.md",
+    "design-docs/specs/decisions.md"
+  ],
+  "evidenceRoot": "tmp/impl-03b-p3b-plugins-social-web-apple",
+  "reviewContext": {
+    "issueReference": "IMPL-03B",
+    "userProblem": "Implement Phase 3B Official Plugins (Social, Messaging, Web, Webhooky, S3, Anydoc) plus the D16 standalone macOS Apple CLI: deliver all 10 loosely-coupled D20 official plugins (x, instagram, meta-marketing, tiktok-business, resend, thread, web, webhooky, s3, anydoc) under crates/plugins/ with declarative herdr-style noko-plugin.toml manifests and 18 standalone/plugin bins/noko-* CLIs, plus the D16 standalone-only Apple CLI (crates/plugins/apple/*, bins/noko-apple, bins/noko-apple-reader, zero noko-plugin.toml, clean non-macOS stubs), wired into root Cargo.toml and offline-frozen Cargo.lock, satisfying design-plugins-social-web-apple.md, decisions.md (D1-D21), IMPL-03B-DR-01..DR-05, and all 5 SocialWebApple Lean 4 formal specifications.",
+    "requiredOutcomes": [
+      "Update crates/tooling/noko-release-units so both validate_workspace_catalog and validate_present_workspace_catalog enforce catalog-wide noko-meta-marketing-trusted-head-broker exclusion across actions, events, and startup of every official manifest while permitting crates/plugins/apple/ as the sole D16 standalone-only directory without noko-plugin.toml.",
+      "Scaffold and freeze all 91 Phase 3B library subcrates, 20 standalone/plugin binaries (18 official plugin binaries + 2 standalone Apple binaries), and 10 noko-plugin.toml manifests (zero Apple manifest) in root Cargo.toml and offline Cargo.lock across Waves 2 and 3 while preserving [profile.dev] and [profile.dev.package.\"*\"] verbatim and using only already-locked offline workspace crates.",
+      "Implement all 10 Social/Messaging/Web/Storage/Document D20 official plugins (x, instagram, meta-marketing, tiktok-business, resend, thread, web, webhooky, s3, anydoc) and the D16 standalone macOS Apple CLI (noko-apple, noko-apple-reader) across 11 strictly disjoint Wave 4 plans, strictly adhering to tier isolation, EnvMap isolation, unsafe_code = \"forbid\", D12 zero-gateway user prose, and <1000 lines per Rust source file.",
+      "Pass cargo fmt -- --check, cargo clippy --workspace --all-targets -- -D warnings, and cargo nextest run --workspace --locked (including live noko-archtest and noko-release-units checks) with exit code 0, plus Linux x86_64-unknown-linux-gnu D16 Apple stub verification (or explicit verification-gap reporting on macOS-only runners)."
+    ],
+    "nonGoals": [
+      "Editing AGENTS.md, CLAUDE.md, mise.toml, or formal/NokoSpec/.",
+      "Writing to /Users/taco/gits/tacogips/vemna or /Users/taco/gits/tacogips/riela.",
+      "Adding uncached third-party crates or performing network fetches during Cargo builds.",
+      "Creating a workflow noko-plugin.toml manifest for Apple (forbidden by D16) or binding noko-meta-marketing-trusted-head-broker in any official plugin manifest.",
+      "Implementing deferred release/verification tooling (deny.toml, scripts/*.sh, crates/tooling/noko-formal-harness, crates/tooling/noko-testgate).",
+      "Creating external Q&A files under design-docs/user-qa/.",
+      "Pushing branches, switching branches, or merging into another branch."
+    ],
+    "constraints": [
+      "OWNER AUTHORIZATION: Rust production implementation for IMPL-03B is explicitly authorized (architecture.md \u00a77.1); do not block on further owner rulings and resolve minor edge cases pragmatically in favor of safe macOS + Linux CLI behavior.",
+      "ARTIFACT ROOTS: Every dispatched child plan declares artifactRoots: [\"target\", \".mise/cache\"] matching writePaths entries.",
+      "Preserve fast dev build profiles in root Cargo.toml ([profile.dev] and [profile.dev.package.\"*\"]).",
+      "Follow AGENTS.md and design-docs/specs/decisions.md (D1-D21): Rust edition 2024, CARGO_TERM_QUIET=true, no Rust file >= 1000 lines, unsafe_code = \"forbid\" across all Phase 3B crates, zero \"gateway\" in user-facing text (D12), EnvMap isolation (zero std::env::var* in library crates), D16 Apple standalone-only, D20 herdr-style noko-plugin.toml + dual plugin/standalone CLI execution.",
+      "Keep each Wave 4 child plan focused on 1 plugin/domain with 100% pairwise/prefix-disjoint source writePaths, frozen Cargo.toml/Cargo.lock after Wave 3, and package-scoped offline --locked verification.",
+      "Write everything in English without emojis. Commits carry no tool attribution, no Co-Authored-By line, and no private email address."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "Four-wave acyclic DAG across 14 child plans: Wave 1 (p3b-01 release-units validation) -> Wave 2 (p3b-02a Social & Messaging 40-lib/14-bin scaffold) -> Wave 3 (p3b-02b Web/Webhooky/S3/Anydoc/Apple 51-lib/6-bin scaffold & final lockfile freeze) -> Wave 4 (11 fully parallel plugin/domain plans p3b-03..p3b-13)",
+        "rationale": "Separating release-units alignment (Wave 1) and splitting the 111-crate scaffold into two serial waves (Wave 2 + Wave 3) keeps every scaffold bounded while freezing Cargo.toml and Cargo.lock so all 11 Wave 4 workers run concurrently with 100% disjoint writePaths and offline --locked builds."
+      },
+      {
+        "decision": "IMPL-03B-DR-01: Offline-locked workspace crate & feature freeze (hyper/hyper-util/rustix exact locked features, tokio-rustls/rustls-pki-types/webpki-roots for Meta broker TLS, pure-Rust noko-plugin-anydoc-native 12-format converter, safe noko-procrun/stub Apple native bridge with unsafe_code = \"forbid\")",
+        "rationale": "Eliminates all uncached external crates, wazero/WASM blockers, and unsafe ObjC FFI while preserving strict CARGO_NET_OFFLINE=true --locked builds on both macOS and Linux."
+      },
+      {
+        "decision": "IMPL-03B-DR-02 & IMPL-03B-DR-03: Catalog-wide Meta broker exclusion in noko-release-units and D16 standalone-only crates/plugins/apple/ alignment",
+        "rationale": "Both validate_workspace_catalog and validate_present_workspace_catalog reject noko-meta-marketing-trusted-head-broker in actions/events/startup of any official manifest (preserving standalone CLI/Homebrew packaging) and reject crates/plugins/apple/noko-plugin.toml while permitting the standalone apple directory."
+      },
+      {
+        "decision": "IMPL-03B-DR-04 & IMPL-03B-DR-05: Safe rustix::fs fd-relative POSIX commit/read seams (PosixCommitOps + SyncTraceHook in s3/backend-posix, SafeRootReader + AnydocRaceHooks in anydoc) and direct offline unit/proptest theorem coverage",
+        "rationale": "Enables deterministic durability-sync and TOCTOU/FIFO/post-stat-growth regression tests with zero unsafe code, and verifies all 5 SocialWebApple Lean 4 policy modules offline without requiring deferred noko-formal-harness."
+      },
+      {
+        "decision": "Scoped per-plan Wave 4 verification (including p3b-13 Apple 23-package Linux scope) with workspace-wide gates reserved for Wave 2, Wave 3, and post-Wave-4 serial integration",
+        "rationale": "Prevents parallel Wave 4 workers from colliding on workspace-wide compilation or cross-plugin tests while preserving full workspace fmt/clippy/nextest/archtest/release-units verification at integration."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Six umbrella plans (impl-plans/active/p3-*.md) retain high-level domain traceability reconciled with IMPL-03B-DR-01..DR-05 while delegating execution to 14 single-responsibility child plans (impl-plans/active/p3b-*.md).",
+      "Apple macOS native capabilities use safe noko-procrun helper/osascript/NokoAppleNotifier.app execution on macOS and typed AppleError::PlatformUnavailable stubs on non-macOS, deferring objc2 FFI bridges so unsafe_code = \"forbid\" holds uniformly.",
+      "Deferred release/verification infrastructure (deny.toml, scripts/*.sh, noko-formal-harness, noko-testgate) remains outside IMPL-03B; Lean 4 theorem properties are verified via direct offline unit and proptest suites."
+    ],
+    "supportedEdgeCases": [
+      "Catalog-wide negative regression fixtures rejecting noko-meta-marketing-trusted-head-broker in both Meta and foreign official plugin manifests across actions, events, and startup, plus positive D16 standalone apple directory and negative apple/noko-plugin.toml rejection.",
+      "Compile-time tier isolation across all 20 Phase 3B binaries (reader/writer/broker/standalone splits) with meta-trustedhead and meta-cli-broker retaining zero meta-core/tier dependency edges and safe tokio::net::UnixStream::peer_cred UID checks.",
+      "WebPublicIpGuard DNS rebinding, redirect re-validation, IPv4-mapped IPv6/CGNAT/link-local/loopback blocking, and noko-acp dependency restricted exclusively to crates/plugins/web/llm.",
+      "Webhooky HMAC-SHA256 constant-time signature verification, replay-window/nonce eviction, SSRF-checked dispatch, and bounded delivery retries.",
+      "S3 SigV4 canonical signing, fd-relative PosixCommitOps strict/data/relaxed durability sync traces, and structured CancellationToken + JoinSet drain on stop.",
+      "Anydoc pure-Rust 12-format conversion on macOS + Linux, fd-relative SafeRootReader O_DIRECTORY|O_NOFOLLOW/O_NONBLOCK guards, post-stat growth cap enforcement, and operator-only NOKO_ANYDOC_BIN fallback.",
+      "Apple D16 standalone-only CLI (noko-apple, noko-apple-reader) with NokoAppleInfo.plist.tmpl and #[cfg(not(target_os = \"macos\"))] AppleError::PlatformUnavailable stubs."
+    ],
+    "outOfScopeEdgeCases": [
+      "Live network calls to X, Instagram, Meta Marketing, TikTok Business, Resend, Thread, public web, webhook, or S3 endpoints during default offline --locked test runs.",
+      "Workflow noko-plugin.toml binding for Apple or workflow execution of noko-meta-marketing-trusted-head-broker.",
+      "Unsafe objc2/CoreFoundation FFI bindings, wazero/WASM toolchains, or uncached crates."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/architecture.md",
+      "design-docs/specs/command.md",
+      "design-docs/specs/dependencies.md",
+      "design-docs/specs/design-plugins-social-web-apple.md",
+      "design-docs/specs/decisions.md",
+      "impl-plans/active/p3-plugin-x-instagram.md",
+      "impl-plans/active/p3-plugin-meta-tiktok.md",
+      "impl-plans/active/p3-plugin-resend-thread.md",
+      "impl-plans/active/p3-plugin-web-webhooky.md",
+      "impl-plans/active/p3-plugin-s3-anydoc.md",
+      "impl-plans/active/p3-apple-macos.md",
+      "impl-plans/active/p3b-01-release-units-validation.md",
+      "impl-plans/active/p3b-02a-scaffold-social-messaging.md",
+      "impl-plans/active/p3b-02b-scaffold-web-storage-apple.md",
+      "impl-plans/active/p3b-03-plugin-x.md",
+      "impl-plans/active/p3b-04-plugin-instagram.md",
+      "impl-plans/active/p3b-05-plugin-meta-marketing.md",
+      "impl-plans/active/p3b-06-plugin-tiktok-business.md",
+      "impl-plans/active/p3b-07-plugin-resend.md",
+      "impl-plans/active/p3b-08-plugin-thread.md",
+      "impl-plans/active/p3b-09-plugin-web.md",
+      "impl-plans/active/p3b-10-plugin-webhooky.md",
+      "impl-plans/active/p3b-11-plugin-s3.md",
+      "impl-plans/active/p3b-12-plugin-anydoc.md",
+      "impl-plans/active/p3b-13-apple-macos.md",
+      "formal/NokoSpec/Plugins/SocialWebApple/ApplePlatformGate.lean",
+      "formal/NokoSpec/Plugins/SocialWebApple/S3AnydocPolicy.lean",
+      "formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean",
+      "formal/NokoSpec/Plugins/SocialWebApple/WebPublicIpGuard.lean",
+      "formal/NokoSpec/Plugins/SocialWebApple/WebhookySecurity.lean"
+    ]
+  },
+  "plans": [
+    {
+      "planId": "p3b-01-release-units-validation",
+      "planPath": "impl-plans/active/p3b-01-release-units-validation.md",
+      "dependsOn": [],
+      "writePaths": [
+        "crates/tooling/noko-release-units/src",
+        "crates/tooling/noko-release-units/tests",
+        "impl-plans/active/p3b-01-release-units-validation.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "Both `validate_workspace_catalog` and `validate_present_workspace_catalog` enforce catalog-wide Meta broker exclusion across `actions`, `events`, and `startup`.",
+        "`validate_present_workspace_catalog` accepts `crates/plugins/apple/` without `noko-plugin.toml` while both validators reject `crates/plugins/apple/noko-plugin.toml`.",
+        "All positive and negative regression fixtures pass under `--locked`; Progress Log updated below."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-release-units -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-release-units --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-release-units --locked"
+      ]
+    },
+    {
+      "planId": "p3b-02a-scaffold-social-messaging",
+      "planPath": "impl-plans/active/p3b-02a-scaffold-social-messaging.md",
+      "dependsOn": [
+        "p3b-01-release-units-validation"
+      ],
+      "writePaths": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/plugins/x",
+        "crates/plugins/instagram",
+        "crates/plugins/meta-marketing",
+        "crates/plugins/tiktok-business",
+        "crates/plugins/resend",
+        "crates/plugins/thread",
+        "bins/noko-x-reader",
+        "bins/noko-x-writer",
+        "bins/noko-instagram-reader",
+        "bins/noko-instagram-writer",
+        "bins/noko-meta-marketing-reader",
+        "bins/noko-meta-marketing-writer",
+        "bins/noko-meta-marketing-deleter",
+        "bins/noko-meta-marketing-trusted-head-broker",
+        "bins/noko-tiktok-business-reader",
+        "bins/noko-tiktok-business-writer",
+        "bins/noko-resend-reader",
+        "bins/noko-resend-writer",
+        "bins/noko-thread-reader",
+        "bins/noko-thread-writer",
+        "impl-plans/active/p3b-02a-scaffold-social-messaging.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 40 library subcrates, 14 binaries, and 6 `noko-plugin.toml` manifests scaffolded and registered in `Cargo.toml` + `Cargo.lock`.",
+        "All 4 verification commands exit 0 offline under `--locked`; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo check --workspace --all-targets --locked",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy --workspace --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest -p noko-release-units --locked"
+      ]
+    },
+    {
+      "planId": "p3b-02b-scaffold-web-storage-apple",
+      "planPath": "impl-plans/active/p3b-02b-scaffold-web-storage-apple.md",
+      "dependsOn": [
+        "p3b-02a-scaffold-social-messaging"
+      ],
+      "writePaths": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/plugins/web",
+        "crates/plugins/webhooky",
+        "crates/plugins/s3",
+        "crates/plugins/anydoc",
+        "crates/plugins/apple",
+        "bins/noko-web",
+        "bins/noko-webhooky",
+        "bins/noko-s3",
+        "bins/noko-anydoc",
+        "bins/noko-apple",
+        "bins/noko-apple-reader",
+        "impl-plans/active/p3b-02b-scaffold-web-storage-apple.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 51 library subcrates, 6 binaries, and 4 `noko-plugin.toml` manifests (zero Apple manifest) scaffolded and frozen in `Cargo.toml` + `Cargo.lock`.",
+        "All 4 verification commands exit 0 offline under `--locked`; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo check --workspace --all-targets --locked",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy --workspace --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest -p noko-release-units --locked"
+      ]
+    },
+    {
+      "planId": "p3b-03-plugin-x",
+      "planPath": "impl-plans/active/p3b-03-plugin-x.md",
+      "dependsOn": [
+        "p3b-02b-scaffold-web-storage-apple"
+      ],
+      "writePaths": [
+        "crates/plugins/x/noko-plugin.toml",
+        "crates/plugins/x/core/src",
+        "crates/plugins/x/core/tests",
+        "crates/plugins/x/read/src",
+        "crates/plugins/x/read/tests",
+        "crates/plugins/x/write/src",
+        "crates/plugins/x/write/tests",
+        "crates/plugins/x/cli/src",
+        "crates/plugins/x/cli/tests",
+        "bins/noko-x-reader/src",
+        "bins/noko-x-writer/src",
+        "impl-plans/active/p3b-03-plugin-x.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 82 queries, 65 mutations, stream, sdk-reader, collect, digest, CLI, and tier binaries implemented with every `.rs` file `< 1000` lines.",
+        "All offline tests and verification commands pass under `--locked`; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-x-core -p noko-plugin-x-read -p noko-plugin-x-write -p noko-plugin-x-cli -p noko-x-reader -p noko-x-writer -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-x-core -p noko-plugin-x-read -p noko-plugin-x-write -p noko-plugin-x-cli -p noko-x-reader -p noko-x-writer --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-x-core -p noko-plugin-x-read -p noko-plugin-x-write -p noko-plugin-x-cli -p noko-x-reader -p noko-x-writer --locked"
+      ]
+    },
+    {
+      "planId": "p3b-04-plugin-instagram",
+      "planPath": "impl-plans/active/p3b-04-plugin-instagram.md",
+      "dependsOn": [
+        "p3b-02b-scaffold-web-storage-apple"
+      ],
+      "writePaths": [
+        "crates/plugins/instagram/noko-plugin.toml",
+        "crates/plugins/instagram/core/src",
+        "crates/plugins/instagram/core/tests",
+        "crates/plugins/instagram/webhook/src",
+        "crates/plugins/instagram/webhook/tests",
+        "crates/plugins/instagram/read/src",
+        "crates/plugins/instagram/read/tests",
+        "crates/plugins/instagram/write/src",
+        "crates/plugins/instagram/write/tests",
+        "crates/plugins/instagram/cli/src",
+        "crates/plugins/instagram/cli/tests",
+        "crates/plugins/instagram/cli-reader/src",
+        "crates/plugins/instagram/cli-reader/tests",
+        "crates/plugins/instagram/cli-writer/src",
+        "crates/plugins/instagram/cli-writer/tests",
+        "bins/noko-instagram-reader/src",
+        "bins/noko-instagram-writer/src",
+        "impl-plans/active/p3b-04-plugin-instagram.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 7 Instagram library crates and 2 tier binaries implemented (`< 1000` lines/file, `unsafe_code = \"forbid\"`).",
+        "All offline tests and verification commands pass under `--locked`; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-instagram-core -p noko-plugin-instagram-webhook -p noko-plugin-instagram-read -p noko-plugin-instagram-write -p noko-plugin-instagram-cli -p noko-plugin-instagram-cli-reader -p noko-plugin-instagram-cli-writer -p noko-instagram-reader -p noko-instagram-writer -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-instagram-core -p noko-plugin-instagram-webhook -p noko-plugin-instagram-read -p noko-plugin-instagram-write -p noko-plugin-instagram-cli -p noko-plugin-instagram-cli-reader -p noko-plugin-instagram-cli-writer -p noko-instagram-reader -p noko-instagram-writer --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-instagram-core -p noko-plugin-instagram-webhook -p noko-plugin-instagram-read -p noko-plugin-instagram-write -p noko-plugin-instagram-cli -p noko-plugin-instagram-cli-reader -p noko-plugin-instagram-cli-writer -p noko-instagram-reader -p noko-instagram-writer --locked"
+      ]
+    },
+    {
+      "planId": "p3b-05-plugin-meta-marketing",
+      "planPath": "impl-plans/active/p3b-05-plugin-meta-marketing.md",
+      "dependsOn": [
+        "p3b-02b-scaffold-web-storage-apple"
+      ],
+      "writePaths": [
+        "crates/plugins/meta-marketing/noko-plugin.toml",
+        "crates/plugins/meta-marketing/core/src",
+        "crates/plugins/meta-marketing/core/tests",
+        "crates/plugins/meta-marketing/catalog/src",
+        "crates/plugins/meta-marketing/catalog/tests",
+        "crates/plugins/meta-marketing/read/src",
+        "crates/plugins/meta-marketing/read/tests",
+        "crates/plugins/meta-marketing/deleter/src",
+        "crates/plugins/meta-marketing/deleter/tests",
+        "crates/plugins/meta-marketing/trustedhead/src",
+        "crates/plugins/meta-marketing/trustedhead/tests",
+        "crates/plugins/meta-marketing/journal/src",
+        "crates/plugins/meta-marketing/journal/tests",
+        "crates/plugins/meta-marketing/write/src",
+        "crates/plugins/meta-marketing/write/tests",
+        "crates/plugins/meta-marketing/cli-reader/src",
+        "crates/plugins/meta-marketing/cli-reader/tests",
+        "crates/plugins/meta-marketing/cli-deleter/src",
+        "crates/plugins/meta-marketing/cli-deleter/tests",
+        "crates/plugins/meta-marketing/cli-writer/src",
+        "crates/plugins/meta-marketing/cli-writer/tests",
+        "crates/plugins/meta-marketing/cli-broker/src",
+        "crates/plugins/meta-marketing/cli-broker/tests",
+        "bins/noko-meta-marketing-reader/src",
+        "bins/noko-meta-marketing-writer/src",
+        "bins/noko-meta-marketing-deleter/src",
+        "bins/noko-meta-marketing-trusted-head-broker/src",
+        "impl-plans/active/p3b-05-plugin-meta-marketing.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 11 Meta library crates and 4 isolated binaries implemented (`< 1000` lines/file, `unsafe_code = \"forbid\"`).",
+        "All offline/proptest Lean-invariant tests and verification commands pass under `--locked`; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-meta-core -p noko-plugin-meta-catalog -p noko-plugin-meta-read -p noko-plugin-meta-deleter -p noko-plugin-meta-trustedhead -p noko-plugin-meta-journal -p noko-plugin-meta-write -p noko-plugin-meta-cli-reader -p noko-plugin-meta-cli-deleter -p noko-plugin-meta-cli-writer -p noko-plugin-meta-cli-broker -p noko-meta-marketing-reader -p noko-meta-marketing-writer -p noko-meta-marketing-deleter -p noko-meta-marketing-trusted-head-broker -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-meta-core -p noko-plugin-meta-catalog -p noko-plugin-meta-read -p noko-plugin-meta-deleter -p noko-plugin-meta-trustedhead -p noko-plugin-meta-journal -p noko-plugin-meta-write -p noko-plugin-meta-cli-reader -p noko-plugin-meta-cli-deleter -p noko-plugin-meta-cli-writer -p noko-plugin-meta-cli-broker -p noko-meta-marketing-reader -p noko-meta-marketing-writer -p noko-meta-marketing-deleter -p noko-meta-marketing-trusted-head-broker --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-meta-core -p noko-plugin-meta-catalog -p noko-plugin-meta-read -p noko-plugin-meta-deleter -p noko-plugin-meta-trustedhead -p noko-plugin-meta-journal -p noko-plugin-meta-write -p noko-plugin-meta-cli-reader -p noko-plugin-meta-cli-deleter -p noko-plugin-meta-cli-writer -p noko-plugin-meta-cli-broker -p noko-meta-marketing-reader -p noko-meta-marketing-writer -p noko-meta-marketing-deleter -p noko-meta-marketing-trusted-head-broker --locked"
+      ]
+    },
+    {
+      "planId": "p3b-06-plugin-tiktok-business",
+      "planPath": "impl-plans/active/p3b-06-plugin-tiktok-business.md",
+      "dependsOn": [
+        "p3b-02b-scaffold-web-storage-apple"
+      ],
+      "writePaths": [
+        "crates/plugins/tiktok-business/noko-plugin.toml",
+        "crates/plugins/tiktok-business/core/src",
+        "crates/plugins/tiktok-business/core/tests",
+        "crates/plugins/tiktok-business/read/src",
+        "crates/plugins/tiktok-business/read/tests",
+        "crates/plugins/tiktok-business/write/src",
+        "crates/plugins/tiktok-business/write/tests",
+        "crates/plugins/tiktok-business/cli-reader/src",
+        "crates/plugins/tiktok-business/cli-reader/tests",
+        "crates/plugins/tiktok-business/cli-writer/src",
+        "crates/plugins/tiktok-business/cli-writer/tests",
+        "bins/noko-tiktok-business-reader/src",
+        "bins/noko-tiktok-business-writer/src",
+        "impl-plans/active/p3b-06-plugin-tiktok-business.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 5 TikTok library crates and 2 isolated binaries implemented (`< 1000` lines/file, `unsafe_code = \"forbid\"`).",
+        "All offline/proptest tests and verification commands pass under `--locked`; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-tiktok-core -p noko-plugin-tiktok-read -p noko-plugin-tiktok-write -p noko-plugin-tiktok-cli-reader -p noko-plugin-tiktok-cli-writer -p noko-tiktok-business-reader -p noko-tiktok-business-writer -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-tiktok-core -p noko-plugin-tiktok-read -p noko-plugin-tiktok-write -p noko-plugin-tiktok-cli-reader -p noko-plugin-tiktok-cli-writer -p noko-tiktok-business-reader -p noko-tiktok-business-writer --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-tiktok-core -p noko-plugin-tiktok-read -p noko-plugin-tiktok-write -p noko-plugin-tiktok-cli-reader -p noko-plugin-tiktok-cli-writer -p noko-tiktok-business-reader -p noko-tiktok-business-writer --locked"
+      ]
+    },
+    {
+      "planId": "p3b-07-plugin-resend",
+      "planPath": "impl-plans/active/p3b-07-plugin-resend.md",
+      "dependsOn": [
+        "p3b-02b-scaffold-web-storage-apple"
+      ],
+      "writePaths": [
+        "crates/plugins/resend/noko-plugin.toml",
+        "crates/plugins/resend/core/src",
+        "crates/plugins/resend/core/tests",
+        "crates/plugins/resend/model/src",
+        "crates/plugins/resend/model/tests",
+        "crates/plugins/resend/read/src",
+        "crates/plugins/resend/read/tests",
+        "crates/plugins/resend/write/src",
+        "crates/plugins/resend/write/tests",
+        "crates/plugins/resend/cli/src",
+        "crates/plugins/resend/cli/tests",
+        "crates/plugins/resend/cli-reader/src",
+        "crates/plugins/resend/cli-reader/tests",
+        "crates/plugins/resend/cli-writer/src",
+        "crates/plugins/resend/cli-writer/tests",
+        "bins/noko-resend-reader/src",
+        "bins/noko-resend-writer/src",
+        "impl-plans/active/p3b-07-plugin-resend.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 7 Resend library crates and 2 isolated binaries implemented (`< 1000` lines/file, `unsafe_code = \"forbid\"`).",
+        "All offline/proptest tests and verification commands pass under `--locked`; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-resend-core -p noko-plugin-resend-model -p noko-plugin-resend-read -p noko-plugin-resend-write -p noko-plugin-resend-cli -p noko-plugin-resend-cli-reader -p noko-plugin-resend-cli-writer -p noko-resend-reader -p noko-resend-writer -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-resend-core -p noko-plugin-resend-model -p noko-plugin-resend-read -p noko-plugin-resend-write -p noko-plugin-resend-cli -p noko-plugin-resend-cli-reader -p noko-plugin-resend-cli-writer -p noko-resend-reader -p noko-resend-writer --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-resend-core -p noko-plugin-resend-model -p noko-plugin-resend-read -p noko-plugin-resend-write -p noko-plugin-resend-cli -p noko-plugin-resend-cli-reader -p noko-plugin-resend-cli-writer -p noko-resend-reader -p noko-resend-writer --locked"
+      ]
+    },
+    {
+      "planId": "p3b-08-plugin-thread",
+      "planPath": "impl-plans/active/p3b-08-plugin-thread.md",
+      "dependsOn": [
+        "p3b-02b-scaffold-web-storage-apple"
+      ],
+      "writePaths": [
+        "crates/plugins/thread/noko-plugin.toml",
+        "crates/plugins/thread/core/src",
+        "crates/plugins/thread/core/tests",
+        "crates/plugins/thread/read/src",
+        "crates/plugins/thread/read/tests",
+        "crates/plugins/thread/write/src",
+        "crates/plugins/thread/write/tests",
+        "crates/plugins/thread/cli/src",
+        "crates/plugins/thread/cli/tests",
+        "crates/plugins/thread/cli-reader/src",
+        "crates/plugins/thread/cli-reader/tests",
+        "crates/plugins/thread/cli-writer/src",
+        "crates/plugins/thread/cli-writer/tests",
+        "bins/noko-thread-reader/src",
+        "bins/noko-thread-writer/src",
+        "impl-plans/active/p3b-08-plugin-thread.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 6 Thread library crates and 2 isolated binaries implemented (`< 1000` lines/file, `unsafe_code = \"forbid\"`).",
+        "All offline tests and verification commands pass under `--locked`; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-thread-core -p noko-plugin-thread-read -p noko-plugin-thread-write -p noko-plugin-thread-cli -p noko-plugin-thread-cli-reader -p noko-plugin-thread-cli-writer -p noko-thread-reader -p noko-thread-writer -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-thread-core -p noko-plugin-thread-read -p noko-plugin-thread-write -p noko-plugin-thread-cli -p noko-plugin-thread-cli-reader -p noko-plugin-thread-cli-writer -p noko-thread-reader -p noko-thread-writer --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-thread-core -p noko-plugin-thread-read -p noko-plugin-thread-write -p noko-plugin-thread-cli -p noko-plugin-thread-cli-reader -p noko-plugin-thread-cli-writer -p noko-thread-reader -p noko-thread-writer --locked"
+      ]
+    },
+    {
+      "planId": "p3b-09-plugin-web",
+      "planPath": "impl-plans/active/p3b-09-plugin-web.md",
+      "dependsOn": [
+        "p3b-02b-scaffold-web-storage-apple"
+      ],
+      "writePaths": [
+        "crates/plugins/web/noko-plugin.toml",
+        "crates/plugins/web/core/src",
+        "crates/plugins/web/core/tests",
+        "crates/plugins/web/scrape/src",
+        "crates/plugins/web/scrape/tests",
+        "crates/plugins/web/strategy/src",
+        "crates/plugins/web/strategy/tests",
+        "crates/plugins/web/store/src",
+        "crates/plugins/web/store/tests",
+        "crates/plugins/web/rest/src",
+        "crates/plugins/web/rest/tests",
+        "crates/plugins/web/llm/src",
+        "crates/plugins/web/llm/tests",
+        "crates/plugins/web/learn/src",
+        "crates/plugins/web/learn/tests",
+        "crates/plugins/web/collect/src",
+        "crates/plugins/web/collect/tests",
+        "crates/plugins/web/cli/src",
+        "crates/plugins/web/cli/tests",
+        "bins/noko-web/src",
+        "impl-plans/active/p3b-09-plugin-web.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 9 Web library crates and `bins/noko-web` implemented (`< 1000` lines/file, `unsafe_code = \"forbid\"`).",
+        "All offline/proptest Lean-invariant tests and verification commands pass under `--locked`; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-web-core -p noko-plugin-web-scrape -p noko-plugin-web-strategy -p noko-plugin-web-store -p noko-plugin-web-rest -p noko-plugin-web-llm -p noko-plugin-web-learn -p noko-plugin-web-collect -p noko-plugin-web-cli -p noko-web -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-web-core -p noko-plugin-web-scrape -p noko-plugin-web-strategy -p noko-plugin-web-store -p noko-plugin-web-rest -p noko-plugin-web-llm -p noko-plugin-web-learn -p noko-plugin-web-collect -p noko-plugin-web-cli -p noko-web --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-web-core -p noko-plugin-web-scrape -p noko-plugin-web-strategy -p noko-plugin-web-store -p noko-plugin-web-rest -p noko-plugin-web-llm -p noko-plugin-web-learn -p noko-plugin-web-collect -p noko-plugin-web-cli -p noko-web --locked"
+      ]
+    },
+    {
+      "planId": "p3b-10-plugin-webhooky",
+      "planPath": "impl-plans/active/p3b-10-plugin-webhooky.md",
+      "dependsOn": [
+        "p3b-02b-scaffold-web-storage-apple"
+      ],
+      "writePaths": [
+        "crates/plugins/webhooky/noko-plugin.toml",
+        "crates/plugins/webhooky/core/src",
+        "crates/plugins/webhooky/core/tests",
+        "crates/plugins/webhooky/stream/src",
+        "crates/plugins/webhooky/stream/tests",
+        "crates/plugins/webhooky/verify/src",
+        "crates/plugins/webhooky/verify/tests",
+        "crates/plugins/webhooky/cli/src",
+        "crates/plugins/webhooky/cli/tests",
+        "bins/noko-webhooky/src",
+        "impl-plans/active/p3b-10-plugin-webhooky.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 4 Webhooky library crates and `bins/noko-webhooky` implemented (`< 1000` lines/file, `unsafe_code = \"forbid\"`).",
+        "All offline/proptest Lean-invariant tests and verification commands pass under `--locked`; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-webhooky-core -p noko-plugin-webhooky-stream -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-webhooky-core -p noko-plugin-webhooky-stream -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-webhooky-core -p noko-plugin-webhooky-stream -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky --locked"
+      ]
+    },
+    {
+      "planId": "p3b-11-plugin-s3",
+      "planPath": "impl-plans/active/p3b-11-plugin-s3.md",
+      "dependsOn": [
+        "p3b-02b-scaffold-web-storage-apple"
+      ],
+      "writePaths": [
+        "crates/plugins/s3/noko-plugin.toml",
+        "crates/plugins/s3/core/src",
+        "crates/plugins/s3/core/tests",
+        "crates/plugins/s3/config/src",
+        "crates/plugins/s3/config/tests",
+        "crates/plugins/s3/credfile/src",
+        "crates/plugins/s3/credfile/tests",
+        "crates/plugins/s3/sigv4/src",
+        "crates/plugins/s3/sigv4/tests",
+        "crates/plugins/s3/authz/src",
+        "crates/plugins/s3/authz/tests",
+        "crates/plugins/s3/pagetoken/src",
+        "crates/plugins/s3/pagetoken/tests",
+        "crates/plugins/s3/protocol/src",
+        "crates/plugins/s3/protocol/tests",
+        "crates/plugins/s3/backend-posix/src",
+        "crates/plugins/s3/backend-posix/tests",
+        "crates/plugins/s3/backend-upstream/src",
+        "crates/plugins/s3/backend-upstream/tests",
+        "crates/plugins/s3/backend-smb/src",
+        "crates/plugins/s3/backend-smb/tests",
+        "crates/plugins/s3/app/src",
+        "crates/plugins/s3/app/tests",
+        "crates/plugins/s3/server/src",
+        "crates/plugins/s3/server/tests",
+        "crates/plugins/s3/cli/src",
+        "crates/plugins/s3/cli/tests",
+        "bins/noko-s3/src",
+        "impl-plans/active/p3b-11-plugin-s3.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 13 S3 library crates and `bins/noko-s3` implemented (`< 1000` lines/file, `unsafe_code = \"forbid\"`).",
+        "All durability-mode syscall trace tests, crash recovery tests, shutdown ordering tests, and Lean-invariant tests pass under `--locked`; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-s3-core -p noko-plugin-s3-config -p noko-plugin-s3-credfile -p noko-plugin-s3-sigv4 -p noko-plugin-s3-authz -p noko-plugin-s3-pagetoken -p noko-plugin-s3-protocol -p noko-plugin-s3-backend-posix -p noko-plugin-s3-backend-upstream -p noko-plugin-s3-backend-smb -p noko-plugin-s3-app -p noko-plugin-s3-server -p noko-plugin-s3-cli -p noko-s3 -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-s3-core -p noko-plugin-s3-config -p noko-plugin-s3-credfile -p noko-plugin-s3-sigv4 -p noko-plugin-s3-authz -p noko-plugin-s3-pagetoken -p noko-plugin-s3-protocol -p noko-plugin-s3-backend-posix -p noko-plugin-s3-backend-upstream -p noko-plugin-s3-backend-smb -p noko-plugin-s3-app -p noko-plugin-s3-server -p noko-plugin-s3-cli -p noko-s3 --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-s3-core -p noko-plugin-s3-config -p noko-plugin-s3-credfile -p noko-plugin-s3-sigv4 -p noko-plugin-s3-authz -p noko-plugin-s3-pagetoken -p noko-plugin-s3-protocol -p noko-plugin-s3-backend-posix -p noko-plugin-s3-backend-upstream -p noko-plugin-s3-backend-smb -p noko-plugin-s3-app -p noko-plugin-s3-server -p noko-plugin-s3-cli -p noko-s3 --locked"
+      ]
+    },
+    {
+      "planId": "p3b-12-plugin-anydoc",
+      "planPath": "impl-plans/active/p3b-12-plugin-anydoc.md",
+      "dependsOn": [
+        "p3b-02b-scaffold-web-storage-apple"
+      ],
+      "writePaths": [
+        "crates/plugins/anydoc/noko-plugin.toml",
+        "crates/plugins/anydoc/core/src",
+        "crates/plugins/anydoc/core/tests",
+        "crates/plugins/anydoc/native/src",
+        "crates/plugins/anydoc/native/tests",
+        "crates/plugins/anydoc/external/src",
+        "crates/plugins/anydoc/external/tests",
+        "crates/plugins/anydoc/cli/src",
+        "crates/plugins/anydoc/cli/tests",
+        "bins/noko-anydoc/src",
+        "impl-plans/active/p3b-12-plugin-anydoc.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 4 Anydoc library crates and `bins/noko-anydoc` implemented (`< 1000` lines/file, `unsafe_code = \"forbid\"`).",
+        "All 12-format native fixtures, all 5 deterministic OS race tests (asserting hook firing + zero converter invocations), workflow converter-authority tests, and Lean-invariant tests pass under `--locked`; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-anydoc-core -p noko-plugin-anydoc-native -p noko-plugin-anydoc-external -p noko-plugin-anydoc-cli -p noko-anydoc -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-anydoc-core -p noko-plugin-anydoc-native -p noko-plugin-anydoc-external -p noko-plugin-anydoc-cli -p noko-anydoc --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-anydoc-core -p noko-plugin-anydoc-native -p noko-plugin-anydoc-external -p noko-plugin-anydoc-cli -p noko-anydoc --locked"
+      ]
+    },
+    {
+      "planId": "p3b-13-apple-macos",
+      "planPath": "impl-plans/active/p3b-13-apple-macos.md",
+      "dependsOn": [
+        "p3b-02b-scaffold-web-storage-apple"
+      ],
+      "writePaths": [
+        "crates/plugins/apple/core/src",
+        "crates/plugins/apple/core/tests",
+        "crates/plugins/apple/config/src",
+        "crates/plugins/apple/config/tests",
+        "crates/plugins/apple/filestore/src",
+        "crates/plugins/apple/filestore/tests",
+        "crates/plugins/apple/osa/src",
+        "crates/plugins/apple/osa/tests",
+        "crates/plugins/apple/writeretry/src",
+        "crates/plugins/apple/writeretry/tests",
+        "crates/plugins/apple/gql/src",
+        "crates/plugins/apple/gql/tests",
+        "crates/plugins/apple/schema/src",
+        "crates/plugins/apple/schema/tests",
+        "crates/plugins/apple/native/src",
+        "crates/plugins/apple/native/tests",
+        "crates/plugins/apple/calendar/src",
+        "crates/plugins/apple/calendar/tests",
+        "crates/plugins/apple/notes/src",
+        "crates/plugins/apple/notes/tests",
+        "crates/plugins/apple/mail/src",
+        "crates/plugins/apple/mail/tests",
+        "crates/plugins/apple/notifications/src",
+        "crates/plugins/apple/notifications/tests",
+        "crates/plugins/apple/clock/src",
+        "crates/plugins/apple/clock/tests",
+        "crates/plugins/apple/phone/src",
+        "crates/plugins/apple/phone/tests",
+        "crates/plugins/apple/permissions/src",
+        "crates/plugins/apple/permissions/tests",
+        "crates/plugins/apple/read/src",
+        "crates/plugins/apple/read/tests",
+        "crates/plugins/apple/write/src",
+        "crates/plugins/apple/write/tests",
+        "crates/plugins/apple/cli/src",
+        "crates/plugins/apple/cli/tests",
+        "crates/plugins/apple/cli-reader/src",
+        "crates/plugins/apple/cli-reader/tests",
+        "crates/plugins/apple/cli-full/src",
+        "crates/plugins/apple/cli-full/tests",
+        "crates/plugins/apple/notifier-helper/src",
+        "crates/plugins/apple/notifier-helper/tests",
+        "crates/plugins/apple/notifier-helper/assets",
+        "bins/noko-apple/src",
+        "bins/noko-apple-reader/src",
+        "impl-plans/active/p3b-13-apple-macos.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 21 Apple library crates, `NokoAppleInfo.plist.tmpl`, and both standalone binaries implemented (`< 1000` lines/file, `unsafe_code = \"forbid\"`, zero `noko-plugin.toml`).",
+        "All offline/proptest tests and verification commands pass under `--locked`; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo fmt -p noko-plugin-apple-core -p noko-plugin-apple-config -p noko-plugin-apple-filestore -p noko-plugin-apple-osa -p noko-plugin-apple-writeretry -p noko-plugin-apple-gql -p noko-plugin-apple-schema -p noko-plugin-apple-native -p noko-plugin-apple-calendar -p noko-plugin-apple-notes -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-plugin-apple-clock -p noko-plugin-apple-phone -p noko-plugin-apple-permissions -p noko-plugin-apple-read -p noko-plugin-apple-write -p noko-plugin-apple-cli -p noko-plugin-apple-cli-reader -p noko-plugin-apple-cli-full -p noko-plugin-apple-notifier-helper -p noko-apple -p noko-apple-reader -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-apple-core -p noko-plugin-apple-config -p noko-plugin-apple-filestore -p noko-plugin-apple-osa -p noko-plugin-apple-writeretry -p noko-plugin-apple-gql -p noko-plugin-apple-schema -p noko-plugin-apple-native -p noko-plugin-apple-calendar -p noko-plugin-apple-notes -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-plugin-apple-clock -p noko-plugin-apple-phone -p noko-plugin-apple-permissions -p noko-plugin-apple-read -p noko-plugin-apple-write -p noko-plugin-apple-cli -p noko-plugin-apple-cli-reader -p noko-plugin-apple-cli-full -p noko-plugin-apple-notifier-helper -p noko-apple -p noko-apple-reader --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-apple-core -p noko-plugin-apple-config -p noko-plugin-apple-filestore -p noko-plugin-apple-osa -p noko-plugin-apple-writeretry -p noko-plugin-apple-gql -p noko-plugin-apple-schema -p noko-plugin-apple-native -p noko-plugin-apple-calendar -p noko-plugin-apple-notes -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-plugin-apple-clock -p noko-plugin-apple-phone -p noko-plugin-apple-permissions -p noko-plugin-apple-read -p noko-plugin-apple-write -p noko-plugin-apple-cli -p noko-plugin-apple-cli-reader -p noko-plugin-apple-cli-full -p noko-plugin-apple-notifier-helper -p noko-apple -p noko-apple-reader --locked",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo build -p noko-plugin-apple-core -p noko-plugin-apple-config -p noko-plugin-apple-filestore -p noko-plugin-apple-osa -p noko-plugin-apple-writeretry -p noko-plugin-apple-gql -p noko-plugin-apple-schema -p noko-plugin-apple-native -p noko-plugin-apple-calendar -p noko-plugin-apple-notes -p noko-plugin-apple-mail -p noko-plugin-apple-notifications -p noko-plugin-apple-clock -p noko-plugin-apple-phone -p noko-plugin-apple-permissions -p noko-plugin-apple-read -p noko-plugin-apple-write -p noko-plugin-apple-cli -p noko-plugin-apple-cli-reader -p noko-plugin-apple-cli-full -p noko-plugin-apple-notifier-helper -p noko-apple -p noko-apple-reader --locked"
+      ]
+    }
+  ]
+}
