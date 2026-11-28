@@ -1,0 +1,288 @@
+{
+  "taskId": "plan-wave-2-acp-tool-kit-aiagents",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "plan/wave2-acp-gatewaykit-aiagents",
+  "baseBranch": "main",
+  "remote": "origin",
+  "originalHead": "ef1baed9a3239fee2e285ad2fb7cf99d9880cfe2",
+  "designDocPaths": [
+    "design-docs/specs/design-aiagents-acp.md",
+    "design-docs/specs/decisions.md"
+  ],
+  "evidenceRoot": "tmp/plan-wave-2-acp-tool-kit-aiagents",
+  "reviewContext": {
+    "issueReference": "PLAN-WAVE-2",
+    "userProblem": "Finalize the Wave 2 planning and Lean 4 formal specification deliverables for noko (Rust + GPUI port of riela and vemna under D1-D21): author all 6 Phase 1 and Phase 2 Rust implementation plans under impl-plans/active/ and implement and prove all 6 Lean 4 specification modules (72 named theorems) under formal/NokoSpec/Protocol/ and formal/NokoSpec/Agents/, wired cleanly through formal/NokoSpec/Protocol.lean, formal/NokoSpec/Agents.lean, and formal/NokoSpec.lean.",
+    "requiredOutcomes": [
+      "Author execution-ready Phase 1 and Phase 2 Rust implementation plans (p1-acp-protocol.md, p1-gatewaykit-graphql.md, p1-oauth-googleauth.md, p2-aiagents-core-drivers.md, p2-aiagents-codex-antigravity.md, p2-aiagents-agent-cli-embed.md) covering 100% of vemna/riela ACP, Tool SDK Kit/GraphQL, OAuth/GoogleAuth, and AI Agents capabilities with upstream flaws fixed per D21 and zero Rust production code bodies.",
+      "Implement and prove all 6 Lean 4.36.0 modules under formal/NokoSpec/Protocol/ (AcpWire, AcpStateMachine, GatewayKitTier, GatewayKitGqlBudget) and formal/NokoSpec/Agents/ (AgentDriverPolicy, CodexIsolatedResume) with all 72 named substantive theorems, zero sorry, zero admit, and zero custom axioms.",
+      "Wire all 6 Wave 2 Lean 4 modules via formal/NokoSpec/Protocol.lean, formal/NokoSpec/Agents.lean, and formal/NokoSpec.lean (preserving all 6 NokoSpec.Common.* imports and leaving formal/lakefile.toml unmodified) and pass cd formal && lake build under -DwarningAsError=true."
+    ],
+    "nonGoals": [
+      "Do not write Rust production code under src/ or crates/ or edit Cargo.toml or mise.toml.",
+      "Do not edit design-docs/specs/architecture.md, design-docs/specs/command.md, design-docs/specs/decisions.md, design-docs/specs/design-aiagents-acp.md, AGENTS.md, CLAUDE.md, impl-plans/README.md, or formal/lakefile.toml.",
+      "Do not write to read-only reference repositories /Users/taco/gits/tacogips/vemna or /Users/taco/gits/tacogips/riela.",
+      "Do not create or reference external Q&A files; keep clarifications and live-check gates inline in design-docs/specs/design-aiagents-acp.md.",
+      "Do not push, switch branches, or merge into another branch."
+    ],
+    "constraints": [
+      "Enforce design-docs/specs/decisions.md D1-D21: D12 zero 'gateway' in user-facing CLI names/help/SDL/error prose; D14 noko / noko-* naming and NOKO_* env vars; D15/D19 optimal Rust-native architecture without Swift/Go quirks; D17 Lean 4.36.0 -DwarningAsError=true with zero sorry/admit; D20 herdr-style plugins with loosely-coupled official plugin crates and standalone CLIs ('plugin' not 'addon'); D21 fix upstream defects rather than porting bugs.",
+      "Composition-root environment isolation: library crates accept EnvMap and never call std::env; --permissions combined with --agent is rejected as exit-2 usage error in either flag order.",
+      "Wave 1 Lean plans must not cross-import sibling Wave 1 modules and must verify read-only via LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true without running lake build until Wave 2 wave2-lean-wiring.",
+      "All output must be in English without emojis, private email addresses, or tool attribution/Co-Authored-By trailers."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "D12/D14/D19/D20 Rust-native crate topology and plugin boundary",
+        "rationale": "noko-tool-kit, noko-oauth, and noko-google-auth are minimal shared kit crates with zero dependency on noko core internals, supporting dual-execution official plugins (noko-plugin.toml subprocess actions and standalone noko-* CLIs) with zero user-facing 'gateway' prose."
+      },
+      {
+        "decision": "W2-HTTP-REPLAY: Strict NokoSpec.Common.WriteRetry.decide gate for httpturn and utilities::decisions",
+        "rationale": "Remediates vemna POST replay bugs by retrying only verified pre-dispatch safe failures (stage == BeforeSend && !bytes_written && safe_method), stopping unclassified pre-dispatch failures, returning unknown-outcome failure on post-transmission disconnects, and performing zero response-stage replay for AI Agents POSTs."
+      },
+      {
+        "decision": "W2-CODEX-CONFLICT: Private 0600 file-backed auth.json staging, coordination gate, and durability confirmation",
+        "rationale": "Never symlinks auth.json; unchanged staged auth returns noWriteRemove even if shared auth was externally refreshed to E != baseline; untrusted or changedPrivateRegular digest conflicts preserve both shared and private home with HomeKept; post-rename sync failure retains recovery copy until locked fsync durability confirmation."
+      },
+      {
+        "decision": "W2-GCLOUD-REVOKE: Explicit profile selection and confirmation guards before spawning gcloud",
+        "rationale": "Requires explicit profile via --credential/--profile/--oauth-profile, rejects missing/duplicate profiles before spawn, requires exact --confirm-credential for gmail/docs/sheets/drive/ocr, revokes only isolated CLOUDSDK_CONFIG, and removes provider.json only on exit 0."
+      },
+      {
+        "decision": "W2-POLICY-BINDING: Fail-closed pre-render template resolution",
+        "rationale": "Missing or null trusted template bindings fail pre-render with TemplateResolutionFailed (never empty-string fallback), strictly separated from upstream shadowing/newline/leading-dash PolicyBlocked and NUL/oversize InvalidInput."
+      },
+      {
+        "decision": "W2-CURSOR-EFFORT: Two-step effort-suffix resolution (replace before append)",
+        "rationale": "Replaces recognized explicit effort suffixes including medium while preserving trailing -fast before applying non-GPT-5.5 append-medium omission; matches GPT-5.5 strictly as gpt-5.5 or gpt-5.5-* with xhigh mapped to extra-high."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Wave 1 Lean workers verify independently via read-only LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true without cross-importing sibling Wave 1 modules to avoid .lake lock contention; full lake build and umbrella wiring run serially in Wave 2 wave2-lean-wiring.",
+      "Wave 2 Rust plans depend on Wave 1 foundation capabilities via small consumer-side traits (HttpTransport, ProcessRunner, ProcessSpawner, PrivateStorage, Clock) rather than hard-coding unratified Wave 1 crate names.",
+      "Three Swift-only upstream test cases (strict ownership pre-spawn, non-local transcription URL, non-HTTP URLResponse) are omitted per D15/D19 because Rust types make those invalid states unrepresentable.",
+      "Step 5 noted a non-blocking count typo in impl-plans/active/wave2-lean-acp.md line 110 ('14' instead of '16'); lines 71-81 enumerate all 16 required AcpStateMachine theorem names, and all 16 must be proved."
+    ],
+    "supportedEdgeCases": [
+      "ACP wire framing overflow (>64 MiB), Int(1) != Str('1'), batch rejection, method + id: null rejection, unaddressed error drop preventing ping-pong storms, cancel-before-vs-after-insertion race preserving committed v2 messageId.",
+      "Tool SDK Kit kind-scoped (Query, name) vs (Mutation, name) authorization, all-or-nothing pre-execution denial with zero resolvers invoked, cumulative input-node budget with variables = 0, pre-projection result budget over unselected keys and non-finite floats, ResourceLimitKind exact-maximum reporting.",
+      "Google OAuth two-contract client validation (full allowlisted schema vs minimal Desktop gcloud JSON), strict printable ASCII 33..=126 callback validation before HTTP 200, and single-401 reactive refresh only for refreshable + replayable requests.",
+      "Codex serialized concurrent closes, pre-rename failure preserving baseline eligibility, ephemeral crash finality vs non-ephemeral crash recovery, and symlink unlinking before container removal."
+    ],
+    "outOfScopeEdgeCases": [
+      "Google Slides (absent from both vemna and riela; GoogleProduct remains #[non_exhaustive]).",
+      "Legacy codex exec fallback path (codex-cli >= 0.172.0 app-server is required).",
+      "Live codex-cli verification tests (gated on opt-in NOKO_TEST_LIVE_CODEX=1 under kinko exec per design-aiagents-acp.md section 8.2).",
+      "Rust production source implementation in src/ or crates/ (deferred to future Rust coding phases)."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/design-aiagents-acp.md",
+      "design-docs/specs/decisions.md",
+      "formal/NokoSpec/Common/AssocMap.lean",
+      "formal/NokoSpec/Common/ListLemmas.lean",
+      "formal/NokoSpec/Common/Rel.lean",
+      "formal/NokoSpec/Common/WriteRetry.lean",
+      "formal/NokoSpec/Common/GoogleTokenSource.lean",
+      "formal/NokoSpec/Common/TomlSubset.lean",
+      "formal/NokoSpec.lean",
+      "formal/lakefile.toml",
+      "impl-plans/active/wave2-plans-p1-acp-tool-kit.md",
+      "impl-plans/active/wave2-plans-p1-oauth-p2-core.md",
+      "impl-plans/active/wave2-plans-p2-codex-agent-cli.md",
+      "impl-plans/active/wave2-lean-acp.md",
+      "impl-plans/active/wave2-lean-gatewaykit.md",
+      "impl-plans/active/wave2-lean-agent-driver-policy.md",
+      "impl-plans/active/wave2-lean-codex-isolated-resume.md",
+      "impl-plans/active/wave2-lean-wiring.md"
+    ]
+  },
+  "plans": [
+    {
+      "planId": "wave2-plans-p1-acp-tool-kit",
+      "planPath": "impl-plans/active/wave2-plans-p1-acp-tool-kit.md",
+      "dependsOn": [],
+      "writePaths": [
+        "impl-plans/active/p1-acp-protocol.md",
+        "impl-plans/active/p1-gatewaykit-graphql.md",
+        "impl-plans/active/wave2-plans-p1-acp-tool-kit.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "impl-plans/active/p1-acp-protocol.md exists, follows impl-plans/templates/plan-template.md, stays <= 1,000 lines (<= 8 modules, <= 10 tasks), covers 100% of design section 2, section 6, and section 7.2 (ACP), and contains no Rust function bodies.",
+        "impl-plans/active/p1-gatewaykit-graphql.md exists, follows impl-plans/templates/plan-template.md, stays <= 1,000 lines (<= 8 modules, <= 10 tasks), covers 100% of design section 3, section 6, and section 7.2 (Tool SDK Kit and GraphQL), and contains no Rust function bodies.",
+        "Both plans enforce D12 (zero user-facing 'gateway'), D20 ('plugin' not 'addon'), zero external Q&A file references, zero emojis, and zero private email addresses.",
+        "Only declared writePaths are created or modified and wave2-plans-p1-acp-tool-kit.md Progress Log is updated."
+      ],
+      "verification": [
+        "wc -l impl-plans/active/p1-acp-protocol.md impl-plans/active/p1-gatewaykit-graphql.md",
+        "rg -n -i 'user-qa|qa-index|design-docs/qa|@tacogips\\.me' impl-plans/active/p1-acp-protocol.md impl-plans/active/p1-gatewaykit-graphql.md; test $? -eq 1",
+        "rg -n 'AcpWire|AcpStateMachine|max_frame_bytes|DropUnaddressedError|session/set_model' impl-plans/active/p1-acp-protocol.md",
+        "rg -n 'GatewayKitTier|GatewayKitGqlBudget|ResourceLimitKind|262_144|ExecutionInput|noko-plugin\\.toml' impl-plans/active/p1-gatewaykit-graphql.md"
+      ]
+    },
+    {
+      "planId": "wave2-plans-p1-oauth-p2-core",
+      "planPath": "impl-plans/active/wave2-plans-p1-oauth-p2-core.md",
+      "dependsOn": [],
+      "writePaths": [
+        "impl-plans/active/p1-oauth-googleauth.md",
+        "impl-plans/active/p2-aiagents-core-drivers.md",
+        "impl-plans/active/wave2-plans-p1-oauth-p2-core.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "impl-plans/active/p1-oauth-googleauth.md exists, follows impl-plans/templates/plan-template.md, stays <= 1,000 lines (<= 8 modules, <= 10 tasks), covers 100% of design section 4, section 6, and section 7.1 including W2-GCLOUD-REVOKE, and contains no Rust function bodies.",
+        "impl-plans/active/p2-aiagents-core-drivers.md exists, follows impl-plans/templates/plan-template.md, stays <= 1,000 lines (<= 8 modules, <= 10 tasks), covers 100% of design section 5.1, section 5.2, section 6, and section 7.2 including W2-HTTP-REPLAY, W2-POLICY-BINDING, and W2-CURSOR-EFFORT, and contains no Rust function bodies.",
+        "Both plans enforce D12, D14, D15, D19, D20, D21, zero external Q&A file references, zero emojis, and zero private email addresses.",
+        "Only declared writePaths are created or modified and wave2-plans-p1-oauth-p2-core.md Progress Log is updated."
+      ],
+      "verification": [
+        "wc -l impl-plans/active/p1-oauth-googleauth.md impl-plans/active/p2-aiagents-core-drivers.md",
+        "rg -n -i 'user-qa|qa-index|design-docs/qa|@tacogips\\.me' impl-plans/active/p1-oauth-googleauth.md impl-plans/active/p2-aiagents-core-drivers.md; test $? -eq 1",
+        "rg -n 'GoogleTokenSource|WriteRetry|confirm-credential|oauth-profile|33\\.\\.=126|oauth2\\.googleapis\\.com/token' impl-plans/active/p1-oauth-googleauth.md",
+        "rg -n 'AgentDriverPolicy|WriteRetry|TemplateResolutionFailed|claude-sonnet-4-medium-fast|gpt-5\\.5-|CursorApiOptions' impl-plans/active/p2-aiagents-core-drivers.md"
+      ]
+    },
+    {
+      "planId": "wave2-plans-p2-codex-agent-cli",
+      "planPath": "impl-plans/active/wave2-plans-p2-codex-agent-cli.md",
+      "dependsOn": [],
+      "writePaths": [
+        "impl-plans/active/p2-aiagents-codex-antigravity.md",
+        "impl-plans/active/p2-aiagents-agent-cli-embed.md",
+        "impl-plans/active/wave2-plans-p2-codex-agent-cli.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "impl-plans/active/p2-aiagents-codex-antigravity.md exists, follows impl-plans/templates/plan-template.md, stays <= 1,000 lines (<= 8 modules, <= 10 tasks), covers 100% of design section 5.3, section 5.4, section 6, section 7.2, and section 8.2 including W2-CODEX-CONFLICT, and contains no Rust function bodies.",
+        "impl-plans/active/p2-aiagents-agent-cli-embed.md exists, follows impl-plans/templates/plan-template.md, stays <= 1,000 lines (<= 8 modules, <= 10 tasks), covers 100% of design section 5.5, section 6, and section 7.2 including W2-HTTP-REPLAY for utilities::decisions and --permissions/--agent rejection, and contains no Rust function bodies.",
+        "Both plans enforce D12, D14, D15, D19, D20, D21, zero external Q&A file references, zero emojis, and zero private email addresses.",
+        "Only declared writePaths are created or modified and wave2-plans-p2-codex-agent-cli.md Progress Log is updated."
+      ],
+      "verification": [
+        "wc -l impl-plans/active/p2-aiagents-codex-antigravity.md impl-plans/active/p2-aiagents-agent-cli-embed.md",
+        "rg -n -i 'user-qa|qa-index|design-docs/qa|@tacogips\\.me' impl-plans/active/p2-aiagents-codex-antigravity.md impl-plans/active/p2-aiagents-agent-cli-embed.md; test $? -eq 1",
+        "rg -n 'CodexIsolatedResume|PublishedUnconfirmed|CoordinationUnavailable|noWriteRemove|antigravityExecutable|gemini-4-neon' impl-plans/active/p2-aiagents-codex-antigravity.md",
+        "rg -n 'AgentDriverPolicy|WriteRetry|Host::close|--permissions|--permission|25_000_000' impl-plans/active/p2-aiagents-agent-cli-embed.md"
+      ]
+    },
+    {
+      "planId": "wave2-lean-acp",
+      "planPath": "impl-plans/active/wave2-lean-acp.md",
+      "dependsOn": [],
+      "writePaths": [
+        "formal/NokoSpec/Protocol/AcpWire.lean",
+        "formal/NokoSpec/Protocol/AcpStateMachine.lean",
+        "impl-plans/active/wave2-lean-acp.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Protocol/AcpWire.lean implements the wire model and proves all 11 required named theorems with zero sorry, zero admit, and zero custom axioms.",
+        "formal/NokoSpec/Protocol/AcpStateMachine.lean implements the state machine model and proves all 16 required named theorems enumerated in wave2-lean-acp.md lines 71-81 with zero sorry, zero admit, and zero custom axioms.",
+        "Both files pass LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true with exit code 0 and zero warnings without invoking lake build or cross-importing sibling Wave 1 modules.",
+        "Only declared writePaths are created or modified and wave2-lean-acp.md Progress Log is updated."
+      ],
+      "verification": [
+        "LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true formal/NokoSpec/Protocol/AcpWire.lean",
+        "LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true formal/NokoSpec/Protocol/AcpStateMachine.lean",
+        "! grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b' formal/NokoSpec/Protocol/AcpWire.lean formal/NokoSpec/Protocol/AcpStateMachine.lean"
+      ]
+    },
+    {
+      "planId": "wave2-lean-gatewaykit",
+      "planPath": "impl-plans/active/wave2-lean-gatewaykit.md",
+      "dependsOn": [],
+      "writePaths": [
+        "formal/NokoSpec/Protocol/GatewayKitTier.lean",
+        "formal/NokoSpec/Protocol/GatewayKitGqlBudget.lean",
+        "impl-plans/active/wave2-lean-gatewaykit.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Protocol/GatewayKitTier.lean implements tier isolation and proves all 7 required named theorems with zero sorry, zero admit, and zero custom axioms.",
+        "formal/NokoSpec/Protocol/GatewayKitGqlBudget.lean implements GraphQL budget and envelope invariants and proves all 9 required named theorems with zero sorry, zero admit, and zero custom axioms.",
+        "Both files pass LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true with exit code 0 and zero warnings without invoking lake build or cross-importing sibling Wave 1 modules.",
+        "Only declared writePaths are created or modified and wave2-lean-gatewaykit.md Progress Log is updated."
+      ],
+      "verification": [
+        "LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true formal/NokoSpec/Protocol/GatewayKitTier.lean",
+        "LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true formal/NokoSpec/Protocol/GatewayKitGqlBudget.lean",
+        "! grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b' formal/NokoSpec/Protocol/GatewayKitTier.lean formal/NokoSpec/Protocol/GatewayKitGqlBudget.lean"
+      ]
+    },
+    {
+      "planId": "wave2-lean-agent-driver-policy",
+      "planPath": "impl-plans/active/wave2-lean-agent-driver-policy.md",
+      "dependsOn": [],
+      "writePaths": [
+        "formal/NokoSpec/Agents/AgentDriverPolicy.lean",
+        "impl-plans/active/wave2-lean-agent-driver-policy.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Agents/AgentDriverPolicy.lean implements all driver policy models including W2-POLICY-BINDING separation and proves all 11 required named theorems with zero sorry, zero admit, and zero custom axioms.",
+        "File passes LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true with exit code 0 and zero warnings without invoking lake build.",
+        "Only declared writePaths are created or modified and wave2-lean-agent-driver-policy.md Progress Log is updated."
+      ],
+      "verification": [
+        "LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true formal/NokoSpec/Agents/AgentDriverPolicy.lean",
+        "! grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b' formal/NokoSpec/Agents/AgentDriverPolicy.lean"
+      ]
+    },
+    {
+      "planId": "wave2-lean-codex-isolated-resume",
+      "planPath": "impl-plans/active/wave2-lean-codex-isolated-resume.md",
+      "dependsOn": [],
+      "writePaths": [
+        "formal/NokoSpec/Agents/CodexIsolatedResume.lean",
+        "impl-plans/active/wave2-lean-codex-isolated-resume.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Agents/CodexIsolatedResume.lean implements isolated resume and guarded auth write-back models including W2-CODEX-CONFLICT and proves all 18 required named theorems with zero sorry, zero admit, and zero custom axioms.",
+        "File passes LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true with exit code 0 and zero warnings without invoking lake build.",
+        "Only declared writePaths are created or modified and wave2-lean-codex-isolated-resume.md Progress Log is updated."
+      ],
+      "verification": [
+        "LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true formal/NokoSpec/Agents/CodexIsolatedResume.lean",
+        "! grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b' formal/NokoSpec/Agents/CodexIsolatedResume.lean"
+      ]
+    },
+    {
+      "planId": "wave2-lean-wiring",
+      "planPath": "impl-plans/active/wave2-lean-wiring.md",
+      "dependsOn": [
+        "wave2-lean-acp",
+        "wave2-lean-gatewaykit",
+        "wave2-lean-agent-driver-policy",
+        "wave2-lean-codex-isolated-resume"
+      ],
+      "writePaths": [
+        "formal/NokoSpec/Protocol.lean",
+        "formal/NokoSpec/Agents.lean",
+        "formal/NokoSpec.lean",
+        "impl-plans/active/wave2-lean-wiring.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Protocol.lean imports all 4 NokoSpec.Protocol.* modules and formal/NokoSpec/Agents.lean imports both NokoSpec.Agents.* modules.",
+        "formal/NokoSpec.lean preserves all 6 existing NokoSpec.Common.* imports and imports NokoSpec.Protocol and NokoSpec.Agents while formal/lakefile.toml stays unchanged.",
+        "cd formal && lake build && ! grep -rnE '\\b(sorry|admit)\\b' NokoSpec NokoSpec.lean exits 0 under -DwarningAsError=true with zero custom axioms in formal/NokoSpec/Protocol and formal/NokoSpec/Agents.",
+        "Only declared writePaths are created or modified and wave2-lean-wiring.md Progress Log is updated."
+      ],
+      "verification": [
+        "rg -n '^defaultTargets|^moreLeanArgs|^import ' formal/lakefile.toml formal/NokoSpec.lean formal/NokoSpec/Protocol.lean formal/NokoSpec/Agents.lean",
+        "cd formal && lake build && ! grep -rnE '\\b(sorry|admit)\\b' NokoSpec NokoSpec.lean",
+        "! grep -rnE '^\\s*axiom\\b' formal/NokoSpec/Protocol formal/NokoSpec/Agents"
+      ]
+    }
+  ]
+}
