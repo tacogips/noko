@@ -1,45 +1,47 @@
 # OAuth and Google Authentication Implementation Plan
 
-**Status**: Ready
-**Design Reference**: [OAuth and Google Authentication](../../design-docs/specs/design-aiagents-acp.md#4-subsystem-3-oauth-20-and-google-authentication-noko-oauth-noko-google-auth), sections 6 and 7.1
+**Status**: Ready (Owner-Authorized for `IMPL-01`; executable child plans: `p1-01-workspace-sdk-scaffold`, `p1-04-noko-oauth`, `p1-05-noko-google-auth`)
+**Design Reference**: [OAuth and Google Authentication](../../design-docs/specs/design-aiagents-acp.md#4-subsystem-3-oauth-20-and-google-authentication-noko-oauth-noko-google-auth), sections 1.1, 6, 7.1, 8.1, and 8.2
 **Created**: 2026-11-28
 **Last Updated**: 2026-11-28
 
 ## Design Document Reference
 
 ### Summary
-Implement provider-neutral OAuth mechanisms and Google authentication as independent shared kits. The following design contracts are binding implementation requirements, including upstream fixes.
+Implement provider-neutral OAuth mechanisms (`crates/sdk/noko-oauth`) and Google authentication (`crates/sdk/noko-google-auth`) as independent shared kits under `crates/sdk/*`. Execution is delegated to Wave 1 `impl-plans/active/p1-01-workspace-sdk-scaffold.md`, Wave 3 `impl-plans/active/p1-04-noko-oauth.md`, and Wave 4 `impl-plans/active/p1-05-noko-google-auth.md`.
 
 ### Scope
-Included: `crates/noko-oauth`, `crates/noko-google-auth` and their tests. Excluded: production implementation in this planning phase, host integration, Google Slides and other plugin implementations.
+Included: `crates/sdk/noko-oauth`, `crates/sdk/noko-google-auth`, and their unit, integration, security-regression, and `proptest` suites. Excluded: host integration, Google Slides, Phase 0 Part B `noko-procrun`, and downstream plugin implementations.
 
 ## Modules
 
-Six implementation groups below contain the named Rust modules; split source files by domain and keep every source file below 1,000 lines. Consumer-side interfaces are provisional seams rather than unratified foundation crate names.
+Six implementation groups below contain the named Rust modules; split source files by domain and keep every source file below 1,000 lines. Dyn-compatible async traits use boxed futures (`Pin<Box<dyn Future<...> + Send + '_>>`, no `async-trait`), `SecretString` wraps `zeroize::Zeroizing<String>` (no `secrecy`), PKCE S256 uses `ring::digest::SHA256` (no `sha2`), and default adapters bind directly to landed Phase 0 Part A foundation crates (`noko-clock`, `noko-redact`, `noko-fsafe`, `noko-flock`, `noko-httpx`).
 
-### 1. OAuth primitives: `crates/noko-oauth/src/{pkce,codec}.rs`
+### 1. OAuth primitives: `crates/sdk/noko-oauth/src/{secret,pkce,codec}.rs`
 **Status**: NOT_STARTED
 ```rust
+pub struct SecretString(zeroize::Zeroizing<String>);
 pub struct PkceVerifier(pub SecretString);
 pub struct PkceChallenge(pub String);
-pub fn generate_pkce(rng: &mut impl RngCore, bytes: usize) -> Result<(PkceVerifier, PkceChallenge), OAuthError>;
+pub fn generate_pkce<R: rand_core::TryRngCore + ?Sized>(rng: &mut R, bytes: usize) -> Result<(PkceVerifier, PkceChallenge), OAuthError>;
+pub fn generate_pkce_os(bytes: usize) -> Result<(PkceVerifier, PkceChallenge), OAuthError>;
 pub fn encode_form(items: &[(String, String)]) -> String;
 pub fn parse_query(target: &str) -> Result<Vec<QueryItem>, RequestError>;
 ```
-- [ ] Implement S256 and strict codecs; test randomness sizes, ordering, escapes and invalid targets.
+- [ ] Implement S256 (`ring::digest::SHA256`), fallible `TryRngCore` (`rand_core` `=0.9.5` `os_rng` + `OsRng`), and strict RFC 3986 codecs; test entropy-error propagation, deterministic injection, 32/48-byte verifier & 32-byte state lengths, RFC 7636 S256 vector, ordering, escapes, invalid targets, and `proptest` round-trips.
 
-### 2. OAuth I/O: `crates/noko-oauth/src/{listener,token,browser}.rs`
+### 2. OAuth I/O: `crates/sdk/noko-oauth/src/{listener,token,browser}.rs`
 **Status**: NOT_STARTED
 ```rust
-pub trait HttpTransport: Send + Sync { async fn post_form(&self, request: TokenRequest) -> Result<TokenResponse, OAuthError>; }
-pub trait BrowserOpener: Send + Sync { async fn present(&self, url: &str, env: &EnvMap, no_open: bool, progress: &mut dyn ProgressWriter) -> Result<(), OAuthError>; }
+pub trait HttpTransport: Send + Sync { fn post_form<'a>(&'a self, request: TokenRequest, cancel: CancellationToken) -> Pin<Box<dyn Future<Output = Result<TokenResponse, OAuthError>> + Send + 'a>>; }
+pub trait BrowserOpener: Send + Sync { fn present<'a>(&'a self, url: &'a str, env: &'a EnvMap, no_open: bool, progress: &'a mut dyn ProgressWriter, cancel: CancellationToken) -> Pin<Box<dyn Future<Output = Result<(), OAuthError>> + Send + 'a>>; }
 pub struct LoopbackListener;
 pub struct CallbackRequest;
-pub enum OAuthError { BrowserUnavailable, InvalidInput, Transport, Cancelled }
+pub enum OAuthError { BrowserUnavailable, InvalidInput(String), Entropy(String), Transport(String), RedirectRefused, ResponseTooLarge, Cancelled, Io(String) }
 ```
-- [ ] Implement bounded listener, transport and browser using injected `Clock`, `ProcessSpawner` and environment; test cancellation and secret redaction.
+- [ ] Implement bounded listener, `noko-httpx` no-redirect transport, and argv-only browser opener using injected `Clock`, `ProcessSpawner`, `ProgressWriter`, and `&EnvMap`; test cancellation, redaction before truncation, and `proptest` invariants.
 
-### 3. Google products and storage: `crates/noko-google-auth/src/{product,env,storage}.rs`
+### 3. Google products and storage: `crates/sdk/noko-google-auth/src/{product,env,storage}.rs`
 **Status**: NOT_STARTED
 ```rust
 #[non_exhaustive]
@@ -48,37 +50,40 @@ pub struct ProfileName(String);
 pub trait PrivateStorage: Send + Sync { fn read(&self, path: &Path) -> Result<Vec<u8>, StorageError>; fn write(&self, path: &Path, data: &[u8]) -> Result<(), StorageError>; }
 pub enum TokenSource { Explicit, Stored, Legacy, None }
 ```
-- [ ] Implement registry and exact upstream product/role scopes, including marketing role restrictions; test all products, precedence, revoked legacy and storage security.
+- [ ] Implement registry, exact upstream product/role scopes, isolated `env.rs` over `&EnvMap`, and zero-unsafe single-FD pinned-directory `FsafePrivateStorage` (`rustix::fs` including `fchmod(0o600)` + `noko_fsafe::check_owner_policy` with `OwnerCheck { allowed_perm: None }` + `Read::take(1_048_577)` + pre-write `1_048_576`-byte cap + directory-identity fail-closed check); test all products, precedence, revoked legacy, `proptest` laws, and all storage regressions (directory swap, `0400` replacement, `0644` refusal, `1_048_576` round-trip, `1_048_577` write rejection, isolated `umask 0477` + pre-publication `fchmod` failure, and post-metadata read growth stopping at `1_048_577` bytes).
 
-### 4. Client and callback validation: `crates/noko-google-auth/src/{client_config,callback}.rs`
+### 4. Client and callback validation: `crates/sdk/noko-google-auth/src/{client_config,callback}.rs`
 **Status**: NOT_STARTED
 ```rust
 pub enum ValidatedRedirectUri { Https(Url), HttpLoopback(Url) }
-pub enum OAuthClientConfig { Installed { client_id: String, redirects: Vec<ValidatedRedirectUri> }, Web { client_id: String, client_secret: SecretString, redirects: Vec<ValidatedRedirectUri> } }
+pub enum OAuthClientConfig { Installed { client_id: String, auth_uri: Url, token_uri: Url, redirects: Vec<ValidatedRedirectUri> }, Web { client_id: String, client_secret: SecretString, auth_uri: Url, token_uri: Url, redirects: Vec<ValidatedRedirectUri> } }
 pub struct CallbackServer;
 pub fn validate_full_client(input: &[u8]) -> Result<OAuthClientConfig, ConfigError>;
 pub fn validate_desktop_gcloud_client(input: &[u8]) -> Result<DesktopClient, ConfigError>;
 ```
-- [ ] Validate both distinct client contracts and all callback data before responding; test malicious endpoints, redirects and probe limits.
+- [ ] Validate both distinct client contracts and all callback data before responding; test malicious endpoints, redirects, ASCII `33..=126` bounds, duplicate keys, 32 stray probes, and `proptest` invariants.
 
-### 5. Google process and bootstrap: `crates/noko-google-auth/src/{gcloud,bootstrap}.rs`
+### 5. Google process and bootstrap: `crates/sdk/noko-google-auth/src/{gcloud,bootstrap}.rs`
 **Status**: NOT_STARTED
 ```rust
-pub trait ProcessRunner: Send + Sync { async fn run(&self, request: ProcessRequest) -> Result<ProcessResult, ProcessError>; }
+pub trait ProcessRunner: Send + Sync { fn run<'a>(&'a self, request: ProcessRequest, cancel: CancellationToken) -> Pin<Box<dyn Future<Output = Result<ProcessResult, ProcessError>> + Send + 'a>>; }
 pub struct Bootstrap;
-pub struct BootstrapMiddleware;
-pub enum Preparation { Handled(Output), Invoke { args: Vec<String>, env: EnvMap, cleanup_on_success: Vec<PathBuf> } }
-pub trait BootstrapPrepare { async fn prepare(&self, args: &[String], env: &EnvMap, product: GoogleProduct, role: &str) -> Result<Preparation, BootstrapError>; }
+pub struct BootstrapMiddleware<R>;
+pub enum Preparation { Handled(RunResult), Invoke { args: Vec<String>, env: EnvMap, cleanup_on_success: Vec<PathBuf> } }
+pub trait BootstrapPrepare: Send + Sync { fn prepare<'a>(&'a self, args: &'a [String], env: &'a EnvMap, product: GoogleProduct, role: &'a str, cancel: CancellationToken) -> Pin<Box<dyn Future<Output = Result<Preparation, BootstrapError>> + Send + 'a>>; }
 ```
-- [ ] Implement the ordered decision tree and guarded isolated revoke; test calls and cleanup on both success and failure.
+- [ ] Implement the exact 17-step decision tree and guarded isolated revoke; test calls and cleanup on both success and failure.
 
-### 6. Google HTTP authentication: `crates/noko-google-auth/src/http_auth.rs`
+### 6. Google HTTP authentication: `crates/sdk/noko-google-auth/src/http_auth.rs`
 **Status**: NOT_STARTED
 ```rust
-pub struct AuthMiddleware<T> { pub transport: T }
-pub trait TokenProvider: Send + Sync { async fn token(&self, force_refresh: bool) -> Result<SecretString, AuthError>; }
+pub struct AuthRequest { pub request: http::Request<bytes::Bytes>, pub safe_method: bool, pub replayable_body: bool, pub allow_auth_replay: bool }
+pub trait AuthHttpTransport: Send + Sync { fn send<'a>(&'a self, req: AuthRequest, cancel: &'a CancellationToken) -> Pin<Box<dyn Future<Output = Result<http::Response<bytes::Bytes>, noko_httpx::HttpxError>> + Send + 'a>>; }
+pub struct HttpxAuthTransport;
+pub struct AuthMiddleware<T: AuthHttpTransport> { pub transport: T }
+pub trait TokenProvider: Send + Sync { fn token<'a>(&'a self, force_refresh: bool, cancel: CancellationToken) -> Pin<Box<dyn Future<Output = Result<SecretString, AuthError>> + Send + 'a>>; }
 ```
-- [ ] Implement refresh locking and retry separation; test transmission certainty and the one permitted 401 refresh.
+- [ ] Implement refresh locking (`tokio::sync::Mutex` + `noko-flock`), buffered `AuthHttpTransport`/`HttpxAuthTransport` (no `hyper` dependency), and `WriteRetry` separation; test transmission certainty, 3xx non-follow/non-retry, single eligible 401 refresh, non-replayable bodies, and `proptest` `WriteRetry` matrix.
 
 ## Binding Design Contracts
 
@@ -86,7 +91,7 @@ pub trait TokenProvider: Send + Sync { async fn token(&self, force_refresh: bool
 
 Holds zero provider URLs, zero tool error codes, and zero process-environment reads:
 
-- **PKCE (RFC 7636 S256) & CSRF `state`**: CSPRNG (`rand::rngs::OsRng` or injected `RngCore`) generating unpadded base64url verifiers (32 or 48 bytes) and 32-byte CSRF state; `S256` challenge only (`plain` never emitted).
+- **PKCE (RFC 7636 S256) & CSRF `state`**: Fallible CSPRNG via `rand_core` `=0.9.5` (`os_rng` feature) through `&mut impl rand_core::TryRngCore` (production `&mut rand_core::OsRng`; tests inject deterministic `RngCore`/`TryRngCore` or failing `TryRngCore` doubles). Generates unpadded base64url verifiers (32 or 48 bytes) and 32-byte CSRF state; `S256` challenge only via `ring::digest::SHA256` (`plain` never emitted); entropy failure returns `Err(OAuthError::Entropy(_))` before publication.
 - **Form & Query Codecs**: Strict RFC 3986 percent-encoding (`%20` for space, never `+`), sorted deterministic form bodies (`authorization_code` and `refresh_token` grant builders omitting empty `client_secret`), ordered query items preserving duplicates, bare keys, and literal `+`, while strictly rejecting malformed percent-escapes and non-origin-form request targets (dropping Foundation `URLComponents` quirks under D15/D19).
 - **Async Loopback Callback Listener (`LoopbackListener`)**:
   - Accepts only literal IPv4 (default restricted to `127.0.0.0/8`, opt-in `allow_non_loopback` for reverse-proxy listeners) or `::1`; rejects hostnames and IPv6 zones; `port: 0` binds ephemeral port; sets `SO_REUSEADDR`.
@@ -102,7 +107,7 @@ Holds zero provider URLs, zero tool error codes, and zero process-environment re
 
 - **Product & Scope Registry (`GoogleProduct`, `#[non_exhaustive]`)**:
   - Covers all 9 shared bootstrap products (`calendar`, `gmail`, `docs`, `sheets`, `drive`, `analytics`, `marketing` [sub-products `google-ads`, `adsense`, `admob`, `analytics-data`, `search-console` with exact role restrictions], `ocr`, `service`) plus `youtube` (uses shared callback/OAuth primitives without `gcloud` bootstrap).
-  - Exact per-role OAuth scopes preserved from `vemna/internal/googleauth/product.go` and `youtube/core/oauth.go`. `gcloud` login always appends `https://www.googleapis.com/auth/cloud-platform` when missing.
+  - Exact per-role OAuth scopes defined in the authoritative in-workspace formal specification `formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean:6-61,108-125` (all 10 products, 9 roles, 5 marketing sub-products, and reader least-privilege / role-rejection theorems). `gcloud` login always appends `https://www.googleapis.com/auth/cloud-platform` when missing.
   - `GoogleProduct` maps both canonical `NOKO_*` env prefixes and legacy `*_GATEWAY_*` fallbacks + legacy XDG directory names strictly inside `env.rs`.
 - **Credential Precedence, Revocation Sentinel & Refresh Margin**:
   - Directly implements `NokoSpec.Common.GoogleTokenSource`:
@@ -119,8 +124,8 @@ Holds zero provider URLs, zero tool error codes, and zero process-environment re
     - **Creation**: any missing component from the first absent segment through the leaf is created with mode `0700`.
     - **Final credential directory check**: ownership (`uid == euid`) and strict privacy (`mode & 0o077 == 0`) are enforced via `fstat` on the **final credential directory descriptor**.
     - **Acceptance / refusal cases**: (1) `0700` user-owned leaf beneath normal `0755` ancestors -> accepted; (2) final directory with group/other permission bits (e.g. `0755`) or wrong owner -> rejected; (3) disallowed symlink at any ancestor or leaf -> rejected.
-  - `private_read`: `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, verifies regular file, `uid == euid`, `mode & 0o077 == 0`, size `<= 1 MiB`.
-  - `private_write`: verifies parent private dir via `create_private_dir` and existing target via `private_read`, writes `0600` temp file (`O_CREAT | O_EXCL | O_NOFOLLOW`), `fsync` file, atomic `renameat`, `fsync` dir.
+  - `private_read`: pinned-directory `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`, verifies regular file, `uid == euid`, `mode & 0o077 == 0` (`OwnerCheck { allowed_perm: None }`, accepting `0400`/`0600` while rejecting `0644`), metadata `size <= 1_048_576`, and streams from that SAME verified FD via `Read::take(1_048_577)` rejecting `> 1_048_576` bytes before returning or parsing credentials.
+  - `private_write`: rejects outgoing payloads `> 1_048_576` bytes before touching disk (prior credential intact); pins and validates the final private directory once via `fstat` (`uid == euid`, `mode & 0o077 == 0`), validates any existing target on that SAME pinned `dir_fd` (`OwnerCheck { allowed_perm: None }`), creates a temp file in that SAME `dir_fd` (`O_CREAT | O_EXCL | O_NOFOLLOW`, `0600`), enforces exact `0600` via `rustix::fs::fchmod(&temp_fd, Mode::from_raw_mode(0o600))` (never mutating process `umask`), writes + `fsync`s temp, fails closed on directory-identity `(dev, ino)` replacement without publishing, then runs atomic `renameat` + `fsync(&dir_fd)` (unlinking temp and preserving prior credential on any pre-publication failure).
   - Config resolution: product XDG config dir first, then shared `service` dir, preserving the callback isolation rule (non-`service` product with its own `oauth-client.json` or env client NEVER falls back to shared `service` `oauth-callback.json`).
 - **Fail-Closed Client Endpoint, Redirect, & Callback Validation**:
   - **Two Distinct Google OAuth Client Input Contracts** (keeping `noko-oauth` provider-neutral):
@@ -188,12 +193,12 @@ Trace token precedence and refresh to `formal/NokoSpec/Common/GoogleTokenSource.
 
 | Module group | File paths | Status | Tests |
 |---|---|---|---|
-| OAuth primitives | `crates/noko-oauth/src/{pkce,codec}.rs` | NOT_STARTED | Pending |
-| OAuth I/O | `crates/noko-oauth/src/{listener,token,browser}.rs` | NOT_STARTED | Pending |
-| Products and storage | `crates/noko-google-auth/src/{product,env,storage}.rs` | NOT_STARTED | Pending |
-| Client and callback | `crates/noko-google-auth/src/{client_config,callback}.rs` | NOT_STARTED | Pending |
-| Bootstrap | `crates/noko-google-auth/src/{gcloud,bootstrap}.rs` | NOT_STARTED | Pending |
-| HTTP auth | `crates/noko-google-auth/src/http_auth.rs` | NOT_STARTED | Pending |
+| OAuth primitives | `crates/sdk/noko-oauth/src/{secret,pkce,codec}.rs` | NOT_STARTED | Unit + `proptest` |
+| OAuth I/O | `crates/sdk/noko-oauth/src/{listener,token,browser}.rs` | NOT_STARTED | Unit + `wiremock` + `proptest` |
+| Products and storage | `crates/sdk/noko-google-auth/src/{product,env,storage}.rs` | NOT_STARTED | Unit + security + `proptest` |
+| Client and callback | `crates/sdk/noko-google-auth/src/{client_config,callback}.rs` | NOT_STARTED | Unit + `proptest` |
+| Bootstrap | `crates/sdk/noko-google-auth/src/{gcloud,bootstrap}.rs` | NOT_STARTED | Unit + mock runner |
+| HTTP auth | `crates/sdk/noko-google-auth/src/http_auth.rs` | NOT_STARTED | Unit + `wiremock` + `proptest` |
 
 ## Dependencies
 
@@ -213,11 +218,10 @@ Trace token precedence and refresh to `formal/NokoSpec/Common/GoogleTokenSource.
 
 ## Completion Criteria
 
-- [ ] All six module groups implemented and documented with their exact contracts.
-- [ ] Unit and integration matrices above pass, including adversarial filesystem and callback cases.
-- [ ] `CARGO_TERM_QUIET=true cargo test -p noko-oauth -p noko-google-auth` passes.
-- [ ] `CARGO_TERM_QUIET=true cargo clippy -p noko-oauth -p noko-google-auth --all-targets -- -D warnings` and `CARGO_TERM_QUIET=true cargo build -p noko-oauth -p noko-google-auth` pass.
-- [ ] Environment, plugin boundary, D12/D14/D15/D19/D20/D21 and Lean traceability verified.
+- [ ] All six module groups implemented under `crates/sdk/{noko-oauth,noko-google-auth}` via child plans `p1-01-workspace-sdk-scaffold`, `p1-04-noko-oauth`, and `p1-05-noko-google-auth`.
+- [ ] Unit, integration, adversarial filesystem/callback regressions (directory swap, `0400`/`0644`, `1_048_576`/`1_048_577`, isolated `umask 0477` + `fchmod` failure, post-metadata growth stopping at `1_048_577` bytes), and `proptest` suites pass under locked `nextest`.
+- [ ] `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo check -p noko-oauth -p noko-google-auth --lib --locked`, `cargo fmt -p noko-oauth -p noko-google-auth -- --check`, `cargo clippy -p noko-oauth -p noko-google-auth --all-targets --locked -- -D warnings`, and `cargo nextest run -p noko-oauth -p noko-google-auth --locked` pass.
+- [ ] Environment isolation, plugin boundary, `unsafe_code = "forbid"`, `< 1000` line limit, D12/D14/D15/D19/D20/D21, and Lean traceability verified.
 
 ## Progress Log
 

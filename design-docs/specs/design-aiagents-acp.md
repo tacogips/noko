@@ -7,42 +7,60 @@ This document specifies the Rust-native architecture, behavioral contracts, secu
 3. **OAuth 2.0 & Google Authentication (`noko-oauth`, `noko-google-auth`)** — PKCE (S256), RFC 3986 form/query codecs, async loopback callback listener, token POST, browser launcher, Google product scope registry, private XDG credential storage, `gcloud` CLI runner, 17-step CLI bootstrap, and `WriteRetry`-compliant HTTP auth middleware.
 4. **AI Agents Runtime, Drivers, Utilities, Embedding, and CLI (`noko-ai-agents`, `noko-ai-agents-cli`)** — vendor catalog (all 9 CLI/API vendors including Codex app-server and Antigravity `agy`), provider configuration and routing, tool-policy presets and template resolution, dual-stack ACP agent, stream and permission bridges, non-ACP utilities (`usage`, `models`, `decisions`, `transcription`), in-process host embedding, and the `noko-ai-agents` CLI.
 
-This design enforces binding owner decisions **D1-D21** recorded in `design-docs/specs/decisions.md` (including **D19** optimal Rust-native architecture, **D20** `herdr`-style simple plugins with loosely-coupled official plugin crates and standalone CLIs, and **D21** Lean 4 verification, zero-omission traceability, and upstream defect remediation) and is scoped strictly to the Wave 2 planning and Lean 4 specification phase.
+This design enforces binding owner decisions **D1-D21** recorded in `design-docs/specs/decisions.md` (including **D19** optimal Rust-native architecture, **D20** `herdr`-style simple plugins with loosely-coupled official plugin crates and standalone CLIs, and **D21** Lean 4 verification, zero-omission traceability, and upstream defect remediation). Wave 2 established the planning and Lean 4 specification baseline; **`IMPL-01` is explicitly owner-authorized** to implement all four Phase 1 SDK crates under `crates/sdk/*` (`noko-acp`, `noko-tool-kit`, `noko-oauth`, `noko-google-auth`) atop the landed Phase 0 Part A foundation workspace, while Phase 2 (`noko-ai-agents`) remains out of `IMPL-01` scope.
 
 ---
 
 ## 1. Crate Topology, Dependency DAG, and Cross-Cutting Rules
 
-### 1.1 Workspace Crates and Plan Mapping
+### 1.1 Workspace Crates, Phase 0 Foundation Binding, and Plan Mapping
 
-Wave 1 owns `design-docs/specs/architecture.md`, `design-docs/specs/command.md`, and the workspace foundation crates. Wave 2 crates depend on foundation capabilities only through small consumer-side traits (`HttpTransport`, `ProcessRunner`, `ProcessSpawner`, `PrivateStorage`, `Clock`) so Wave 2 compiles and tests independently and binds cleanly to Wave 1 foundation crates at composition time. Under **D20**, `noko-tool-kit`, `noko-oauth`, and `noko-google-auth` serve as minimal shared kit crates for loosely-coupled official plugin crates (`plugins/<name>` or `crates/plugins/<name>`) and MUST NEVER depend on `noko` core runtime internals.
+Phase 0 Part A (`IMPL-00A`) has landed `design-docs/specs/architecture.md`, `crates/foundation/{noko-buildinfo,noko-clock,noko-redact,noko-fsafe,noko-flock,noko-httpx,noko-retry}`, and `crates/tooling/noko-archtest`. All four Phase 1 SDK crates reside under `crates/sdk/*` matching `architecture.md` §2/§3.2 and `noko-archtest` layer rules. They retain small consumer-side traits (`HttpTransport`, `ProcessRunner`, `ProcessSpawner`, `PrivateStorage`, `Clock`) for deterministic testing while providing default production adapters bound directly to the landed Phase 0 Part A foundation crates (`noko-clock`, `noko-redact`, `noko-fsafe`, `noko-flock`, `noko-httpx`) and safe `tokio::process::Command` subprocess adapters until Phase 0 Part B (`noko-procrun`) lands. Under **D20**, `noko-tool-kit`, `noko-oauth`, and `noko-google-auth` serve as minimal shared kit crates for loosely-coupled official plugin crates (`crates/plugins/<name>`) and MUST NEVER depend on `noko` core runtime internals (`crates/core/*`, `crates/services/*`, `crates/app/*`, `crates/desktop/*`).
 
 | Rust Crate | Responsibility | Implementation Plan | Lean 4 Spec Module(s) |
 |---|---|---|---|
-| `crates/noko-acp` | ACP wire framing, JSON-RPC 2.0, transports, `Conn`, v1/v2 types, dual-stack `Server`, `Client`, `InProcess` | `impl-plans/active/p1-acp-protocol.md` | `NokoSpec/Protocol/AcpWire.lean`, `NokoSpec/Protocol/AcpStateMachine.lean` |
-| `crates/noko-tool-kit` | `Runner`, `EnvMap`, `Catalog`, tier isolation, SDL, schema search, builders, `Envelope`, GraphQL subset runtime | `impl-plans/active/p1-gatewaykit-graphql.md` | `NokoSpec/Protocol/GatewayKitTier.lean`, `NokoSpec/Protocol/GatewayKitGqlBudget.lean` |
-| `crates/noko-oauth` | PKCE (S256), RFC 3986 form/query, async loopback HTTP listener, token POST, browser opener | `impl-plans/active/p1-oauth-googleauth.md` | (mechanisms; token/retry invariants in `Common/WriteRetry.lean`) |
-| `crates/noko-google-auth` | Google product profiles, private XDG storage, client registration, callback server, `gcloud` runner, bootstrap, HTTP auth middleware | `impl-plans/active/p1-oauth-googleauth.md` | Reuses `NokoSpec/Common/GoogleTokenSource.lean`, `NokoSpec/Common/WriteRetry.lean` |
-| `crates/noko-ai-agents` (core + CLI/HTTP drivers) | Vendor enum, params, provider routing, `ChildEnvironment`, `Executor`/`Session`, `cliturn`, `httpturn`, Claude Code, Cursor CLI, OpenAI, Anthropic, Gemini, OpenRouter, Cursor API | `impl-plans/active/p2-aiagents-core-drivers.md` | `NokoSpec/Agents/AgentDriverPolicy.lean` |
-| `crates/noko-ai-agents` (Codex + Antigravity drivers) | Codex `app-server` JSON-RPC client, argv translation, isolated `CODEX_HOME` with linked sessions and `auth.json` write-back, approvals/elicitations; Antigravity (`agy`) CLI driver | `impl-plans/active/p2-aiagents-codex-antigravity.md` | `NokoSpec/Agents/CodexIsolatedResume.lean`, `NokoSpec/Agents/AgentDriverPolicy.lean` |
-| `crates/noko-ai-agents` (agent, utilities, inproc, cli) + `crates/noko-ai-agents-cli` | Dual-stack ACP `Agent`, stream/permission bridges, MCP passthrough, `usage`/`models`/`decisions`/`transcription`, `inproc::Host`, embeddable CLI + thin `noko-ai-agents` binary | `impl-plans/active/p2-aiagents-agent-cli-embed.md` | `NokoSpec/Agents/AgentDriverPolicy.lean`, `NokoSpec/Protocol/AcpStateMachine.lean` |
+| `crates/sdk/noko-acp` | ACP wire framing, JSON-RPC 2.0, transports, `Conn`, v1/v2 types, dual-stack `Server`, `Client`, `InProcess` | `impl-plans/active/p1-acp-protocol.md` | `NokoSpec/Protocol/AcpWire.lean`, `NokoSpec/Protocol/AcpStateMachine.lean` |
+| `crates/sdk/noko-tool-kit` | `Runner`, `EnvMap`, `ProgressWriter`, `Catalog`, tier isolation, SDL, schema search, builders, `Envelope`, GraphQL subset runtime | `impl-plans/active/p1-gatewaykit-graphql.md` | `NokoSpec/Protocol/GatewayKitTier.lean`, `NokoSpec/Protocol/GatewayKitGqlBudget.lean` |
+| `crates/sdk/noko-oauth` | PKCE (S256), RFC 3986 form/query, async loopback HTTP listener, token POST, browser opener, `SecretString` | `impl-plans/active/p1-oauth-googleauth.md` | (mechanisms; token/retry invariants in `Common/WriteRetry.lean`) |
+| `crates/sdk/noko-google-auth` | Google product profiles, private XDG storage, client registration, callback server, `gcloud` runner, bootstrap, HTTP auth middleware | `impl-plans/active/p1-oauth-googleauth.md` | Reuses `NokoSpec/Common/GoogleTokenSource.lean`, `NokoSpec/Common/WriteRetry.lean` |
+| `crates/ai-agents/noko-ai-agents` (Phase 2, out of `IMPL-01` scope) | Vendor enum, params, provider routing, `ChildEnvironment`, `Executor`/`Session`, CLI/HTTP/Codex/Antigravity drivers, ACP `Agent`, utilities, `inproc::Host`, CLI library | `impl-plans/active/p2-aiagents-*.md` | `NokoSpec/Agents/AgentDriverPolicy.lean`, `NokoSpec/Agents/CodexIsolatedResume.lean`, `NokoSpec/Protocol/AcpStateMachine.lean` |
 
 Dependency direction is strictly acyclic:
 
 ```mermaid
 flowchart TD
-    ACP["noko-acp"]
-    TK["noko-tool-kit"]
-    OAUTH["noko-oauth"]
-    GAUTH["noko-google-auth"]
-    AI["noko-ai-agents"]
-    AICLI["noko-ai-agents-cli (bin: noko-ai-agents)"]
+    FND["Phase 0 Foundation (noko-clock, noko-redact, noko-fsafe, noko-flock, noko-httpx)"]
+    ACP["crates/sdk/noko-acp"]
+    TK["crates/sdk/noko-tool-kit"]
+    OAUTH["crates/sdk/noko-oauth"]
+    GAUTH["crates/sdk/noko-google-auth"]
+    AI["crates/ai-agents/noko-ai-agents (Phase 2)"]
 
+    OAUTH --> TK
+    OAUTH --> FND
     GAUTH --> OAUTH
     GAUTH --> TK
+    GAUTH --> FND
     AI --> ACP
-    AICLI --> AI
 ```
+
+**Concrete Phase 1 SDK Implementation & Foundation Binding Rules (`IMPL-01`)**:
+
+1. **Workspace & Offline Lockfile Discipline**: Root `Cargo.toml` adds `"crates/sdk/*"` to `[workspace] members`, includes all four SDK crates in `workspace.default-members` (retaining `"."`, foundation crates, and `noko-archtest`), preserves `[profile.dev]` and `[profile.dev.package."*"]`, and promotes only already-locked offline-cached crates (`base64 = "=0.22.1"`, `rand = "=0.9.5"`, `rand_core = { version = "=0.9.5", features = ["os_rng"] }`, `regex = "=1.13.2"`, `ring = "=0.17.14"`, `zeroize = "=1.9.2"`) into `[workspace.dependencies]`. No uncached crates (`async-trait`, `secrecy`, `sha2`) are introduced.
+2. **Dyn-Compatible Async Traits (No `async-trait`)**: All dyn-compatible async traits across Phase 1 SDK (`Transport`, `Runner`, `ToolSdk`, `HttpTransport`, `BrowserOpener`, `ProcessRunner`, `ProcessSpawner`, `TokenProvider`, `BootstrapPrepare`, `V1Agent`, `V2Agent`, `ClientHandler`) return `Pin<Box<dyn Future<Output = ...> + Send + '_>>`, matching Phase 0 (`noko_clock::Clock` and `noko_httpx::HttpDoer`).
+3. **Zero-Unsafe `SecretString`, Fallible CSPRNG (`TryRngCore`), & PKCE S256**: `noko-oauth` provides a zero-unsafe `SecretString` newtype backed directly by `zeroize::Zeroizing<String>` (zeroized on drop, `Debug`/`Display` emit `"[REDACTED]"`, explicit `expose_secret(&self) -> &str`) and re-exports it for `noko-google-auth`. PKCE S256 hashing uses `ring::digest::digest(&ring::digest::SHA256, ...)`. Random byte generation for PKCE verifiers (32 or 48 bytes) and CSRF `state` (32 bytes) uses `rand_core` `=0.9.5` with feature `os_rng` through a fallible `&mut impl rand_core::TryRngCore` seam (with production entrypoints using `&mut rand_core::OsRng`, which implements `TryRngCore`, never panicking and never falling back to weak randomness): any entropy failure returns `Err(OAuthError::Entropy(_))` before creating or publishing a verifier or state, while tests inject either deterministic `RngCore`/`TryRngCore` implementations or failing `TryRngCore` doubles.
+4. **Direct Phase 0 Foundation Adapters**:
+   - `noko-clock::Clock` supplies monotonic/wall-clock time and cancellation-aware waits for loopback callback deadlines and `noko-google-auth`'s 60-second expiry margin (`expires_at <= now + 60`).
+   - `noko-redact::Redactor` scrubs secret tokens, verifiers, authorization codes, and client secrets BEFORE any truncation in `noko-oauth` and `noko-google-auth`.
+   - `noko-httpx` (`HttpxClient` with `RedirectPolicy::RefuseRedirects`, `HttpDoer`, `DispatchFailure`, `WriteRetryDecision`, `read_body`) backs the default `HttpTransport` in `noko-oauth` (1 MiB bounded response, redirects refused) and `AuthMiddleware` in `noko-google-auth` (enforcing `WriteRetry` stage/`bytes_written` semantics directly alongside the separate single-401 reactive refresh rule).
+   - `noko-flock::LockFile` (`LockMode::Exclusive`, `lock_async` with `CancellationToken`) backs cross-process `<token_path>.lock` serialization alongside in-process per-profile `tokio::sync::Mutex` singleflight in `noko-google-auth`.
+   - **Pinned-Directory Private Storage (`FsafePrivateStorage` in `noko-google-auth`)**: Because `noko_fsafe::ensure_private_dir` drops its validated directory descriptor and `noko_fsafe::{read_private, write_private}` reopen paths independently, `FsafePrivateStorage` MUST NOT perform separate path-reopening `ensure_private_dir -> read_private -> write_private` calls. Instead, `FsafePrivateStorage` implements an SDK-owned, zero-`unsafe` pinned-directory binding using verified public workspace primitives (`rustix::fs::{openat, statat, mkdirat, fstat, fchmod, renameat, unlinkat, fsync}`, `rustix::process::geteuid`, `uuid::Uuid`, and `noko_fsafe::{check_owner_policy, OwnerCheck, FileInfo, FileKind, Identity, FsafeError, valid_component}` — requiring zero Foundation API changes):
+     - **Single pinned directory open & validation**: Walk from `/` component-by-component via `openat(O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` (creating missing components with mode `0700` on write; traversing ordinary `0755` ancestors without modifying them; permitting ONLY root-owned `/var` and `/tmp` under a root-owned non-group/world-writable parent on `#[cfg(target_os = "macos")]`), validate the final pinned `dir_fd` via `fstat` + `noko_fsafe::check_owner_policy(..., &OwnerCheck { want_dir: true, require_single_link: false, allowed_perm: None }, euid)` (`uid == euid` and `mode & 0o077 == 0`), and record its `(dev, ino)` `Identity`.
+     - **Outgoing size guard before publication (`write`)**: Reject `data.len() > 1_048_576` (1 MiB) before touching the directory or target, leaving any prior credential completely intact.
+     - **Same-FD destination check, owner-only read policy, & streamed-byte cap (`read` and `write`)**: Open `leaf` directly through the SAME validated `dir_fd` via `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` (ignoring only `ENOENT` on `write`), and validate via `fstat` + `noko_fsafe::check_owner_policy(..., &OwnerCheck { want_dir: false, require_single_link: false, allowed_perm: None }, euid)` — enforcing regular file, `uid == euid`, and `mode & 0o077 == 0` (accepting readable owner-only modes such as `0400` and `0600` while rejecting `0644`/group/other access, foreign ownership, symlinks, and non-regular files) plus metadata `size <= 1_048_576` (`1 MiB`). On `read`, consume bytes from that SAME verified file descriptor through a hard stream cap of `1_048_577` bytes (`Read::take(1_048_577)`, matching `crates/foundation/noko-fsafe/src/private.rs:126-139`), stopping immediately at the single extra detection byte and returning `TooLarge` whenever more than `1_048_576` bytes are read (before returning or parsing any credential payload).
+     - **Same-FD atomic publication, descriptor `fchmod(0600)`, & directory-identity fail-closed check (`write`)**: Create a temporary file directly in that SAME `dir_fd` via `openat(O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)` (never mutating the process-wide `umask`), immediately enforce exact mode `0600` on the open temporary file descriptor via safe `rustix::fs::fchmod(&temp_fd, Mode::from_raw_mode(0o600))` (retrying `EINTR`, matching `crates/foundation/noko-fsafe/src/tree.rs:162`, so an inherited owner-masking `umask` such as `0477` can never publish an unreadable `0200` credential), write `data`, `fsync` the temp file, verify the live parent path still resolves (without disallowed symlinks) to the recorded validated `Identity` (`(dev, ino)`) — failing closed with `DirectoryIdentityChanged` if the directory was replaced — then `renameat(&dir_fd, temp, &dir_fd, leaf)` and `fsync(&dir_fd)`. Any error before `renameat` (including an `fchmod` permission-setting error, write error, `fsync` error, or directory-identity mismatch) routes through pre-publication cleanup (`unlinkat(&dir_fd, temp, ...)`), preserving the previous credential intact. Newly published credentials always have exact mode `0600`.
+   - Default `ProcessSpawner` (`noko-oauth`) and `ProcessRunner` (`noko-google-auth`) use safe argv-only `tokio::process::Command` with `env_clear()` + explicit `&EnvMap` (never ambient env) and, on Unix, safe `Command::process_group(0)` + `rustix::process::kill_process_group` for non-interactive `SIGTERM` -> 2s -> `SIGKILL` cleanup under `unsafe_code = "forbid"`, remaining cleanly replaceable by Phase 0 Part B `noko-procrun` at composition roots.
+5. **`noko-archtest` Compliance**: All four `crates/sdk/*` crates inherit `[lints] workspace = true` (`unsafe_code = "forbid"`, `clippy::all = "deny"`), contain zero `std::env::{var, var_os, vars, vars_os, set_var}` imports or calls (including inside `crates/sdk/noko-google-auth/src/env.rs`, which reads exclusively from `&EnvMap`, requiring zero `EnvIsolation` exemptions), keep every `.rs` source file strictly `< 1000` lines, and exclude `"gateway"` from all user-facing text, errors, and SDL while confining legacy compatibility constants (`*_GATEWAY_*`, `*-gateway` XDG fallback names, `agentGateway` / `io.github.tacogips/agentGateway`) strictly to `env.rs` and ACP wire metadata constants.
 
 Inside `noko-ai-agents`, module dependency direction is also acyclic: `core` and `agent` never import any vendor driver module; `driver::proc` is a leaf; `driver::executor` is the internal dispatch root; `utilities::usage` reuses `driver::codex::appserver` and `driver::proc`; `inproc` and `cli` sit at the top.
 
@@ -58,7 +76,7 @@ Inside `noko-ai-agents`, module dependency direction is also acyclic: `core` and
    - Taking `EnvMap` as a required non-optional value (or returning `Err(EnvError::NotProvided)` on builder/FFI seams where optional) enforces isolation at compile time and eliminates ambient environment fallbacks.
    - An empty `EnvMap::new()` is valid and represents an intentionally empty environment.
 4. **Secret Protection & Redaction**:
-   - Sensitive strings (`AccessToken`, `RefreshToken`, `ClientSecret`, `PkceVerifier`, `AuthorizationCode`, API keys) are wrapped in `secrecy::SecretString` (zeroized on drop, redacted `Debug`/`Display`).
+   - Sensitive strings (`AccessToken`, `RefreshToken`, `ClientSecret`, `PkceVerifier`, `AuthorizationCode`, API keys) are wrapped in `SecretString` (backed by `zeroize::Zeroizing<String>`, zeroized on drop, redacted `Debug`/`Display` emitting `"[REDACTED]"`).
    - `ChildEnvironment` and `McpServer` redact all environment values in `Debug`, `Display`, structured logging, and serialization; secret values are exposed only at process spawn or HTTP header construction.
    - Redaction ALWAYS runs on the full error/body text BEFORE any length truncation (preventing partial-secret survival at truncation boundaries).
 5. **D15 & D19 Rust-Idiomatic Feature Parity**:
@@ -225,15 +243,14 @@ pub struct RunResult {
     pub exit_code: i32,
 }
 
-#[async_trait]
 pub trait Runner: Send + Sync {
-    async fn run(
-        &self,
+    fn run<'a>(
+        &'a self,
         cancel: CancellationToken,
-        args: &[String],
-        env: &EnvMap,
-        stdin: Option<&mut (dyn AsyncRead + Unpin + Send)>,
-    ) -> RunResult;
+        args: &'a [String],
+        env: &'a EnvMap,
+        stdin: Option<&'a mut (dyn AsyncRead + Unpin + Send)>,
+    ) -> Pin<Box<dyn Future<Output = RunResult> + Send + 'a>>;
 }
 ```
 
@@ -338,7 +355,7 @@ Companion tools span both linear hierarchies (`reader < writer < admin`) and rol
 
 Holds zero provider URLs, zero tool error codes, and zero process-environment reads:
 
-- **PKCE (RFC 7636 S256) & CSRF `state`**: CSPRNG (`rand::rngs::OsRng` or injected `RngCore`) generating unpadded base64url verifiers (32 or 48 bytes) and 32-byte CSRF state; `S256` challenge only (`plain` never emitted).
+- **PKCE (RFC 7636 S256) & CSRF `state`**: Fallible CSPRNG via `rand_core` `=0.9.5` (`os_rng` feature) through `&mut impl rand_core::TryRngCore` (production entrypoints pass `&mut rand_core::OsRng`; tests inject deterministic `RngCore`/`TryRngCore` or failing `TryRngCore` doubles). Generates unpadded base64url verifiers (32 or 48 bytes) and 32-byte CSRF state; `S256` challenge only via `ring::digest::SHA256` (`plain` never emitted). Any entropy failure returns `Err(OAuthError::Entropy(_))` before verifier or state publication with zero weak-randomness fallback.
 - **Form & Query Codecs**: Strict RFC 3986 percent-encoding (`%20` for space, never `+`), sorted deterministic form bodies (`authorization_code` and `refresh_token` grant builders omitting empty `client_secret`), ordered query items preserving duplicates, bare keys, and literal `+`, while strictly rejecting malformed percent-escapes and non-origin-form request targets (dropping Foundation `URLComponents` quirks under D15/D19).
 - **Async Loopback Callback Listener (`LoopbackListener`)**:
   - Accepts only literal IPv4 (default restricted to `127.0.0.0/8`, opt-in `allow_non_loopback` for reverse-proxy listeners) or `::1`; rejects hostnames and IPv6 zones; `port: 0` binds ephemeral port; sets `SO_REUSEADDR`.
@@ -371,8 +388,8 @@ Holds zero provider URLs, zero tool error codes, and zero process-environment re
     - **Creation**: any missing component from the first absent segment through the leaf is created with mode `0700`.
     - **Final credential directory check**: ownership (`uid == euid`) and strict privacy (`mode & 0o077 == 0`) are enforced via `fstat` on the **final credential directory descriptor**.
     - **Acceptance / refusal cases**: (1) `0700` user-owned leaf beneath normal `0755` ancestors -> accepted; (2) final directory with group/other permission bits (e.g. `0755`) or wrong owner -> rejected; (3) disallowed symlink at any ancestor or leaf -> rejected.
-  - `private_read`: `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, verifies regular file, `uid == euid`, `mode & 0o077 == 0`, size `<= 1 MiB`.
-  - `private_write`: verifies parent private dir via `create_private_dir` and existing target via `private_read`, writes `0600` temp file (`O_CREAT | O_EXCL | O_NOFOLLOW`), `fsync` file, atomic `renameat`, `fsync` dir.
+  - `private_read`: pinned-directory `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`, verifies regular file, `uid == euid`, owner-only permissions (`mode & 0o077 == 0`, accepting readable owner-only modes such as `0400` and `0600` via `OwnerCheck { allowed_perm: None }`), metadata `size <= 1_048_576` bytes (`1 MiB`), and streams from that SAME verified FD with a `1_048_577`-byte cap (`Read::take(1_048_577)`), rejecting `> 1_048_576` bytes before returning or parsing credentials.
+  - `private_write`: rejects outgoing payloads `> 1_048_576` bytes (`1 MiB`) before touching disk (preserving any prior credential intact); pins and validates the final private directory once (via `create_private_dir` semantics with `fstat` + `uid == euid` + `mode & 0o077 == 0`); validates any existing target through that SAME pinned directory FD (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, regular file, `uid == euid`, `mode & 0o077 == 0` via `allowed_perm: None`, `<= 1_048_576` bytes); creates a temp file (`O_CREAT | O_EXCL | O_NOFOLLOW`, `0600`) in that SAME pinned directory, enforces exact mode `0600` on the open temp FD via `rustix::fs::fchmod` (independent of inherited `umask`, without mutating process `umask`), writes `data`, `fsync`s temp, fails closed on directory-identity replacement (`(dev, ino)` mismatch) without publishing, then executes atomic `renameat` and `fsync` on the pinned directory (unlinking temp and preserving the prior credential on any pre-publication failure including `fchmod`).
   - Config resolution: product XDG config dir first, then shared `service` dir, preserving the callback isolation rule (non-`service` product with its own `oauth-client.json` or env client NEVER falls back to shared `service` `oauth-callback.json`).
 - **Fail-Closed Client Endpoint, Redirect, & Callback Validation**:
   - **Two Distinct Google OAuth Client Input Contracts** (keeping `noko-oauth` provider-neutral):
@@ -724,23 +741,34 @@ All six Wave 2 Lean 4 modules live under `formal/NokoSpec/Protocol/` and `formal
 
 ## 8. Rollout Constraints, Verification, and Open Items
 
-### 8.1 Verification Gate for Wave 2
+### 8.1 Verification Gate for Wave 2 and Phase 1 SDK (`IMPL-01`)
 
-1. **Formal proofs & root/umbrella wiring (D17, D21)**:
-   - Wire all six Wave 2 Lean 4 modules through `formal/NokoSpec/Protocol.lean`, `formal/NokoSpec/Agents.lean`, and `formal/NokoSpec.lean` (preserving all six existing `NokoSpec.Common.*` imports and leaving `formal/lakefile.toml` untouched with `-DwarningAsError=true`).
-   - Verify compilation and zero placeholders with:
+1. **Formal proofs & root/umbrella wiring (D17, D21)** (already landed in Wave 2; `formal/NokoSpec/` stays unmodified during `IMPL-01`):
+   - All six Wave 2 Lean 4 modules are wired through `formal/NokoSpec/Protocol.lean`, `formal/NokoSpec/Agents.lean`, and `formal/NokoSpec.lean`.
+2. **Phase 1 SDK Rust verification gate (`IMPL-01`)**:
+   - All four crates live under `crates/sdk/{noko-acp,noko-tool-kit,noko-oauth,noko-google-auth}`, wired into root `Cargo.toml` (`"crates/sdk/*"` in `workspace.members`, all four crates in `workspace.default-members`, `[profile.dev]` and `[profile.dev.package."*"]` preserved) and `Cargo.lock` using only offline-cached dependencies.
+   - **Mandatory Unit & Property Test Gate**: Every Phase 1 SDK crate MUST include both comprehensive unit/integration tests AND `proptest` property tests (using workspace `proptest = "=1.9.0"`). Normalized Step 4 plans (`impl-plans/active/p1-*.md`) MUST name concrete generated-input invariants drawn from each crate's contracts, and Step 6 verification evidence MUST show all planned unit and property suites actually executed and passed under locked `cargo nextest`:
+     - `noko-acp`: JSON-RPC encode/parse round-trips, `RequestId` namespace disjointness, `LineBuffer` bounded chunking across arbitrary splits, `Patch<T>` / `apply_metadata` laws, `NegotiationPhase` highest-compatible version selection, and monotonic `ToolCallStatus` rank transitions.
+     - `noko-tool-kit`: `TypeRef` format/parse round-trips, `validate_search_pattern` linear-time admission gate, cumulative GraphQL document/defaults/result budget bounds and exact `ResourceLimitKind` max reporting (`GatewayKitGqlBudget.lean`), kind-scoped all-or-nothing tier denial (`GatewayKitTier.lean`), `Diagnostics` bounds (`100..=599`, `0..=99999`), and `parse_cli_output` degraded-envelope non-empty-error invariant.
+     - `noko-oauth`: RFC 3986 form/query codec round-trips (duplicates, bare keys, literal `+`, `%20`, invalid percent-escapes), PKCE S256 verifier/challenge lengths and RFC 7636 S256 vector under deterministic `TryRngCore` plus entropy-error propagation, and loopback request-head framing / redaction-before-truncation invariants.
+     - `noko-google-auth`: `GoogleTokenSource` precedence (`Explicit > Stored > !revoked Legacy > None`) and 60s refresh margin (`expires_at <= now + 60`), `ProfileName` & `ValidatedRedirectUri` / endpoint allowlist boundaries, `WriteRetry` dispatch matrix (`written_never_retries`, `unsafe_never_retries`, single-401 eligibility), and pinned-directory storage regressions (directory-identity swap fail-closed, `0400` replacement succeeding to `0600`, `0644` rejected, `1_048_576`-byte round-trip, `1_048_577`-byte write rejected before publication with prior credential intact, isolated child with inherited `umask 0477` publishing readable `0600` and pre-publication `fchmod` failure preserving prior credential, and deterministic post-metadata read growth past `1_048_576` returning `TooLarge` while stopping at the `1_048_577`th detection byte).
+   - Workspace verification commands MUST exit `0`:
      ```bash
-     rg -n '^defaultTargets|^moreLeanArgs|^import ' formal/lakefile.toml formal/NokoSpec.lean formal/NokoSpec/Protocol.lean formal/NokoSpec/Agents.lean
-     cd formal && lake build && ! grep -rnE '\b(sorry|admit)\b' NokoSpec NokoSpec.lean
+     CARGO_TERM_QUIET=true cargo fmt -- --check
+     CARGO_TERM_QUIET=true cargo clippy --workspace --all-targets -- -D warnings
+     CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --workspace --locked
      ```
-2. **Design & plan completeness (D12, D19, D20, D21)**: All 6 implementation plans in `impl-plans/active/` (`p1-acp-protocol.md`, `p1-gatewaykit-graphql.md`, `p1-oauth-googleauth.md`, `p2-aiagents-core-drivers.md`, `p2-aiagents-codex-antigravity.md`, `p2-aiagents-agent-cli-embed.md`, plus any child plan files if split to stay under the 400-line target / 1,000-line ceiling per `impl-plans/README.md`) cover 100% of `vemna`/`riela` capabilities with upstream defects remediated per D21, respect the D20 plugin boundary, contain crate/trait/type specifications with zero Rust production code, and carry zero `"gateway"` in user-facing text (D12).
-3. **Scope boundary**: Zero modifications to `src/`, `Cargo.toml`, `mise.toml`, `AGENTS.md`, `CLAUDE.md`, `formal/lakefile.toml`, `design-docs/specs/architecture.md`, `design-docs/specs/command.md`, `design-docs/specs/decisions.md` (preserving pre-existing unstaged changes), or the read-only reference repositories.
+   - `noko-archtest` passes with zero violations (`FoundationDeps`, `TierIsolation`, `PluginCoupling`, `UnsafeCodeBoundary`, `EnvIsolation`, `GatewayBan`, `FileLengthLimit` `< 1000` lines per `.rs` file).
+3. **Scope boundary (`IMPL-01`)**: Zero modifications to `AGENTS.md`, `CLAUDE.md`, `mise.toml`, `formal/NokoSpec/`, or the read-only reference repositories.
 
 ### 8.2 Inline Clarifications, Live-Verification Gates, and Downstream Handoffs
 
-All Wave 2 clarifications, owner live-check gates, and non-ported upstream test-harness notes are recorded inline in this section; Wave 2 has no external Q&A file dependency.
+All Phase 1 SDK and Wave 2 clarifications, owner live-check gates, and non-ported upstream test-harness notes are recorded inline in this section; there is no external Q&A file dependency.
 
-1. **Wave 1 Foundation Crate Names**: Because `design-docs/specs/architecture.md` is owned by Wave 1 and currently a placeholder, Wave 2 plans specify consumer-side trait boundaries (`HttpTransport`, `ProcessRunner`, `ProcessSpawner`, `PrivateStorage`, `Clock`) rather than hard-coding unratified Wave 1 crate names.
+1. **Ratified Phase 0 Part A Foundation Crate Bindings & Step 4 Normalization Handoffs**: Phase 0 Part A (`IMPL-00A`) ratified `crates/foundation/{noko-clock,noko-redact,noko-fsafe,noko-flock,noko-httpx,noko-retry}` and `crates/tooling/noko-archtest`. Phase 1 SDK crates keep their consumer-side traits for deterministic testing while providing default production adapters bound directly to those foundation crates (and safe `tokio::process::Command` + `rustix` process-group adapters until Phase 0 Part B `noko-procrun` lands). Step 4 plan normalization MUST carry forward:
+   - **Pinned-directory storage (`noko-google-auth`)**: `FsafePrivateStorage` validates and holds one pinned final directory FD (`rustix::fs` including `fchmod` + `noko_fsafe::check_owner_policy`, zero `unsafe`, zero Foundation API changes) for both existing-destination checks (`OwnerCheck { allowed_perm: None }`, accepting readable owner-only `0400`/`0600` while rejecting `0644`), bounded streaming reads (`Read::take(1_048_577)` rejecting `> 1_048_576` bytes even if a file grows after `fstat`), and `0600` atomic publication (`openat` -> `fchmod(&temp_fd, 0o600)` -> `write` -> `fsync` -> directory-identity check -> `renameat` -> `fsync`), rejecting outgoing writes `> 1_048_576` bytes before touching disk and preserving the prior credential on any pre-publication failure (`fchmod`, size, or `(dev, ino)` directory replacement), with explicit regression tests for directory replacement, `0400` replacement, `0644` refusal, `1_048_576`-byte round-trip, `1_048_577`-byte write rejection, inherited `umask 0477` + pre-publication `fchmod` failure, and post-metadata read growth stopping at `1_048_577` bytes.
+   - **Fallible CSPRNG (`noko-oauth`)**: Normalize `generate_pkce` and CSRF state generation to accept `&mut impl rand_core::TryRngCore` (with `rand_core = { version = "=0.9.5", features = ["os_rng"] }` and `&mut rand_core::OsRng` production path) and test entropy-error propagation, deterministic injection, 32/48-byte verifier & 32-byte state lengths, and an RFC 7636 S256 vector.
+   - **Property test suites (all 4 crates)**: Carry the §8.1 generated-input `proptest` invariants into `impl-plans/active/p1-{acp-protocol,gatewaykit-graphql,oauth-googleauth}.md` as explicit completion criteria.
 2. **Owner-Gated Real-CLI Codex Live-Verification Notes (Inline — No External Q&A File Required)**: Three real `codex-cli >= 0.172.0` compatibility checks carried from `vemna/impl-plans/active/p2-aiagents-amendments.md:38-50` are gated on opt-in owner live verification (`NOKO_TEST_LIVE_CODEX=1` under `kinko exec`) prior to runtime sign-off, with fail-closed design defaults active until verified:
    - **(a) SQLite resume dependency (Conditional Reopen Gate)**: verify whether `thread/resume` by ID succeeds with only `sessions/`, `session_index.jsonl`, and `thread-writer-locks` linked. Because §5.3 strictly excludes SQLite files (`state_*.sqlite`, `thread_history_*.sqlite`, `sqlite/`), **if live `codex-cli` verification shows `thread/resume` requires any SQLite file, the isolated Codex storage boundary MUST reopen for explicit owner approval before runtime sign-off** (never silently link SQLite state without reopening design).
    - **(b) Vendor lock protocol & lifetime (Shared-Writer Publication Sign-Off Gate)**: verify (i) the exact synchronization mechanism `codex-cli` uses when updating `auth.json` (`auth.json.lock` vs `auth.lock` vs other lock), and (ii) lock creation semantics and inode lifetime across digest comparison and publication (confirming that creating/opening and holding the vendor lock exclusively prevents an intervening shared-home Codex writer from acquiring a different inode or racing between digest check and rename). Private file-backed staging in §5.3 already isolates both in-place and atomic-rename child updates uniformly, and Noko's own coordination lock serializes Noko sessions; **if live `codex-cli` uses no advisory lock or unlinks/replaces its lock file across writes, automatic write-back to shared-writer homes MUST stay gated off (failing closed with `HomeKept(CoordinationUnavailable)`) until an explicit owner ruling**.

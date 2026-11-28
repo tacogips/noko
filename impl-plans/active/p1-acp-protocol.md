@@ -1,7 +1,7 @@
 # ACP Protocol Implementation Plan
 
-**Status**: Ready
-**Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§2, §6, §7.2), `design-docs/specs/decisions.md` (D1-D21)
+**Status**: Ready (Owner-Authorized for `IMPL-01`; executable child plans: `p1-01-workspace-sdk-scaffold`, `p1-02-noko-acp`)
+**Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§1.1, §2, §6, §7.2, §8.1), `design-docs/specs/decisions.md` (D1-D21)
 **Created**: 2026-11-28
 **Last Updated**: 2026-11-28
 
@@ -9,11 +9,11 @@
 
 **Source**: `design-docs/specs/design-aiagents-acp.md`
 
-**Summary and scope**: Implement `crates/noko-acp` with separate v1 and v2 wire schemas and independent transports. No production implementation is included here. All library environment values are supplied via `EnvMap`; only composition roots read process environment. Apply D12, D14, D15, D19, D20 and D21; no user-facing CLI, help, SDL, error or log prose uses the prohibited legacy term. Use plugin terminology. Consumer-side interfaces bind unratified foundation capabilities without core runtime dependencies.
+**Summary and scope**: Implement `crates/sdk/noko-acp` with separate v1 and v2 wire schemas and independent transports. Execution is delegated to Wave 1 `impl-plans/active/p1-01-workspace-sdk-scaffold.md` (root `Cargo.toml`, offline `Cargo.lock`, manifest/stub) and Wave 2 `impl-plans/active/p1-02-noko-acp.md` (full crate + unit/integration/`proptest` suites). All library environment values are supplied via `EnvMap`; only composition roots read process environment. Apply D12, D14, D15, D19, D20 and D21; no user-facing CLI, help, SDL, error or log prose uses the prohibited legacy term. Use plugin terminology, inherit workspace `unsafe_code = "forbid"`, and use dyn-compatible boxed-future async traits (`Pin<Box<dyn Future<...> + Send + '_>>`, no `async-trait`).
 
 ## Modules
 
-The crate `crates/noko-acp` has eight top-level module groups. Public type signatures are specifications; implementation must preserve the following contracts.
+The crate `crates/sdk/noko-acp` has eight top-level module groups. Public type signatures are specifications; implementation must preserve the following contracts.
 
 1. `wire.rs`: `LineBuffer`, `Dialect`, `RequestId`, `AcpError`, `ErrorCode`, `WireMessage`, `parse_message`; canonical sorted-key encoding.
 2. `transport.rs`: `Transport`, `StreamTransport`, `MemoryPipe`, `TransportDecorator`.
@@ -29,9 +29,9 @@ pub enum RequestId { Int(i64), Str(String) }
 pub enum Patch<T> { Unchanged, Clear, Set(T) }
 pub enum Disposition<F> { Respond(serde_json::Value), Reject(AcpError), Run(F), Unhandled }
 pub trait Transport: Send + Sync {
-    async fn read_line(&mut self, cancel: CancellationToken) -> Result<Option<Vec<u8>>, AcpError>;
-    async fn write_line(&mut self, line: &[u8]) -> Result<(), AcpError>;
-    async fn close(&mut self) -> Result<(), AcpError>;
+    fn read_line<'a>(&'a self, cancel: CancellationToken) -> Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, AcpError>> + Send + 'a>>;
+    fn write_line<'a>(&'a self, line: &'a [u8]) -> Pin<Box<dyn Future<Output = Result<(), AcpError>> + Send + 'a>>;
+    fn close<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<(), AcpError>> + Send + 'a>>;
 }
 ```
 
@@ -60,7 +60,7 @@ pub trait V2Agent: Send + Sync { /* versioned methods and extension dispatch */ 
 pub struct AgentConn { /* agent connection state */ }
 pub struct Server { /* negotiation and dispatch state */ }
 pub trait ClientHandler: Send + Sync {
-    async fn handle_request(&self, cancel: CancellationToken, method: &str, params: serde_json::Value) -> Result<serde_json::Value, AcpError>;
+    fn handle_request<'a>(&'a self, cancel: CancellationToken, method: &'a str, params: serde_json::Value) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, AcpError>> + Send + 'a>>;
 }
 pub struct Client { /* negotiated connection state */ }
 pub struct UpdateHub { /* per-session subscriptions */ }
@@ -230,14 +230,14 @@ Use strict RFC 8259 JSON, reject floating request IDs and nonstandard escapes, u
 
 | Module | File path | Status | Tests |
 |---|---|---|---|
-| `wire.rs` | `crates/noko-acp/src/wire.rs` | NOT_STARTED | Planned below |
-| `transport.rs` | `crates/noko-acp/src/transport.rs` | NOT_STARTED | Planned below |
-| `conn.rs` | `crates/noko-acp/src/conn.rs` | NOT_STARTED | Planned below |
-| `patch.rs` | `crates/noko-acp/src/patch.rs` | NOT_STARTED | Planned below |
-| `types/` | `crates/noko-acp/src/types/` | NOT_STARTED | Planned below |
-| `server.rs` | `crates/noko-acp/src/server.rs` | NOT_STARTED | Planned below |
-| `client.rs` | `crates/noko-acp/src/client.rs` | NOT_STARTED | Planned below |
-| `in_process.rs` | `crates/noko-acp/src/in_process.rs` | NOT_STARTED | Planned below |
+| `wire.rs` | `crates/sdk/noko-acp/src/wire.rs` | NOT_STARTED | Planned below + `proptest` |
+| `transport.rs` | `crates/sdk/noko-acp/src/transport.rs` | NOT_STARTED | Planned below |
+| `conn.rs` | `crates/sdk/noko-acp/src/conn.rs` | NOT_STARTED | Planned below |
+| `patch.rs` | `crates/sdk/noko-acp/src/patch.rs` | NOT_STARTED | Planned below + `proptest` |
+| `types/` | `crates/sdk/noko-acp/src/types/` | NOT_STARTED | Planned below + `proptest` |
+| `server.rs` | `crates/sdk/noko-acp/src/server.rs` | NOT_STARTED | Planned below + `proptest` |
+| `client.rs` | `crates/sdk/noko-acp/src/client.rs` | NOT_STARTED | Planned below |
+| `in_process.rs` | `crates/sdk/noko-acp/src/in_process.rs` | NOT_STARTED | Planned below |
 
 ## Dependencies
 
@@ -321,14 +321,16 @@ v2 equivalents (23):
 
 Wire and integration cases: >64 MiB frame -> closed framing error; Int(1) and Str("1") -> distinct; 7.0 and method with null id -> `-32600`; batch -> `-32600`; unaddressed error -> `DropUnaddressedError` without response; invalid params preserve valid ID; malformed peer error -> `-32603`; `Patch::Set` metadata containing null deletes that key; observer and hub preserve wire order; shutdown fails pending calls once; unknown enum payload round-trips.
 
-Run future implementation checks from the workspace root: `CARGO_TERM_QUIET=true cargo test -p noko-acp`; `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-acp`; `CARGO_TERM_QUIET=true cargo clippy -p noko-acp --all-targets -- -D warnings`. Confirm all test cases below and all contracts above, including errors and ordering, with deterministic in-memory fixtures. Verify D12 user-facing strings and D20 plugin terminology; inspect Cargo dependency edges and keep every Rust source file under 1000 lines.
+Property tests (`proptest` `=1.9.0`, mandatory per `design-aiagents-acp.md` §8.1): JSON-RPC `encode_message`/`parse_message` round-trip, `RequestId` namespace disjointness, `LineBuffer` bounded chunking across arbitrary splits, `Patch<T>`/`apply_metadata` laws, `select_version` highest-compatible selection, and `ToolCallStatus` rank monotonicity/settlement.
+
+Run implementation checks from the workspace root (`--locked`): `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo check -p noko-acp --lib --locked`; `CARGO_TERM_QUIET=true cargo fmt -p noko-acp -- --check`; `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-acp --all-targets --locked -- -D warnings`; `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-acp --locked`. Verify D12 user-facing strings, D20 plugin terminology, `noko-archtest`, and `< 1000` lines per `.rs` file.
 
 ## Completion Criteria
 
-- [ ] Every module and task below implemented, with no dependency on core runtime internals.
-- [ ] All design contracts and listed input-to-output cases pass; test errors, ordering and boundary cases.
-- [ ] Formal models above traced to implementation tests; build, nextest and clippy pass.
-- [ ] Naming, environment isolation, plugin boundary and dependency checks pass.
+- [ ] Every module and task implemented under `crates/sdk/noko-acp` via child plans `p1-01-workspace-sdk-scaffold` and `p1-02-noko-acp`, with no dependency on core runtime internals.
+- [ ] All design contracts, listed input-to-output cases, and `proptest` property suites pass under locked `nextest`.
+- [ ] Formal models above traced to implementation tests; build, fmt, nextest, and clippy `-D warnings` pass.
+- [ ] Naming, environment isolation, plugin boundary, `unsafe_code = "forbid"`, and `< 1000` line checks pass.
 
 ## Progress Log
 
