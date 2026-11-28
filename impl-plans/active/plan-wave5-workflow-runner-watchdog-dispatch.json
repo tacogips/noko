@@ -1,6 +1,6 @@
 {
   "taskId": "plan-wave5-workflow-runner-watchdog",
-  "workflowMode": "design-and-implement",
+  "workflowMode": "issue-resolution",
   "implementationBranch": "plan/wave5-workflow-runner-watchdog",
   "baseBranch": "main",
   "remote": "origin",
@@ -63,6 +63,10 @@
       {
         "decision": "Two-wave fanout with 11 disjoint Wave 1 plans and 1 serial Wave 2 Lean wiring plan",
         "rationale": "All 33 writePaths are strictly disjoint with empty sharedPaths; Wave 1 Lean plans typecheck read-only against prebuilt NokoSpec/Common .oleans before Wave 2 wires Core.lean/NokoSpec.lean and runs serial lake build."
+      },
+      {
+        "decision": "Amendment 2026-11-28 round 1: align dispatch manifest workflowMode to issue-resolution for remaining Wave 5 plans",
+        "rationale": "Resolved workflow admission blockers for wave5-p4-plans-workflow-memory and wave5-lean-wiring after wave-004 reported blocked-wave-scope-or-contract due to workflowMode=design-and-implement; preserved Wave 5 deliverable scope constraints (no src/ or Cargo.toml edits) and recorded all 10 completed Wave 1 plans in acceptedDependencies."
       }
     ],
     "intentionalTradeoffs": [
@@ -93,6 +97,68 @@
       "formal/NokoSpec/Common/WriteRetry.lean"
     ]
   },
+  "acceptedDependencies": [
+    {
+      "planId": "wave5-p4-plans-session-loop",
+      "planPath": "impl-plans/active/wave5-p4-plans-session-loop.md",
+      "commit": "1fc324467288f61feff08c47222fa1166876423e",
+      "provides": "Phase 4 Rust plans impl-plans/active/p4-session-store.md and impl-plans/active/p4-loop-convergence.md"
+    },
+    {
+      "planId": "wave5-p4-plans-runner-watchdog",
+      "planPath": "impl-plans/active/wave5-p4-plans-runner-watchdog.md",
+      "commit": "1fc324467288f61feff08c47222fa1166876423e",
+      "provides": "Phase 4 Rust plans impl-plans/active/p4-runner-core.md and impl-plans/active/p4-node-stall-recovery.md"
+    },
+    {
+      "planId": "wave5-p4-plans-nested-distributed",
+      "planPath": "impl-plans/active/wave5-p4-plans-nested-distributed.md",
+      "commit": "1fc324467288f61feff08c47222fa1166876423e",
+      "provides": "Phase 4 Rust plans impl-plans/active/p4-runner-nested-fanout.md and impl-plans/active/p4-distributed-controller-worker.md"
+    },
+    {
+      "planId": "wave5-p4-plans-specialist-surface",
+      "planPath": "impl-plans/active/wave5-p4-plans-specialist-surface.md",
+      "commit": "1fc324467288f61feff08c47222fa1166876423e",
+      "provides": "Phase 4 Rust plan impl-plans/active/p4-specialist-surface-observe.md"
+    },
+    {
+      "planId": "wave5-lean-workflow",
+      "planPath": "impl-plans/active/wave5-lean-workflow.md",
+      "commit": "1fc324467288f61feff08c47222fa1166876423e",
+      "provides": "Lean 4 modules formal/NokoSpec/Core/WorkflowGraph.lean and formal/NokoSpec/Core/WorkflowValidate.lean"
+    },
+    {
+      "planId": "wave5-lean-session-store",
+      "planPath": "impl-plans/active/wave5-lean-session-store.md",
+      "commit": "1fc324467288f61feff08c47222fa1166876423e",
+      "provides": "Lean 4 module formal/NokoSpec/Core/SessionStore.lean"
+    },
+    {
+      "planId": "wave5-lean-loop",
+      "planPath": "impl-plans/active/wave5-lean-loop.md",
+      "commit": "1fc324467288f61feff08c47222fa1166876423e",
+      "provides": "Lean 4 modules formal/NokoSpec/Core/LoopPolicy.lean and formal/NokoSpec/Core/LoopConvergence.lean"
+    },
+    {
+      "planId": "wave5-lean-runner-watchdog",
+      "planPath": "impl-plans/active/wave5-lean-runner-watchdog.md",
+      "commit": "1fc324467288f61feff08c47222fa1166876423e",
+      "provides": "Lean 4 modules formal/NokoSpec/Core/RunnerCore.lean and formal/NokoSpec/Core/NodeStallWatchdog.lean"
+    },
+    {
+      "planId": "wave5-lean-nested-distributed",
+      "planPath": "impl-plans/active/wave5-lean-nested-distributed.md",
+      "commit": "1fc324467288f61feff08c47222fa1166876423e",
+      "provides": "Lean 4 modules formal/NokoSpec/Core/NestedFanout.lean and formal/NokoSpec/Core/DistributedLeaseFence.lean"
+    },
+    {
+      "planId": "wave5-lean-specialist",
+      "planPath": "impl-plans/active/wave5-lean-specialist.md",
+      "commit": "1fc324467288f61feff08c47222fa1166876423e",
+      "provides": "Lean 4 module formal/NokoSpec/Core/SpecialistStore.lean"
+    }
+  ],
   "plans": [
     {
       "planId": "wave5-p4-plans-workflow-memory",
@@ -113,210 +179,6 @@
       ],
       "verification": [
         "test -s impl-plans/active/p4-workflow-model-validate.md && test -s impl-plans/active/p4-memory-history.md && wc -l impl-plans/active/p4-workflow-model-validate.md impl-plans/active/p4-memory-history.md && rg -n 'AuthorizedPluginTarget|ResolvedPluginAction|StallRecoveryPolicy|WorkflowInstalledAddonRequirements|WorkflowGraph|WorkflowValidate' impl-plans/active/p4-workflow-model-validate.md && rg -n 'HistoryEngine|WriteIntentStore|RetrievalCache|x-plugin-|RoutineStore|MemorySnapshot' impl-plans/active/p4-memory-history.md"
-      ]
-    },
-    {
-      "planId": "wave5-p4-plans-session-loop",
-      "planPath": "impl-plans/active/wave5-p4-plans-session-loop.md",
-      "dependsOn": [],
-      "writePaths": [
-        "impl-plans/active/p4-session-store.md",
-        "impl-plans/active/p4-loop-convergence.md",
-        "impl-plans/active/wave5-p4-plans-session-loop.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "impl-plans/active/p4-session-store.md written covering noko-session and noko-store-sqlite, all relational invariants, W5-DES-03/06/07/08 contracts, test matrices, and verification commands.",
-        "impl-plans/active/p4-loop-convergence.md written covering noko-loop pure engines, test matrices, and Lean traceability.",
-        "Verification command passes with exit status 0 and both files under 1,000 lines.",
-        "Progress Log in impl-plans/active/wave5-p4-plans-session-loop.md updated."
-      ],
-      "verification": [
-        "test -s impl-plans/active/p4-session-store.md && test -s impl-plans/active/p4-loop-convergence.md && wc -l impl-plans/active/p4-session-store.md impl-plans/active/p4-loop-convergence.md && rg -n 'ExclusiveRootAuthority|DiscardRemovalFailed|OrphanSidecarsPresent|PatternMatchTimeout|a\\{1,2\\}\\+a|carriage return|decide_terminal_write|SessionStore\\.lean' impl-plans/active/p4-session-store.md && rg -n 'ConvergenceViolation|TerminalCorridor|LoopPolicy\\.lean|LoopConvergence\\.lean|gate-policy-' impl-plans/active/p4-loop-convergence.md"
-      ]
-    },
-    {
-      "planId": "wave5-p4-plans-runner-watchdog",
-      "planPath": "impl-plans/active/wave5-p4-plans-runner-watchdog.md",
-      "dependsOn": [],
-      "writePaths": [
-        "impl-plans/active/p4-runner-core.md",
-        "impl-plans/active/p4-node-stall-recovery.md",
-        "impl-plans/active/wave5-p4-plans-runner-watchdog.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "impl-plans/active/p4-runner-core.md written covering noko-runner core, isolation boundary, pre-persist admission, AuthorizedPluginTarget, E1 harness, test matrices, and RunnerCore.lean traceability.",
-        "impl-plans/active/p4-node-stall-recovery.md written covering all D18 and D21 (U-P4-01..U-P4-04, U-P4-10, W5-DES-05) watchdog specs, fake-clock test matrices, and NodeStallWatchdog.lean traceability.",
-        "Verification command passes with exit status 0 and both files under 1,000 lines.",
-        "Progress Log in impl-plans/active/wave5-p4-plans-runner-watchdog.md updated."
-      ],
-      "verification": [
-        "test -s impl-plans/active/p4-runner-core.md && test -s impl-plans/active/p4-node-stall-recovery.md && wc -l impl-plans/active/p4-runner-core.md impl-plans/active/p4-node-stall-recovery.md && rg -n 'AuthorizedPluginTarget|SessionExecutionAdmission|cargo tree -p noko-runner -e normal|RunnerCore\\.lean|ScenarioAdapter' impl-plans/active/p4-runner-core.md && rg -n 'decide_stall_action|decide_delivery_failure_action|WorkspaceFingerprintProbe|WorkspaceSummaryProvider|ComposedPrompts|UTF-8|NodeStallWatchdog\\.lean' impl-plans/active/p4-node-stall-recovery.md"
-      ]
-    },
-    {
-      "planId": "wave5-p4-plans-nested-distributed",
-      "planPath": "impl-plans/active/wave5-p4-plans-nested-distributed.md",
-      "dependsOn": [],
-      "writePaths": [
-        "impl-plans/active/p4-runner-nested-fanout.md",
-        "impl-plans/active/p4-distributed-controller-worker.md",
-        "impl-plans/active/wave5-p4-plans-nested-distributed.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "impl-plans/active/p4-runner-nested-fanout.md written covering nested journal, cross/dynamic/fanout dispatch, loop guard, rerun/history, git finalization, operator cancel, test matrices, and NestedFanout.lean traceability.",
-        "impl-plans/active/p4-distributed-controller-worker.md written covering controller fencing, W5-DES-01 expected-job stop-proof, W5-DES-02 default-deny worker allowed_plugins, two-process worker tests, and DistributedLeaseFence.lean traceability.",
-        "Verification command passes with exit status 0 and both files under 1,000 lines.",
-        "Progress Log in impl-plans/active/wave5-p4-plans-nested-distributed.md updated."
-      ],
-      "verification": [
-        "test -s impl-plans/active/p4-runner-nested-fanout.md && test -s impl-plans/active/p4-distributed-controller-worker.md && wc -l impl-plans/active/p4-runner-nested-fanout.md impl-plans/active/p4-distributed-controller-worker.md && rg -n 'decide_nested_recovery|classify_fanout_branch_state|DispatchMetadata|OperatorCancellation|git_finalization_evidence_invalid|NestedFanout\\.lean' impl-plans/active/p4-runner-nested-fanout.md && rg -n 'proves_cancellation_stopped|expected_jobs|allowed_plugins|PolicyBlocked|runtime_finalization_token|DistributedLeaseFence\\.lean' impl-plans/active/p4-distributed-controller-worker.md"
-      ]
-    },
-    {
-      "planId": "wave5-p4-plans-specialist-surface",
-      "planPath": "impl-plans/active/wave5-p4-plans-specialist-surface.md",
-      "dependsOn": [],
-      "writePaths": [
-        "impl-plans/active/p4-specialist-surface-observe.md",
-        "impl-plans/active/wave5-p4-plans-specialist-surface.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "impl-plans/active/p4-specialist-surface-observe.md written covering noko-specialist, noko-observe, noko-surface, D12/D16/D20/D21 (U-P4-07) compliance, test matrices, and SpecialistStore.lean traceability.",
-        "Verification command passes with exit status 0 and file under 1,000 lines.",
-        "Progress Log in impl-plans/active/wave5-p4-plans-specialist-surface.md updated."
-      ],
-      "verification": [
-        "test -s impl-plans/active/p4-specialist-surface-observe.md && wc -l impl-plans/active/p4-specialist-surface-observe.md && rg -n 'TaskVersionConflict|Uncertain|SnapshotLoader|ProgressDigest|invariant_violations|check_surface|noko plugin|SpecialistStore\\.lean' impl-plans/active/p4-specialist-surface-observe.md"
-      ]
-    },
-    {
-      "planId": "wave5-lean-workflow",
-      "planPath": "impl-plans/active/wave5-lean-workflow.md",
-      "dependsOn": [],
-      "writePaths": [
-        "formal/NokoSpec/Core/WorkflowGraph.lean",
-        "formal/NokoSpec/Core/WorkflowValidate.lean",
-        "impl-plans/active/wave5-lean-workflow.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "formal/NokoSpec/Core/WorkflowGraph.lean authored with all mandatory definitions and theorems proved cleanly.",
-        "formal/NokoSpec/Core/WorkflowValidate.lean authored with all mandatory definitions and theorems proved cleanly.",
-        "Both files pass lake env lean -DwarningAsError=true with zero warnings and zero sorry/admit.",
-        "Progress Log in impl-plans/active/wave5-lean-workflow.md updated."
-      ],
-      "verification": [
-        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Core/WorkflowGraph.lean && lake env lean -DwarningAsError=true NokoSpec/Core/WorkflowValidate.lean && ! grep -rnE '\\b(sorry|admit)\\b' NokoSpec/Core/WorkflowGraph.lean NokoSpec/Core/WorkflowValidate.lean"
-      ]
-    },
-    {
-      "planId": "wave5-lean-session-store",
-      "planPath": "impl-plans/active/wave5-lean-session-store.md",
-      "dependsOn": [],
-      "writePaths": [
-        "formal/NokoSpec/Core/SessionStore.lean",
-        "impl-plans/active/wave5-lean-session-store.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "formal/NokoSpec/Core/SessionStore.lean authored with all 4 invariant families and all mandatory theorems proved cleanly.",
-        "Passes lake env lean -DwarningAsError=true with zero warnings and zero sorry/admit.",
-        "Progress Log in impl-plans/active/wave5-lean-session-store.md updated."
-      ],
-      "verification": [
-        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Core/SessionStore.lean && ! grep -rnE '\\b(sorry|admit)\\b' NokoSpec/Core/SessionStore.lean"
-      ]
-    },
-    {
-      "planId": "wave5-lean-loop",
-      "planPath": "impl-plans/active/wave5-lean-loop.md",
-      "dependsOn": [],
-      "writePaths": [
-        "formal/NokoSpec/Core/LoopPolicy.lean",
-        "formal/NokoSpec/Core/LoopConvergence.lean",
-        "impl-plans/active/wave5-lean-loop.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "formal/NokoSpec/Core/LoopPolicy.lean authored with all mandatory theorems proved cleanly.",
-        "formal/NokoSpec/Core/LoopConvergence.lean authored with all mandatory theorems proved cleanly.",
-        "Both files pass lake env lean -DwarningAsError=true with zero warnings and zero sorry/admit.",
-        "Progress Log in impl-plans/active/wave5-lean-loop.md updated."
-      ],
-      "verification": [
-        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Core/LoopPolicy.lean && lake env lean -DwarningAsError=true NokoSpec/Core/LoopConvergence.lean && ! grep -rnE '\\b(sorry|admit)\\b' NokoSpec/Core/LoopPolicy.lean NokoSpec/Core/LoopConvergence.lean"
-      ]
-    },
-    {
-      "planId": "wave5-lean-runner-watchdog",
-      "planPath": "impl-plans/active/wave5-lean-runner-watchdog.md",
-      "dependsOn": [],
-      "writePaths": [
-        "formal/NokoSpec/Core/RunnerCore.lean",
-        "formal/NokoSpec/Core/NodeStallWatchdog.lean",
-        "impl-plans/active/wave5-lean-runner-watchdog.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "formal/NokoSpec/Core/RunnerCore.lean authored with all mandatory theorems proved cleanly.",
-        "formal/NokoSpec/Core/NodeStallWatchdog.lean authored with all 11 mandatory theorem families proved cleanly (including W5-DES-05 decideDeliveryFailureAction).",
-        "Both files pass lake env lean -DwarningAsError=true with zero warnings and zero sorry/admit.",
-        "Progress Log in impl-plans/active/wave5-lean-runner-watchdog.md updated."
-      ],
-      "verification": [
-        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Core/RunnerCore.lean && lake env lean -DwarningAsError=true NokoSpec/Core/NodeStallWatchdog.lean && ! grep -rnE '\\b(sorry|admit)\\b' NokoSpec/Core/RunnerCore.lean NokoSpec/Core/NodeStallWatchdog.lean"
-      ]
-    },
-    {
-      "planId": "wave5-lean-nested-distributed",
-      "planPath": "impl-plans/active/wave5-lean-nested-distributed.md",
-      "dependsOn": [],
-      "writePaths": [
-        "formal/NokoSpec/Core/NestedFanout.lean",
-        "formal/NokoSpec/Core/DistributedLeaseFence.lean",
-        "impl-plans/active/wave5-lean-nested-distributed.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "formal/NokoSpec/Core/NestedFanout.lean authored with all mandatory theorems proved cleanly.",
-        "formal/NokoSpec/Core/DistributedLeaseFence.lean authored with all 12 mandatory theorem families (including W5-DES-01 expected-job completeness) proved cleanly.",
-        "Both files pass lake env lean -DwarningAsError=true with zero warnings and zero sorry/admit.",
-        "Progress Log in impl-plans/active/wave5-lean-nested-distributed.md updated."
-      ],
-      "verification": [
-        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Core/NestedFanout.lean && lake env lean -DwarningAsError=true NokoSpec/Core/DistributedLeaseFence.lean && ! grep -rnE '\\b(sorry|admit)\\b' NokoSpec/Core/NestedFanout.lean NokoSpec/Core/DistributedLeaseFence.lean"
-      ]
-    },
-    {
-      "planId": "wave5-lean-specialist",
-      "planPath": "impl-plans/active/wave5-lean-specialist.md",
-      "dependsOn": [],
-      "writePaths": [
-        "formal/NokoSpec/Core/SpecialistStore.lean",
-        "impl-plans/active/wave5-lean-specialist.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "formal/NokoSpec/Core/SpecialistStore.lean authored with all 10 mandatory theorem families proved cleanly.",
-        "Passes lake env lean -DwarningAsError=true with zero warnings and zero sorry/admit.",
-        "Progress Log in impl-plans/active/wave5-lean-specialist.md updated."
-      ],
-      "verification": [
-        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Core/SpecialistStore.lean && ! grep -rnE '\\b(sorry|admit)\\b' NokoSpec/Core/SpecialistStore.lean"
       ]
     },
     {

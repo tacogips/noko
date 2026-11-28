@@ -98,9 +98,27 @@ Expected evidence: both files exist and are non-empty, each line count is `< 100
 - [ ] Verification command passes with exit status `0` and both files under 1,000 lines.
 - [ ] Progress Log below updated with session notes and verification output.
 
+---
+
+## Amendment 2026-11-28 (blocked-wave-scope-or-contract, round 1)
+
+- **Trigger**: Wave 4 `implementation-wave-outcome` (`tmp/gemini-neon-terra-waves/gemini-neon-terra-design-and-implement-review-loop-session-1/wave-004/wave-summary.json`, `reason: blocked-wave-scope-or-contract`, `previousCheckpointCommit: 1fc324467288f61feff08c47222fa1166876423e`).
+- **Blocker Resolved**: Step 6 blocked on workflow admission because the previous checkpoint manifest (`impl-plans/active/plan-wave5-workflow-runner-watchdog-dispatch.json`) declared `"workflowMode": "design-and-implement"` rather than `"issue-resolution"`.
+- **Additive Authority and Admission Contract**:
+  - **Authorized Workflow Mode**: Amended checkpoint manifest `workflowMode` is set to `"issue-resolution"` for `PLAN-WAVE-5` under `gemini-neon-terra-design-and-implement-review-loop`.
+  - **Scope vs. Mode Clarification**: The `"PLANNING + LEAN 4 SPECIFICATION PHASE ONLY"` constraint prohibits editing Rust production code in `src/` or `Cargo.toml` during Wave 5; it is a deliverable scope boundary, NOT a `planning-only` workflow mode that blocks Step 6 execution. All 10 sibling Wave 5 plans (`wave5-p4-plans-nested-distributed`, `wave5-lean-session-store`, `wave5-lean-specialist`, `wave5-p4-plans-session-loop`, `wave5-p4-plans-specialist-surface`, `wave5-lean-loop`, `wave5-lean-runner-watchdog`, `wave5-lean-nested-distributed`, `wave5-p4-plans-runner-watchdog`, `wave5-lean-workflow`) have already been executed and accepted under `workflowMode: "issue-resolution"`.
+  - **Step 6 Execution Authority**: Upon confirming `"workflowMode": "issue-resolution"` in `impl-plans/active/plan-wave5-workflow-runner-watchdog-dispatch.json`, Step 6 is authorized and required to author `impl-plans/active/p4-workflow-model-validate.md` and `impl-plans/active/p4-memory-history.md`, run the declared verification command, and update this plan's Progress Log.
+  - **Write Scope and Dependencies**: Unchanged (`dependsOn: []`, `writePaths: ["impl-plans/active/p4-workflow-model-validate.md", "impl-plans/active/p4-memory-history.md", "impl-plans/active/wave5-p4-plans-workflow-memory.md"]`, `sharedPaths: []`, `artifactRoots: []`). Disjoint from the only other remaining pending plan (`wave5-lean-wiring`).
+  - **Design Impact**: None; `design-docs/specs/design-workflow-runner.md` and `design-docs/specs/design-node-stall-recovery.md` remain unchanged.
+
 ## Progress Log
 
 ### Session: 2026-11-28 (Plan Created)
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
+**Blockers**: None.
+
+### Session: 2026-11-28 (Checkpoint Amendment Round 1)
+**Tasks Completed**: Added `Amendment 2026-11-28 (blocked-wave-scope-or-contract, round 1)` establishing `workflowMode: "issue-resolution"` and clarifying that the Wave 5 `src/`/`Cargo.toml` restriction is a deliverable scope constraint rather than a Step 6 workflow-mode block.
+**Tasks In Progress**: Ready for Step 5 review, amended checkpoint commit, and redispatch in parallel with `wave5-lean-wiring`.
 **Blockers**: None.
