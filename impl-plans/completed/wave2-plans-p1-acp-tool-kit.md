@@ -1,7 +1,7 @@
 # Wave 2 Child Plan: Phase 1 ACP Protocol & Tool SDK Kit Rust Implementation Plans
 
 **Plan ID**: `wave2-plans-p1-acp-tool-kit`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§1, §2, §3, §6, §7.2, §8.1), `design-docs/specs/decisions.md` (D1-D21)
 **Depends On**: None (Wave 1)
 **Write Paths**:
@@ -81,21 +81,21 @@ Must specify `crates/noko-tool-kit` as a minimal D20 shared kit crate (zero depe
 ## Tasks
 
 ### TASK-001: Author `impl-plans/active/p1-acp-protocol.md`
-**Status**: NOT_STARTED
+**Status**: Completed
 **Parallelizable**: Yes
 **Deliverables**: `impl-plans/active/p1-acp-protocol.md`
 
 ### TASK-002: Author `impl-plans/active/p1-gatewaykit-graphql.md`
-**Status**: NOT_STARTED
+**Status**: Completed
 **Parallelizable**: Yes
 **Deliverables**: `impl-plans/active/p1-gatewaykit-graphql.md`
 
 ## Completion Criteria
 
-- [ ] `impl-plans/active/p1-acp-protocol.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 modules, <= 10 tasks), covers 100% of design §2 + §6 + §7.2 (ACP), and contains no Rust function bodies.
-- [ ] `impl-plans/active/p1-gatewaykit-graphql.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 modules, <= 10 tasks), covers 100% of design §3 + §6 + §7.2 (Tool SDK Kit & GraphQL), and contains no Rust function bodies.
-- [ ] Both plans pass D12 (no user-facing `"gateway"`), D20 (`plugin` not `addon`), zero external Q&A file references, zero emojis, and zero private email addresses.
-- [ ] Only declared `writePaths` were created/modified; Progress Log below is updated.
+- [x] `impl-plans/active/p1-acp-protocol.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 modules, <= 10 tasks), covers 100% of design §2 + §6 + §7.2 (ACP), and contains no Rust function bodies.
+- [x] `impl-plans/active/p1-gatewaykit-graphql.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 modules, <= 10 tasks), covers 100% of design §3 + §6 + §7.2 (Tool SDK Kit & GraphQL), and contains no Rust function bodies.
+- [x] Both plans pass D12 (no user-facing `"gateway"`), D20 (`plugin` not `addon`), zero external Q&A file references, zero emojis, and zero private email addresses.
+- [x] Only declared `writePaths` were created/modified; Progress Log below is updated.
 
 ## Verification Commands & Required Evidence
 
@@ -113,3 +113,13 @@ Expected evidence: both line counts <= 1000 (target 300-450); Q&A/private-email 
 ### Session: 2026-11-28 (Step 4 Plan Authoring)
 **Tasks Completed**: Plan specification created.
 **Notes**: Ready for Wave 1 parallel execution.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+**Tasks Completed**: TASK-001 and TASK-002 authored the ACP and Tool SDK Kit implementation plans with design contracts, formal traceability, task dependencies and verification matrices.
+**Tasks In Progress**: Independent review and subsequent workflow finalization.
+**Blockers**: None for plan authoring.
+**Notes**: Production Rust implementation and downstream integration remain future work; the plans retain their own unchecked implementation criteria.
+
+### Session: 2026-11-28 (Step 6 Author Self-Check)
+**Tasks Completed**: Both plan deliverables refined with body-free public signatures and per-module status tracking.
+**Notes**: Formal review and workflow finalization remain downstream.

@@ -1,7 +1,7 @@
 # Wave 2 Child Plan: Phase 1 OAuth/GoogleAuth & Phase 2 AI Agents Core/Drivers Rust Implementation Plans
 
 **Plan ID**: `wave2-plans-p1-oauth-p2-core`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§1, §4, §5.1, §5.2, §6, §7.1, §7.2, §8.1), `design-docs/specs/decisions.md` (D1-D21)
 **Depends On**: None (Wave 1)
 **Write Paths**:
@@ -77,21 +77,21 @@ Must specify `crates/noko-ai-agents` core, policy, process, CLI drivers (Claude 
 ## Tasks
 
 ### TASK-001: Author `impl-plans/active/p1-oauth-googleauth.md`
-**Status**: NOT_STARTED
+**Status**: Completed
 **Parallelizable**: Yes
 **Deliverables**: `impl-plans/active/p1-oauth-googleauth.md`
 
 ### TASK-002: Author `impl-plans/active/p2-aiagents-core-drivers.md`
-**Status**: NOT_STARTED
+**Status**: Completed
 **Parallelizable**: Yes
 **Deliverables**: `impl-plans/active/p2-aiagents-core-drivers.md`
 
 ## Completion Criteria
 
-- [ ] `impl-plans/active/p1-oauth-googleauth.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 modules, <= 10 tasks), covers 100% of design §4 + §6 + §7.1, and contains no Rust function bodies.
-- [ ] `impl-plans/active/p2-aiagents-core-drivers.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 modules, <= 10 tasks), covers 100% of design §5.1 + §5.2 + §6 + §7.2, and contains no Rust function bodies.
-- [ ] Both plans enforce D12, D14, D15, D19, D20, D21, zero external Q&A references, zero emojis, zero private emails.
-- [ ] Only declared `writePaths` were created/modified; Progress Log below is updated.
+- [x] `impl-plans/active/p1-oauth-googleauth.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 modules, <= 10 tasks), covers 100% of design §4 + §6 + §7.1, and contains no Rust function bodies.
+- [x] `impl-plans/active/p2-aiagents-core-drivers.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 modules, <= 10 tasks), covers 100% of design §5.1 + §5.2 + §6 + §7.2, and contains no Rust function bodies.
+- [x] Both plans enforce D12, D14, D15, D19, D20, D21, zero external Q&A references, zero emojis, zero private emails.
+- [x] Only declared `writePaths` were created/modified; Progress Log below is updated.
 
 ## Verification Commands & Required Evidence
 
@@ -109,3 +109,7 @@ Expected evidence: both line counts <= 1000; Q&A/private-email grep exits 1; all
 ### Session: 2026-11-28 (Step 4 Plan Authoring)
 **Tasks Completed**: Plan specification created.
 **Notes**: Ready for Wave 1 parallel execution.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+**Tasks Completed**: TASK-001 and TASK-002 plan documents authored.
+**Notes**: Scoped plan verification and independent review follow; Rust implementation remains downstream.

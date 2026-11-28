@@ -1,7 +1,7 @@
 # Wave 2 Child Plan: Lean 4 Tool SDK Kit Tier Isolation & GraphQL Budget Specifications
 
 **Plan ID**: `wave2-lean-gatewaykit`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§3, §6, §7.1, §7.2 items 3-4), `design-docs/specs/decisions.md` (D12, D17, D19, D20, D21)
 **Depends On**: None (Wave 1)
 **Write Paths**:
@@ -90,21 +90,21 @@ Implement and prove two substantive, warning-clean, sorry-free Lean 4.36.0 forma
 ## Tasks
 
 ### TASK-001: Implement and Prove `formal/NokoSpec/Protocol/GatewayKitTier.lean`
-**Status**: NOT_STARTED
+**Status**: Completed
 **Parallelizable**: Yes
 **Deliverables**: `formal/NokoSpec/Protocol/GatewayKitTier.lean`
 
 ### TASK-002: Implement and Prove `formal/NokoSpec/Protocol/GatewayKitGqlBudget.lean`
-**Status**: NOT_STARTED
+**Status**: Completed
 **Parallelizable**: Yes
 **Deliverables**: `formal/NokoSpec/Protocol/GatewayKitGqlBudget.lean`
 
 ## Completion Criteria
 
-- [ ] `formal/NokoSpec/Protocol/GatewayKitTier.lean` proves all 7 required theorems with zero `sorry`/`admit`/`axiom`.
-- [ ] `formal/NokoSpec/Protocol/GatewayKitGqlBudget.lean` proves all 9 required theorems with zero `sorry`/`admit`/`axiom`.
-- [ ] Both files pass `LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true` with exit code 0 and zero warnings.
-- [ ] Only declared `writePaths` were created/modified; Progress Log below is updated.
+- [x] `formal/NokoSpec/Protocol/GatewayKitTier.lean` proves all 7 required theorems with zero `sorry`/`admit`/`axiom`.
+- [x] `formal/NokoSpec/Protocol/GatewayKitGqlBudget.lean` proves all 9 required theorems with zero `sorry`/`admit`/`axiom`.
+- [x] Both files pass `LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true` with exit code 0 and zero warnings.
+- [x] Only declared `writePaths` were created/modified; Progress Log below is updated.
 
 ## Verification Commands & Required Evidence
 
@@ -121,3 +121,7 @@ Expected evidence: all three commands exit 0 with zero warnings and zero placeho
 ### Session: 2026-11-28 (Step 4 Plan Authoring)
 **Tasks Completed**: Plan specification created.
 **Notes**: Ready for Wave 1 parallel execution.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+**Tasks Completed**: TASK-001 and TASK-002.
+**Notes**: Implemented tier isolation, authorization and execution proofs and GraphQL budget, diagnostics and envelope proofs. Direct per-file Lean checks and the placeholder scan passed. Formal review and umbrella wiring remain downstream.

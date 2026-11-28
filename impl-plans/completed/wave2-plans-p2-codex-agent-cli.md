@@ -1,7 +1,7 @@
 # Wave 2 Child Plan: Phase 2 Codex/Antigravity Drivers & Agent/CLI/Embed Rust Implementation Plans
 
 **Plan ID**: `wave2-plans-p2-codex-agent-cli`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§1, §5.3, §5.4, §5.5, §6, §7.2, §8.1, §8.2), `design-docs/specs/decisions.md` (D1-D21)
 **Depends On**: None (Wave 1)
 **Write Paths**:
@@ -71,21 +71,21 @@ Must specify `crates/noko-ai-agents` (`agent`, `utilities`, `inproc`, `cli`) and
 ## Tasks
 
 ### TASK-001: Author `impl-plans/active/p2-aiagents-codex-antigravity.md`
-**Status**: NOT_STARTED
+**Status**: Completed
 **Parallelizable**: Yes
 **Deliverables**: `impl-plans/active/p2-aiagents-codex-antigravity.md`
 
 ### TASK-002: Author `impl-plans/active/p2-aiagents-agent-cli-embed.md`
-**Status**: NOT_STARTED
+**Status**: Completed
 **Parallelizable**: Yes
 **Deliverables**: `impl-plans/active/p2-aiagents-agent-cli-embed.md`
 
 ## Completion Criteria
 
-- [ ] `impl-plans/active/p2-aiagents-codex-antigravity.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 modules, <= 10 tasks), covers 100% of design §5.3 + §5.4 + §6 + §7.2 + §8.2, and contains no Rust function bodies.
-- [ ] `impl-plans/active/p2-aiagents-agent-cli-embed.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 modules, <= 10 tasks), covers 100% of design §5.5 + §6 + §7.2, and contains no Rust function bodies.
-- [ ] Both plans enforce D12, D14, D15, D19, D20, D21, zero external Q&A references, zero emojis, zero private emails.
-- [ ] Only declared `writePaths` were created/modified; Progress Log below is updated.
+- [x] `impl-plans/active/p2-aiagents-codex-antigravity.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 modules, <= 10 tasks), covers 100% of design §5.3 + §5.4 + §6 + §7.2 + §8.2, and contains no Rust function bodies.
+- [x] `impl-plans/active/p2-aiagents-agent-cli-embed.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 modules, <= 10 tasks), covers 100% of design §5.5 + §6 + §7.2, and contains no Rust function bodies.
+- [x] Both plans enforce D12, D14, D15, D19, D20, D21, zero external Q&A references, zero emojis, zero private emails.
+- [x] Only declared `writePaths` were created/modified; Progress Log below is updated.
 
 ## Verification Commands & Required Evidence
 
@@ -103,3 +103,9 @@ Expected evidence: both line counts <= 1000; Q&A/private-email grep exits 1; all
 ### Session: 2026-11-28 (Step 4 Plan Authoring)
 **Tasks Completed**: Plan specification created.
 **Notes**: Ready for Wave 1 parallel execution.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+**Tasks Completed**: TASK-001 and TASK-002 authored as execution-ready Phase 2 plans.
+**Tasks In Progress**: Formal review and downstream runtime implementation remain separate workflow work.
+**Blockers**: None.
+**Notes**: Captured Codex coordination and durability, Antigravity adapter handoff, strict decisions replay gating, CLI flag rejection, and formal traceability.

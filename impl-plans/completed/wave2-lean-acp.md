@@ -1,7 +1,7 @@
 # Wave 2 Child Plan: Lean 4 ACP Wire & State Machine Specifications
 
 **Plan ID**: `wave2-lean-acp`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§2, §7.1, §7.2 items 1-2), `design-docs/specs/decisions.md` (D15, D17, D19, D21)
 **Depends On**: None (Wave 1)
 **Write Paths**:
@@ -95,21 +95,21 @@ Implement and prove two substantive, warning-clean, sorry-free Lean 4.36.0 forma
 ## Tasks
 
 ### TASK-001: Implement and Prove `formal/NokoSpec/Protocol/AcpWire.lean`
-**Status**: NOT_STARTED
+**Status**: Completed
 **Parallelizable**: Yes
 **Deliverables**: `formal/NokoSpec/Protocol/AcpWire.lean`
 
 ### TASK-002: Implement and Prove `formal/NokoSpec/Protocol/AcpStateMachine.lean`
-**Status**: NOT_STARTED
+**Status**: Completed
 **Parallelizable**: Yes
 **Deliverables**: `formal/NokoSpec/Protocol/AcpStateMachine.lean`
 
 ## Completion Criteria
 
-- [ ] `formal/NokoSpec/Protocol/AcpWire.lean` implements the wire model and proves all 11 required theorems with zero `sorry`/`admit`/`axiom`.
-- [ ] `formal/NokoSpec/Protocol/AcpStateMachine.lean` implements the state machine model and proves all 14 required theorems with zero `sorry`/`admit`/`axiom`.
-- [ ] Both files pass `LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true` with exit code 0 and zero warnings.
-- [ ] Only declared `writePaths` were created/modified; Progress Log below is updated.
+- [x] `formal/NokoSpec/Protocol/AcpWire.lean` implements the wire model and proves all 11 required theorems with zero `sorry`/`admit`/`axiom`.
+- [x] `formal/NokoSpec/Protocol/AcpStateMachine.lean` implements the state machine model and proves all 16 required theorems with zero `sorry`/`admit`/`axiom`.
+- [x] Both files pass `LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true` with exit code 0 and zero warnings.
+- [x] Only declared `writePaths` were created/modified; Progress Log below is updated.
 
 ## Verification Commands & Required Evidence
 
@@ -126,3 +126,11 @@ Expected evidence: all three commands exit 0 with zero warnings and zero placeho
 ### Session: 2026-11-28 (Step 4 Plan Authoring)
 **Tasks Completed**: Plan specification created.
 **Notes**: Ready for Wave 1 parallel execution.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+**Tasks Completed**: TASK-001 and TASK-002 implemented and independently checked.
+**Notes**: Both Lean commands passed with warnings treated as errors; the placeholder and custom axiom scan passed. Formal review and downstream umbrella wiring remain pending. The state-machine theorem count above was corrected to 16.
+
+### Session: 2026-11-28 (Step 7 Review Revision)
+**Tasks Completed**: Addressed W2-ACP-WIRE-001 by aligning `authRequired` (-32000) and `unsupportedVersion` (-32022) with the design error registry.
+**Verification**: Both plan-declared Lean commands and the placeholder/axiom scan exited 0 with no warnings or matches. Direct Lean assertions for both mappings also passed. Fresh logs are in `tmp/plan-wave-2-acp-tool-kit-aiagents/wave2-lean-acp/revision-verify-*.log`.

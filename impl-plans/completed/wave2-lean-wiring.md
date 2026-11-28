@@ -1,7 +1,7 @@
 # Wave 2 Child Plan: Lean 4 Root & Umbrella Module Wiring and Full Lake Verification
 
 **Plan ID**: `wave2-lean-wiring`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§7, §8.1), `design-docs/specs/decisions.md` (D17, D21)
 **Depends On**: `wave2-lean-acp`, `wave2-lean-gatewaykit`, `wave2-lean-agent-driver-policy`, `wave2-lean-codex-isolated-resume` (Wave 2)
 **Write Paths**:
@@ -80,23 +80,23 @@ import NokoSpec.Agents
 ## Tasks
 
 ### TASK-001: Create `formal/NokoSpec/Protocol.lean` and `formal/NokoSpec/Agents.lean`
-**Status**: NOT_STARTED
+**Status**: COMPLETED
 **Parallelizable**: Yes
 **Deliverables**: `formal/NokoSpec/Protocol.lean`, `formal/NokoSpec/Agents.lean`
 
 ### TASK-002: Update `formal/NokoSpec.lean` and Run Full Wave 2 Lake Build Gate
-**Status**: NOT_STARTED
+**Status**: COMPLETED
 **Parallelizable**: No (depends on TASK-001)
 **Deliverables**: `formal/NokoSpec.lean`, full `lake build` verification evidence
 
 ## Completion Criteria
 
-- [ ] `formal/NokoSpec/Protocol.lean` imports all 4 `NokoSpec.Protocol.*` modules.
-- [ ] `formal/NokoSpec/Agents.lean` imports both `NokoSpec.Agents.*` modules.
-- [ ] `formal/NokoSpec.lean` preserves all 6 `NokoSpec.Common.*` imports and imports `NokoSpec.Protocol` and `NokoSpec.Agents`.
-- [ ] `cd formal && lake build && ! grep -rnE '\b(sorry|admit)\b' NokoSpec NokoSpec.lean` exits 0 with `-DwarningAsError=true`.
-- [ ] Zero `axiom` declarations appear anywhere in `formal/NokoSpec/Protocol/` or `formal/NokoSpec/Agents/`.
-- [ ] `formal/lakefile.toml` is unchanged and Progress Log below is updated.
+- [x] `formal/NokoSpec/Protocol.lean` imports all 4 `NokoSpec.Protocol.*` modules.
+- [x] `formal/NokoSpec/Agents.lean` imports both `NokoSpec.Agents.*` modules.
+- [x] `formal/NokoSpec.lean` preserves all 6 `NokoSpec.Common.*` imports and imports `NokoSpec.Protocol` and `NokoSpec.Agents`.
+- [x] `cd formal && lake build && ! grep -rnE '\b(sorry|admit)\b' NokoSpec NokoSpec.lean` exits 0 with `-DwarningAsError=true`.
+- [x] Zero `axiom` declarations appear anywhere in `formal/NokoSpec/Protocol/` or `formal/NokoSpec/Agents/`.
+- [x] `formal/lakefile.toml` is unchanged and Progress Log below is updated.
 
 ## Verification Commands & Required Evidence
 
@@ -127,3 +127,7 @@ Expected evidence: all 8 imports in `NokoSpec.lean`, 4 in `Protocol.lean`, 2 in 
 ### Session: 2026-11-28 (Step 4 Checkpoint Amendment, Round 1)
 **Tasks Completed**: Authorized `formal/.lake/build` in `writePaths` and `artifactRoots` to unblock `cd formal && lake build` verification.
 **Notes**: Bounded `blocked-wave-scope-or-contract` amendment; no design changes and no changes to the 7 accepted Wave 1 plans.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+**Tasks Completed**: TASK-001 and TASK-002.
+**Notes**: Added both umbrella modules and root imports; preserved all six Common imports. The import inventory, full Lake build with zero placeholders, and custom axiom checks passed. Formal review and workflow finalization remain downstream.

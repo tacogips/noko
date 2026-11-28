@@ -1,7 +1,7 @@
 # Wave 2 Child Plan: Lean 4 Codex Isolated Resume & Guarded Auth Write-Back Specification
 
 **Plan ID**: `wave2-lean-codex-isolated-resume`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§5.3, §6, §7.2 item 6, §8.2 item 2), `design-docs/specs/decisions.md` (D1-D13, D15, D17, D19, D21)
 **Depends On**: None (Wave 1)
 **Write Paths**:
@@ -92,15 +92,15 @@ Implement and prove `formal/NokoSpec/Agents/CodexIsolatedResume.lean` (`namespac
 ## Tasks
 
 ### TASK-001: Implement and Prove `formal/NokoSpec/Agents/CodexIsolatedResume.lean`
-**Status**: NOT_STARTED
+**Status**: Completed
 **Parallelizable**: No (single module)
 **Deliverables**: `formal/NokoSpec/Agents/CodexIsolatedResume.lean`
 
 ## Completion Criteria
 
-- [ ] `formal/NokoSpec/Agents/CodexIsolatedResume.lean` implements the full model and proves all 18 required theorems with zero `sorry`/`admit`/`axiom`.
-- [ ] File passes `LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true formal/NokoSpec/Agents/CodexIsolatedResume.lean` with exit code 0 and zero warnings.
-- [ ] Only declared `writePaths` were created/modified; Progress Log below is updated.
+- [x] `formal/NokoSpec/Agents/CodexIsolatedResume.lean` implements the full model and proves all 18 required theorems with zero `sorry`/`admit`/`axiom`.
+- [x] File passes `LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true formal/NokoSpec/Agents/CodexIsolatedResume.lean` with exit code 0 and zero warnings.
+- [x] Only declared `writePaths` were created/modified; Progress Log below is updated.
 
 ## Verification Commands & Required Evidence
 
@@ -116,3 +116,7 @@ Expected evidence: both commands exit 0 with zero warnings and zero placeholder 
 ### Session: 2026-11-28 (Step 4 Plan Authoring)
 **Tasks Completed**: Plan specification created.
 **Notes**: Ready for Wave 1 parallel execution.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+**Tasks Completed**: TASK-001 implementation and scoped verification.
+**Notes**: Implemented the 18 specified theorems, private auth staging, coordinated conflict handling, and durability confirmation. Read-only Lean verification and placeholder scan passed; formal review and umbrella wiring remain downstream.

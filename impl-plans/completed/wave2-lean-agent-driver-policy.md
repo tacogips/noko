@@ -1,7 +1,7 @@
 # Wave 2 Child Plan: Lean 4 AI Agent Driver Policy Specification
 
 **Plan ID**: `wave2-lean-agent-driver-policy`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§1.2, §5.1, §5.2, §5.4, §5.5, §7.2 item 5), `design-docs/specs/decisions.md` (D12, D14, D17, D19, D21)
 **Depends On**: None (Wave 1)
 **Write Paths**:
@@ -78,15 +78,15 @@ Implement and prove `formal/NokoSpec/Agents/AgentDriverPolicy.lean` (`namespace 
 ## Tasks
 
 ### TASK-001: Implement and Prove `formal/NokoSpec/Agents/AgentDriverPolicy.lean`
-**Status**: NOT_STARTED
+**Status**: Completed
 **Parallelizable**: No (single module)
 **Deliverables**: `formal/NokoSpec/Agents/AgentDriverPolicy.lean`
 
 ## Completion Criteria
 
-- [ ] `formal/NokoSpec/Agents/AgentDriverPolicy.lean` implements all models and proves all 11 required theorems with zero `sorry`/`admit`/`axiom`.
-- [ ] File passes `LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true formal/NokoSpec/Agents/AgentDriverPolicy.lean` with exit code 0 and zero warnings.
-- [ ] Only declared `writePaths` were created/modified; Progress Log below is updated.
+- [x] `formal/NokoSpec/Agents/AgentDriverPolicy.lean` implements all models and proves all 11 required theorems with zero `sorry`/`admit`/`axiom`.
+- [x] File passes `LEAN_PATH=formal/.lake/build/lib/lean lean -DwarningAsError=true formal/NokoSpec/Agents/AgentDriverPolicy.lean` with exit code 0 and zero warnings.
+- [x] Only declared `writePaths` were created/modified; Progress Log below is updated.
 
 ## Verification Commands & Required Evidence
 
@@ -102,3 +102,8 @@ Expected evidence: both commands exit 0 with zero warnings and zero placeholder 
 ### Session: 2026-11-28 (Step 4 Plan Authoring)
 **Tasks Completed**: Plan specification created.
 **Notes**: Ready for Wave 1 parallel execution.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+**Tasks Completed**: TASK-001 implemented the driver policy models and all 11 proofs.
+**Verification**: Standalone Lean warning-as-error and placeholder checks passed; no lake build was invoked.
+**Notes**: Formal review and umbrella wiring remain downstream.
