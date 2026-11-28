@@ -3,7 +3,7 @@
 **Plan ID**: `p3a-09-plugin-google-service`
 **Status**: Ready
 **Parent Umbrella**: `impl-plans/active/p3-plugin-gmarketing-gservice.md`
-**Depends On**: `p3a-02-workspace-plugin-scaffold`, `p3a-03-google-auth-extensions`
+**Depends On**: None in `IMPL-03A-CONT` (prior prerequisites `p3a-02-workspace-plugin-scaffold` and `p3a-03-google-auth-extensions` completed at HEAD `13fa4ab`)
 **Design Reference**: `design-docs/specs/design-plugins-google-productivity.md` (§§1, 2.1, 3.6, 5 `D21-02`/`D21-08`, 6.2); `formal/NokoSpec/Plugins/Google/MarketingServicePolicy.lean`; `formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean`
 
 ---
@@ -29,9 +29,11 @@ Implement the Rust-native **Google Service** official plugin under `crates/plugi
 
 ## 2. Repository Patterns to Follow
 
-- Shared RS256 signer & pre-truncation OAuth client: `crates/sdk/noko-google-auth/src/{rs256.rs:Rs256Signer, oauth_client.rs:OAuthClient, storage/provider.rs:StoredTokenProvider}`.
+- Shared RS256 signer, pre-truncation OAuth client, and descriptor-pinned storage lock: `crates/sdk/noko-google-auth/src/{rs256.rs:Rs256Signer, oauth_client.rs:OAuthClient, storage/unix.rs:{FsafePrivateStorage, RefreshLock}, env.rs:{explicit_credential, select_xdg_location, refresh_due}}`.
 - Browser OAuth seam: `crates/sdk/noko-oauth/src/browser.rs:{BrowserOpener, PlatformBrowserOpener, TokioProcessSpawner}`.
-- HMAC-SHA-256 signing & replay markers: `ring::hmac::{Key, HMAC_SHA256, sign, verify}` + `crates/foundation/noko-fsafe/src/lib.rs` exclusive `0700`/`0600` file creation.
+- HMAC-SHA-256 signing & replay markers: `ring::hmac::{Key, HMAC_SHA256, sign, verify}` + `crates/foundation/noko-fsafe/src/{lib.rs, root.rs:Root}` exclusive `0700`/`0600` file creation.
+- Sister-plugin & thin-binary conventions: `crates/plugins/google-marketing/cli/src/lib.rs:{TierHandler, run_with_env}`, `bins/noko-google-marketing-reader/src/main.rs:main`, `crates/foundation/noko-cliargs/src/lib.rs:Scanner`, `crates/foundation/noko-buildinfo/src/lib.rs:format_version`.
+- Existing manifest baseline: `crates/plugins/google-service/noko-plugin.toml` is already scaffolded matching design §1.4; preserve its exact 5 action/executable/workflow_id bindings (`host_scopes = []`) and zero `"gateway"` user-facing descriptions.
 
 ---
 
@@ -40,7 +42,7 @@ Implement the Rust-native **Google Service** official plugin under `crates/plugi
 1. **`noko-plugin-gservice-core`** (`crates/plugins/google-service/core/src/`):
    - 14 error codes & exit statuses (`0..=6`), recursive token/key redactor, strict lossless JSON value codec (rejecting duplicate keys, invalid numbers, lone surrogates, nesting `> 4096`), 31 resource/input validators (Service Usage, IAM, Projects, API Keys, Billing, Quotas including `>= -1`, 17 OAuth scope aliases, 5 service aliases).
    - Shared call plumbing (`RefuseRedirects`, empty retry-safe set, multi-token `Scrubber`, read-only GET operation poller with injected `Clock` checking `now >= deadline` BEFORE and AFTER every `sleep = min(interval, remaining)` per `D21-08`).
-   - Service-account & external credential loaders reusing `noko_google_auth::{FsafePrivateStorage, StoredTokenProvider, Rs256Signer, OAuthClient}` (mapping `OAuthClientError::ReauthRequired` -> `AUTH_REQUIRED` with `{ oauthError, oauthErrorSubtype, reauthenticationRequired: true, automaticRetry: false }`).
+   - Service-account, stored, and external credential provider (`ServiceCredentialProvider` in `noko-plugin-gservice-core`): preserves credential precedence via `noko_google_auth::env::{explicit_credential, select_xdg_location, refresh_due}` and `noko_google_auth::storage::FsafePrivateStorage` (`lock_refresh` -> `RefreshLock::{read, write}` for persisted stored credentials; in-memory `tokio::sync::Mutex` with zero disk write-back for external `TOKEN_STORE_JSON`/`TOKEN_STORE_PATH`; in-process `Rs256Signer` + `OAuthClient::exchange_jwt_assertion` for service accounts). MUST NOT route production stored/external OAuth refresh through `noko_google_auth::bootstrap::production_token_provider`, `StoredTokenProvider`, or `GoogleOAuthTokenCodec` (which collapse non-2xx provider JSON details into generic `AuthError::AuthRequired`). Instead, calls `noko_google_auth::OAuthClient::refresh_token` directly (injected `Arc<dyn noko_oauth::HttpTransport>`, single attempt, zero retry) and propagates `OAuthClientError::ReauthRequired(detail)` untouched into `ServiceError::AuthRequired` so the command error envelope preserves `{ oauthError: "invalid_grant", oauthErrorSubtype: "invalid_rapt", reauthenticationRequired: true, automaticRetry: false }` with zero stored-file mutation and zero downstream service calls (`D21-08`).
 2. **`noko-plugin-gservice-read`** (`core` only): `services list|get`, `operations get`, `iam permissions test` (exact canonical `/v3/<project>:testIamPermissions`, no stray `/:testIamPermissions`), `api-keys list|get` (mapping `429`/`RESOURCE_EXHAUSTED` -> `RATE_LIMITED` and `5xx` -> `PROVIDER_ERROR`, fixing catch-all `FAILED_PRECONDITION`), `billing accounts list|get`, `billing projects get`, `quotas limits|usage|overrides list`.
 3. **`noko-plugin-gservice-write`** (`core` only): `projects create` (rejecting `--billing-account` and directing to `noko-google-service-admin`), `services enable|disable|batch-enable`, `api-keys create|restrict|get-key-string`, `quotas overrides create|update`.
 4. **`noko-plugin-gservice-remove`** (`core` only): `projects delete|undelete`, `api-keys delete|undelete`, `quotas overrides delete`.
@@ -58,7 +60,7 @@ Implement the Rust-native **Google Service** official plugin under `crates/plugi
   - `projects create --billing-account ...` on `writer` -> rejected locally directing to `noko-google-service-admin`, 0 API calls.
   - Billing `apply` with tampered digest, bad HMAC, expired TTL (`now >= expires_at`), or drifted fingerprint -> fails with 0 `consumed-<planId>` file written and 0 `PUT /billingInfo` calls; replay of already-consumed `planId` -> `ALREADY_CONSUMED`, 0 `PUT` calls.
   - `APIKeysClient` receiving `429`/`RESOURCE_EXHAUSTED` -> `RATE_LIMITED`; HTTP `503` -> `PROVIDER_ERROR`.
-  - `OAuthClient` receiving HTTP `400` `invalid_grant` + `invalid_rapt` (with 2000-char `error_description`) -> `AUTH_REQUIRED` with `reauthenticationRequired: true`, `automaticRetry: false`.
+  - Normal-command end-to-end regression (`noko-plugin-gservice-core` + `noko-plugin-gservice-cli`) with a fake token transport returning HTTP `400` `invalid_grant` + `error_subtype: "invalid_rapt"` (with a 2000-char `error_description` and embedded secret tokens) for BOTH (a) an expired persisted stored credential (`FsafePrivateStorage::lock_refresh`) AND (b) an expired refreshable external credential (`TOKEN_STORE_JSON` / `TOKEN_STORE_PATH`): assert exactly 1 token-refresh attempt, 0 retries, 0 downstream Google Service API calls, unchanged persisted stored token file bytes on failure, zero leaked secrets, and complete command JSON error envelope `AUTH_REQUIRED` carrying `{ oauthError: "invalid_grant", oauthErrorSubtype: "invalid_rapt", reauthenticationRequired: true, automaticRetry: false }`.
   - `iam permissions test` URL -> exact `/v3/<project>:testIamPermissions`; operation poller with `FakeClock` checks deadline before & after sleep, GET only.
   - Service-account JWT signed via `noko_google_auth::Rs256Signer` with 0 subprocesses; all 5 binaries `--help`/`--version` -> zero `"gateway"` substrings.
 
@@ -80,5 +82,5 @@ Run in foreground from repo root (all must exit `0`):
 
 ## 6. Progress Log
 
-### Session: 2026-11-29 (Step 4 Planning)
-- **Status**: Ready for Wave 4 execution after `p3a-02` and `p3a-03`.
+### Session: 2026-11-29 (Step 4 IMPL-03A-CONT Planning)
+- **Status**: Ready for parallel Wave 1 execution in `IMPL-03A-CONT` on top of HEAD `13fa4ab` (`DES-GSERVICE-01` accepted by Step 3 design review).

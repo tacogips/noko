@@ -3,7 +3,7 @@
 **Plan ID**: `p3a-10-plugin-google-document-ocr`
 **Status**: Ready
 **Parent Umbrella**: `impl-plans/active/p3-plugin-ocr-youtube.md`
-**Depends On**: `p3a-02-workspace-plugin-scaffold`, `p3a-03-google-auth-extensions`
+**Depends On**: None in `IMPL-03A-CONT` (prior prerequisites `p3a-02-workspace-plugin-scaffold` and `p3a-03-google-auth-extensions` completed at HEAD `13fa4ab`)
 **Design Reference**: `design-docs/specs/design-plugins-google-productivity.md` (§§1, 2.1, 3.7, 5 `D21-02`/`D21-09`, 6.2, 8.7); `formal/NokoSpec/Plugins/Productivity/OcrYoutubePolicy.lean`; `formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean`
 
 ---
@@ -29,8 +29,13 @@ Implement the Rust-native **Google Document OCR** official plugin under `crates/
 
 ## 2. Repository Patterns to Follow
 
-- Shared RS256 signer & OAuth client: `crates/sdk/noko-google-auth/src/{rs256.rs:Rs256Signer, oauth_client.rs:OAuthClient, env.rs:ExternalSource, storage/provider.rs}`.
+- Shared RS256 signer & OAuth client: `crates/sdk/noko-google-auth/src/{rs256.rs:Rs256Signer, oauth_client.rs:OAuthClient, env.rs:ExternalSource, storage/unix.rs:{FsafePrivateStorage, RefreshLock}}`.
 - Browser OAuth seam: `crates/sdk/noko-oauth/src/browser.rs:{BrowserOpener, PlatformBrowserOpener, TokioProcessSpawner}`.
+- Read-only upstream raw discovery payload sources (copy byte-for-byte with zero reformatting into `crates/plugins/google-document-ocr/core/src/discovery/`):
+  - `/Users/taco/gits/tacogips/vemna/internal/gateways/googledocumentocr/core/discovery/documentai-v1.json` (SHA-256 `f2ce3698604c00f103ec83d5beb4d57bf0ddb22e8efba57acc394cd621ab63f2`)
+  - `/Users/taco/gits/tacogips/vemna/internal/gateways/googledocumentocr/core/discovery/documentai-v1beta3.json` (SHA-256 `3ce0f8fa8d5b57e2cf9d84d4abde86db747b3deebda1662b9a2a204459bea66a`)
+- Sister-plugin & thin-binary conventions: `crates/plugins/youtube/cli/src/lib.rs:{Command, parse_command, enforce_reader}`, `bins/noko-youtube-reader/src/main.rs:main`, `crates/foundation/noko-fsafe/src/root.rs:Root`, `crates/foundation/noko-buildinfo/src/lib.rs:format_version`.
+- Existing manifest baseline: `crates/plugins/google-document-ocr/noko-plugin.toml` is already scaffolded and validated by `noko-release-units` `W3-AMEND-01` (`read`/`write`/`delete` pinned to `-reader`/`-writer`/`-deleter`, never full `noko-google-document-ocr`).
 - Formal invariants: `formal/NokoSpec/Plugins/Productivity/OcrYoutubePolicy.lean`.
 
 ---
@@ -38,7 +43,7 @@ Implement the Rust-native **Google Document OCR** official plugin under `crates/
 ## 3. Deliverables and Contracts
 
 1. **`noko-plugin-gocr-core`** (`crates/plugins/google-document-ocr/core/src/`):
-   - Embedded Document AI discovery catalog (`v1`: 42 methods, `v1beta3`: 48 methods; 90 methods total verified by SHA-256 via `ring::digest::SHA256`, stored as compact JSON/data inside `core/src/` so `< 1000`-line limit holds on all `.rs` files).
+   - Embedded Document AI raw discovery JSON files (`crates/plugins/google-document-ocr/core/src/discovery/documentai-v1.json` pinned to SHA-256 `f2ce3698604c00f103ec83d5beb4d57bf0ddb22e8efba57acc394cd621ab63f2` with **42** recursive methods; `crates/plugins/google-document-ocr/core/src/discovery/documentai-v1beta3.json` pinned to SHA-256 `3ce0f8fa8d5b57e2cf9d84d4abde86db747b3deebda1662b9a2a204459bea66a` with **48** recursive methods; **90** methods total) embedded verbatim via `include_str!` (never compact-re-serialized; keeps every `.rs` source file strictly `< 1000` lines). Independent `ring::digest::SHA256` verification checks each raw byte stream separately against its pinned constant, and `discovery` CLI/API output preserves the exact pinned raw payload bytes.
    - `OcrCapability` classifier (`DELETE` or `*.batchDeleteDocuments` -> `Deleter`; `GET` or `*.listDocuments` -> `Reader`; else -> `Writer`).
    - Path-template expander & parameter validator (`locations/<x>` consistency with `--location`, host `documentai.googleapis.com` for `global` else `<location>-documentai.googleapis.com`).
    - Raw-JSON-preserving envelope, single-attempt `RefuseRedirects` transport, diagnostic sanitizer (`<= 1 MiB`, depth `<= 32`, 12 sensitive keys, live token/`Bearer`/PEM scrubbing), error/exit codes (`0..=6`), and `outcomeUnknown: true` marker on `writer`/`deleter` transport or `5xx` error envelopes (`D21-09`, zero retries). Zero write/delete execution helpers in `core`.
@@ -59,10 +64,13 @@ Implement the Rust-native **Google Document OCR** official plugin under `crates/
 ## 4. Key Pitfalls and Test Cases
 
 - **Pitfalls**:
-  - `noko-plugin-gocr-core` MUST hold embedded discovery JSON as JSON files loaded via `include_str!` (not a >1000-line `.rs` array!).
+  - `noko-plugin-gocr-core` MUST embed the verbatim raw discovery JSON files (`documentai-v1.json`, `documentai-v1beta3.json`) via `include_str!` (never compact-re-serialized and never a >1000-line `.rs` array!).
   - Live tests MUST gate strictly on `NOKO_TEST_LIVE_UNIT` (`1`, `all`, or `google-document-ocr`).
 - **Test Cases (input -> expected)**:
-  - Discovery catalog -> exact 42 `v1` + 48 `v1beta3` = 90 methods with matching SHA-256.
+  - Discovery catalog integrity & output:
+    - Verbatim `documentai-v1.json` hashes to `f2ce3698604c00f103ec83d5beb4d57bf0ddb22e8efba57acc394cd621ab63f2` with 42 recursive methods; verbatim `documentai-v1beta3.json` hashes to `3ce0f8fa8d5b57e2cf9d84d4abde86db747b3deebda1662b9a2a204459bea66a` with 48 recursive methods (90 total).
+    - Negative tamper test: modifying raw bytes (e.g., compact re-serialization or whitespace change that keeps method counts at 42/48) fails the independent SHA-256 integrity verifier.
+    - CLI `discovery` command output for `v1` and `v1beta3` emits the exact pinned raw payload bytes matching the respective SHA-256 hashes.
   - `DELETE` or `*.batchDeleteDocuments` invoked via `reader` or `writer` -> denied before credential load / network I/O.
   - `DocumentBody` splice when body contains `rawDocument`, `inlineDocument`, or `gcsDocument` -> rejected locally.
   - `AllPages` with initial `pageToken`, repeated token, `> 10_000` pages, or non-reader method -> rejected deterministically.
@@ -89,5 +97,5 @@ Run in foreground from repo root (all must exit `0`):
 
 ## 6. Progress Log
 
-### Session: 2026-11-29 (Step 4 Planning)
-- **Status**: Ready for Wave 4 execution after `p3a-02` and `p3a-03`.
+### Session: 2026-11-29 (Step 4 IMPL-03A-CONT Planning)
+- **Status**: Ready for parallel Wave 1 execution in `IMPL-03A-CONT` on top of HEAD `13fa4ab` (`DES-GOCR-01` accepted by Step 3 design review).
