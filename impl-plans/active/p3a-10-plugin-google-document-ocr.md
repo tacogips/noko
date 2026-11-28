@@ -1,7 +1,7 @@
 # IMPL-03A Wave 4C: Official Plugin — Google Document OCR (6 Libs, 4 Binaries, Manifest)
 
 **Plan ID**: `p3a-10-plugin-google-document-ocr`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p3-plugin-ocr-youtube.md`
 **Depends On**: None in `IMPL-03A-CONT` (prior prerequisites `p3a-02-workspace-plugin-scaffold` and `p3a-03-google-auth-extensions` completed at HEAD `13fa4ab`)
 **Design Reference**: `design-docs/specs/design-plugins-google-productivity.md` (§§1, 2.1, 3.7, 5 `D21-02`/`D21-09`, 6.2, 8.7); `formal/NokoSpec/Plugins/Productivity/OcrYoutubePolicy.lean`; `formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean`
@@ -99,3 +99,21 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (Step 4 IMPL-03A-CONT Planning)
 - **Status**: Ready for parallel Wave 1 execution in `IMPL-03A-CONT` on top of HEAD `13fa4ab` (`DES-GOCR-01` accepted by Step 3 design review).
+
+### Session: 2026-11-29 (Step 6 implementation started)
+- **Status**: In Progress. Verified the two upstream discovery payload SHA-256 values against the plan and copied the raw payloads into the authorized core source directory.
+- **Remaining**: Implement the six libraries and four binaries, including discovery verification, authentication, tiered execution and offline verification. Completion criteria remain open.
+- **Discovery seam**: Embedded both raw payloads with independent pinned SHA-256 verification and a method-count/tamper test. CLI discovery output and the rest of the plugin remain unimplemented.
+- **Partial verification**: Scoped offline fmt and clippy passed; scoped offline nextest passed 1 test. These checks cover the discovery seam and scaffolds only and do not satisfy the full implementation criteria.
+
+### Session: 2026-11-29 (Step 6 continuation 1)
+- **Completed in this continuation**: Added discovery catalog, capability classification, path validation, transport and diagnostic helpers; credential selection and service-account signing; tier execution, pagination, polling and document-splice helpers; tier-isolated binaries and CLI preflight. Added focused auth, tier and mutation-failure tests.
+- **Partial verification**: Scoped offline fmt and clippy passed and nextest passed 22 tests before the final document-file integration; v1 and v1beta3 reader discovery output matched the pinned payloads byte-for-byte. Final scoped checks must be rerun after subsequent source edits.
+- **Remaining**: Wire CLI `--all-pages` and `--wait` to the asynchronous request path; implement native OAuth revocation and complete provider error/exit mapping; verify end-to-end behavior and all acceptance criteria. The completion criteria remain unchecked.
+- **Current-source checks**: Scoped offline fmt and clippy passed; scoped offline nextest passed 22 tests after document-file integration. These checks do not cover the remaining CLI workflows.
+
+### Session: 2026-11-29 (Step 6 continuation 2)
+- **Implemented**: Added discovery-driven parameter validation and versioned method listings, asynchronous CLI pagination and polling, guarded native revocation, and structured command responses. Corrected profile selection before hosted authentication and rejected non-pageable methods before authentication.
+- **Verification**: Scoped offline fmt and clippy passed; scoped offline nextest passed 38 tests. Scoped source and manifest audit found no line-limit, library environment-access, or executable-binding violations.
+- **Remaining**: Exercise the integrated asynchronous pagination and polling paths with mocked transport, and verify complete provider error/exit mapping and CLI compatibility, including request-body file semantics. Completion criteria remain unchecked pending this work.
+- **Additional work**: Added bounded request-body file/stdin handling and separate input tests; corrected the macOS temporary-fixture path without relaxing symlink rejection. Latest scoped offline fmt and clippy passed, and nextest passed 50 tests. Integrated asynchronous workflow and error-mapping verification remains open.

@@ -1,7 +1,7 @@
 # IMPL-03A Wave 4A: Official Plugin — Gmail (8 Libs, 5 Tier Binaries, Manifest)
 
 **Plan ID**: `p3a-04-plugin-gmail`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p3-plugin-gmail.md`
 **Depends On**: None in `IMPL-03A-CONT` (prior prerequisites `p3a-02-workspace-plugin-scaffold` and `p3a-03-google-auth-extensions` completed at HEAD `13fa4ab`)
 **Design Reference**: `design-docs/specs/design-plugins-google-productivity.md` (§§1, 2.1, 3.1, 5 `D21-01`/`D21-02`/`D21-04`, 6.2); `formal/NokoSpec/Plugins/Google/GmailTier.lean`; `formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean`
@@ -111,3 +111,18 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (Step 4 IMPL-03A-CONT Planning)
 - **Status**: Ready for parallel Wave 1 execution in `IMPL-03A-CONT` on top of HEAD `13fa4ab` (`DES-GMAIL-01` and `DES-GMAIL-02` accepted by Step 3 design review).
+
+### Session: 2026-11-29 (Step 6 IMPL-03A-CONT Implementation)
+- **Status**: In Progress. Implemented tier authorization, preflight decision precedence, and the D21-01 retry decision primitive with unit tests in `core/src/lib.rs`.
+- **Remaining**: Transport adapter, token storage, GraphQL parsing and catalog, providers, workflows, CLI wiring, binaries, and full acceptance verification.
+- **Verification**: Scoped offline fmt and clippy passed; scoped nextest passed 3 policy tests. These checks ran on the moving shared tree and do not establish plugin completeness.
+
+### Session: 2026-11-29 (Step 6 continuation 1)
+- Added transport failure classification, injected configuration aliases, outbound MIME primitives, confined attachment inspection, credential-free CLI entry points, and focused tests.
+- The Gmail HTTP client, token journal, GraphQL catalog and parsing, providers, mutations, collect/digest workflow integration, production OCR, and complete CLI remain unimplemented. Both completion criteria remain open.
+- Scoped offline fmt and clippy passed; scoped nextest passed 20 tests. Complete logs are in the plan-local evidence directory. These tests ran on the moving shared tree and do not establish final integration.
+
+### Session: 2026-11-29 (Step 6 continuation 2)
+- Added unexported, unverified client and preflight drafts. The client references a dependency unavailable directly and requires correction before integration.
+- **Blocked**: The required token journal needs caller-supplied expected-identity rename and deletion, but the public `noko-fsafe::Root` and `noko-google-auth` storage APIs do not expose these operations. The plan forbids foundation/SDK and dependency-manifest changes.
+- **Resume**: Amend the checkpoint and scope to supply an identity-bound transaction seam or a direct safe low-level filesystem dependency, then implement and verify the journal and six crash-point recoveries. No final-source scoped verification was run after discovering this blocker.

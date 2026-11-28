@@ -1,7 +1,7 @@
 # IMPL-03A Wave 4B: Official Plugin — Google Service (6 Libs, 5 Tier Binaries, Manifest)
 
 **Plan ID**: `p3a-09-plugin-google-service`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p3-plugin-gmarketing-gservice.md`
 **Depends On**: None in `IMPL-03A-CONT` (prior prerequisites `p3a-02-workspace-plugin-scaffold` and `p3a-03-google-auth-extensions` completed at HEAD `13fa4ab`)
 **Design Reference**: `design-docs/specs/design-plugins-google-productivity.md` (§§1, 2.1, 3.6, 5 `D21-02`/`D21-08`, 6.2); `formal/NokoSpec/Plugins/Google/MarketingServicePolicy.lean`; `formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean`
@@ -84,3 +84,16 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (Step 4 IMPL-03A-CONT Planning)
 - **Status**: Ready for parallel Wave 1 execution in `IMPL-03A-CONT` on top of HEAD `13fa4ab` (`DES-GSERVICE-01` accepted by Step 3 design review).
+
+### Session: 2026-11-29 (Step 6 partial implementation)
+- Added read-side API Keys error classification and canonical IAM permissions path helpers with unit tests; these helpers are not yet wired to HTTP requests or commands.
+- The credential provider, request clients, billing replay protection, CLI and tier binaries remain to be implemented. Both completion criteria remain open.
+
+### Session: 2026-11-29 (Step 6 continuation 1)
+- Added partial credential refresh, read/write/delete request construction, signed billing plan and replay marker primitives, and tier-aware CLI framing with tests.
+- The binaries still use unavailable handlers. Credential selection and service-account authentication, operation dispatch, quota operations, command envelopes, and end-to-end regressions remain open. Billing marker crash durability needs verification. Both completion criteria remain unchecked.
+
+### Session: 2026-11-29 (Step 6 continuation 2)
+- Added credential selection and service-account signing, deadline-aware polling, quota request builders, and a billing HTTP client that syncs the replay directory before issuing an update.
+- Command integration and complete end-to-end security and policy verification remain open. Completion criteria remain unchecked pending those results.
+- Wired operational reader, writer, deleter and billing commands to single-attempt transport and shared credential selection; an external-credential `invalid_rapt` command regression passes. Auth/OAuth commands, admin reads, persisted-credential command regression, response-body rate-limit mapping and complete command envelopes remain open.
