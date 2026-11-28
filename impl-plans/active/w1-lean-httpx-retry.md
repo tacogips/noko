@@ -69,10 +69,10 @@ Run in foreground from workspace root (read-only against `formal/.lake`):
 
 ### Completion Criteria
 
-- [ ] `formal/NokoSpec/Foundation/Httpx.lean` implements the positive-evidence dispatch tracker, redirect rules (including 307/308 body-replay refusal), `Common.WriteRetry` link, and all 6 required theorem groups + `#guard` checks
-- [ ] `formal/NokoSpec/Foundation/Retry.lean` implements the exact integer backoff/jitter/retry-loop model and all 6 required theorem groups + `#guard` checks
-- [ ] Both files pass `lake env lean -DwarningAsError=true` with zero warnings, zero `sorry`/`admit`, zero custom axioms
-- [ ] Progress Log below updated by the implementing worker
+- [x] `formal/NokoSpec/Foundation/Httpx.lean` implements the positive-evidence dispatch tracker, redirect rules (including 307/308 body-replay refusal), `Common.WriteRetry` link, and all 6 required theorem groups + `#guard` checks
+- [x] `formal/NokoSpec/Foundation/Retry.lean` implements the exact integer backoff/jitter/retry-loop model and all 6 required theorem groups + `#guard` checks
+- [x] Both files pass `lake env lean -DwarningAsError=true` with zero warnings, zero `sorry`/`admit`, zero custom axioms
+- [x] Progress Log below updated by the implementing worker
 
 ---
 
@@ -92,6 +92,15 @@ Run in foreground from workspace root (read-only against `formal/.lake`):
 - **Blocker Resolved**: Wave 2/3 Step 6 worker proved `next_nonRetryable` (`v.retryable = false -> .nonRetryable`) and the prior unconditional `next_retryAfter_exceeds_elapsed` contradicted each other when `v.retryable = false` and `elapsedMs + retryAfterDelay p ra > maxE`.
 - **Authoritative Additive Contract (`Retry.next` Precedence)**: `Retry.next` follows exact upstream precedence from `/Users/taco/gits/tacogips/vemna/formal/VemnaSpec/Retry/Model.lean:144-155`: `!v.retryable -> .nonRetryable`, then `!idempotent -> .methodNotRetryable`, then `attempts p = 1 -> .retryDisabled`, then `attempt + 1 ≥ attempts p -> .retryExhausted`, then `elapsedMs ≥ maxE -> .retryExhausted`, then `v.retryAfterMs = some ra` with exact `Nat` check `elapsedMs + retryAfterDelay p ra > maxE -> .retryExhausted` else `(retryAfterDelay p ra, .succeeded)`, else `(backoff j p attempt, .succeeded)`. Accordingly, `next_nonRetryable` remains unconditional while `next_retryAfter_exceeds_elapsed` carries the explicit precedence hypotheses `v.retryable = true`, `idempotent = true`, and `attempts p > 1`. This additive specification is authoritative for Step 6 execution and refines the concise prose summary in `design-docs/specs/design-lean-verification.md:128` without redesign.
 - **Unchanged Scope & Guardrails**: No extra `writePaths` are needed; `writePaths` stays `formal/NokoSpec/Foundation/Httpx.lean`, `formal/NokoSpec/Foundation/Retry.lean`, and `impl-plans/active/w1-lean-httpx-retry.md` (`sharedPaths: []`).
+
+### Session: 2026-11-28 (Retry implementation started)
+**Tasks Completed**: Added `Retry.lean` exact integer delay, jitter, Retry-After and ordered `next` model, with delay bounds, non-retryable precedence proof and executable checks. The partial Retry module compiles with `lake env lean -DwarningAsError=true`.
+**Remaining**: Implement the total-script retry loop and remaining theorem groups; implement `Httpx.lean` and all its required proofs and checks; run both required final verification commands. No completion criterion is yet satisfied in full.
+
+### Session: 2026-11-28 (Httpx and Retry implementation)
+**Tasks Completed**: Implemented the Httpx dispatch tracker, fail-closed classification, redirect policy, safety proofs and executable checks. Completed the Retry total-script loop, delay accounting, required proofs and executable checks. Attempt start clears prior pre-handoff failure evidence; explicit `tlsFailed` distinguishes TLS failure from `tlsDone`; redirect header filtering compares names case-insensitively.
+**Verification**: Both assigned files pass `lake env lean -DwarningAsError=true`; the plan's forbidden-construct scan found no matches. Logs: `tmp/noko-plan-wave-1/w1-lean-httpx-retry/continuation-final-lean-2.log` and `tmp/noko-plan-wave-1/w1-lean-httpx-retry/continuation-final-constructs-2.log`.
+**Next**: Independent review and Wave 2 hub integration remain downstream.
 
 ## Related Plans
 

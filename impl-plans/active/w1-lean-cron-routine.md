@@ -1,7 +1,7 @@
 # Wave 1 Lean 4 Specification: Foundation Cron and Routine
 
 **Plan ID**: `w1-lean-cron-routine`
-**Status**: Ready
+**Status**: In Progress
 **Wave**: 1 (Parallelizable; zero dependencies)
 **Design Reference**: `design-docs/specs/design-lean-verification.md#45-foundationcronlean`, `#46-foundationroutinelean`; `design-docs/specs/architecture.md#31-layer-0-foundation-crates`
 **Created**: 2026-11-28
@@ -63,14 +63,18 @@ Run in foreground from workspace root (read-only against `formal/.lake`):
 
 ### Completion Criteria
 
-- [ ] `formal/NokoSpec/Foundation/Cron.lean` implements `Schedule`, `ZoneProjection`, `Cutoff`, `previousOccurrence`, and all 6 required theorem groups (including UTC vs Tokyo discrimination and integral/fractional cutoffs) + `#guard` checks
-- [ ] `formal/NokoSpec/Foundation/Routine.lean` implements `resolveOverlap`, `OverlapState` admission/drain, `recordRunCompletion`, and all 5 required theorem groups + `#guard` checks
+- [x] `formal/NokoSpec/Foundation/Cron.lean` implements `Schedule`, `ZoneProjection`, `Cutoff`, `previousOccurrence`, and all 6 required theorem groups (including UTC vs Tokyo discrimination and integral/fractional cutoffs) + `#guard` checks
+- [x] `formal/NokoSpec/Foundation/Routine.lean` implements `resolveOverlap`, `OverlapState` admission/drain, `recordRunCompletion`, and all 5 required theorem groups + `#guard` checks
 - [ ] Both files pass `lake env lean -DwarningAsError=true` with zero warnings, zero `sorry`/`admit`, zero custom axioms
-- [ ] Progress Log below updated by the implementing worker
+- [x] Progress Log below updated by the implementing worker
 
 ---
 
 ## 5. Progress Log
+
+### Session: 2026-11-28 (Cron and Routine implementation)
+**Tasks Completed**: Implemented both Lean modules, their specified proofs, and executable guards. Both compile with the plan’s warning-as-error command.
+**Blocker**: The exact forbidden-construct grep matches the required `admit` function identifier and exits 1. Amend the verification command to distinguish the Lean tactic from this required identifier, then rerun the canonical gate.
 
 ### Session: 2026-11-28 (Issue-resolution implementation admission)
 **Tasks Completed**: Confirmed issue-resolution dispatch and reviewed the assigned design and reference overlap behavior.

@@ -1,7 +1,7 @@
 # Wave 1 Lean 4 Specification: Foundation Fsafe and Flock
 
 **Plan ID**: `w1-lean-fsafe-flock`
-**Status**: Ready
+**Status**: In Progress
 **Wave**: 1 (Parallelizable; zero dependencies)
 **Design Reference**: `design-docs/specs/design-lean-verification.md#41-foundationfsafelean`, `#44-foundationflocklean`; `design-docs/specs/architecture.md#31-layer-0-foundation-crates`
 **Created**: 2026-11-28
@@ -67,10 +67,10 @@ Run in foreground from workspace root (read-only against `formal/.lake` to avoid
 
 ### Completion Criteria
 
-- [ ] `formal/NokoSpec/Foundation/Fsafe.lean` implements all model functions, `checkOwnerPolicy`, and all 5 required proved theorems + `#guard` checks
-- [ ] `formal/NokoSpec/Foundation/Flock.lean` implements the re-entrant lock registry model and all 5 required proved theorems + `#guard` checks
-- [ ] Both files pass `lake env lean -DwarningAsError=true` with zero warnings, zero `sorry`/`admit`, zero custom axioms
-- [ ] Progress Log below updated by the implementing worker (no edits to `src/`, `Cargo.toml`, `Foundation.lean`, or `NokoSpec.lean`)
+- [x] `formal/NokoSpec/Foundation/Fsafe.lean` implements all model functions, `checkOwnerPolicy`, and all 5 required proved theorems + `#guard` checks
+- [x] `formal/NokoSpec/Foundation/Flock.lean` implements the re-entrant lock registry model and all 5 required proved theorems + `#guard` checks
+- [x] Both files pass `lake env lean -DwarningAsError=true` with zero warnings, zero `sorry`/`admit`, zero custom axioms
+- [x] Progress Log below updated by the implementing worker (no edits to `src/`, `Cargo.toml`, `Foundation.lean`, or `NokoSpec.lean`)
 
 ---
 
@@ -90,3 +90,14 @@ Run in foreground from workspace root (read-only against `formal/.lake` to avoid
 
 - **Next**: `w1-lean-foundation-hub.md` (Wave 2)
 - **Governs**: `p0-foundation-fs-flock.md`
+
+
+### Session: 2026-11-28 (Wave 1 implementation)
+**Tasks Completed**: Adapted the byte-path model and proofs; added ownership policy, rejection proofs, trim-root soundness, and executable checks. Created the lock registry model, action-level re-entry and contention proofs, frame proofs, and executable examples.
+**Tasks In Progress**: Prove registry validity preservation, exact re-entrant depth change, last-holder release equivalence and arbitrary release-order property; strengthen lock examples to check intermediate actions. Review the full assigned acceptance criteria before completion.
+**Notes**: A distinct `joinedShared` action represents joining an existing shared OS lock without claiming another OS acquisition. Full formal review and hub integration remain downstream.
+
+
+### Session: 2026-11-28 (Wave 1 continuation)
+**Tasks Completed**: Strengthened registered-entry validity to exclude empty ghost entries; proved acquisition and release preserve validity, re-entry increments holder depth while retaining the OS lock, exact last-holder release clears the entry, and every permutation of held tokens releases the OS lock only at the final step. Added intermediate lock-action and path-cleaning edge checks.
+**Notes**: Read-only Lean compilation and prohibited-construct checks are recorded in plan-local evidence. Formal review and Wave 2 hub integration remain downstream.

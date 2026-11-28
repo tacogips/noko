@@ -1,7 +1,7 @@
 # Wave 1 Lean 4 Specification: Foundation CliArgs
 
 **Plan ID**: `w1-lean-cliargs`
-**Status**: Ready
+**Status**: In Progress
 **Wave**: 1 (Parallelizable; zero dependencies)
 **Design Reference**: `design-docs/specs/design-lean-verification.md#47-foundationcliargslean`; `design-docs/specs/command.md#2-global-conventions`; `design-docs/specs/architecture.md#31-layer-0-foundation-crates`
 **Created**: 2026-11-28
@@ -58,9 +58,9 @@ Run in foreground from workspace root (read-only against `formal/.lake`):
 
 ### Completion Criteria
 
-- [ ] `formal/NokoSpec/Foundation/CliArgs.lean` implements scanner, `consumeValue`, `scanAll`, `validateRemoteSelector`, and all 4 required theorem groups + `#guard` checks
-- [ ] Passes `lake env lean -DwarningAsError=true` with zero warnings, zero `sorry`/`admit`, zero custom axioms
-- [ ] Progress Log below updated by the implementing worker
+- [x] `formal/NokoSpec/Foundation/CliArgs.lean` implements scanner, `consumeValue`, `scanAll`, `validateRemoteSelector`, and all 4 required theorem groups + `#guard` checks
+- [x] Passes `lake env lean -DwarningAsError=true` with zero warnings, zero `sorry`/`admit`, zero custom axioms
+- [x] Progress Log below updated by the implementing worker
 
 ---
 
@@ -68,6 +68,10 @@ Run in foreground from workspace root (read-only against `formal/.lake`):
 
 ### Session: 2026-11-28 (Wave 1 Plan Creation)
 **Tasks Completed**: Plan authored for Wave 1 fanout execution.
+
+### Session: 2026-11-28 (CliArgs implementation)
+**Tasks Completed**: Scanner, value consumption, selector validation, four theorem groups, and executable guards. The module compiled with warnings treated as errors; prohibited constructs were checked.
+**Notes**: Formal review and Wave 2 hub wiring remain downstream.
 
 ## Amendment 2026-11-28 (blocked-wave-scope-or-contract, round 1)
 
