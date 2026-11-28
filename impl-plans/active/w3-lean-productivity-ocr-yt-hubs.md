@@ -16,7 +16,8 @@ Author the final Wave 3 Lean 4 leaf specification `formal/NokoSpec/Plugins/Produ
 ### Scope and Write Ownership
 
 - **Depends On**: `w3-lean-google-gmail-oauth`, `w3-lean-google-docs-cal-mkt-svc`, `w3-lean-productivity-notion-wrike`
-- **Write Paths**: `formal/NokoSpec/Plugins/Productivity/OcrYoutubePolicy.lean`, `formal/NokoSpec/Plugins/Google.lean`, `formal/NokoSpec/Plugins/Productivity.lean`, `formal/NokoSpec/Plugins.lean`, `formal/NokoSpec.lean`, `impl-plans/active/w3-lean-productivity-ocr-yt-hubs.md`
+- **Write Paths**: `formal/NokoSpec/Plugins/Productivity/OcrYoutubePolicy.lean`, `formal/NokoSpec/Plugins/Google.lean`, `formal/NokoSpec/Plugins/Productivity.lean`, `formal/NokoSpec/Plugins.lean`, `formal/NokoSpec.lean`, `impl-plans/active/w3-lean-productivity-ocr-yt-hubs.md`, `formal/.lake/build`
+- **Artifact Roots**: `formal/.lake/build` (gitignored Lake build cache/output directory written by `cd formal && lake build`; tracked as an artifact root rather than a full-content source snapshot)
 - **Shared Paths**: None.
 - **Non-Goals / Forbidden Changes**:
   - Do NOT modify any `formal/NokoSpec/Common/*.lean`, `formal/NokoSpec/Foundation/*.lean`, or Wave 1 `Plugins/*/*.lean` file (if a Wave 1 module fails `lake build`, report the exact compiler error as a blocker rather than silently weakening proofs).
@@ -107,6 +108,12 @@ Run in foreground from workspace root:
 
 ### Session: 2026-11-28 (Wave 3 Plan Creation)
 **Tasks Completed**: Plan authored for Wave 2 `OcrYoutubePolicy.lean`, plugin hub wiring, and full §8 fail-closed `lake build` verification.
+
+## Amendment 2026-11-28 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker Resolved**: Wave 2 Step 6 worker blocked because the required authoritative verification command `cd formal && lake build` writes compiled `.olean`/`.ilean`/IR build artifacts under `formal/.lake/build`, which was outside `writePaths` and not declared in `artifactRoots`.
+- **Scope & Artifact-Root Authorization**: Added `formal/.lake/build` to `writePaths` and declared `artifactRoots: ["formal/.lake/build"]` for `w3-lean-productivity-ocr-yt-hubs`. `formal/.lake/build` is gitignored (`.gitignore:58`), contains generated Lake build outputs only, and is tracked by the native runtime as a bounded artifact digest/count manifest rather than a full-content source snapshot. The canonical build procedure remains `cd formal && lake build` as specified in the §8 fail-closed gate.
+- **Accepted Predecessors & Unchanged Guardrails**: Previously accepted Wave 1 plans (`w3-lean-google-gmail-oauth`, `w3-lean-google-docs-cal-mkt-svc`, `w3-lean-productivity-notion-wrike`) are preserved as `acceptedDependencies` with zero source modifications. `sharedPaths` remains empty; `planId` stays `w3-lean-productivity-ocr-yt-hubs`; and all D17/D21 restrictions forbidding edits to `src/`, `Cargo.toml`, `mise.toml`, `AGENTS.md`, `CLAUDE.md`, `design-docs/`, `formal/NokoSpec/{Common,Foundation}/*`, Wave 1 `Plugins/*/*.lean` files, and gated `p3-plugin-*.md` plans remain strictly in force.
 
 ## Related Plans
 

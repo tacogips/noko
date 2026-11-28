@@ -50,6 +50,10 @@
       {
         "decision": "Record protected baseline reconciliation W3-AMEND-01 inline in design-plugins-google-productivity.md without editing protected baseline files",
         "rationale": "Documents the 4 compile-time-isolated OCR/YouTube tier executables pending owner approval before Phase 3/9 packaging activation without violating Wave 3 write boundaries."
+      },
+      {
+        "decision": "Amendment 2026-11-28 round 1: Authorize formal/.lake/build as an artifact root in writePaths and artifactRoots for w3-lean-productivity-ocr-yt-hubs",
+        "rationale": "Resolved blocked-wave-scope-or-contract blocker for w3-lean-productivity-ocr-yt-hubs: the authoritative section 8 `cd formal && lake build` command writes generated Lake build outputs under gitignored `formal/.lake/build`, which was previously outside writePaths and absent from artifactRoots. Added `formal/.lake/build` to both writePaths and artifactRoots while preserving the 3 accepted Wave 1 plans in acceptedDependencies and keeping the canonical build procedure unchanged."
       }
     ],
     "intentionalTradeoffs": [
@@ -89,73 +93,36 @@
       "formal/NokoSpec.lean"
     ]
   },
-  "plans": [
+  "acceptedDependencies": [
     {
       "planId": "w3-lean-google-gmail-oauth",
       "planPath": "impl-plans/active/w3-lean-google-gmail-oauth.md",
-      "dependsOn": [],
-      "writePaths": [
+      "commit": "12fe27a5e78264f0693eed8bca43197416833710",
+      "provides": [
         "formal/NokoSpec/Plugins/Google/GmailTier.lean",
-        "formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean",
-        "impl-plans/active/w3-lean-google-gmail-oauth.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "formal/NokoSpec/Plugins/Google/GmailTier.lean implements all required models (5-mode tier isolation, preflight precedence, disjoint Option Int mutation retry D21-01, idempotent token-file journal recovery), all 4 theorem groups, and executable #guard checks.",
-        "formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean implements all required models (10-product least-privilege reader scopes, Marketing sub-product role gating, 5-source external credential mutual exclusion/shadowing with Common.GoogleTokenSource, profile collision rejection D21-03, gcloud revoke/invalid_rapt D21-08), all 4 theorem groups, and executable #guard checks.",
-        "Both files pass `lake env lean -DwarningAsError=true` with zero warnings and pass the fail-closed forbidden-construct scan (`test \"$s\" -eq 1`).",
-        "impl-plans/active/w3-lean-google-gmail-oauth.md progress log is updated without modifying NokoSpec.lean, Plugins.lean, Google.lean, src/, or Cargo.toml."
-      ],
-      "verification": [
-        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Plugins/Google/GmailTier.lean && lake env lean -DwarningAsError=true NokoSpec/Plugins/Google/GoogleOAuthScope.lean",
-        "test -f formal/NokoSpec/Plugins/Google/GmailTier.lean && test -f formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean && (grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b|implemented_by' formal/NokoSpec/Plugins/Google/GmailTier.lean formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean; s=$?; test \"$s\" -eq 1)"
+        "formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean"
       ]
     },
     {
       "planId": "w3-lean-google-docs-cal-mkt-svc",
       "planPath": "impl-plans/active/w3-lean-google-docs-cal-mkt-svc.md",
-      "dependsOn": [],
-      "writePaths": [
+      "commit": "12fe27a5e78264f0693eed8bca43197416833710",
+      "provides": [
         "formal/NokoSpec/Plugins/Google/DocsCalendarMutate.lean",
-        "formal/NokoSpec/Plugins/Google/MarketingServicePolicy.lean",
-        "impl-plans/active/w3-lean-google-docs-cal-mkt-svc.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "formal/NokoSpec/Plugins/Google/DocsCalendarMutate.lean implements all required Documents/Drive resumable upload (D21-05), Analytics failure/401/delete-confirm (D21-03), and Calendar method-first raw API and disjoint write-retry (D21-06) models, all 4 theorem groups, and executable #guard checks.",
-        "formal/NokoSpec/Plugins/Google/MarketingServicePolicy.lean implements all required Marketing 4-tier/plan-validate-apply/budget-cap/manager-link models and Service 5-tier/Billing Admin replay over Common.Rel/polling/APIKeys D21-08 models, all 4 theorem groups, and executable #guard checks.",
-        "Both files pass `lake env lean -DwarningAsError=true` with zero warnings and pass the fail-closed forbidden-construct scan (`test \"$s\" -eq 1`).",
-        "impl-plans/active/w3-lean-google-docs-cal-mkt-svc.md progress log is updated without modifying NokoSpec.lean, Plugins.lean, Google.lean, src/, or Cargo.toml."
-      ],
-      "verification": [
-        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Plugins/Google/DocsCalendarMutate.lean && lake env lean -DwarningAsError=true NokoSpec/Plugins/Google/MarketingServicePolicy.lean",
-        "test -f formal/NokoSpec/Plugins/Google/DocsCalendarMutate.lean && test -f formal/NokoSpec/Plugins/Google/MarketingServicePolicy.lean && (grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b|implemented_by' formal/NokoSpec/Plugins/Google/DocsCalendarMutate.lean formal/NokoSpec/Plugins/Google/MarketingServicePolicy.lean; s=$?; test \"$s\" -eq 1)"
+        "formal/NokoSpec/Plugins/Google/MarketingServicePolicy.lean"
       ]
     },
     {
       "planId": "w3-lean-productivity-notion-wrike",
       "planPath": "impl-plans/active/w3-lean-productivity-notion-wrike.md",
-      "dependsOn": [],
-      "writePaths": [
+      "commit": "12fe27a5e78264f0693eed8bca43197416833710",
+      "provides": [
         "formal/NokoSpec/Plugins/Productivity/NotionTier.lean",
-        "formal/NokoSpec/Plugins/Productivity/WrikeTier.lean",
-        "impl-plans/active/w3-lean-productivity-notion-wrike.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "formal/NokoSpec/Plugins/Productivity/NotionTier.lean implements all required Notion tier isolation, mutation failure classification, publishPage partial-write and chunking bounds, confined-root upload boundary, safeFilename D21-10, ensurePagePath bounds, loopback HTTP/1.1 guard models, all 6 theorem groups, and executable #guard checks.",
-        "formal/NokoSpec/Plugins/Productivity/WrikeTier.lean implements all required Wrike 3-tier lattice, GraphQL subset limits, exit-code severity lattice, D21-11 HTTPS/443/non-GET redirect policy, single 401 refresh and mutation non-retry, specialist bounded 10-page outbox reconciliation models, all 5 theorem groups, and executable #guard checks.",
-        "Both files pass `lake env lean -DwarningAsError=true` with zero warnings and pass the fail-closed forbidden-construct scan (`test \"$s\" -eq 1`).",
-        "impl-plans/active/w3-lean-productivity-notion-wrike.md progress log is updated without modifying NokoSpec.lean, Plugins.lean, Productivity.lean, src/, or Cargo.toml."
-      ],
-      "verification": [
-        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Plugins/Productivity/NotionTier.lean && lake env lean -DwarningAsError=true NokoSpec/Plugins/Productivity/WrikeTier.lean",
-        "test -f formal/NokoSpec/Plugins/Productivity/NotionTier.lean && test -f formal/NokoSpec/Plugins/Productivity/WrikeTier.lean && (grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b|implemented_by' formal/NokoSpec/Plugins/Productivity/NotionTier.lean formal/NokoSpec/Plugins/Productivity/WrikeTier.lean; s=$?; test \"$s\" -eq 1)"
+        "formal/NokoSpec/Plugins/Productivity/WrikeTier.lean"
       ]
-    },
+    }
+  ],
+  "plans": [
     {
       "planId": "w3-lean-productivity-ocr-yt-hubs",
       "planPath": "impl-plans/active/w3-lean-productivity-ocr-yt-hubs.md",
@@ -170,10 +137,13 @@
         "formal/NokoSpec/Plugins/Productivity.lean",
         "formal/NokoSpec/Plugins.lean",
         "formal/NokoSpec.lean",
-        "impl-plans/active/w3-lean-productivity-ocr-yt-hubs.md"
+        "impl-plans/active/w3-lean-productivity-ocr-yt-hubs.md",
+        "formal/.lake/build"
       ],
       "sharedPaths": [],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "formal/.lake/build"
+      ],
       "acceptanceCriteria": [
         "formal/NokoSpec/Plugins/Productivity/OcrYoutubePolicy.lean implements all required OCR and YouTube models, all 3 theorem groups, and executable #guard checks.",
         "All 4 hub/root files (formal/NokoSpec/Plugins/Google.lean, formal/NokoSpec/Plugins/Productivity.lean, formal/NokoSpec/Plugins.lean, formal/NokoSpec.lean) wire all 10 exact import edges while preserving existing Common and Foundation imports.",
