@@ -1,7 +1,7 @@
 # Wave 7 Child Plan: Phase 7 Plans for Chat Bots, Pairing/Remotes, and Ask Routing
 
 **Plan ID**: `wave7-plans-p7-bots-ask`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Design References**: `design-docs/specs/design-server-cli-bots-ask.md` (§1, §7, §8, §9, §10, §11 `U-P6-02`/`U-P6-05`/`U-P7-05`/`U-P7-06`/`U-P7-08`/`U-P7-09`/`U-P7-11`..`U-P7-13`, §12 C3), `design-docs/specs/decisions.md` (D1–D21), `design-docs/specs/design-workflow-runner.md` (§5.2 `delete_family_tx`), `design-docs/specs/command.md` (§4.11)
 **Created**: 2026-11-28
@@ -97,10 +97,10 @@ Expected evidence: both plan files exist, are non-empty, each `< 1000` lines, co
 ---
 
 ## Completion Criteria
-- [ ] `impl-plans/active/p7-bots-pairing.md` authored covering `noko-bot`, `noko-modelcatalog`, `noko-pairing` (per-peer lockout, Three-Phase Provisional-Activation commit, audit rotation carry-forward, Uncertainty-Over-Commit Startup Reconciliation, total 98-root `ScopePolicy`), `noko-remote` (anti-re-forwarding, multi-shape positive peer identity `W7-DES-06`), test matrix, and Lean traceability.
-- [ ] `impl-plans/active/p7-ask-routing.md` authored covering exact 18 tools, host-authenticated `AskTurnAuthority` across `mcp` and `rounds` (`W7-DES-07`), `remote_list` projection, 5 confirmed actions with scope propagation and retention-aware action-attributable crash recovery (`W7-DES-08`), test matrix, and `AskRouterPolicy.lean` traceability.
-- [ ] Verification command passes with exit status `0` and both files `< 1000` lines.
-- [ ] Progress Log updated.
+- [x] `impl-plans/active/p7-bots-pairing.md` authored covering `noko-bot`, `noko-modelcatalog`, `noko-pairing` (per-peer lockout, Three-Phase Provisional-Activation commit, audit rotation carry-forward, Uncertainty-Over-Commit Startup Reconciliation, total 98-root `ScopePolicy`), `noko-remote` (anti-re-forwarding, multi-shape positive peer identity `W7-DES-06`), test matrix, and Lean traceability.
+- [x] `impl-plans/active/p7-ask-routing.md` authored covering exact 18 tools, host-authenticated `AskTurnAuthority` across `mcp` and `rounds` (`W7-DES-07`), `remote_list` projection, 5 confirmed actions with scope propagation and retention-aware action-attributable crash recovery (`W7-DES-08`), test matrix, and `AskRouterPolicy.lean` traceability.
+- [x] Verification command passes with exit status `0` and both files `< 1000` lines.
+- [x] Progress Log updated.
 
 ## Progress Log
 
@@ -108,3 +108,9 @@ Expected evidence: both plan files exist, are non-empty, each `< 1000` lines, co
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
 **Blockers**: None.
+
+### Session: 2026-11-28 (Wave 1 implementation)
+**Tasks Completed**: Authored both Phase 7 plans with domain contracts, security invariants, test matrices and Lean traceability.
+**Verification**: Assigned plan checks passed (exit 0); files are 132 and 143 lines.
+**Blockers**: None.
+**Notes**: Rust implementation, formal review, and other Wave 1 and Wave 2 work remain assigned to subsequent tasks.

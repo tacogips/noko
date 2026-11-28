@@ -1,7 +1,7 @@
 # Wave 7 Child Plan: Phase 6 Plans for HTTP/GraphQL Server, Sandbox, and PublicWeb
 
 **Plan ID**: `wave7-plans-p6-server-sandbox`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Design References**: `design-docs/specs/design-server-cli-bots-ask.md` (§1, §2, §3, §7.2, §9, §10, §11 `U-P6-01`..`U-P6-11`/`U-P7-04`/`U-P7-05`/`U-P7-09`/`U-P7-10`, §12 C1/C3), `design-docs/specs/decisions.md` (D1–D21), `design-docs/specs/dependencies.md`
 **Created**: 2026-11-28
@@ -95,10 +95,10 @@ Expected evidence: both plan files exist, are non-empty, each `< 1000` lines, co
 ---
 
 ## Completion Criteria
-- [ ] `impl-plans/active/p6-server-http-graphql.md` authored covering all 98 GraphQL roots, host surface profiles, selected-operation sizing (`W7-DES-01`), Stage 1 `noko_plg_` bearer dispatch (`W7-DES-02`), `Provisional`/`Active`/`Revoked` `ApiKeyStore` (`W7-DES-05`), `X-Noko-Server-Id` (`W7-DES-06`), passkeys, worker router, telemetry, hooks, test matrix, and `ServerAuthSandbox.lean` traceability.
-- [ ] `impl-plans/active/p6-sandbox-publicweb.md` authored covering `noko-sandbox` (`PluginIpc`, reserved owner path exclusion, direct fd-3 BPF, Seatbelt, Container, admission pool, node worker) and `noko-publicweb` (C1 IP classifier, pinned DNS/TLS, DOCTYPE rejection, mediated offline browser reader `W7-DES-04`, Exa discovery), test matrix, and Lean traceability.
-- [ ] Verification command passes with exit status `0` and both files `< 1000` lines.
-- [ ] Progress Log updated.
+- [x] `impl-plans/active/p6-server-http-graphql.md` authored covering all 98 GraphQL roots, host surface profiles, selected-operation sizing (`W7-DES-01`), Stage 1 `noko_plg_` bearer dispatch (`W7-DES-02`), `Provisional`/`Active`/`Revoked` `ApiKeyStore` (`W7-DES-05`), `X-Noko-Server-Id` (`W7-DES-06`), passkeys, worker router, telemetry, hooks, test matrix, and `ServerAuthSandbox.lean` traceability.
+- [x] `impl-plans/active/p6-sandbox-publicweb.md` authored covering `noko-sandbox` (`PluginIpc`, reserved owner path exclusion, direct fd-3 BPF, Seatbelt, Container, admission pool, node worker) and `noko-publicweb` (C1 IP classifier, pinned DNS/TLS, DOCTYPE rejection, mediated offline browser reader `W7-DES-04`, Exa discovery), test matrix, and Lean traceability.
+- [x] Verification command passes with exit status `0` and both files `< 1000` lines.
+- [x] Progress Log updated.
 
 ## Progress Log
 
@@ -106,3 +106,8 @@ Expected evidence: both plan files exist, are non-empty, each `< 1000` lines, co
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
 **Blockers**: None.
+
+### Session: 2026-11-28 (Phase 6 plans authored)
+**Tasks Completed**: Authored both Phase 6 plans and verified required content and line counts (150 and 106 lines).
+**Blockers**: None.
+**Notes**: Formal review and downstream Rust implementation remain separate workflow steps. The accepted design specifies 8,000,000-byte parser caps.

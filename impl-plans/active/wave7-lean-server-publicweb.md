@@ -1,7 +1,7 @@
 # Wave 7 Child Plan: Lean 4 Specifications for ServerAuthSandbox & PublicWebPolicy
 
 **Plan ID**: `wave7-lean-server-publicweb`
-**Status**: Ready
+**Status**: In Progress
 **Wave**: 1 (parallel, no dependencies)
 **Design References**: `design-docs/specs/design-server-cli-bots-ask.md` (§2, §3, §7.2, §9 `ServerAuthSandbox.lean` & `PublicWebPolicy.lean`, §11 `U-P6-01`/`U-P6-03`/`U-P6-06`/`U-P6-07`/`U-P6-09`..`U-P6-11`/`U-P7-05`, §12 C1), `design-docs/specs/decisions.md` (D17, D19, D21)
 **Created**: 2026-11-28
@@ -92,9 +92,9 @@ Expected evidence: exit status `0`, zero warnings/errors, zero `sorry`/`admit`.
 
 ## Completion Criteria
 - [ ] `formal/NokoSpec/Services/ServerAuthSandbox.lean` authored with all 6 mandatory theorem families proved cleanly without `sorry` or `admit`.
-- [ ] `formal/NokoSpec/Services/PublicWebPolicy.lean` authored with all 6 mandatory theorem families proved cleanly without `sorry` or `admit`.
-- [ ] Standalone Lean verification command passes with exit status `0` under `-DwarningAsError=true`.
-- [ ] Progress Log updated.
+- [x] `formal/NokoSpec/Services/PublicWebPolicy.lean` authored with all 6 mandatory theorem families proved cleanly without `sorry` or `admit`.
+- [x] Standalone Lean verification command passes with exit status `0` under `-DwarningAsError=true`.
+- [x] Progress Log updated.
 
 ## Progress Log
 
@@ -102,3 +102,9 @@ Expected evidence: exit status `0`, zero warnings/errors, zero `sorry`/`admit`.
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
 **Blockers**: None.
+
+
+### Session: 2026-11-28 (Implementation)
+**Tasks Completed**: Authored the two standalone Lean modules; the combined warning-as-error and placeholder scan passed. Public-web policy covers address classification, DNS pinning, mediated egress, redirects, and XML markers. Server policy covers scope, envelope, bearer dispatch, passkeys, request gates, and sandbox checks.
+**Tasks In Progress**: Resolve two contradictory literal server theorem requirements before claiming the server criterion complete. The design grants read-scoped introspection on either root, while the plan also says read never authorizes any mutation. The selected-operation envelope rule allows a report-only selected mutation even when another unselected operation contains a report, while the plan also states unconditional rejection in that situation.
+**Evidence**: `tmp/plan-wave7-server-cli-bots-ask/wave7-lean-server-publicweb/combined-final.log` (exit 0). Downstream wiring and formal review remain separate workflow steps.

@@ -1,0 +1,254 @@
+import Std
+
+namespace NokoSpec.Services.PluginSystem
+
+abbrev PluginId := String
+abbrev HostScope := String
+structure SemVer where
+  major : Nat
+  minor : Nat
+  patch : Nat
+  deriving DecidableEq
+
+def semVerGe (a b : SemVer) : Bool :=
+  a.major > b.major || (a.major == b.major &&
+    (a.minor > b.minor || (a.minor == b.minor && a.patch >= b.patch)))
+inductive Platform where | macos | linux deriving DecidableEq, BEq
+inductive SandboxMode where | auto | seatbelt | bubblewrap | container deriving DecidableEq, BEq
+inductive ManifestSandboxField where | mode (value : SandboxMode) | noneRejected deriving DecidableEq, BEq
+inductive WorkflowIdKind where | excluded | allowed deriving DecidableEq, BEq
+
+def isExcludedWorkflowId (s : String) : Bool :=
+  ["kaiba/", "noko/apple-", "riela/apple-", "riela/calendar-", "riela/event-"].any (·.isPrefixOf s)
+
+def validPluginId (id : String) : Bool :=
+  !id.isEmpty && id.length ≤ 63 && id.toList.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'z') || c == '-') &&
+  !(id.startsWith "-") && !["apple", "kaiba", "monja"].any (·.isPrefixOf id) &&
+  !["noko", "all", "local"].contains id
+
+def validSlug (s : String) : Bool :=
+  !s.isEmpty && s.length ≤ 63 && !s.startsWith "-" &&
+    s.toList.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'z') || c == '-')
+
+def validWorkflowId (s : String) : Bool :=
+  !isExcludedWorkflowId s && (match s.splitOn "/" with
+  | [ns, slug] => (ns == "noko" || ns == "riela") && validSlug slug
+  | _ => false)
+
+def validExecutable (s : String) : Bool :=
+  !s.isEmpty && !s.startsWith "/" && (s.splitOn "..").length == 1 &&
+    (s.splitOn "/").all (fun part => !part.isEmpty && part != ".") &&
+    s.toList.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'z') ||
+      ('A' ≤ c && c ≤ 'Z') || c == '-' || c == '_' || c == '.' || c == '/')
+
+structure ActionSpec where
+  name : String
+  workflowIds : List String
+  pinnedExecutable : String
+  declaredHostScopes : List HostScope
+  deriving DecidableEq
+structure PluginManifest where
+  id : PluginId
+  actions : List ActionSpec
+  sandbox : ManifestSandboxField
+  platforms : List Platform
+  minNokoVersion : SemVer
+  deriving DecidableEq
+
+def manifestValid (platform : Platform) (version : SemVer) (m : PluginManifest) : Bool :=
+  validPluginId m.id && m.actions.all (fun a => validSlug a.name && validExecutable a.pinnedExecutable && a.workflowIds.all validWorkflowId) &&
+  (m.actions.map (·.name)).Nodup && m.sandbox != .noneRejected &&
+  m.platforms.contains platform && semVerGe version m.minNokoVersion
+
+def validateManifest (hostPlatform : Platform) (hostVer : SemVer) (m : PluginManifest) : Except String PluginManifest :=
+  if manifestValid hostPlatform hostVer m then .ok m else .error "invalid manifest"
+
+theorem validateManifest_sound {p v m result} (h : validateManifest p v m = .ok result) :
+    result = m ∧ validPluginId m.id = true ∧
+    m.actions.all (fun a => validSlug a.name && validExecutable a.pinnedExecutable && a.workflowIds.all validWorkflowId) = true ∧
+    (m.actions.map (·.name)).Nodup ∧ (m.sandbox != .noneRejected) = true ∧
+    m.platforms.contains p = true ∧ semVerGe v m.minNokoVersion = true := by
+  unfold validateManifest at h
+  split at h
+  · rename_i valid
+    cases h
+    simp only [manifestValid, Bool.and_eq_true] at valid
+    exact ⟨rfl, valid.1.1.1.1.1, valid.1.1.1.1.2, of_decide_eq_true valid.1.1.1.2, valid.1.1.2, valid.1.2, valid.2⟩
+  · contradiction
+
+theorem validateManifest_excludes_workflows {p v m result} (h : validateManifest p v m = .ok result)
+    (a : ActionSpec) (ha : a ∈ m.actions) (wf : String) (hw : wf ∈ a.workflowIds) :
+    isExcludedWorkflowId wf = false := by
+  have valid := (validateManifest_sound h).2.2.1
+  have action := (List.all_eq_true.mp valid) a ha
+  simp only [Bool.and_eq_true] at action
+  have item := (List.all_eq_true.mp action.2) wf hw
+  simp only [validWorkflowId, Bool.and_eq_true, Bool.not_eq_true'] at item
+  exact item.1
+
+inductive InstallKind where | installed | linked deriving DecidableEq, BEq
+structure PluginRecord where
+  id : PluginId
+  installKind : InstallKind
+  enabled : Bool
+  sourceDirDeleted : Bool
+  manifest : PluginManifest
+  deriving DecidableEq
+inductive LifecycleOp where | install | uninstall | update | link | unlink | enable | disable deriving DecidableEq
+
+def applyLifecycle (op : LifecycleOp) (r : PluginRecord) : Except String PluginRecord :=
+  match op with
+  | .update => if r.installKind = .linked then .error "linked" else .ok r
+  | .unlink => if r.installKind = .linked then .ok { r with sourceDirDeleted := false, enabled := false } else .error "not linked"
+  | .disable => .ok { r with enabled := false }
+  | .enable => .ok { r with enabled := true }
+  | .uninstall => if r.installKind = .installed then .ok { r with sourceDirDeleted := true, enabled := false } else .error "linked"
+  | .install | .link => .error "already present"
+
+theorem unlink_preserves_linked_source {r out} (h : applyLifecycle .unlink r = .ok out) : out.sourceDirDeleted = false := by
+  simp only [applyLifecycle] at h
+  split at h
+  · cases h; rfl
+  · contradiction
+
+theorem update_rejects_linked (r : PluginRecord) (h : r.installKind = .linked) :
+    applyLifecycle .update r = .error "linked" := by simp [applyLifecycle, h]
+
+inductive ResolveError where | excluded | notFound | disabled | ambiguous deriving DecidableEq, Repr
+abbrev Binding := String × String × String × List HostScope
+
+def actionBindings (r : PluginRecord) (wf : String) : List Binding :=
+  (r.manifest.actions.filter (fun a => a.workflowIds.contains wf)).map
+    (fun a => (r.id, a.name, a.pinnedExecutable, a.declaredHostScopes))
+def enabledBindings (reg : List PluginRecord) (wf : String) : List Binding :=
+  (reg.filter (·.enabled)).flatMap (fun r => actionBindings r wf)
+def resolveWorkflowId (reg : List PluginRecord) (wf : String) (_callerArgs : List String) : Except ResolveError Binding :=
+  if isExcludedWorkflowId wf then .error .excluded else
+  match enabledBindings reg wf with
+  | [] => if (reg.flatMap (fun r => actionBindings r wf)).isEmpty then .error .notFound else .error .disabled
+  | [b] => .ok b
+  | _ :: _ :: _ => .error .ambiguous
+
+theorem disable_blocks_resolution (r : PluginRecord) (reg : List PluginRecord) (wf : String) :
+    enabledBindings ({ r with enabled := false } :: reg) wf = enabledBindings reg wf := by
+  simp [enabledBindings]
+theorem resolveWorkflowId_rejects_excluded (reg : List PluginRecord) (wf : String) (args : List String)
+    (h : isExcludedWorkflowId wf = true) : resolveWorkflowId reg wf args = .error .excluded := by
+  simp [resolveWorkflowId, h]
+theorem resolveWorkflowId_fails_closed_on_ambiguous (reg : List PluginRecord) (wf : String) (args : List String)
+    (h : isExcludedWorkflowId wf = false) (a b : Binding) (rest : List Binding)
+    (hm : enabledBindings reg wf = a :: b :: rest) : resolveWorkflowId reg wf args = .error .ambiguous := by
+  simp [resolveWorkflowId, h, hm]
+theorem resolveWorkflowId_invariant_to_caller_args (reg : List PluginRecord) (wf : String) (a b : List String) :
+    resolveWorkflowId reg wf a = resolveWorkflowId reg wf b := rfl
+
+structure HostPaths where
+  appRoot : String
+  controlSocketPath : String
+  operatorDir : String
+  operatorSecretPath : String
+  apiAuthDir : String
+  webAuthDir : String
+  pluginSocketPath : String
+  deriving DecidableEq
+inductive SandboxIpcProfile where | generalCommand | pluginIpc deriving DecidableEq, BEq
+structure ConfinementState where
+  available : Bool
+  ipcProfile : SandboxIpcProfile
+  mountedPaths : List String
+  deriving DecidableEq
+
+def pathContains (a b : String) : Bool := a == b || (a ++ "/").isPrefixOf b || a == "/"
+def overlapsReservedOwnerPath (hp : HostPaths) (p : String) : Bool :=
+  [hp.controlSocketPath, hp.operatorDir, hp.operatorSecretPath, hp.apiAuthDir, hp.webAuthDir].any
+    (fun reserved => pathContains p reserved || pathContains reserved p)
+structure LaunchedPlugin where
+  injectedSocketPath : String
+  ipcProfile : SandboxIpcProfile
+  confinementEstablished : Bool
+  deriving DecidableEq
+
+def canonicalPath (p : String) : Bool :=
+  p.startsWith "/" && (p.splitOn "//").length == 1 && !(p.splitOn "/").contains "." && !(p.splitOn "/").contains ".." &&
+    !(p != "/" && p.endsWith "/")
+
+def launchPlugin (hp : HostPaths) (state : ConfinementState) : Except String LaunchedPlugin :=
+  if state.available && state.ipcProfile == .pluginIpc &&
+      !(state.mountedPaths.any (overlapsReservedOwnerPath hp)) &&
+      state.mountedPaths.all canonicalPath && canonicalPath hp.pluginSocketPath &&
+      [hp.controlSocketPath, hp.operatorDir, hp.operatorSecretPath, hp.apiAuthDir, hp.webAuthDir].all canonicalPath &&
+      pathContains hp.operatorDir hp.operatorSecretPath &&
+      !overlapsReservedOwnerPath hp hp.pluginSocketPath && hp.pluginSocketPath != hp.controlSocketPath then
+    .ok ⟨hp.pluginSocketPath, .pluginIpc, true⟩ else .error "policy blocked"
+
+theorem launchPlugin_fails_closed_without_confinement (hp : HostPaths) (s : ConfinementState)
+    (h : s.available = false ∨ s.mountedPaths.any (overlapsReservedOwnerPath hp) = true) :
+    launchPlugin hp s = .error "policy blocked" := by
+  rcases h with h | h <;> simp [launchPlugin, h]
+theorem launchPlugin_socket_path_matches_bound (hp : HostPaths) (s : ConfinementState) (out : LaunchedPlugin)
+    (h : launchPlugin hp s = .ok out) : out.injectedSocketPath = hp.pluginSocketPath ∧
+      out.injectedSocketPath ≠ hp.controlSocketPath ∧ out.ipcProfile = .pluginIpc ∧ out.confinementEstablished = true := by
+  unfold launchPlugin at h
+  split at h
+  · rename_i condition
+    cases h
+    simp_all
+  · contradiction
+
+structure PluginInvocationContext where
+  pluginId : String
+  effectiveScopes : List HostScope
+  active : Bool
+  confinementEstablished : Bool
+  deriving DecidableEq
+
+def effectiveScopes (declared ceiling : List HostScope) : List HostScope := declared.filter (ceiling.contains ·)
+theorem effectiveScopes_subset_and_empty_default (declared ceiling : List HostScope) :
+    (∀ s, s ∈ effectiveScopes declared ceiling → s ∈ declared ∧ s ∈ ceiling) ∧ effectiveScopes [] ceiling = [] := by
+  simp [effectiveScopes]
+inductive BearerTokenKind where | pluginToken (digest : String) | clientKey (digest : String) | missing deriving DecidableEq
+inductive HttpAuthPrincipal where | plugin (ctx : PluginInvocationContext) | clientKey | denied401 deriving DecidableEq
+abbrev PluginInvocationRegistry := List (String × PluginInvocationContext)
+def dispatchHttpBearer (registry : PluginInvocationRegistry) (clientKeys : List String) (token : BearerTokenKind) : HttpAuthPrincipal :=
+  match token with
+  | .pluginToken digest => match registry.lookup digest with
+    | some ctx => if ctx.active then .plugin ctx else .denied401
+    | none => .denied401
+  | .clientKey digest => if clientKeys.contains digest then .clientKey else .denied401
+  | .missing => .denied401
+
+theorem dispatchHttpBearer_plugin_token_no_fallthrough (registry : PluginInvocationRegistry) (keys : List String) (digest : String) :
+    (registry.lookup digest = none → dispatchHttpBearer registry keys (.pluginToken digest) = .denied401) ∧
+    (∀ ctx, registry.lookup digest = some ctx → ctx.active = false → dispatchHttpBearer registry keys (.pluginToken digest) = .denied401) ∧
+    (∀ ctx, registry.lookup digest = some ctx → ctx.active = true → dispatchHttpBearer registry keys (.pluginToken digest) = .plugin ctx) := by
+  constructor
+  · intro h; simp only [dispatchHttpBearer, h]
+  constructor
+  · intro ctx h active; simp only [dispatchHttpBearer, h, active, Bool.false_eq_true, ↓reduceIte]
+  · intro ctx h active; simp only [dispatchHttpBearer, h, active, ↓reduceIte]
+
+inductive HostTransport where | pluginSocket | apiHttp deriving DecidableEq
+inductive HostOperation where | scoped (targetPlugin : Option String) (reqScope : HostScope) | ownerControl deriving DecidableEq
+
+def authorizeHostCall (_transport : HostTransport) (ctx : PluginInvocationContext) (op : HostOperation) : Bool :=
+  match op with
+  | .ownerControl => false
+  | .scoped target scope => ctx.active && ctx.confinementEstablished && ctx.effectiveScopes.contains scope &&
+      (match target with | none => true | some id => id == ctx.pluginId)
+
+theorem authorizeHostCall_revoked_denies_all (t : HostTransport) (ctx : PluginInvocationContext) (op : HostOperation)
+    (h : ctx.active = false) : authorizeHostCall t ctx op = false := by cases op <;> simp [authorizeHostCall, h]
+theorem authorizeHostCall_owner_control_always_denied (t : HostTransport) (ctx : PluginInvocationContext) :
+    authorizeHostCall t ctx .ownerControl = false := rfl
+theorem authorizeHostCall_scoped_iff (t : HostTransport) (ctx : PluginInvocationContext) (target : Option String) (scope : HostScope) :
+    authorizeHostCall t ctx (.scoped target scope) = true ↔ ctx.active = true ∧ ctx.confinementEstablished = true ∧
+      scope ∈ ctx.effectiveScopes ∧ (target = none ∨ target = some ctx.pluginId) := by
+  cases target with
+  | none => simp [authorizeHostCall, and_assoc]
+  | some id => simp [authorizeHostCall, and_assoc]
+
+example : effectiveScopes ["read", "write"] ["read"] = ["read"] := by decide
+example : authorizeHostCall .apiHttp ⟨"p", ["read"], true, true⟩ (.scoped (some "p") "read") = true := by decide
+example : authorizeHostCall .pluginSocket ⟨"p", ["read"], true, true⟩ .ownerControl = false := by decide
+
+end NokoSpec.Services.PluginSystem

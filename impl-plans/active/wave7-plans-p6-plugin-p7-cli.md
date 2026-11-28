@@ -1,7 +1,7 @@
 # Wave 7 Child Plan: Phase 6 Plugin Host/Catalog & Phase 7 Primary noko CLI/Daemon Plans
 
 **Plan ID**: `wave7-plans-p6-plugin-p7-cli`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Design References**: `design-docs/specs/design-server-cli-bots-ask.md` (§1, §4, §5, §6, §9, §10, §11 `U-P6-08`/`U-P7-01`..`U-P7-04`/`U-P7-07`/`U-P7-10`, §12 C2/C3), `design-docs/specs/decisions.md` (D1–D21), `design-docs/specs/command.md` (§1.1, §4)
 **Created**: 2026-11-28
@@ -91,10 +91,10 @@ Expected evidence: both plan files exist, are non-empty, each `< 1000` lines, co
 ---
 
 ## Completion Criteria
-- [ ] `impl-plans/active/p6-plugin-host-catalog.md` authored covering D20 manifest/lifecycle/confinement/dual-transport auth, all 66 built-ins + complete 29-row external descriptor table (`W7-DES-03`), `noko-adapter`, test matrix, and `PluginSystem.lean` traceability.
-- [ ] `impl-plans/active/p7-cli-noko-root.md` authored covering `HostPaths` dual sockets (`W7-DES-02`), daemon/editor runtime, `noko-events` (`U-P7-01`, `U-P7-02`, `webhooky`), all 35 `noko` CLI subcommands (`U-P7-04`, `U-P7-10`), test matrix, and Lean traceability.
-- [ ] Verification command passes with exit status `0` and both files `< 1000` lines.
-- [ ] Progress Log updated.
+- [x] `impl-plans/active/p6-plugin-host-catalog.md` authored covering D20 manifest/lifecycle/confinement/dual-transport auth, all 66 built-ins + complete 29-row external descriptor table (`W7-DES-03`), `noko-adapter`, test matrix, and `PluginSystem.lean` traceability.
+- [x] `impl-plans/active/p7-cli-noko-root.md` authored covering `HostPaths` dual sockets (`W7-DES-02`), daemon/editor runtime, `noko-events` (`U-P7-01`, `U-P7-02`, `webhooky`), all 35 `noko` CLI subcommands (`U-P7-04`, `U-P7-10`), test matrix, and Lean traceability.
+- [x] Verification command passes with exit status `0` and both files `< 1000` lines.
+- [x] Progress Log updated.
 
 ## Progress Log
 
@@ -102,3 +102,8 @@ Expected evidence: both plan files exist, are non-empty, each `< 1000` lines, co
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
 **Blockers**: None.
+
+### Session: 2026-11-28 (Implementation)
+**Tasks Completed**: Authored both Phase 6 and Phase 7 plans, including catalog, confinement, host paths, events, command inventory, test matrices and Lean traceability.
+**Verification**: Assigned content check exited 0; plan sizes 141 and 98 lines. Final-source check is recorded in plan-local evidence.
+**Blockers**: None. Formal review and workflow finalization remain downstream.

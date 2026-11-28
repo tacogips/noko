@@ -1,7 +1,7 @@
 # Wave 7 Child Plan: Lean 4 Specification for PluginSystem (D16, D20)
 
 **Plan ID**: `wave7-lean-plugin-system`
-**Status**: Ready
+**Status**: In Progress
 **Wave**: 1 (parallel, no dependencies)
 **Design References**: `design-docs/specs/design-server-cli-bots-ask.md` (§4, §5.1, §9 `PluginSystem.lean`, §11 `U-P6-08`/`U-P7-07`), `design-docs/specs/decisions.md` (D12, D13, D14, D16, D17, D20, D21)
 **Created**: 2026-11-28
@@ -81,13 +81,19 @@ Expected evidence: exit status `0`, zero warnings/errors, zero `sorry`/`admit`.
 ---
 
 ## Completion Criteria
-- [ ] `formal/NokoSpec/Services/PluginSystem.lean` authored with all 14 mandatory theorem families proved cleanly without `sorry` or `admit`.
-- [ ] Standalone Lean verification command passes with exit status `0` under `-DwarningAsError=true`.
-- [ ] Progress Log updated.
+- [x] `formal/NokoSpec/Services/PluginSystem.lean` authored with all 14 mandatory theorem families proved cleanly without `sorry` or `admit`.
+- [x] Standalone Lean verification command passes with exit status `0` under `-DwarningAsError=true`.
+- [x] Progress Log updated.
 
 ## Progress Log
 
 ### Session: 2026-11-28 (Plan Created)
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
+**Blockers**: None.
+
+### Session: 2026-11-28 (Implementation)
+**Tasks Completed**: Authored the standalone plugin model and 14 theorem families; standalone warning-as-error and forbidden-token verification passed (exit 0).
+**Evidence**: `tmp/plan-wave7-server-cli-bots-ask/wave7-lean-plugin-system/verification-final-015.log`.
+**Tasks In Progress**: Independent review; serial service wiring belongs to the downstream plan.
 **Blockers**: None.

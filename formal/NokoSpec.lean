@@ -9,3 +9,4 @@ import NokoSpec.Protocol
 import NokoSpec.Agents
 import NokoSpec.Plugins
 import NokoSpec.Core
+import NokoSpec.Services

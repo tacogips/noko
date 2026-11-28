@@ -1,7 +1,7 @@
 # Wave 7 Child Plan: Lean 4 Specification for BotPairingAuth
 
 **Plan ID**: `wave7-lean-bot-pairing`
-**Status**: Ready
+**Status**: In Progress
 **Wave**: 1 (parallel, no dependencies)
 **Design References**: `design-docs/specs/design-server-cli-bots-ask.md` (§2.2, §7, §9 `BotPairingAuth.lean`, §11 `U-P6-02`/`U-P7-08`/`U-P7-11`/`U-P7-12`), `design-docs/specs/decisions.md` (D17, D21)
 **Created**: 2026-11-28
@@ -85,8 +85,8 @@ Expected evidence: exit status `0`, zero warnings/errors, zero `sorry`/`admit`.
 
 ## Completion Criteria
 - [ ] `formal/NokoSpec/Services/BotPairingAuth.lean` authored with all 10 mandatory theorem families proved cleanly without `sorry` or `admit`.
-- [ ] Standalone Lean verification command passes with exit status `0` under `-DwarningAsError=true`.
-- [ ] Progress Log updated.
+- [x] Standalone Lean verification command passes with exit status `0` under `-DwarningAsError=true`.
+- [x] Progress Log updated.
 
 ## Progress Log
 
@@ -94,3 +94,24 @@ Expected evidence: exit status `0`, zero warnings/errors, zero `sorry`/`admit`.
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
 **Blockers**: None.
+
+
+### Session: 2026-11-28 (Partial implementation)
+**Tasks Completed**: Drafted the standalone address, per-peer redemption, audit rotation and reconciliation, remote routing and identity, board, permission and job models. Added proofs for several boundary and isolation properties.
+**Tasks In Progress**: Complete the full ten theorem contracts, including token delivery and audit consistency, full reconciliation membership properties, all identity rejection cases, and address exclusion cases. Extend board/task classification and permission and job policy to match the design, and review the activation-directory-sync failure model against the shared live-reader safety invariant. The code identifier is currently reused as both intent and grant identifier; model fresh unique identifiers before claiming the full commit contract.
+**Verification**: Standalone Lean command and forbidden-token scan are recorded in the plan-local evidence directory. A clean typecheck does not establish the remaining contracts.
+**Blockers**: None identified; implementation remains incomplete.
+
+
+### Session: 2026-11-28 (Implementation continuation 1)
+**Tasks Completed**: Allocated monotonic intent and grant identifiers, retained committed evidence for live grants during rotation, and rejected malformed IPv4 octets. Proved allocation freshness under a stated initial-state invariant, retry counter advancement, delivered-grant commit evidence, positive identity verification, startup-wide provisional and uncertainty revocation, active audit evidence, strict total board ordering, task unknown fallback, and additional address and permission cases. Added task classification and option-checked permission and read-only policy models.
+**Tasks In Progress**: Prove freshness is preserved over all reachable transitions and the full same-intent no-abort/usable invariant; prove all failure-boundary and reconciliation audit-emission contracts, including the combined rotation/restart behavior. Model bounded peer-table eviction and audit retention, and complete the full session/permission/job semantics. Existing proofs do not yet establish every mandatory theorem family.
+**Verification**: The standalone warning-as-error command and forbidden-token scan were rerun against the continuation source; see the plan-local continuation evidence log.
+**Blockers**: None identified; implementation remains incomplete.
+
+
+### Session: 2026-11-28 (Implementation continuation 2)
+**Tasks Completed**: Proved identifier freshness and same-intent no-abort/usable safety are preserved by every redemption boundary from a fresh safe state. Proved post-rename and activation failure outcomes, no token delivery on failure, startup rollback and abort audit emission, and preservation of healthy active grants through rotation and startup. Added concrete positive witnesses, literal address exclusions, session projection, recorded job dispatch idempotency, and full read-only policy checks.
+**Tasks In Progress**: The model still lacks bounded peer eviction and bounded resolved-audit retention. The full startup invariant relating newly emitted audit records to every active grant remains to be proved; the existing active-audit theorem refers to the input audit. These gaps prevent marking the complete theorem contract done.
+**Verification**: Reran the standalone warning-as-error Lean command and forbidden-token scan; the complete log is in the plan-local continuation 2 evidence directory.
+**Blockers**: None identified; implementation remains incomplete.
