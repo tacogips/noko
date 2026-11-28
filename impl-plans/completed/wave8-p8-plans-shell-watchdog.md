@@ -1,7 +1,7 @@
 # Wave 8 Child Plan: Phase 8 Plans for GPUI Shell, Navigation & Workflow/Watchdog Views
 
 **Plan ID**: `wave8-p8-plans-shell-watchdog`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Depends On**: None
 **Design References**: `design-docs/specs/design-gpui-desktop.md` (§1–§4.6, §6–§8), `design-docs/specs/design-verification-cutover.md` (§2.2.2, §2.6), `design-docs/specs/decisions.md` (D14, D17, D18, D19, D20, D21)
@@ -106,10 +106,10 @@ Expected evidence: both plan files exist and are non-empty, each `< 1000` lines 
 ---
 
 ## Completion Criteria
-- [ ] `impl-plans/active/p8-gpui-shell-navigation.md` written covering GPUI shell, Tokio `RuntimeBridge`, two-phase owner startup/shutdown, `ProfileName` strict contract, retained `host_web` + `p8-app-instance-importer`, `MenuController`, `fit_window`, qualified `DesktopRoute`, orthogonal `DesktopConnectionMode` vs `ActiveRemoteFilter`, test matrix, and Lean traceability.
-- [ ] `impl-plans/active/p8-gpui-workflow-watchdog-views.md` written covering Workflows/`WorkflowStudio`, `OpsDeck`/`Sessions`, policy-bound runner-authoritative `D18` Watchdog panel, Tasks/Routines/Events/Instances views, test matrix, and Lean traceability.
-- [ ] Verification commands pass with exit status `0` and both files under 1,000 lines.
-- [ ] Progress Log updated.
+- [x] `impl-plans/active/p8-gpui-shell-navigation.md` written covering GPUI shell, Tokio `RuntimeBridge`, two-phase owner startup/shutdown, `ProfileName` strict contract, retained `host_web` + `p8-app-instance-importer`, `MenuController`, `fit_window`, qualified `DesktopRoute`, orthogonal `DesktopConnectionMode` vs `ActiveRemoteFilter`, test matrix, and Lean traceability.
+- [x] `impl-plans/active/p8-gpui-workflow-watchdog-views.md` written covering Workflows/`WorkflowStudio`, `OpsDeck`/`Sessions`, policy-bound runner-authoritative `D18` Watchdog panel, Tasks/Routines/Events/Instances views, test matrix, and Lean traceability.
+- [x] Verification commands pass with exit status `0` and both files under 1,000 lines.
+- [x] Progress Log updated.
 
 ## Progress Log
 
@@ -122,3 +122,15 @@ Expected evidence: both plan files exist and are non-empty, each `< 1000` lines 
 **Tasks Completed**: Aligned S3 (`p8-app-instance-importer` starter bootstrap) and S5 test matrix with `design-docs/specs/design-gpui-desktop.md` §8 `C-P8-02` (clean default-profile initialization + optional operator-requested `D12`/`D14`/`D20`-compliant starter templates with `noko/*` IDs, `NOKO_*` env names, and zero `"gateway"` prose).
 **Tasks In Progress**: Ready for Step 5 rereview and Wave 1 fanout execution.
 **Blockers**: None.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+**Tasks Completed**: Authored both Phase 8 plans, including lifecycle, retained host, importer, native views, runner-authoritative watchdog, test matrices and Lean traceability.
+**Tasks In Progress**: Independent review and subsequent workflow finalization.
+**Blockers**: None.
+**Verification**: Required plan-local checks recorded under `tmp/plan-wave8-gpui-schedule-cutover/wave8-p8-plans-shell-watchdog/`.
+
+### Session: 2026-11-28 (Step 7 Review Revisions)
+**Tasks Completed**: W8-SHELL-01 corrected the optional DirectServer bearer and authentication-state seam. W8-SHELL-02 corrected qualified workflow detail fields, Instances and Logs routes, single-decoding order, and route regression matrix.
+**Tasks In Progress**: Independent rereview and workflow finalization.
+**Blockers**: None.
+**Verification**: Final-source static checks and focused regression assertions recorded in the plan-local evidence directory.

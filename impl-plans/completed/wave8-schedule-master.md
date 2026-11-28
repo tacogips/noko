@@ -1,7 +1,7 @@
 # Wave 8 Child Plan: Master Rust Execution Schedule (`impl-plans/SCHEDULE.md`)
 
 **Plan ID**: `wave8-schedule-master`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 2 (depends on Wave 1 plan-authoring plans)
 **Depends On**: `wave8-p8-plans-shell-watchdog`, `wave8-p8-plans-plugins-packaging`, `wave8-p9-p10-plans-oracle-cutover`
 **Design References**: `design-docs/specs/design-verification-cutover.md` (§1, §2.2, §2.5, §2.7, §7, §8), `design-docs/specs/design-gpui-desktop.md` (§7), `design-docs/specs/decisions.md` (D1–D21)
@@ -102,9 +102,9 @@ Expected evidence: all 37 local Rust plans exist on disk and are referenced in `
 ---
 
 ## Completion Criteria
-- [ ] `impl-plans/SCHEDULE.md` authored referencing all 46 Rust implementation plans, 52 Lean 4 modules, `GATE-0` (with `W8-REC-01` and `W8-REC-06`), `IMPL-00`..`IMPL-10`, and Mermaid critical-path DAG.
-- [ ] Verification commands pass with exit status `0` and file under 1,000 lines.
-- [ ] Progress Log updated.
+- [x] `impl-plans/SCHEDULE.md` authored referencing all 46 Rust implementation plans, 52 Lean 4 modules, `GATE-0` (with `W8-REC-01` and `W8-REC-06`), `IMPL-00`..`IMPL-10`, and Mermaid critical-path DAG.
+- [x] Verification commands pass with exit status `0` and file under 1,000 lines.
+- [x] Progress Log updated.
 
 ## Progress Log
 
@@ -112,3 +112,8 @@ Expected evidence: all 37 local Rust plans exist on disk and are referenced in `
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Waiting on Wave 1 plan-authoring deliverables.
 **Blockers**: None.
+
+### Session: 2026-11-28 (Implementation)
+**Tasks Completed**: Authored the master schedule, phase inventory, formal inventory, GATE-0 and dependency graph.
+**Verification**: Plan-declared static checks executed on the final schedule; logs are under `tmp/plan-wave8-gpui-schedule-cutover/wave8-schedule-master/`.
+**Blockers**: None for this plan. Sibling integration and formal review remain downstream.

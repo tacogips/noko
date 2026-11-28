@@ -1,7 +1,7 @@
 # Wave 8 Child Plan: Phase 9-10 Plans for Lean Oracle/Differential Tests & Cutover Verification
 
 **Plan ID**: `wave8-p9-p10-plans-oracle-cutover`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Depends On**: None
 **Design References**: `design-docs/specs/design-verification-cutover.md` (§1–§8), `design-docs/specs/design-lean-verification.md`, `design-docs/specs/decisions.md` (D12, D14, D15, D16, D17, D19, D20, D21)
@@ -110,10 +110,10 @@ Expected evidence: both plan files exist and are non-empty, each `< 1000` lines 
 ---
 
 ## Completion Criteria
-- [ ] `impl-plans/active/p9-lean-oracle-differential-tests.md` written covering JSONL oracle, `formal/Audit.lean` + `NokoSpec.AuditFixture`, `noko-formal-harness` (`proptest` + `storediff` + staleness), opt-in Aeneas 5-kernel boundary, zero-Swift interop fixtures, and test matrix.
-- [ ] `impl-plans/active/p10-cutover-verification.md` written covering `noko-audit`, independent `required_ids` / `required_defect_ids` derivation, all 5 negative regression tests, surface/D12/D16/D20/release gates, `px-docs` gate, cross-platform/security/live verification, and `TraceabilityCompleteness.lean` traceability.
-- [ ] Verification commands pass with exit status `0` and both files under 1,000 lines.
-- [ ] Progress Log updated.
+- [x] `impl-plans/active/p9-lean-oracle-differential-tests.md` written covering JSONL oracle, `formal/Audit.lean` + `NokoSpec.AuditFixture`, `noko-formal-harness` (`proptest` + `storediff` + staleness), opt-in Aeneas 5-kernel boundary, zero-Swift interop fixtures, and test matrix.
+- [x] `impl-plans/active/p10-cutover-verification.md` written covering `noko-audit`, independent `required_ids` / `required_defect_ids` derivation, all 5 negative regression tests, surface/D12/D16/D20/release gates, `px-docs` gate, cross-platform/security/live verification, and `TraceabilityCompleteness.lean` traceability.
+- [x] Verification commands pass with exit status `0` and both files under 1,000 lines.
+- [x] Progress Log updated.
 
 ## Progress Log
 
@@ -121,3 +121,8 @@ Expected evidence: both plan files exist and are non-empty, each `< 1000` lines 
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
 **Blockers**: None.
+
+### Session: 2026-11-28 (Implementation)
+**Tasks Completed**: Authored the Phase 9 oracle/differential plan and Phase 10 cutover audit plan; checked their scope, line limits and required terms.
+**Tasks In Progress**: Formal review and downstream integration.
+**Blockers**: None for this child plan. Phase 9/10 execution remains future work after GATE-0.

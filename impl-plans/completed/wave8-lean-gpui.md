@@ -1,7 +1,7 @@
 # Wave 8 Child Plan: Lean 4 Desktop Specification (`GpuiStateMachine.lean`)
 
 **Plan ID**: `wave8-lean-gpui`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Depends On**: None
 **Design References**: `design-docs/specs/design-gpui-desktop.md` (§3, §4.1, §4.3, §4.7, §4.8, §6.1, §6.2), `design-docs/specs/decisions.md` (D16, D17, D18, D19, D20, D21)
@@ -124,9 +124,9 @@ Expected evidence: exit status `0`, zero warnings/errors under `-DwarningAsError
 ---
 
 ## Completion Criteria
-- [ ] `formal/NokoSpec/Desktop/GpuiStateMachine.lean` authored with all 8 domain model sections and all 14 mandatory theorem families proved cleanly.
-- [ ] Standalone `lake env lean -DwarningAsError=true` and all forbidden-token scans pass with exit status `0`.
-- [ ] Progress Log updated.
+- [x] `formal/NokoSpec/Desktop/GpuiStateMachine.lean` authored with all 8 domain model sections and all 14 mandatory theorem families proved cleanly.
+- [x] Standalone `lake env lean -DwarningAsError=true` and all forbidden-token scans pass with exit status `0`.
+- [x] Progress Log updated.
 
 ## Progress Log
 
@@ -134,3 +134,14 @@ Expected evidence: exit status `0`, zero warnings/errors under `-DwarningAsError
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
 **Blockers**: None.
+
+### Session: 2026-11-28 (Implementation)
+**Tasks Completed**: Authored all eight GPUI domain models and the 14 required theorem families, including runner eligibility, cancellation/deadline arbitration precedence, geometry idempotence, and stale passkey poll guards.
+**Verification**: Standalone Lean warning-as-error compilation and both prohibited-token scans passed. A separate `#print axioms` audit checked all 25 theorem declarations against the three-axiom allowlist. Evidence is in `tmp/plan-wave8-gpui-schedule-cutover/wave8-lean-gpui/`.
+**Tasks In Progress**: Independent review and downstream Wave 2 module wiring remain pending.
+**Blockers**: None for this implementation.
+
+### Session: 2026-11-28 (Adversarial Review Revision)
+**Finding Addressed**: W8-GPUI-001. Launch profile resolution now replaces disallowed characters, trims edge punctuation, truncates to 64 ASCII characters, and re-trims after truncation. The universal validity and separator rejection theorems and nine concrete regressions are proved.
+**Verification**: Standalone warning-as-error Lean compilation, both prohibited-token scans, and the strict MetaM audit passed. Logs: `tmp/plan-wave8-gpui-schedule-cutover/wave8-lean-gpui/revision-{lean,terms,constructs,meta}-final.log`; the MetaM audit checked 551 declarations with zero violations.
+**Next Step**: Independent review of this revision and downstream Wave 2 wiring.

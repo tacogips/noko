@@ -1,7 +1,7 @@
 # Wave 8 Child Plan: Phase 8 Plan for GPUI Plugins Manager, Bots/Ask/Settings & Native Packaging
 
 **Plan ID**: `wave8-p8-plans-plugins-packaging`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Depends On**: None
 **Design References**: `design-docs/specs/design-gpui-desktop.md` (§4.4, §4.5, §4.7, §4.8, §5, §6–§8), `design-docs/specs/design-verification-cutover.md` (§2.2.2, §2.5, §2.6), `design-docs/specs/decisions.md` (D12, D14, D16, D17, D19, D20, D21)
@@ -84,13 +84,19 @@ Expected evidence: plan file exists and is non-empty, `< 1000` lines (target `< 
 ---
 
 ## Completion Criteria
-- [ ] `impl-plans/active/p8-gpui-plugins-agents-packaging.md` written covering D20 Plugins Manager, Bots/Ask/Models/Remotes/Settings, full DirectServer Passkey Device Exchange, macOS `Noko.app` + `noko-app` cask + Linux desktop packaging, test matrix, and Lean traceability.
-- [ ] Verification commands pass with exit status `0` and file under 1,000 lines.
-- [ ] Progress Log updated.
+- [x] `impl-plans/active/p8-gpui-plugins-agents-packaging.md` written covering D20 Plugins Manager, Bots/Ask/Models/Remotes/Settings, full DirectServer Passkey Device Exchange, macOS `Noko.app` + `noko-app` cask + Linux desktop packaging, test matrix, and Lean traceability.
+- [x] Verification commands pass with exit status `0` and file under 1,000 lines.
+- [x] Progress Log updated.
 
 ## Progress Log
 
 ### Session: 2026-11-28 (Plan Created)
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
+**Blockers**: None.
+
+### Session: 2026-11-28 (Implementation)
+**Tasks Completed**: Authored the P1–P6 Phase 8 plan against the accepted desktop design, including protocol lifecycle, packaging, test matrix and Lean traceability.
+**Tasks In Progress**: Downstream review.
+**Verification**: Size and contract checks passed (exit 0); complete logs are in `tmp/plan-wave8-gpui-schedule-cutover/wave8-p8-plans-plugins-packaging/`.
 **Blockers**: None.

@@ -1,7 +1,7 @@
 # Wave 8 Child Plan: Lean 4 Desktop & Audit Hub Wiring and Serial Build Gate
 
 **Plan ID**: `wave8-lean-wiring`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 2 (serial, depends on `wave8-lean-gpui` and `wave8-lean-audit`)
 **Depends On**: `wave8-lean-gpui`, `wave8-lean-audit`
 **Design References**: `design-docs/specs/design-gpui-desktop.md` (§6), `design-docs/specs/design-verification-cutover.md` (§1, §2.7, §4.1, §6, §7 `GATE-0`, §8 `W8-REC-06`), `design-docs/specs/decisions.md` (D17, D21)
@@ -115,9 +115,9 @@ Expected evidence:
 ---
 
 ## Completion Criteria
-- [ ] `formal/NokoSpec/Desktop.lean` and `formal/NokoSpec/Audit.lean` created and `formal/NokoSpec.lean` updated preserving all 12 existing imports.
-- [ ] Serial `lake build` (`-DwarningAsError=true`), fail-fast Check C scans, and strict Wave 8 Check A/B audit pass with exit status `0`.
-- [ ] Progress Log updated.
+- [x] `formal/NokoSpec/Desktop.lean` and `formal/NokoSpec/Audit.lean` created and `formal/NokoSpec.lean` updated preserving all 12 existing imports.
+- [x] Serial `lake build` (`-DwarningAsError=true`), fail-fast Check C scans, and strict Wave 8 Check A/B audit pass with exit status `0`.
+- [x] Progress Log updated.
 
 ## Progress Log
 
@@ -125,3 +125,8 @@ Expected evidence:
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Waiting on `wave8-lean-gpui` and `wave8-lean-audit`.
 **Blockers**: None.
+
+### Session: 2026-11-28 (Implementation)
+**Tasks Completed**: Wired both hubs, preserved the 12 existing imports, and passed the serial build, Check C, and Wave 8 strict audit (900 declarations, zero violations). Full-tree audit reproduced only the three documented W8-REC-06 violations. Evidence: `tmp/plan-wave8-gpui-schedule-cutover/wave8-lean-wiring/`.
+**Tasks In Progress**: Downstream review.
+**Blockers**: None for this plan; W8-REC-06 remains a GATE-0 prerequisite.

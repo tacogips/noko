@@ -1,7 +1,7 @@
 # Wave 8 Child Plan: Lean 4 Audit Specification (`TraceabilityCompleteness.lean`)
 
 **Plan ID**: `wave8-lean-audit`
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (parallel, no dependencies)
 **Depends On**: None
 **Design References**: `design-docs/specs/design-verification-cutover.md` (§5.1, §6.1, §6.2), `design-docs/specs/decisions.md` (D17, D21)
@@ -105,13 +105,18 @@ Expected evidence: exit status `0`, zero warnings/errors under `-DwarningAsError
 ---
 
 ## Completion Criteria
-- [ ] `formal/NokoSpec/Audit/TraceabilityCompleteness.lean` authored with all domain types, decision predicates, and all 12 mandatory theorems proved cleanly.
-- [ ] Standalone `lake env lean -DwarningAsError=true` and all forbidden-token scans pass with exit status `0`.
-- [ ] Progress Log updated.
+- [x] `formal/NokoSpec/Audit/TraceabilityCompleteness.lean` authored with all domain types, decision predicates, and all 12 mandatory theorems proved cleanly.
+- [x] Standalone `lake env lean -DwarningAsError=true` and all forbidden-token scans pass with exit status `0`.
+- [x] Progress Log updated.
 
 ## Progress Log
 
 ### Session: 2026-11-28 (Plan Created)
 **Tasks Completed**: Plan authored in Step 4.
 **Tasks In Progress**: Ready for Wave 1 fanout execution.
+**Blockers**: None.
+
+### Session: 2026-11-28 (Implementation)
+**Tasks Completed**: Implemented the domain model, decision predicates, and twelve theorem contracts. Standalone warning-as-error compilation and both prohibited-token scans passed. The twelve theorem axiom reports contain only the permitted three axioms.
+**Tasks In Progress**: Formal review and serial Wave 2 wiring are downstream.
 **Blockers**: None.
