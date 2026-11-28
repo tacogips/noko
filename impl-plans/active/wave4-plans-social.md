@@ -98,10 +98,10 @@ Must cover **100% of Meta Marketing and TikTok Business** from design §1, §2.3
 
 ## Completion Criteria
 
-- [ ] `impl-plans/active/p3-plugin-x-instagram.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 module groups, <= 10 tasks), covers 100% of design §2.1-§2.2 + `W4-D21-01`..`03` + `SocialTierPolicy.lean` traceability, and contains zero Rust function bodies.
-- [ ] `impl-plans/active/p3-plugin-meta-tiktok.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 module groups, <= 10 tasks), covers 100% of design §2.3-§2.4 + `W4-D21-04`..`05` + `SocialTierPolicy.lean` traceability, and contains zero Rust function bodies.
-- [ ] Both plans pass D12/D20 hygiene, zero external Q&A references, zero emojis, zero private emails.
-- [ ] Only declared `writePaths` were created/modified; Progress Log below is updated.
+- [x] `impl-plans/active/p3-plugin-x-instagram.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 module groups, <= 10 tasks), covers 100% of design §2.1-§2.2 + `W4-D21-01`..`03` + `SocialTierPolicy.lean` traceability, and contains zero Rust function bodies.
+- [x] `impl-plans/active/p3-plugin-meta-tiktok.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 module groups, <= 10 tasks), covers 100% of design §2.3-§2.4 + `W4-D21-04`..`05` + `SocialTierPolicy.lean` traceability, and contains zero Rust function bodies.
+- [x] Both plans pass D12/D20 hygiene, zero external Q&A references, zero emojis, zero private emails.
+- [x] Only declared `writePaths` were created/modified; Progress Log below is updated.
 
 ## Verification Commands & Required Evidence
 
@@ -119,3 +119,7 @@ Expected evidence: both line counts <= 1,000; Q&A/private-email scan exits 0 (ze
 ### Session: 2026-11-28 (Step 4 Plan Authoring)
 **Tasks Completed**: Child plan specification authored.
 **Notes**: Ready for Wave 1 parallel execution.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+**Tasks Completed**: TASK-001 and TASK-002 authored as gated Phase 3 plans.
+**Notes**: Scoped line-count, hygiene and required anchor checks passed; formal review and downstream Rust implementation remain pending.

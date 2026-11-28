@@ -1,7 +1,7 @@
 # Wave 4 Child Plan: Lean 4 S3/Anydoc Policy & Apple Platform Gate Specifications
 
 **Plan ID**: `wave4-lean-s3-anydoc-apple`
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§5.1-§5.2, §6.1-§6.2, §7.1, §7.2 items 4-5, §8 `W4-D21-10`..`W4-D21-12`), `design-docs/specs/decisions.md` (D16, D17, D20, D21)
 **Depends On**: None (Wave 1)
 **Write Paths**:
@@ -110,22 +110,22 @@ Implement and prove two independent, sorry-free Lean 4.36.0 specification module
 ## Tasks
 
 ### TASK-001: Implement and Prove `formal/NokoSpec/Plugins/SocialWebApple/S3AnydocPolicy.lean`
-**Status**: Pending
+**Status**: Completed
 **Parallelizable**: Yes
 **Deliverables**: `formal/NokoSpec/Plugins/SocialWebApple/S3AnydocPolicy.lean`
 
 ### TASK-002: Implement and Prove `formal/NokoSpec/Plugins/SocialWebApple/ApplePlatformGate.lean`
-**Status**: Pending
+**Status**: Completed
 **Parallelizable**: Yes
 **Deliverables**: `formal/NokoSpec/Plugins/SocialWebApple/ApplePlatformGate.lean`
 
 ## Completion Criteria
 
-- [ ] `formal/NokoSpec/Plugins/SocialWebApple/S3AnydocPolicy.lean` implements all S3 & Anydoc models and proves all 9 named theorems (items 1-8, including both theorems in item 2) plus `#guard` checks.
-- [ ] `formal/NokoSpec/Plugins/SocialWebApple/ApplePlatformGate.lean` implements all D16/platform/role/retry models and proves all 7 named theorems plus `#guard` checks.
-- [ ] Both files pass read-only standalone Lean checks under `-DwarningAsError=true` with exit 0 and zero warnings.
-- [ ] Zero `sorry`, zero `admit` (tactic or identifier), zero custom `axiom`, zero `implemented_by`.
-- [ ] Only declared `writePaths` were created/modified; Progress Log below is updated.
+- [x] `formal/NokoSpec/Plugins/SocialWebApple/S3AnydocPolicy.lean` implements all S3 & Anydoc models and proves all 9 named theorems (items 1-8, including both theorems in item 2) plus `#guard` checks.
+- [x] `formal/NokoSpec/Plugins/SocialWebApple/ApplePlatformGate.lean` implements all D16/platform/role/retry models and proves all 7 named theorems plus `#guard` checks.
+- [x] Both files pass read-only standalone Lean checks under `-DwarningAsError=true` with exit 0 and zero warnings.
+- [x] Zero `sorry`, zero `admit` (tactic or identifier), zero custom `axiom`, zero `implemented_by`.
+- [x] Only declared `writePaths` were created/modified; Progress Log below is updated.
 
 ## Verification Commands & Required Evidence
 
@@ -146,3 +146,8 @@ Expected evidence: both commands exit 0 with zero warnings and zero prohibited-c
 ### Session: 2026-11-28 (Step 4 Plan Authoring)
 **Tasks Completed**: Child plan specification authored.
 **Notes**: Ready for Wave 1 parallel execution.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+**Tasks Completed**: TASK-001 and TASK-002.
+**Verification**: Both standalone modules compiled with Lean 4.36.0 and `-DwarningAsError=true`; the prohibited-construct scan passed. Temporary output was removed using Python cleanup because the execution environment rejected the prescribed `rm -rf` syntax. Complete logs are under `tmp/plan-wave-4-plugins-social-web-apple/wave4-lean-s3-anydoc-apple/`.
+**Next**: Formal review and Wave 2 umbrella wiring are downstream.

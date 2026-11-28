@@ -1,7 +1,7 @@
 # Wave 4 Child Plan: Lean 4 Webhooky Security, Framing, Replay, and Stream Lifecycle Specification
 
 **Plan ID**: `wave4-lean-webhooky`
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§4.2, §7.1, §7.2 item 3, §8 `W4-D21-09`), `design-docs/specs/decisions.md` (D17, D20, D21)
 **Depends On**: None (Wave 1)
 **Write Paths**:
@@ -105,16 +105,16 @@ Implement and prove `formal/NokoSpec/Plugins/SocialWebApple/WebhookySecurity.lea
 ## Tasks
 
 ### TASK-001: Implement and Prove `formal/NokoSpec/Plugins/SocialWebApple/WebhookySecurity.lean`
-**Status**: Pending
+**Status**: Completed
 **Parallelizable**: Yes
 **Deliverables**: `formal/NokoSpec/Plugins/SocialWebApple/WebhookySecurity.lean`
 
 ## Completion Criteria
 
-- [ ] `formal/NokoSpec/Plugins/SocialWebApple/WebhookySecurity.lean` implements all models and proves all 10 named theorems (items 1-8, including `verify_failure_preserves_replay_store` and both theorems in item 7) plus `#guard` checks.
-- [ ] Read-only standalone Lean check under `-DwarningAsError=true` exits 0 with zero warnings.
-- [ ] Zero `sorry`, zero `admit` (tactic or identifier), zero custom `axiom`, zero `implemented_by`.
-- [ ] Only declared `writePaths` were created/modified; Progress Log below is updated.
+- [x] `formal/NokoSpec/Plugins/SocialWebApple/WebhookySecurity.lean` implements all models and proves all 10 named theorems (items 1-8, including `verify_failure_preserves_replay_store` and both theorems in item 7) plus `#guard` checks.
+- [x] Read-only standalone Lean check under `-DwarningAsError=true` exits 0 with zero warnings.
+- [x] Zero `sorry`, zero `admit` (tactic or identifier), zero custom `axiom`, zero `implemented_by`.
+- [x] Only declared `writePaths` were created/modified; Progress Log below is updated.
 
 ## Verification Commands & Required Evidence
 
@@ -132,3 +132,7 @@ Expected evidence: both commands exit 0 with zero warnings and zero prohibited-c
 ### Session: 2026-11-28 (Step 4 Plan Authoring)
 **Tasks Completed**: Child plan specification authored.
 **Notes**: Ready for Wave 1 parallel execution.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+**Tasks Completed**: Core framing, verification, replay, relay and stream models; verification-order, store-preservation, pruning, relay, lifecycle and backoff proofs; executable checks.
+**Notes**: All ten named theorems and executable checks are implemented. The standalone warning-as-error check and prohibited-construct scan pass. Formal review and downstream umbrella wiring remain with later workflow steps.

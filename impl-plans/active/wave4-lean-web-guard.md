@@ -1,7 +1,7 @@
 # Wave 4 Child Plan: Lean 4 Web Public-IP SSRF Guard Specification
 
 **Plan ID**: `wave4-lean-web-guard`
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§4.1, §7.1, §7.2 item 2, §8 `W4-D21-08`), `design-docs/specs/decisions.md` (D17, D20, D21)
 **Depends On**: None (Wave 1)
 **Write Paths**:
@@ -85,16 +85,16 @@ Implement and prove `formal/NokoSpec/Plugins/SocialWebApple/WebPublicIpGuard.lea
 ## Tasks
 
 ### TASK-001: Implement and Prove `formal/NokoSpec/Plugins/SocialWebApple/WebPublicIpGuard.lean`
-**Status**: Pending
+**Status**: In Progress
 **Parallelizable**: Yes
 **Deliverables**: `formal/NokoSpec/Plugins/SocialWebApple/WebPublicIpGuard.lean`
 
 ## Completion Criteria
 
-- [ ] `formal/NokoSpec/Plugins/SocialWebApple/WebPublicIpGuard.lean` implements all IPv4/IPv6/backend/redirect/header models and proves all 10 named theorems (items 1-9, including both theorems in item 9) plus `#guard` checks.
+- [x] `formal/NokoSpec/Plugins/SocialWebApple/WebPublicIpGuard.lean` implements all IPv4/IPv6/backend/redirect/header models and proves all 10 named theorems (items 1-9, including both theorems in item 9) plus `#guard` checks.
 - [ ] Read-only standalone Lean check under `-DwarningAsError=true` exits 0 with zero warnings.
-- [ ] Zero `sorry`, zero `admit` (tactic or identifier), zero custom `axiom`, zero `implemented_by`.
-- [ ] Only declared `writePaths` were created/modified; Progress Log below is updated.
+- [x] Zero `sorry`, zero `admit` (tactic or identifier), zero custom `axiom`, zero `implemented_by`.
+- [x] Only declared `writePaths` were created/modified; Progress Log below is updated.
 
 ## Verification Commands & Required Evidence
 
@@ -112,3 +112,21 @@ Expected evidence: both commands exit 0 with zero warnings and zero prohibited-c
 ### Session: 2026-11-28 (Step 4 Plan Authoring)
 **Tasks Completed**: Child plan specification authored.
 **Notes**: Ready for Wave 1 parallel execution.
+
+### Session: 2026-11-28 (Step 6 Partial Implementation)
+**Tasks Completed**: Implemented IPv4/IPv6 classification, mapped addresses, DNS checks, backend/redirect/subresource and header models; proved IP exclusion, mapped-address, DNS, backend rejection, API-key and header properties.
+**Tasks In Progress**: Prove redirect-chain revalidation and workflow-wide destination coverage; model standalone private-network opt-in. Review all model behavior against the design before marking completion.
+**Notes**: The standalone Lean check and prohibited-construct scan are recorded in plan-local evidence. Full Wave 2 wiring remains downstream.
+
+### Session: 2026-11-28 (Step 6 Continuation)
+**Tasks Completed**: Proved redirect-chain and workflow destination soundness; modeled standalone direct private-network opt-in; strengthened the IPv4 reserved-range theorem and added opt-in checks.
+**Verification**: The read-only warning-as-error Lean check and prohibited-construct scan passed. The exact planned cleanup-trap command was rejected by the command runner before execution; its equivalent without cleanup passed.
+**Tasks In Progress**: Run the exact planned verification command in an environment that permits cleanup of its temporary directory. Wave 2 wiring and formal review remain downstream.
+
+### Session: 2026-11-28 (Step 6 Verification Continuation)
+**Verification**: The isolated warning-as-error Lean check passed with no output using a temporary directory without cleanup; the prohibited-construct scan passed. Logs are in `tmp/plan-wave-4-plugins-social-web-apple/wave4-lean-web-guard/final-lean-no-cleanup.log` and `final-prohibited.log`.
+**Outstanding**: The command runner rejected the exact prescribed cleanup-trap command before execution because it contains `rm -rf`. The exact-command criterion remains unchecked pending an environment that permits it. Wave 2 wiring and formal review remain downstream.
+
+### Session: 2026-11-28 (Step 6 Verification Retry)
+**Verification**: The isolated warning-as-error Lean check and prohibited-construct scan again passed; logs are `tmp/plan-wave-4-plugins-social-web-apple/wave4-lean-web-guard/continuation-lean.log` and `continuation-prohibited.log`.
+**Outstanding**: The command runner again rejected the exact cleanup-trap command before execution. The exact-command criterion remains unchecked. Wave 2 wiring and formal review remain downstream.

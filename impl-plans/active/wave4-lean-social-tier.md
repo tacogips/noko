@@ -1,7 +1,7 @@
 # Wave 4 Child Plan: Lean 4 Social & Messaging Tier, Spend, Journal, and Retry Policy
 
 **Plan ID**: `wave4-lean-social-tier`
-**Status**: Ready
+**Status**: In Progress
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1.2, §2.1-§2.4, §3.1-§3.2, §7.1, §7.2 item 1, §8 `W4-D21-01`..`W4-D21-07`), `design-docs/specs/decisions.md` (D17, D20, D21)
 **Depends On**: None (Wave 1)
 **Write Paths**:
@@ -78,16 +78,16 @@ Implement and prove `formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lea
 ## Tasks
 
 ### TASK-001: Implement and Prove `formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean`
-**Status**: Pending
+**Status**: Completed
 **Parallelizable**: Yes
 **Deliverables**: `formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean`
 
 ## Completion Criteria
 
-- [ ] `formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean` implements all models and proves all 11 named theorems (items 1-10, including both theorems in item 5) plus `#guard` checks.
-- [ ] Read-only standalone Lean check under `-DwarningAsError=true` exits 0 with zero warnings.
-- [ ] Zero `sorry`, zero `admit` (tactic or identifier), zero custom `axiom`, zero `implemented_by`.
-- [ ] Only declared `writePaths` were created/modified; Progress Log below is updated.
+- [x] `formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean` implements all models and proves all 11 named theorems (items 1-10, including both theorems in item 5) plus `#guard` checks.
+- [x] Read-only standalone Lean check under `-DwarningAsError=true` exits 0 with zero warnings.
+- [x] Zero `sorry`, zero `admit` (tactic or identifier), zero custom `axiom`, zero `implemented_by`.
+- [x] Only declared `writePaths` were created/modified; Progress Log below is updated.
 
 ## Verification Commands & Required Evidence
 
@@ -107,3 +107,8 @@ Expected evidence: both commands exit 0 with zero warnings and zero prohibited-c
 ### Session: 2026-11-28 (Step 4 Plan Authoring)
 **Tasks Completed**: Child plan specification authored.
 **Notes**: Ready for Wave 1 parallel execution.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+**Tasks Completed**: TASK-001 implemented the social tier graph, Meta policy and journal, retry and confirmation models, proofs and executable guards.
+**Verification**: Isolated temporary LEAN_PATH compilation with `-DwarningAsError=true` and prohibited-construct scan both exited 0. The shell rejected the specified cleanup trap; the equivalent check used a temporary directory outside the repository without the trap. Logs are under `tmp/plan-wave-4-plugins-social-web-apple/wave4-lean-social-tier/`.
+**Notes**: Formal review and Wave 2 wiring remain downstream.

@@ -7,3 +7,4 @@ import NokoSpec.Common.TomlSubset
 import NokoSpec.Foundation
 import NokoSpec.Protocol
 import NokoSpec.Agents
+import NokoSpec.Plugins.SocialWebApple

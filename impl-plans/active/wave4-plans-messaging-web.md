@@ -88,21 +88,21 @@ Must cover **100% of Web and Webhooky** from design §1, §4.1, §4.2, §7.2(2)-
 ## Tasks
 
 ### TASK-001: Author `impl-plans/active/p3-plugin-resend-thread.md`
-**Status**: Pending
+**Status**: Completed
 **Parallelizable**: Yes
 **Deliverables**: `impl-plans/active/p3-plugin-resend-thread.md`
 
 ### TASK-002: Author `impl-plans/active/p3-plugin-web-webhooky.md`
-**Status**: Pending
+**Status**: Completed
 **Parallelizable**: Yes
 **Deliverables**: `impl-plans/active/p3-plugin-web-webhooky.md`
 
 ## Completion Criteria
 
-- [ ] `impl-plans/active/p3-plugin-resend-thread.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 module groups, <= 10 tasks), covers 100% of design §3.1-§3.2 + `W4-D21-06`..`07` + `SocialTierPolicy.lean` traceability, and contains zero Rust function bodies.
-- [ ] `impl-plans/active/p3-plugin-web-webhooky.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 module groups, <= 10 tasks), covers 100% of design §4.1-§4.2 + `W4-D21-08`..`09` + `WebPublicIpGuard.lean`/`WebhookySecurity.lean` traceability, and contains zero Rust function bodies.
-- [ ] Both plans pass D12/D20 hygiene, zero external Q&A references, zero emojis, zero private emails.
-- [ ] Only declared `writePaths` were created/modified; Progress Log below is updated.
+- [x] `impl-plans/active/p3-plugin-resend-thread.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 module groups, <= 10 tasks), covers 100% of design §3.1-§3.2 + `W4-D21-06`..`07` + `SocialTierPolicy.lean` traceability, and contains zero Rust function bodies.
+- [x] `impl-plans/active/p3-plugin-web-webhooky.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 module groups, <= 10 tasks), covers 100% of design §4.1-§4.2 + `W4-D21-08`..`09` + `WebPublicIpGuard.lean`/`WebhookySecurity.lean` traceability, and contains zero Rust function bodies.
+- [x] Both plans pass D12/D20 hygiene, zero external Q&A references, zero emojis, zero private emails.
+- [x] Only declared `writePaths` were created/modified; Progress Log below is updated.
 
 ## Verification Commands & Required Evidence
 
@@ -120,3 +120,8 @@ Expected evidence: both line counts <= 1,000; Q&A/private-email scan exits 0 (ze
 ### Session: 2026-11-28 (Step 4 Plan Authoring)
 **Tasks Completed**: Child plan specification authored.
 **Notes**: Ready for Wave 1 parallel execution; refined line 69 (`W4-PLAN-02`) to name `SsrfPolicyError::UnguardableDelegatedBackend` explicitly for workflow hosted-scraper rejection.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+**Tasks Completed**: TASK-001 and TASK-002; both Phase 3 plans authored.
+**Verification**: Four prescribed size, hygiene and anchor checks passed; logs are retained in plan-local evidence.
+**Notes**: Formal review and workflow finalization remain downstream. Phase 3 Rust execution remains gated by D17/D21.

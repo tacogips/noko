@@ -1,7 +1,7 @@
 # Wave 4 Child Plan: Phase 3 Storage, Document Official Plugins (S3, Anydoc) & Standalone macOS Apple CLI
 
 **Plan ID**: `wave4-plans-storage-apple`
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1, §5.1-§5.2, §6.1-§6.2, §7.2 items 4-5, §8 `W4-D21-10`..`W4-D21-12`, §9.2), `design-docs/specs/decisions.md` (D1-D21)
 **Depends On**: None (Wave 1)
 **Write Paths**:
@@ -89,21 +89,21 @@ Must cover **100% of standalone macOS Apple CLI** from design §1, §6.1, §6.2,
 ## Tasks
 
 ### TASK-001: Author `impl-plans/active/p3-plugin-s3-anydoc.md`
-**Status**: Pending
+**Status**: Completed
 **Parallelizable**: Yes
 **Deliverables**: `impl-plans/active/p3-plugin-s3-anydoc.md`
 
 ### TASK-002: Author `impl-plans/active/p3-apple-macos.md`
-**Status**: Pending
+**Status**: Completed
 **Parallelizable**: Yes
 **Deliverables**: `impl-plans/active/p3-apple-macos.md`
 
 ## Completion Criteria
 
-- [ ] `impl-plans/active/p3-plugin-s3-anydoc.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 module groups, <= 10 tasks), covers 100% of design §5.1-§5.2 + `W4-D21-10`..`11` + `S3AnydocPolicy.lean` traceability, and contains zero Rust function bodies.
-- [ ] `impl-plans/active/p3-apple-macos.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 module groups, <= 10 tasks), covers 100% of design §6.1-§6.2 + `W4-D21-12` + `ApplePlatformGate.lean` traceability, and contains zero Rust function bodies.
-- [ ] Both plans pass D12/D16/D20 hygiene, zero external Q&A references, zero emojis, zero private emails.
-- [ ] Only declared `writePaths` were created/modified; Progress Log below is updated.
+- [x] `impl-plans/active/p3-plugin-s3-anydoc.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 module groups, <= 10 tasks), covers 100% of design §5.1-§5.2 + `W4-D21-10`..`11` + `S3AnydocPolicy.lean` traceability, and contains zero Rust function bodies.
+- [x] `impl-plans/active/p3-apple-macos.md` exists, follows `impl-plans/templates/plan-template.md`, stays <= 1,000 lines (<= 8 module groups, <= 10 tasks), covers 100% of design §6.1-§6.2 + `W4-D21-12` + `ApplePlatformGate.lean` traceability, and contains zero Rust function bodies.
+- [x] Both plans pass D12/D16/D20 hygiene, zero external Q&A references, zero emojis, zero private emails.
+- [x] Only declared `writePaths` were created/modified; Progress Log below is updated.
 
 ## Verification Commands & Required Evidence
 
@@ -121,3 +121,10 @@ Expected evidence: both line counts <= 1,000; negative grep exits 0 (zero matche
 ### Session: 2026-11-28 (Step 4 Plan Authoring)
 **Tasks Completed**: Child plan specification authored.
 **Notes**: Ready for Wave 1 parallel execution.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+**Tasks Completed**: TASK-001 and TASK-002 plan authoring.
+**Notes**: Authored both Phase 3 plans against the accepted design and mapped their Lean contracts. The four assigned content gates passed; formal review and integration remain downstream.
+
+### Session: 2026-11-28 (Step 7 Revision)
+**Tasks Completed**: Corrected the Phase 3 architecture test command in both plans to invoke nextest for W4-SA-01 and W4-SA-02.
