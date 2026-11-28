@@ -1,0 +1,202 @@
+{
+  "taskId": "impl-01b-p1-sdk-oauth-googleauth",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "impl/p1-acp-kit-oauth",
+  "baseBranch": "impl/p1-acp-kit-oauth",
+  "remote": "origin",
+  "originalHead": "b481f5cdc09123c9839854761432fa590a21e4d9",
+  "designDocPaths": [
+    "design-docs/specs/architecture.md",
+    "design-docs/specs/dependencies.md",
+    "design-docs/specs/design-aiagents-acp.md",
+    "design-docs/specs/decisions.md"
+  ],
+  "evidenceRoot": "tmp/impl-01b-p1-sdk-oauth-googleauth",
+  "acceptedDependencies": [
+    {
+      "planId": "p1-01-workspace-sdk-scaffold",
+      "planPath": "impl-plans/active/p1-01-workspace-sdk-scaffold.md",
+      "commit": "b481f5cdc09123c9839854761432fa590a21e4d9",
+      "provides": "Root Cargo.toml SDK workspace wiring, offline-frozen Cargo.lock, and crates/sdk/{noko-acp,noko-tool-kit,noko-oauth,noko-google-auth} manifests and compiling lib stubs."
+    },
+    {
+      "planId": "p1-02-noko-acp",
+      "planPath": "impl-plans/active/p1-02-noko-acp.md",
+      "commit": "b481f5cdc09123c9839854761432fa590a21e4d9",
+      "provides": "Implemented and verified crates/sdk/noko-acp passing clippy and nextest."
+    },
+    {
+      "planId": "p1-03-noko-tool-kit",
+      "planPath": "impl-plans/active/p1-03-noko-tool-kit.md",
+      "commit": "b481f5cdc09123c9839854761432fa590a21e4d9",
+      "provides": "Implemented and verified crates/sdk/noko-tool-kit providing EnvMap, ProgressWriter, Runner, and RunResult."
+    }
+  ],
+  "reviewContext": {
+    "issueReference": "IMPL-01B",
+    "userProblem": "Complete Phase 1 SDK OAuth and GoogleAuth implementation on top of already-landed noko-acp and noko-tool-kit (79/79 tests passing at HEAD b481f5c) by adding owner-approved Unix extended-ACL helpers (Option A has_extended_acl and Option 3A staging_parent_acl_safe) to crates/foundation/noko-fsafe and implementing crates/sdk/noko-oauth and crates/sdk/noko-google-auth with full unit, integration, security-regression, and proptest suites aligned with design-docs/specs/design-aiagents-acp.md, decisions.md (D1-D21), and formal/NokoSpec/{Common/{GoogleTokenSource,WriteRetry},Plugins/Google/GoogleOAuthScope}.lean.",
+    "requiredOutcomes": [
+      "noko_fsafe::has_extended_acl (Option A) and noko_fsafe::staging_parent_acl_safe (Option 3A) are implemented in crates/foundation/noko-fsafe under #[cfg(unix)] with zero Cargo.toml/Cargo.lock changes and fail-closed Linux EOPNOTSUPP propagation.",
+      "crates/sdk/noko-oauth and crates/sdk/noko-google-auth are fully implemented per impl-plans/active/p1-04-noko-oauth.md, impl-plans/active/p1-05-noko-google-auth.md, and umbrella impl-plans/active/p1-oauth-googleauth.md.",
+      "CARGO_TERM_QUIET=true cargo fmt -- --check, CARGO_TERM_QUIET=true cargo clippy --workspace --all-targets -- -D warnings, and CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --workspace --locked all pass with exit code 0.",
+      "noko-archtest boundaries pass and no Rust source file exceeds 999 lines (strictly < 1000 lines)."
+    ],
+    "nonGoals": [
+      "Rewriting or modifying crates/sdk/noko-acp or crates/sdk/noko-tool-kit (already implemented and passing 79/79 tests at HEAD b481f5c).",
+      "Modifying root Cargo.toml, Cargo.lock, any crate Cargo.toml, crates/foundation/noko-fsafe/src/sys_other.rs, crates/foundation/noko-flock/*, AGENTS.md, CLAUDE.md, mise.toml, or formal/NokoSpec/.",
+      "Creating external Q&A files under design-docs/qa/*.",
+      "Implementing Google Slides (slides), downstream plugin binaries, Phase 0 Part B noko-procrun, or later-phase crates.",
+      "Pushing branches, switching branches, or merging into another branch."
+    ],
+    "constraints": [
+      "OWNER AUTHORIZATION: Rust production implementation is authorized; Option A (has_extended_acl) AND Option 3A (staging_parent_acl_safe) in design-docs/specs/design-aiagents-acp.md section 8 items 6-7 are BOTH explicitly APPROVED.",
+      "ARTIFACT ROOTS: Every dispatched child implementation item declares artifactRoots: [\"target\", \".mise/cache\"] matching writePaths entries.",
+      "Keep each child implementation task small and focused (1 crate per child) with strictly disjoint Wave 1 source writePaths and offline --locked verification.",
+      "Follow AGENTS.md and design-docs/specs/decisions.md (D1-D21): Rust edition 2024, CARGO_TERM_QUIET=true, no Rust file >= 1000 lines, unsafe_code = \"forbid\" in noko-oauth and noko-google-auth (noko-fsafe retains audited item-scoped #[allow(unsafe_code)] with // SAFETY: only on macOS fgetattrlist), zero \"gateway\" in user-facing text (D12), EnvMap isolation (zero std::env::var* in library crates).",
+      "Write everything in English without emojis. Commits carry no tool attribution, no Co-Authored-By line, and no private email address."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "Two-wave acyclic DAG: Wave 1 parallel (p1-04a-noko-fsafe-acl, p1-04-noko-oauth) -> Wave 2 (p1-05-noko-google-auth)",
+        "rationale": "noko-fsafe ACL helpers and noko-oauth have strictly disjoint source ownership and zero Cargo.toml/Cargo.lock edits, enabling parallel Wave 1 execution before Wave 2 noko-google-auth consumes both."
+      },
+      {
+        "decision": "Split Unix ACL helpers in noko-fsafe: strictly truthful has_extended_acl (Option A) and narrow staging_parent_acl_safe (Option 3A) with fail-closed Linux EOPNOTSUPP propagation (IMPL01B-DESIGN-LINUX-ACL-UNVERIFIABLE)",
+        "rationale": "Allows stock macOS $HOME carrying only non-inheritable '0: group:everyone deny delete' as an immediate staging parent during missing-directory creation while refusing any extended ACL (including deny-delete) on final credential directories, credential files, and refresh locks, and failing closed on unverifiable ACL queries such as Linux EOPNOTSUPP (NFSv4) without duplicate NOTSUP/OPNOTSUPP match arms."
+      },
+      {
+        "decision": "Full-class 3xx rejection before body handling and post-header stalled-body cancellation in HttpxOAuthTransport and HttpxAuthTransport",
+        "rationale": "noko_httpx::HttpxClient returns Ok(response) on 3xx under RedirectPolicy::RefuseRedirects and noko_httpx::read_body does not accept a CancellationToken; checking resp.status().is_redirection() (300..=399) before read_body and racing read_body against cancel.cancelled() guarantees zero redirect following and prompt body-phase cancellation."
+      },
+      {
+        "decision": "TokioProcessSpawner in noko-oauth uses frozen tokio::process::Command alone (zero rustix dependency) with 500ms launch grace and kill_on_drop(false)",
+        "rationale": "Avoids modifying frozen Cargo.toml/Cargo.lock while killing the launcher child if cancelled during the 500ms grace window and cleanly detaching on exit 0 or elapsed grace."
+      },
+      {
+        "decision": "Descriptor-pinned single-FD FsafePrivateStorage with staged umask 0477-safe directory creation, nlink == 1 Btrfs acceptance, and descriptor-pinned <token_leaf>.lock via LockFile::from_file",
+        "rationale": "Eliminates path-reopen TOCTOU, handles inherited umask 0477 without mutating process-wide umask, avoids rejecting Linux Btrfs directories with st_nlink == 1, and converges concurrent refresh contenders onto one persistent 0600 lock inode via renameat_with(RenameFlags::NOREPLACE)."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Linux-specific fgetxattr_query and O_PATH + /proc/self/fd chmod execution paths are verified via cross-platform pure-Rust unit tests on macOS and require a Linux runner for live syscall execution.",
+      "Umbrella plan impl-plans/active/p1-oauth-googleauth.md coordinates design traceability while delegating execution to the three single-crate child plans p1-04a-noko-fsafe-acl, p1-04-noko-oauth, and p1-05-noko-google-auth.",
+      "No Cargo.toml or Cargo.lock modifications are performed; all crates build strictly offline against pinned locked dependencies (rustix 1.1.6, libc 0.2.191, rand_core 0.9.5)."
+    ],
+    "supportedEdgeCases": [
+      "noko-fsafe: stock macOS $HOME deny-delete-only ACE accepted by staging_parent_acl_safe and reported true by has_extended_acl; allow/inheritable/other-right/truncated/malformed kauth_filesec payloads fail closed; Linux EOPNOTSUPP propagates as Err(FsafeError::Io { op: \"fgetxattr\", .. }) through both helpers; non-filesystem FD returns Err(FsafeError::Io { op: \"fgetattrlist\", .. }).",
+      "noko-oauth: TryRngCore entropy error propagation, RFC 7636 Appendix B S256 vector, SecretString [REDACTED] Debug/Display, strict RFC 3986 percent-encoding and literal '+' preservation, loopback-only IPv4/::1 listener rejecting hostnames/zone IDs, full-class 3xx (300/302/304) RedirectRefused, post-header stalled-body cancellation, redaction-before-truncation across truncation boundaries, TokioProcessSpawner grace-cancel kill and clean detach.",
+      "noko-google-auth: all 13 storage and refresh-lock security regressions (directory swap, 0400/0644, 1_048_576/1_048_577, isolated child umask 0477 missing/existing profile + fchmod failure, 0500 replacement refusal, foreign sticky 01777 refusal, staging-parent vs credential/lock ACL split, live macOS deny-delete $HOME staging acceptance vs final-dir/file refusal, injected EOPNOTSUPP refusal before mkdirat/secret I/O/lock init, nlink == 1 Btrfs, persistent 0600 lock convergence and ancestor swap, post-fstat growth stopping at 1_048_577 bytes, disallowed symlinks), GoogleOAuthScope.lean matrix, strict ASCII 33..=126 callback validation with 32-probe cap, 17-step bootstrap and guarded revoke zero-spawn rule, WriteRetry certainty, single eligible 401 replay, and post-header stalled-body cancellation."
+    ],
+    "outOfScopeEdgeCases": [
+      "Non-Unix OS native syscall implementations for noko-fsafe ACL inspection, noko-google-auth storage, and gcloud process-group teardown.",
+      "Filesystem-specific Linux NFSv4 ACL parsing (fails closed on EOPNOTSUPP).",
+      "Google Slides (slides) and downstream Phase 2-10 crates."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/architecture.md",
+      "design-docs/specs/dependencies.md",
+      "design-docs/specs/design-aiagents-acp.md",
+      "design-docs/specs/decisions.md",
+      "impl-plans/active/p1-oauth-googleauth.md",
+      "impl-plans/active/p1-04a-noko-fsafe-acl.md",
+      "impl-plans/active/p1-04-noko-oauth.md",
+      "impl-plans/active/p1-05-noko-google-auth.md",
+      "formal/NokoSpec/Common/GoogleTokenSource.lean",
+      "formal/NokoSpec/Common/WriteRetry.lean",
+      "formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean"
+    ]
+  },
+  "plans": [
+    {
+      "planId": "p1-04a-noko-fsafe-acl",
+      "planPath": "impl-plans/active/p1-04a-noko-fsafe-acl.md",
+      "dependsOn": [],
+      "writePaths": [
+        "crates/foundation/noko-fsafe/src",
+        "crates/foundation/noko-fsafe/tests",
+        "impl-plans/active/p1-04a-noko-fsafe-acl.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "has_extended_acl (Option A) and staging_parent_acl_safe (Option 3A) are implemented in crates/foundation/noko-fsafe/src/ and re-exported under #[cfg(unix)] from src/lib.rs.",
+        "Zero edits to Cargo.toml, Cargo.lock, crates/foundation/noko-fsafe/Cargo.toml, or src/sys_other.rs.",
+        "Every .rs file in crates/foundation/noko-fsafe is strictly < 1000 lines; zero crate-level #![allow(unsafe_code)]; item-scoped #[allow(unsafe_code)] with // SAFETY: only on macOS fgetattrlist; zero duplicate NOTSUP/OPNOTSUPP match arms.",
+        "All pure-Rust Darwin kauth_filesec parser tests, Linux EOPNOTSUPP/absence/present classifier tests, and live platform ACL tests pass under locked nextest.",
+        "All 4 verification commands exit 0 and the Progress Log in impl-plans/active/p1-04a-noko-fsafe-acl.md is updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo check -p noko-fsafe --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-fsafe -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-fsafe --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-fsafe --locked"
+      ]
+    },
+    {
+      "planId": "p1-04-noko-oauth",
+      "planPath": "impl-plans/active/p1-04-noko-oauth.md",
+      "dependsOn": [],
+      "writePaths": [
+        "crates/sdk/noko-oauth/src",
+        "crates/sdk/noko-oauth/tests",
+        "impl-plans/active/p1-04-noko-oauth.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All modules (secret, error, pkce, codec, listener, token, browser) are implemented under crates/sdk/noko-oauth/src/.",
+        "Every .rs file is strictly < 1000 lines; zero unsafe; zero std::env::*; zero rustix; zero provider URLs; D12 clean.",
+        "TryRngCore + os_rng entropy error propagation, RFC 7636 S256 vector, full-class 3xx (300, 302, 304) refusal before body handling, post-header stalled-body cancellation, redaction-before-truncation, TokioProcessSpawner grace-cancel and detach tests, and all proptest suites pass under locked nextest.",
+        "All 4 verification commands exit 0 and the Progress Log in impl-plans/active/p1-04-noko-oauth.md is updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo check -p noko-oauth --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-oauth -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-oauth --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-oauth --locked"
+      ]
+    },
+    {
+      "planId": "p1-05-noko-google-auth",
+      "planPath": "impl-plans/active/p1-05-noko-google-auth.md",
+      "dependsOn": [
+        "p1-04a-noko-fsafe-acl",
+        "p1-04-noko-oauth"
+      ],
+      "writePaths": [
+        "crates/sdk/noko-google-auth/src",
+        "crates/sdk/noko-google-auth/tests",
+        "impl-plans/active/p1-05-noko-google-auth.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All modules (error, product, env, storage, client_config, callback, gcloud, bootstrap, http_auth) are implemented under crates/sdk/noko-google-auth/src/.",
+        "Every .rs file is strictly < 1000 lines; zero unsafe; zero std::env::* in src/; D12 clean.",
+        "All 13 storage and refresh-lock security regressions (including missing/existing profile under isolated umask 0477, 0500 replacement, foreign sticky 01777, staging-parent vs credential/lock ACL split, live macOS deny-delete $HOME staging acceptance vs final-dir/file refusal, injected EOPNOTSUPP refusal before mkdirat/secret I/O/lock init, nlink == 1 Btrfs, persistent 0600 lock convergence and ancestor swap, 0400/0644, 1_048_576/1_048_577, pre-publication fchmod failure, post-fstat growth stopping at 1_048_577), 17-step bootstrap, WriteRetry + 401 refresh + stalled-body cancel, and proptest suites pass under locked nextest.",
+        "All 4 verification commands exit 0 and the Progress Log in impl-plans/active/p1-05-noko-google-auth.md is updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo check -p noko-google-auth --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-google-auth -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-google-auth --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-google-auth --locked"
+      ]
+    }
+  ]
+}

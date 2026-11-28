@@ -1,17 +1,17 @@
 # OAuth and Google Authentication Implementation Plan
 
-**Status**: Ready (Owner-Authorized for `IMPL-01`; executable child plans: `p1-01-workspace-sdk-scaffold`, `p1-04-noko-oauth`, `p1-05-noko-google-auth`)
+**Status**: Ready (Owner-Authorized for `IMPL-01B`; executable child plans: `p1-04a-noko-fsafe-acl`, `p1-04-noko-oauth`, `p1-05-noko-google-auth`; `p1-01-workspace-sdk-scaffold`, `p1-02-noko-acp`, `p1-03-noko-tool-kit` landed at HEAD `b481f5c`)
 **Design Reference**: [OAuth and Google Authentication](../../design-docs/specs/design-aiagents-acp.md#4-subsystem-3-oauth-20-and-google-authentication-noko-oauth-noko-google-auth), sections 1.1, 6, 7.1, 8.1, and 8.2
 **Created**: 2026-11-28
-**Last Updated**: 2026-11-28
+**Last Updated**: 2026-11-29
 
 ## Design Document Reference
 
 ### Summary
-Implement provider-neutral OAuth mechanisms (`crates/sdk/noko-oauth`) and Google authentication (`crates/sdk/noko-google-auth`) as independent shared kits under `crates/sdk/*`. Execution is delegated to Wave 1 `impl-plans/active/p1-01-workspace-sdk-scaffold.md`, Wave 3 `impl-plans/active/p1-04-noko-oauth.md`, and Wave 4 `impl-plans/active/p1-05-noko-google-auth.md`.
+Implement the two owner-approved Unix ACL helpers in `crates/foundation/noko-fsafe` (`has_extended_acl` under Option A and `staging_parent_acl_safe` under Option 3A, zero manifest/lockfile changes), provider-neutral OAuth mechanisms (`crates/sdk/noko-oauth`), and Google authentication (`crates/sdk/noko-google-auth`) as independent shared kits under `crates/sdk/*`. Execution is delegated to Wave 1 parallel plans `impl-plans/active/p1-04a-noko-fsafe-acl.md` and `impl-plans/active/p1-04-noko-oauth.md`, followed by Wave 2 `impl-plans/active/p1-05-noko-google-auth.md`.
 
 ### Scope
-Included: `crates/sdk/noko-oauth`, `crates/sdk/noko-google-auth`, and their unit, integration, security-regression, and `proptest` suites. Excluded: host integration, Google Slides, Phase 0 Part B `noko-procrun`, and downstream plugin implementations.
+Included: `crates/foundation/noko-fsafe` (Option A + Option 3A ACL helpers only, zero `Cargo.toml`/`Cargo.lock` changes), `crates/sdk/noko-oauth`, `crates/sdk/noko-google-auth`, and their unit, integration, security-regression, and `proptest` suites. Excluded: `noko-acp`/`noko-tool-kit` rewrites (already passing 79/79 tests at HEAD `b481f5c`), host integration, Google Slides, Phase 0 Part B `noko-procrun`, and downstream plugin implementations.
 
 ## Modules
 
@@ -97,11 +97,11 @@ Holds zero provider URLs, zero tool error codes, and zero process-environment re
   - Accepts only literal IPv4 (default restricted to `127.0.0.0/8`, opt-in `allow_non_loopback` for reverse-proxy listeners) or `::1`; rejects hostnames and IPv6 zones; `port: 0` binds ephemeral port; sets `SO_REUSEADDR`.
   - Reads HTTP request head up to `max_request_bytes` (`16_384` for Google tools, `8_192` for Wrike) until `\r\n\r\n`, never reading request body; validates UTF-8, strictly 3 tokens (`GET`, target, `HTTP/1.1` or `HTTP/1.0`).
   - Returns `(CallbackConn, Result<CallbackRequest, RequestError>)` so callers can answer HTTP `400` (`Connection: close`) before closing on malformed requests. Bounded by monotonic `Clock` + `CancellationToken`.
-- **Token Endpoint POST (`post_form`)**: `application/x-www-form-urlencoded`, optional `Accept: application/json`, bounded response body (1 MiB), MUST use an `HttpTransport` with redirects strictly refused (`Policy::none()`). Scrubs `code`, `code_verifier`, `refresh_token`, `client_secret`, and `access_token` from all error text.
+- **Token Endpoint POST (`post_form`)**: `application/x-www-form-urlencoded`, optional `Accept: application/json`, bounded response body (1 MiB via `noko_httpx::read_body`), MUST use an `HttpTransport` with redirects strictly refused (`noko_httpx::RedirectPolicy::RefuseRedirects`, with `HttpxOAuthTransport` rejecting the full `3xx` status class `resp.status().is_redirection()` / `300..=399` BEFORE body processing because `HttpxClient` returns `Ok(response)` without following). Caller `CancellationToken` covers BOTH dispatch and response-body buffering (`tokio::select!` against `cancel.cancelled()`). Scrubs `code`, `code_verifier`, `refresh_token`, `client_secret`, and `access_token` via `noko_redact::Redactor` on full error/body text BEFORE truncation.
 - **Platform Browser Opener (`BrowserOpener`)**:
   - Validates URL starts with `https://` or `http://`.
   - macOS: `/usr/bin/open`; Linux: `xdg-open` resolved on caller-supplied `EnvMap["PATH"]` (never `std::env`); other platforms: `OAuthError::BrowserUnavailable`.
-  - Argv-only launch passing explicit desktop `EnvMap` from composition root (closing `vemna`'s `InheritEnv` ledger gap), waits `500ms` launch grace then detaches. `present()` opens browser or writes `<url>\n` to live `ProgressWriter` when `--no-open` is set.
+  - Argv-only launch via `TokioProcessSpawner` using frozen `tokio::process::Command` alone (zero `rustix` dependency; `env_clear().envs(env)` with explicit desktop `EnvMap`; `kill_on_drop(false)`), racing a `500ms` launch grace window against `child.wait()` and `cancel.cancelled()` (killing launcher child on cancel during grace, detaching cleanly on exit `0` or elapsed grace). `present()` opens browser or writes `<url>\n` to live `ProgressWriter` when `--no-open` is set.
 
 ### 4.2 Google Authentication (`noko-google-auth`)
 
@@ -115,17 +115,16 @@ Holds zero provider URLs, zero tool error codes, and zero process-environment re
     2. **`Stored`**: active `gcloud` provider binding (`provider.json`) or native XDG state vault token.
     3. **`Legacy` guarded by `!revoked`**: pre-XDG legacy token path, permanently excluded once the sibling `.migration-complete` / revocation sentinel exists (written on migration AND on `Delete`/`logout`/`revoke`, proving logout never resurrects stale legacy tokens).
     4. **`None`**: returns `AUTH_REQUIRED` (exit code `4`).
-  - **Proactive refresh margin**: `60` seconds (`expires_at <= now + 60`), protected by in-process singleflight (`tokio::sync::Mutex` per profile) + cross-process advisory `flock` on `<token_path>.lock` with post-lock freshness re-check.
+  - **Proactive refresh margin & descriptor-pinned lock**: `60` seconds (`expires_at <= now + 60`), protected by in-process singleflight (`tokio::sync::Mutex` per profile) + descriptor-pinned cross-process advisory `flock` on `<token_leaf>.lock` wrapped via `noko_flock::LockFile::from_file` (never path-based `LockFile::open`, never unlinking canonical `<token_leaf>.lock`, `umask 0477`-safe hidden-temp `fchmod(0600)` + `has_extended_acl == Ok(false)` + `renameat_with(NOREPLACE)` convergence onto one canonical `0600` inode) with post-lock freshness re-check on the same pinned `dir_fd`/`dir_identity`.
 - **Private XDG Storage Security**:
   - `ProfileName` newtype: `1..=128` ASCII `[A-Za-z0-9_-]`, rejecting `.` and `..`.
   - XDG paths require absolute `HOME` / `XDG_CONFIG_HOME` / `XDG_STATE_HOME`.
-  - `create_private_dir` (matching `vemna/internal/fsafe/private.go:65-105`):
-    - **Ancestor traversal**: walks component-by-component from `/` using `openat(O_DIRECTORY | O_NOFOLLOW)`, tolerating ONLY root-owned `/var` and `/tmp` platform symlinks on macOS and refusing all other symlinks or non-directories along the walk. Existing ancestor directories (e.g., `/Users` `root:0755`, `/home` `root:0755`, `/Users/<user>` `0755`) are traversed without requiring `euid` ownership or `0700` mode, and their permissions are NEVER modified.
-    - **Creation**: any missing component from the first absent segment through the leaf is created with mode `0700`.
-    - **Final credential directory check**: ownership (`uid == euid`) and strict privacy (`mode & 0o077 == 0`) are enforced via `fstat` on the **final credential directory descriptor**.
-    - **Acceptance / refusal cases**: (1) `0700` user-owned leaf beneath normal `0755` ancestors -> accepted; (2) final directory with group/other permission bits (e.g. `0755`) or wrong owner -> rejected; (3) disallowed symlink at any ancestor or leaf -> rejected.
-  - `private_read`: pinned-directory `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`, verifies regular file, `uid == euid`, `mode & 0o077 == 0` (`OwnerCheck { allowed_perm: None }`, accepting `0400`/`0600` while rejecting `0644`), metadata `size <= 1_048_576`, and streams from that SAME verified FD via `Read::take(1_048_577)` rejecting `> 1_048_576` bytes before returning or parsing credentials.
-  - `private_write`: rejects outgoing payloads `> 1_048_576` bytes before touching disk (prior credential intact); pins and validates the final private directory once via `fstat` (`uid == euid`, `mode & 0o077 == 0`), validates any existing target on that SAME pinned `dir_fd` (`OwnerCheck { allowed_perm: None }`), creates a temp file in that SAME `dir_fd` (`O_CREAT | O_EXCL | O_NOFOLLOW`, `0600`), enforces exact `0600` via `rustix::fs::fchmod(&temp_fd, Mode::from_raw_mode(0o600))` (never mutating process `umask`), writes + `fsync`s temp, fails closed on directory-identity `(dev, ino)` replacement without publishing, then runs atomic `renameat` + `fsync(&dir_fd)` (unlinking temp and preserving prior credential on any pre-publication failure).
+  - `create_private_dir` (matching `design-aiagents-acp.md` §§1.1, 4.2, 8.2 items 6–7):
+    - **Ancestor traversal**: walks component-by-component from `/` using `openat(O_DIRECTORY | O_NOFOLLOW)`, tolerating ONLY root-owned `/var` and `/tmp` platform symlinks on macOS and refusing all other symlinks or non-directories along the walk. Existing ancestor directories above the first missing component are traversed untouched.
+    - **Staged creation**: any missing component requires a trusted pinned staging parent (`uid == euid && mode & 0o022 == 0` AND `noko_fsafe::staging_parent_acl_safe(&parent_fd) == Ok(true)` under approved Option 3A, accepting clean ACL-free parents and stock macOS deny-delete-only `$HOME` while failing closed on foreign sticky `01777`, granting/inheritable/other-right/truncated ACLs, or unverifiable probe errors including Linux `EOPNOTSUPP` before any `mkdirat`), stages a hidden `.noko-dir-<uuid>.tmp`, restores `0700` strictly on the pinned descriptor/inode on `EACCES` under inherited `umask 0477` (accepting `nlink == 1` on Linux Btrfs), and publishes atomically via `renameat_with(RenameFlags::NOREPLACE)`.
+    - **Final credential directory check**: ownership (`uid == euid`), strict privacy (`mode & 0o077 == 0`), AND strictly truthful `noko_fsafe::has_extended_acl(&dir_fd) == Ok(false)` (under approved Option A, refusing any extended ACL including deny-only or any error including Linux `EOPNOTSUPP`) are enforced on the **final credential directory descriptor** on every `read`, `write`, and lock open.
+  - `private_read`: pinned-directory `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`, verifies regular file, `uid == euid`, `mode & 0o077 == 0` (`OwnerCheck { allowed_perm: None }`, accepting `0400`/`0600` while rejecting `0644`), metadata `size <= 1_048_576`, AND `noko_fsafe::has_extended_acl(&file_fd) == Ok(false)` BEFORE consuming bytes, and streams from that SAME verified FD via `Read::take(1_048_577)` rejecting `> 1_048_576` bytes before returning or parsing credentials.
+  - `private_write`: rejects outgoing payloads `> 1_048_576` bytes before touching disk (prior credential intact); pins and validates the final private directory once via `fstat` (`uid == euid`, `mode & 0o077 == 0`, `has_extended_acl == Ok(false)`), validates any existing target on that SAME pinned `dir_fd` (`OwnerCheck { allowed_perm: None }`, `has_extended_acl == Ok(false)`), creates a temp file in that SAME `dir_fd` (`O_CREAT | O_EXCL | O_NOFOLLOW`, `0600`), enforces exact `0600` via `rustix::fs::fchmod(&temp_fd, Mode::from_raw_mode(0o600))` (never mutating process `umask`), verifies `has_extended_acl(&temp_fd) == Ok(false)` BEFORE writing secret bytes, writes + `fsync`s temp, fails closed on directory-identity `(dev, ino)` replacement without publishing, then runs atomic `renameat` + `fsync(&dir_fd)` (unlinking temp and preserving prior credential on any pre-publication failure).
   - Config resolution: product XDG config dir first, then shared `service` dir, preserving the callback isolation rule (non-`service` product with its own `oauth-client.json` or env client NEVER falls back to shared `service` `oauth-callback.json`).
 - **Fail-Closed Client Endpoint, Redirect, & Callback Validation**:
   - **Two Distinct Google OAuth Client Input Contracts** (keeping `noko-oauth` provider-neutral):
@@ -154,7 +153,7 @@ Holds zero provider URLs, zero tool error codes, and zero process-environment re
     - Runs `gcloud auth application-default revoke --quiet` exclusively against the selected profile's isolated `CLOUDSDK_CONFIG` store (`<profile-dir>/gcloud`, never the user's ambient gcloud config or external credentials) and removes `provider.json` ONLY after `gcloud` revoke exits `0`.
   - `BootstrapMiddleware` wraps any `Runner`, propagating caller `cancel` and optional pull-based `stdin` through `Bootstrap::prepare` and `next.run(...)`, and emits `exit 4` + `AUTH_REQUIRED` JSON envelope on stderr using clean D12 prose (`"Authentication configuration failed"`).
 - **HTTP Auth & `WriteRetry`-Compliant Refresh Middleware**:
-  - Injects `Authorization: Bearer <token>`, disables redirects (`Policy::none()`), and tracks dispatch stage (`beforeSend | sending | response` + `bytes_written`) per `NokoSpec.Common.WriteRetry`:
+  - Injects `Authorization: Bearer <token>`, disables redirects (`noko_httpx::RedirectPolicy::RefuseRedirects`, never following or retrying `3xx`), carries `CancellationToken` across both dispatch and response-body buffering (terminal `AuthError::Cancelled` with zero retries/refreshes), and tracks dispatch stage (`beforeSend | sending | response` + `bytes_written`) per `NokoSpec.Common.WriteRetry`:
     - Any transport error with `bytes_written == true` returns `.unknown` and **never retries** (`written_never_retries`).
     - Pre-connection transport errors retry only when `safe_method == true` (or explicit pre-dispatch policy).
     - HTTP `401 Unauthorized` (server rejected auth before handler execution) allows at most **one** reactive force-refresh + replay iff: (1) credential source is refreshable (never static explicit env token), (2) request body is replayable, and (3) policy allows auth-rejection replay. A second `401` fails immediately with `AuthRequired`.
@@ -218,15 +217,20 @@ Trace token precedence and refresh to `formal/NokoSpec/Common/GoogleTokenSource.
 
 ## Completion Criteria
 
-- [ ] All six module groups implemented under `crates/sdk/{noko-oauth,noko-google-auth}` via child plans `p1-01-workspace-sdk-scaffold`, `p1-04-noko-oauth`, and `p1-05-noko-google-auth`.
-- [ ] Unit, integration, adversarial filesystem/callback regressions (directory swap, `0400`/`0644`, `1_048_576`/`1_048_577`, isolated `umask 0477` + `fchmod` failure, post-metadata growth stopping at `1_048_577` bytes), and `proptest` suites pass under locked `nextest`.
-- [ ] `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo check -p noko-oauth -p noko-google-auth --lib --locked`, `cargo fmt -p noko-oauth -p noko-google-auth -- --check`, `cargo clippy -p noko-oauth -p noko-google-auth --all-targets --locked -- -D warnings`, and `cargo nextest run -p noko-oauth -p noko-google-auth --locked` pass.
-- [ ] Environment isolation, plugin boundary, `unsafe_code = "forbid"`, `< 1000` line limit, D12/D14/D15/D19/D20/D21, and Lean traceability verified.
+- [ ] Option A (`has_extended_acl`) and Option 3A (`staging_parent_acl_safe`) implemented in `crates/foundation/noko-fsafe` via `p1-04a-noko-fsafe-acl` (zero `Cargo.toml`/`Cargo.lock` changes; Linux `EOPNOTSUPP` fails closed).
+- [ ] All six SDK module groups implemented under `crates/sdk/{noko-oauth,noko-google-auth}` via child plans `p1-04-noko-oauth` and `p1-05-noko-google-auth`.
+- [ ] Unit, integration, adversarial filesystem/ACL/refresh-lock/callback regressions (including missing & existing profile under isolated `umask 0477`, `0500` replacement, foreign sticky `01777`, staging-parent vs credential/lock ACL split, macOS deny-delete `$HOME` staging acceptance vs final-dir/file refusal, injected `EOPNOTSUPP` refusal before `mkdirat`/secret I/O/lock init, `nlink == 1` Btrfs, persistent `0600` lock convergence & ancestor swap, `0400`/`0644`, `1_048_576`/`1_048_577`, pre-publication `fchmod` failure, post-metadata growth stopping at `1_048_577` bytes, full-class `3xx` `300`/`302`/`304`, and post-header stalled-body cancellation), and `proptest` suites pass under locked `nextest`.
+- [ ] Workspace verification passes: `CARGO_TERM_QUIET=true cargo fmt -- --check && CARGO_TERM_QUIET=true cargo clippy --workspace --all-targets -- -D warnings && CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --workspace --locked`.
+- [ ] Environment isolation, plugin boundary, `unsafe_code = "forbid"` (SDK crates) / audited `deny` (`noko-fsafe`), `< 1000` line limit, D12/D14/D15/D19/D20/D21, and Lean traceability verified.
 
 ## Progress Log
 
 ### Session: 2026-11-28
 **Tasks Completed**: Plan authored; Rust implementation remains pending.
+**Blockers**: None.
+
+### Session: 2026-11-29
+**Tasks Completed**: Normalized umbrella and child plans (`p1-04a-noko-fsafe-acl`, `p1-04-noko-oauth`, `p1-05-noko-google-auth`) for `IMPL-01B` with Option A + Option 3A, fail-closed Linux `EOPNOTSUPP`, full-class `3xx`, stalled-body cancellation, `TokioProcessSpawner` without `rustix`, and descriptor-pinned refresh lock.
 **Blockers**: None.
 
 ## Related Plans
