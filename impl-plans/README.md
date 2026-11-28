@@ -64,6 +64,9 @@ Large features are split into multiple related plans with cross-references.
 | [p4-runner-nested-fanout.md](active/p4-runner-nested-fanout.md) | Ready | `design-docs/specs/design-workflow-runner.md` (§8) | 2026-11-28 |
 | [p4-distributed-controller-worker.md](active/p4-distributed-controller-worker.md) | Ready | `design-docs/specs/design-workflow-runner.md` (§9) | 2026-11-28 |
 | [p4-specialist-surface-observe.md](active/p4-specialist-surface-observe.md) | Ready | `design-docs/specs/design-workflow-runner.md` (§10) | 2026-11-28 |
+| [p5-work-runtime.md](active/p5-work-runtime.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-work-pkg-registry.md` (#2, #7.1) | 2026-11-28 |
+| [p5-dirtxn-retention.md](active/p5-dirtxn-retention.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-work-pkg-registry.md` (#3, #4, #7.2, #7.3) | 2026-11-28 |
+| [p5-pkg-registry.md](active/p5-pkg-registry.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-work-pkg-registry.md` (#5, #6, #7.4) | 2026-11-28 |
 
 ## Completed Plans
 
@@ -85,6 +88,11 @@ Large features are split into multiple related plans with cross-references.
 | [wave5-lean-nested-distributed.md](completed/wave5-lean-nested-distributed.md) | 2026-11-28 | `design-docs/specs/design-workflow-runner.md` (§8–§9, §11) |
 | [wave5-lean-specialist.md](completed/wave5-lean-specialist.md) | 2026-11-28 | `design-docs/specs/design-workflow-runner.md` (§10.1, §11) |
 | [wave5-lean-wiring.md](completed/wave5-lean-wiring.md) | 2026-11-28 | `design-docs/specs/design-workflow-runner.md` (§11), `formal/NokoSpec.lean`, `formal/NokoSpec/Core.lean` |
+| [w6-lean-work-runtime.md](completed/w6-lean-work-runtime.md) | 2026-11-28 | `design-docs/specs/design-work-pkg-registry.md` (#2, #7.1) |
+| [w6-lean-dirtxn-atomicity.md](completed/w6-lean-dirtxn-atomicity.md) | 2026-11-28 | `design-docs/specs/design-work-pkg-registry.md` (#3.2, #6.3, #6.4, #7.2) |
+| [w6-lean-retention-policy.md](completed/w6-lean-retention-policy.md) | 2026-11-28 | `design-docs/specs/design-work-pkg-registry.md` (#4, #7.3) |
+| [w6-lean-pkg-registry-resolve.md](completed/w6-lean-pkg-registry-resolve.md) | 2026-11-28 | `design-docs/specs/design-work-pkg-registry.md` (#5.2, #6.4, #7.4) |
+| [w6-lean-runtime-hub.md](completed/w6-lean-runtime-hub.md) | 2026-11-28 | `design-docs/specs/design-work-pkg-registry.md` (#7, #7.5) |
 
 ## Phase Dependencies (for impl-exec-auto)
 

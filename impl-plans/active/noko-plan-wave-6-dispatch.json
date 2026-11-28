@@ -1,0 +1,174 @@
+{
+  "taskId": "noko-plan-wave-6",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "plan/wave6-work-pkg-registry",
+  "baseBranch": "main",
+  "remote": "origin",
+  "originalHead": "a43143e0e19b06cf7c2d8d481b322a40ad4bf3df",
+  "designDocPaths": [
+    "design-docs/specs/design-work-pkg-registry.md",
+    "design-docs/specs/decisions.md",
+    "design-docs/specs/architecture.md",
+    "design-docs/specs/command.md",
+    "design-docs/specs/dependencies.md",
+    "design-docs/specs/design-lean-verification.md"
+  ],
+  "evidenceRoot": "tmp/noko-plan-wave-6",
+  "reviewContext": {
+    "issueReference": "PLAN-WAVE-6",
+    "userProblem": "Author and verify the Wave 6 Work Runtime, Directory Transactions, Retention, Package Manager, and Workflow/Plugin Registry design specification, three gated Phase 5 Rust implementation plans (p5-work-runtime.md, p5-dirtxn-retention.md, p5-pkg-registry.md), and four sorry-free Lean 4.36.0 formal specification modules under formal/NokoSpec/Runtime/ wired into formal/NokoSpec/Runtime.lean and formal/NokoSpec.lean.",
+    "requiredOutcomes": [
+      "design-docs/specs/design-work-pkg-registry.md and all three gated Phase 5 Rust implementation plans (impl-plans/active/p5-work-runtime.md, impl-plans/active/p5-dirtxn-retention.md, impl-plans/active/p5-pkg-registry.md) cover 100% of vemna/riela Work Runtime, DirTxn, Retention, Package Manager, and Registry capabilities with D20 plugin alignment and D21-W6-01..D21-W6-10 upstream defect remediations.",
+      "All four Lean 4.36.0 modules under formal/NokoSpec/Runtime/ (WorkRuntime.lean, DirTxnAtomicity.lean, RetentionPolicy.lean, PkgRegistryResolve.lean) wired through formal/NokoSpec/Runtime.lean and formal/NokoSpec.lean compile cleanly under `cd formal && lake build` (-DwarningAsError=true) with zero sorry, zero admit in Wave 6 files, zero custom axioms, and zero implemented_by overrides."
+    ],
+    "nonGoals": [
+      "Writing Rust production code in src/ or crates/ or editing Cargo.toml, mise.toml, AGENTS.md, CLAUDE.md, design-docs/specs/architecture.md, command.md, or decisions.md.",
+      "Executing the three gated Phase 5 Rust implementation plans (impl-plans/active/p5-work-runtime.md, impl-plans/active/p5-dirtxn-retention.md, impl-plans/active/p5-pkg-registry.md) during this Wave 6 Lean 4 specification phase.",
+      "Modifying read-only reference repositories (/Users/taco/gits/tacogips/vemna, /Users/taco/gits/tacogips/riela) or existing formal/NokoSpec/{Common,Foundation,Protocol,Agents,Plugins}/* files.",
+      "Creating external Q&A files under design-docs/qa/* or design-docs/user-qa/*.",
+      "Pushing to git remotes, switching branches, or merging into another branch."
+    ],
+    "constraints": [
+      "PLANNING + LEAN 4 SPECIFICATION PHASE ONLY: write only within targetScope; do not edit src/, Cargo.toml, mise.toml, AGENTS.md, CLAUDE.md, or protected baseline design docs.",
+      "Follow design-docs/specs/decisions.md D1-D21: Rust-native architecture (D19), noko / noko-* naming (D14), herdr-style plugins with noko-plugin.toml subprocess execution (D20), upstream defect remediation (D21), atomic directory transaction rollback/commit invariants, safe retention/GC pruning that never deletes active/leased/pinned runs, and deterministic package/registry resolution with integrity digest checks.",
+      "Lean 4.36.0 files must compile with -DwarningAsError=true, zero sorry, zero admit tactic or identifier in Wave 6 files, zero custom axioms, zero implemented_by overrides, and no Mathlib imports.",
+      "In Wave 1 parallel execution, only w6-lean-work-runtime writes to formal/.lake/build (strictly via `lake build NokoSpec.Common.Rel` followed by `lake env lean -DwarningAsError=true`); the other three Wave 1 plans use pure Lean 4.36.0 core + Std verified with standalone `lean -DwarningAsError=true` and zero formal/.lake writes. Wave 2 serial plan w6-lean-runtime-hub wires formal/NokoSpec/Runtime.lean and formal/NokoSpec.lean and runs full `cd formal && lake build` plus dual-grep verification.",
+      "Write everything in English without emojis; commits carry no tool attribution, no Co-Authored-By line, and no private email address."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "Dispatch only the 5 pairwise-disjoint Lean 4 child plans in a 2-wave DAG while keeping the 3 Phase 5 p5-*.md Rust plans gated under D17/D21",
+        "rationale": "Satisfies the planning + Lean 4 specification phase boundary while executing all 4 leaf Lean modules concurrently in Wave 1 and wiring formal/NokoSpec/Runtime.lean and formal/NokoSpec.lean serially in Wave 2."
+      },
+      {
+        "decision": "Isolate formal/.lake/build ownership in Wave 1 solely to w6-lean-work-runtime and serialize full lake build in Wave 2 w6-lean-runtime-hub",
+        "rationale": "Only WorkRuntime.lean imports NokoSpec.Common.Rel; DirTxnAtomicity.lean, RetentionPolicy.lean, and PkgRegistryResolve.lean use pure Lean 4.36.0 core + Std compiled via standalone `lean -DwarningAsError=true`, preventing concurrent Lake lock or build-cache contention across Wave 1 workers."
+      },
+      {
+        "decision": "Enforce dual-grep fail-closed verification separating global \\bsorry\\b from Wave 6 \\b(sorry|admit)\\b",
+        "rationale": "Read-only Wave 1 formal/NokoSpec/Foundation/Routine.lean defines `def admit`, so global scans enforce zero \\bsorry\\b across NokoSpec while Wave 6 scans enforce zero \\b(sorry|admit)\\b across NokoSpec/Runtime, NokoSpec/Runtime.lean, and NokoSpec.lean using explicit `s=$?; test \"$s\" -eq 1`."
+      },
+      {
+        "decision": "Record baseline reconciliations W6-REC-01..W6-REC-04 and open durability item W6-OPEN-01 inline in design-docs/specs/design-work-pkg-registry.md",
+        "rationale": "Preserves protected baseline documents (design-lean-verification.md, p0-foundation-fs-flock.md) untouched during Wave 6 while explicitly documenting the formal/NokoSpec/Runtime/ namespace consolidation, additive noko-fsafe FsafeOps surface (including seal_execution_readonly), dual-format noko-*/riela-* migration rules, Phase 5 vs Phase 6 service seams, and default StandardFsync vs opt-in FullBarrier confirmation."
+      },
+      {
+        "decision": "Amendment 2026-11-28 round 1: Reconcile w6-lean-pkg-registry-resolve D20 plugin disabled-shadow scope precedence with design-work-pkg-registry.md section 6.4 and record accepted Wave 1 plans in acceptedDependencies",
+        "rationale": "Blocked plan w6-lean-pkg-registry-resolve had conflicting pre-filter wording in impl-plans/active/w6-lean-pkg-registry-resolve.md section 3 vs design-docs/specs/design-work-pkg-registry.md section 6.4 line 491. Amended w6-lean-pkg-registry-resolve.md to specify exact resolvePluginWorkflowId ordering (excludedAppleIds -> collect all matching entries regardless of enabled -> pick highest-precedence winning scope -> return .pluginDisabled if enabledWinning is empty to block lower-scope fallback -> .ambiguousBinding if >=2 enabled winners -> digestCheck on unique enabled winner) plus theorem resolvePlugin_disabled_blocks_fallback and #guard coverage. Recorded previously accepted Wave 1 plans (w6-lean-work-runtime, w6-lean-dirtxn-atomicity, w6-lean-retention-policy) in acceptedDependencies so only w6-lean-pkg-registry-resolve and w6-lean-runtime-hub remain in plans[]."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Wave 1 workers avoid concurrent full `lake build`: w6-lean-work-runtime builds only NokoSpec.Common.Rel and checks WorkRuntime.lean via `lake env lean -DwarningAsError=true`, while the other three Wave 1 plans compile pure-core modules with standalone `lean -DwarningAsError=true`; Wave 2 runs full `cd formal && lake build`.",
+      "PkgRegistryResolve.lean models length-prefixed framing with `bs.length :: bs` over `List Nat` and Kahn's algorithm with structural fuel for `topoSort` to keep injectivity and acyclicity proofs concise and warning-free without Mathlib or `partial def`.",
+      "PkgRegistryResolve.lean tie-breaks same-rank unique-origin workflow candidates by the strict total order `(rank.toNat, originId)` per design-work-pkg-registry.md section 6.4 so `resolveWorkflow_deterministic` proves cleanly over permutation-equivalent candidate lists."
+    ],
+    "supportedEdgeCases": [
+      "WorkRuntime: single live attempt per task, transaction error rollback via Common.Rel.error_rollback, terminal task immutability, idempotent decision replay ignoring createdAt vs conflicting payload rejection, strict fence increase and stale heartbeat rejection, single-winner takeover refusing unsealed/consumed/unanswered-question/checkpoint-failed handovers, pending cancellation blocking launch/recover/reconcile, and open blocking finding preventing Satisfied completion verdict (D21-W6-04).",
+      "DirTxnAtomicity: terminal phase absorption preserving terminal phase during residual cleanup, crash recovery across all commit and pre-commit-failure steps including failed with remaining staging and lone final authenticated activeMarker sidecarOnly true, fail-closed ambiguousNoAction on corrupt/recordOnly/nonRegular/unauthenticated sidecarOnly false/recovered-with-staging leaving disk unchanged, recovery idempotence, and digest-mismatch ambiguity in mutable registry and consolidation recovery.",
+      "RetentionPolicy: active/leased/work-task/pending-handover/pinned/kept-workflow/invalid-lineage/out-of-scope/unknown-future-time family protection, familyLimit bound and Nat byte conservation without underflow, in-transaction admission drift/new-protection rejection, tombstone resume root-mismatch protection, exclusive lock and 8-table multi-reference tombstone write fence (including nestedInvocation retired parent or retired child), 24h grace and 5-field stat revalidation for log unlinks, and fail-closed unreadable GC descendant blocking deletion (D21-W6-08).",
+      "PkgRegistryResolve: length-prefixed framed package encoding injectivity ruling out delimiter-injection collisions and metadata/shape tampering, duplicate NFC path rejection, deterministic workflow resolution with project-scope confinement and fail-closed higher-precedence DigestMismatch, D20 plugin non-ambiguity (AmbiguousBinding), excluded Apple standalone IDs (ExcludedStandaloneOnly), pinned executable and policyCeiling scope intersection, lockfile replay iff-match soundness, and acyclic topological sort."
+    ],
+    "outOfScopeEdgeCases": [
+      "Rust crate implementation, SQLite/filesystem integration tests, and CLI/GraphQL wiring for noko-work, noko-retention, noko-registry, and noko-pkgmanager (deferred to Phase 4/5 after Lean 4 verification and W6-OPEN-01 confirmation).",
+      "Protected baseline edits to design-lean-verification.md, p0-foundation-fs-flock.md, architecture.md, command.md, or decisions.md (deferred to downstream cutover reconciliation)."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/design-work-pkg-registry.md",
+      "design-docs/specs/decisions.md",
+      "design-docs/specs/architecture.md",
+      "design-docs/specs/command.md",
+      "design-docs/specs/dependencies.md",
+      "design-docs/specs/design-lean-verification.md",
+      "impl-plans/active/p5-work-runtime.md",
+      "impl-plans/active/p5-dirtxn-retention.md",
+      "impl-plans/active/p5-pkg-registry.md",
+      "impl-plans/active/w6-lean-work-runtime.md",
+      "impl-plans/active/w6-lean-dirtxn-atomicity.md",
+      "impl-plans/active/w6-lean-retention-policy.md",
+      "impl-plans/active/w6-lean-pkg-registry-resolve.md",
+      "impl-plans/active/w6-lean-runtime-hub.md",
+      "formal/NokoSpec.lean",
+      "formal/NokoSpec/Common/Rel.lean"
+    ]
+  },
+  "acceptedDependencies": [
+    {
+      "planId": "w6-lean-work-runtime",
+      "planPath": "impl-plans/active/w6-lean-work-runtime.md",
+      "commit": "bf5b21005b6e599c92a3f491aa122aec68f5eda6",
+      "provides": [
+        "formal/NokoSpec/Runtime/WorkRuntime.lean"
+      ]
+    },
+    {
+      "planId": "w6-lean-dirtxn-atomicity",
+      "planPath": "impl-plans/active/w6-lean-dirtxn-atomicity.md",
+      "commit": "bf5b21005b6e599c92a3f491aa122aec68f5eda6",
+      "provides": [
+        "formal/NokoSpec/Runtime/DirTxnAtomicity.lean"
+      ]
+    },
+    {
+      "planId": "w6-lean-retention-policy",
+      "planPath": "impl-plans/active/w6-lean-retention-policy.md",
+      "commit": "bf5b21005b6e599c92a3f491aa122aec68f5eda6",
+      "provides": [
+        "formal/NokoSpec/Runtime/RetentionPolicy.lean"
+      ]
+    }
+  ],
+  "plans": [
+    {
+      "planId": "w6-lean-pkg-registry-resolve",
+      "planPath": "impl-plans/active/w6-lean-pkg-registry-resolve.md",
+      "dependsOn": [],
+      "writePaths": [
+        "formal/NokoSpec/Runtime/PkgRegistryResolve.lean",
+        "impl-plans/active/w6-lean-pkg-registry-resolve.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Runtime/PkgRegistryResolve.lean implements framed package encoding, workflow and D20 plugin resolution (including disabled higher-scope shadow blocking lower-scope fallback), lockfile replay, acyclic topoSort, all 6 theorem groups plus resolvePlugin_disabled_blocks_fallback, and executable #guard checks.",
+        "lean -DwarningAsError=true formal/NokoSpec/Runtime/PkgRegistryResolve.lean exits 0 with zero warnings and zero errors.",
+        "Zero sorry, admit, custom axiom, or implemented_by matches exist in formal/NokoSpec/Runtime/PkgRegistryResolve.lean.",
+        "impl-plans/active/w6-lean-pkg-registry-resolve.md progress log is updated."
+      ],
+      "verification": [
+        "lean -DwarningAsError=true formal/NokoSpec/Runtime/PkgRegistryResolve.lean",
+        "(grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b|implemented_by' formal/NokoSpec/Runtime/PkgRegistryResolve.lean; s=$?; test \"$s\" -eq 1)"
+      ]
+    },
+    {
+      "planId": "w6-lean-runtime-hub",
+      "planPath": "impl-plans/active/w6-lean-runtime-hub.md",
+      "dependsOn": [
+        "w6-lean-work-runtime",
+        "w6-lean-dirtxn-atomicity",
+        "w6-lean-retention-policy",
+        "w6-lean-pkg-registry-resolve"
+      ],
+      "writePaths": [
+        "formal/NokoSpec/Runtime.lean",
+        "formal/NokoSpec.lean",
+        "impl-plans/active/w6-lean-runtime-hub.md",
+        "formal/.lake/build"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "formal/.lake/build"
+      ],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Runtime.lean imports all four NokoSpec.Runtime.* modules in deterministic order.",
+        "formal/NokoSpec.lean preserves all 10 prior imports and appends import NokoSpec.Runtime.",
+        "Full `cd formal && lake build` (-DwarningAsError=true) and fail-closed dual-grep verification exit 0.",
+        "Global custom-axiom and implemented_by scan exits 0.",
+        "impl-plans/active/w6-lean-runtime-hub.md progress log is updated."
+      ],
+      "verification": [
+        "cd formal && for f in NokoSpec.lean NokoSpec/Runtime.lean NokoSpec/Runtime/WorkRuntime.lean NokoSpec/Runtime/DirTxnAtomicity.lean NokoSpec/Runtime/RetentionPolicy.lean NokoSpec/Runtime/PkgRegistryResolve.lean; do test -f \"$f\" || { echo \"MISSING: $f\" >&2; exit 1; }; done && grep -qE '^import NokoSpec\\.Runtime$' NokoSpec.lean && grep -qE '^import NokoSpec\\.Runtime\\.WorkRuntime$' NokoSpec/Runtime.lean && grep -qE '^import NokoSpec\\.Runtime\\.DirTxnAtomicity$' NokoSpec/Runtime.lean && grep -qE '^import NokoSpec\\.Runtime\\.RetentionPolicy$' NokoSpec/Runtime.lean && grep -qE '^import NokoSpec\\.Runtime\\.PkgRegistryResolve$' NokoSpec/Runtime.lean && lake build && (grep -rnE '\\bsorry\\b' NokoSpec NokoSpec.lean; s=$?; test \"$s\" -eq 1) && (grep -rnE '\\b(sorry|admit)\\b' NokoSpec/Runtime NokoSpec/Runtime.lean NokoSpec.lean; s=$?; test \"$s\" -eq 1)",
+        "(grep -rnE '^\\s*axiom\\b|implemented_by' formal/NokoSpec formal/NokoSpec.lean; s=$?; test \"$s\" -eq 1)"
+      ]
+    }
+  ]
+}
