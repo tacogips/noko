@@ -158,5 +158,5 @@ Executed only after the global D17 & D21 gate is satisfied:
 
 ## Related Plans
 
-- **Governed By**: `w6-lean-pkg-registry-resolve.md` (`formal/NokoSpec/Runtime/PkgRegistryResolve.lean`), `w6-lean-dirtxn-atomicity.md` (`formal/NokoSpec/Runtime/DirTxnAtomicity.lean`)
+- **Governed By**: `impl-plans/completed/w6-lean-pkg-registry-resolve.md` (`formal/NokoSpec/Runtime/PkgRegistryResolve.lean`), `impl-plans/completed/w6-lean-dirtxn-atomicity.md` (`formal/NokoSpec/Runtime/DirTxnAtomicity.lean`)
 - **Depends On**: `p5-dirtxn-retention.md` (T1-T3 `pinfs`/`dirtxn`), `p0-foundation-workspace.md`, `p0-foundation-fs-flock.md`, `p0-foundation-http-retry.md`, `p0-foundation-sqlite-process.md`

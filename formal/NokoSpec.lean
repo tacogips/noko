@@ -8,3 +8,4 @@ import NokoSpec.Foundation
 import NokoSpec.Protocol
 import NokoSpec.Agents
 import NokoSpec.Plugins
+import NokoSpec.Runtime

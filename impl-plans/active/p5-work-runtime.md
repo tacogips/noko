@@ -137,5 +137,5 @@ Executed only after the global D17 & D21 gate is satisfied:
 
 ## Related Plans
 
-- **Governed By**: `w6-lean-work-runtime.md` (`formal/NokoSpec/Runtime/WorkRuntime.lean`)
+- **Governed By**: `impl-plans/completed/w6-lean-work-runtime.md` (`formal/NokoSpec/Runtime/WorkRuntime.lean`)
 - **Depends On**: `p0-foundation-workspace.md`, `p0-foundation-sqlite-process.md`, `p0-foundation-fs-flock.md`, Phase 4 `noko-store`/`noko-session`/`noko-workflow`

@@ -2,7 +2,7 @@
 
 **Plan ID**: `w6-lean-retention-policy`
 **Workflow Mode**: issue-resolution (Wave 6 Lean 4 specification execution; Phase 5 Rust plans remain gated under D17/D21)
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (Parallelizable; zero dependencies)
 **Design Reference**: `design-docs/specs/design-work-pkg-registry.md#4-subsystem-3-retention-and-garbage-collection-cratescorenoko-retention`, `#73-formalnokospecruntimeretentionpolicylean`
 **Created**: 2026-11-28
@@ -63,13 +63,17 @@ Run in foreground from workspace root:
 
 ### Completion Criteria
 
-- [ ] `formal/NokoSpec/Runtime/RetentionPolicy.lean` defines all required retention, lock/tombstone/8-table write-fence, 5-field log, and GC models, all 6 theorem groups, and `#guard` checks
-- [ ] Both verification commands exit `0` with zero warnings, zero `sorry`/`admit`, zero custom axioms
-- [ ] Progress Log below updated by the implementing worker
+- [x] `formal/NokoSpec/Runtime/RetentionPolicy.lean` defines all required retention, lock/tombstone/8-table write-fence, 5-field log, and GC models, all 6 theorem groups, and `#guard` checks
+- [x] Both verification commands exit `0` with zero warnings, zero `sorry`/`admit`, zero custom axioms
+- [x] Progress Log below updated by the implementing worker
 
 ---
 
 ## 5. Progress Log
+
+### Session: 2026-11-28 (PLAN-WAVE-6 Step 6 Implementation)
+**Tasks Completed**: Implemented the standalone retention, tombstone, log, and GC models, proofs, and executable guards. Both scoped verification commands exited 0; logs are in `tmp/noko-plan-wave-6/w6-lean-retention-policy/`.
+**Notes**: Formal review remains pending. Runtime hub wiring and the full Lake build belong to the Wave 2 plan.
 
 ### Session: 2026-11-28 (PLAN-WAVE-6 Step 4 Plan Authoring)
 **Tasks Completed**: Plan authored for Wave 1 parallel fanout execution.

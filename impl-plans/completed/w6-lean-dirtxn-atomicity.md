@@ -2,7 +2,7 @@
 
 **Plan ID**: `w6-lean-dirtxn-atomicity`
 **Workflow Mode**: issue-resolution (Wave 6 Lean 4 specification execution; Phase 5 Rust plans remain gated under D17/D21)
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (Parallelizable; zero dependencies)
 **Design Reference**: `design-docs/specs/design-work-pkg-registry.md#32-unified-crash-safe-directory-transaction-engine-dirtxn`, `#63-mutable-workflow-registry-mutable`, `#64-deterministic-multi-scope-resolution-catalog-coordinator-consolidation-service-definition-routine-and-graphql-seams`, `#72-formalnokospecruntimedirtxnatomicitylean`
 **Created**: 2026-11-28
@@ -63,9 +63,9 @@ Run in foreground from workspace root:
 
 ### Completion Criteria
 
-- [ ] `formal/NokoSpec/Runtime/DirTxnAtomicity.lean` implements all primary and secondary models, `ReachableCrashState` (including `failed` + staging and lone final `sidecarOnly true`), all 6 theorem groups, and `#guard` checks
-- [ ] Both verification commands exit `0` with zero warnings, zero `sorry`/`admit`, zero custom axioms
-- [ ] Progress Log below updated by the implementing worker
+- [x] `formal/NokoSpec/Runtime/DirTxnAtomicity.lean` implements all primary and secondary models, `ReachableCrashState` (including `failed` + staging and lone final `sidecarOnly true`), all 6 theorem groups, and `#guard` checks
+- [x] Both verification commands exit `0` with zero warnings, zero `sorry`/`admit`, zero custom axioms
+- [x] Progress Log below updated by the implementing worker
 
 ---
 
@@ -74,6 +74,11 @@ Run in foreground from workspace root:
 ### Session: 2026-11-28 (PLAN-WAVE-6 Step 4 Plan Authoring)
 **Tasks Completed**: Plan authored for Wave 1 parallel fanout execution.
 **Notes**: Pure Lean 4.36.0 core + `Std` (zero `formal/.lake` writes during Wave 1).
+
+### Session: 2026-11-28 (PLAN-WAVE-6 Step 6 Implementation)
+**Tasks Completed**: Implemented the standalone DirTxn crash-state and recovery models, journal validation, mutable and consolidation recovery, six theorem groups, and executable edge-case checks.
+**Verification**: Standalone warning-as-error Lean check and the prohibited-construct scan passed.
+**Notes**: Formal review and Wave 2 integration remain downstream; no Lake build was run.
 
 ## Related Plans
 

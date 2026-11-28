@@ -2,7 +2,7 @@
 
 **Plan ID**: `w6-lean-work-runtime`
 **Workflow Mode**: issue-resolution (Wave 6 Lean 4 specification execution; Phase 5 Rust plans remain gated under D17/D21)
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (Parallelizable; zero dependencies)
 **Design Reference**: `design-docs/specs/design-work-pkg-registry.md#2-subsystem-1-work-runtime-cratescorenoko-work`, `#71-formalnokospecruntimeworkruntimelean`
 **Created**: 2026-11-28
@@ -64,9 +64,9 @@ Run in foreground from workspace root:
 
 ### Completion Criteria
 
-- [ ] `formal/NokoSpec/Runtime/WorkRuntime.lean` defines all required types, relational `WorkState` over `NokoSpec.Common.Rel`, transitions, all 7 proved theorems, and `#guard` checks
-- [ ] Both verification commands exit `0` with zero warnings, zero `sorry`/`admit`, zero custom axioms
-- [ ] Progress Log below updated by the implementing worker
+- [x] `formal/NokoSpec/Runtime/WorkRuntime.lean` defines all required types, relational `WorkState` over `NokoSpec.Common.Rel`, transitions, all 7 proved theorems, and `#guard` checks
+- [x] Both verification commands exit `0` with zero warnings, zero `sorry`/`admit`, zero custom axioms
+- [x] Progress Log below updated by the implementing worker
 
 ---
 
@@ -75,6 +75,19 @@ Run in foreground from workspace root:
 ### Session: 2026-11-28 (PLAN-WAVE-6 Step 4 Plan Authoring)
 **Tasks Completed**: Plan authored for Wave 1 parallel fanout execution.
 **Notes**: Sole Wave 1 plan authorized to build `NokoSpec.Common.Rel` into `formal/.lake/build` (`artifactRoots`).
+
+### Session: 2026-11-28 (PLAN-WAVE-6 Step 6 implementation)
+**Tasks Completed**: Added the relational model, initial transitions, proofs, and executable guards in `formal/NokoSpec/Runtime/WorkRuntime.lean`.
+**Remaining**: Strengthen the completion theorem to state the actual required-gate and finding membership condition; model orphan fencing and handover sealing as stateful transactions with their required effects; validate reservation eligibility and add comprehensive transition guards. Formal review and hub integration remain downstream.
+**Notes**: The warning-as-error compiler check passes on the initial model; compilation alone does not establish that these semantic obligations are complete.
+
+### Session: 2026-11-28 (PLAN-WAVE-6 Step 6 continuation)
+**Tasks Completed**: Added task eligibility checks, stateful orphan fencing and handover sealing, an explicit membership-based completion proof, and executable checks for reservation, sealing and takeover state changes. Fencing advances beyond both task and lease fences.
+**Verification**: Scoped warning-as-error Lean compilation and prohibited-token scan pass. Independent review and runtime hub wiring remain downstream.
+
+### Session: 2026-11-28 (W6-WR-TI-001 test-integrity revision)
+**Tasks Completed**: Removed the reservation postcondition guard; proved key uniqueness using `Rel.Table.upsert_unique` and single-live preservation from the input invariant and no-live condition. Tightened conflict and cancellation guards to check exact errors with populated records.
+**Verification**: `tmp/noko-plan-wave-6/w6-lean-work-runtime/ti-final-build.log` and `tmp/noko-plan-wave-6/w6-lean-work-runtime/ti-final-scan.log` record the scoped Lean build and prohibited-token scan. Independent review remains pending.
 
 ## Related Plans
 

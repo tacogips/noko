@@ -55,6 +55,9 @@ Large features are split into multiple related plans with cross-references.
 | [p3-plugin-gmarketing-gservice.md](active/p3-plugin-gmarketing-gservice.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-plugins-google-productivity.md` (#2, #3.5, #3.6, #5, #6.2) | 2026-11-28 |
 | [p3-plugin-ocr-youtube.md](active/p3-plugin-ocr-youtube.md) | Planning (Gated by D17, D21 & W3-AMEND-01) | `design-docs/specs/design-plugins-google-productivity.md` (#3.7, #4.3, #5, #6.2, #8) | 2026-11-28 |
 | [p3-plugin-notion-wrike.md](active/p3-plugin-notion-wrike.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-plugins-google-productivity.md` (#4.1, #4.2, #5, #6.2) | 2026-11-28 |
+| [p5-work-runtime.md](active/p5-work-runtime.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-work-pkg-registry.md` (#2, #7.1) | 2026-11-28 |
+| [p5-dirtxn-retention.md](active/p5-dirtxn-retention.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-work-pkg-registry.md` (#3, #4, #7.2, #7.3) | 2026-11-28 |
+| [p5-pkg-registry.md](active/p5-pkg-registry.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-work-pkg-registry.md` (#5, #6, #7.4) | 2026-11-28 |
 
 ## Completed Plans
 
@@ -64,6 +67,11 @@ Large features are split into multiple related plans with cross-references.
 | [w3-lean-google-docs-cal-mkt-svc.md](completed/w3-lean-google-docs-cal-mkt-svc.md) | 2026-11-28 | `design-docs/specs/design-plugins-google-productivity.md` (#3.2-#3.6, #6.2) |
 | [w3-lean-productivity-notion-wrike.md](completed/w3-lean-productivity-notion-wrike.md) | 2026-11-28 | `design-docs/specs/design-plugins-google-productivity.md` (#4.1, #4.2, #5, #6.2) |
 | [w3-lean-productivity-ocr-yt-hubs.md](completed/w3-lean-productivity-ocr-yt-hubs.md) | 2026-11-28 | `design-docs/specs/design-plugins-google-productivity.md` (#3.7, #4.3, #6, #8) |
+| [w6-lean-work-runtime.md](completed/w6-lean-work-runtime.md) | 2026-11-28 | `design-docs/specs/design-work-pkg-registry.md` (#2, #7.1) |
+| [w6-lean-dirtxn-atomicity.md](completed/w6-lean-dirtxn-atomicity.md) | 2026-11-28 | `design-docs/specs/design-work-pkg-registry.md` (#3.2, #6.3, #6.4, #7.2) |
+| [w6-lean-retention-policy.md](completed/w6-lean-retention-policy.md) | 2026-11-28 | `design-docs/specs/design-work-pkg-registry.md` (#4, #7.3) |
+| [w6-lean-pkg-registry-resolve.md](completed/w6-lean-pkg-registry-resolve.md) | 2026-11-28 | `design-docs/specs/design-work-pkg-registry.md` (#5.2, #6.4, #7.4) |
+| [w6-lean-runtime-hub.md](completed/w6-lean-runtime-hub.md) | 2026-11-28 | `design-docs/specs/design-work-pkg-registry.md` (#7, #7.5) |
 
 ## Phase Dependencies (for impl-exec-auto)
 

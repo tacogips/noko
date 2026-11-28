@@ -2,7 +2,7 @@
 
 **Plan ID**: `w6-lean-pkg-registry-resolve`
 **Workflow Mode**: issue-resolution (Wave 6 Lean 4 specification execution; Phase 5 Rust plans remain gated under D17/D21)
-**Status**: Ready
+**Status**: Completed
 **Wave**: 1 (Parallelizable; zero dependencies)
 **Design Reference**: `design-docs/specs/design-work-pkg-registry.md#52-integrity-digests-and-lockfiles-d21-w6-06`, `#64-deterministic-multi-scope-resolution-catalog-coordinator-consolidation-service-definition-routine-and-graphql-seams`, `#74-formalnokospecruntimepkgregistryresolvelean`
 **Created**: 2026-11-28
@@ -66,9 +66,9 @@ Run in foreground from workspace root:
 
 ### Completion Criteria
 
-- [ ] `formal/NokoSpec/Runtime/PkgRegistryResolve.lean` implements framed encoding, workflow & D20 plugin resolution, lock replay, acyclic `topoSort`, all 6 theorem groups, and `#guard` checks
-- [ ] Both verification commands exit `0` with zero warnings, zero `sorry`/`admit`, zero custom axioms
-- [ ] Progress Log below updated by the implementing worker
+- [x] `formal/NokoSpec/Runtime/PkgRegistryResolve.lean` implements framed encoding, workflow & D20 plugin resolution, lock replay, acyclic `topoSort`, all 6 theorem groups, and `#guard` checks
+- [x] Both verification commands exit `0` with zero warnings, zero `sorry`/`admit`, zero custom axioms
+- [x] Progress Log below updated by the implementing worker
 
 ---
 
@@ -88,6 +88,15 @@ Run in foreground from workspace root:
   4. Within that winning scope: if no matching entry is enabled (`enabledWinning = []`), return `.pluginDisabled` (blocking fallback to any enabled lower-scope plugin); if `>= 2` enabled matching entries/actions exist, return `.ambiguousBinding`; otherwise inspect the unique enabled winning entry's `digestCheck` (`.verified` -> `.resolved` with `action.hostScopes.filter (· ∈ policyCeiling)`, else `.digestMismatch` with zero lower-scope fallthrough).
   5. Add theorem `resolvePlugin_disabled_blocks_fallback` (alongside the 6 required theorem groups) and a `#guard` check confirming a disabled higher-scope plugin shadows an enabled lower-scope plugin and returns `.pluginDisabled`.
 - **Unchanged Scope & Guardrails**: No design change is required (matches accepted `design-docs/specs/design-work-pkg-registry.md` §6.4 verbatim). `writePaths`, `sharedPaths`, `artifactRoots`, `dependsOn`, and verification commands remain unchanged. Previously accepted Wave 1 plans (`w6-lean-work-runtime`, `w6-lean-dirtxn-atomicity`, `w6-lean-retention-policy`) are recorded in `acceptedDependencies` and are not re-dispatched.
+
+### Session: 2026-11-28 (PLAN-WAVE-6 Step 6 partial implementation)
+**Tasks Completed**: Added D20 plugin scope selection and executable guards for disabled shadowing, exclusion, ambiguity, pinned executable and policy ceiling. Added exact-pair lock replay, its iff proof, and mismatch checks.
+**Remaining**: Implement framed package encoding and proofs, workflow resolution and proofs, topological sort and proofs, and the required general plugin theorems and remaining guards. Complete final verification before review.
+
+### Session: 2026-11-28 (PLAN-WAVE-6 Step 6 continuation 1)
+**Tasks Completed**: Added framed package encoding with duplicate-path rejection and injectivity proofs; workflow scope, rank and digest resolution with membership, project confinement and rank-optimality proofs; and fuel-bounded graph sorting with dependency-order and cycle-rejection proofs. Added plugin exclusion, disabled-winning-scope, ambiguity and policy-ceiling theorems and executable regression guards.
+**Additional proof**: Every resolved plugin has a matching enabled entry with verified digest, the pinned executable, and exactly the manifest scopes intersected with the policy ceiling.
+**Completed**: Proved unique-origin permutation determinism and fail-closed winner digest handling. The standalone Lean compilation and prohibited-token scan both exited 0; logs are in `tmp/noko-plan-wave-6/w6-lean-pkg-registry-resolve/continuation1-final-lean.log` and `continuation1-final-prohibited.log`. Formal review and Wave 2 hub integration remain downstream.
 
 ## Related Plans
 

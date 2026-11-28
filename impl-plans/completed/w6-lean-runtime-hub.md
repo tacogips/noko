@@ -2,7 +2,7 @@
 
 **Plan ID**: `w6-lean-runtime-hub`
 **Workflow Mode**: issue-resolution (Wave 6 Lean 4 specification execution; Phase 5 Rust plans remain gated under D17/D21)
-**Status**: Ready (Depends on Wave 1 Lean Plans)
+**Status**: Completed
 **Wave**: 2 (Serial integration after all 4 Wave 1 Lean plans complete)
 **Design Reference**: `design-docs/specs/design-work-pkg-registry.md#7-lean-4-formal-specifications-formalnokospecruntime`, `#75-mandatory-formal-verification-command`
 **Created**: 2026-11-28
@@ -64,11 +64,11 @@ Run in foreground from workspace root:
 
 ### Completion Criteria
 
-- [ ] `formal/NokoSpec/Runtime.lean` imports all 4 `NokoSpec.Runtime.*` modules
-- [ ] `formal/NokoSpec.lean` preserves all 10 prior imports and adds `import NokoSpec.Runtime`
-- [ ] Full `cd formal && lake build` (`-DwarningAsError=true`) and dual-grep verification exit `0`
-- [ ] Global custom-axiom / `implemented_by` scan exits `0`
-- [ ] Progress Log below updated by the implementing worker
+- [x] `formal/NokoSpec/Runtime.lean` imports all 4 `NokoSpec.Runtime.*` modules
+- [x] `formal/NokoSpec.lean` preserves all 10 prior imports and adds `import NokoSpec.Runtime`
+- [x] Full `cd formal && lake build` (`-DwarningAsError=true`) and dual-grep verification exit `0`
+- [x] Global custom-axiom / `implemented_by` scan exits `0`
+- [x] Progress Log below updated by the implementing worker
 
 ---
 
@@ -76,6 +76,9 @@ Run in foreground from workspace root:
 
 ### Session: 2026-11-28 (PLAN-WAVE-6 Step 4 Plan Authoring)
 **Tasks Completed**: Plan authored for Wave 2 serial hub wiring and full `lake build` verification.
+
+### Session: 2026-11-28 (PLAN-WAVE-6 Step 6 Implementation)
+**Tasks Completed**: Added the ordered runtime hub imports and appended the runtime hub to the top-level imports. Full Lake build and both fail-closed scans exited 0. Formal review remains pending.
 
 ## Related Plans
 
