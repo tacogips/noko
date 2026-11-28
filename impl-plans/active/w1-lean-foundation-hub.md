@@ -70,6 +70,12 @@ Run in foreground from workspace root:
 ### Session: 2026-11-28 (Wave 1 Plan Creation)
 **Tasks Completed**: Plan authored for Wave 2 serial hub wiring and full `lake build` verification.
 
+## Amendment 2026-11-28 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker Resolved**: Proactively aligned Wave 2 with the Wave 1 blocked-wave amendment (`workflowMode` changed from `"design-and-implement"` to `"issue-resolution"` so Step 6's admission gate succeeds cleanly after Wave 1 completes).
+- **Authority & Workflow-Mode Decision**: Authoritative workflow mode is `issue-resolution` for Step 6 execution of `w1-lean-foundation-hub`. Once all four Wave 1 plans succeed, the implementing worker is authorized to create `formal/NokoSpec/Foundation.lean`, update `formal/NokoSpec.lean`, run full `cd formal && lake build && ! grep -rnE '\b(sorry|admit)\b' NokoSpec NokoSpec.lean`, and update this file's Progress Log.
+- **Unchanged Scope & Guardrails**: No extra `writePaths` are required (`sharedPaths` remains empty; `dependsOn` stays all four Wave 1 plans). The D17/D21 constraint forbidding edits to `src/`, `Cargo.toml`, `mise.toml`, `AGENTS.md`, `CLAUDE.md`, `formal/NokoSpec/Common/*`, and gated `p0-*.md` Rust plans remains strictly in force.
+
 ## Related Plans
 
 - **Depends On**: `w1-lean-fsafe-flock.md`, `w1-lean-httpx-retry.md`, `w1-lean-cron-routine.md`, `w1-lean-cliargs.md`

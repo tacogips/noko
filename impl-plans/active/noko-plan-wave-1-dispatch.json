@@ -1,6 +1,6 @@
 {
   "taskId": "noko-plan-wave-1",
-  "workflowMode": "design-and-implement",
+  "workflowMode": "issue-resolution",
   "implementationBranch": "plan/wave1-architecture-foundation",
   "baseBranch": "main",
   "remote": "origin",
@@ -50,6 +50,10 @@
       {
         "decision": "Index all 11 active plans in impl-plans/README.md (W1-PLAN-04)",
         "rationale": "Maintains complete plan discoverability across both executable Lean 4 Wave 1-2 plans and gated Phase 0 Rust blueprints."
+      },
+      {
+        "decision": "Amendment 2026-11-28 round 1: align workflowMode to issue-resolution for Wave 1-2 Lean 4 implementation dispatch",
+        "rationale": "Resolved blocked-wave-scope-or-contract for w1-lean-fsafe-flock, w1-lean-httpx-retry, w1-lean-cron-routine, and w1-lean-cliargs (plus proactive alignment of w1-lean-foundation-hub) by changing dispatch workflowMode from design-and-implement to issue-resolution while preserving stable plan IDs, disjoint writePaths, empty sharedPaths, and originalHead."
       }
     ],
     "intentionalTradeoffs": [

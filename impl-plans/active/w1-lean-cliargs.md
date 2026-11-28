@@ -69,6 +69,12 @@ Run in foreground from workspace root (read-only against `formal/.lake`):
 ### Session: 2026-11-28 (Wave 1 Plan Creation)
 **Tasks Completed**: Plan authored for Wave 1 fanout execution.
 
+## Amendment 2026-11-28 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker Resolved**: Wave 1 Step 6 worker blocked because `impl-plans/active/noko-plan-wave-1-dispatch.json` declared `workflowMode: "design-and-implement"` while Step 6's admission gate requires `workflowMode: "issue-resolution"`.
+- **Authority & Workflow-Mode Decision**: Authoritative workflow mode is amended to `issue-resolution` for Step 6 execution of `w1-lean-cliargs` to resolve `noko-plan-wave-1`'s Lean 4 Foundation specification deliverable. The implementing worker is authorized to create `formal/NokoSpec/Foundation/CliArgs.lean`, run the plan's read-only Lean verification commands, and update this file's Progress Log.
+- **Unchanged Scope & Guardrails**: No extra `writePaths` are required (`sharedPaths` remains empty). The D17/D21 constraint forbidding edits to `src/`, `Cargo.toml`, `mise.toml`, `AGENTS.md`, `CLAUDE.md`, `formal/NokoSpec/Common/*`, `formal/NokoSpec/Foundation.lean`, `formal/NokoSpec.lean`, and gated `p0-*.md` Rust plans remains strictly in force.
+
 ## Related Plans
 
 - **Next**: `w1-lean-foundation-hub.md` (Wave 2)
