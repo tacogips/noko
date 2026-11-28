@@ -4,7 +4,7 @@
   "implementationBranch": "impl/p4a-workflow-memory-session-loop",
   "baseBranch": "impl/p4a-workflow-memory-session-loop",
   "remote": "origin",
-  "originalHead": "048f8cf98bc82c4f2a347c55df061f56d7b82522",
+  "originalHead": "34468d0d0215b6d7d048b394b2f8808794a7506c",
   "designDocPaths": [
     "design-docs/specs/architecture.md",
     "design-docs/specs/design-workflow-runner.md",
@@ -84,6 +84,10 @@
         "rationale": "Preserves autocommit PRAGMA journal_mode = WAL separation, staged GenerationNoPath discard routing with separate ExclusiveRootAuthority-gated present-main discard and absent-main orphan cleanup, and LoopConvergence.lean recordGateVisit precedence (Skipped non-blocking; GateVisitsExceeded at equality >= max_gate_visits)."
       },
       {
+        "decision": "IMPL-04A-CONT-DES-04 and IMPL-04A-CONT-DREV-03: Unified outputschema pattern_match_timeout across both regex engines and three distinct regex regression traces in noko-session",
+        "rationale": "Keeps patterns without advanced constructs (including plain `(a+)+b`) on the linear-time `regex` DFA fast path without backtracking exhaustion when within budget, enforces `pattern_match_timeout` uniformly across both engines (failing closed with `OutputSchemaError::PatternMatchTimeout { path, pattern }`, no verdict, and zero publication even on an otherwise-matching fast-path candidate), and verifies `fancy-regex` backtrack-limit exhaustion using advanced backtracking vectors `^(a|aa)+\\1b` and `^(a|aa)+(?=\\1b)` matching crates/foundation/noko-regexpx/tests/behavior.rs:46,111."
+      },
+      {
         "decision": "2-wave acyclic 1-crate-per-child DAG: Wave 1 [p4a-04-noko-session] -> Wave 2 parallel [p4a-05-noko-store-sqlite, p4a-06-noko-loop]",
         "rationale": "noko-session defines the pure traits and domain models consumed by both noko-store-sqlite and noko-loop; running Wave 2 in parallel with disjoint writePaths maximizes throughput while preventing cross-crate signature drift."
       }
@@ -94,7 +98,7 @@
       "Keep select_terminal_corridor purely topological for Lean parity and enforce review-gate exclusion in dedicated gate-aware corridor/reserve helpers."
     ],
     "supportedEdgeCases": [
-      "noko-session: UAX #29 extended grapheme-cluster length counting, canonical Rust regex/fancy-regex possessive-to-atomic normalization preserving escaped \\++ and character classes [a++], PatternMatchTimeout returning Err (never Rejected, never publishing), _rielaInput $rielaElidedKeys/$rielaSameAs deduplication, strict BackendSessionId binding, and all 5 D18 stall RunEvent camelCase wire payloads.",
+      "noko-session: UAX #29 extended grapheme-cluster length counting, canonical Rust regex/fancy-regex possessive-to-atomic normalization preserving escaped \\++ and character classes [a++], unified pattern_match_timeout enforcement across both regex engines with three distinct traces (in-budget plain `(a+)+b` -> fast-path Rejected, advanced `^(a|aa)+\\1b`/`^(a|aa)+(?=\\1b)` backtrack limit -> PatternMatchTimeout, and over-budget fast-path deadline -> PatternMatchTimeout with field path, original pattern, no verdict, and zero publication), _rielaInput $rielaElidedKeys/$rielaSameAs deduplication, strict BackendSessionId binding, and all 5 D18 stall RunEvent camelCase wire payloads.",
       "noko-store-sqlite: gen 0..=14 matrix, literal lower(substr(name, 1, 7)) <> 'sqlite_' preserving sqliteX_records, full WAL sidecar state coverage (cleanly closed absent -wal/-shm, 0-byte -wal, non-empty -wal with absent/present -shm, -shm-only without -wal), staged GenerationNoPath discard routing, separate absent-main orphan cleanup without main_db flock, autocommit DELETE -> WAL transition, work-attempt terminal-write guard, recursive payload release, nested invocation journal phase precedence, and IMPL-04A-CONT-DREV-02 definition-history traces (pinned abandoned redo retention, corrupt-link/cycle fail-closed reconstruction, caller Tx<'_> rollback).",
       "noko-loop: IMPL-04A-DES-03 traces ([Skipped, Rejected, NeedsWork] and [Rejected, NeedsWork] at max_gate_visits = 2), GateVisitsExceeded precedence over RepeatedFindingsStall, IMPL-04A-CONT-DREV-01 gate-dependent (start -> review -> finish -> None / loop_stall) and gate-free (start -> wrapup -> finish -> Some + reserve) corridor traces, condition-aware local transition checks, boundary-aware literal contains_nested_process, component-wise write-root allowlist checks, and monotonic single-trigger budgets."
     ],
@@ -140,7 +144,7 @@
       "acceptanceCriteria": [
         "Pure noko-session models, inbox ($rielaElidedKeys/$rielaSameAs), MemStore, object-safe boxed-future contracts (including FollowUpSender and PluginResolver binding AuthorizedPluginTarget), RunEvent (including 5 D18 stall variants), 21-keyword + UAX #29 grapheme + canonical bounded regex outputschema, and staged publication are implemented.",
         "Zero SQLite dependencies or features exist in crates/core/noko-session.",
-        "All regex, grapheme, inbox, contract, and publication test cases in impl-plans/active/p4a-04-noko-session.md Section 4 pass.",
+        "All regex, grapheme, inbox, contract, and publication test cases in impl-plans/active/p4a-04-noko-session.md Section 4 pass, including all three distinct IMPL-04A-CONT-DES-04 / IMPL-04A-CONT-DREV-03 traces (in-budget plain `(a+)+b` -> fast-path Rejected, advanced `^(a|aa)+\\1b` / `^(a|aa)+(?=\\1b)` -> PatternMatchTimeout, and over-budget fast-path deadline -> PatternMatchTimeout with field path, original pattern, no verdict, and zero publication).",
         "Every .rs file is strictly < 1000 lines, unsafe_code = \"forbid\", zero std::env in src/, zero \"gateway\" in diagnostics; all scoped verification commands pass with exit code 0; Progress Log updated."
       ],
       "verification": [

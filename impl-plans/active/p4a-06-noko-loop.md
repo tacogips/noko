@@ -129,7 +129,7 @@ Run in foreground from repo root (all must exit `0`):
 - `CARGO_TERM_QUIET=true cargo fmt -p noko-loop -- --check`
 - `CARGO_TERM_QUIET=true cargo clippy -p noko-loop --all-targets --locked -- -D warnings`
 - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-loop --locked`
-- `CARGO_TERM_QUIET=true cargo tree -p noko-loop -e normal` -> confirms zero SQLite/`noko-memory`/`noko-store-sqlite` dependencies.
+- `CARGO_TERM_QUIET=true cargo tree -p noko-loop -e normal --locked` -> confirms zero SQLite/`noko-memory`/`noko-store-sqlite` dependencies.
 
 ### Completion Criteria
 

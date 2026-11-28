@@ -36,6 +36,7 @@ Implement `crates/core/noko-session` as a **strictly pure, SQLite-free** crate c
 - Object-safe `Pin<Box<dyn Future<Output = ...> + Send + '_>>` async traits (no `async-trait`): `crates/foundation/noko-clock/src/lib.rs:Clock`.
 - Frozen workflow leaf types & plugin targets: `crates/core/noko-workflow/src/review_finding.rs:ReviewFinding`, `crates/core/noko-workflow/src/plugin.rs:AuthorizedPluginTarget`, `crates/core/noko-workflow/src/model/ids.rs:{WorkflowId, NodeId, StepId, TransitionLabel}`, `crates/core/noko-workflow/src/model/transition.rs:TransitionTarget`, `crates/core/noko-workflow/src/loop_evidence.rs:{GateResult, RecoveryLineage}`.
 - Pinned no-follow file staging: `crates/foundation/noko-fsafe/src/root.rs:Root`.
+- Advanced `fancy-regex` backtracking-limit reference cases: `crates/foundation/noko-regexpx/tests/behavior.rs:bounded_backtracking` (`^(a|aa)+\1b`, `backtrack_limit: 100`, `"a".repeat(30)`) and `crates/foundation/noko-regexpx/tests/behavior.rs:actual_fancy_backtracking_obeys_limit` (`^(a|aa)+(?=\1b)`, `backtrack_limit: 100`, `"a".repeat(30)`).
 - Umbrella contract: `impl-plans/active/p4-session-store.md` (S1 & S2).
 
 ---
@@ -94,11 +95,12 @@ All files under `crates/core/noko-session/src/` (split submodules so every file 
   - Check `completion_passed` first; require top-level schema admitting JSON object.
   - Validate all 21 supported JSON Schema keywords (`type`, `properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `uniqueItems`, `enum`, `const`, `minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `anyOf`, `oneOf`, `allOf`), distinguishing strict integer vs float semantics.
   - `grapheme.rs`: pure-Rust UAX #29 extended grapheme-cluster counter (handling CRLF, Hangul, combining marks, Regional Indicator pairs, ZWJ emoji sequences) for `minLength`/`maxLength`.
-  - `regex_engine.rs` (`W5-DES-06/08`, `U-P4-06`):
+  - `regex_engine.rs` (`W5-DES-06/08`, `U-P4-06`, `IMPL-04A-CONT-DES-04`, `IMPL-04A-CONT-DREV-03`):
     - One canonical Rust `regex-syntax`/`fancy-regex` Unicode dialect where without `(?s)` dot `.` matches `\r` and NOT `\n`.
-    - Inspect AST with `regex_syntax::Parser`; route patterns with no advanced constructs (no lookaround, backreferences, atomic groups, possessive quantifiers) to linear-time `regex::Regex`.
+    - Inspect AST with `regex_syntax::Parser`; route patterns with no advanced constructs (no lookaround, backreferences, atomic groups, possessive quantifiers — including plain `(a+)+b`) to linear-time `regex::Regex`. Fast-path matches execute without backtracking exhaustion and yield ordinary `ValidationStatus::Accepted`/`ValidationStatus::Rejected` verdicts **only when evaluation completes within `options.pattern_match_timeout`**.
     - Bounded syntax-aware parser normalizing possessive quantifiers (`X++`, `X*+`, `X?+`, `X{m,n}+`) into atomic equivalents (`(?>X+)`, etc.), respecting escapes, character classes `[...]`, and group boundaries `(...)`.
-    - Evaluate advanced patterns with bounded `fancy_regex::RegexBuilder` enforcing nonzero `backtrack_limit` and `pattern_match_timeout`; map timeouts/backtrack exhaustion to `Err(OutputSchemaError::PatternMatchTimeout { path, pattern })` (NEVER `Rejected`, NEVER publishes).
+    - Enforce `options.pattern_match_timeout` uniformly across **both** engines (`regex` DFA fast path and bounded `fancy-regex`): exceeding `pattern_match_timeout` on either engine — even when the underlying match would have succeeded — OR exhausting `fancy_regex::RegexBuilder::backtrack_limit` (`RuntimeError::BacktrackLimitExceeded | RuntimeError::StackOverflow`) on bounded `fancy-regex` MUST return `Err(OutputSchemaError::PatternMatchTimeout { path, pattern })` carrying the field `path` and **original** `pattern` (NEVER `Accepted`, NEVER `Rejected`, NEVER publishes).
+    - Keep an internal/crate-private timer seam (or `noko_clock::Clock` / elapsed-time helper) alongside live `Instant` checks so over-budget fast-path deadline exhaustion is tested deterministically without wall-clock flakiness.
   - `extract.rs`: candidate extraction in exact order: (1) complete trimmed JSON, (2) fenced code block preferring `json` tag, (3) string-aware balanced `{...}` object scanner.
 
 ### 3.4 Staged Publication (`publication.rs`)
@@ -113,6 +115,8 @@ All files under `crates/core/noko-session/src/` (split submodules so every file 
 
 - **Pitfalls**:
   - Do NOT treat `OutputSchemaError::PatternMatchTimeout` as `ValidationStatus::Rejected` — it has NO verdict and MUST prevent publication.
+  - Do NOT exempt linear-time `regex` DFA fast-path matches from `ValidatorOptions::pattern_match_timeout` (`IMPL-04A-CONT-DREV-03`): if elapsed match time exceeds the configured deadline on either engine (even for an otherwise-matching candidate), fail closed with `Err(OutputSchemaError::PatternMatchTimeout { path, pattern })` carrying the field path and original pattern, no verdict, and zero publication.
+  - Do NOT route plain `(a+)+b` through `fancy-regex` to force a timeout (`IMPL-04A-CONT-DES-04`): plain `(a+)+b` has no advanced constructs, MUST stay on the linear-time `regex` DFA fast path (yielding ordinary `ValidationStatus::Rejected` on `"a".repeat(30) + "!"` when within budget), while backtracking-limit exhaustion is exercised with advanced `fancy-regex` patterns (`^(a|aa)+\1b` and `^(a|aa)+(?=\1b)`).
   - Do NOT naively regex-replace `++` inside character classes `[a++]` or escaped `\++` during possessive-to-atomic normalization; use a syntax-aware scanner.
   - Do NOT let `a.b` reject `a\rb` or match `a\nb` without dotall (`(?s)`).
   - Verify `RunEvent` wire JSON serializes `snake_case` `"type"` and `camelCase` payload fields matching `design-node-stall-recovery.md` §9.
@@ -120,8 +124,11 @@ All files under `crates/core/noko-session/src/` (split submodules so every file 
   - Models & inbox: `SessionId` rejects empty, leading `-`/`.`, `..`, `/`, len `> 128`; accepts valid 1..=128 chars; `MemStore` parity; `_rielaInput` deduplicates identical nested payloads with `$rielaElidedKeys` / `$rielaSameAs`; `ReviewFinding` extraction and projection diagnostics.
   - Contracts & events: `FollowUpSender` rejects empty `BackendSessionId` and propagates child `CancellationToken` cancellation; `PluginResolver` binds `AuthorizedPluginTarget`; all 5 D18 stall `RunEvent` variants serialize with exact wire keys (`idleSeconds`, `consecutiveNudges`, `handoverRestarts`, `nudgeIndex`, `nudgePrompt`, `restartIndex`, `handoverRestartIndex`, `previousExecutionId`).
   - Output schema: all 21 JSON Schema keywords, `completion_passed == false` gate, top-level non-object schema rejected, grapheme-cluster length (`e\u{0301}` = 1, flag pair = 1, ZWJ sequence = 1), integer vs float (`1.0` vs `1.5`), `anyOf`/`oneOf`/`allOf`, `uniqueItems`.
-  - Canonical regex vectors (`p4-session-store.md` matrix): `a.b` matches `"a\rb"` and rejects `"a\nb"`; `a{1,2}+a` matches `"aaa"`, rejects `"aa"`; `a++b` matches `"aaab"`; `a*+a` rejects `"aaa"`; `a?+a` matches `"aa"`, rejects `"a"`; `(?>a+)b` matches `"aaab"`, `(?>a+)a` rejects `"aaa"`; catastrophic backtracking `(a+)+b` on long `"a...a!"` yields `Err(OutputSchemaError::PatternMatchTimeout { .. })`; escaped `\++` and class `[a++]` unaffected by normalization; differential tests confirm fast `regex` and bounded `fancy-regex` agree on eligible subset.
-  - Candidate extraction & publication: complete JSON > json fence > generic fence > balanced object scanner; strict ordering (`Reconciler -> Decider -> Stage -> PreCommitHook -> Commit`) and rollback on hook error or `PatternMatchTimeout` with zero committed messages.
+  - Canonical regex vectors (`p4-session-store.md` matrix, `IMPL-04A-CONT-DES-04`, `IMPL-04A-CONT-DREV-03`): `a.b` matches `"a\rb"` and rejects `"a\nb"`; `a{1,2}+a` matches `"aaa"`, rejects `"aa"`; `a++b` matches `"aaab"`; `a*+a` rejects `"aaa"`; `a?+a` matches `"aa"`, rejects `"a"`; `(?>a+)b` matches `"aaab"`, `(?>a+)a` rejects `"aaa"`; escaped `\++` and class `[a++]` unaffected by normalization; differential tests confirm fast `regex` and bounded `fancy-regex` agree on eligible subset within budget; plus all three distinct budget/fast-path regression traces:
+    1. *In-budget plain fast-path control*: plain `(a+)+b` on `"a".repeat(30) + "!"` within budget stays on the linear-time `regex` DFA fast path and returns ordinary `Ok(ValidationStatus::Rejected)` (NOT `PatternMatchTimeout`).
+    2. *Advanced `fancy-regex` backtrack-limit exhaustion*: `^(a|aa)+\1b` and `^(a|aa)+(?=\1b)` on `"a".repeat(30)` with `backtrack_limit: 100` (matching `crates/foundation/noko-regexpx/tests/behavior.rs:46,111`) return `Err(OutputSchemaError::PatternMatchTimeout { path, pattern })` with field `path` and original `pattern`, no verdict, and zero publication.
+    3. *Over-budget fast-path wall-clock deadline exhaustion*: a fast-path-eligible pattern (such as plain `(a+)+b` on a matching candidate `"a...ab"`) whose elapsed match time exceeds a small nonzero `pattern_match_timeout` fails closed with `Err(OutputSchemaError::PatternMatchTimeout { path, pattern })` carrying the field `path` and original `pattern`, no verdict, and zero publication (never returning `Accepted`).
+  - Candidate extraction & publication: complete JSON > json fence > generic fence > balanced object scanner; strict ordering (`Reconciler -> Decider -> Stage -> PreCommitHook -> Commit`) and rollback on hook error or `PatternMatchTimeout` (both advanced backtrack exhaustion and over-budget fast-path deadline exhaustion) with zero committed messages.
 
 ---
 
@@ -132,13 +139,13 @@ Run in foreground from repo root (all must exit `0`):
 - `CARGO_TERM_QUIET=true cargo fmt -p noko-session -- --check`
 - `CARGO_TERM_QUIET=true cargo clippy -p noko-session --all-targets --locked -- -D warnings`
 - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-session --locked`
-- `CARGO_TERM_QUIET=true cargo tree -p noko-session -e normal` -> confirms zero `rusqlite`, `noko-sqlitex`, `noko-memory`, or `noko-store-sqlite` dependencies.
+- `CARGO_TERM_QUIET=true cargo tree -p noko-session -e normal --locked` -> confirms zero `rusqlite`, `noko-sqlitex`, `noko-memory`, or `noko-store-sqlite` dependencies.
 
 ### Completion Criteria
 
 - [ ] Pure `noko-session` models, inbox, `MemStore`, contracts, `RunEvent`, 21-keyword + canonical regex `outputschema`, and staged `publication` implemented
 - [ ] Zero SQLite dependencies or features in `crates/core/noko-session`
-- [ ] All regex, grapheme, inbox, contract, and publication test cases pass
+- [ ] All regex, grapheme, inbox, contract, and publication test cases pass, including all three distinct `IMPL-04A-CONT-DES-04` / `IMPL-04A-CONT-DREV-03` traces (in-budget plain `(a+)+b` rejection, advanced `^(a|aa)+\1b`/`^(a|aa)+(?=\1b)` backtrack exhaustion, and over-budget fast-path deadline exhaustion with zero publication)
 - [ ] Every `.rs` file is strictly `< 1000` lines, `unsafe_code = "forbid"`, zero `std::env`, zero `"gateway"` in diagnostics
 - [ ] All scoped verification commands pass with exit code `0`; Progress Log updated
 
@@ -153,3 +160,7 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (IMPL-04A-CONT Step 4 Plan Alignment)
 - Aligned plan as `IMPL-04A-CONT` Wave 1 (`dependsOn: []`) consuming frozen `crates/core/noko-workflow` at HEAD `048f8cf`.
 - Updated `noko_workflow::plugin::AuthorizedPluginTarget` reference to `crates/core/noko-workflow/src/plugin.rs`, aligned `FollowUpSender` boxed-future contract with `design-node-stall-recovery.md` §6 (`IMPL-04A-CONT-DES-02`), and pinned cross-crate `SessionSnapshot`/`StepExecution`/`WorkflowMessage`/`StoreError` fields consumed by parallel Wave 2 (`p4a-05-noko-store-sqlite` and `p4a-06-noko-loop`).
+
+### Session: 2026-11-29 (IMPL-04A-CONT Step 4 Backtracking & Deadline Alignment)
+- Reconciled prior abandoned partial-implementation note (HEAD `34468d0` retains stub `crates/core/noko-session/src/lib.rs`; full Wave 1 implementation starts cleanly from stub).
+- Applied accepted `IMPL-04A-CONT-DES-04` and Step 3 `IMPL-04A-CONT-DREV-03`: replaced the stale plain `(a+)+b` timeout expectation with the three distinct regression traces (in-budget plain `(a+)+b` fast-path `Rejected`, advanced `^(a|aa)+\1b` / `^(a|aa)+(?=\1b)` backtrack-limit `PatternMatchTimeout`, and over-budget fast-path `pattern_match_timeout` failing closed with field `path`, original `pattern`, no verdict, and zero publication).
