@@ -1,0 +1,196 @@
+{
+  "taskId": "noko-plan-wave-1",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "plan/wave1-architecture-foundation",
+  "baseBranch": "main",
+  "remote": "origin",
+  "originalHead": "ef1baed9a3239fee2e285ad2fb7cf99d9880cfe2",
+  "designDocPaths": [
+    "design-docs/specs/decisions.md",
+    "design-docs/specs/architecture.md",
+    "design-docs/specs/command.md",
+    "design-docs/specs/dependencies.md",
+    "design-docs/specs/design-lean-verification.md"
+  ],
+  "evidenceRoot": "tmp/noko-plan-wave-1",
+  "reviewContext": {
+    "issueReference": "noko-plan-wave-1",
+    "userProblem": "Author and verify the Wave 1 master Rust + GPUI design documents, Phase 0 Foundation and Release Rust implementation plans, and sorry-free Lean 4.36.0 formal specifications and proofs for all seven Foundation domains under formal/NokoSpec/Foundation/.",
+    "requiredOutcomes": [
+      "design-docs/specs/{architecture,command,dependencies,design-lean-verification}.md define the Rust + GPUI noko system aligned with decisions.md D1-D21.",
+      "impl-plans/active/p0-*.md define complete, Rust-idiomatic Phase 0 Foundation and Release blueprints (gated from Rust execution in Wave 1 by D17/D21).",
+      "formal/NokoSpec/Foundation/{Fsafe,Httpx,Retry,Flock,Cron,Routine,CliArgs}.lean, formal/NokoSpec/Foundation.lean, and formal/NokoSpec.lean compile cleanly under `cd formal && lake build` (-DwarningAsError=true) with zero sorry, zero admit, zero custom axioms, and zero implemented_by overrides."
+    ],
+    "nonGoals": [
+      "Writing Rust production code in src/ or modifying Cargo.toml, mise.toml, AGENTS.md, or CLAUDE.md.",
+      "Executing the six Phase 0 Rust blueprint plans (impl-plans/active/p0-*.md) during this Lean 4 specification wave.",
+      "Modifying read-only reference repositories (/Users/taco/gits/tacogips/vemna, /Users/taco/gits/tacogips/riela).",
+      "Pushing to git remotes, switching branches, or merging branches."
+    ],
+    "constraints": [
+      "PLANNING + LEAN 4 SPECIFICATION PHASE ONLY: do not edit src/, Cargo.toml, mise.toml, AGENTS.md, CLAUDE.md, or formal/NokoSpec/Common/*.",
+      "Follow design-docs/specs/decisions.md D1-D21: Rust-idiomatic feature parity (D15/D19), noko / noko-* naming (D14), no 'gateway' in user-facing text (D12), GPUI desktop (D17), standalone Apple macOS commands with Swift helper exception (D16), Node Stall Watchdog first-class (D18), herdr-style noko-plugin.toml plugin architecture with loosely-coupled workspace crates (D20), and verified Lean 4 specifications before Rust coding (D21).",
+      "Every Lean 4 file must compile cleanly under Lean 4.36.0 with -DwarningAsError=true, zero sorry/admit, zero custom axioms, zero implemented_by, and no external Mathlib dependencies.",
+      "Wave 1 parallel workers must use read-only `lake env lean -DwarningAsError=true` instead of concurrent `lake build`; only Wave 2 serial plan `w1-lean-foundation-hub` runs full `lake build`.",
+      "Write everything in English without emojis; no tool attribution, Co-Authored-By, or private email addresses."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "Align all design docs and Phase 0 plans with D20 plugin architecture and D21 catalog counts (W1-PLAN-01)",
+        "rationale": "Eliminated stale addon/worker terminology and aligned all documents on noko-plugin.toml, noko-plugin-apple in the 5-crate unsafe_code = \"deny\" list, D20 loose-coupling checks in noko-archtest, and 24 units / 55 binaries / 54 formulas / 1 cask."
+      },
+      {
+        "decision": "Separate strictly monotonic Httpx Failure.stage from fail-closed bytesWritten and pin Retry script as total Nat -> Step (W1-PLAN-02)",
+        "rationale": "Prevents stage regression on dnsDone false so classify_stage_mono_step (with t.observerAttached = true and t.preCanceled = false) holds simultaneously with fail-closed Outcome.unknown and Common.WriteRetry integration; total script removes empty-list corner cases in run_non_idempotent_at_most_one."
+      },
+      {
+        "decision": "Dispatch only the 5 pairwise-disjoint Lean 4 plans in a 2-wave DAG while gating the 6 p0-*.md Rust plans (W1-PLAN-03)",
+        "rationale": "Honors D17/D21 and workflowInput.constraints (planning + Lean 4 specification phase only) while executing all 7 Foundation Lean modules in parallel Wave 1 followed by serial Wave 2 hub wiring and full lake build."
+      },
+      {
+        "decision": "Index all 11 active plans in impl-plans/README.md (W1-PLAN-04)",
+        "rationale": "Maintains complete plan discoverability across both executable Lean 4 Wave 1-2 plans and gated Phase 0 Rust blueprints."
+      },
+      {
+        "decision": "Amendment 2026-11-28 round 1: align workflowMode to issue-resolution for Wave 1-2 Lean 4 implementation dispatch",
+        "rationale": "Resolved blocked-wave-scope-or-contract for w1-lean-fsafe-flock, w1-lean-httpx-retry, w1-lean-cron-routine, and w1-lean-cliargs (plus proactive alignment of w1-lean-foundation-hub) by changing dispatch workflowMode from design-and-implement to issue-resolution while preserving stable plan IDs, disjoint writePaths, empty sharedPaths, and originalHead."
+      },
+      {
+        "decision": "Amendment 2026-11-28 round 2: clarify Retry.next stop-reason precedence and Routine.maxActiveOf uncapped concurrent admission",
+        "rationale": "Resolved blocked-wave-scope-or-contract for w1-lean-httpx-retry (pinned Retry.next precedence to !v.retryable > !idempotent > attempts p = 1 > attempt + 1 >= attempts p > elapsedMs >= maxE > exact Nat Retry-After budget check, conditioning next_retryAfter_exceeds_elapsed on v.retryable = true, idempotent = true, and attempts p > 1) and w1-lean-cron-routine (changed Routine.maxActiveOf to ResolvedOverlap -> Option Nat with none for uncapped concurrent admission, ValidResolved, ValidOverlapState, admit_concurrent_uncapped_starts, admit_concurrent_capped_skips_at_cap, and n > 0 on resolveOverlap_ignores_mismatched_cap); recorded previously accepted w1-lean-fsafe-flock and w1-lean-cliargs in acceptedDependencies while preserving originalHead, taskId, evidenceRoot, stable plan IDs, disjoint writePaths, and empty sharedPaths."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Wave 1 workers run read-only `lake env lean -DwarningAsError=true` rather than `lake build` to avoid concurrent lock/cache contention on formal/.lake/; full `lake build` runs serially in Wave 2 `w1-lean-foundation-hub`.",
+      "Lean 4 Retry models jitter and backoff with exact integer basis-point arithmetic (10,000 bps = 100%) instead of opaque Float to keep proofs decidable and warning-free.",
+      "Cron previousOccurrence proofs use structural recursion and algebraic/witness reasoning rather than brute-force `decide` over a 9-year second span to keep Lean compilation fast."
+    ],
+    "supportedEdgeCases": [
+      "Fsafe clean idempotence across empty path, rooted /.., repeated slashes, and leading .. segments; fail-closed OwnerCheck for symlinks, special files, foreign uid, group/other bits, and hardlinks.",
+      "Flock re-entrant depth accounting, zero-depth ghost holder prevention, order-independent last-holder OS release, and exclusive mutual exclusion.",
+      "Httpx pre-admission cancellation independent of observerAttached, late cancellation fail-closed unknown, 307/308 body-replay refusal under allowHosts, and credential header stripping.",
+      "Retry maxDelayMs = some 0 vs none, pre-cancellation zero-work, non-idempotent single-attempt stop, and Retry-After exceeding maxElapsedMs.",
+      "Cron integral vs fractional cutoffs, DOM-OR-DOW matching, and UTC vs Asia/Tokyo timezone discrimination.",
+      "Routine overlap precedence (binding > workflow > default skip), non-positive cap rejection, mismatched cap normalization, and lossless queue draining.",
+      "CliArgs single-hyphen '-' positional handling, first-'=' splitting with leading-dash attached values, and '--' terminator barrier blocking flags and help tokens."
+    ],
+    "outOfScopeEdgeCases": [
+      "Rust crate compilation, runtime integration tests, and Homebrew formula generation (deferred to Phase 0 Rust implementation after all Lean 4 specs are verified).",
+      "Non-Foundation Lean 4 domains (Core, Agents, Plugins, Desktop) scheduled for subsequent planning waves."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/decisions.md",
+      "design-docs/specs/architecture.md",
+      "design-docs/specs/command.md",
+      "design-docs/specs/dependencies.md",
+      "design-docs/specs/design-lean-verification.md",
+      "impl-plans/README.md",
+      "impl-plans/active/p0-foundation-workspace.md",
+      "impl-plans/active/p0-foundation-fs-flock.md",
+      "impl-plans/active/p0-foundation-http-retry.md",
+      "impl-plans/active/p0-foundation-sqlite-process.md",
+      "impl-plans/active/p0-foundation-cron-cliargs.md",
+      "impl-plans/active/p0-release-supply-chain.md",
+      "impl-plans/active/w1-lean-fsafe-flock.md",
+      "impl-plans/active/w1-lean-httpx-retry.md",
+      "impl-plans/active/w1-lean-cron-routine.md",
+      "impl-plans/active/w1-lean-cliargs.md",
+      "impl-plans/active/w1-lean-foundation-hub.md",
+      "formal/NokoSpec.lean"
+    ]
+  },
+  "acceptedDependencies": [
+    {
+      "planId": "w1-lean-fsafe-flock",
+      "planPath": "impl-plans/active/w1-lean-fsafe-flock.md",
+      "commit": "85e9c058616e36dc5c01840eb231620444188a10",
+      "provides": [
+        "formal/NokoSpec/Foundation/Fsafe.lean",
+        "formal/NokoSpec/Foundation/Flock.lean"
+      ]
+    },
+    {
+      "planId": "w1-lean-cliargs",
+      "planPath": "impl-plans/active/w1-lean-cliargs.md",
+      "commit": "85e9c058616e36dc5c01840eb231620444188a10",
+      "provides": [
+        "formal/NokoSpec/Foundation/CliArgs.lean"
+      ]
+    }
+  ],
+  "plans": [
+    {
+      "planId": "w1-lean-httpx-retry",
+      "planPath": "impl-plans/active/w1-lean-httpx-retry.md",
+      "dependsOn": [],
+      "writePaths": [
+        "formal/NokoSpec/Foundation/Httpx.lean",
+        "formal/NokoSpec/Foundation/Retry.lean",
+        "impl-plans/active/w1-lean-httpx-retry.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Foundation/Httpx.lean implements positive-evidence dispatch tracker, redirect rules (including 307/308 body-replay refusal), Common.WriteRetry link, all 6 required theorem groups, and executable #guard checks.",
+        "formal/NokoSpec/Foundation/Retry.lean implements exact integer backoff/jitter/retry-loop model with total script : Nat -> Step, authoritative Round 2 Retry.next stop-reason precedence, all 6 required theorem groups, and executable #guard checks.",
+        "Both modules pass `lake env lean -DwarningAsError=true` with zero warnings, zero sorry/admit, zero custom axioms, and zero implemented_by overrides.",
+        "impl-plans/active/w1-lean-httpx-retry.md progress log is updated without modifying src/, Cargo.toml, Foundation.lean, or NokoSpec.lean."
+      ],
+      "verification": [
+        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Foundation/Httpx.lean && lake env lean -DwarningAsError=true NokoSpec/Foundation/Retry.lean",
+        "! grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b|implemented_by' formal/NokoSpec/Foundation/Httpx.lean formal/NokoSpec/Foundation/Retry.lean"
+      ]
+    },
+    {
+      "planId": "w1-lean-cron-routine",
+      "planPath": "impl-plans/active/w1-lean-cron-routine.md",
+      "dependsOn": [],
+      "writePaths": [
+        "formal/NokoSpec/Foundation/Cron.lean",
+        "formal/NokoSpec/Foundation/Routine.lean",
+        "impl-plans/active/w1-lean-cron-routine.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Foundation/Cron.lean implements Schedule, ZoneProjection, Cutoff, previousOccurrence, all 6 required theorem groups (including UTC vs Tokyo discrimination and integral/fractional cutoffs), and executable #guard checks.",
+        "formal/NokoSpec/Foundation/Routine.lean implements resolveOverlap, OverlapState admission/drain with maxActiveOf : ResolvedOverlap -> Option Nat (supporting uncapped concurrent admission), recordRunCompletion, all 5 required theorem groups, and executable #guard checks.",
+        "Both modules pass `lake env lean -DwarningAsError=true` with zero warnings, zero sorry/admit, zero custom axioms, and zero implemented_by overrides.",
+        "impl-plans/active/w1-lean-cron-routine.md progress log is updated without modifying src/, Cargo.toml, Foundation.lean, or NokoSpec.lean."
+      ],
+      "verification": [
+        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Foundation/Cron.lean && lake env lean -DwarningAsError=true NokoSpec/Foundation/Routine.lean",
+        "! grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b|implemented_by' formal/NokoSpec/Foundation/Cron.lean formal/NokoSpec/Foundation/Routine.lean"
+      ]
+    },
+    {
+      "planId": "w1-lean-foundation-hub",
+      "planPath": "impl-plans/active/w1-lean-foundation-hub.md",
+      "dependsOn": [
+        "w1-lean-fsafe-flock",
+        "w1-lean-httpx-retry",
+        "w1-lean-cron-routine",
+        "w1-lean-cliargs"
+      ],
+      "writePaths": [
+        "formal/NokoSpec/Foundation.lean",
+        "formal/NokoSpec.lean",
+        "impl-plans/active/w1-lean-foundation-hub.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "formal/NokoSpec/Foundation.lean imports all 7 Foundation modules in deterministic order.",
+        "formal/NokoSpec.lean preserves all 6 Common module imports and adds import NokoSpec.Foundation.",
+        "`cd formal && lake build && ! grep -rnE '\\b(sorry|admit)\\b' NokoSpec NokoSpec.lean` exits 0 with zero warnings.",
+        "Zero custom axioms or implemented_by overrides across formal/NokoSpec and formal/NokoSpec.lean.",
+        "impl-plans/active/w1-lean-foundation-hub.md progress log is updated."
+      ],
+      "verification": [
+        "cd formal && lake build && ! grep -rnE '\\b(sorry|admit)\\b' NokoSpec NokoSpec.lean",
+        "! grep -rnE '^\\s*axiom\\b|implemented_by' formal/NokoSpec formal/NokoSpec.lean",
+        "ls formal/NokoSpec/Foundation/Fsafe.lean formal/NokoSpec/Foundation/Httpx.lean formal/NokoSpec/Foundation/Retry.lean formal/NokoSpec/Foundation/Flock.lean formal/NokoSpec/Foundation/Cron.lean formal/NokoSpec/Foundation/Routine.lean formal/NokoSpec/Foundation/CliArgs.lean formal/NokoSpec/Foundation.lean formal/NokoSpec.lean"
+      ]
+    }
+  ]
+}

@@ -39,7 +39,17 @@ Large features are split into multiple related plans with cross-references.
 
 | Plan | Status | Design Reference | Last Updated |
 |------|--------|------------------|--------------|
-| (No active plans yet) | - | - | - |
+| [w1-lean-fsafe-flock.md](active/w1-lean-fsafe-flock.md) | Ready (Wave 1 Lean 4 Executable) | `design-docs/specs/design-lean-verification.md` (#4.1, #4.4) | 2026-11-28 |
+| [w1-lean-httpx-retry.md](active/w1-lean-httpx-retry.md) | Ready (Wave 1 Lean 4 Executable) | `design-docs/specs/design-lean-verification.md` (#4.2, #4.3) | 2026-11-28 |
+| [w1-lean-cron-routine.md](active/w1-lean-cron-routine.md) | Ready (Wave 1 Lean 4 Executable) | `design-docs/specs/design-lean-verification.md` (#4.5, #4.6) | 2026-11-28 |
+| [w1-lean-cliargs.md](active/w1-lean-cliargs.md) | Ready (Wave 1 Lean 4 Executable) | `design-docs/specs/design-lean-verification.md` (#4.7) | 2026-11-28 |
+| [w1-lean-foundation-hub.md](active/w1-lean-foundation-hub.md) | Ready (Wave 2 Lean 4 Executable) | `design-docs/specs/design-lean-verification.md` (#3, #4) | 2026-11-28 |
+| [p0-foundation-workspace.md](active/p0-foundation-workspace.md) | Planning (Gated by D17 & D21) | `design-docs/specs/architecture.md` (#2, #3.1, #3.8, #7.1) | 2026-11-28 |
+| [p0-foundation-fs-flock.md](active/p0-foundation-fs-flock.md) | Planning (Gated by D17 & D21) | `design-docs/specs/architecture.md` (#3.1), `design-lean-verification.md` (#4.1, #4.4) | 2026-11-28 |
+| [p0-foundation-http-retry.md](active/p0-foundation-http-retry.md) | Planning (Gated by D17 & D21) | `design-docs/specs/architecture.md` (#3.1, #5.2), `design-lean-verification.md` (#4.2, #4.3) | 2026-11-28 |
+| [p0-foundation-sqlite-process.md](active/p0-foundation-sqlite-process.md) | Planning (Gated by D17 & D21) | `design-docs/specs/architecture.md` (#3.1), `dependencies.md` (#2) | 2026-11-28 |
+| [p0-foundation-cron-cliargs.md](active/p0-foundation-cron-cliargs.md) | Planning (Gated by D17 & D21) | `design-docs/specs/architecture.md` (#3.1), `design-lean-verification.md` (#4.5-#4.7) | 2026-11-28 |
+| [p0-release-supply-chain.md](active/p0-release-supply-chain.md) | Planning (Gated by D17 & D21) | `design-docs/specs/architecture.md` (#3.8, #6), `command.md` (#5), `dependencies.md` (#3) | 2026-11-28 |
 
 ## Completed Plans
 

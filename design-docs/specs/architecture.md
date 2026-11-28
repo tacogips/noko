@@ -1,15 +1,449 @@
 # Architecture Design
 
-This document describes system architecture and design decisions.
+This document defines the master system architecture for **noko**, a Rust + GPUI platform implementing the full capabilities of `riela` (Swift baseline `53f3a229`) and `vemna` (Go port design) as an idiomatic, Rust-native workspace governed by formal Lean 4 specifications.
 
-## Overview
-
-Architectural patterns, system structure, and technical decisions.
+Binding architectural rulings live in [decisions.md](decisions.md) (`D1`-`D21`). This document translates those rulings into the Cargo workspace layout, crate dependency graph, `herdr`-style plugin system, GPUI desktop architecture, security boundaries, distribution model, and phased execution plan.
 
 ---
 
-## Sections
+## 1. Goals, Principles, and Non-Goals
 
-(Add architecture design sections below)
+### 1.1 Goals
+
+- **Full capability parity and architectural advancement (D15, D19, D21)**: Deliver every workflow, runtime, storage, agent, service, bot, Ask, pairing/remote, and integration plugin capability from `riela` and `vemna` using idiomatic Rust and native GPUI rather than emulating Swift/Go quirks or porting upstream defects.
+- **Simple manifest-and-subprocess plugin architecture & standalone tier-isolated CLIs (D12, D14, D20)**: Adopt `herdr`-style declarative `noko-plugin.toml` plugins executed as bounded subprocesses with injected `NOKO_*` environment variables (no custom plugin worker RPC or ABI), build all 20 official external integrations as loosely-coupled workspace crates under `crates/plugins/<name>` executable both as `noko` plugins and as independently installable `noko-<tool>[-<tier>]` CLIs, and eliminate the word "gateway" from all user-facing CLI names, help text, error prose, documentation, and Homebrew descriptions.
+- **Native GPUI desktop host (D17)**: Replace the legacy Swift AppKit menu-bar host, Tauri shell, and Wails/WebView desktop design with a single native GPU-accelerated Rust desktop binary (`noko-app`) built on `gpui`.
+- **Formal-first cross-domain gate and zero-omission traceability (D17, D21)**: Author and adversarially review all migration plans, implementation plans, zero-`sorry` Lean 4 specifications (`formal/NokoSpec/`), and the 100% traceability/defect-remediation audit (`design-docs/specs/design-verification-cutover.md`) across **every** domain from `vemna` and `riela` before **any** Rust production implementation begins. Passing Wave 1 alone completes Phase 0 planning and Foundation specs; it does not authorize starting Rust production code while later-domain plans or Lean specifications remain pending.
+- **Built-in node stall recovery (D18)**: Ship a periodic node stall watchdog with configurable `nudge` / `rerun` recovery and escalating fresh-session handover restarts as a first-class runner capability.
+
+### 1.2 Rust-Native Design Rules (D19, D20)
+
+1. **Cargo workspace boundaries**: One Cargo workspace (`resolver = "2"`) with centralized `[workspace.dependencies]` and `[workspace.lints]`. Libraries live under `crates/`; official plugin packages live under `crates/plugins/`; thin executable entrypoints live under `bins/`.
+2. **Compile-time tier isolation**: Lower-tier binaries (for example `bins/noko-gmail-reader`) are separate Cargo packages that depend ONLY on their plugin `core` and permitted tier library crate(s). They cannot link higher-tier write/send/admin crates even under `--workspace` builds (avoiding Cargo feature unification hazards).
+3. **Strict D20 plugin loose coupling**: Official plugin workspace crates under `crates/plugins/*` may depend ONLY on Layer 0 Foundation crates (`crates/foundation/*`) and minimal Layer 1 shared SDK crates (`noko-tool-kit`, `noko-google-auth`, `noko-oauth`, `noko-acp`). They MUST NEVER depend on `noko` core runtime internals (`crates/core/*`, `crates/services/*`, `crates/app/*`, `crates/desktop/*`), and `noko` core/services NEVER link official external plugin libraries directly (`noko-plugin` executes plugins as subprocesses via `noko-plugin.toml`).
+4. **Illegal states unrepresentable**: Model lifecycles, capabilities, error classes, and protocol transitions with algebraic `enum` state machines, typed ID newtypes, and `thiserror` error hierarchies. Avoid stringly-typed maps across domain boundaries where typed structs apply.
+5. **Structured async concurrency**: Use `tokio` with explicit `CancellationToken`, `JoinSet`, and typed `watch`/`mpsc`/`broadcast` channels. Never spawn detached orphan tasks or use thread-local re-entrancy hacks.
+6. **No ambient global state**: Inject clocks (`Clock`), environment readers, filesystem roots (`fsafe::Root`), HTTP clients (`httpx::Client`), and process runners (`procrun::Runner`) from composition roots (`bins/*`). `noko-archtest` forbids ambient `std::env` reads outside composition roots.
+7. **File size and safety discipline**: Keep every Rust source file below 1000 lines (split by responsibility). Workspace `[workspace.lints.rust]` sets `unsafe_code = "forbid"`, inherited via `[lints] workspace = true` by all regular crates (Rust rejects local `#[allow(unsafe_code)]` under `forbid` with `E0453`). Only the five audited OS/FFI bridge crates—`noko-fsafe`, `noko-flock`, `noko-procrun`, `noko-plugin-apple` (`#[cfg(target_os = "macos")]` only), and `noko-desktop` (`#[cfg(target_os = "macos")]` only)—override `[lints.rust]` to `unsafe_code = "deny"` at the crate manifest boundary so narrow, item-scoped `#[allow(unsafe_code)]` blocks with `// SAFETY:` comments can compile. Crate-level `#![allow(unsafe_code)]` is forbidden everywhere and enforced by `noko-archtest`.
+8. **Thin binaries**: Every `bins/<name>/src/main.rs` performs only process entry, runtime bootstrapping, and delegation to its library crate.
+
+### 1.3 Non-Goals (Explicitly Excluded)
+
+| Item | Reason |
+|------|--------|
+| `kaiba` and `monja` integrations (`kaiba/*` plugins, `kaiba instance`, `graphql note-document`, `/note` SPA namespace) | Excluded by owner ruling (`D1`-`D13`). Generic run-preparation and instance env/cwd logic is retained. |
+| Legacy C shims (`CRielaPrivateWorker`, `CRielaPublicWeb`, `CRielaSQLite3`, `CRielaXML2`, `GatewayProcessNative`) | Replaced by safe Rust / `rustix` POSIX wrappers, bundled `rusqlite`, Rust SSRF-guarded HTTP transport, and `quick-xml`/`feed-rs`. |
+| Tauri shell, Wails shell, SolidJS WebView desktop embedding | Replaced by native `gpui` desktop app (`noko-app`, `D17`). Headless `noko serve` still provides HTTP/GraphQL + passkey web access. |
+| Swift/Go byte-for-byte quirk emulation (`swiftjson`, `codable` debugDescription, `swiftstring` Indic quirks, Go `internal/` layout, hand-rolled CLI quirk mimicry) | Superseded by Rust-idiomatic parity (`D15`, `D19`). Standard `serde_json`, `clap`, and `unicode-segmentation` govern. |
+| Legacy standalone worker binary and custom RPC/ABI protocols (`dlopen` bundles) | Replaced by `herdr`-style `noko-plugin.toml` manifests and direct subprocess execution (`D14`, `D20`). |
+| Apple tools as built-in `noko` workflow plugins | Excluded by `D16`: `noko-apple` and `noko-apple-reader` are standalone macOS CLI tools only. |
+| Unexecutable stub GraphQL root fields (17 dead upstream fields) | Omitted from `async-graphql` schema; every exposed GraphQL field has a real resolver (`D15`). |
+| Deprecated tool alias binaries (`google-documents`, `google-marketing` reader alias) and `noko gateway` subcommand | Not carried over (`D12`, `D14`, `D15`). |
 
 ---
+
+## 2. Repository and Cargo Workspace Layout
+
+```text
+.
+├── Cargo.toml                      # Workspace manifest, shared deps & lints
+├── Cargo.lock                      # Committed lockfile (verified --locked)
+├── VERSION                         # Single semantic version for all units
+├── mise.toml                       # Toolchain pins (Rust, Lean 4.36.0, nextest, audit)
+├── crates/
+│   ├── foundation/                 # Layer 0: zero upward workspace dependencies
+│   ├── sdk/                        # Layer 1: ACP, shared plugin/CLI kit, Google auth, OAuth
+│   ├── ai-agents/                  # Layer 2: Multi-vendor AI agent drivers & ACP server
+│   ├── plugins/                    # Layer 3: Loosely-coupled official plugin crates (each with noko-plugin.toml)
+│   ├── core/                       # Layer 4: Workflow, session, runner, stores, registry, work
+│   ├── services/                   # Layer 5: GraphQL, HTTP server, events, sandbox, noko-plugin, bots, ask
+│   ├── app/                        # Layer 6a: Shared host/app support (profiles, control socket, daemon)
+│   ├── desktop/                    # Layer 6b: Native GPUI desktop application library
+│   └── tooling/                    # Layer 7: Release units, archtest, formal harness, testgate
+├── bins/                           # Thin binary entrypoints (one package per installed binary)
+│   ├── noko/                       # Main CLI binary
+│   ├── noko-app/                   # Native GPUI desktop executable
+│   └── noko-<tool>[-<tier>]/       # Independently installable, tier-isolated plugin/standalone CLIs
+├── formal/                         # Lean 4.36.0 formal specs & proofs (NokoSpec)
+│   ├── lakefile.toml               # -DwarningAsError=true
+│   ├── NokoSpec.lean               # Root import manifest
+│   ├── NokoSpec/Common/            # Shared formal primitives (AssocMap, Rel, WriteRetry, ...)
+│   ├── NokoSpec/Foundation/        # Wave 1 Foundation specs (Fsafe..CliArgs)
+│   ├── NokoSpec/Core/              # Workflow, Session, Loop, NodeStallWatchdog, ...
+│   ├── NokoSpec/Registry/          # Directory transactions, activation, lockfiles
+│   ├── NokoSpec/Services/          # SSRF, Pairing, Bot board/permissions, Ask actions
+│   ├── NokoSpec/Plugins/           # Plugin manifest/lifecycle, tier isolation, SigV4, spend safety
+│   └── Oracle/                     # JSONL differential oracle executable
+├── packaging/
+│   ├── homebrew/                   # units.toml manifest + formula/cask templates
+│   └── desktop/                    # macOS Info.plist, icons, entitlements, notarization config
+├── containers/                     # Container images for sandboxed workflow & plugin execution
+├── examples/                       # Conformance workflow bundles (minus kaiba/monja)
+├── testdata/                       # Formal differential vectors, fixtures, golden contracts
+├── scripts/                        # Release archive builders & formula renderers
+├── design-docs/                    # Design specifications (specs/, references/, user-qa/)
+└── impl-plans/                     # Phase-ordered implementation plans (active/, completed/)
+```
+
+---
+
+## 3. Layered Crate Graph
+
+```mermaid
+flowchart TD
+    L0["Layer 0: Foundation (crates/foundation/*)"]
+    L1["Layer 1: SDK & Auth (noko-acp, noko-tool-kit, noko-google-auth, noko-oauth)"]
+    L2["Layer 2: AI Agents (noko-ai-agents)"]
+    L3["Layer 3: Official Plugins (crates/plugins/*, dual plugin + CLI)"]
+    L4["Layer 4: Workflow Core & Stores (crates/core/*)"]
+    L5["Layer 5: Services, noko-plugin, Bots, Ask, Remotes (crates/services/*)"]
+    L6A["Layer 6a: App Host Support (noko-app-core)"]
+    L6B["Layer 6b: Native GPUI Desktop (noko-desktop)"]
+    BINS["Thin Binaries (bins/noko, bins/noko-app, bins/noko-*)"]
+    TOOLING["Layer 7: Tooling (noko-release-units, noko-archtest, noko-formal-harness)"]
+
+    L1 --> L0
+    L2 --> L1
+    L3 --> L1
+    L4 --> L0
+    L5 --> L4
+    L5 --> L2
+    L6A --> L5
+    L6B --> L6A
+    BINS --> L6B
+    BINS --> L6A
+    BINS --> L3
+    TOOLING -. "verifies" .-> BINS
+    TOOLING -. "verifies" .-> L3
+    TOOLING -. "verifies" .-> L0
+```
+
+Notice the D20 loose-coupling invariant in the graph above: `L3` (`crates/plugins/*`) depends ONLY on `L1`/`L0` (never `L4`/`L5`/`L6`), and `L5` (`noko-plugin` and services) has ZERO compile-time dependency on `L3`—`noko-plugin` invokes plugins as isolated subprocesses through `noko-plugin.toml`.
+
+### 3.1 Layer 0: Foundation Crates (`crates/foundation/*`)
+
+Foundation crates have **zero dependencies** on any Layer 1-6 crate. Inter-foundation dependencies are strictly acyclic (`noko-kinko -> noko-procrun`; `noko-httpx` and `noko-retry` accept a `Clock` trait from `noko-clock`).
+
+| Crate | Responsibilities | Lean 4 Model |
+|-------|------------------|--------------|
+| `noko-buildinfo` | Build version from `VERSION`, git commit, target triple, runtime identity (`"rust"`). | N/A (constants) |
+| `noko-clock` | Injectable `Clock` trait (`now`, `sleep`, `sleep_until`), `SystemClock`, deterministic `FakeClock`. | N/A (I/O seam) |
+| `noko-redact` | Secret registry, byte/string/JSON secret redaction for logs, diagnostics, and handover prompts. | Planned (Core wave) |
+| `noko-fsafe` | Symlink/TOCTOU-safe filesystem primitives: fd-pinned `Root`, per-component `openat(O_NOFOLLOW)` walks, exclusive rename (`renameatx_np` / `renameat2`), owner/mode/single-link verification (`OwnerCheck`), private dirs (`0700`) and atomic fsync writes (`0600`), owner-only temp `Container`, lexical path validation, and injectable `FaultHooks`. | `Foundation.Fsafe` |
+| `noko-flock` | POSIX advisory `flock(2)` locks (`Exclusive`, `Shared`, blocking, `try_lock`, cancellation-aware polling) with RAII `LockGuard` and an injected process-scoped re-entrant `LockRegistry` using explicit `HeldToken` ownership proofs (no thread-local globals). | `Foundation.Flock` |
+| `noko-httpx` | Ephemeral HTTP client seam (wrapping a `hyper`/`tower` transport observer beneath `reqwest` + `rustls`): no cookie jar, fail-closed `RefuseRedirects` default, `AllowHosts` / `FollowRedirects` HTTPS-only redirect policy (refusing body-preserving `307`/`308` redirects with `ErrRedirectRefused` and zero forwarded requests when `resend_body == false`, rejecting URL userinfo/unlisted hosts/more than 10 hops, and stripping `Authorization`, `Proxy-Authorization`, `Cookie` plus caller-specified sensitive headers), connect-time SSRF IP validator seam, exact bounded body readers, `Retry-After` parser (`RejectAbove` / `ClampAbove`), and a positive-evidence transport dispatch `Tracker` classifying failures into `NotDispatched` (only when cancellation is positively established before transport admission with zero attempts, OR an attached observer positively records a pre-handoff DNS/connect/TLS failure with zero connection hand-over), `Rejected` (response received), or `Unknown` (fail-closed default whenever hand-over occurred or an admitted request lacks positive non-dispatch evidence—including unobserved late cancellation or pooled keep-alive reuse). | `Foundation.Httpx` |
+| `noko-retry` | Idempotent-only retry loop with saturating exponential backoff, deterministic and uniform jitter, `Retry-After` capping against `max_elapsed`, cancellation-aware sleeps, and structured `RetryStats` / `StopReason`. | `Foundation.Retry` |
+| `noko-sqlitex` | Bundled `rusqlite` SQLite access: `OpenMode` (`ReadOnly`, `StrictReadOnly`, `StrictReadOnlyImmutableFallback`, `ReadWriteCreate`), `SQLITE_OPEN_NOFOLLOW`, deterministic pragma order, WAL contention retry, cancellation-aware busy wait, JSONB/FTS5/generated-column feature probes, multi-store shared transaction handle, and `PRAGMA user_version` schema-generation migrator. | `Common.Rel` (store semantics) |
+| `noko-procrun` | Argv-only (never shell) bounded subprocess runner: new process group, stdin 16 KiB chunked streaming, per-stream and total output byte caps, line/chunk callbacks, deadline + `CancellationToken`, three termination profiles (`TerminateGroup`, `AwaitOwner`, `KillGroupAlways`), process-tree sweep with kill barrier, inherited `ExtraFiles` (`fd 3+`), and interactive child session handle. | N/A (OS seam) |
+| `noko-kinko` | Subprocess client for `kinko` secret store (`get`, `set-key`, `set`, `delete`) with typed exit/error classification, built on `noko-procrun`. | N/A (subprocess adapter) |
+| `noko-cron` | Six-field cron schedule parser (`second minute hour dom month dow`, `7 -> 0` normalization), shorthand `every` converter (`Ns`/`Nm`/`Nh` divisors), DOM-OR-DOW matching against local wall-clock calendar fields in a selected IANA timezone (`chrono-tz`), and timezone-aware `previous_occurrence(before, zone)` returning the greatest whole-second instant strictly before the cutoff (`t < before`, so integral `T.0` yields at most `T - 1` while fractional `T.5` may yield `T`) whose local wall-clock time in `zone` matches within the calendar-relative 9-year lower bound in `zone` (`None` iff no admissible candidate exists; distinct from the operational `MAXIMUM_CATCH_UP_SECONDS = 3600` cap). | `Foundation.Cron` |
+| `noko-routine` | Event overlap policy types (`OverlapPolicy`: `Skip`, `CancelRunning`, `Queue`, `Concurrent`), `binding > workflow > default` precedence resolution, bounded admission/queue/cancel state machine, and `RoutineRecord` domain model (SQLite persistence resides in `noko-store` so model crates remain SQLite-free). | `Foundation.Routine` |
+| `noko-cliargs` | Shared flag-grammar scanner primitives (`--` terminator, leading-dash value guard, `--opt=val` splitting), output-format/scope enums, and `--remote` / `--all-remotes` mutual-exclusion validator shared by `noko` and standalone plugin CLIs. | `Foundation.CliArgs` |
+| `noko-jsengine` | Sandboxed embedded JavaScript boolean filter evaluator behind a `JsFilterEngine` trait (default pure-Rust `boa_engine`): no I/O or timers, strict boolean return check, expression/variable byte limits, execution instruction/time budgets, and cancellation support on both macOS and Linux. | N/A (runtime engine) |
+| `noko-regexpx` | Lookaround and backreference regex wrapper (`fancy-regex`) for user-supplied patterns (output schema `pattern`, memory search, schema search) with backtracking step/timeout limits and ICU dialect rejection diagnostics. Fixed internal patterns use linear-time `regex`. | N/A (regex engine) |
+
+### 3.2 Layer 1: Protocol and Shared Plugin/CLI SDK Kits (`crates/sdk/*`)
+
+| Crate | Responsibilities |
+|-------|------------------|
+| `noko-acp` | Agent Client Protocol: JSON-RPC framing, stdio and in-memory channel transports, v1 and v2 schema types, session updates, tool calls, permission requests, agent server and client. |
+| `noko-tool-kit` | Minimal shared kit for official plugin and standalone CLI crates: schema catalog, SDL rendering, bounded schema search, document/argv builders, typed response envelopes, catalog-driven GraphQL runtime, and standard CLI invocation helpers. Never depends on `crates/core/*` or `crates/services/*`. |
+| `noko-google-auth` | Shared Google credential selection (`explicit > stored > non-revoked legacy`), token-file `noko-fsafe` storage, expiry margin refresh logic (`NokoSpec.Common.GoogleTokenSource`), and ADC/service-account flows. |
+| `noko-oauth` | OAuth2 PKCE generation, ephemeral loopback callback listener, token exchange, and system browser launch helper. |
+
+### 3.3 Layer 2: AI Agents (`crates/ai-agents/*`)
+
+| Crate | Responsibilities |
+|-------|------------------|
+| `noko-ai-agents` | Multi-vendor AI agent orchestration: vendor enum, typed execution parameters/results, provider routing, in-process ACP server (sessions, streaming bridge, activity events, MCP pass-through), subscription usage, model/pricing catalogs, decision models, transcription, and CLI library for `bins/noko-ai-agents`. |
+| Drivers inside `noko-ai-agents` | Behind an async `AgentExecutor` trait: `claudecode`, `codex` (runs `codex app-server` over stdio JSON-RPC with isolated private `CODEX_HOME` and fail-closed flag translation), `cursor`, `openai`, `anthropic`, `gemini`, `openrouter`, and `cursorapi`. |
+
+The workflow runtime embeds `noko-ai-agents` in-process over `noko-acp`'s in-memory transport (no child `noko-ai-agents` binary spawned for agent nodes).
+
+### 3.4 Layer 3: Loosely-Coupled Official Plugins and Standalone CLIs (`crates/plugins/*`)
+
+Per **D20**, all 20 former integration domains (including **Webhooky** and **Anydoc**) are implemented as **official plugins** in loosely-coupled workspace packages under `crates/plugins/<name>/`:
+
+- **Manifest + Dual Execution**: Each official plugin directory contains a declarative `noko-plugin.toml` manifest exposing its `[[actions]]` (and optional `[[events]]`, `[[startup]]`, `[[build]]`) wired to its own compiled `noko-<tool>[-<tier>]` binary. Each `[[actions]]` entry pins a single tier `executable`, declares its explicit `workflow_ids` (canonical `noko/<name>` and supported legacy `riela/<name>` single-token workflow identifiers), and declares minimal `host_scopes` (defaulting to empty `[]`). Thus every official plugin executes **both** as a `noko` plugin (via `noko plugin action`, workflow plugin nodes, or event hooks) **and** as an independently installable standalone CLI binary via Homebrew.
+- **Compile-Time Tier Isolation**: Tiered official plugins split into `noko-plugin-<domain>-core`, `...-read`, `...-write` / `-draft` / `-send` / `-deleter` / `-admin` / `-auth` / `-broker`, and a tier-free `-cli` library crate. Each binary crate under `bins/noko-<domain>-<tier>` depends ONLY on `core` + its permitted tier crate(s); `noko-archtest` verifies via `cargo metadata` both strict tier isolation AND D20 loose coupling (zero dependency on `crates/core/*`, `crates/services/*`, `crates/app/*`, `crates/desktop/*`). Workflow arguments, `--variables`, and `-- [args...]` are passed only as inputs to the action's pinned executable and can never select a higher-tier binary.
+
+**Covered Official Plugins (20 dual-mode plugins) + Standalone macOS Apple CLI (`D16`)**:
+
+| Plugin Package (`crates/plugins/<name>`) | Standalone Binaries (`bins/`) | Mode & Special Invariants |
+|------------------------------------------|-------------------------------|---------------------------|
+| `x` | `noko-x-reader`, `noko-x-writer` | Official plugin + standalone CLI (macOS + Linux); textual GraphQL scanner |
+| `gmail` | `noko-gmail-reader`, `-sender`, `-draft`, `-threads`, `-message-box` | Official plugin + standalone CLI (macOS + Linux); `PinStrict` 0700 tokenfile, conservative mutation retry (`outcome_unknown`) |
+| `google-service` | `noko-google-service-reader`, `-writer`, `-admin`, `-deleter`, `-auth` | Official plugin + standalone CLI (macOS + Linux) |
+| `google-analytics` | `noko-google-analytics-reader`, `-writer`, `-admin` | Official plugin + standalone CLI (macOS + Linux); empty non-GET retry-safe set, single uncounted 401 refresh |
+| `google-documents` | `noko-google-docs-reader`, `-writer`, `noko-google-sheet-reader`, `-writer`, `noko-google-drive-reader`, `-writer` | Official plugin + standalone CLI (macOS + Linux); `OUTCOME_UNKNOWN` semantics |
+| `google-calendar` | `noko-google-calendar-reader`, `-writer` | Official plugin + standalone CLI (macOS + Linux) |
+| `google-marketing` | `noko-google-marketing-reader`, `-writer`, `-deleter`, `-admin` | Official plugin + standalone CLI (macOS + Linux) |
+| `google-document-ocr` | `noko-google-document-ocr` | Official plugin + standalone CLI (macOS + Linux); in-process RS256 JWT signing (no `openssl` subprocess) |
+| `notion` | `noko-notion-reader`, `-writer` | Official plugin + standalone CLI (macOS + Linux; expanded beyond upstream macOS-only) |
+| `youtube` | `noko-youtube` | Official plugin + standalone CLI (macOS + Linux; expanded beyond upstream macOS-only) |
+| `wrike` | `noko-wrike-reader`, `-writer`, `-admin` | Official plugin + standalone CLI (macOS + Linux) |
+| `s3` | `noko-s3` | Official plugin + standalone CLI (macOS + Linux); SigV4 canonicalization formally specified |
+| `web` | `noko-web` (`noko-plugin-web-core`, `noko-plugin-web-cli`, `bins/noko-web`) | Official plugin + standalone CLI (macOS + Linux); owns web extraction strategy lifecycle (`config init`, `fetch` with `--learn-if-missing` / `--relearn-on-failure`, `strategy list|show|delete|learn|update`), persistent strategy store (versioned rules and success/failure counters), LLM-assisted strategy learning, and scraping/REST fetch built atop the shared SSRF-guarded `noko-httpx` transport boundary (distinct from Layer 5 `noko-publicweb`) |
+| `webhooky` | `noko-webhooky` | Official plugin + standalone CLI (macOS + Linux, `D20`); standalone webhook relay client and `noko-events` inbound JSONL stream producer (owned and supervised by `noko-events` during `noko events serve`) |
+| `anydoc` | `noko-anydoc` | Official plugin + standalone CLI (macOS + Linux, `D20`); native Rust document conversion (with `NOKO_ANYDOC_BIN` fallback when configured) |
+| `resend` | `noko-resend-reader`, `-writer` | Official plugin + standalone CLI (macOS + Linux) |
+| `thread` | `noko-thread-reader`, `-writer` | Official plugin + standalone CLI (macOS + Linux) |
+| `instagram` | `noko-instagram-reader`, `-writer` | Official plugin + standalone CLI (macOS + Linux) |
+| `meta-marketing` | `noko-meta-marketing-reader`, `-writer`, `-deleter`, `-trusted-head-broker` | Official plugin + standalone CLI (macOS + Linux); fail-closed spend safety, terminal 3xx no-redirect mutation transport, broker/writer distinct-UID socket separation |
+| `tiktok-business` | `noko-tiktok-business-reader`, `-writer` | Official plugin + standalone CLI (macOS + Linux) |
+| `apple` (`noko-plugin-apple`) | `noko-apple`, `noko-apple-reader`; `libexec/NokoAppleNotifier.app` | **Standalone macOS CLI tools ONLY (`D16`)**; `#[cfg(target_os = "macos")]` Swift helper / ObjC bridge; non-macOS stub returns unavailable; **NOT** a built-in `noko` workflow plugin |
+
+### 3.5 Layer 4: Workflow Runtime Core (`crates/core/*`)
+
+| Crate | Responsibilities |
+|-------|------------------|
+| `noko-workflow` | `workflow.json` typed AST & serde models, raw & semantic validators, `extends` inheritance, requirements, retry policies, branch expression parser/evaluator, input filters (via `noko-jsengine`), fanout dependency-wave planner, workflow instances, dynamic workflow policy, and `StallRecoveryPolicy` resolution (`request > step > node > defaults > built-in`). |
+| `noko-history` | Versioned workflow definition history, canonical JSON serialization & SHA-256 digests, diff, restore, undo/redo. |
+| `noko-memory` | Structured versioned memory store, KV store, and TTL/byte-budgeted retrieval cache with protection & reconciliation. |
+| `noko-session` | Session & step execution state machines, nested invocation records, input resolver, staged publication & output-schema validation (grapheme-cluster lengths via `unicode-segmentation`), prompt templating, node payload/tool policy, handover synthesis, and the runner-facing adapter contract traits (`NodeAdapter`, optional `FollowUpSender`, `AdapterExecutionInput`, `BackendEvent`, `AdapterResult`, `AdapterEffectOutcome`) so `noko-runner` consumes them in Phase 4 with zero Layer 5 dependency. |
+| `noko-store` | Unified SQLite persistence layer over `noko-sqlitex`: `session`, `definition`, `message`, `routine`, `bot`, `ask`, `work`, and `specialist` stores sharing one database and transaction boundary with proved `user_version` migrations. |
+| `noko-runner` | Async workflow runner: DAG/loop execution, agent/plugin/command/container/nested/fanout/supervisor orchestration, crash recovery, rerun, git finalization policy, operator cancellation, and **Built-in Node Stall Watchdog & Escalating Recovery (`D18`)**. Depends only on Layer 4 core crates (`noko-workflow`, `noko-session`, `noko-store`, `noko-history`, `noko-memory`) and Layer 0 Foundation; receives concrete `NodeAdapter` / `FollowUpSender` implementations via dependency injection from composition roots (`noko-app-core`, `noko-events`, `bins/noko`, `bins/noko-app`). |
+| `noko-loop` | Loop engineering: evidence ledger, gate decisions, recovery lineage, baselines, SARIF findings export, regression checks. |
+| `noko-distributed` | Distributed execution: worker registration, outbound worker protocol, controller placement, remote client. |
+| `noko-retention` | Retention configuration (`~/.noko/config.json`, `<project>/.noko/config.json`), log & terminal retention planning, and garbage collection. |
+| `noko-specialist` | Specialist supervisor store, router, runner, and serve transport. |
+| `noko-observe` | Session progress streaming, health verdicts (`active`, `quiet`, `stalled-suspect`, `unknown`), and monitor evaluation. |
+| `noko-surface` | Control-surface parity catalog and route classification verifier (zero upward deps). |
+| `noko-work` | Work Runtime lifecycle (intents, tasks, attempts, decisions, leases, handovers/takeovers, questions/answers, evidence). Depends on `noko-workflow` / `noko-session` / `noko-store`, never the reverse. |
+| `noko-registry` | Mutable workflow registry, atomic directory transactions (built on `noko-fsafe`), bundles, history, definitions, and routines. |
+| `noko-pkgmanager` | Workflow package manifests (`noko-package.json` with `riela-package.json` fallback), lockfiles (`noko-lock.json` / `riela-lock.json`), `.nokopkg` / `.rielapkg` archives, registry index, GitHub checkout/publish, and pre-install container verification. |
+
+### 3.6 Layer 5: Services, Plugin Runtime, Bots, Ask, and Remotes (`crates/services/*`)
+
+| Crate | Responsibilities |
+|-------|------------------|
+| `noko-graphql` | `async-graphql` strongly-typed schema and domain executors (`workflow`, `session`, `loop`, `task`, `bot`, `ask`, `model`, `remote`, `events`, `routine`, `plugin`). |
+| `noko-server` | `axum` + `tower` HTTP server: `/graphql`, `/api/v1/*`, health/status/overview probes, scoped API keys (`read`, `operate`, `admin`), WebAuthn passkeys (`webauthn-rs`), CSRF enforcement, and optional static web UI assets. |
+| `noko-events` | Event contracts, live serve loop with `noko-routine` overlap enforcement, receipts/replays/replies, native event sources (`cron`, `filechange`, `telegram`, `discord`, `slack`, `matrix`), outbound `noko-plugin` `[[events]]` hook dispatch (`NOKO_PLUGIN_EVENT_JSON`), and **inbound plugin source supervision (including `webhooky`)**: for configured `webhooky` sources during `noko events serve`, `noko-events` owns the relay subscription lifecycle, spawns the enabled `webhooky` plugin's declared stream command (`noko-webhooky`) via `noko-plugin`'s bounded `noko-procrun` subprocess runner (restarting cleanly on runtime-environment generation changes and terminating on shutdown), ingests structured JSONL relay records (`{ t, fetched, payload }`) from the subprocess stdout stream (as well as one-shot `noko events emit <source-id>` or authorized plugin event-ingress calls), and owns fetched-record filtering (`record.fetched && !source.include_fetched` dropped), envelope construction with source-scoped deduplication key (`<source_id>:<sha256(canonical_payload, t)>`), `--read-only` / `NOKO_EVENTS_READ_ONLY` suppression (recording dry-run receipts without workflow dispatch), and workflow dispatch via `noko-runner`—preserving full D15 parity with zero Layer 5 compile-time dependency on `crates/plugins/webhooky`. |
+| `noko-adapter` | Concrete implementations of `noko-session::{NodeAdapter, FollowUpSender}` injected into `noko-runner` by composition roots: stdio/command/container executors, `noko-plugin` subprocess action executor, in-process `noko-ai-agents` ACP adapter (supporting `FollowUpSender` once a `backend_session_id` is bound), and deterministic mock scenario adapter. |
+| `noko-sandbox` | Sandboxed command execution: Seatbelt (macOS), Bubblewrap (Linux), and OCI container runtime (`container` / `docker` / `podman`) with path/env/network policies. |
+| `noko-plugin` | **`herdr`-style manifest-and-subprocess plugin runtime (`D20`)**: parses and validates declarative `noko-plugin.toml` manifests (`id`, `name`, `version`, `min_noko_version`, `description`, `platforms`, `[[build]]`, `[[actions]]` with pinned `executable`, `workflow_ids`, and `host_scopes`, `[[events]]`, `[[startup]]`); manages plugin lifecycle (`install`, `uninstall`, `update`, `link`, `unlink`, `enable`, `disable`, `list`, `config-dir`, `action`, `log`) with owner-only `noko-fsafe` storage; performs deterministic single-token workflow resolution mapping `noko/<name>` and supported legacy `riela/<name>` identifiers to a unique `(plugin_id, manifest_action, pinned_tier_executable)` triple (for example, both `noko/gmail-read` and legacy `riela/gmail-gateway-read` resolve to `(plugin_id = "gmail", action = "read", executable = "noko-gmail-reader")`; excluded Apple identifiers per `D16`, missing/disabled plugins, or ambiguous bindings fail closed before spawning, and workflow arguments can never select a higher tier); invokes plugin commands as bounded `noko-procrun` / `noko-sandbox` subprocesses with plugin root cwd and injected `NOKO_BIN_PATH`, plugin-scoped `NOKO_SOCKET_PATH`/`NOKO_API_URL`, per-invocation `NOKO_PLUGIN_AUTH_TOKEN`, `NOKO_PLUGIN_ID`, `NOKO_PLUGIN_ROOT`, `NOKO_PLUGIN_CONFIG_DIR`, `NOKO_PLUGIN_STATE_DIR`, and `NOKO_PLUGIN_EVENT_JSON` environment variables; hosts lightweight built-in core/data and workflow-ops actions. Zero custom plugin RPC/ABI and zero compile-time dependency on Layer 3 `crates/plugins/*`. |
+| `noko-publicweb` | Low-level public web transport & RSS/Atom feed parsing built on `noko-httpx`'s connect-time SSRF IP guard (rejecting loopback, RFC1918, link-local, ULA, CGNAT, multicast, unspecified addresses across redirects). Does not own `noko-web`'s strategy learning or persistent strategy store (which reside in Layer 3 `crates/plugins/web`). |
+| `noko-hook` | Vendor CLI hook ingestion (`codex`, `claude`, `cursor`) and recording. |
+| `noko-telemetry` | OpenTelemetry OTLP traces, metrics, and logs exporter (`NOKO_OTEL_*`). |
+| `noko-bot` | Bot records, run links, activity journal & reducer, board projector (`Needs you`, `In progress`, `Waiting`, `Planned`, `Closed`), permission request waiting/timeout (5 min default), Markdown memory codec (`bot-<id>`), scheduled jobs (`memory-upkeep`, read-only `look-around`), and suggestions. |
+| `noko-modelcatalog` | Merged catalog of bundled models, provider-reported models, and user custom models; passive provider credential/health refresh. |
+| `noko-pairing` | Pairing code minting (10-minute TTL, single-use bearer secret, never logged), HTTPS / private-IP address validation, server identity verification, and grant revocation. |
+| `noko-remote` | Remote server registry, owner-only credential storage (`noko-fsafe`), client transport, and `--remote` / `--all-remotes` fanout provider. |
+| `noko-ask` | Conversational **Ask Noko** engine: read-only tool suite, proposed actions (`stopSession`, `rerunSession`, `answerBotRequest`, `setBotPaused`, `applyWorkflow`) with 24h expiry and confirm-time re-validation, stdio MCP tool server (`noko ask tool-server`), host-run rounds transport fallback, and per-conversation/per-turn budgets (50 turns, 400 tool calls, 200 messages; 24 tool calls / 10 min per turn; 16 KiB tool output cap). |
+
+### 3.7 Layer 6: App Host and Native GPUI Desktop (`crates/app/*`, `crates/desktop/*`)
+
+#### `noko-app-core` (`crates/app/noko-app-core`)
+
+Shared host-layer services used by both `bins/noko` (when communicating with a resident host) and `bins/noko-app`:
+
+- Profile and settings management (`~/.noko/nokoapp`, optional read fallback to `~/.riela/rielaapp`).
+- **Separated Operator Control Socket vs. Plugin-Scoped Host Authorization (`D1`-`D13`, `D20`)**:
+  - **Owner operator socket (`~/.noko/nokoapp/control.sock`, `0700` dir, `0600` socket)**: Serves full operator CLI commands (`instance reload|cancel|run`, `environment status|reload`, plugin lifecycle management) authenticated by an operator-only session secret stored in a `0600` host credential file that is **never** injected into plugin environments and is excluded from `noko-sandbox` plugin read paths. `control.sock` is **never** exported as `NOKO_SOCKET_PATH` to plugin subprocesses.
+  - **Plugin-scoped local socket (`plugin-api.sock`, exported as `NOKO_SOCKET_PATH`) and HTTP endpoint (`NOKO_API_URL`)**: Every plugin subprocess (`[[actions]]`, `[[events]]`, `[[startup]]`) receives a short-lived, cryptographically random, per-invocation bearer token via `NOKO_PLUGIN_AUTH_TOKEN` (scrubbed by `noko-redact`, revoked immediately upon subprocess exit/timeout). The host binds each token in memory to a trusted invocation context `(invocation_id, plugin_id, action_or_hook, workflow_session_id?, granted_host_scopes)`, where `granted_host_scopes = manifest.host_scopes ∩ caller_policy_ceiling` (defaulting to empty `[]`). Every request over **both** `NOKO_SOCKET_PATH` (HTTP-over-Unix-socket) and `NOKO_API_URL` MUST authenticate with `Authorization: Bearer <NOKO_PLUGIN_AUTH_TOKEN>` and is authorized strictly against the bound `(plugin_id, granted_host_scopes)`. Unrelated owner management operations (`instance cancel`, `instance reload`, `environment reload`, managing other plugins, `auth`, `remote`, `serve pairing`) are never exposed on the plugin-scoped socket and are unconditionally denied (`403 Forbidden`) for all plugin tokens on both transports.
+- Daemon lifecycle supervision (including plugin `[[startup]]` commands), workflow/package importer, instance reload/cancel orchestration, and host state machine.
+
+#### `noko-desktop` (`crates/desktop/noko-desktop`, executable `bins/noko-app`)
+
+`noko-app` is a single native GPU-accelerated Rust application built on **GPUI** (`D17`, `D19`), replacing both the legacy Swift menu-bar host and Wails/Tauri WebView shells:
+
+```mermaid
+flowchart LR
+    subgraph GPUI["GPUI Main Thread (60/120fps Render Loop)"]
+        SHELL["WorkspaceShell (Sidebar, Command Palette, Status Bar)"]
+        VIEWS["Domain Views: Workflows | Sessions+Watchdog | Bot Board | Ask Noko | Tasks/Routines | Plugins | Remotes/Settings"]
+        ENTITIES["Reactive GPUI Entities (EventEmitter + cx.observe)"]
+    end
+
+    subgraph TOKIO["Dedicated Tokio Runtime (Background I/O & Execution)"]
+        HOST["noko-app-core (Control Socket, Daemons, Profiles)"]
+        RUNNER["noko-runner + Node Stall Watchdog"]
+        PLUGINS["noko-plugin (noko-plugin.toml Subprocess Actions & Events)"]
+        SRV["Optional Embedded noko-server (axum HTTP/GraphQL + Passkeys)"]
+        REM["noko-remote (Paired Server Clients)"]
+    end
+
+    SHELL --> VIEWS
+    VIEWS --> ENTITIES
+    ENTITIES <-- "Typed async_channel / watch streams" --> HOST
+    ENTITIES <-- "Live Event Streams" --> RUNNER
+    ENTITIES <-- "Plugin Status & Logs" --> PLUGINS
+    ENTITIES <-- "Remote Queries & Mutations" --> REM
+    HOST --> SRV
+```
+
+- **UI/Runtime Isolation**: All SQLite queries, workflow executions, plugin subprocesses, ACP agent streams, event loops, and remote HTTP calls execute on a dedicated `tokio` runtime owned by `noko-app`. GPUI `Entity` stores subscribe to typed `watch` / `mpsc` event streams via `cx.spawn` and update views reactively with `cx.notify()`. No blocking I/O occurs on the GPUI render thread.
+- **In-Process Service Hosting**: `noko-app` embeds `noko-app-core` and (when `--start-web-server` or server profile is enabled) `noko-server` in the same process—eliminating child WebView IPC completely.
+- **Core GPUI Views**:
+  1. **Workflows & Registry**: searchable workflow catalog, DAG/step inspector, typed variable & instance launcher, version history/diff/restore.
+  2. **Sessions & Watchdog Monitor**: live streaming step output, nested child-session tree, stall-watchdog state indicators (`active`, `quiet`, `nudge_sent`, `handover_restart`, `stalled`), cancel/rerun/handover controls.
+  3. **Bots Board & Activity**: 5-lane board (`Needs you`, `In progress`, `Waiting`, `Planned`, `Closed`), interactive permission approval/decline cards, live activity feed, Markdown bot memory editor with diff & undo, job runs & suggestions.
+  4. **Ask Noko**: streaming Q&A drawer/panel with inline tool-call traces, linked entity chips, and confirm/dismiss action cards.
+  5. **Tasks, Events & Routines**: Work Runtime tasks/decisions/handovers, cron routines & overlap status, event receipts/replays.
+  6. **Plugins Manager (`D20`)**: installed/linked plugins list, enable/disable toggles, action runner, config-dir shortcut, and live plugin logs.
+  7. **Models, Providers, Remotes & Storage**: provider health/credentials, model catalog, pairing code minting & remote switching, retention & storage compaction status.
+- **macOS Native Shell (`#[cfg(target_os = "macos")]`)**: Menu bar / tray status item, login-item toggle, native desktop notifications, system browser launch for WebAuthn passkey login against paired servers, and signed/notarized `.app` bundle (`com.tacogips.noko.app`). Linux builds compile natively with GPUI's Linux backend (Wayland/X11 + Vulkan/Blade) with clean platform adapters.
+
+### 3.8 Layer 7: Release, Verification, and Conformance Tooling (`crates/tooling/*`)
+
+Tooling crates are workspace dev/build utilities never linked into any installed end-user binary:
+
+| Crate | Responsibilities |
+|-------|------------------|
+| `noko-release-units` | Parses and validates `packaging/homebrew/units.toml` and official `noko-plugin.toml` manifests, renders Homebrew formulas and the `noko-app` cask, and enforces four explicit relational catalog checks (consistent with **24 units, 55 binaries, 54 formulas, 1 macOS cask**): (1) **1-to-many archive-to-binary partition**—every binary crate in `bins/*` belongs to exactly one archive unit in `units.toml` and every declared binary exists in `bins/*` (accepting multi-binary tiered units such as `noko-gmail` with 5 binaries and `noko-google-documents` with 6 binaries); (2) **1:1 formula/cask correspondence**—every non-cask binary maps 1:1 to a Homebrew formula (54 formulas) and `noko-app` maps 1:1 to the single macOS cask; (3) **official plugin manifest action resolution**—every one of the 20 official workflow plugin packages under `crates/plugins/*` carries a valid `noko-plugin.toml` whose every `[[actions]]`, `[[events]]`, and `[[startup]]` executable resolves to a shipped binary declared in `units.toml` and `bins/*` (rejecting dangling executable references); and (4) **explicit standalone-only unit allowance**—documented standalone-only units (`noko`, `noko-app`, `noko-ai-agents`, and macOS-only `noko-apple` per `D16`) are flagged `standalone_only = true` in `units.toml`, require no workflow `noko-plugin.toml` (and `noko-apple` is rejected if it declares one), and match `design-docs/specs/command.md` Section 5. |
+| `noko-archtest` | Automated workspace boundary verifier (runs in `cargo nextest`): enforces zero upward imports from `crates/foundation/*`, strict compile-time tier isolation via `cargo metadata` for every tiered binary in `bins/`, **D20 plugin loose coupling** (asserting `crates/plugins/*` never depend on `crates/core/*`, `crates/services/*`, `crates/app/*`, or `crates/desktop/*`, and `crates/services/*` never depend on `crates/plugins/*`), zero ambient `std::env` calls outside composition roots, exact `unsafe_code` lint enforcement (`forbid` on all regular crates; `deny` with item-scoped `allow` only on the five audited bridge crates `noko-fsafe`, `noko-flock`, `noko-procrun`, `noko-plugin-apple` macOS-gated, and `noko-desktop` macOS-gated; zero crate-level `#![allow(unsafe_code)]`), and zero `"gateway"` strings in user-facing CLI help and Homebrew formula metadata (`D12`). |
+| `noko-formal-harness` | Spawns the Lean 4 JSONL oracle (`formal/Oracle`), runs seeded/property-based differential tests against Rust crates, verifies vector staleness manifests, and executes relational `storediff` assertions against live `rusqlite` databases. |
+| `noko-testgate` | Live-test gate registry (`NOKO_TEST_LIVE_*`), upstream fixture checksum checks, and deterministic fault-injection helpers. |
+
+---
+
+## 4. Built-in Node Stall Watchdog and Escalating Recovery (D18)
+
+Carried forward as a first-class runner subsystem in `noko-runner` and formally specified in `formal/NokoSpec/Core/NodeStallWatchdog.lean`:
+
+### 4.1 Policy Configuration and Validation
+
+`StallRecoveryPolicy` is configurable at four levels with strict field-level precedence:
+`run request override > step.stallRecovery > node.stallRecovery > workflow.defaults.stallRecovery > built-in defaults`.
+
+| Field | Default | Bounds | Meaning |
+|-------|---------|--------|---------|
+| `enabled` | `false` | bool | Opt-in per workflow/node/step or CLI override. |
+| `check_interval_seconds` | `30` | `>= 5` | Periodic watchdog poll interval. |
+| `stall_threshold_seconds` | `180` | `>= 5` and resolved `>= check_interval_seconds` | Idle duration without progress before declaring stall. |
+| `nudge_grace_seconds` | `90` | `>= 1` | Grace window after a delivered nudge before escalating. |
+| `strategy` | `Nudge` | `Nudge \| Rerun` | Follow-up nudge on conversational adapters (falls back to `Rerun` if unsupported) or immediate rerun. |
+| `nudge_prompt` | `"continue"` | non-empty trimmed string | Message delivered via `FollowUpSender`. |
+| `max_nudges` | `2` | `>= 0` | Consecutive nudges without progress before handover restart. |
+| `max_handover_restarts` | `2` | `>= 0` | Shared cap across `Rerun` and `HandoverRestart` attempts before terminal `FailureKind::Stalled`. |
+| `handover_prompt_template` | built-in | valid template syntax | Optional custom handover restart template. |
+
+Validation is split across three boundaries: field-local checks at raw/typed workflow decode, resolved cross-field `stall_threshold_seconds >= check_interval_seconds` checks per materialized step during semantic validation, and preflight validation of run-request overrides before any session store mutation.
+
+### 4.2 Ordered Decision Rules, Send-Failure Exit, and Durable Resume Invariants
+
+Escalation is governed by a single total, ordered pure decision function `decide_stall_action(cfg, state)` (eliminating guard overlap across zero caps and unavailable targets):
+
+1. **Disabled**: If `!cfg.enabled` -> `ActionNone`.
+2. **Post-nudge cycle (`consecutive_nudges > 0`)**:
+   1. If `progress_since_last_nudge` -> `ActionResetNudges` (resets `consecutive_nudges = 0`).
+   2. Else if `idle_since_last_nudge_seconds < cfg.nudge_grace_seconds` -> `ActionNone`.
+   3. Else if `cfg.strategy == Nudge && supports_follow_up && consecutive_nudges < cfg.max_nudges` -> `ActionNudge`.
+   4. Else if `handover_restarts < cfg.max_handover_restarts` -> `ActionHandoverRestart`.
+   5. Else -> `ActionFailStalled`.
+3. **First-stall cycle (`consecutive_nudges == 0`)**:
+   1. If `idle_seconds < cfg.stall_threshold_seconds` -> `ActionNone`.
+   2. Else if `cfg.strategy == Nudge && supports_follow_up && cfg.max_nudges > 0` -> `ActionNudge` (evaluated before `max_handover_restarts`, so an eligible nudge still runs even when `max_handover_restarts == 0`).
+   3. Else if `handover_restarts < cfg.max_handover_restarts` -> `ActionRerun` (deterministic path when `strategy == Rerun`, `!supports_follow_up`, or `max_nudges == 0`).
+   4. Else -> `ActionFailStalled`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Running
+    Running --> Running: progress observed (reset idle timer & nudge count)
+    Running --> NudgeSent: first stall & eligible nudge (strategy==Nudge, bound target, max_nudges>0)
+    Running --> RerunAttempt: first stall & nudge ineligible & restarts < max_handover_restarts
+    Running --> FailedStalled: first stall & nudge ineligible & restarts >= max_handover_restarts
+
+    NudgeSent --> Running: progress observed during delivery or within nudge_grace_seconds (nudges=0)
+    NudgeSent --> NudgeSent: grace elapsed, no progress, bound target & nudges < max_nudges
+    NudgeSent --> HandoverRestart: grace elapsed (nudges >= max_nudges) or send failed after >=1 prior nudge, & restarts < max_handover_restarts
+    NudgeSent --> RerunAttempt: send failed with 0 prior nudges (exits nudge path) & restarts < max_handover_restarts
+    NudgeSent --> FailedStalled: recovery needed & restarts >= max_handover_restarts
+
+    RerunAttempt --> Running: old attempt stopped & durably settled; fresh attempt started (nudges=0, restarts++)
+    HandoverRestart --> Running: old attempt stopped & durably settled; fresh session with redacted handover prompt (nudges=0, restarts++)
+    FailedStalled --> [*]
+```
+
+Key invariants enforced in both `noko-runner` and `formal/NokoSpec/Core/NodeStallWatchdog.lean`:
+
+1. **Strict arbitration precedence**: Parent run cancellation (`CancellationToken`) > supervisor step/attempt deadline > normal attempt completion > watchdog recovery claim (including send-failure fallback).
+2. **Pre-send progress baseline**: Progress sequence (`last_backend_event_seq` + optional `workspace_fingerprint`) is snapshotted *before* invoking `noko_session::FollowUpSender::send_follow_up` and preserved unchanged when delivery returns `Ok(())`, so progress emitted during delivery or within `nudge_grace_seconds` resets `consecutive_nudges` to `0`.
+3. **Bound target, delivery timeout, and send-failure nudge exit**: `FollowUpSender` is only eligible (`supports_follow_up = true`) once the active attempt has emitted a non-empty `backend_session_id`, and every delivery call is bounded by `min(check_interval_seconds, nudge_grace_seconds)` under the injected `Clock`. Only a delivered `Ok(())` increments `consecutive_nudges` and emits `stall_nudge_sent`. On any send error or delivery-only timeout (after verifying arbitration precedence): `consecutive_nudges` is NOT incremented, `stall_nudge_sent` is NOT emitted, `supports_follow_up` is latched to `false` for the remainder of the attempt (exiting the nudge path so a failing target is never nudged again), and recovery routes immediately to `ActionFailStalled` (if `handover_restarts >= max_handover_restarts`), else `ActionHandoverRestart` (if `consecutive_nudges > 0`), else `ActionRerun` (if `consecutive_nudges == 0`).
+4. **No concurrent replacement, durable settlement, and both crash/resume boundaries**: Before launching any replacement attempt, the prior attempt task is cancelled and awaited to full exit, then durably settled as non-terminal `ExecutionFailed` (`FailureKind::Stalled`, `keeps_session_running = true`, folding `recent_backend_events` and `streamed_response_text`) with canonical recovery marker `stall_recovery:rerun:restart=<k>` or `stall_recovery:handover:restart=<k>:nudges=<n>`. Each replacement execution persists `input_snapshot.stall_recovery = { action, restart_index: k, previous_execution_id }` linking it to the settled attempt. On resume of `step.id`, `handover_restarts` initializes to `charged_count` (the count of trailing settled `ExecutionFailed` + `FailureKind::Stalled` + `stall_recovery:*` executions for `step.id`, stopping at any completed execution or other step), and resume follows strict ordered reconstruction without double-charging:
+   - *(1) Staged publication replay*: replay pending staged publication on `ExecutionRunning` with accepted output.
+   - *(2) Pre-record crash (pending replacement)*: trailing execution is settled `stall_recovery:(handover|rerun):restart=<k>...` with no replacement row after it -> reconstruct the redacted handover prompt (for `handover`, forcing `SessionMode::New`) or standard prompt (for `rerun`), record the replacement row carrying `input_snapshot.stall_recovery`, emit the recovery event, and dispatch under `handover_restarts = charged_count`.
+   - *(3) Post-record, pre-acceptance crash (recorded handover orphan)*: trailing execution is unaccepted `ExecutionRunning` whose `input_snapshot.stall_recovery` specifies `action == "handover"` and a `previous_execution_id` resolving to the settled `stall_recovery:handover:restart=<k>:nudges=<n>` row -> reconstruct the redacted handover prompt from that settled execution via `noko-redact`, force `SessionMode::New`, carry forward the exact `input_snapshot.stall_recovery` linkage onto the resumed row (preventing fallback to `SessionMode::Reuse`), and dispatch under `handover_restarts = charged_count`.
+   - *(4) Ordinary orphan or normal dispatch*: proceed under `handover_restarts = charged_count`.
+5. **Observability events**: Emits five typed runner events: `stall_detected`, `stall_nudge_sent`, `stall_rerun_triggered`, `stall_handover_restart`, and `stall_exhausted`.
+
+---
+
+## 5. Compatibility, Naming, and Security Boundaries
+
+### 5.1 Naming and Legacy Fallback Policy (D12, D14, D15, D20)
+
+| Surface | `noko` Standard | Legacy Fallback / Interop |
+|---------|-----------------|---------------------------|
+| Binaries & Homebrew formulas | `noko`, `noko-<tool>[-<tier>]`, cask `noko-app` | None; existing tap formulas for other tools stay untouched. |
+| User/project directories | `~/.noko`, `<project>/.noko`, `${XDG_STATE_HOME:-~/.local/state}/noko/credentials` | Read-only fallback to existing `~/.riela` / `.riela` where explicitly documented in `command.md`. |
+| Environment variables | `NOKO_*` (including `NOKO_BIN_PATH`, `NOKO_SOCKET_PATH`/`NOKO_API_URL`, `NOKO_PLUGIN_*`) | Centralized fallback to `RIELA_*` in owning crate env adapter (`command.md` section 6). |
+| Plugin IDs & manifests | `noko/<name>` (no `-gateway` segment), declarative `noko-plugin.toml` | Accepts legacy `riela/<name>` identifiers in workflow files. |
+| Workflow package files | `noko-package.json`, `noko-lock.json`, `.nokopkg` | Also reads `riela-package.json`, `riela-lock.json`, and `.rielapkg` archives. |
+| External tool credentials & config paths | Retain upstream external config dirs and credential env vars (e.g., `NOTION_API_KEY`, `GMAIL_GATEWAY_CONFIG`, `WRIKE_GATEWAY_*`) so existing credentials work immediately | Never surfaced as user-facing `"gateway"` prose in CLI help, error text, or Homebrew descriptions (`D12`). |
+| Wire/pairing interoperability | Pairing wire format, `read`/`operate`/`admin` scopes, HTTP/GraphQL contracts | Pairing supports `noko` <-> `riela` interoperability where wire contracts match. |
+
+### 5.2 Security Invariants (D1-D13, D19, D20)
+
+| Boundary | Enforcement Mechanism |
+|----------|----------------------|
+| Secret non-leakage | `noko-redact` scrubs logs, error diagnostics, handover prompts, and hook captures; pairing codes are single-use bearer secrets with 10-min TTL and never logged. |
+| Fail-closed HTTP & write retry | `noko-httpx` disables cookies and refuses redirects by default; `AllowHosts` enforces HTTPS, rejects URL userinfo, strips auth/cookie headers, and refuses body-preserving `307`/`308` redirects with zero forwarded requests (`resend_body == false`); `Outcome::NotDispatched` holds only when cancellation is positively established before transport admission (zero transport attempts, even without an observer) or an attached transport observer positively records a pre-handoff DNS/connect/TLS failure with zero connection hand-over, while any hand-over, unobserved post-admission cancellation, or ambiguous/pooled dispatch classifies as `Outcome::Unknown` and is never retried for writes (`Foundation.Httpx`, `Common.WriteRetry`). |
+| Symlink & TOCTOU safety | `noko-fsafe` uses fd-pinned roots and `openat(O_NOFOLLOW)` per component, atomic `0600` temp-file writes with fsync ordering, `0700` private dirs, owner UID + single-hardlink checks, and exclusive rename. |
+| Compile-time tier & plugin isolation | Separate binary crates under `bins/` and loosely-coupled plugin crates under `crates/plugins/` verified by `noko-archtest` via `cargo metadata`; lower-tier tools do not compile or link higher-tier code, and plugins never couple to core runtime internals (`D20`). |
+| Public-web SSRF guard | `noko-httpx` / `noko-publicweb` validate resolved IP addresses at connect time, rejecting loopback, private, link-local, CGNAT, multicast, and unspecified ranges across redirects. |
+| Subprocess & sandbox isolation | `noko-procrun` is argv-only (never invokes a shell), puts children in isolated process groups, enforces output caps and kill barriers; `noko-sandbox` adds Seatbelt / Bubblewrap / container confinement for plugin and command subprocesses. |
+| Environment & host-transport authorization | Composition roots build explicit child/plugin environments from an allowlist (plus the documented `NOKO_PLUGIN_*` variables and per-invocation `NOKO_PLUGIN_AUTH_TOKEN`); ambient `std::env` access in library crates is forbidden by `noko-archtest`. Both `NOKO_SOCKET_PATH` (dedicated `plugin-api.sock`, never the owner `control.sock`) and `NOKO_API_URL` enforce per-invocation bearer-token authentication bound to `(plugin_id, granted_host_scopes)`, unconditionally denying unrelated owner management (`instance cancel`, `instance reload`, `environment reload`, managing other plugins) while preserving owner CLI operator control (`NokoSpec.Plugins`). |
+
+---
+
+## 6. Distribution and Packaging
+
+- **Single version**: Root `VERSION` file drives workspace crate versions, release tag `vX.Y.Z`, and Homebrew artifacts.
+- **Manifest-driven packaging**: `packaging/homebrew/units.toml` is the single source of truth for all **24 units**, **55 binaries**, **54 Homebrew formulas**, and **1 macOS cask (`noko-app`)** (full table in [command.md](command.md#5-standalone-tool-binaries-official-plugins-and-homebrew-units)).
+- **Target matrix**:
+  - Pure-Rust units (including `noko`, `noko-notion`, `noko-youtube`, `noko-webhooky`, `noko-anydoc`, and all non-Apple official plugins): `darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`.
+  - macOS-native units (`noko-apple` with `NokoAppleNotifier.app`, and `noko-app` signed/notarized GPUI macOS cask): `darwin-arm64` (with `noko-app` Linux builds available as native GPUI tarballs/packages outside the macOS cask).
+- **Supply-chain checks**: Release builds run `--locked`, verify `mise run formal:verify`, `mise run audit` (`cargo audit` + `cargo deny`), and emit `.sha256` checksums per archive.
+
+---
+
+## 7. Phased Implementation and Verification Plan
+
+### 7.1 Binding Global D17 & D21 Production Start Gate
+
+Per `D17` and `D21` ([decisions.md](decisions.md)), **no Rust production implementation (including Phase 0 Rust crates) may begin until**:
+
+1. All migration plans, implementation plans, and formal Lean 4 specifications (`formal/NokoSpec/`) covering every domain from `vemna` and `riela` have been authored, adversarially reviewed (`gemini-4-neon` + `gpt-6.2-sol`), and verified cleanly under `cd formal && lake build` (`-DwarningAsError=true`, zero `sorry`/`admit`, substantive domain theorems);
+2. A 100% traceability audit covers every capability, command, workflow feature, plugin, and desktop view from both `riela` and `vemna` with zero unintended omissions; and
+3. Identified upstream defects in `riela` or `vemna` are explicitly remediated in design/Lean specs and recorded in `design-docs/specs/design-verification-cutover.md` rather than ported.
+
+- **Wave 1 completion** (master design docs, six Phase 0 implementation plans, and seven `NokoSpec.Foundation` Lean 4 modules passing adversarial review and `lake build`) completes the Foundation planning and specification milestone only; passing Wave 1 alone **does not** authorize Phase 0 Rust production code while later-domain migration plans, implementation plans, Lean 4 specifications, or the D21 traceability/cutover audit remain pending.
+- **Rust implementation authorization** begins only after the full cross-domain planning, Lean 4 specification, and traceability corpus satisfies `D17` and `D21`, at which point Rust crates are implemented in the dependency order below.
+
+### 7.2 Execution Phases (After Global D17 & D21 Gate Passes)
+
+| Phase | Scope | Dependencies |
+|-------|-------|--------------|
+| **Phase 0: Foundation & Release Scaffold** | Cargo workspace scaffold (`p0-foundation-workspace`), Foundation crates (`fsafe`/`flock`, `httpx`/`retry`, `sqlitex`/`procrun`/`kinko`/`redact`, `cron`/`routine`/`cliargs`/`jsengine`/`regexpx`), and release/supply-chain tooling (`p0-release-supply-chain`), verified against the 7 `NokoSpec.Foundation` Lean 4 modules (`Fsafe`, `Httpx`, `Retry`, `Flock`, `Cron`, `Routine`, `CliArgs`). | Global D17 & D21 gate |
+| **Phase 1: SDK & Auth** | `noko-acp`, `noko-tool-kit`, `noko-google-auth`, `noko-oauth`, verified against their Lean 4 protocol/auth specs. | Phase 0 |
+| **Phase 2: AI Agents** | `noko-ai-agents` (all vendor drivers including `codex app-server` + `bins/noko-ai-agents`). | Phase 1 |
+| **Phase 3: Official Plugins & Standalone CLIs (`crates/plugins/*`)** | All 20 loosely-coupled official plugins (`x`, `gmail`, `google-*`, `notion`, `youtube`, `wrike`, `s3`, `web`, `webhooky`, `anydoc`, `resend`, `thread`, `instagram`, `meta-marketing`, `tiktok-business`, each with `noko-plugin.toml` + standalone `bins/noko-*`) and macOS standalone `noko-apple` (`D16`), verified against `NokoSpec.Plugins` tier-isolation & domain Lean 4 specs. | Phase 1 |
+| **Phase 4: Workflow Core & Stores** | `noko-workflow`, `noko-history`, `noko-memory`, `noko-session` (owning runner-facing `NodeAdapter` / `FollowUpSender` traits), `noko-store`, `noko-runner` (with `D18` Node Stall Watchdog verified against `Core/NodeStallWatchdog.lean`), `noko-loop`, `noko-distributed`, `noko-retention`, `noko-specialist`, `noko-observe`, `noko-surface`. | Phase 0 |
+| **Phase 5: Work Runtime, Registry & Packages** | `noko-work`, `noko-registry`, `noko-pkgmanager`, verified against Lean 4 directory-transaction & lockfile specs. | Phase 4 |
+| **Phase 6: Services, `noko-plugin`, Bots, Ask & Remotes** | `noko-graphql`, `noko-server`, `noko-events`, `noko-adapter` (concrete `NodeAdapter`/`FollowUpSender` implementations), `noko-sandbox`, `noko-plugin` (`herdr`-style `noko-plugin.toml` manifest & subprocess runtime per `D20`, zero compile-time coupling to Layer 3), `noko-publicweb`, `noko-hook`, `noko-telemetry`, `noko-bot`, `noko-modelcatalog`, `noko-pairing`, `noko-remote`, `noko-ask`. | Phases 2, 4, 5 |
+| **Phase 7: Primary CLI (`noko`)** | `noko-app-core`, `bins/noko` (all 35 top-level subcommands including `noko plugin` + composition-root adapter injection), and full CLI/surface tests. | Phases 3, 6 |
+| **Phase 8: Native GPUI Desktop (`noko-app`)** | `crates/desktop/noko-desktop`, `bins/noko-app`, all native GPUI views (including Plugins Manager), macOS menu bar & notarized cask packaging, Linux GPUI support. | Phases 6, 7 |
+| **Phase 9: Containers, Homebrew & Conformance** | Conformance example workflows, container images, Homebrew formula/cask generation (24 units, 55 binaries, 54 formulas, 1 cask), user docs & skills. | Phases 7, 8 |
+| **Phase 10: Completeness & Security Audit** | Final capability parity verification against `design-docs/specs/design-verification-cutover.md`, whole-project security review, formal-oracle verification, and release readiness. | All |
+
+---
+
+## 8. References
+
+- [decisions.md](decisions.md) — Binding owner decisions `D1`-`D21`
+- [command.md](command.md) — Complete CLI command tree, `noko plugin` surface, environment variables, and Homebrew units
+- [dependencies.md](dependencies.md) — Rust crate selections and supply-chain vulnerability triage policy
+- [design-lean-verification.md](design-lean-verification.md) — Lean 4 specification architecture and verification workflow
