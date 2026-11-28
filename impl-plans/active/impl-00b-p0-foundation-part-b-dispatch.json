@@ -1,0 +1,437 @@
+{
+  "taskId": "impl-00b-p0-foundation-part-b",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "impl/p0b-sqlite-cron-release",
+  "baseBranch": "impl/p0b-sqlite-cron-release",
+  "remote": "origin",
+  "originalHead": "8f7fab72798ddaca61c127b91d9e4bcf8c4d6f4f",
+  "designDocPaths": [
+    "design-docs/specs/architecture.md",
+    "design-docs/specs/command.md",
+    "design-docs/specs/dependencies.md",
+    "design-docs/specs/decisions.md",
+    "design-docs/specs/design-lean-verification.md",
+    "design-docs/specs/design-verification-cutover.md"
+  ],
+  "evidenceRoot": "tmp/impl-00b-p0-foundation-part-b",
+  "reviewContext": {
+    "issueReference": "IMPL-00B",
+    "userProblem": "Implement owner-authorized Phase 0 Foundation Part B and Release Units crates (IMPL-00B) on noko: pin and lock Phase 0B third-party dependencies in root Cargo.toml/Cargo.lock, expand noko-archtest FoundationDeps to the 6 documented acyclic intra-foundation edges, and implement the 9 remaining Phase 0B crates (noko-sqlitex, noko-procrun, noko-kinko, noko-cron, noko-routine, noko-cliargs, noko-jsengine, noko-regexpx, noko-release-units) plus packaging/homebrew/units.toml with full unit, security, regression, and proptest suites aligned with formal/NokoSpec/Foundation/{Cron,Routine,CliArgs}.lean.",
+    "requiredOutcomes": [
+      "Root Cargo.toml pins rusqlite, chrono-tz, boa_engine, fancy-regex, and regex with exact = versions, preserves [profile.dev], [profile.dev.package.\"*\"], [profile.release], and the transitional root noko package verbatim, adds all 9 new Phase 0B crates to default-members, and commits a verified Cargo.lock.",
+      "crates/tooling/noko-archtest enforces the 6 documented acyclic intra-foundation edges (noko-kinko -> noko-procrun, noko-kinko -> noko-redact, and noko-httpx/noko-retry/noko-procrun/noko-routine -> noko-clock) and passes all 7 architectural boundary rules on the live 17-crate workspace.",
+      "All 9 Phase 0B crates (noko-sqlitex, noko-procrun, noko-kinko, noko-cron, noko-routine, noko-cliargs, noko-jsengine, noko-regexpx, noko-release-units) and packaging/homebrew/units.toml (24 units, 55 binaries, 54 formulas, 1 macOS cask noko-app, zero 'gateway') are implemented per impl-plans/active/p0-08..p0-17 and umbrella plans p0-foundation-{sqlite-process,cron-cliargs}.md and p0-release-supply-chain.md.",
+      "All behavioral invariants and edge cases match formal/NokoSpec/Foundation/{Cron,Routine,CliArgs}.lean, command.md Section 5, dependencies.md Section 3, and source-backed kinko 0.1.11 exit-code classification.",
+      "Workspace checks (cargo fmt -- --check, cargo clippy --workspace --all-targets -- -D warnings, cargo nextest run --workspace --locked) pass with exit code 0, and every Rust source file stays strictly under 1000 lines."
+    ],
+    "nonGoals": [
+      "Editing AGENTS.md, CLAUDE.md, mise.toml, or formal/NokoSpec/.",
+      "Writing to external repositories /Users/taco/gits/tacogips/vemna or /Users/taco/gits/tacogips/riela.",
+      "Creating external Q&A files under design-docs/qa/* (implementation notes are recorded inline in plan files).",
+      "Creating deferred release/CI infrastructure outside IMPL-00B scope: deny.toml, scripts/build-homebrew-release.sh, scripts/render-homebrew-formula.sh, scripts/audit-gate.sh, crates/tooling/noko-formal-harness, or crates/tooling/noko-testgate.",
+      "Adding Wave 3 W3-AMEND-01/W8-REC-01 +4 OCR/YouTube tier binaries to packaging/homebrew/units.toml (Phase 0B enforces the command.md Section 5 Wave 1 baseline: 24 units, 55 binaries, 54 formulas, 1 cask).",
+      "Resolving GATE-0 or W8-REC-06 (owner explicitly authorized IMPL-00B while both remain tracked separately).",
+      "Pushing branches, switching branches, or merging into another branch."
+    ],
+    "constraints": [
+      "OWNER AUTHORIZATION: Rust production implementation for IMPL-00B is explicitly authorized without blocking on GATE-0 or W8-REC-06.",
+      "ARTIFACT ROOTS: Every dispatched child implementation item declares artifactRoots: [\"target\", \".mise/cache\"] (matching writePaths) so gitignored cargo/rustc/mise build artifacts are authorized.",
+      "Preserve fast dev/release build profiles and transitional root [package] in root Cargo.toml verbatim.",
+      "Follow AGENTS.md and design-docs/specs/decisions.md (D1-D21): Rust edition 2024 (rustc 1.100.0 via mise), CARGO_TERM_QUIET=true, no Rust file >= 1000 lines, unsafe_code = \"forbid\" at workspace lint level (only audited bridge crate noko-procrun overrides to unsafe_code = \"deny\" with narrow item-scoped pre_exec unsafe + // SAFETY: comment), zero \"gateway\" in user-facing text or packaging/homebrew/units.toml (D12), D16/D20 plugin naming, and zero std::env calls in library src/.",
+      "Keep each child implementation task small and focused (1 crate per Wave 2/3 child) with strictly disjoint source writePaths within parallel waves and --locked verification in Waves 2-3.",
+      "For noko-sqlitex (p0-09-noko-sqlitex), implement the sqlite3_interrupt cancellation watcher using std::thread + Condvar/AtomicBool rather than tokio::spawn because tokio is only in [dev-dependencies] so cargo check -p noko-sqlitex --lib --locked succeeds.",
+      "Write everything in English with zero emojis, no tool attribution, no Co-Authored-By trailers, and no private email addresses."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "Three-wave execution DAG: Wave 1 (p0-08-workspace-deps-scaffolds) -> Wave 2 parallel 8-plan fanout (p0-09..p0-16) -> Wave 3 dependent client (p0-17-noko-kinko)",
+        "rationale": "Pre-scaffolding all 9 member Cargo.toml manifests (including chrono features = [\"serde\"] on noko-routine), compiling stubs, expanding noko-archtest FoundationDeps to 6 acyclic edges, and committing frozen Cargo.lock in Wave 1 eliminates manifest/lockfile contention so all 8 Wave 2 plans and Wave 3 noko-kinko build and test cleanly under --locked."
+      },
+      {
+        "decision": "Pre-PRAGMA generation admission in noko-sqlitex before WAL/auto_vacuum/writes (IMPL-00B-DESIGN-05) and bundled-SQLite P15 JSON subtype regression (IMPL-00B-DESIGN-06)",
+        "rationale": "Checking PRAGMA user_version <= target on existing files before executing PRAGMA journal_mode = WAL guarantees future-generation databases are rejected with zero byte, journal-mode, or sidecar mutations; P15 regression confirms bundled SQLite subquery subtype erasure vs explicit json(...) wrapping."
+      },
+      {
+        "decision": "Exact Lean 4 parity for noko-cron (Cron.lean), noko-routine (Routine.lean), and noko-cliargs (CliArgs.lean) (IMPL-00B-DESIGN-02, IMPL-00B-DESIGN-03)",
+        "rationale": "Enforces expression_every divisor validation (15s accepted, 45s rejected), strict < before and F9 America/St_Johns 2010 DST fall-back accuracy, SQLite-free camelCase OverlapPolicy/OverlapState semantics, and Token::ShortFlag(String) preserving full multi-char short-flag payloads and scanAll_length."
+      },
+      {
+        "decision": "Expression-only JS filter evaluation in noko-jsengine separating syntax errors from P10 interruption (IMPL-00B-DESIGN-04)",
+        "rationale": "Wrapping expressions in (function() { return (<expr>); })() ensures bare while(true){} returns JsError::Syntax while syntactically valid nonterminating expressions like (() => { while (true) {} })() exercise P10 runtime interruption returning JsError::Interrupted."
+      },
+      {
+        "decision": "Scoped IMPL-00B release tooling slice: packaging/homebrew/units.toml (Wave 1 baseline: 24 units, 55 binaries, 54 formulas, 1 cask) + noko-release-units (manifest, 4-check synthetic catalog validator, renderer, pure triage evaluator) (IMPL-00B-DESIGN-01)",
+        "rationale": "Delivers the full crate-level release catalog, Homebrew renderer, and pure vulnerability triage selftest logic (with caller-injected env slices for EnvIsolation compliance) while deferring deny.toml, shell scripts, noko-formal-harness, and noko-testgate to their dedicated phases."
+      },
+      {
+        "decision": "Source-backed kinko 0.1.11 exit-code/marker classification and pre-spawn key/value guards on both set_key and set in noko-kinko (IMPL-00B-DESIGN-07)",
+        "rationale": "Traced directly to /Users/taco/gits/tacogips/vemna/internal/kinko/{kinko.go,errors.go,kinko_test.go}; exact (exit_code, trimmed_stderr) pairing prevents false classification on substring/multiline errors, pre-spawn validation prevents newline/NUL injection with zero spawns, and noko-redact scrubs stderr secrets."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Exact crates.io dependency versions for rusqlite, chrono-tz, boa_engine, and fancy-regex are resolved against Rust 1.100.0 during Wave 1 (p0-08-workspace-deps-scaffolds) and recorded inline in its Progress Log; Wave 1 requires crates.io network access or pre-cached crates in CARGO_HOME.",
+      "noko-sqlitex cancellation watcher uses std::thread + Condvar/AtomicBool rather than tokio::spawn so tokio remains a dev-dependency only and cargo check -p noko-sqlitex --lib --locked passes.",
+      "p0-foundation-sqlite-process.md Section 2 Task 3 bullet retains the original 6 KinkoError names while Section 3 and authoritative child plan p0-17-noko-kinko.md specify the full 10 variants.",
+      "Deferred release infrastructure (deny.toml, scripts/*.sh, noko-formal-harness, noko-testgate) and Wave 3 +4 OCR/YouTube tier binaries remain outside IMPL-00B scope; validate_workspace_catalog is verified via synthetic temp workspaces while live bins/ and crates/plugins/ are absent in Phase 0B."
+    ],
+    "supportedEdgeCases": [
+      "noko-sqlitex: future-generation DB (user_version > target) in DELETE mode rejected before WAL with byte-for-byte identical DB and no -wal/-shm sidecars; supported-generation DB enables WAL; zero-length SqlValue::Blob binds as 0-byte BLOB not NULL; P15 JSON subtype subquery boundary; P11 CancellationToken interrupting busy waits and long recursive CTEs; nofollow symlink rejection; StrictReadOnly non-mutation.",
+      "noko-procrun: argv-only execution (no shell); pre-dispatch deadline/cancel rejection with zero spawns; async-signal-safe pre_exec setpgid(0,0) + collision-safe fd 3+ ExtraFiles staging; process-group kill barrier guaranteeing survivors == 0 before returning Timeout/Cancelled; P5 bounded kill-deadline pipe drain; stdout_limit draining without SIGPIPE; output_limit early termination; InteractiveChild Drop cleanup.",
+      "noko-cron: strict < before (integral 10:00:00Z -> 09:59:59Z vs fractional 10:00:00.5Z -> 10:00:00Z); expression_every accepts 15s/15m/6h/30 and rejects 45s/7m/0m/5d; America/New_York spring-forward gap & fall-back fold; F9 America/St_Johns 2010 30-min-offset fall-back DST; Feb 29 9-year horizon clamping; DOM-OR-DOW and DOW 7 -> 0 normalization.",
+      "noko-routine: camelCase serde (\"cancelRunning\"); binding precedence without merging workflow caps; Queue default max_queued_runs = Some(1); rejection of <= 0 or > u32::MAX caps and unknown policies; lossless complete_one queue promotion; monotonic record_run_completion last_run_at; RoutineFilter limit 1..=1000.",
+      "noko-cliargs: 4-token ShortFlag(String) regression [\"-ab\", \"-h\", \"--\", \"-ab\"] -> [ShortFlag(\"ab\"), ShortFlag(\"h\"), Terminator, Positional(\"-ab\")] with is_help_token == [false, true, false, false]; single \"-\" -> Positional(\"-\"); first-\"=\" split on --opt=a=b / --opt=-x / --opt=; consume_value leading-dash check without advancing cursor on error; remote selector mutual exclusion and wildcard/empty rejection; Scope rejecting \"direct\".",
+      "noko-jsengine: strict boolean check rejecting 1/\"x\"/null/undefined/{}/[]; bare while(true){} -> Syntax vs (() => { while (true) {} })() -> Interrupted; fresh isolated Context per call; pre-cancelled and live CancellationToken abort; expression and serialized variable byte caps.",
+      "noko-regexpx: lookaround and backreference matching; multi-byte UTF-8 char-boundary match ranges; catastrophic backtracking (a+)+b -> BacktrackLimitExceeded; ICU-only construct rejection (\\X, \\N{...}, \\G, (?w), [[a-z]--[m-p]]) while allowing escaped \\\\X and \\Q...\\E; quote_meta round-trip.",
+      "noko-release-units: live packaging/homebrew/units.toml validation (24 units, 55 binaries, 54 formulas, 1 cask, zero \"gateway\", D16/D20 compliance); 4-check synthetic catalog validation (unmapped bins, dangling executables, duplicate workflow_ids, forbidden apple noko-plugin.toml); Homebrew formula/cask rendering snapshots; pure triage evaluator rejecting forbidden override env vars in production mode, unmatched advisories, expired accept rows, wildcards, active upgrade/replace rows, and malformed audit JSON.",
+      "noko-kinko: pre-spawn key and newline/CR/NUL/empty value guards with zero spawns on both set_key and set; stdin-only secret delivery; get whitespace trimming; exact kinko 0.1.11 (exit_code, trimmed_stderr) classification with substring/case/multiline negative controls; noko-redact stderr scrubbing."
+    ],
+    "outOfScopeEdgeCases": [
+      "Non-Unix native subprocess process-group/ExtraFiles implementations in noko-procrun (clean compiling Unsupported stub in runner_other.rs is in scope; full Windows implementation is out of scope).",
+      "Phase 4/5 domain SQLite stores (noko-store) and query-site storediff json(...) wrapping.",
+      "Live bins/ and crates/plugins/ directories (Phase 3-8) and Wave 3 +4 OCR/YouTube tier binaries.",
+      "Deferred supply-chain infrastructure: deny.toml, scripts/*.sh, noko-formal-harness, noko-testgate.",
+      "Wave 4 W8-REC-06 Lean bv_decide remediation and GATE-0."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/architecture.md",
+      "design-docs/specs/command.md",
+      "design-docs/specs/dependencies.md",
+      "design-docs/specs/decisions.md",
+      "design-docs/specs/design-lean-verification.md",
+      "design-docs/specs/design-verification-cutover.md",
+      "impl-plans/active/p0-foundation-sqlite-process.md",
+      "impl-plans/active/p0-foundation-cron-cliargs.md",
+      "impl-plans/active/p0-release-supply-chain.md",
+      "formal/NokoSpec/Foundation/Cron.lean",
+      "formal/NokoSpec/Foundation/Routine.lean",
+      "formal/NokoSpec/Foundation/CliArgs.lean"
+    ]
+  },
+  "plans": [
+    {
+      "planId": "p0-08-workspace-deps-scaffolds",
+      "planPath": "impl-plans/active/p0-08-workspace-deps-scaffolds.md",
+      "dependsOn": [],
+      "writePaths": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/foundation/noko-sqlitex/Cargo.toml",
+        "crates/foundation/noko-sqlitex/src/lib.rs",
+        "crates/foundation/noko-procrun/Cargo.toml",
+        "crates/foundation/noko-procrun/src/lib.rs",
+        "crates/foundation/noko-kinko/Cargo.toml",
+        "crates/foundation/noko-kinko/src/lib.rs",
+        "crates/foundation/noko-cron/Cargo.toml",
+        "crates/foundation/noko-cron/src/lib.rs",
+        "crates/foundation/noko-routine/Cargo.toml",
+        "crates/foundation/noko-routine/src/lib.rs",
+        "crates/foundation/noko-cliargs/Cargo.toml",
+        "crates/foundation/noko-cliargs/src/lib.rs",
+        "crates/foundation/noko-jsengine/Cargo.toml",
+        "crates/foundation/noko-jsengine/src/lib.rs",
+        "crates/foundation/noko-regexpx/Cargo.toml",
+        "crates/foundation/noko-regexpx/src/lib.rs",
+        "crates/tooling/noko-release-units/Cargo.toml",
+        "crates/tooling/noko-release-units/src/lib.rs",
+        "crates/tooling/noko-archtest/src/rules.rs",
+        "crates/tooling/noko-archtest/tests/boundaries.rs",
+        "impl-plans/active/p0-08-workspace-deps-scaffolds.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "Root Cargo.toml pins rusqlite, chrono-tz, boa_engine, fancy-regex, and regex with exact = versions, preserves [profile.dev], [profile.dev.package.\"*\"], [profile.release], and transitional root [package] verbatim, and adds all 9 Phase 0B crates to workspace.default-members.",
+        "All 9 Phase 0B member Cargo.toml manifests (including chrono = { workspace = true, features = [\"serde\"] } on noko-routine and audited unsafe_code = \"deny\" + clippy::all = \"deny\" on noko-procrun) and minimal compiling src/lib.rs stubs exist with zero aws-lc-rs pulled into Cargo.lock.",
+        "Cargo.lock is generated and committed cleanly, passing cargo check --workspace --all-targets --locked, with resolved versions and boa_engine interruption API notes recorded inline in Section 6 Progress Log.",
+        "crates/tooling/noko-archtest enforces the 6 documented acyclic intra-foundation edges (noko-kinko -> noko-procrun, noko-kinko -> noko-redact, and noko-httpx/noko-retry/noko-procrun/noko-routine -> noko-clock) and passes fmt, clippy -D warnings, and nextest --locked."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check --workspace --all-targets --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-archtest -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-archtest --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest --locked"
+      ]
+    },
+    {
+      "planId": "p0-09-noko-sqlitex",
+      "planPath": "impl-plans/active/p0-09-noko-sqlitex.md",
+      "dependsOn": [
+        "p0-08-workspace-deps-scaffolds"
+      ],
+      "writePaths": [
+        "crates/foundation/noko-sqlitex/src",
+        "crates/foundation/noko-sqlitex/tests",
+        "impl-plans/active/p0-09-noko-sqlitex.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All noko-sqlitex modules (lib, error, options, value, conn, migrate, probe) are implemented with unsafe_code = \"forbid\", zero std::env in src/, and a std::thread + Condvar/AtomicBool sqlite3_interrupt cancellation watcher (no tokio in library code).",
+        "Pre-PRAGMA generation admission rejects future-generation existing databases before WAL/auto_vacuum/writes with byte-for-byte identical DB and no -wal/-shm sidecars, while supported-generation databases enable WAL cleanly.",
+        "Feature probes (jsonb, FTS5 trigram, generated columns, WAL), P15 bundled-SQLite JSON subtype subquery-boundary regression, zero-length SqlValue::Blob, P11 CancellationToken interrupt on busy waits and recursive CTEs, nofollow symlink rejection, StrictReadOnly, and shared Txn rollback all pass.",
+        "Every file is strictly < 1000 lines; check --lib, fmt, clippy -D warnings, and nextest --locked exit 0; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-sqlitex --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-sqlitex -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-sqlitex --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-sqlitex --locked"
+      ]
+    },
+    {
+      "planId": "p0-10-noko-procrun",
+      "planPath": "impl-plans/active/p0-10-noko-procrun.md",
+      "dependsOn": [
+        "p0-08-workspace-deps-scaffolds"
+      ],
+      "writePaths": [
+        "crates/foundation/noko-procrun/src",
+        "crates/foundation/noko-procrun/tests",
+        "impl-plans/active/p0-10-noko-procrun.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All noko-procrun modules (lib, error, command, runner_unix, runner_other, proctree, interactive) are implemented with zero crate-level #![allow(unsafe_code)], narrow item-scoped unsafe ONLY in Unix pre_exec with explicit // SAFETY: comments, and zero std::env in src/.",
+        "ProcessRunner, CommandSpec, RunResult, ProcrunError, StreamKind, and TerminationProfile match the Wave 3 p0-17-noko-kinko contract.",
+        "Validation, pure resolve_env, process-group kill barrier (survivors == 0 before Timeout/Cancelled return), P5 bounded kill-deadline pipe drain, stdout_limit/output_limit caps, collision-safe ExtraFiles fd 3+ inheritance, and InteractiveChild lifecycle tests pass.",
+        "Every file is strictly < 1000 lines; check --lib, fmt, clippy -D warnings, and nextest --locked exit 0; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-procrun --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-procrun -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-procrun --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-procrun --locked"
+      ]
+    },
+    {
+      "planId": "p0-11-noko-cron",
+      "planPath": "impl-plans/active/p0-11-noko-cron.md",
+      "dependsOn": [
+        "p0-08-workspace-deps-scaffolds"
+      ],
+      "writePaths": [
+        "crates/foundation/noko-cron/src",
+        "crates/foundation/noko-cron/tests",
+        "impl-plans/active/p0-11-noko-cron.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All noko-cron modules (lib, error, parse, schedule, previous) are implemented with unsafe_code = \"forbid\" and zero std::env in src/.",
+        "Behavior matches formal/NokoSpec/Foundation/Cron.lean verbatim including expression_every accepting 15s and rejecting 45s (IMPL-00B-DESIGN-02), strict < before, DOM-OR-DOW with DOW 7 -> 0, leap-day 9-year horizon clamping, America/New_York DST gap/fold, F9 America/St_Johns 2010 fall-back DST, and brute-force proptest oracle equality.",
+        "Every file is strictly < 1000 lines; check --lib, fmt, clippy -D warnings, and nextest --locked exit 0; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-cron --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-cron -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-cron --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-cron --locked"
+      ]
+    },
+    {
+      "planId": "p0-12-noko-routine",
+      "planPath": "impl-plans/active/p0-12-noko-routine.md",
+      "dependsOn": [
+        "p0-08-workspace-deps-scaffolds"
+      ],
+      "writePaths": [
+        "crates/foundation/noko-routine/src",
+        "crates/foundation/noko-routine/tests",
+        "impl-plans/active/p0-12-noko-routine.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All noko-routine modules (lib, error, overlap, record) are implemented with unsafe_code = \"forbid\", zero std::env in src/, zero SQLite dependencies, and pre-locked chrono serde support.",
+        "Exact behavioral parity with formal/NokoSpec/Foundation/Routine.lean and command.md Section 4.10 including camelCase serde (\"cancelRunning\"), resolve_overlap precedence and cap validation, OverlapState admit/complete_one invariants under proptest, monotonic record_run_completion, and RoutineFilter validation.",
+        "Every file is strictly < 1000 lines; check --lib, fmt, clippy -D warnings, and nextest --locked exit 0; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-routine --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-routine -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-routine --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-routine --locked"
+      ]
+    },
+    {
+      "planId": "p0-13-noko-cliargs",
+      "planPath": "impl-plans/active/p0-13-noko-cliargs.md",
+      "dependsOn": [
+        "p0-08-workspace-deps-scaffolds"
+      ],
+      "writePaths": [
+        "crates/foundation/noko-cliargs/src",
+        "crates/foundation/noko-cliargs/tests",
+        "impl-plans/active/p0-13-noko-cliargs.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All noko-cliargs modules (lib, error, scanner, remote, common) are implemented with unsafe_code = \"forbid\" and zero std::env in src/.",
+        "Token::ShortFlag(String) matches formal/NokoSpec/Foundation/CliArgs.lean verbatim including the 4-token [\"-ab\", \"-h\", \"--\", \"-ab\"] regression (IMPL-00B-DESIGN-03), single \"-\" positional, first-\"=\" attached values, consume_value cursor semantics, remote selector validation, OutputFormat/Scope parsing, and proptest scanAll_length/post-terminator invariants.",
+        "Every file is strictly < 1000 lines; check --lib, fmt, clippy -D warnings, and nextest --locked exit 0; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-cliargs --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-cliargs -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-cliargs --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-cliargs --locked"
+      ]
+    },
+    {
+      "planId": "p0-14-noko-jsengine",
+      "planPath": "impl-plans/active/p0-14-noko-jsengine.md",
+      "dependsOn": [
+        "p0-08-workspace-deps-scaffolds"
+      ],
+      "writePaths": [
+        "crates/foundation/noko-jsengine/src",
+        "crates/foundation/noko-jsengine/tests",
+        "impl-plans/active/p0-14-noko-jsengine.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All noko-jsengine modules (lib, error, boa) are implemented with unsafe_code = \"forbid\", zero std::env in src/, and zero boa_engine types exposed in public API.",
+        "Runaway expression (() => { while (true) {} })() returns JsError::Interrupted under small budget while bare while(true){} returns JsError::Syntax (IMPL-00B-DESIGN-04), strict non-boolean values return JsError::NonBoolean, per-call contexts are isolated, and CancellationToken plus expression/variable byte caps are enforced.",
+        "Every file is strictly < 1000 lines; check --lib, fmt, clippy -D warnings, and nextest --locked exit 0; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-jsengine --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-jsengine -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-jsengine --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-jsengine --locked"
+      ]
+    },
+    {
+      "planId": "p0-15-noko-regexpx",
+      "planPath": "impl-plans/active/p0-15-noko-regexpx.md",
+      "dependsOn": [
+        "p0-08-workspace-deps-scaffolds"
+      ],
+      "writePaths": [
+        "crates/foundation/noko-regexpx/src",
+        "crates/foundation/noko-regexpx/tests",
+        "impl-plans/active/p0-15-noko-regexpx.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All noko-regexpx modules (lib, error, scan) are implemented with unsafe_code = \"forbid\", zero std::env in src/, and zero fancy_regex/regex types exposed in public API.",
+        "Lookaround, backreferences, multi-byte UTF-8 char-boundary match ranges, P1 catastrophic backtracking cap (BacktrackLimitExceeded), explicit ICU-only construct rejection (with escaped \\\\X and \\Q...\\E controls), options, and quote_meta proptests pass.",
+        "Every file is strictly < 1000 lines; check --lib, fmt, clippy -D warnings, and nextest --locked exit 0; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-regexpx --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-regexpx -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-regexpx --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-regexpx --locked"
+      ]
+    },
+    {
+      "planId": "p0-16-noko-release-units",
+      "planPath": "impl-plans/active/p0-16-noko-release-units.md",
+      "dependsOn": [
+        "p0-08-workspace-deps-scaffolds"
+      ],
+      "writePaths": [
+        "packaging/homebrew/units.toml",
+        "crates/tooling/noko-release-units/src",
+        "crates/tooling/noko-release-units/tests",
+        "impl-plans/active/p0-16-noko-release-units.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "packaging/homebrew/units.toml exists with exact Wave 1 baseline (24 units, 55 binaries, 54 formulas, 1 cask noko-app, zero \"gateway\", D16/D20 compliant).",
+        "noko-release-units (lib, manifest, validate, render, triage) is implemented with unsafe_code = \"forbid\" and zero std::env in src/ (triage takes caller-injected env slices).",
+        "Live manifest validation, 4-check synthetic workspace catalog validation, Homebrew formula/cask rendering snapshots, and Task 2 pure vulnerability triage selftests all pass without creating deferred infrastructure (deny.toml, scripts/*.sh, noko-formal-harness, noko-testgate).",
+        "Every file is strictly < 1000 lines; check --lib, fmt, clippy -D warnings, and nextest --locked exit 0; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-release-units --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-release-units -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-release-units --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-release-units --locked"
+      ]
+    },
+    {
+      "planId": "p0-17-noko-kinko",
+      "planPath": "impl-plans/active/p0-17-noko-kinko.md",
+      "dependsOn": [
+        "p0-08-workspace-deps-scaffolds",
+        "p0-10-noko-procrun"
+      ],
+      "writePaths": [
+        "crates/foundation/noko-kinko/src",
+        "crates/foundation/noko-kinko/tests",
+        "impl-plans/active/p0-17-noko-kinko.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "noko-kinko (lib, error) is implemented with unsafe_code = \"forbid\" and zero std::env in src/.",
+        "Pre-spawn key AND newline/CR/NUL/empty value guards (P7, IMPL-00B-DESIGN-07) reject invalid inputs with zero ProcessRunner invocations on both set_key and set.",
+        "Valid secrets are streamed strictly over stdin, stderr is scrubbed via noko-redact, and source-backed kinko 0.1.11 exit-code/marker classification (including exact negative controls) is verified.",
+        "Every file is strictly < 1000 lines; check --lib, fmt, clippy -D warnings, and nextest --locked exit 0; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-kinko --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-kinko -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-kinko --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-kinko --locked"
+      ]
+    }
+  ]
+}

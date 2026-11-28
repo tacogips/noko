@@ -2,7 +2,7 @@
 
 This document defines the Rust crate selection for the **noko** workspace (`D15`, `D17`, `D19`, `D20`, `D21`) and the mandatory supply-chain security and vulnerability triage policy.
 
-> **Phase 0 Implementation Status (`IMPL-00A`)**: All 8 planning and Lean 4 specification waves are merged on `main`, and the owner has explicitly authorized Phase 0 Rust workspace conversion (`impl-plans/active/p0-foundation-workspace.md`). Root `Cargo.toml` pins workspace dependencies centrally into `[workspace.dependencies]` while preserving fast dev/release build profiles; `mise.toml` remains unmodified in this wave.
+> **Phase 0 Implementation Status (`IMPL-00A`, `IMPL-00B`)**: All 8 planning and Lean 4 specification waves are merged on `main`, and the owner has explicitly authorized Phase 0 Part A (`IMPL-00A`: `p0-foundation-workspace`, `p0-foundation-fs-flock`, `p0-foundation-http-retry`) and Phase 0 Part B (`IMPL-00B`: `noko-sqlitex`, `noko-procrun`, `noko-kinko`, `noko-cron`, `noko-routine`, `noko-cliargs`, `noko-jsengine`, `noko-regexpx`, `noko-release-units` + `packaging/homebrew/units.toml`). Root `Cargo.toml` pins all third-party crates centrally into `[workspace.dependencies]` (adding exact pinned versions for `rusqlite`, `chrono-tz`, `boa_engine`, `fancy-regex`, and `regex` in `IMPL-00B`) with committed `Cargo.lock` while preserving fast dev/release build profiles (`[profile.dev]` and `[profile.dev.package."*"]`); `mise.toml` remains unmodified.
 
 ---
 

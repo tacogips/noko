@@ -33,8 +33,11 @@ pub fn check_graph(graph: &WorkspaceGraph) -> Vec<ArchViolation> {
                     || !matches!(
                         (p.name.as_str(), dep.name.as_str()),
                         ("noko-kinko", "noko-procrun")
+                            | ("noko-kinko", "noko-redact")
                             | ("noko-httpx", "noko-clock")
                             | ("noko-retry", "noko-clock")
+                            | ("noko-procrun", "noko-clock")
+                            | ("noko-routine", "noko-clock")
                     ))
             {
                 result.push(violation(

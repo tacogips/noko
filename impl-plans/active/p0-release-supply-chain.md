@@ -1,18 +1,18 @@
 # P0 Release and Supply-Chain Tooling Implementation Plan
 
 **Plan ID**: `p0-release-supply-chain`
-**Status**: Planning (Gated by Global D17 & D21 Prerequisite)
-**Design Reference**: `design-docs/specs/architecture.md#38-layer-7-release-verification-and-conformance-tooling`, `#6-distribution-and-packaging`; `design-docs/specs/command.md#5-standalone-tool-binaries-official-plugins-and-homebrew-units`; `design-docs/specs/dependencies.md#3-supply-chain-security-and-vulnerability-triage-policy`; `design-docs/specs/design-lean-verification.md#62-differential-testing-flow`; `design-docs/specs/decisions.md` (`D12`, `D14`, `D16`, `D17`, `D20`, `D21`)
+**Status**: Ready (IMPL-00B Scoped Slice Owner-Authorized — Delegated to Child Plans `p0-08`, `p0-16`; External Tasks 2–4 Infrastructure Deferred)
+**Design Reference**: `design-docs/specs/architecture.md#38-layer-7-release-verification-and-conformance-tooling`, `#6-distribution-and-packaging`, `#71-binding-global-d17--d21-production-start-gate`; `design-docs/specs/command.md#5-standalone-tool-binaries-official-plugins-and-homebrew-units`; `design-docs/specs/dependencies.md#3-supply-chain-security-and-vulnerability-triage-policy`; `design-docs/specs/design-lean-verification.md#62-differential-testing-flow`; `design-docs/specs/decisions.md` (`D12`, `D14`, `D16`, `D17`, `D20`, `D21`)
 **Created**: 2026-11-28
 **Last Updated**: 2026-11-28
 
 ---
 
-## 1. Intent, Context, and Global D17 & D21 Gate
+## 1. Intent, Context, and Scoped IMPL-00B Authorization
 
-This plan specifies the Phase 0 release packaging manifest (`packaging/homebrew/units.toml`), Homebrew release/formula scripts, workspace release-unit and `noko-plugin.toml` manifest validator (`noko-release-units`), supply-chain audit configuration (`deny.toml` + triage evaluator), and verification harness skeletons (`noko-formal-harness`, `noko-testgate`).
+This umbrella plan specifies the Phase 0 release packaging manifest (`packaging/homebrew/units.toml`), Homebrew release/formula scripts, workspace release-unit and `noko-plugin.toml` manifest validator (`noko-release-units`), supply-chain audit configuration (`deny.toml` + triage evaluator), and verification harness skeletons (`noko-formal-harness`, `noko-testgate`).
 
-**Global D17 & D21 Production Start Gate**: Per `design-docs/specs/decisions.md` (`D17`, `D21`), **no Rust code, `Cargo.toml`, `mise.toml`, or release script in this plan executes during PLAN-WAVE-1**. Implementation begins only after the global cross-domain planning, Lean 4 specification, and D21 traceability/cutover gate is satisfied and `p0-foundation-workspace.md` lands.
+**Scoped Owner Authorization (`IMPL-00B`)**: Per `design-docs/specs/architecture.md` §3.8 and §7.1, the project owner's scoped `IMPL-00B` authorization **supersedes the Wave 1 Global D17/D21 gate wording** for the enumerated `IMPL-00B` release slice: **Task 1 (`packaging/homebrew/units.toml` + `crates/tooling/noko-release-units`) plus Task 2's pure vulnerability triage evaluator contract and unit/selftest tests inside `crates/tooling/noko-release-units/src/triage.rs`** (delegated to child plans `p0-08-workspace-deps-scaffolds` and `p0-16-noko-release-units`). External infrastructure outside `noko-release-units` (`deny.toml`, `scripts/build-homebrew-release.sh`, `scripts/render-homebrew-formula.sh`, `scripts/audit-gate.sh`, `crates/tooling/noko-formal-harness`, `crates/tooling/noko-testgate`), `GATE-0`/`W8-REC-06`, and the Phase 3/9 `W3-AMEND-01`/`W8-REC-01` +4-binary catalog expansion retain their existing ownership outside `IMPL-00B`.
 
 ### Scope
 

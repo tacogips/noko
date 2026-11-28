@@ -6,7 +6,7 @@ This document defines how **Lean 4** formal specifications under `formal/NokoSpe
 
 ## 1. Purpose and Verification Claim
 
-Under binding owner decisions `D17` and `D21` ([decisions.md](decisions.md)), **before ANY Rust production implementation begins** (including Phase 0 Rust crates, except as qualified by the scoped owner-authorized `IMPL-00A` Phase 0 Part A exception in [architecture.md](architecture.md#71-binding-global-d17--d21-production-start-gate) while `GATE-0` and `W8-REC-06` remain open and tracked separately), **all migration plans, implementation plans, formal Lean 4 specifications (`formal/NokoSpec/`) covering every domain from `vemna` and `riela`, and the 100% traceability and upstream defect-remediation audit (`design-docs/specs/design-verification-cutover.md`)** must be authored, adversarially reviewed (`gemini-4-neon` + `gpt-6.2-sol`), and compiled cleanly with `cd formal && lake build` under `-DwarningAsError=true` with **zero `sorry` and zero `admit`** and substantive domain theorems (no vacuous placeholders).
+Under binding owner decisions `D17` and `D21` ([decisions.md](decisions.md)), **before ANY Rust production implementation begins** (including Phase 0 Rust crates, except as qualified by the scoped owner-authorized `IMPL-00A` and `IMPL-00B` Phase 0 exceptions in [architecture.md](architecture.md#71-binding-global-d17--d21-production-start-gate) while `GATE-0` and `W8-REC-06` remain open and tracked separately), **all migration plans, implementation plans, formal Lean 4 specifications (`formal/NokoSpec/`) covering every domain from `vemna` and `riela`, and the 100% traceability and upstream defect-remediation audit (`design-docs/specs/design-verification-cutover.md`)** must be authored, adversarially reviewed (`gemini-4-neon` + `gpt-6.2-sol`), and compiled cleanly with `cd formal && lake build` under `-DwarningAsError=true` with **zero `sorry` and zero `admit`** and substantive domain theorems (no vacuous placeholders).
 
 - **Wave 1 scope vs Rust production authorization**: Completing Wave 1 (master design docs, six Phase 0 implementation plans, and the seven `NokoSpec.Foundation` Lean 4 modules) finishes the Foundation planning and specification wave only; passing Wave 1 alone **does not** authorize writing Phase 0 Rust production code while later-domain migration plans, implementation plans, Lean 4 specifications, or the `D21` traceability/cutover audit remain pending.
 
@@ -154,7 +154,7 @@ All seven Foundation modules below are imported from `formal/NokoSpec/Foundation
   - `previousOccurrence : Schedule -> ZoneProjection -> Cutoff -> Cutoff -> Option Int` searches descending over `[minCandidateSec horizonLower, maxCandidateSec before]` using `toLocal` to evaluate `matches`.
 - **Required Proved Theorems**:
   1. **DOW normalization**: `normalizeDow 7 = 0`, and every normalized value satisfies `d < 7`.
-  2. **Shorthand divisor soundness**: `validateEvery` accepts `(unit, n)` iff `n > 0` and `n` divides the unit's modulus (`60` for seconds/minutes, `24` for hours).
+  2. **Shorthand divisor soundness**: `validateEvery` accepts `(unit, n)` iff `n > 0` and `n` divides the unit's modulus (`60` for seconds/minutes, `24` for hours). **Authoritative conformance vectors** (explicitly superseding the inconsistent `"45s"` success example in `impl-plans/active/p0-foundation-cron-cliargs.md` §3): `"15s"` (`60 % 15 = 0`), `"15m"`, `"6h"`, and `"30"` succeed, whereas `"45s"` (`60 % 45 = 15 != 0`), `"7m"`, `"0m"`, `"5d"`, and `""` MUST be rejected with `CronError::InvalidEveryShorthand`.
   3. **DOM-OR-DOW semantics**: When both DOM and DOW are restricted, `matches` holds iff the local date matches DOM *or* matches DOW (and all other local fields match); when only one is restricted, that field must match.
   4. **Previous-occurrence strict soundness and maximality (`some t`)**: Whenever `previousOccurrence sched toLocal before horizonLower = some t`:
      - `t` is strictly before `before` (`t <= maxCandidateSec before`, so for integral `before.subsecNanos = 0`, `t < before.epochSec`—a result equal to an integral cutoff violates the specification),
@@ -182,7 +182,8 @@ All seven Foundation modules below are imported from `formal/NokoSpec/Foundation
 ### 4.7 `Foundation/CliArgs.lean` (governs `noko-cliargs`)
 
 - **Model**:
-  - `Token` (`longFlag`, `shortFlag`, `attachedValue`, `terminator`, `positional`), `ScanState`, `nextToken`, `consumeValue` (with leading-dash guard), and `scanAll`.
+  - `Token` (`longFlag (name : String)`, `shortFlag (name : String)`, `attachedValue (flag value : String)`, `terminator`, `positional (value : String)` — Rust `noko-cliargs::Token::ShortFlag(String)` is authoritative and **explicitly supersedes** the conflicting `ShortFlag(char)` signature in `impl-plans/active/p0-foundation-cron-cliargs.md` Task 3, preserving the full suffix after `-` without truncation, splitting, or positional misclassification so `scanAll` satisfies the exact 1-token-per-arg length invariant `scanAll_length` and `isHelpToken` matches strictly `longFlag "help"` or `shortFlag "h"`), `ScanState`, `nextToken`, `consumeValue` (with leading-dash guard), and `scanAll`.
+  - **Authoritative scanner conformance regression**: `argv = ["-ab", "-h", "--", "-ab"]` MUST scan to `[ShortFlag("ab"), ShortFlag("h"), Terminator, Positional("-ab")]` (length 4 matching `scanAll_length`), with `is_help_token` true ONLY for the second token (`ShortFlag("h")`) and the post-terminator `"-ab"` strictly `Positional("-ab")`.
   - `RemoteSelector` (`local`, `named`, `allRemotes`) and `validateRemoteSelector`.
 - **Required Proved Theorems**:
   1. **Termination & consumption**: Every non-empty `nextToken` call strictly reduces the remaining argv length; `scanAll` terminates on every input.
@@ -194,7 +195,7 @@ All seven Foundation modules below are imported from `formal/NokoSpec/Foundation
 
 ## 5. Subsequent-Wave Formal Verification Roadmap
 
-Per the global `D17` gate (Section 1, subject to the scoped owner-authorized `IMPL-00A` exception in [architecture.md](architecture.md#71-binding-global-d17--d21-production-start-gate)), **all** specification waves below—together with their migration and implementation plans—must be authored, adversarially reviewed, and compiled cleanly before **any** Rust production code (including Phase 0) begins:
+Per the global `D17` gate (Section 1, subject to the scoped owner-authorized `IMPL-00A` and `IMPL-00B` exceptions in [architecture.md](architecture.md#71-binding-global-d17--d21-production-start-gate)), **all** specification waves below—together with their migration and implementation plans—must be authored, adversarially reviewed, and compiled cleanly before **any** Rust production code (including Phase 0) begins:
 
 | Namespace | Target Rust Crates | Primary Proved Invariants |
 |-----------|--------------------|---------------------------|

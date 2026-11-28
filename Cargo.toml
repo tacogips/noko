@@ -11,6 +11,15 @@ default-members = [
     "crates/foundation/noko-httpx",
     "crates/foundation/noko-retry",
     "crates/tooling/noko-archtest",
+    "crates/foundation/noko-sqlitex",
+    "crates/foundation/noko-procrun",
+    "crates/foundation/noko-kinko",
+    "crates/foundation/noko-cron",
+    "crates/foundation/noko-routine",
+    "crates/foundation/noko-cliargs",
+    "crates/foundation/noko-jsengine",
+    "crates/foundation/noko-regexpx",
+    "crates/tooling/noko-release-units",
 ]
 
 [workspace.package]
@@ -27,6 +36,11 @@ unsafe_code = "forbid"
 all = "deny"
 
 [workspace.dependencies]
+boa_engine = { version = "=0.22.0" }
+chrono-tz = { version = "=0.10.4" }
+fancy-regex = { version = "=0.20.2" }
+regex = { version = "=1.13.2" }
+rusqlite = { version = "=0.43.0", features = ["bundled", "modern_sqlite", "backup", "functions", "vtab"] }
 anyhow = { version = "=1.0.105" }
 bytes = { version = "=1.12.2" }
 cargo_metadata = { version = "=0.19.2" }
