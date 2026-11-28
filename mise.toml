@@ -14,6 +14,8 @@ project_tool_cache = '''
 # Set CARGO_HOME explicitly to reuse registry configuration and credentials.
 CARGO_HOME = "${CARGO_HOME:-{{ vars.project_tool_cache }}/cargo}"
 PRE_COMMIT_HOME = "{{ vars.project_tool_cache }}/pre-commit"
+SCCACHE_DIR = "${SCCACHE_DIR:-{{ vars.project_tool_cache }}/sccache}"
+RUSTC_WRAPPER = "sccache"
 CARGO_TERM_QUIET = "true"
 
 [[hooks.enter]]
@@ -33,8 +35,9 @@ fi
 '''
 
 [tools]
-rust = "1.99.1"
+rust = "1.100.0"
 rust-analyzer = "latest"
+sccache = "latest"
 taplo = "latest"
 "cargo:cargo-nextest" = "latest"
 "cargo:cargo-audit" = "latest"
@@ -106,6 +109,35 @@ run = "cargo test"
 [tasks.check]
 description = "Run cargo check"
 run = "cargo check"
+
+[tasks.check-pkg]
+description = "Fast type-check for a single workspace package (skips codegen and linking)"
+usage = 'arg "<pkg>" help="Workspace package name"'
+run = 'cargo check -p "$usage_pkg"'
+
+[tasks.timings]
+description = "Build with Cargo HTML timing report to diagnose rebuild bottlenecks"
+run = "cargo build --timings"
+
+[tasks.sccache-stats]
+description = "Show sccache build cache statistics"
+run = "sccache --show-stats"
+
+[tasks.nightly-setup]
+description = "Install nightly Rust toolchain with Cranelift codegen backend for fast dev builds"
+run = "rustup toolchain install nightly --component rustc-codegen-cranelift-preview"
+
+[tasks.check-nightly]
+description = "Run cargo check with nightly parallel rustc frontend (--jobs-frontend, default 4)"
+run = 'RUSTFLAGS="-Zunstable-options --jobs-frontend=${RUST_FRONTEND_JOBS:-4}" cargo +nightly check'
+
+[tasks.build-cranelift]
+description = "Fast dev build using nightly Cranelift codegen backend"
+run = "CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift cargo +nightly build -Zcodegen-backend"
+
+[tasks.test-cranelift]
+description = "Fast dev test run using nightly Cranelift codegen backend"
+run = "CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift cargo +nightly nextest run -Zcodegen-backend"
 
 [tasks.clippy]
 description = "Run clippy"
