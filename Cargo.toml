@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/foundation/*", "crates/sdk/*", "crates/tooling/*", "crates/plugins/*/*", "bins/*"]
+members = ["crates/foundation/*", "crates/sdk/*", "crates/core/*", "crates/tooling/*", "crates/plugins/*/*", "bins/*"]
 default-members = [
     ".",
     "crates/foundation/noko-buildinfo",
@@ -112,6 +112,11 @@ default-members = [
     "bins/noko-wrike-reader",
     "bins/noko-wrike-writer",
     "bins/noko-wrike-admin",
+    "crates/core/noko-workflow",
+    "crates/core/noko-memory",
+    "crates/core/noko-session",
+    "crates/core/noko-store-sqlite",
+    "crates/core/noko-loop",
 ]
 
 [workspace.package]
@@ -132,6 +137,8 @@ boa_engine = { version = "=0.22.0" }
 chrono-tz = { version = "=0.10.4" }
 fancy-regex = { version = "=0.20.2" }
 regex = { version = "=1.13.2" }
+regex-syntax = { version = "=0.8.12" }
+ring = { version = "=0.17.14" }
 rusqlite = { version = "=0.43.0", features = ["bundled", "modern_sqlite", "backup", "functions", "vtab"] }
 anyhow = { version = "=1.0.105" }
 base64 = { version = "=0.22.1" }
@@ -147,7 +154,6 @@ proptest = { version = "=1.9.0" }
 rand = { version = "=0.9.5" }
 rand_core = { version = "=0.9.5", features = ["os_rng"] }
 rcgen = { version = "=0.13.2", default-features = false, features = ["ring"] }
-ring = { version = "=0.17.14" }
 rustix = { version = "=1.1.6" }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "=1.16.0" }

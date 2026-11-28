@@ -1,0 +1,22 @@
+[package]
+name = "noko-loop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+noko-clock = { path = "../../foundation/noko-clock" }
+noko-workflow = { path = "../noko-workflow" }
+noko-session = { path = "../noko-session" }
+chrono = { workspace = true, features = ["serde"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
