@@ -1,7 +1,7 @@
 # IMPL-00A Wave 2: noko-retry Implementation Plan
 
 **Plan ID**: `p0-06-noko-retry`
-**Status**: Ready (Wave 2 — Parallelizable Foundation Crate)
+**Status**: Completed (Wave 2 — Accepted in IMPL-00A)
 **Parent Umbrella**: `impl-plans/active/p0-foundation-http-retry.md`
 **Depends On**: `p0-01-workspace-buildinfo-clock`
 **Design Reference**: `design-docs/specs/architecture.md` (§3.1); `design-docs/specs/design-lean-verification.md` (§4.3); `formal/NokoSpec/Foundation/Retry.lean`
@@ -100,9 +100,9 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] `noko-retry` implemented matching `formal/NokoSpec/Foundation/Retry.lean` (precedence, `2^62` ms cap, basis-point jitter, `Retry-After` exhaustion, pre-sleep cancellation accounting)
-- [ ] All unit, `FakeClock`, and `proptest` cases pass under `--locked`
-- [ ] Every file strictly `< 1000` lines; zero `unsafe`; zero `std::env` in `src/`; `fmt`, `clippy`, `nextest` exit `0`; Progress Log updated
+- [x] `noko-retry` implemented matching `formal/NokoSpec/Foundation/Retry.lean` (precedence, `2^62` ms cap, basis-point jitter, `Retry-After` exhaustion, pre-sleep cancellation accounting)
+- [x] All unit, `FakeClock`, and `proptest` cases pass under `--locked`
+- [x] Every file strictly `< 1000` lines; zero `unsafe`; zero `std::env` in `src/`; `fmt`, `clippy`, `nextest` exit `0`; Progress Log updated
 
 ---
 
@@ -110,3 +110,8 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-28 (Step 4 Plan Creation)
 - Plan authored for Wave 2 parallel execution after `p0-01-workspace-buildinfo-clock`, synchronized with Step 3 finding `IMPL00A-DES-04`.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+- Implemented and reviewed retry policy, jitter, cancellation-aware execution, and conformance tests against `Retry.lean`.
+- Scoped locked library check, formatting check, clippy, and nextest passed; nextest ran 8 tests with 0 failures. Logs: `tmp/impl-00a-p0-foundation-part-a/p0-06-noko-retry/`.
+- Formal review and workflow finalization remain downstream.

@@ -1,7 +1,7 @@
 # IMPL-00A Wave 2: noko-flock Implementation Plan
 
 **Plan ID**: `p0-04-noko-flock`
-**Status**: Ready (Wave 2 — Parallelizable Foundation Crate)
+**Status**: Completed (Wave 2 — Accepted in IMPL-00A)
 **Parent Umbrella**: `impl-plans/active/p0-foundation-fs-flock.md`
 **Depends On**: `p0-01-workspace-buildinfo-clock`
 **Design Reference**: `design-docs/specs/architecture.md` (§§3.1, 5.2); `design-docs/specs/dependencies.md` (§§1, 2.2); `design-docs/specs/design-lean-verification.md` (§4.4); `formal/NokoSpec/Foundation/Flock.lean`
@@ -90,10 +90,10 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] `LockFile` (Unix + non-Unix stub) and `LockRegistry` / `HeldToken` / `LockGuard` implemented matching `formal/NokoSpec/Foundation/Flock.lean`
-- [ ] Zero crate-level `#![allow(unsafe_code)]`; zero `std::env` in `src/`
-- [ ] Cross-process, shared/exclusive, re-entrancy, cancellation, zero-fd-leak, and `proptest` suites pass under `--locked`
-- [ ] Every file strictly `< 1000` lines; `fmt`, `clippy`, and `nextest` exit `0`; Progress Log updated
+- [x] `LockFile` (Unix + non-Unix stub) and `LockRegistry` / `HeldToken` / `LockGuard` implemented matching `formal/NokoSpec/Foundation/Flock.lean`
+- [x] Zero crate-level `#![allow(unsafe_code)]`; zero `std::env` in `src/`
+- [x] Cross-process, shared/exclusive, re-entrancy, cancellation, zero-fd-leak, and `proptest` suites pass under `--locked`
+- [x] Every file strictly `< 1000` lines; `fmt`, `clippy`, and `nextest` exit `0`; Progress Log updated
 
 ---
 
@@ -101,3 +101,14 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-28 (Step 4 Plan Creation)
 - Plan authored for Wave 2 parallel execution after `p0-01-workspace-buildinfo-clock`.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+- Implemented the Unix lock file, non-Unix stub, injected registry and pure transition model, with scoped integration and property tests.
+- Final locked library check, format check, clippy, and nextest passed; nextest ran 10 tests with zero failures. Complete logs are in `tmp/impl-00a-p0-foundation-part-a/p0-04-noko-flock/verified-{check,fmt,clippy,nextest}-02.log`.
+- All crate Rust files are below 1000 lines. Only the host Unix target is installed, so the non-Unix stub was not cross-compiled.
+- Formal reviews and workflow finalization remain downstream.
+
+### Session: 2026-11-28 (Step 6 Fresh Verification)
+- Reviewed the current implementation against the assigned plan and formal transitions; no source correction was identified.
+- Fresh locked check, format, clippy, and nextest gates passed on the shared working tree; nextest ran 10 tests with zero failures. Logs: `tmp/impl-00a-p0-foundation-part-a/p0-04-noko-flock/step6-fresh-{check-20261128-b,fmt-20261128,clippy-20261128,nextest-20261128}.log`.
+- Independent review and workflow finalization remain downstream; the non-Unix stub has not been cross-compiled.

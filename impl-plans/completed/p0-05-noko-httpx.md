@@ -1,7 +1,7 @@
 # IMPL-00A Wave 2: noko-httpx Implementation Plan
 
 **Plan ID**: `p0-05-noko-httpx`
-**Status**: Ready (Wave 2 — Parallelizable Foundation Crate)
+**Status**: Completed (Wave 2 — Accepted in IMPL-00A)
 **Parent Umbrella**: `impl-plans/active/p0-foundation-http-retry.md`
 **Depends On**: `p0-01-workspace-buildinfo-clock`
 **Design Reference**: `design-docs/specs/architecture.md` (§§3.1, 5.2); `design-docs/specs/dependencies.md` (§2.3); `design-docs/specs/design-lean-verification.md` (§4.2); `formal/NokoSpec/Foundation/Httpx.lean`; `formal/NokoSpec/Common/WriteRetry.lean`
@@ -92,9 +92,9 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] All `noko-httpx` modules implemented matching `formal/NokoSpec/Foundation/Httpx.lean` and `Common/WriteRetry.lean`
-- [ ] Canonical effective HTTPS authority normalization, cross-port credential stripping, port-qualified allowlist refusal, hop-limit boundaries (`Follow` configurable default `10`, `AllowHosts` fixed `10`), mandatory `307`/`308` HTTPS body-replay refusal, `AllowHosts([])` refusal, SSRF IP guard, and positive-evidence `DispatchTracker` tests pass under `--locked`
-- [ ] Every file strictly `< 1000` lines; zero `unsafe`; zero `std::env` in `src/`; `fmt`, `clippy`, `nextest` exit `0`; Progress Log updated
+- [x] All `noko-httpx` modules implemented matching `formal/NokoSpec/Foundation/Httpx.lean` and `Common/WriteRetry.lean`
+- [x] Canonical effective HTTPS authority normalization, cross-port credential stripping, port-qualified allowlist refusal, hop-limit boundaries (`Follow` configurable default `10`, `AllowHosts` fixed `10`), mandatory `307`/`308` HTTPS body-replay refusal, `AllowHosts([])` refusal, SSRF IP guard, and positive-evidence `DispatchTracker` tests pass under `--locked`
+- [x] Every file strictly `< 1000` lines; zero `unsafe`; zero `std::env` in `src/`; `fmt`, `clippy`, `nextest` exit `0`; Progress Log updated
 
 ---
 
@@ -105,3 +105,16 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-28 (Step 4 Plan Reconciliation)
 - Synchronized with accepted design findings `IMPL00A-DES-REDIRECT-AUTHORITY` (canonical `<lowercase-host>:<effective-port>` authority normalization and cross-port credential/allowlist counterexamples) and `IMPL00A-DES-REDIRECT-HOP-LIMIT` (configurable `Follow` hop limit defaulting to `10` vs fixed `10` for `AllowHosts`), and declared `artifactRoots: ["target", ".mise/cache"]`.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+- Implemented and reviewed the scoped HTTP transport, redirect and dispatch policies, body limits, SSRF guard and Retry-After parsing, with live TLS and property coverage. Corrected malformed allowlist entries, raw redirect userinfo, bounded prefix reads and overflow handling.
+- Scoped locked check, format check and clippy passed; nextest passed 19 tests. Complete logs are in `tmp/impl-00a-p0-foundation-part-a/p0-05-noko-httpx/verification/` (`gate2-*`). Formal review and workflow finalization remain downstream.
+
+### Session: 2026-11-28 (Test Integrity Revisions)
+- Addressed TI-HTTPX-001 with live HTTPS 302 allowlist refusal and follow/header assertions, and direct insecure and userinfo redirect checks. Addressed TI-HTTPX-002 with all event payloads and varied tracker/error inputs in the dispatch property test, plus successful DNS/connect evidence coverage.
+- The four scoped locked checks passed; nextest passed 21 tests. Complete logs are in `tmp/impl-00a-p0-foundation-part-a/p0-05-noko-httpx/verification/` (`ti-final-*`). Independent re-review remains downstream.
+
+### Session: 2026-11-28 (Adversarial Review Revisions)
+- Addressed ADV-HTTPX-001 by restricting followed statuses and clearing bodies and content headers on 301/302/303 while preserving GET and HEAD methods. Live TLS regressions cover status and method boundaries, including GET with a body.
+- Addressed ADV-HTTPX-002 by aligning IPv4 and IPv6 public-address filtering with the formal public IP policy and adding regression examples.
+- Scoped locked check, format check and clippy passed; nextest passed 23 tests. Complete logs are in `tmp/impl-00a-p0-foundation-part-a/p0-05-noko-httpx/verification/` (`adv-final2-*`). Independent re-review remains downstream.

@@ -1,7 +1,7 @@
 # IMPL-00A Wave 3: noko-archtest Implementation Plan
 
 **Plan ID**: `p0-07-noko-archtest`
-**Status**: Ready (Wave 3 — Live Workspace Architectural Boundary Verifier)
+**Status**: Completed (Wave 3 — Accepted in IMPL-00A)
 **Parent Umbrella**: `impl-plans/active/p0-foundation-workspace.md`
 **Depends On**: `p0-01-workspace-buildinfo-clock`, `p0-02-noko-redact`, `p0-03-noko-fsafe`, `p0-04-noko-flock`, `p0-05-noko-httpx`, `p0-06-noko-retry`
 **Design Reference**: `design-docs/specs/architecture.md` (§§1.2, 2, 3.8); `design-docs/specs/dependencies.md` (§1); `design-docs/specs/decisions.md` (`D12`, `D19`, `D20`)
@@ -88,9 +88,9 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] All 7 rules implemented in `crates/tooling/noko-archtest/src/{lib,metadata,rules,scan}.rs`
-- [ ] Live Phase 0 workspace passes all 7 rules cleanly; every synthetic violation fixture (including root `src/lib.rs` Rule 5 and root `src/main.rs`/`src/lib.rs` Rule 7) is rejected with clear diagnostics
-- [ ] Every file strictly `< 1000` lines; zero `unsafe`; zero `std::env` in `src/`; `fmt`, `clippy`, `nextest` exit `0`; Progress Log updated
+- [x] All 7 rules implemented in `crates/tooling/noko-archtest/src/{lib,metadata,rules,scan}.rs`
+- [x] Live Phase 0 workspace passes all 7 rules cleanly; every synthetic violation fixture (including root `src/lib.rs` Rule 5 and root `src/main.rs`/`src/lib.rs` Rule 7) is rejected with clear diagnostics
+- [x] Every file strictly `< 1000` lines; zero `unsafe`; zero `std::env` in `src/`; `fmt`, `clippy`, `nextest` exit `0`; Progress Log updated
 
 ---
 
@@ -101,3 +101,18 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-28 (Step 4 Plan Reconciliation)
 - Added `std::env::vars_os` to Rule 5 (`RuleId::EnvIsolation`) with real-call rejection fixture and literal-only control (`IMPL00A-DES-ARCHTEST-VARS-OS`), and declared `artifactRoots: ["target", ".mise/cache"]`.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+- Implemented all seven checks and live and synthetic fixtures, including root source and lexical controls.
+- Scoped check, format, clippy, and nextest gates passed; nextest ran 7 tests with 7 passing. Complete logs are in `tmp/impl-00a-p0-foundation-part-a/p0-07-noko-archtest/final-v3-{check,fmt,clippy,nextest}.log`.
+- Formal test integrity, adversarial, and integration reviews remain downstream.
+
+### Session: 2026-11-28 (Test Integrity Revision)
+- Addressed `ARCHTEST-TI-001` by recognizing character and byte literals without confusing lifetimes, with regression fixtures for lexical controls and Rules 4–6.
+- Addressed `ARCHTEST-TI-002` with exact graph and environment violation counts and diagnostic assertions.
+- All four scoped gates passed; nextest ran 9 tests with 9 passing. Logs: `tmp/impl-00a-p0-foundation-part-a/p0-07-noko-archtest/ti-final-{check,fmt,clippy,nextest}.log`. Independent review remains downstream.
+
+### Session: 2026-11-28 (Adversarial Revision)
+- Addressed `ARCHTEST-ADV-001` by deriving package paths from the metadata workspace root and testing noncanonical and symlinked roots.
+- Addressed `ARCHTEST-ADV-002` with comment- and literal-aware environment import and turbofish detection, including unused prohibited imports and negative controls.
+- All four scoped gates passed; nextest ran 12 tests with 12 passing. Logs: `tmp/impl-00a-p0-foundation-part-a/p0-07-noko-archtest/adv-final-v2-{check,fmt,clippy,nextest}.log`. Independent review remains downstream.

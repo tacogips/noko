@@ -1,7 +1,7 @@
 # IMPL-00A Wave 1: Workspace Scaffold, noko-buildinfo, and noko-clock
 
 **Plan ID**: `p0-01-workspace-buildinfo-clock`
-**Status**: Ready (Wave 1 — First-Wave Contract & Workspace Scaffold)
+**Status**: Completed (Wave 1 — Accepted in IMPL-00A)
 **Parent Umbrella**: `impl-plans/active/p0-foundation-workspace.md`
 **Depends On**: None
 **Design Reference**: `design-docs/specs/architecture.md` (§§1.2, 2, 3.1, 3.8, 7.1–7.2); `design-docs/specs/dependencies.md` (§§1–2); `design-docs/specs/decisions.md` (`D12`, `D14`, `D15`, `D19`)
@@ -106,11 +106,11 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] Root `VERSION` (`0.1.0`), workspace `Cargo.toml` (with preserved dev/release profiles and transitional root package), and `Cargo.lock` committed
-- [ ] All 6 Wave 2/3 member manifests and compiling stubs exist with exact `[lints]` boundaries
-- [ ] `noko-buildinfo` and `noko-clock` implemented and passing clippy, fmt, and nextest under `--locked`
-- [ ] Every Rust source file strictly `< 1000` lines; zero `unsafe` in owned crates
-- [ ] Resolved `[workspace.dependencies]` versions recorded inline in Progress Log below
+- [x] Root `VERSION` (`0.1.0`), workspace `Cargo.toml` (with preserved dev/release profiles and transitional root package), and `Cargo.lock` created, verified, and ready for Step 9 commit
+- [x] All 6 Wave 2/3 member manifests and compiling stubs exist with exact `[lints]` boundaries
+- [x] `noko-buildinfo` and `noko-clock` implemented and passing clippy, fmt, and nextest under `--locked`
+- [x] Every Rust source file strictly `< 1000` lines; zero `unsafe` in owned crates
+- [x] Resolved `[workspace.dependencies]` versions recorded inline in Progress Log below
 
 ---
 
@@ -119,3 +119,14 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-28 (Step 4 Plan Creation)
 - Plan authored against accepted `architecture.md`, `dependencies.md`, and `p0-foundation-workspace.md`.
 - Pending Wave 1 implementation and inline recording of resolved `[workspace.dependencies]` versions (`IMPL00A-OQ-01`).
+
+### Session: 2026-11-28 (Step 6 Implementation)
+- Implemented the workspace scaffold, six downstream member stubs, build metadata and deterministic clock. Formal review, commit, and downstream crate implementations remain owned by later workflow steps.
+- Exact workspace dependency pins: anyhow 1.0.105, bytes 1.12.2, cargo_metadata 0.19.2, chrono 0.4.45, http 1.5.0, http-body-util 0.1.5, hyper 1.13.0, hyper-util 0.1.21, libc 0.2.191, proptest 1.9.0, rcgen 0.13.2, rustix 1.1.6, rustls 0.23.46, rustls-pki-types 1.16.0, serde 1.0.229, serde_json 1.0.154, tempfile 3.27.0, thiserror 2.0.21, tokio 1.54.1, tokio-rustls 0.26.6, tokio-util 0.7.20, toml 0.8.2, tower 0.5.3, url 2.5.9, uuid 1.29.3, webpki-roots 1.0.12, wiremock 0.6.5. Lockfile contains ring and no aws-lc package.
+- The planned rustix `io` feature does not exist in rustix 1.1.6; its I/O module is available without that feature. The manifests retain the required supported features. Verification is running; results are recorded in the plan-local evidence directory.
+
+- Verification: all five Section 5 commands passed; nextest ran 4 tests with 0 failures. A separate tarball build-script test passed without `.git`. Complete logs are in `tmp/impl-00a-p0-foundation-part-a/p0-01-workspace-buildinfo-clock/`. The commit criterion remains for workflow finalization.
+
+### Session: 2026-11-28 (Test Integrity Revision)
+- Addressed TEST-INTEGRITY-CLOCK-001 with incremental five-second deadline, ready/pending, waiter count, ordering, clock progression, selective set, and explicit past SystemClock tests in `crates/foundation/noko-clock/src/fake.rs`.
+- All five Section 5 locked commands passed on the revised source; nextest ran 6 tests with 0 failures. Complete revision-02 logs are in `tmp/impl-00a-p0-foundation-part-a/p0-01-workspace-buildinfo-clock/`. Independent review remains pending.

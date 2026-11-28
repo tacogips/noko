@@ -1,18 +1,70 @@
+[workspace]
+resolver = "2"
+members = ["crates/foundation/*", "crates/tooling/*"]
+default-members = [
+    ".",
+    "crates/foundation/noko-buildinfo",
+    "crates/foundation/noko-clock",
+    "crates/foundation/noko-redact",
+    "crates/foundation/noko-fsafe",
+    "crates/foundation/noko-flock",
+    "crates/foundation/noko-httpx",
+    "crates/foundation/noko-retry",
+    "crates/tooling/noko-archtest",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/tacogips/noko"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "deny"
+
+[workspace.dependencies]
+anyhow = { version = "=1.0.105" }
+bytes = { version = "=1.12.2" }
+cargo_metadata = { version = "=0.19.2" }
+chrono = { version = "=0.4.45" }
+http = { version = "=1.5.0" }
+http-body-util = { version = "=0.1.5" }
+hyper = { version = "=1.13.0" }
+hyper-util = { version = "=0.1.21" }
+libc = { version = "=0.2.191" }
+proptest = { version = "=1.9.0" }
+rcgen = { version = "=0.13.2", default-features = false, features = ["ring"] }
+rustix = { version = "=1.1.6" }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "=1.16.0" }
+serde = { version = "=1.0.229" }
+serde_json = { version = "=1.0.154" }
+tempfile = { version = "=3.27.0" }
+thiserror = { version = "=2.0.21" }
+tokio = { version = "=1.54.1" }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-util = { version = "=0.7.20" }
+toml = { version = "=0.8.2" }
+tower = { version = "=0.5.3" }
+url = { version = "=2.5.9" }
+uuid = { version = "=1.29.3" }
+webpki-roots = { version = "=1.0.12" }
+wiremock = { version = "=0.6.5" }
+
 [package]
 name = "noko"
-version = "0.1.0"
-edition = "2021"
-description = "A Rust project"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 
-homepage = "https://github.com/user/repo"
-repository = "https://github.com/user/repo"
-license = "MIT"
-readme = "README.md"
-
-[dependencies]
-# Add your dependencies here
-
-[dev-dependencies]
+[lints]
+workspace = true
 
 [profile.dev]
 # Keep line numbers for backtraces while cutting debug info size and link time.

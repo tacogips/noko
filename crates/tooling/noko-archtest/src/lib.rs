@@ -1,0 +1,61 @@
+//! Architectural checks for a workspace.
+pub mod metadata;
+pub mod rules;
+pub mod scan;
+
+use std::path::{Path, PathBuf};
+
+/// The architectural invariant that was violated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuleId {
+    FoundationDeps,
+    TierIsolation,
+    PluginCoupling,
+    UnsafeCodeBoundary,
+    EnvIsolation,
+    GatewayBan,
+    FileLengthLimit,
+}
+
+/// A rule violation and its location.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArchViolation {
+    pub rule: RuleId,
+    pub path: PathBuf,
+    pub message: String,
+}
+
+/// Paths explicitly exempted from the environment isolation rule, relative to the root.
+#[derive(Clone, Debug, Default)]
+pub struct ArchConfig {
+    pub env_exemptions: Vec<PathBuf>,
+}
+
+/// Check all rules against the workspace at `root`.
+pub fn check_workspace(root: &Path) -> anyhow::Result<Vec<ArchViolation>> {
+    check_workspace_with_config(root, &ArchConfig::default())
+}
+
+/// Check a workspace with explicit environment adapter exemptions.
+pub fn check_workspace_with_config(
+    root: &Path,
+    config: &ArchConfig,
+) -> anyhow::Result<Vec<ArchViolation>> {
+    let graph = metadata::WorkspaceGraph::load(root)?;
+    let mut violations = rules::check_graph(&graph);
+    violations.extend(rules::unsafe_code_boundary(root, &graph)?);
+    violations.extend(scan::check_files(root, config)?);
+    Ok(violations)
+}
+
+pub(crate) fn violation(
+    rule: RuleId,
+    path: impl Into<PathBuf>,
+    message: impl Into<String>,
+) -> ArchViolation {
+    ArchViolation {
+        rule,
+        path: path.into(),
+        message: message.into(),
+    }
+}

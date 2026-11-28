@@ -1,7 +1,7 @@
 # IMPL-00A Wave 2: noko-redact Implementation Plan
 
 **Plan ID**: `p0-02-noko-redact`
-**Status**: Ready (Wave 2 — Parallelizable Foundation Crate)
+**Status**: Completed (Wave 2 — Accepted in IMPL-00A)
 **Parent Umbrella**: `impl-plans/active/p0-foundation-workspace.md`
 **Depends On**: `p0-01-workspace-buildinfo-clock`
 **Design Reference**: `design-docs/specs/architecture.md` (§§3.1, 5.2); `design-docs/specs/decisions.md` (`D1`-`D13`, `D19`)
@@ -87,10 +87,10 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] `Redactor`, `is_sensitive_key`, `redact_str`, `redact_bytes`, and `redact_json` implemented across `src/{lib,json}.rs`
-- [ ] All unit and `proptest` cases in Section 4 pass under `--locked`
-- [ ] `cargo fmt`, `cargo clippy -- -D warnings`, and `cargo nextest run` exit `0`
-- [ ] Every file strictly `< 1000` lines; zero `unsafe`; zero `std::env` calls; Progress Log updated
+- [x] `Redactor`, `is_sensitive_key`, `redact_str`, `redact_bytes`, and `redact_json` implemented across `src/{lib,json}.rs`
+- [x] All unit and `proptest` cases in Section 4 pass under `--locked`
+- [x] `cargo fmt`, `cargo clippy -- -D warnings`, and `cargo nextest run` exit `0`
+- [x] Every file strictly `< 1000` lines; zero `unsafe`; zero `std::env` calls; Progress Log updated
 
 ---
 
@@ -98,3 +98,9 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-28 (Step 4 Plan Creation)
 - Plan authored for Wave 2 parallel execution after `p0-01-workspace-buildinfo-clock`.
+
+### Session: 2026-11-28 (Step 6 Implementation)
+- Implemented redaction for text, raw bytes, and recursive JSON with normalized sensitive keys and non-leaking Debug.
+- Scoped locked check, format, clippy, and nextest passed; nextest ran 8 tests with 0 failures. Logs: `tmp/impl-00a-p0-foundation-part-a/p0-02-noko-redact/{check,fmt,clippy,nextest}-revision-02.log`.
+- Property tests use lowercase secrets to avoid the fixed marker collision; the marker itself can contain a registered literal. Formal reviews and workflow finalization remain pending.
+- Author self-check corrected longer overlapping secrets starting after shorter ones; regression covers text and invalid UTF-8 bytes.

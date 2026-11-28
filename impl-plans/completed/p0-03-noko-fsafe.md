@@ -1,7 +1,7 @@
 # IMPL-00A Wave 2: noko-fsafe Implementation Plan
 
 **Plan ID**: `p0-03-noko-fsafe`
-**Status**: Ready (Wave 2 — Parallelizable Foundation Crate)
+**Status**: Completed (Wave 2 — Accepted in IMPL-00A)
 **Parent Umbrella**: `impl-plans/active/p0-foundation-fs-flock.md`
 **Depends On**: `p0-01-workspace-buildinfo-clock`
 **Design Reference**: `design-docs/specs/architecture.md` (§§3.1, 5.2); `design-docs/specs/dependencies.md` (§§1, 2.2); `design-docs/specs/design-lean-verification.md` (§4.1); `formal/NokoSpec/Foundation/Fsafe.lean`
@@ -98,10 +98,10 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] All `noko-fsafe` modules implemented matching `formal/NokoSpec/Foundation/Fsafe.lean`
-- [ ] Zero crate-level `#![allow(unsafe_code)]`; every item-scoped `unsafe` has a `// SAFETY:` comment
-- [ ] Zero fd leaks, all symlink/FIFO/hardlink/exclusive-rename/fault-hook/proptest cases (including `Container::destroy()` replacement detection under the amended POSIX parent-directory threat model) pass under `--locked`
-- [ ] Every file strictly `< 1000` lines; `fmt`, `clippy`, and `nextest` exit `0`; Progress Log updated
+- [x] All `noko-fsafe` modules implemented matching `formal/NokoSpec/Foundation/Fsafe.lean`
+- [x] Zero crate-level `#![allow(unsafe_code)]`; every item-scoped `unsafe` has a `// SAFETY:` comment
+- [x] Zero fd leaks, all symlink/FIFO/hardlink/exclusive-rename/fault-hook/proptest cases (including `Container::destroy()` replacement detection under the amended POSIX parent-directory threat model) pass under `--locked`
+- [x] Every file strictly `< 1000` lines; `fmt`, `clippy`, and `nextest` exit `0`; Progress Log updated
 
 ---
 
@@ -161,3 +161,18 @@ This clarification aligns verbatim with `design-docs/specs/architecture.md` (§�
 
 ### Session: 2026-11-28 (Step 4 Checkpoint Amendment, Round 1)
 - Added `## Amendment 2026-11-28 (blocked-wave-scope-or-contract, round 1)` clarifying the POSIX parent-directory mutation threat model (fd-pinned traversal, `O_NOFOLLOW`, `fstat`/`fchmod`, non-symlink-following `renameat`/`unlinkat`, pre-unlink `fstatat` identity verification, and the explicit POSIX limit for concurrent same-UID parent mutation) and host-only verification boundaries for `sys_other.rs` and `EINTR` retries, citing the existing `container_races.rs` and `fsafe_security.rs` replacement-detection tests. No design doc revision or `writePaths` expansion is needed.
+
+### Session: 2026-11-28 (Step 6 Amendment Verification)
+- Reviewed the implementation and non-Unix stub signatures against the amended contract; no source changes were needed. The same-UID parent mutation limitation remains as stated in the amendment.
+- The four Section 5 gates passed; nextest ran 19 tests with zero failures. Complete logs use the `amendment-final-0` through `amendment-final-3` prefix in `tmp/impl-00a-p0-foundation-part-a/p0-03-noko-fsafe/`.
+- Inspected source and test file lengths (maximum 366 lines), unsafe use and its safety comment, and ambient environment calls. Formal review and workflow finalization remain downstream.
+
+### Session: 2026-11-28 (Step 6 Test Integrity Revision)
+- Addressed FSAFE-TI-001 with deterministic and generated equal, child, trailing-slash and sibling-prefix `trim_root` cases, plus path-focused and valid multi-component generators while retaining arbitrary inputs and existing assertions.
+- Fixed an initial proptest macro compilation error; the failed attempt logs use the `ti-001-` prefix. All four final Section 5 gates exited 0; nextest ran 20 tests, all passing. Complete logs: `tmp/impl-00a-p0-foundation-part-a/p0-03-noko-fsafe/ti-001-final-{check,fmt,clippy,nextest}.log`.
+- All crate Rust files remain below 1000 lines. Independent review remains downstream.
+
+### Session: 2026-11-28 (Step 6 Adversarial Revision)
+- Addressed FSAFE-ADV-001 by validating relative components before atomic close-on-exec duplication; added descriptor flag regression coverage for root, empty and nested walks.
+- Addressed FSAFE-ADV-002 by rejecting empty root and private-directory paths and preserving single-component relative private-file operations. Added empty-path, strict symlink and isolated relative-file regressions.
+- Both focused regressions reproduced the prior defects in `adv-before-{cloexec,empty}.log`. After correcting formatting and test placement, all four Section 5 gates exited 0; nextest passed 23 tests. Complete logs: `tmp/impl-00a-p0-foundation-part-a/p0-03-noko-fsafe/adv-verified-{check,fmt,clippy,nextest}.log`. All Rust files remain below 1000 lines; independent review remains downstream.

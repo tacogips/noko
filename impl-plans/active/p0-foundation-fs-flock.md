@@ -13,8 +13,8 @@
 This umbrella plan specifies the Rust implementation of `noko-fsafe` (symlink- and TOCTOU-safe fd-pinned filesystem primitives) and `noko-flock` (POSIX advisory `flock(2)` locks with explicit process-scoped re-entrant ownership proofs), governed by `formal/NokoSpec/Foundation/Fsafe.lean` and `formal/NokoSpec/Foundation/Flock.lean`.
 
 **Scoped Owner Authorization (`IMPL-00A`)**: All 8 planning and Lean 4 specification waves (858 theorems) are merged on `main`, and the project owner has explicitly authorized executing Phase 0 Part A (`IMPL-00A`) immediately while `GATE-0` and `W8-REC-06` remain open and tracked separately (`design-docs/specs/architecture.md` §§7.1–7.2). Execution is decomposed into two parallel Wave 2 child plans depending on `p0-01-workspace-buildinfo-clock`:
-- `impl-plans/active/p0-03-noko-fsafe.md` (`noko-fsafe`)
-- `impl-plans/active/p0-04-noko-flock.md` (`noko-flock`)
+- `impl-plans/completed/p0-03-noko-fsafe.md` (`noko-fsafe`)
+- `impl-plans/completed/p0-04-noko-flock.md` (`noko-flock`)
 
 ### Scope
 

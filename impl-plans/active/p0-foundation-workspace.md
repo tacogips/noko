@@ -13,9 +13,9 @@
 This umbrella plan specifies the Phase 0 Cargo workspace root conversion and the lowest-level zero-upward-dependency Foundation crates (`noko-buildinfo`, `noko-clock`, `noko-redact`) plus the workspace architectural boundary verifier (`noko-archtest`).
 
 **Scoped Owner Authorization (`IMPL-00A`)**: All 8 planning and Lean 4 specification waves (858 theorems across `formal/NokoSpec/`) are merged on `main`, and the project owner has explicitly authorized executing Phase 0 Part A (`IMPL-00A`) immediately while `GATE-0` and `W8-REC-06` remain open and tracked separately (`design-docs/specs/architecture.md` §§7.1–7.2). To keep each worker focused on 1–2 crates with disjoint writes, execution is decomposed into child plans:
-- Wave 1: `impl-plans/active/p0-01-workspace-buildinfo-clock.md` (root workspace, `VERSION`, `Cargo.lock`, transitional root package, `noko-buildinfo`, `noko-clock`, and pre-scaffolded manifests for Wave 2/3 crates)
-- Wave 2: `impl-plans/active/p0-02-noko-redact.md` (`noko-redact`)
-- Wave 3: `impl-plans/active/p0-07-noko-archtest.md` (`noko-archtest`)
+- Wave 1: `impl-plans/completed/p0-01-workspace-buildinfo-clock.md` (root workspace, `VERSION`, `Cargo.lock`, transitional root package, `noko-buildinfo`, `noko-clock`, and pre-scaffolded manifests for Wave 2/3 crates)
+- Wave 2: `impl-plans/completed/p0-02-noko-redact.md` (`noko-redact`)
+- Wave 3: `impl-plans/completed/p0-07-noko-archtest.md` (`noko-archtest`)
 
 ### Scope
 

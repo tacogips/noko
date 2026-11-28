@@ -1,0 +1,361 @@
+//! Ephemeral direct HTTP transport with connect-time address validation.
+use crate::{
+    DispatchTracker, ErrInfo, Event, HttpxError, IpGuard, RedirectDecision, RedirectPolicy,
+    RedirectRequest, evaluate_redirect,
+};
+use bytes::Bytes;
+use http::{
+    Request, Response,
+    header::{HOST, LOCATION},
+};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use tokio::{net::TcpStream, time::timeout};
+use tokio_rustls::TlsConnector;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+#[derive(Clone, Default)]
+pub struct ClientOptions {
+    pub timeout: Option<Duration>,
+    pub header_timeout: Option<Duration>,
+    pub redirect: RedirectPolicy,
+    pub ip_guard: Option<Arc<dyn IpGuard>>,
+    pub tls_config: Option<Arc<rustls::ClientConfig>>,
+}
+#[derive(Clone, Default)]
+pub struct HttpxClient {
+    options: ClientOptions,
+}
+pub trait HttpDoer: Send + Sync {
+    fn execute<'a>(
+        &'a self,
+        request: Request<Bytes>,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Response<Incoming>, HttpxError>> + Send + 'a>>;
+}
+fn transport_error(
+    tracker: &DispatchTracker,
+    error: impl std::error::Error + Send + Sync + 'static,
+    info: ErrInfo,
+) -> HttpxError {
+    HttpxError::Transport {
+        failure: tracker.classify(None, Some(info)),
+        source: Box::new(error),
+    }
+}
+fn invalid(message: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, message)
+}
+// URL parsing removes an explicitly empty userinfo component. Check the raw
+// authority before resolving a Location so that even `https://@host` fails closed.
+fn location_has_userinfo(location: &str) -> bool {
+    let authority = location
+        .strip_prefix("//")
+        .or_else(|| location.split_once("://").map(|(_, rest)| rest));
+    authority.is_some_and(|value| {
+        value
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|authority| authority.contains('@'))
+    })
+}
+impl HttpxClient {
+    pub fn new(options: ClientOptions) -> Self {
+        Self { options }
+    }
+    async fn perform(
+        &self,
+        request: Request<Bytes>,
+        cancel: &CancellationToken,
+        tracker: &mut DispatchTracker,
+    ) -> Result<Response<Incoming>, HttpxError> {
+        let (parts, body) = request.into_parts();
+        let mut url = Url::parse(&parts.uri.to_string())
+            .map_err(|e| transport_error(&DispatchTracker::default(), e, ErrInfo::default()))?;
+        let mut headers = parts.headers;
+        let mut method = parts.method;
+        let mut data = body;
+        let mut hop = 0;
+        loop {
+            tracker.https = url.scheme() == "https";
+            tracker.step(Event::AttemptStart);
+            let response = self
+                .send_one(&url, &method, &headers, data.clone(), tracker, cancel)
+                .await?;
+            if !matches!(
+                response.status(),
+                http::StatusCode::MOVED_PERMANENTLY
+                    | http::StatusCode::FOUND
+                    | http::StatusCode::SEE_OTHER
+                    | http::StatusCode::TEMPORARY_REDIRECT
+                    | http::StatusCode::PERMANENT_REDIRECT
+            ) || matches!(self.options.redirect, RedirectPolicy::RefuseRedirects)
+            {
+                return Ok(response);
+            }
+            let Some(location) = response.headers().get(LOCATION) else {
+                return Ok(response);
+            };
+            let location = location
+                .to_str()
+                .map_err(|e| transport_error(tracker, e, ErrInfo::default()))?;
+            if location_has_userinfo(location) {
+                return Err(HttpxError::RedirectRefused {
+                    reason: crate::RedirectRefusalReason::UserInfo,
+                });
+            }
+            let target = url
+                .join(location)
+                .map_err(|e| transport_error(tracker, e, ErrInfo::default()))?;
+            match evaluate_redirect(
+                &self.options.redirect,
+                &RedirectRequest {
+                    origin: &url,
+                    target: &target,
+                    status: response.status(),
+                    carries_body: !data.is_empty(),
+                    hop_count: hop,
+                    headers: &headers,
+                },
+            ) {
+                RedirectDecision::Refuse(reason) => {
+                    return Err(HttpxError::RedirectRefused { reason });
+                }
+                RedirectDecision::Follow(new_headers) => headers = new_headers,
+            }
+            if matches!(
+                response.status(),
+                http::StatusCode::SEE_OTHER
+                    | http::StatusCode::FOUND
+                    | http::StatusCode::MOVED_PERMANENTLY
+            ) {
+                if method != http::Method::GET && method != http::Method::HEAD {
+                    method = http::Method::GET;
+                }
+                data = Bytes::new();
+                headers.remove(http::header::CONTENT_LENGTH);
+                headers.remove(http::header::CONTENT_TYPE);
+                headers.remove(http::header::CONTENT_ENCODING);
+                headers.remove(http::header::TRANSFER_ENCODING);
+            }
+            headers.remove(HOST);
+            url = target;
+            hop += 1;
+        }
+    }
+    async fn send_one(
+        &self,
+        url: &Url,
+        method: &http::Method,
+        headers: &http::HeaderMap,
+        data: Bytes,
+        tracker: &mut DispatchTracker,
+        cancel: &CancellationToken,
+    ) -> Result<Response<Incoming>, HttpxError> {
+        if url.scheme() != "https" && url.scheme() != "http" {
+            return Err(transport_error(
+                tracker,
+                invalid("unsupported URL scheme"),
+                ErrInfo::default(),
+            ));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(transport_error(
+                tracker,
+                invalid("URL userinfo is not allowed"),
+                ErrInfo::default(),
+            ));
+        }
+        let host = url
+            .host_str()
+            .ok_or_else(|| transport_error(tracker, invalid("missing host"), ErrInfo::default()))?
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let port = url
+            .port_or_known_default()
+            .filter(|p| *p != 0)
+            .ok_or_else(|| transport_error(tracker, invalid("invalid port"), ErrInfo::default()))?;
+        tracker.step(Event::DnsStart);
+        let resolved = tokio::select! { _=cancel.cancelled() => return Err(transport_error(tracker, std::io::Error::new(std::io::ErrorKind::Interrupted, "request cancelled"), ErrInfo { is_context: true, is_dns: false })), result=tokio::net::lookup_host((host,port)) => result };
+        let addrs = match resolved {
+            Ok(addrs) => {
+                tracker.step(Event::DnsDone(true));
+                addrs.collect::<Vec<_>>()
+            }
+            Err(e) => {
+                tracker.step(Event::DnsDone(false));
+                return Err(transport_error(
+                    tracker,
+                    e,
+                    ErrInfo {
+                        is_dns: true,
+                        is_context: false,
+                    },
+                ));
+            }
+        };
+        tracker.step(Event::ConnectStart);
+        let mut last = None;
+        let mut stream = None;
+        for addr in addrs {
+            if let Some(guard) = &self.options.ip_guard {
+                guard.validate_ip(addr.ip())?;
+            }
+            let dial = TcpStream::connect(addr);
+            let result = tokio::select! { _=cancel.cancelled() => return Err(transport_error(tracker, std::io::Error::new(std::io::ErrorKind::Interrupted, "request cancelled"), ErrInfo { is_context: true, is_dns: false })), result=dial => result };
+            match result {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        let stream = match stream {
+            Some(s) => {
+                tracker.step(Event::ConnectDone(true));
+                s
+            }
+            None => {
+                tracker.step(Event::ConnectDone(false));
+                return Err(transport_error(
+                    tracker,
+                    last.unwrap_or_else(|| invalid("no resolved addresses")),
+                    ErrInfo::default(),
+                ));
+            }
+        };
+        let uri = if let Some(query) = url.query() {
+            format!("{}?{}", url.path(), query)
+        } else {
+            url.path().to_string()
+        };
+        let mut req = Request::builder()
+            .method(method.clone())
+            .uri(uri)
+            .body(Full::new(data))
+            .map_err(|e| transport_error(tracker, e, ErrInfo::default()))?;
+        *req.headers_mut() = headers.clone();
+        if !req.headers().contains_key(HOST) {
+            let host_header = if url.port().is_some() {
+                format!("{}:{}", url.host_str().unwrap_or_default(), port)
+            } else {
+                url.host_str().unwrap_or_default().to_owned()
+            };
+            req.headers_mut().insert(
+                HOST,
+                host_header
+                    .parse()
+                    .map_err(|e| transport_error(tracker, e, ErrInfo::default()))?,
+            );
+        }
+        if url.scheme() == "https" {
+            tracker.step(Event::TlsStart);
+            let config = self.options.tls_config.clone().unwrap_or_else(|| {
+                let roots = rustls::RootCertStore::from_iter(
+                    webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+                );
+                Arc::new(
+                    rustls::ClientConfig::builder()
+                        .with_root_certificates(roots)
+                        .with_no_client_auth(),
+                )
+            });
+            let name = rustls_pki_types::ServerName::try_from(host.to_owned())
+                .map_err(|e| transport_error(tracker, e, ErrInfo::default()))?;
+            let tls = tokio::select! { _=cancel.cancelled() => return Err(transport_error(tracker, std::io::Error::new(std::io::ErrorKind::Interrupted, "request cancelled"), ErrInfo { is_context: true, is_dns: false })), result=TlsConnector::from(config).connect(name,stream) => result };
+            let tls = match tls {
+                Ok(v) => {
+                    tracker.step(Event::TlsDone);
+                    v
+                }
+                Err(e) => {
+                    tracker.step(Event::TlsFailed);
+                    return Err(transport_error(tracker, e, ErrInfo::default()));
+                }
+            };
+            self.send_http(TokioIo::new(tls), req, tracker, cancel)
+                .await
+        } else {
+            self.send_http(TokioIo::new(stream), req, tracker, cancel)
+                .await
+        }
+    }
+    async fn send_http<T>(
+        &self,
+        io: TokioIo<T>,
+        req: Request<Full<Bytes>>,
+        tracker: &mut DispatchTracker,
+        cancel: &CancellationToken,
+    ) -> Result<Response<Incoming>, HttpxError>
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| transport_error(tracker, e, ErrInfo::default()))?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        tracker.step(Event::ConnHandedOver(false));
+        let wait = async {
+            if let Some(duration) = self.options.header_timeout {
+                timeout(duration, sender.send_request(req))
+                    .await
+                    .map_err(|_| invalid("response header timeout"))?
+                    .map_err(std::io::Error::other)
+            } else {
+                sender
+                    .send_request(req)
+                    .await
+                    .map_err(std::io::Error::other)
+            }
+        };
+        let result = tokio::select! { _=cancel.cancelled() => return Err(transport_error(tracker, std::io::Error::new(std::io::ErrorKind::Interrupted, "request cancelled"), ErrInfo { is_context: true, is_dns: false })), result=wait => result };
+        let response = result.map_err(|e| transport_error(tracker, e, ErrInfo::default()))?;
+        tracker.step(Event::GotFirstResponseByte);
+        Ok(response)
+    }
+}
+impl HttpDoer for HttpxClient {
+    fn execute<'a>(
+        &'a self,
+        request: Request<Bytes>,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Response<Incoming>, HttpxError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut tracker = DispatchTracker {
+                observer_attached: true,
+                pre_canceled: cancel.is_cancelled(),
+                ..Default::default()
+            };
+            if tracker.pre_canceled {
+                return Err(transport_error(
+                    &tracker,
+                    std::io::Error::new(std::io::ErrorKind::Interrupted, "request cancelled"),
+                    ErrInfo {
+                        is_context: true,
+                        is_dns: false,
+                    },
+                ));
+            }
+            if let Some(duration) = self.options.timeout {
+                match timeout(duration, self.perform(request, cancel, &mut tracker)).await {
+                    Ok(result) => result,
+                    Err(error) => Err(transport_error(
+                        &tracker,
+                        error,
+                        ErrInfo {
+                            is_context: true,
+                            is_dns: false,
+                        },
+                    )),
+                }
+            } else {
+                self.perform(request, cancel, &mut tracker).await
+            }
+        })
+    }
+}
