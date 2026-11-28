@@ -50,12 +50,20 @@ Large features are split into multiple related plans with cross-references.
 | [p0-foundation-sqlite-process.md](active/p0-foundation-sqlite-process.md) | Planning (Gated by D17 & D21) | `design-docs/specs/architecture.md` (#3.1), `dependencies.md` (#2) | 2026-11-28 |
 | [p0-foundation-cron-cliargs.md](active/p0-foundation-cron-cliargs.md) | Planning (Gated by D17 & D21) | `design-docs/specs/architecture.md` (#3.1), `design-lean-verification.md` (#4.5-#4.7) | 2026-11-28 |
 | [p0-release-supply-chain.md](active/p0-release-supply-chain.md) | Planning (Gated by D17 & D21) | `design-docs/specs/architecture.md` (#3.8, #6), `command.md` (#5), `dependencies.md` (#3) | 2026-11-28 |
+| [p3-plugin-gmail.md](active/p3-plugin-gmail.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-plugins-google-productivity.md` (#1, #2, #3.1, #5, #6.2) | 2026-11-28 |
+| [p3-plugin-ganalytics-gdocs-gcal.md](active/p3-plugin-ganalytics-gdocs-gcal.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-plugins-google-productivity.md` (#3.2, #3.3, #3.4, #5, #6.2) | 2026-11-28 |
+| [p3-plugin-gmarketing-gservice.md](active/p3-plugin-gmarketing-gservice.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-plugins-google-productivity.md` (#2, #3.5, #3.6, #5, #6.2) | 2026-11-28 |
+| [p3-plugin-ocr-youtube.md](active/p3-plugin-ocr-youtube.md) | Planning (Gated by D17, D21 & W3-AMEND-01) | `design-docs/specs/design-plugins-google-productivity.md` (#3.7, #4.3, #5, #6.2, #8) | 2026-11-28 |
+| [p3-plugin-notion-wrike.md](active/p3-plugin-notion-wrike.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-plugins-google-productivity.md` (#4.1, #4.2, #5, #6.2) | 2026-11-28 |
 
 ## Completed Plans
 
 | Plan | Completed | Design Reference |
 |------|-----------|------------------|
-| (No completed plans yet) | - | - |
+| [w3-lean-google-gmail-oauth.md](completed/w3-lean-google-gmail-oauth.md) | 2026-11-28 | `design-docs/specs/design-plugins-google-productivity.md` (#3.1, #5, #6) |
+| [w3-lean-google-docs-cal-mkt-svc.md](completed/w3-lean-google-docs-cal-mkt-svc.md) | 2026-11-28 | `design-docs/specs/design-plugins-google-productivity.md` (#3.2-#3.6, #6.2) |
+| [w3-lean-productivity-notion-wrike.md](completed/w3-lean-productivity-notion-wrike.md) | 2026-11-28 | `design-docs/specs/design-plugins-google-productivity.md` (#4.1, #4.2, #5, #6.2) |
+| [w3-lean-productivity-ocr-yt-hubs.md](completed/w3-lean-productivity-ocr-yt-hubs.md) | 2026-11-28 | `design-docs/specs/design-plugins-google-productivity.md` (#3.7, #4.3, #6, #8) |
 
 ## Phase Dependencies (for impl-exec-auto)
 
