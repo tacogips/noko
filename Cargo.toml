@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/foundation/*", "crates/tooling/*"]
+members = ["crates/foundation/*", "crates/sdk/*", "crates/tooling/*"]
 default-members = [
     ".",
     "crates/foundation/noko-buildinfo",
@@ -10,6 +10,10 @@ default-members = [
     "crates/foundation/noko-flock",
     "crates/foundation/noko-httpx",
     "crates/foundation/noko-retry",
+    "crates/sdk/noko-acp",
+    "crates/sdk/noko-tool-kit",
+    "crates/sdk/noko-oauth",
+    "crates/sdk/noko-google-auth",
     "crates/tooling/noko-archtest",
     "crates/foundation/noko-sqlitex",
     "crates/foundation/noko-procrun",
@@ -42,6 +46,7 @@ fancy-regex = { version = "=0.20.2" }
 regex = { version = "=1.13.2" }
 rusqlite = { version = "=0.43.0", features = ["bundled", "modern_sqlite", "backup", "functions", "vtab"] }
 anyhow = { version = "=1.0.105" }
+base64 = { version = "=0.22.1" }
 bytes = { version = "=1.12.2" }
 cargo_metadata = { version = "=0.19.2" }
 chrono = { version = "=0.4.45" }
@@ -51,7 +56,10 @@ hyper = { version = "=1.13.0" }
 hyper-util = { version = "=0.1.21" }
 libc = { version = "=0.2.191" }
 proptest = { version = "=1.9.0" }
+rand = { version = "=0.9.5" }
+rand_core = { version = "=0.9.5", features = ["os_rng"] }
 rcgen = { version = "=0.13.2", default-features = false, features = ["ring"] }
+ring = { version = "=0.17.14" }
 rustix = { version = "=1.1.6" }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "=1.16.0" }
@@ -68,6 +76,7 @@ url = { version = "=2.5.9" }
 uuid = { version = "=1.29.3" }
 webpki-roots = { version = "=1.0.12" }
 wiremock = { version = "=0.6.5" }
+zeroize = { version = "=1.9.2" }
 
 [package]
 name = "noko"

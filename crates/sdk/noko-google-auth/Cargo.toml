@@ -1,0 +1,38 @@
+[package]
+name = "noko-google-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+noko-clock = { path = "../../foundation/noko-clock" }
+noko-flock = { path = "../../foundation/noko-flock" }
+noko-fsafe = { path = "../../foundation/noko-fsafe" }
+noko-httpx = { path = "../../foundation/noko-httpx" }
+noko-oauth = { path = "../noko-oauth" }
+noko-redact = { path = "../../foundation/noko-redact" }
+noko-tool-kit = { path = "../noko-tool-kit" }
+bytes = { workspace = true }
+chrono = { workspace = true }
+http = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-util = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock = { workspace = true }

@@ -1,7 +1,7 @@
 # Tool SDK Kit and GraphQL Implementation Plan
 
-**Status**: Ready
-**Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§3, §6, §7.2), `design-docs/specs/decisions.md` (D1-D21)
+**Status**: Ready (Owner-Authorized for `IMPL-01`; executable child plans: `p1-01-workspace-sdk-scaffold`, `p1-03-noko-tool-kit`)
+**Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§1.1, §3, §6, §7.2, §8.1), `design-docs/specs/decisions.md` (D1-D21)
 **Created**: 2026-11-28
 **Last Updated**: 2026-11-28
 
@@ -9,11 +9,11 @@
 
 **Source**: `design-docs/specs/design-aiagents-acp.md`
 
-**Summary and scope**: Implement `crates/noko-tool-kit` for loosely coupled official plugins and standalone tools. No production implementation is included here. All library environment values are supplied via `EnvMap`; only composition roots read process environment. Apply D12, D14, D15, D19, D20 and D21; no user-facing CLI, help, SDL, error or log prose uses the prohibited legacy term. Use plugin terminology. Consumer-side interfaces bind unratified foundation capabilities without core runtime dependencies.
+**Summary and scope**: Implement `crates/sdk/noko-tool-kit` for loosely coupled official plugins and standalone tools. Execution is delegated to Wave 1 `impl-plans/active/p1-01-workspace-sdk-scaffold.md` and Wave 2 `impl-plans/active/p1-03-noko-tool-kit.md`. All library environment values are supplied via `EnvMap`; only composition roots read process environment. Apply D12, D14, D15, D19, D20 and D21; no user-facing CLI, help, SDL, error or log prose uses the prohibited legacy term. Use plugin terminology, inherit workspace `unsafe_code = "forbid"`, and use dyn-compatible boxed-future async traits (`Pin<Box<dyn Future<...> + Send + '_>>`, no `async-trait`, no `async-graphql`).
 
 ## Modules
 
-The crate `crates/noko-tool-kit` has eight top-level module groups and never depends on core runtime internals.
+The crate `crates/sdk/noko-tool-kit` has eight top-level module groups and never depends on core runtime internals.
 
 1. `runner.rs`: `RunResult`, `Runner`, `EnvMap`, `ProgressWriter`.
 2. `error.rs`: typed `KitError` with D12-clean prose.
@@ -37,7 +37,7 @@ pub trait ToolSdk: Send + Sync {
     fn provider(&self) -> &str;
     fn tier(&self) -> &str;
     fn authorized_catalog(&self) -> &Catalog;
-    async fn execute(&self, cancel: CancellationToken, input: ExecutionInput, env: &EnvMap) -> Envelope;
+    fn execute<'a>(&'a self, cancel: CancellationToken, input: ExecutionInput, env: &'a EnvMap) -> Pin<Box<dyn Future<Output = Envelope> + Send + 'a>>;
 }
 ```
 
@@ -90,15 +90,14 @@ pub struct RunResult {
     pub exit_code: i32,
 }
 
-#[async_trait]
 pub trait Runner: Send + Sync {
-    async fn run(
-        &self,
+    fn run<'a>(
+        &'a self,
         cancel: CancellationToken,
-        args: &[String],
-        env: &EnvMap,
-        stdin: Option<&mut (dyn AsyncRead + Unpin + Send)>,
-    ) -> RunResult;
+        args: &'a [String],
+        env: &'a EnvMap,
+        stdin: Option<&'a mut (dyn AsyncRead + Unpin + Send)>,
+    ) -> Pin<Box<dyn Future<Output = RunResult> + Send + 'a>>;
 }
 ```
 
@@ -219,14 +218,14 @@ Plugin subprocesses receive `NOKO_BIN_PATH`, `NOKO_SOCKET_PATH` or `NOKO_API_URL
 
 | Module | File path | Status | Tests |
 |---|---|---|---|
-| `runner.rs` | `crates/noko-tool-kit/src/runner.rs` | NOT_STARTED | Planned below |
-| `error.rs` | `crates/noko-tool-kit/src/error.rs` | NOT_STARTED | Planned below |
-| `catalog.rs` | `crates/noko-tool-kit/src/catalog.rs` | NOT_STARTED | Planned below |
-| `sdl.rs` | `crates/noko-tool-kit/src/sdl.rs` | NOT_STARTED | Planned below |
-| `search.rs` | `crates/noko-tool-kit/src/search.rs` | NOT_STARTED | Planned below |
-| `builders.rs` | `crates/noko-tool-kit/src/builders.rs` | NOT_STARTED | Planned below |
-| `envelope.rs` | `crates/noko-tool-kit/src/envelope.rs` | NOT_STARTED | Planned below |
-| `graphql/` | `crates/noko-tool-kit/src/graphql/` | NOT_STARTED | Planned below |
+| `runner.rs` | `crates/sdk/noko-tool-kit/src/runner.rs` | NOT_STARTED | Planned below |
+| `error.rs` | `crates/sdk/noko-tool-kit/src/error.rs` | NOT_STARTED | Planned below |
+| `catalog.rs` | `crates/sdk/noko-tool-kit/src/catalog.rs` | NOT_STARTED | Planned below + `proptest` |
+| `sdl.rs` | `crates/sdk/noko-tool-kit/src/sdl.rs` | NOT_STARTED | Planned below |
+| `search.rs` | `crates/sdk/noko-tool-kit/src/search.rs` | NOT_STARTED | Planned below + `proptest` |
+| `builders.rs` | `crates/sdk/noko-tool-kit/src/builders.rs` | NOT_STARTED | Planned below |
+| `envelope.rs` | `crates/sdk/noko-tool-kit/src/envelope.rs` | NOT_STARTED | Planned below + `proptest` |
+| `graphql/` | `crates/sdk/noko-tool-kit/src/graphql/` | NOT_STARTED | Planned below + `proptest` |
 
 ## Dependencies
 
@@ -273,15 +272,16 @@ Plugin subprocesses receive `NOKO_BIN_PATH`, `NOKO_SOCKET_PATH` or `NOKO_API_URL
 - Shape A, Shape B -> decoded; mixed markers, malformed JSON or non-object -> nonempty degraded error with original exit and output; diagnostic bounds drop out-of-range values.
 - Invalid builder input -> exit 2 failure envelope and zero `execute` calls; command -> argv; query -> typed GraphQL input.
 - CLI/help/SDL/error/log prose scan -> no prohibited legacy term; official `noko-plugin.toml` action receives `NOKO_PLUGIN_*` through `EnvMap`, standalone `noko-<tool>[-tier]` works with empty explicit environment.
+- Property tests (`proptest` `=1.9.0`, mandatory per `design-aiagents-acp.md` §8.1): `TypeRef` format/parse round-trips, `validate_search_pattern` linear-time admission gate, GraphQL document/defaults/result budgets & exact `ResourceLimitKind` max reporting, kind-scoped all-or-nothing tier denial, `Diagnostics` bounds (`100..=599`, `0..=99999`), and `parse_cli_output` degraded-envelope non-empty-error invariant.
 
-Run future implementation checks from the workspace root: `CARGO_TERM_QUIET=true cargo test -p noko-tool-kit`; `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-tool-kit`; `CARGO_TERM_QUIET=true cargo clippy -p noko-tool-kit --all-targets -- -D warnings`. Confirm all test cases below and all contracts above, including errors and ordering, with deterministic in-memory fixtures. Verify D12 user-facing strings and D20 plugin terminology; inspect Cargo dependency edges and keep every Rust source file under 1000 lines.
+Run implementation checks from the workspace root (`--locked`): `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo check -p noko-tool-kit --lib --locked`; `CARGO_TERM_QUIET=true cargo fmt -p noko-tool-kit -- --check`; `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-tool-kit --all-targets --locked -- -D warnings`; `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-tool-kit --locked`. Verify D12 user-facing strings, D20 plugin terminology, `noko-archtest`, and `< 1000` lines per `.rs` file.
 
 ## Completion Criteria
 
-- [ ] Every module and task below implemented, with no dependency on core runtime internals.
-- [ ] All design contracts and listed input-to-output cases pass; test errors, ordering and boundary cases.
-- [ ] Formal models above traced to implementation tests; build, nextest and clippy pass.
-- [ ] Naming, environment isolation, plugin boundary and dependency checks pass.
+- [ ] Every module and task implemented under `crates/sdk/noko-tool-kit` via child plans `p1-01-workspace-sdk-scaffold` and `p1-03-noko-tool-kit`, with no dependency on core runtime internals.
+- [ ] All design contracts, listed input-to-output cases, and `proptest` property suites pass under locked `nextest`.
+- [ ] Formal models above traced to implementation tests; build, fmt, nextest, and clippy `-D warnings` pass.
+- [ ] Naming, environment isolation, plugin boundary, `unsafe_code = "forbid"`, and `< 1000` line checks pass.
 
 ## Progress Log
 

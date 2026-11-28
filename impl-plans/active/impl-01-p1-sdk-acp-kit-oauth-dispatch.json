@@ -1,0 +1,265 @@
+{
+  "taskId": "impl-01-p1-sdk-acp-kit-oauth",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "impl/p1-acp-kit-oauth",
+  "baseBranch": "impl/p1-acp-kit-oauth",
+  "remote": "origin",
+  "originalHead": "8f7fab72798ddaca61c127b91d9e4bcf8c4d6f4f",
+  "designDocPaths": [
+    "design-docs/specs/architecture.md",
+    "design-docs/specs/dependencies.md",
+    "design-docs/specs/design-aiagents-acp.md",
+    "design-docs/specs/decisions.md"
+  ],
+  "evidenceRoot": "tmp/impl-01-p1-sdk-acp-kit-oauth",
+  "reviewContext": {
+    "issueReference": "IMPL-01",
+    "userProblem": "Implement owner-authorized Phase 1 SDK crates (noko-acp, noko-tool-kit, noko-oauth, noko-google-auth) under crates/sdk/ in noko, wired into the root Cargo workspace with full unit, security, mock-server, and proptest suites aligned with design-docs/specs/design-aiagents-acp.md, decisions.md (D1-D21), and formal/NokoSpec/{Protocol,Common,Plugins/Google}/*.lean.",
+    "requiredOutcomes": [
+      "All 4 Phase 1 SDK crates (noko-acp, noko-tool-kit, noko-oauth, noko-google-auth) are implemented under crates/sdk/ per impl-plans/active/p1-01..p1-05 and umbrella plans p1-{acp-protocol,gatewaykit-graphql,oauth-googleauth}.md, and wired into the root Cargo workspace.",
+      "cargo fmt -- --check, cargo clippy --workspace --all-targets -- -D warnings, and cargo nextest run --workspace --locked all pass with exit code 0.",
+      "noko-archtest boundaries continue to pass with all 4 crates/sdk/* members registered and no Rust source file exceeds 999 lines (strictly < 1000 lines)."
+    ],
+    "nonGoals": [
+      "Editing AGENTS.md, CLAUDE.md, mise.toml, formal/NokoSpec/, crates/foundation/*, or crates/tooling/*.",
+      "Writing to external repositories /Users/taco/gits/tacogips/vemna or /Users/taco/gits/tacogips/riela.",
+      "Creating external Q&A files under design-docs/qa/* (implementation notes are recorded inline in plan files).",
+      "Implementing Google Slides (slides), downstream plugin crates, Phase 0 Part B crates, or later-phase crates (Phases 2-10).",
+      "Blocking on GATE-0 or W8-REC-06 (owner explicitly authorized IMPL-01 Rust production implementation).",
+      "Pushing branches, switching branches, or merging into another branch."
+    ],
+    "constraints": [
+      "OWNER AUTHORIZATION: Rust production implementation for IMPL-01 is explicitly authorized (do not block on GATE-0 or W8-REC-06).",
+      "ARTIFACT ROOTS: Every dispatched child implementation item declares artifactRoots: [\"target\", \".mise/cache\"] (matching writePaths) so cargo/rustc/mise build artifacts are authorized.",
+      "Preserve fast dev build profiles in root Cargo.toml ([profile.dev] and [profile.dev.package.\"*\"]), [profile.release], [workspace.package], [workspace.lints], and the transitional root [package] (noko).",
+      "Place all 4 crates under crates/sdk/ (crates/sdk/noko-acp, crates/sdk/noko-tool-kit, crates/sdk/noko-oauth, crates/sdk/noko-google-auth) matching architecture.md and noko-archtest layer rules.",
+      "Follow AGENTS.md and design-docs/specs/decisions.md (D1-D21): Rust edition 2024, CARGO_TERM_QUIET=true, no Rust file >= 1000 lines, unsafe_code = \"forbid\" at workspace lint level, zero \"gateway\" in user-facing text (D12), EnvMap isolation (no std::env::var* in library crates), D20 plugin terminology.",
+      "Keep each child implementation task focused (1 crate per child in Waves 2-4) with strictly disjoint writePaths in parallel Wave 2 and offline --locked verification.",
+      "Write everything in English without emojis. Commits carry no tool attribution, no Co-Authored-By line, and no private email address."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "Four-wave acyclic DAG: Wave 1 (p1-01-workspace-sdk-scaffold) -> Wave 2 parallel (p1-02-noko-acp, p1-03-noko-tool-kit) -> Wave 3 (p1-04-noko-oauth) -> Wave 4 (p1-05-noko-google-auth)",
+        "rationale": "Pre-scaffolding all 4 SDK Cargo.toml manifests, compiling src/lib.rs stubs, and freezing Cargo.lock offline in Wave 1 eliminates manifest/lockfile contention so Wave 2 runs write-disjoint in parallel and Waves 2-4 verify strictly under --locked."
+      },
+      {
+        "decision": "Dyn-compatible boxed-future Transport trait taking &'a self with split interior read/write synchronization in noko-acp",
+        "rationale": "Allows Conn to hold Arc<dyn Transport> across concurrent ingress reads, serialized writes, and idempotent close() without single-Mutex deadlock (resolves IMPL01-PLAN-02)."
+      },
+      {
+        "decision": "Consumer-side buffered boxed-future AuthHttpTransport + HttpxAuthTransport in noko-google-auth without direct hyper dependency",
+        "rationale": "Wraps noko_httpx::HttpxClient and noko_httpx::read_body internally so noko-google-auth never names hyper::body::Incoming or adds hyper to Cargo.toml while supporting deterministic DispatchFailure/401 mock tests and live wiremock tests (resolves IMPL01-PLAN-01)."
+      },
+      {
+        "decision": "Explicit 3xx handling on Ok(resp) under noko_httpx::RedirectPolicy::RefuseRedirects in noko-oauth and noko-google-auth",
+        "rationale": "crates/foundation/noko-httpx/src/client.rs:87-97 returns Ok(3xx) without following redirects under RefuseRedirects; HttpxOAuthTransport explicitly returns Err(OAuthError::RedirectRefused) on 301/302/303/307/308 and HttpxAuthTransport/AuthMiddleware never follow or retry 3xx responses (resolves IMPL01-PLAN-03)."
+      },
+      {
+        "decision": "Authoritative 10-product / 9-role / 5-marketing-subproduct Google OAuth scope matrix sourced from formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean",
+        "rationale": "Eliminates ambiguity in product/role/subproduct URI mappings and enforces least-privilege reader_scopes_no_write and marketing sub-product restrictions directly against the in-workspace Lean spec (resolves IMPL01-PLAN-04)."
+      },
+      {
+        "decision": "Zero-unsafe single-FD pinned-directory FsafePrivateStorage (rustix::fs + fchmod(0600) + Read::take(1_048_577) + pre-rename directory identity check) and fallible TryRngCore + os_rng PKCE",
+        "rationale": "Eliminates parent-path reopen TOCTOU, honors readable owner-only 0400/0600 credentials while publishing 0600 independent of inherited umask, bounds post-fstat stream growth, and propagates OS entropy failures cleanly without panicking or falling back to weak PRNGs."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Umbrella plans impl-plans/active/p1-{acp-protocol,gatewaykit-graphql,oauth-googleauth}.md serve as comprehensive design-to-task specifications and delegate actual execution to focused child plans p1-01..p1-05.",
+      "Wave 1 promotes only 6 already-locked offline-cached crates (base64, rand, rand_core with os_rng, regex, ring, zeroize without derive) so all builds and tests run cleanly offline without adding uncached dependencies (async-trait, secrecy, sha2, zeroize_derive, async-graphql).",
+      "Google Slides (slides) and downstream plugin binaries are excluded from IMPL-01 and remain in Phase 3."
+    ],
+    "supportedEdgeCases": [
+      "noko-acp: NDJSON frame cap and LineBuffer EOF flush, float RequestId rejection and Int(1) != Str(\"1\"), JSON-RPC classification precedence (batch array -32600, id:null request -32600, DropUnaddressedError, malformed error object -> -32603), settled outcome vs $/cancel_request race, v2 SubmitPrompt inline admission/cancellation/idempotency, V2TurnTracker stale-idle filtering, monotonic ToolCallStatus and fail-closed permission validation.",
+      "noko-tool-kit: kind-scoped (OperationKind, OperationName) tier authorization with 0 resolver calls on denial, exact ResourceLimitKind::max_value() reporting across all 9 limits, cumulative input-node budget (AST + JSON vars + materialized defaults) with Variable costing 0, pre-projection budget over unselected resolver keys, single-pass O(n) search pattern admission gate, Shape A/B/degraded envelope preservation.",
+      "noko-oauth: TryRngCore entropy error propagation, RFC 7636 Appendix B S256 vector, SecretString [REDACTED] Debug/Display, strict RFC 3986 percent-encoding and literal '+' preservation in parse_query, loopback-only IPv4/::1 binding rejecting hostnames/zone IDs, head-only request cap with 400 response, redaction-before-truncation across truncation boundaries, explicit 3xx refusal under RefuseRedirects, argv-only BrowserOpener with env_clear() + EnvMap.",
+      "noko-google-auth: directory replacement detection (DirectoryIdentityChanged), existing 0400 vs 0644 credential handling, 1_048_576 vs 1_048_577 byte bounds, isolated child process umask 0477 + fchmod failure temp cleanup, post-fstat stream growth stopping at 1_048_577 bytes, cross-process flock + singleflight refresh, Google auth_uri/token_uri allowlist on full and minimal desktop configs, strict ASCII 33..=126 callback validation with 32-probe limit, 17-step bootstrap and guarded revoke zero-spawn rule, WriteRetry bytes_written certainty and single eligible 401 replay."
+    ],
+    "outOfScopeEdgeCases": [
+      "Non-Unix OS native syscall implementations for noko-google-auth storage and gcloud process-group teardown.",
+      "Google Slides (slides) and downstream Phase 2-10 crates (aiagents, plugins, workflow runner, server, GPUI).",
+      "GATE-0 and Wave 4 W8-REC-06 Lean bv_decide remediation (tracked separately outside IMPL-01)."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/architecture.md",
+      "design-docs/specs/dependencies.md",
+      "design-docs/specs/design-aiagents-acp.md",
+      "design-docs/specs/decisions.md",
+      "impl-plans/active/p1-acp-protocol.md",
+      "impl-plans/active/p1-gatewaykit-graphql.md",
+      "impl-plans/active/p1-oauth-googleauth.md",
+      "formal/NokoSpec/Protocol/AcpWire.lean",
+      "formal/NokoSpec/Protocol/AcpStateMachine.lean",
+      "formal/NokoSpec/Protocol/GatewayKitTier.lean",
+      "formal/NokoSpec/Protocol/GatewayKitGqlBudget.lean",
+      "formal/NokoSpec/Common/GoogleTokenSource.lean",
+      "formal/NokoSpec/Common/WriteRetry.lean",
+      "formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean"
+    ]
+  },
+  "plans": [
+    {
+      "planId": "p1-01-workspace-sdk-scaffold",
+      "planPath": "impl-plans/active/p1-01-workspace-sdk-scaffold.md",
+      "dependsOn": [],
+      "writePaths": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/sdk/noko-acp/Cargo.toml",
+        "crates/sdk/noko-acp/src/lib.rs",
+        "crates/sdk/noko-tool-kit/Cargo.toml",
+        "crates/sdk/noko-tool-kit/src/lib.rs",
+        "crates/sdk/noko-oauth/Cargo.toml",
+        "crates/sdk/noko-oauth/src/lib.rs",
+        "crates/sdk/noko-google-auth/Cargo.toml",
+        "crates/sdk/noko-google-auth/src/lib.rs",
+        "impl-plans/active/p1-01-workspace-sdk-scaffold.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "Root Cargo.toml wires \"crates/sdk/*\", adds all 4 SDK crates to default-members, promotes the 6 already-locked crates (base64, rand, rand_core with os_rng, regex, ring, zeroize) to [workspace.dependencies], and preserves [profile.dev], [profile.dev.package.\"*\"], [profile.release], [workspace.package], [workspace.lints], and root [package] verbatim.",
+        "All 4 crates/sdk/*/Cargo.toml manifests and compiling src/lib.rs stubs exist and inherit [lints] workspace = true (unsafe_code = \"forbid\").",
+        "Cargo.lock is updated strictly offline and verified with --locked, and noko-archtest live workspace boundaries pass with all 4 SDK crates registered.",
+        "All 4 verification commands exit 0 and the Progress Log in impl-plans/active/p1-01-workspace-sdk-scaffold.md is updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo check --workspace --all-targets --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-acp -p noko-tool-kit -p noko-oauth -p noko-google-auth -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-acp -p noko-tool-kit -p noko-oauth -p noko-google-auth --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest --locked"
+      ]
+    },
+    {
+      "planId": "p1-02-noko-acp",
+      "planPath": "impl-plans/active/p1-02-noko-acp.md",
+      "dependsOn": [
+        "p1-01-workspace-sdk-scaffold"
+      ],
+      "writePaths": [
+        "crates/sdk/noko-acp/src",
+        "crates/sdk/noko-acp/tests",
+        "impl-plans/active/p1-02-noko-acp.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 8 module groups (wire, transport with &'a self split interior sync, conn, patch, types/{mod,shared,v1,v2}, server, client, in_process) are implemented under crates/sdk/noko-acp/src/ matching AcpWire.lean and AcpStateMachine.lean.",
+        "Every .rs file is strictly < 1000 lines; zero unsafe; zero std::env::*; D12 clean.",
+        "All 14 v1 lifecycle cases, 23 v2 lifecycle cases, wire/transport cases, and proptest suites pass under locked nextest.",
+        "All 4 verification commands exit 0 and the Progress Log in impl-plans/active/p1-02-noko-acp.md is updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo check -p noko-acp --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-acp -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-acp --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-acp --locked"
+      ]
+    },
+    {
+      "planId": "p1-03-noko-tool-kit",
+      "planPath": "impl-plans/active/p1-03-noko-tool-kit.md",
+      "dependsOn": [
+        "p1-01-workspace-sdk-scaffold"
+      ],
+      "writePaths": [
+        "crates/sdk/noko-tool-kit/src",
+        "crates/sdk/noko-tool-kit/tests",
+        "impl-plans/active/p1-03-noko-tool-kit.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All 8 module groups (runner, error, catalog, sdl, search, builders, envelope, graphql/*) are implemented under crates/sdk/noko-tool-kit/src/ matching GatewayKitTier.lean and GatewayKitGqlBudget.lean.",
+        "Every .rs file is strictly < 1000 lines; zero unsafe; zero std::env::*; zero \"gateway\" in user-facing prose (D12); D20 plugin terminology.",
+        "All unit, 9-limit boundary, tier-isolation, envelope, and proptest suites pass under locked nextest.",
+        "All 4 verification commands exit 0 and the Progress Log in impl-plans/active/p1-03-noko-tool-kit.md is updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo check -p noko-tool-kit --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-tool-kit -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-tool-kit --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-tool-kit --locked"
+      ]
+    },
+    {
+      "planId": "p1-04-noko-oauth",
+      "planPath": "impl-plans/active/p1-04-noko-oauth.md",
+      "dependsOn": [
+        "p1-01-workspace-sdk-scaffold",
+        "p1-03-noko-tool-kit"
+      ],
+      "writePaths": [
+        "crates/sdk/noko-oauth/src",
+        "crates/sdk/noko-oauth/tests",
+        "impl-plans/active/p1-04-noko-oauth.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All modules (secret, error, pkce, codec, listener, token with explicit 3xx RedirectRefused check under RefuseRedirects, browser) are implemented under crates/sdk/noko-oauth/src/.",
+        "Every .rs file is strictly < 1000 lines; zero unsafe; zero std::env::*; zero provider URLs; D12 clean.",
+        "TryRngCore + os_rng entropy error propagation, RFC 7636 S256 vector, redaction-before-truncation, loopback listener, wiremock token tests, and proptest suites pass under locked nextest.",
+        "All 4 verification commands exit 0 and the Progress Log in impl-plans/active/p1-04-noko-oauth.md is updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo check -p noko-oauth --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-oauth -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-oauth --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-oauth --locked"
+      ]
+    },
+    {
+      "planId": "p1-05-noko-google-auth",
+      "planPath": "impl-plans/active/p1-05-noko-google-auth.md",
+      "dependsOn": [
+        "p1-01-workspace-sdk-scaffold",
+        "p1-03-noko-tool-kit",
+        "p1-04-noko-oauth"
+      ],
+      "writePaths": [
+        "crates/sdk/noko-google-auth/src",
+        "crates/sdk/noko-google-auth/tests",
+        "impl-plans/active/p1-05-noko-google-auth.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All modules (error, product matching GoogleOAuthScope.lean, env, storage, client_config, callback, gcloud, bootstrap, http_auth with buffered AuthHttpTransport/HttpxAuthTransport) are implemented under crates/sdk/noko-google-auth/src/.",
+        "Every .rs file is strictly < 1000 lines; zero unsafe; zero std::env::* in src/; D12 clean.",
+        "All 8 storage security regressions (directory swap, 0400/0644, 1_048_576/1_048_577, isolated umask 0477 + fchmod failure, post-fstat growth stopping at 1_048_577), GoogleOAuthScope matrix tests, 17-step bootstrap, WriteRetry + 401 refresh + wiremock 302 non-follow/non-retry, and proptest suites pass under locked nextest.",
+        "All 4 verification commands exit 0 and the Progress Log in impl-plans/active/p1-05-noko-google-auth.md is updated."
+      ],
+      "verification": [
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo check -p noko-google-auth --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-google-auth -- --check",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-google-auth --all-targets --locked -- -D warnings",
+        "CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-google-auth --locked"
+      ]
+    }
+  ]
+}

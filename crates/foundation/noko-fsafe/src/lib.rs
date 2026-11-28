@@ -1,4 +1,6 @@
 //! Filesystem safety primitives and lexical policy checks.
+#[cfg(unix)]
+mod acl;
 mod error;
 mod hooks;
 mod path;
@@ -10,6 +12,8 @@ pub use private::{PrivateDirOptions, ensure_private_dir, read_private, write_pri
 mod root;
 #[cfg(unix)]
 mod sys_unix;
+#[cfg(unix)]
+pub use sys_unix::{has_extended_acl, staging_parent_acl_safe};
 #[cfg(unix)]
 mod tree;
 #[cfg(unix)]

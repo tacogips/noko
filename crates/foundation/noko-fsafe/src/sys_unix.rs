@@ -126,3 +126,112 @@ pub(crate) fn fd_path(fd: impl AsFd) -> Result<PathBuf, FsafeError> {
         Err(FsafeError::Unsupported)
     }
 }
+
+/// Reports whether a descriptor has an extended ACL. Unverifiable ACLs are errors.
+pub fn has_extended_acl(fd: impl AsFd) -> Result<bool, FsafeError> {
+    #[cfg(target_os = "macos")]
+    {
+        let reply = darwin_acl_reply::<256>(fd)?;
+        Ok(reply.security.attr_length > 0 || reply.length as usize > 12)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let access = retry(|| fs::fgetxattr_query(&fd, "system.posix_acl_access"));
+        let default = retry(|| fs::fgetxattr_query(&fd, "system.posix_acl_default"));
+        crate::acl::classify_linux_posix_acl_results(access, default)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = fd;
+        Err(FsafeError::Unsupported)
+    }
+}
+
+/// Reports whether an immediate staging parent has a permitted ACL.
+pub fn staging_parent_acl_safe(fd: impl AsFd) -> Result<bool, FsafeError> {
+    #[cfg(target_os = "macos")]
+    {
+        let reply = darwin_acl_reply::<4084>(fd)?;
+        if reply.security.attr_length == 0 && reply.length == 12 {
+            return Ok(true);
+        }
+        Ok(crate::acl::darwin_extract_filesec_payload(
+            reply.length,
+            reply.security.attr_dataoffset,
+            reply.security.attr_length,
+            std::mem::size_of_val(&reply),
+            &reply.tail,
+        )
+        .is_some_and(crate::acl::darwin_staging_parent_acl_safe_payload))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::acl::staging_parent_safe_from_has_acl(has_extended_acl(fd))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = fd;
+        Err(FsafeError::Unsupported)
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct DarwinAclReply<const N: usize> {
+    length: u32,
+    security: libc::attrreference_t,
+    tail: [u8; N],
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn darwin_acl_reply<const N: usize>(fd: impl AsFd) -> Result<DarwinAclReply<N>, FsafeError> {
+    let mut attributes = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT as _,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_EXTENDED_SECURITY,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut reply = DarwinAclReply {
+        length: 0,
+        security: libc::attrreference_t {
+            attr_dataoffset: 0,
+            attr_length: 0,
+        },
+        tail: [0; N],
+    };
+    loop {
+        // SAFETY: Both pointers refer to initialized, correctly aligned live objects; the buffer size matches reply, and fd remains borrowed for the call.
+        let result = unsafe {
+            libc::fgetattrlist(
+                fd.as_fd().as_raw_fd(),
+                (&mut attributes as *mut libc::attrlist).cast(),
+                (&mut reply as *mut DarwinAclReply<N>).cast(),
+                std::mem::size_of_val(&reply),
+                libc::FSOPT_NOFOLLOW | libc::FSOPT_REPORT_FULLSIZE,
+            )
+        };
+        if result == 0 {
+            break;
+        }
+        let source = std::io::Error::last_os_error();
+        if source.kind() != std::io::ErrorKind::Interrupted {
+            return Err(FsafeError::Io {
+                op: "fgetattrlist",
+                path: String::new(),
+                source,
+            });
+        }
+    }
+    if reply.length < 12 {
+        return Err(FsafeError::Io {
+            op: "fgetattrlist",
+            path: String::new(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, "short ACL reply"),
+        });
+    }
+    Ok(reply)
+}

@@ -1229,6 +1229,19 @@ name = "noko"
 version = "0.1.0"
 
 [[package]]
+name = "noko-acp"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "noko-archtest"
 version = "0.1.0"
 dependencies = [
@@ -1296,6 +1309,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "noko-google-auth"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "http",
+ "noko-clock",
+ "noko-flock",
+ "noko-fsafe",
+ "noko-httpx",
+ "noko-oauth",
+ "noko-redact",
+ "noko-tool-kit",
+ "proptest",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "url",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
 name = "noko-httpx"
 version = "0.1.0"
 dependencies = [
@@ -1341,6 +1381,32 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "noko-oauth"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "chrono",
+ "http",
+ "noko-clock",
+ "noko-httpx",
+ "noko-redact",
+ "noko-tool-kit",
+ "proptest",
+ "rand 0.9.5",
+ "rand_core 0.9.5",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "url",
+ "wiremock",
+ "zeroize",
 ]
 
 [[package]]
@@ -1418,6 +1484,19 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "noko-tool-kit"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "regex",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "tokio-util",
