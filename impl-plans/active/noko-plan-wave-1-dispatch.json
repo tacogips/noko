@@ -54,6 +54,10 @@
       {
         "decision": "Amendment 2026-11-28 round 1: align workflowMode to issue-resolution for Wave 1-2 Lean 4 implementation dispatch",
         "rationale": "Resolved blocked-wave-scope-or-contract for w1-lean-fsafe-flock, w1-lean-httpx-retry, w1-lean-cron-routine, and w1-lean-cliargs (plus proactive alignment of w1-lean-foundation-hub) by changing dispatch workflowMode from design-and-implement to issue-resolution while preserving stable plan IDs, disjoint writePaths, empty sharedPaths, and originalHead."
+      },
+      {
+        "decision": "Amendment 2026-11-28 round 2: clarify Retry.next stop-reason precedence and Routine.maxActiveOf uncapped concurrent admission",
+        "rationale": "Resolved blocked-wave-scope-or-contract for w1-lean-httpx-retry (pinned Retry.next precedence to !v.retryable > !idempotent > attempts p = 1 > attempt + 1 >= attempts p > elapsedMs >= maxE > exact Nat Retry-After budget check, conditioning next_retryAfter_exceeds_elapsed on v.retryable = true, idempotent = true, and attempts p > 1) and w1-lean-cron-routine (changed Routine.maxActiveOf to ResolvedOverlap -> Option Nat with none for uncapped concurrent admission, ValidResolved, ValidOverlapState, admit_concurrent_uncapped_starts, admit_concurrent_capped_skips_at_cap, and n > 0 on resolveOverlap_ignores_mismatched_cap); recorded previously accepted w1-lean-fsafe-flock and w1-lean-cliargs in acceptedDependencies while preserving originalHead, taskId, evidenceRoot, stable plan IDs, disjoint writePaths, and empty sharedPaths."
       }
     ],
     "intentionalTradeoffs": [
@@ -95,29 +99,26 @@
       "formal/NokoSpec.lean"
     ]
   },
-  "plans": [
+  "acceptedDependencies": [
     {
       "planId": "w1-lean-fsafe-flock",
       "planPath": "impl-plans/active/w1-lean-fsafe-flock.md",
-      "dependsOn": [],
-      "writePaths": [
+      "commit": "85e9c058616e36dc5c01840eb231620444188a10",
+      "provides": [
         "formal/NokoSpec/Foundation/Fsafe.lean",
-        "formal/NokoSpec/Foundation/Flock.lean",
-        "impl-plans/active/w1-lean-fsafe-flock.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "formal/NokoSpec/Foundation/Fsafe.lean implements byte-path model, checkOwnerPolicy, all 5 required proved theorems, and executable #guard checks.",
-        "formal/NokoSpec/Foundation/Flock.lean implements re-entrant lock registry model, all 5 required proved theorems, and executable #guard checks.",
-        "Both modules pass `lake env lean -DwarningAsError=true` with zero warnings, zero sorry/admit, zero custom axioms, and zero implemented_by overrides.",
-        "impl-plans/active/w1-lean-fsafe-flock.md progress log is updated without modifying src/, Cargo.toml, Foundation.lean, or NokoSpec.lean."
-      ],
-      "verification": [
-        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Foundation/Fsafe.lean && lake env lean -DwarningAsError=true NokoSpec/Foundation/Flock.lean",
-        "! grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b|implemented_by' formal/NokoSpec/Foundation/Fsafe.lean formal/NokoSpec/Foundation/Flock.lean"
+        "formal/NokoSpec/Foundation/Flock.lean"
       ]
     },
+    {
+      "planId": "w1-lean-cliargs",
+      "planPath": "impl-plans/active/w1-lean-cliargs.md",
+      "commit": "85e9c058616e36dc5c01840eb231620444188a10",
+      "provides": [
+        "formal/NokoSpec/Foundation/CliArgs.lean"
+      ]
+    }
+  ],
+  "plans": [
     {
       "planId": "w1-lean-httpx-retry",
       "planPath": "impl-plans/active/w1-lean-httpx-retry.md",
@@ -131,7 +132,7 @@
       "artifactRoots": [],
       "acceptanceCriteria": [
         "formal/NokoSpec/Foundation/Httpx.lean implements positive-evidence dispatch tracker, redirect rules (including 307/308 body-replay refusal), Common.WriteRetry link, all 6 required theorem groups, and executable #guard checks.",
-        "formal/NokoSpec/Foundation/Retry.lean implements exact integer backoff/jitter/retry-loop model with total script : Nat -> Step, all 6 required theorem groups, and executable #guard checks.",
+        "formal/NokoSpec/Foundation/Retry.lean implements exact integer backoff/jitter/retry-loop model with total script : Nat -> Step, authoritative Round 2 Retry.next stop-reason precedence, all 6 required theorem groups, and executable #guard checks.",
         "Both modules pass `lake env lean -DwarningAsError=true` with zero warnings, zero sorry/admit, zero custom axioms, and zero implemented_by overrides.",
         "impl-plans/active/w1-lean-httpx-retry.md progress log is updated without modifying src/, Cargo.toml, Foundation.lean, or NokoSpec.lean."
       ],
@@ -153,33 +154,13 @@
       "artifactRoots": [],
       "acceptanceCriteria": [
         "formal/NokoSpec/Foundation/Cron.lean implements Schedule, ZoneProjection, Cutoff, previousOccurrence, all 6 required theorem groups (including UTC vs Tokyo discrimination and integral/fractional cutoffs), and executable #guard checks.",
-        "formal/NokoSpec/Foundation/Routine.lean implements resolveOverlap, OverlapState admission/drain, recordRunCompletion, all 5 required theorem groups, and executable #guard checks.",
+        "formal/NokoSpec/Foundation/Routine.lean implements resolveOverlap, OverlapState admission/drain with maxActiveOf : ResolvedOverlap -> Option Nat (supporting uncapped concurrent admission), recordRunCompletion, all 5 required theorem groups, and executable #guard checks.",
         "Both modules pass `lake env lean -DwarningAsError=true` with zero warnings, zero sorry/admit, zero custom axioms, and zero implemented_by overrides.",
         "impl-plans/active/w1-lean-cron-routine.md progress log is updated without modifying src/, Cargo.toml, Foundation.lean, or NokoSpec.lean."
       ],
       "verification": [
         "cd formal && lake env lean -DwarningAsError=true NokoSpec/Foundation/Cron.lean && lake env lean -DwarningAsError=true NokoSpec/Foundation/Routine.lean",
         "! grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b|implemented_by' formal/NokoSpec/Foundation/Cron.lean formal/NokoSpec/Foundation/Routine.lean"
-      ]
-    },
-    {
-      "planId": "w1-lean-cliargs",
-      "planPath": "impl-plans/active/w1-lean-cliargs.md",
-      "dependsOn": [],
-      "writePaths": [
-        "formal/NokoSpec/Foundation/CliArgs.lean",
-        "impl-plans/active/w1-lean-cliargs.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "formal/NokoSpec/Foundation/CliArgs.lean implements scanner, consumeValue, scanAll, validateRemoteSelector, all 4 required theorem groups, and executable #guard checks.",
-        "Passes `lake env lean -DwarningAsError=true` with zero warnings, zero sorry/admit, zero custom axioms, and zero implemented_by overrides.",
-        "impl-plans/active/w1-lean-cliargs.md progress log is updated without modifying src/, Cargo.toml, Foundation.lean, or NokoSpec.lean."
-      ],
-      "verification": [
-        "cd formal && lake env lean -DwarningAsError=true NokoSpec/Foundation/CliArgs.lean",
-        "! grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b|implemented_by' formal/NokoSpec/Foundation/CliArgs.lean"
       ]
     },
     {
