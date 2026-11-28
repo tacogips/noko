@@ -49,9 +49,11 @@ Author the complete, warning-free, zero-`sorry`, zero-`admit` Lean 4.36.0 formal
 
 - **Clean framing injectivity**: Representing length-prefixed framing with `bs.length :: bs` over `List Nat` gives a crisp 5-line proof of `encodeLP_append_inj` (`a.length :: a ++ r1 = b.length :: b ++ r2 -> a = b ∧ r1 = r2`) that scales cleanly to `PackageShape`, optional workflow/plugin metadata, and arbitrary file lists without heavy bit-vector arithmetic!
 - **Deterministic tie-breaking (`resolveWorkflow_deterministic`)**: Tie-break same-rank unique-origin candidates by the strict total order `(rank.toNat, originId)` per `design-docs/specs/design-work-pkg-registry.md` §6.4 so permutation invariance over unique-origin lists proves cleanly.
-- **Higher-precedence `DigestMismatch` fail-closed**: In `resolveWorkflow` and `resolvePluginWorkflowId`, select the winning rank/scope FIRST (among matching active/enabled entries), and THEN check `digestCheck` on the winning entry/entries so a tampered higher-precedence package ALWAYS returns `.digestMismatch` instead of falling through to a lower-precedence valid shadow!
+- **Higher-precedence `DigestMismatch` and disabled-shadow fail-closed ordering**:
+  - In `resolveWorkflow`: skip deactivated entries unless `includeDeactivated = true` (returning `.deactivated` if matching entries exist only as deactivated), select the winning rank among matching eligible entries (tie-broken by `(rank.toNat, originId)`), and THEN check `digestCheck` on the winning entry so a higher-precedence `.mismatch`/`.unverified` package returns `.digestMismatch` instead of falling through to a lower-precedence shadow.
+  - In `resolvePluginWorkflowId` (matching `design-docs/specs/design-work-pkg-registry.md` §6.4 line 491): (1) if `workflowId ∈ excludedAppleIds`, return `.excludedStandaloneOnly`; (2) collect ALL plugin entries matching `workflowId` (BOTH `enabled = true` AND `enabled = false` — do NOT filter out disabled plugins before selecting the winning scope); if empty, return `.notFound`; (3) select the highest-precedence (minimum `scope.toNat`) winning scope across all matching entries; (4) within that winning scope, partition into `enabledWinning` and `disabledWinning`: if `enabledWinning` is empty (every matching entry in the winning scope is disabled), return `.pluginDisabled` (blocking fallback to any enabled lower-scope plugin); if `enabledWinning` has `>= 2` matching entries/actions, return `.ambiguousBinding`; otherwise check `digestCheck` on the unique enabled winning entry (`.verified` -> `.resolved`, else `.digestMismatch` with zero fallthrough).
 - **Cycle detection in `topoSort`**: Using Kahn's algorithm with explicit fuel `n = graph.length` (peeling nodes whose dependencies are all already emitted) makes termination structural in Lean 4.36.0 and makes BOTH dependency-before-dependent ordering AND cycle-implies-error straightforward to prove without `partial def`!
-- **Concrete `#guard` sanity checks**: Include `#guard` checks for the collision fixture (`[("a", "alpha\npath:b\nbeta")]` vs `[("a", "alpha"), ("b", "beta")]`), workflow/plugin/combined shape separation, duplicate NFC rejection, higher-precedence `DigestMismatch` blocking lower-precedence shadow, `AmbiguousBinding`, `ExcludedStandaloneOnly`, scope ceiling intersection, lock replay mismatch, and cyclic vs acyclic `topoSort`.
+- **Concrete `#guard` sanity checks**: Include `#guard` checks for the collision fixture (`[("a", "alpha\npath:b\nbeta")]` vs `[("a", "alpha"), ("b", "beta")]`), workflow/plugin/combined shape separation, duplicate NFC rejection, higher-precedence `DigestMismatch` blocking lower-precedence shadow, disabled higher-scope plugin shadowing an enabled lower-scope plugin returning `.pluginDisabled`, `AmbiguousBinding`, `ExcludedStandaloneOnly`, scope ceiling intersection, lock replay mismatch, and cyclic vs acyclic `topoSort`.
 
 ---
 
@@ -75,6 +77,17 @@ Run in foreground from workspace root:
 ### Session: 2026-11-28 (PLAN-WAVE-6 Step 4 Plan Authoring)
 **Tasks Completed**: Plan authored for Wave 1 parallel fanout execution.
 **Notes**: Pure Lean 4.36.0 core + `Std` (zero `formal/.lake` writes during Wave 1).
+
+## Amendment 2026-11-28 (blocked-wave-scope-or-contract, round 1)
+
+- **Blocker Resolved**: Reconciled the wording conflict between Section 3 of this plan (which previously grouped `resolveWorkflow` and `resolvePluginWorkflowId` under a single pre-filter clause) and `design-docs/specs/design-work-pkg-registry.md` §6.4 line 491 ("Disabled plugin -> `PluginDisabled` (fail closed; never falls through to a lower scope if explicitly disabled in higher scope unless uninstalled/unlinked)").
+- **Authoritative Resolution Contract for `resolvePluginWorkflowId`**:
+  1. Check `workflowId ∈ excludedAppleIds` first -> `.excludedStandaloneOnly`.
+  2. Gather ALL plugin entries binding `workflowId` across ALL scopes regardless of `enabled` (`true` and `false` both included); if none exist -> `.notFound`.
+  3. Pick the highest-precedence winning scope (minimum `PluginScope.toNat`) among all matching entries.
+  4. Within that winning scope: if no matching entry is enabled (`enabledWinning = []`), return `.pluginDisabled` (blocking fallback to any enabled lower-scope plugin); if `>= 2` enabled matching entries/actions exist, return `.ambiguousBinding`; otherwise inspect the unique enabled winning entry's `digestCheck` (`.verified` -> `.resolved` with `action.hostScopes.filter (· ∈ policyCeiling)`, else `.digestMismatch` with zero lower-scope fallthrough).
+  5. Add theorem `resolvePlugin_disabled_blocks_fallback` (alongside the 6 required theorem groups) and a `#guard` check confirming a disabled higher-scope plugin shadows an enabled lower-scope plugin and returns `.pluginDisabled`.
+- **Unchanged Scope & Guardrails**: No design change is required (matches accepted `design-docs/specs/design-work-pkg-registry.md` §6.4 verbatim). `writePaths`, `sharedPaths`, `artifactRoots`, `dependsOn`, and verification commands remain unchanged. Previously accepted Wave 1 plans (`w6-lean-work-runtime`, `w6-lean-dirtxn-atomicity`, `w6-lean-retention-policy`) are recorded in `acceptedDependencies` and are not re-dispatched.
 
 ## Related Plans
 

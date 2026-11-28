@@ -51,6 +51,10 @@
       {
         "decision": "Record baseline reconciliations W6-REC-01..W6-REC-04 and open durability item W6-OPEN-01 inline in design-docs/specs/design-work-pkg-registry.md",
         "rationale": "Preserves protected baseline documents (design-lean-verification.md, p0-foundation-fs-flock.md) untouched during Wave 6 while explicitly documenting the formal/NokoSpec/Runtime/ namespace consolidation, additive noko-fsafe FsafeOps surface (including seal_execution_readonly), dual-format noko-*/riela-* migration rules, Phase 5 vs Phase 6 service seams, and default StandardFsync vs opt-in FullBarrier confirmation."
+      },
+      {
+        "decision": "Amendment 2026-11-28 round 1: Reconcile w6-lean-pkg-registry-resolve D20 plugin disabled-shadow scope precedence with design-work-pkg-registry.md section 6.4 and record accepted Wave 1 plans in acceptedDependencies",
+        "rationale": "Blocked plan w6-lean-pkg-registry-resolve had conflicting pre-filter wording in impl-plans/active/w6-lean-pkg-registry-resolve.md section 3 vs design-docs/specs/design-work-pkg-registry.md section 6.4 line 491. Amended w6-lean-pkg-registry-resolve.md to specify exact resolvePluginWorkflowId ordering (excludedAppleIds -> collect all matching entries regardless of enabled -> pick highest-precedence winning scope -> return .pluginDisabled if enabledWinning is empty to block lower-scope fallback -> .ambiguousBinding if >=2 enabled winners -> digestCheck on unique enabled winner) plus theorem resolvePlugin_disabled_blocks_fallback and #guard coverage. Recorded previously accepted Wave 1 plans (w6-lean-work-runtime, w6-lean-dirtxn-atomicity, w6-lean-retention-policy) in acceptedDependencies so only w6-lean-pkg-registry-resolve and w6-lean-runtime-hub remain in plans[]."
       }
     ],
     "intentionalTradeoffs": [
@@ -87,73 +91,33 @@
       "formal/NokoSpec/Common/Rel.lean"
     ]
   },
-  "plans": [
+  "acceptedDependencies": [
     {
       "planId": "w6-lean-work-runtime",
       "planPath": "impl-plans/active/w6-lean-work-runtime.md",
-      "dependsOn": [],
-      "writePaths": [
-        "formal/NokoSpec/Runtime/WorkRuntime.lean",
-        "impl-plans/active/w6-lean-work-runtime.md",
-        "formal/.lake/build"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [
-        "formal/.lake/build"
-      ],
-      "acceptanceCriteria": [
-        "formal/NokoSpec/Runtime/WorkRuntime.lean defines all required domain enums, relational WorkState over NokoSpec.Common.Rel, transitions, all 7 proved theorems, and executable #guard checks.",
-        "cd formal && lake build NokoSpec.Common.Rel && lake env lean -DwarningAsError=true NokoSpec/Runtime/WorkRuntime.lean exits 0 with zero warnings and zero errors.",
-        "Zero sorry, admit, custom axiom, or implemented_by matches exist in formal/NokoSpec/Runtime/WorkRuntime.lean.",
-        "impl-plans/active/w6-lean-work-runtime.md progress log is updated."
-      ],
-      "verification": [
-        "cd formal && lake build NokoSpec.Common.Rel && lake env lean -DwarningAsError=true NokoSpec/Runtime/WorkRuntime.lean",
-        "(grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b|implemented_by' formal/NokoSpec/Runtime/WorkRuntime.lean; s=$?; test \"$s\" -eq 1)"
+      "commit": "bf5b21005b6e599c92a3f491aa122aec68f5eda6",
+      "provides": [
+        "formal/NokoSpec/Runtime/WorkRuntime.lean"
       ]
     },
     {
       "planId": "w6-lean-dirtxn-atomicity",
       "planPath": "impl-plans/active/w6-lean-dirtxn-atomicity.md",
-      "dependsOn": [],
-      "writePaths": [
-        "formal/NokoSpec/Runtime/DirTxnAtomicity.lean",
-        "impl-plans/active/w6-lean-dirtxn-atomicity.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "formal/NokoSpec/Runtime/DirTxnAtomicity.lean implements all primary and secondary models, ReachableCrashState (including failed with remaining staging and lone final authenticated activeMarker sidecarOnly true), all 6 theorem groups, and executable #guard checks.",
-        "lean -DwarningAsError=true formal/NokoSpec/Runtime/DirTxnAtomicity.lean exits 0 with zero warnings and zero errors.",
-        "Zero sorry, admit, custom axiom, or implemented_by matches exist in formal/NokoSpec/Runtime/DirTxnAtomicity.lean.",
-        "impl-plans/active/w6-lean-dirtxn-atomicity.md progress log is updated."
-      ],
-      "verification": [
-        "lean -DwarningAsError=true formal/NokoSpec/Runtime/DirTxnAtomicity.lean",
-        "(grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b|implemented_by' formal/NokoSpec/Runtime/DirTxnAtomicity.lean; s=$?; test \"$s\" -eq 1)"
+      "commit": "bf5b21005b6e599c92a3f491aa122aec68f5eda6",
+      "provides": [
+        "formal/NokoSpec/Runtime/DirTxnAtomicity.lean"
       ]
     },
     {
       "planId": "w6-lean-retention-policy",
       "planPath": "impl-plans/active/w6-lean-retention-policy.md",
-      "dependsOn": [],
-      "writePaths": [
-        "formal/NokoSpec/Runtime/RetentionPolicy.lean",
-        "impl-plans/active/w6-lean-retention-policy.md"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [],
-      "acceptanceCriteria": [
-        "formal/NokoSpec/Runtime/RetentionPolicy.lean defines all required retention, lock/tombstone/8-table write-fence, 5-field log, and GC models, all 6 theorem groups, and executable #guard checks.",
-        "lean -DwarningAsError=true formal/NokoSpec/Runtime/RetentionPolicy.lean exits 0 with zero warnings and zero errors.",
-        "Zero sorry, admit, custom axiom, or implemented_by matches exist in formal/NokoSpec/Runtime/RetentionPolicy.lean.",
-        "impl-plans/active/w6-lean-retention-policy.md progress log is updated."
-      ],
-      "verification": [
-        "lean -DwarningAsError=true formal/NokoSpec/Runtime/RetentionPolicy.lean",
-        "(grep -rnE '\\b(sorry|admit)\\b|^\\s*axiom\\b|implemented_by' formal/NokoSpec/Runtime/RetentionPolicy.lean; s=$?; test \"$s\" -eq 1)"
+      "commit": "bf5b21005b6e599c92a3f491aa122aec68f5eda6",
+      "provides": [
+        "formal/NokoSpec/Runtime/RetentionPolicy.lean"
       ]
-    },
+    }
+  ],
+  "plans": [
     {
       "planId": "w6-lean-pkg-registry-resolve",
       "planPath": "impl-plans/active/w6-lean-pkg-registry-resolve.md",
@@ -165,7 +129,7 @@
       "sharedPaths": [],
       "artifactRoots": [],
       "acceptanceCriteria": [
-        "formal/NokoSpec/Runtime/PkgRegistryResolve.lean implements framed package encoding, workflow and D20 plugin resolution, lockfile replay, acyclic topoSort, all 6 theorem groups, and executable #guard checks.",
+        "formal/NokoSpec/Runtime/PkgRegistryResolve.lean implements framed package encoding, workflow and D20 plugin resolution (including disabled higher-scope shadow blocking lower-scope fallback), lockfile replay, acyclic topoSort, all 6 theorem groups plus resolvePlugin_disabled_blocks_fallback, and executable #guard checks.",
         "lean -DwarningAsError=true formal/NokoSpec/Runtime/PkgRegistryResolve.lean exits 0 with zero warnings and zero errors.",
         "Zero sorry, admit, custom axiom, or implemented_by matches exist in formal/NokoSpec/Runtime/PkgRegistryResolve.lean.",
         "impl-plans/active/w6-lean-pkg-registry-resolve.md progress log is updated."
