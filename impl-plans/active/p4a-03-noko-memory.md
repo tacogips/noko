@@ -146,3 +146,8 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (Step 4 Plan Creation)
 - Plan authored against accepted `design-workflow-runner.md` (§2 Rule 5, §4, §7.2), `p4-memory-history.md`, `IMPL-04A-DR-07`, and `IMPL-04A-DES-01`.
 - Pending Wave 2 execution in parallel with `p4a-02-noko-workflow`.
+
+### Session: 2026-11-29 (Step 6 Partial Implementation)
+- Added initial memory record, integration helper, digest, KV, routine, retention and confined GC implementations, with focused integration and retention/GC tests.
+- Implementation remains incomplete: legacy schema 3–6 layouts and reverse-delta wire format are not specified in the repository; safe compatibility migration requires authoritative layouts and encoding. The current store rejects legacy versions.
+- Pinned-root store and attachments, history and snapshots, write intents, retrieval cache, and required behavioral coverage remain outstanding. Completion criteria remain unchecked; scoped verification results are recorded in plan-local evidence.

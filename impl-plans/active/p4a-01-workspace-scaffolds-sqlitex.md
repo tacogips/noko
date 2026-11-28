@@ -1,7 +1,7 @@
 # IMPL-04A Wave 1: Workspace Wiring, Phase 4A Crate Scaffolds, Lockfile, and Minimal noko-sqlitex Probe-Skip Fix
 
 **Plan ID**: `p4a-01-workspace-scaffolds-sqlitex`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrellas**: `impl-plans/active/p4-workflow-model-validate.md`, `impl-plans/active/p4-memory-history.md`, `impl-plans/active/p4-session-store.md`, `impl-plans/active/p4-loop-convergence.md`
 **Depends On**: None
 **Design Reference**: `design-docs/specs/architecture.md` (§§3.1, 3.5, 7.1–7.2); `design-docs/specs/dependencies.md` (§§1–2); `design-docs/specs/design-workflow-runner.md` (§2 Rule 5); `design-docs/specs/decisions.md` (`D12`, `D15`, `D18`, `D19`, `D20`, `D21`)
@@ -114,11 +114,11 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] Root `Cargo.toml` wires `crates/core/*`, adds 5 crates to `default-members`, promotes `ring = "=0.17.14"` and `regex-syntax = "=0.8.12"`, and preserves `[profile.dev]` / `[profile.dev.package."*"]` / `[profile.release]` verbatim
-- [ ] All 5 `crates/core/*` manifests and compiling `src/lib.rs` stubs exist with `[lints] workspace = true` and strict SQLite isolation on `noko-workflow`, `noko-session`, and `noko-loop`
-- [ ] `crates/foundation/noko-sqlitex/src/probe.rs` skips `_noko_gen_probe` iff `!jsonb && !fts5` with passing regression tests in `regressions.rs`
-- [ ] `Cargo.lock` passes `cargo check --workspace --all-targets --locked` and `noko-archtest` passes with zero violations
-- [ ] Progress Log updated
+- [x] Root `Cargo.toml` wires `crates/core/*`, adds 5 crates to `default-members`, promotes `ring = "=0.17.14"` and `regex-syntax = "=0.8.12"`, and preserves `[profile.dev]` / `[profile.dev.package."*"]` / `[profile.release]` verbatim
+- [x] All 5 `crates/core/*` manifests and compiling `src/lib.rs` stubs exist with `[lints] workspace = true` and strict SQLite isolation on `noko-workflow`, `noko-session`, and `noko-loop`
+- [x] `crates/foundation/noko-sqlitex/src/probe.rs` skips `_noko_gen_probe` iff `!jsonb && !fts5` with passing regression tests in `regressions.rs`
+- [x] `Cargo.lock` passes `cargo check --workspace --all-targets --locked` and `noko-archtest` passes with zero violations
+- [x] Progress Log updated
 
 ---
 
@@ -127,3 +127,9 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (Step 4 Plan Creation)
 - Plan authored against accepted `architecture.md`, `dependencies.md`, and `design-workflow-runner.md` under approved `IMPL-04A-DR-01` and `IMPL-04A-DR-07`.
 - Pending Wave 1 execution.
+
+### Session: 2026-11-29 (Step 6 Implementation)
+- Added five isolated core crate scaffolds, workspace wiring, and existing locked dependency pins; regenerated the lockfile offline.
+- Skipped neutral SQLite probes and added flag-combination, immutable connection, and validated hot-journal preservation regressions.
+- Offline locked workspace check, scoped format and clippy, 31 nextest tests, and SQLite-free dependency trees passed. Logs are under `tmp/impl-04a-p4a-core-crates/p4a-01-workspace-scaffolds-sqlitex/`.
+- Formal review and workflow finalization remain downstream.

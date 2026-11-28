@@ -132,3 +132,18 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (Step 4 Plan Creation)
 - Plan authored against accepted `design-workflow-runner.md` §§2–3, `design-node-stall-recovery.md` §§2–3, `p4-workflow-model-validate.md`, and `WorkflowGraph.lean` / `WorkflowValidate.lean`.
 - Pending Wave 2 execution after `p4a-01-workspace-scaffolds-sqlitex`.
+
+### Session: 2026-11-29 (Step 6 Partial Implementation)
+- Implemented partial models, D18 policy, decoding, validation, plugin binding, graph and evaluation helpers in `crates/core/noko-workflow/src/`. These are not yet complete implementations of the assigned contracts.
+- Outstanding: complete typed leaf and node contracts, full three-boundary validation and trusted catalog integration, inheritance, requirements, retry, dynamic and instance engines, filters, change evidence, YAML profile and Section 4 test matrix. The preliminary validator fails closed on unsupported inputs.
+- Scoped verification is recorded in the plan-local evidence directory; completion criteria remain unchecked pending implementation and final verification.
+
+### Session: 2026-11-29 (Step 6 Continuation 1)
+- Expanded semantic validation, inheritance, dynamic and fanout policies, retry, input filters, placement and handover contracts, and focused regression coverage.
+- Still incomplete: typed node and payload contracts, registry and transition parity, strict nested and output-schema validation, catalog tiers, instance patches, change evidence, YAML edge cases, and Section 4 test matrix. Supported settings may still be rejected.
+- Final continuation verification is recorded in the plan-local evidence directory; completion criteria remain unchecked.
+
+### Session: 2026-11-29 (Step 6 Continuation 2)
+- Expanded registry references, payload validation, admission, instance patches and dynamic limits, with focused tests.
+- Remaining: full typed node and payload contracts, registry execution semantics, output schema and provider validation, YAML and change-evidence parity, and the complete Section 4 test matrix. Some supported settings remain rejected.
+- Scoped verification is recorded in the plan-local evidence directory. Completion criteria remain unchecked.

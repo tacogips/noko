@@ -1344,6 +1344,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "noko-loop"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "noko-clock",
+ "noko-session",
+ "noko-workflow",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "noko-memory"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "noko-clock",
+ "noko-flock",
+ "noko-fsafe",
+ "noko-redact",
+ "noko-routine",
+ "noko-sqlitex",
+ "proptest",
+ "ring",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "noko-procrun"
 version = "0.1.0"
 dependencies = [
@@ -1412,6 +1449,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "noko-session"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "fancy-regex",
+ "noko-clock",
+ "noko-fsafe",
+ "noko-redact",
+ "noko-workflow",
+ "proptest",
+ "regex",
+ "regex-syntax",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "noko-sqlitex"
 version = "0.1.0"
 dependencies = [
@@ -1421,6 +1480,47 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "noko-store-sqlite"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "noko-clock",
+ "noko-flock",
+ "noko-fsafe",
+ "noko-memory",
+ "noko-session",
+ "noko-sqlitex",
+ "noko-workflow",
+ "proptest",
+ "ring",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio-util",
+]
+
+[[package]]
+name = "noko-workflow"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "noko-clock",
+ "noko-cron",
+ "noko-jsengine",
+ "noko-routine",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio-util",
+ "toml",
 ]
 
 [[package]]

@@ -2,6 +2,9 @@ use crate::SqlitexError;
 use rusqlite::Connection;
 
 pub fn probe_features(conn: &Connection, jsonb: bool, fts5: bool) -> Result<(), SqlitexError> {
+    if !jsonb && !fts5 {
+        return Ok(());
+    }
     if jsonb {
         conn.query_row("SELECT jsonb('{\"a\":1}')", [], |_| Ok(()))
             .map_err(|e| probe_error(e, "jsonb"))?;

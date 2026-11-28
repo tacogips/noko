@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/foundation/*", "crates/tooling/*"]
+members = ["crates/foundation/*", "crates/core/*", "crates/tooling/*"]
 default-members = [
     ".",
     "crates/foundation/noko-buildinfo",
@@ -20,6 +20,11 @@ default-members = [
     "crates/foundation/noko-jsengine",
     "crates/foundation/noko-regexpx",
     "crates/tooling/noko-release-units",
+    "crates/core/noko-workflow",
+    "crates/core/noko-memory",
+    "crates/core/noko-session",
+    "crates/core/noko-store-sqlite",
+    "crates/core/noko-loop",
 ]
 
 [workspace.package]
@@ -40,6 +45,8 @@ boa_engine = { version = "=0.22.0" }
 chrono-tz = { version = "=0.10.4" }
 fancy-regex = { version = "=0.20.2" }
 regex = { version = "=1.13.2" }
+regex-syntax = { version = "=0.8.12" }
+ring = { version = "=0.17.14" }
 rusqlite = { version = "=0.43.0", features = ["bundled", "modern_sqlite", "backup", "functions", "vtab"] }
 anyhow = { version = "=1.0.105" }
 bytes = { version = "=1.12.2" }
