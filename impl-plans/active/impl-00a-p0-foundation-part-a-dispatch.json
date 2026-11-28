@@ -1,0 +1,300 @@
+{
+  "taskId": "impl-00a-p0-foundation-part-a",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "impl/p0-workspace-fs-http",
+  "baseBranch": "main",
+  "remote": "origin",
+  "originalHead": "0164451d6683acbf9a40f068bd3c3062a2ddfe44",
+  "designDocPaths": [
+    "design-docs/specs/architecture.md",
+    "design-docs/specs/dependencies.md",
+    "design-docs/specs/decisions.md",
+    "design-docs/specs/design-lean-verification.md"
+  ],
+  "evidenceRoot": "tmp/impl-00a-p0-foundation-part-a",
+  "reviewContext": {
+    "issueReference": "IMPL-00A",
+    "userProblem": "Begin owner-authorized Phase 0 Foundation Part A Rust production implementation (IMPL-00A) on noko: convert root Cargo.toml into a Rust edition 2024 Cargo workspace with VERSION=0.1.0, preserved fast dev/release profiles, and Cargo.lock, and implement the first 8 Phase 0 crates (noko-buildinfo, noko-clock, noko-redact, noko-fsafe, noko-flock, noko-httpx, noko-retry, noko-archtest) with full unit, security, mock-server, and proptest suites aligned with formal/NokoSpec/Foundation/{Fsafe,Flock,Httpx,Retry}.lean.",
+    "requiredOutcomes": [
+      "Root Cargo.toml is a valid Cargo workspace (resolver = \"2\", edition = \"2024\", rust-version = \"1.100\") with VERSION=0.1.0, preserved fast dev profiles ([profile.dev] debug = \"line-tables-only\", split-debuginfo = \"unpacked\"; [profile.dev.package.\"*\"] debug = 0; [profile.release]), transitional root noko package compatibility, and committed Cargo.lock.",
+      "All 8 Phase 0 Part A crates (noko-buildinfo, noko-clock, noko-redact, noko-fsafe, noko-flock, noko-httpx, noko-retry, noko-archtest) are implemented per impl-plans/active/p0-01..p0-07 and umbrella plans p0-foundation-{workspace,fs-flock,http-retry}.md.",
+      "All behavioral invariants and edge cases match formal/NokoSpec/Foundation/{Fsafe,Flock,Httpx,Retry}.lean and formal/NokoSpec/Common/WriteRetry.lean.",
+      "Workspace checks (cargo build --workspace, cargo fmt -- --check, cargo clippy --workspace --all-targets -- -D warnings, cargo nextest run --workspace) and live noko-archtest checks pass with exit code 0.",
+      "Every Rust source file stays strictly under 1000 lines with zero unsafe code outside explicitly audited bridge crates (noko-fsafe, noko-flock at unsafe_code = \"deny\"; all other crates at unsafe_code = \"forbid\")."
+    ],
+    "nonGoals": [
+      "Editing AGENTS.md, CLAUDE.md, mise.toml, or formal/NokoSpec/.",
+      "Writing to external repositories /Users/taco/gits/tacogips/vemna or /Users/taco/gits/tacogips/riela.",
+      "Creating external Q&A files under design-docs/qa/* (implementation notes are recorded inline in plan files).",
+      "Implementing Phase 0 Part B crates (noko-sqlite, noko-procrun, noko-cron, noko-cliargs, noko-kinko) or later-phase crates (Phases 1-10).",
+      "Resolving W8-REC-06 or GATE-0 (owner explicitly authorized IMPL-00A while W8-REC-06 is tracked separately).",
+      "Pushing branches, switching branches, or merging into another branch."
+    ],
+    "constraints": [
+      "OWNER AUTHORIZATION: Start Rust production implementation for IMPL-00A now without blocking on GATE-0 or W8-REC-06.",
+      "Preserve fast dev/release build profiles in root Cargo.toml verbatim.",
+      "Follow AGENTS.md and design-docs/specs/decisions.md (D1-D21): Rust edition 2024 (rustc 1.100.0 via mise), CARGO_TERM_QUIET=true, no Rust file >= 1000 lines, unsafe_code = \"forbid\" at workspace lint level (only audited bridge crates noko-fsafe and noko-flock may override to \"deny\"), zero \"gateway\" in user-facing text (D12).",
+      "Keep each child implementation plan focused (1-2 crates per child) with strictly disjoint writePaths within parallel waves and --locked verification in Waves 2-3.",
+      "Use ring (not aws-lc-rs) for rustls, tokio-rustls, and rcgen to avoid CMake/NASM build drift.",
+      "Write everything in English with zero emojis, no tool attribution, no Co-Authored-By trailers, and no private email addresses."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "Three-wave execution DAG: Wave 1 (p0-01-workspace-buildinfo-clock) -> Wave 2 parallel 5-crate fanout (p0-02..p0-06) -> Wave 3 live workspace verifier (p0-07-noko-archtest)",
+        "rationale": "Pre-scaffolding all 8 member Cargo.toml manifests, compiling stubs, and frozen Cargo.lock in Wave 1 eliminates manifest/lockfile contention so all 5 Wave 2 crates build and test concurrently under --locked, and Wave 3 noko-archtest verifies the populated live Phase 0 workspace."
+      },
+      {
+        "decision": "Retain transitional root [package] (name = \"noko\", src/lib.rs, src/main.rs) in root Cargo.toml alongside [workspace] until Phase 7 bins/noko lands",
+        "rationale": "Preserves unmodified mise.toml task compatibility (cargo build, cargo check, cargo run, cargo clippy, cargo nextest) while supporting --workspace invocations and fast dev profiles."
+      },
+      {
+        "decision": "Pin ring backend across rustls, tokio-rustls, and rcgen and include tokio \"macros\" in non-dev dependencies where needed",
+        "rationale": "Avoids aws-lc-rs CMake/NASM build drift and ensures --lib checks succeed cleanly without dev-dependency feature unification."
+      },
+      {
+        "decision": "Strict Lean 4 parity for noko-fsafe (Fsafe.lean), noko-flock (Flock.lean), noko-httpx (Httpx.lean + WriteRetry.lean), and noko-retry (Retry.lean)",
+        "rationale": "Guarantees exact alignment on split_rel(\"\"), check_owner_policy precedence, re-entrant HeldToken/LockRegistry semantics, AllowHosts([]) refusal, 307/308 body-replay refusal, positive-evidence DispatchTracker, 2^62 ms saturation, basis-point jitter, and Retry-After exhaustion."
+      },
+      {
+        "decision": "Comment- and string-literal-aware source scanning in noko-archtest Rules 4 and 5 without exempting noko-archtest/src/ wholesale",
+        "rationale": "Prevents false positives on pattern literals in noko-archtest while still enforcing Rule 4 (#![allow(unsafe_code)]) and Rule 5 (std::env::var*) across all library crates and transitional root src/lib.rs."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Exact crates.io dependency versions (IMPL00A-OQ-01) are resolved against Rust 1.100.0 during Wave 1 (p0-01-workspace-buildinfo-clock) and recorded inline in its Progress Log.",
+      "Umbrella plans impl-plans/active/p0-foundation-{workspace,fs-flock,http-retry}.md retain historical Wave 1 D17 gate checkboxes in their lower sections while their headers and Section 1 explicitly document owner authorization for IMPL-00A and delegate execution to child plans p0-01..p0-07.",
+      "Absent later-phase directories (bins/, crates/plugins/, packaging/homebrew/units.toml) evaluate vacuously clean in noko-archtest on the live Phase 0 workspace while synthetic fixtures exercise all 7 rules."
+    ],
+    "supportedEdgeCases": [
+      "noko-buildinfo tarball build without .git directory gracefully leaves git_commit as None.",
+      "noko-clock FakeClock zero/past sleep immediate resolution, Drop deregistration, and deterministic (deadline, monotonic_id) wakeup ordering.",
+      "noko-redact longest-first overlapping secret replacement, invalid UTF-8 raw-byte redaction without panicking, non-leaking Debug, and case/separator-normalized sensitive JSON keys.",
+      "noko-fsafe split_rel(\"\") == Ok(vec![]), split_leaf(\"\") == Err(InvalidPath), O_NONBLOCK FIFO rejection as SpecialFile, hard-link rejection, exclusive rename onto existing target, macOS /var -> /private/var root-owned symlink handling, fault-hook temp cleanup, and zero fd leaks.",
+      "noko-flock cross-process exclusion, Shared/Exclusive matrix, out-of-order re-entrant guard drop, forged/stale/cross-registry HeldToken -> InvalidHolder, same-holder Shared->Exclusive contention, cancellation cleanup, and zero fd leaks.",
+      "noko-httpx AllowHosts([]) refusing all redirects with zero forwarded requests, live loopback HTTPS 307/308 body-replay refusal, PublicIpGuard IPv4/IPv6/IPv4-mapped SSRF blocking, bounded read_body limit+1 rejection, Retry-After RejectAbove vs ClampAbove, and positive-evidence DispatchTracker classification.",
+      "noko-retry NonRetryable before MethodNotRetryable precedence, MAX_DURATION_MS = 2^62 ms saturation without overflow, RetryPolicy::backoff deterministic jitter scaling (125/300/400 ms at attempts 0/1/2), Retry-After elapsed-budget exhaustion without clamping, and cancelled sleep not added to backoff_total.",
+      "noko-archtest Rule 4/5 comment and string-literal awareness, build.rs and tests/ exemptions, root src/lib.rs Rule 5 coverage, and root src/{lib,main}.rs Rule 7 line-limit coverage."
+    ],
+    "outOfScopeEdgeCases": [
+      "Non-Unix OS native syscall implementations for noko-fsafe and noko-flock (clean compiling Unsupported stubs are in scope; full Windows implementation is out of scope).",
+      "Phase 0 Part B crates (noko-sqlite, noko-procrun, noko-cron, noko-cliargs, noko-kinko) and Phases 1-10 crates.",
+      "Wave 4 W8-REC-06 Lean bv_decide remediation (tracked separately outside IMPL-00A)."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/architecture.md",
+      "design-docs/specs/dependencies.md",
+      "design-docs/specs/decisions.md",
+      "design-docs/specs/design-lean-verification.md",
+      "impl-plans/active/p0-foundation-workspace.md",
+      "impl-plans/active/p0-foundation-fs-flock.md",
+      "impl-plans/active/p0-foundation-http-retry.md",
+      "formal/NokoSpec/Foundation/Fsafe.lean",
+      "formal/NokoSpec/Foundation/Flock.lean",
+      "formal/NokoSpec/Foundation/Httpx.lean",
+      "formal/NokoSpec/Foundation/Retry.lean",
+      "formal/NokoSpec/Common/WriteRetry.lean"
+    ]
+  },
+  "plans": [
+    {
+      "planId": "p0-01-workspace-buildinfo-clock",
+      "planPath": "impl-plans/active/p0-01-workspace-buildinfo-clock.md",
+      "dependsOn": [],
+      "writePaths": [
+        "Cargo.toml",
+        "VERSION",
+        "Cargo.lock",
+        "src/lib.rs",
+        "src/main.rs",
+        "crates/foundation/noko-buildinfo",
+        "crates/foundation/noko-clock",
+        "crates/foundation/noko-redact/Cargo.toml",
+        "crates/foundation/noko-redact/src/lib.rs",
+        "crates/foundation/noko-fsafe/Cargo.toml",
+        "crates/foundation/noko-fsafe/src/lib.rs",
+        "crates/foundation/noko-flock/Cargo.toml",
+        "crates/foundation/noko-flock/src/lib.rs",
+        "crates/foundation/noko-httpx/Cargo.toml",
+        "crates/foundation/noko-httpx/src/lib.rs",
+        "crates/foundation/noko-retry/Cargo.toml",
+        "crates/foundation/noko-retry/src/lib.rs",
+        "crates/tooling/noko-archtest/Cargo.toml",
+        "crates/tooling/noko-archtest/src/lib.rs",
+        "impl-plans/active/p0-01-workspace-buildinfo-clock.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "Root VERSION (0.1.0), workspace Cargo.toml (preserving fast dev/release profiles and transitional root noko package), and Cargo.lock are created and resolve cleanly under --locked.",
+        "All 6 Wave 2/3 member manifests and minimal compiling src/lib.rs stubs exist with exact [lints] boundaries (unsafe_code = \"deny\" only for noko-fsafe and noko-flock; workspace = true for others) and ring-only TLS/rcgen dependencies.",
+        "noko-buildinfo and noko-clock are implemented and pass check, fmt, clippy -D warnings, and nextest under --locked.",
+        "Every Rust source file is strictly < 1000 lines with zero unsafe in owned crates, and resolved [workspace.dependencies] versions are recorded inline in the Progress Log."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check --workspace --all-targets --locked",
+        "CARGO_TERM_QUIET=true cargo check -p noko -p noko-buildinfo -p noko-clock --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko -p noko-buildinfo -p noko-clock -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko -p noko-buildinfo -p noko-clock --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko -p noko-buildinfo -p noko-clock --locked"
+      ]
+    },
+    {
+      "planId": "p0-02-noko-redact",
+      "planPath": "impl-plans/active/p0-02-noko-redact.md",
+      "dependsOn": [
+        "p0-01-workspace-buildinfo-clock"
+      ],
+      "writePaths": [
+        "crates/foundation/noko-redact/src",
+        "crates/foundation/noko-redact/tests",
+        "impl-plans/active/p0-02-noko-redact.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "Redactor, is_sensitive_key, redact_str, redact_bytes, and redact_json are implemented across crates/foundation/noko-redact/src/{lib,json}.rs with non-leaking Debug and longest-first replacement.",
+        "All unit and proptest cases (overlapping secrets, min_secret_len, nested sensitive JSON keys, invalid UTF-8 bytes) pass under --locked.",
+        "cargo check --lib, cargo fmt --check, cargo clippy --all-targets -- -D warnings, and cargo nextest run exit 0.",
+        "Every file is strictly < 1000 lines with zero unsafe, zero std::env calls, and Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-redact --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-redact -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-redact --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-redact --locked"
+      ]
+    },
+    {
+      "planId": "p0-03-noko-fsafe",
+      "planPath": "impl-plans/active/p0-03-noko-fsafe.md",
+      "dependsOn": [
+        "p0-01-workspace-buildinfo-clock"
+      ],
+      "writePaths": [
+        "crates/foundation/noko-fsafe/src",
+        "crates/foundation/noko-fsafe/tests",
+        "impl-plans/active/p0-03-noko-fsafe.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "All noko-fsafe modules (lib, error, path, hooks, sys_unix, sys_other, root, tree, private) are implemented matching formal/NokoSpec/Foundation/Fsafe.lean.",
+        "Zero crate-level #![allow(unsafe_code)]; every item-scoped unsafe has an explicit // SAFETY: comment; zero std::env::var* in src/.",
+        "All security, symlink, O_NONBLOCK FIFO, hard-link, exclusive-rename, fault-hook, zero-fd-leak, and proptest cases pass under --locked.",
+        "Every file is strictly < 1000 lines; check --lib, fmt, clippy -D warnings, and nextest exit 0; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-fsafe --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-fsafe -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-fsafe --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-fsafe --locked"
+      ]
+    },
+    {
+      "planId": "p0-04-noko-flock",
+      "planPath": "impl-plans/active/p0-04-noko-flock.md",
+      "dependsOn": [
+        "p0-01-workspace-buildinfo-clock"
+      ],
+      "writePaths": [
+        "crates/foundation/noko-flock/src",
+        "crates/foundation/noko-flock/tests",
+        "impl-plans/active/p0-04-noko-flock.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "LockFile (Unix + non-Unix stub) and injected LockRegistry / HeldToken / LockGuard are implemented matching formal/NokoSpec/Foundation/Flock.lean.",
+        "Zero crate-level #![allow(unsafe_code)], zero thread-local/global static registries, and zero std::env in src/.",
+        "Cross-process re-exec exclusion, Shared/Exclusive matrix, re-entrancy, out-of-order drop, InvalidHolder, cancellation, zero-fd-leak, and proptest suites pass under --locked.",
+        "Every file is strictly < 1000 lines; check --lib, fmt, clippy -D warnings, and nextest exit 0; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-flock --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-flock -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-flock --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-flock --locked"
+      ]
+    },
+    {
+      "planId": "p0-05-noko-httpx",
+      "planPath": "impl-plans/active/p0-05-noko-httpx.md",
+      "dependsOn": [
+        "p0-01-workspace-buildinfo-clock"
+      ],
+      "writePaths": [
+        "crates/foundation/noko-httpx/src",
+        "crates/foundation/noko-httpx/tests",
+        "impl-plans/active/p0-05-noko-httpx.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "All noko-httpx modules (lib, error, stage, observer, dispatch, redirect, ssrf, body, retry_after, client) are implemented matching formal/NokoSpec/Foundation/Httpx.lean and Common/WriteRetry.lean.",
+        "Mandatory live loopback HTTPS 307/308 body-replay refusal, AllowHosts([]) refusal, no-cookie-jar, PublicIpGuard SSRF, bounded body, Retry-After, positive-evidence DispatchTracker, and proptest suites pass under --locked.",
+        "Every file is strictly < 1000 lines with zero unsafe and zero std::env in src/; check --lib, fmt, clippy -D warnings, and nextest exit 0; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-httpx --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-httpx -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-httpx --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-httpx --locked"
+      ]
+    },
+    {
+      "planId": "p0-06-noko-retry",
+      "planPath": "impl-plans/active/p0-06-noko-retry.md",
+      "dependsOn": [
+        "p0-01-workspace-buildinfo-clock"
+      ],
+      "writePaths": [
+        "crates/foundation/noko-retry/src",
+        "crates/foundation/noko-retry/tests",
+        "impl-plans/active/p0-06-noko-retry.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "noko-retry (lib, jitter, policy, loop_exec) is implemented matching formal/NokoSpec/Foundation/Retry.lean (stop-reason precedence, MAX_DURATION_MS = 2^62 ms cap, basis-point jitter, Retry-After exhaustion, pre-sleep/mid-sleep cancellation accounting).",
+        "All unit, FakeClock, deterministic jitter (125/300/400 ms backoff and 125/150/100 ms isolated helper), and proptest cases pass under --locked.",
+        "Every file is strictly < 1000 lines with zero unsafe and zero std::env in src/; check --lib, fmt, clippy -D warnings, and nextest exit 0; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-retry --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-retry -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-retry --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-retry --locked"
+      ]
+    },
+    {
+      "planId": "p0-07-noko-archtest",
+      "planPath": "impl-plans/active/p0-07-noko-archtest.md",
+      "dependsOn": [
+        "p0-01-workspace-buildinfo-clock",
+        "p0-02-noko-redact",
+        "p0-03-noko-fsafe",
+        "p0-04-noko-flock",
+        "p0-05-noko-httpx",
+        "p0-06-noko-retry"
+      ],
+      "writePaths": [
+        "crates/tooling/noko-archtest/src",
+        "crates/tooling/noko-archtest/tests",
+        "impl-plans/active/p0-07-noko-archtest.md"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [],
+      "acceptanceCriteria": [
+        "All 7 architectural boundary rules are implemented in crates/tooling/noko-archtest/src/{lib,metadata,rules,scan}.rs with comment- and string-literal-aware scanning for Rules 4 and 5.",
+        "Live Phase 0 workspace passes all 7 rules cleanly and every synthetic violation fixture (including root src/lib.rs Rule 5 and root src/{lib,main}.rs Rule 7) is rejected with clear diagnostics.",
+        "Every file is strictly < 1000 lines with zero unsafe and zero std::env in src/; check --lib, fmt, clippy -D warnings, and nextest exit 0; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-archtest --lib --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-archtest -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-archtest --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest --locked"
+      ]
+    }
+  ]
+}

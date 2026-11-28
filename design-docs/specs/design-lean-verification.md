@@ -119,13 +119,13 @@ All seven Foundation modules below are imported from `formal/NokoSpec/Foundation
 ### 4.3 `Foundation/Retry.lean` (governs `noko-retry`)
 
 - **Model**:
-  - `Policy { maxAttempts, baseMs, maxDelayMs, maxElapsedMs, maxExponent }`, saturating non-negative `Nat`/`Int` millisecond arithmetic (`satAdd`, `satMulPow2`), `capDelay`, `Jitter` (`none`, `deterministic`, `uniform`), `backoff`, `StopReason` (`notStarted`, `nonRetryable`, `retryDisabled`, `retryExhausted`, `methodNotRetryable`, `canceled`, `succeeded`), `Verdict`, `next`, and fuel-bounded `run` loop.
+  - `Policy { maxAttempts, baseMs, maxDelayMs, maxElapsedMs, maxExponent }`, saturating non-negative `Nat` millisecond arithmetic capped at `maxDurationMs = 2^62` ms (`satAdd`, `satMulPow2`, `capDelay`), `Jitter` (`none`, `deterministic (fractionBps)` computing `d + d * fractionBps * ((attempt + 1) % 3) / 20000`, `uniform (factorBps)` computing `d * factorBps / 10000`, re-capped via `capDelay`), `backoff`, `StopReason` (`notStarted`, `nonRetryable`, `retryDisabled`, `retryExhausted`, `methodNotRetryable`, `canceled`, `succeeded`), `Verdict`, `next` (with strict precedence `!v.retryable -> nonRetryable`, `!idempotent -> methodNotRetryable`, `attempts p == 1 -> retryDisabled`, `attempt + 1 >= attempts p -> retryExhausted`, positive `maxElapsedMs` with `elapsedMs >= e -> retryExhausted`, then `retryAfterMs` budget check or `backoff`), and fuel-bounded `run` loop (pre-sleep cancellation yields `canceled` without adding the cancelled sleep to `backoffTotalMs`).
 - **Required Proved Theorems**:
-  1. **Non-negativity & upper cap**: Whenever `maxDelayMs >= 0`, `0 <= backoff j p attempt <= maxDelayMs` (and `0 <= retryAfterDelay p v <= maxDelayMs`).
-  2. **Non-idempotent single-attempt safety**: When `idempotent = false` and `preCanceled = false`, `run` executes at most 1 request attempt and stops with `methodNotRetryable` on failure (never retries).
+  1. **Non-negativity, integer saturation & upper cap**: Every `backoff` and `retryAfterDelay` saturates at `<= maxDurationMs = 2^62` ms (including when `maxDelayMs = none`); whenever `maxDelayMs = some cap`, `0 <= backoff j p attempt <= cap` and `0 <= retryAfterDelay p ra <= cap`.
+  2. **Non-idempotent single-attempt safety & stop-reason precedence**: `next` checks `!v.retryable` before `!idempotent` (so `v.retryable = false` always yields `nonRetryable`, even when `idempotent = false`). When `idempotent = false` and `preCanceled = false`, `run` executes `1` request attempt (`retryAttempts = 0`) and stops with `methodNotRetryable` when the failed attempt's verdict has `retryable = true` (never retries).
   3. **Attempt upper bound**: `(run ...).requestAttempts <= max 1 p.maxAttempts`, and `retryAttempts < requestAttempts` whenever `requestAttempts > 0`.
   4. **Pre-cancellation zero-work**: When `preCanceled = true`, `requestAttempts = 0` and `stop = .notStarted`.
-  5. **Elapsed budget enforcement**: When `maxElapsedMs > 0` and `elapsed + retryAfterDelay > maxElapsedMs`, `next` returns `retryExhausted`.
+  5. **Elapsed budget enforcement**: `Retry-After` is capped by the delay policy (`retryAfterDelay p ra = capDelay p.maxDelayMs ra`, never clamped to remaining `maxElapsedMs`); when `maxElapsedMs = some e` with `e > 0` and `elapsed + retryAfterDelay p ra > e` (for a retryable, idempotent attempt with remaining attempts), `next` returns `retryExhausted`.
 
 ### 4.4 `Foundation/Flock.lean` (governs `noko-flock`)
 

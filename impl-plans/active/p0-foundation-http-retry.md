@@ -1,18 +1,20 @@
 # P0 Foundation: noko-httpx and noko-retry Implementation Plan
 
 **Plan ID**: `p0-foundation-http-retry`
-**Status**: Planning (Gated by Global D17 Prerequisite)
-**Design Reference**: `design-docs/specs/architecture.md#31-layer-0-foundation-crates`, `#52-security-invariants`; `design-docs/specs/dependencies.md#23-http-graphql-webauthn-crypto-and-web-parsing`; `design-docs/specs/design-lean-verification.md#42-foundationhttpxlean`, `#43-foundationretrylean`
+**Status**: Ready (Owner-Authorized for `IMPL-00A` Phase 0 Part A; split into executable child plans `p0-05-noko-httpx` and `p0-06-noko-retry`)
+**Design Reference**: `design-docs/specs/architecture.md#31-layer-0-foundation-crates`, `#52-security-invariants`, `#71-binding-global-d17--d21-production-start-gate`; `design-docs/specs/dependencies.md#23-http-graphql-webauthn-crypto-and-web-parsing`; `design-docs/specs/design-lean-verification.md#42-foundationhttpxlean`, `#43-foundationretrylean`
 **Created**: 2026-11-28
 **Last Updated**: 2026-11-28
 
 ---
 
-## 1. Intent, Context, and Global D17 Gate
+## 1. Intent, Context, and Owner Authorization (`IMPL-00A`)
 
-This plan specifies `noko-httpx` (ephemeral fail-closed HTTP client seam, body-replay-safe redirect policies, SSRF connect-time IP guard seam, bounded body readers, `Retry-After` parsing, and positive-evidence transport dispatch classification) and `noko-retry` (idempotent-only saturating exponential backoff with jitter and cancellation), governed by `formal/NokoSpec/Foundation/Httpx.lean`, `formal/NokoSpec/Foundation/Retry.lean`, and `formal/NokoSpec/Common/WriteRetry.lean`.
+This umbrella plan specifies `noko-httpx` (ephemeral fail-closed HTTP client seam, body-replay-safe redirect policies, SSRF connect-time IP guard seam, bounded body readers, `Retry-After` parsing, and positive-evidence transport dispatch classification) and `noko-retry` (idempotent-only saturating exponential backoff with jitter and cancellation), governed by `formal/NokoSpec/Foundation/Httpx.lean`, `formal/NokoSpec/Foundation/Retry.lean`, and `formal/NokoSpec/Common/WriteRetry.lean`.
 
-**Global D17 Production Start Gate**: Per `design-docs/specs/decisions.md` (`D17`), **no Rust code or `Cargo.toml` edit in this plan executes during PLAN-WAVE-1**. Implementation begins only after the global cross-domain gate is satisfied and `p0-foundation-workspace.md` lands.
+**Scoped Owner Authorization (`IMPL-00A`)**: All 8 planning and Lean 4 specification waves (858 theorems) are merged on `main`, and the project owner has explicitly authorized executing Phase 0 Part A (`IMPL-00A`) immediately while `GATE-0` and `W8-REC-06` remain open and tracked separately (`design-docs/specs/architecture.md` §§7.1–7.2). Execution is decomposed into two parallel Wave 2 child plans depending on `p0-01-workspace-buildinfo-clock`:
+- `impl-plans/active/p0-05-noko-httpx.md` (`noko-httpx`)
+- `impl-plans/active/p0-06-noko-retry.md` (`noko-retry`)
 
 ### Scope
 
@@ -37,7 +39,7 @@ This plan specifies `noko-httpx` (ephemeral fail-closed HTTP client seam, body-r
 - **Public API**:
   - Enum `HttpxError` (`thiserror::Error`): `BodyTooLarge { limit: u64 }`, `RedirectRefused { reason: RedirectRefusalReason }`, `SsrfBlocked { ip: IpAddr }`, `Cancelled`, `Transport { failure: DispatchFailure, #[source] source: Box<dyn Error + Send + Sync> }`.
   - Struct `RedirectRules`: `hosts: Vec<String>`, `same_host_only: bool`, `keep_credentials_on_same_host: bool`, `resend_body: bool` (default `false`), `sensitive_headers: Vec<HeaderName>`, `max_redirects: usize` (default `10`).
-  - Enum `RedirectPolicy`: `RefuseRedirects` (default), `Follow(RedirectRules)`. Helper constructor `RedirectPolicy::allow_hosts(hosts)` sets `resend_body = false`, `same_host_only = false`, `keep_credentials_on_same_host = false`.
+  - Enum `RedirectPolicy`: `RefuseRedirects` (default), `AllowHosts(Vec<String>)` (requires explicit target-host match—empty `AllowHosts([])` refuses all redirects with zero forwarded requests—with `same_host_only = false`, `keep_credentials_on_same_host = false`, `resend_body = false`, `max_redirects = 10`), `Follow(RedirectRules)` (an empty `hosts` filter imposes no host-list restriction while all other redirect guards still apply). Convenience constructor `RedirectPolicy::allow_hosts(hosts)` constructs `RedirectPolicy::AllowHosts(hosts)`.
   - Trait `IpGuard: Send + Sync` (`fn validate_ip(&self, ip: IpAddr) -> Result<(), HttpxError>`) plus `PublicIpGuard` rejecting loopback, RFC1918, link-local (`169.254.0.0/16`, `fe80::/10`), ULA (`fc00::/7`), CGNAT (`100.64.0.0/10`), multicast, and unspecified addresses at connect time on every hop.
   - Struct `ClientOptions`: `timeout: Option<Duration>`, `header_timeout: Option<Duration>`, `redirect: RedirectPolicy`, `ip_guard: Option<Arc<dyn IpGuard>>`, `use_proxy_from_env: bool` (default `false`).
   - Trait `HttpDoer: Send + Sync` (test injection seam) and `HttpxClient` wrapping an ephemeral `reqwest`/`hyper` client (`rustls`, no cookie store, `no_proxy` unless opted in).
@@ -66,13 +68,14 @@ This plan specifies `noko-httpx` (ephemeral fail-closed HTTP client seam, body-r
 - **Files**: `crates/foundation/noko-retry/Cargo.toml`, `crates/foundation/noko-retry/src/{lib.rs,policy.rs,jitter.rs,loop_exec.rs}`
 - **Lean Contract**: `formal/NokoSpec/Foundation/Retry.lean` (`Policy`, `Jitter`, `Verdict`, `StopReason`, `backoff`, `next`, `run`).
 - **Public API**:
-  - Enum `Jitter`: `None`, `Deterministic { fraction_bps: u32 }` (additive wrike-style `delay + delay * fraction * ((attempt + 1) % 3) / 2`), `Uniform { lo_bps: u32, hi_bps: u32, sample: Arc<dyn Fn() -> f64 + Send + Sync> }` (whole-ms truncation).
-  - Struct `RetryPolicy`: `max_attempts: u32` (clamped `>= 1`), `base_delay: Duration`, `max_delay: Option<Duration>` (`Some(Duration::ZERO)` caps at zero; `None` means uncapped), `max_elapsed: Option<Duration>`, `max_exponent: u32`, `jitter: Jitter`.
+  - Enum `Jitter`: `None`, `Deterministic { fraction_bps: u32 }` (integer ms formula `d + d * fraction_bps * ((attempt + 1) % 3) / 20_000`, re-capped by `cap_delay`), `Uniform { lo_bps: u32, hi_bps: u32, sample: Arc<dyn Fn() -> f64 + Send + Sync> }` (integer ms formula `d * factor_bps / 10_000`, re-capped by `cap_delay`).
+  - Struct `RetryPolicy`: `max_attempts: u32` (clamped `>= 1`), `base_delay: Duration`, `max_delay: Option<Duration>` (`Some(Duration::ZERO)` caps at zero; `None` saturates at `MAX_DURATION_MS = 2^62` ms), `max_elapsed: Option<Duration>`, `max_exponent: u32` (`0` = uncapped exponent), `jitter: Jitter`.
   - Struct `Verdict { pub retryable: bool, pub retry_after: Option<Duration> }`.
   - Enum `StopReason`: `NotStarted`, `NonRetryable`, `RetryDisabled`, `RetryExhausted`, `MethodNotRetryable`, `Canceled`, `Succeeded`.
   - Struct `RetryStats { pub request_attempts: u32, pub retry_attempts: u32, pub backoff_total: Duration, pub stop_reason: StopReason }`.
-  - Pure functions matching `Foundation.Retry`: `Policy::backoff(&self, attempt: u32) -> Duration`, `Policy::next(&self, attempt: u32, idempotent: bool, verdict: &Verdict, elapsed: Duration) -> (Duration, StopReason)`.
-  - Async driver: `execute<T, E, F, Fut>(clock: &dyn Clock, cancel: CancellationToken, policy: &RetryPolicy, idempotent: bool, classify: impl Fn(&E) -> Verdict, op: F) -> (Result<T, E>, RetryStats)`.
+  - Enum `RetryError<E>`: `NotStarted`, `Operation(E)` (makes pre-cancellation zero-attempt outcome type-safe without fabricating `E`).
+  - Pure functions matching `Foundation.Retry`: `Policy::backoff(&self, attempt: u32) -> Duration`, `Policy::next(&self, attempt: u32, idempotent: bool, verdict: &Verdict, elapsed: Duration) -> (Duration, StopReason)` (with strict precedence `!verdict.retryable -> NonRetryable` before `!idempotent -> MethodNotRetryable`, and `Retry-After` capped by `max_delay` only, returning `RetryExhausted` when positive `max_elapsed` is exceeded by `elapsed + retry_after_delay`).
+  - Async driver: `execute<T, E, F, Fut>(clock: &dyn Clock, cancel: CancellationToken, policy: &RetryPolicy, idempotent: bool, classify: impl Fn(&E) -> Verdict, op: F) -> (Result<T, RetryError<E>>, RetryStats)`.
 
 ---
 
@@ -91,12 +94,12 @@ This plan specifies `noko-httpx` (ephemeral fail-closed HTTP client seam, body-r
   - **Late/post-admission cancellation & pooled reuse**: cancellation observed after transport admission with no observer, or dropped response after pooled connection checkout / HTTP/2 `connHandedOver` -> `Outcome::Unknown` and zero write retries under `WriteRetry`.
   - Stage monotonicity property test (`proptest`) over random observer event sequences across multiple attempts.
 - **`noko-retry` tests** (using `noko-clock::FakeClock`):
-  - `idempotent = false` -> executes exactly 1 attempt, `StopReason::MethodNotRetryable`, zero sleeps.
-  - Pre-cancelled `CancellationToken` -> 0 attempts, `StopReason::NotStarted`.
+  - `idempotent = false` with `verdict.retryable = true` -> executes 1 attempt, `StopReason::MethodNotRetryable`, zero sleeps; `idempotent = false` with `verdict.retryable = false` -> executes 1 attempt, `StopReason::NonRetryable`, zero sleeps (`NonRetryable` precedes `MethodNotRetryable`).
+  - Pre-cancelled `CancellationToken` -> 0 attempts, `Err(RetryError::NotStarted)`, `StopReason::NotStarted`.
   - `max_delay = Some(Duration::ZERO)` -> every computed backoff is `0`.
-  - Huge `attempt` / `base_delay` -> saturates cleanly at `max_delay` / `Duration::MAX`, never panics or wraps.
-  - `Retry-After` exceeding `max_elapsed - elapsed` -> stops immediately with `StopReason::RetryExhausted`.
-  - Cancellation during backoff sleep -> stops cleanly with `StopReason::Canceled`.
+  - Huge `attempt` / `base_delay` with `max_delay = None` -> saturates cleanly at `MAX_DURATION_MS = 2^62` ms (or `max_delay` when `Some`), never panics or wraps.
+  - `Retry-After` capped by `max_delay` only; when `max_elapsed > 0` and `elapsed + capped_retry_after > max_elapsed` (e.g., `elapsed = 90 ms`, `max_elapsed = 100 ms`, `retry_after = 20 ms`) -> stops immediately with `StopReason::RetryExhausted` (never clamps to remaining elapsed budget).
+  - Cancellation during backoff sleep -> stops cleanly with `StopReason::Canceled` and leaves `backoff_total` unchanged.
 
 ---
 

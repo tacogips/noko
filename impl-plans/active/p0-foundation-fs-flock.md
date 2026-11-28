@@ -1,18 +1,20 @@
 # P0 Foundation: noko-fsafe and noko-flock Implementation Plan
 
 **Plan ID**: `p0-foundation-fs-flock`
-**Status**: Planning (Gated by Global D17 Prerequisite)
-**Design Reference**: `design-docs/specs/architecture.md#31-layer-0-foundation-crates`, `#52-security-invariants`; `design-docs/specs/design-lean-verification.md#41-foundationfsafelean`, `#44-foundationflocklean`
+**Status**: Ready (Owner-Authorized for `IMPL-00A` Phase 0 Part A; split into executable child plans `p0-03-noko-fsafe` and `p0-04-noko-flock`)
+**Design Reference**: `design-docs/specs/architecture.md#31-layer-0-foundation-crates`, `#52-security-invariants`, `#71-binding-global-d17--d21-production-start-gate`; `design-docs/specs/design-lean-verification.md#41-foundationfsafelean`, `#44-foundationflocklean`
 **Created**: 2026-11-28
 **Last Updated**: 2026-11-28
 
 ---
 
-## 1. Intent, Context, and Global D17 Gate
+## 1. Intent, Context, and Owner Authorization (`IMPL-00A`)
 
-This plan specifies the Rust implementation of `noko-fsafe` (symlink- and TOCTOU-safe fd-pinned filesystem primitives) and `noko-flock` (POSIX advisory `flock(2)` locks with explicit process-scoped re-entrant ownership proofs), governed by `formal/NokoSpec/Foundation/Fsafe.lean` and `formal/NokoSpec/Foundation/Flock.lean`.
+This umbrella plan specifies the Rust implementation of `noko-fsafe` (symlink- and TOCTOU-safe fd-pinned filesystem primitives) and `noko-flock` (POSIX advisory `flock(2)` locks with explicit process-scoped re-entrant ownership proofs), governed by `formal/NokoSpec/Foundation/Fsafe.lean` and `formal/NokoSpec/Foundation/Flock.lean`.
 
-**Global D17 Production Start Gate**: Per `design-docs/specs/decisions.md` (`D17`), **no Rust code or `Cargo.toml` edit in this plan executes during PLAN-WAVE-1**. Implementation begins only after the global cross-domain planning and Lean 4 specification gate is satisfied and `p0-foundation-workspace.md` lands.
+**Scoped Owner Authorization (`IMPL-00A`)**: All 8 planning and Lean 4 specification waves (858 theorems) are merged on `main`, and the project owner has explicitly authorized executing Phase 0 Part A (`IMPL-00A`) immediately while `GATE-0` and `W8-REC-06` remain open and tracked separately (`design-docs/specs/architecture.md` §§7.1–7.2). Execution is decomposed into two parallel Wave 2 child plans depending on `p0-01-workspace-buildinfo-clock`:
+- `impl-plans/active/p0-03-noko-fsafe.md` (`noko-fsafe`)
+- `impl-plans/active/p0-04-noko-flock.md` (`noko-flock`)
 
 ### Scope
 
