@@ -1,0 +1,31 @@
+[package]
+name = "noko-retention"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+noko-clock = { path = "../../foundation/noko-clock" }
+noko-flock = { path = "../../foundation/noko-flock" }
+noko-fsafe = { path = "../../foundation/noko-fsafe" }
+noko-procrun = { path = "../../foundation/noko-procrun" }
+noko-sqlitex = { path = "../../foundation/noko-sqlitex" }
+noko-session = { path = "../noko-session" }
+chrono = { workspace = true, features = ["serde"] }
+rusqlite = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+noko-store-sqlite = { path = "../noko-store-sqlite" }
+noko-workflow = { path = "../noko-workflow" }
+proptest = { workspace = true }
+tempfile = { workspace = true }

@@ -235,3 +235,19 @@ fn darwin_acl_reply<const N: usize>(fd: impl AsFd) -> Result<DarwinAclReply<N>, 
     }
     Ok(reply)
 }
+
+pub(crate) fn sync_fd(fd: impl AsFd, mode: crate::SyncMode, path: &str) -> Result<(), FsafeError> {
+    #[cfg(target_vendor = "apple")]
+    if mode == crate::SyncMode::FullBarrier {
+        match retry(|| fs::fcntl_fullfsync(&fd)) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if e == rustix::io::Errno::NOTSUP
+                    || e == rustix::io::Errno::INVAL
+                    || e == rustix::io::Errno::OPNOTSUPP => {}
+            Err(e) => return Err(error("full sync", path, e)),
+        }
+    }
+    let _ = mode;
+    retry(|| fs::fsync(&fd)).map_err(|e| error("sync", path, e))
+}

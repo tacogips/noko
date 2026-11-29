@@ -107,3 +107,13 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (IMPL-05 Step 4 Plan Revision — IMPL-05-PLAN-02)
 **Tasks Completed**: Wired `lock.rs` (`TargetLock`) explicitly to `noko_fsafe::Root::open_lock_file` + `LockFile::from_file(file.try_clone()?)` + in-place truncate/seek/write/`sync_all()` on the locked inode (explicitly forbidding `write_atomic` on `target.lock`).
+
+### Session: 2026-11-29 (IMPL-05 Step 6 Partial Implementation)
+**Tasks Completed**: Added pure recovery decisions, generation-chain validation, and an exclusive in-place target lock with focused tests.
+**Tasks In Progress**: Pinned filesystem, persistent journals and stores, coordinator, authenticated cleanup, and the 21-boundary crash matrix remain unimplemented. Completion criteria remain unchecked.
+**Notes**: Scoped final verification is recorded in the Step 6 evidence directory; this implementation is not ready for acceptance.
+
+### Session: 2026-11-29 (IMPL-05 Step 6 Continuation 1)
+**Tasks Completed**: Added partial pinned roots, topology and detached records, marker cleanup, and generation journal seams with focused tests.
+**Tasks In Progress**: PrivateDir, detached cleanup, remaining stores, coordinator and crash recovery remain incomplete. Journal publication fails closed while private staging cannot be sealed to the exact required modes.
+**Blockers**: The public `noko-fsafe` API has no descriptor-based operation to set exact 0444/0555 permissions on private 0700 staging. An authorized foundation API seam is needed; `crates/foundation/noko-fsafe/` is outside this plan's write paths. Completion criteria remain unchecked.

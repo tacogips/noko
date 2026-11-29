@@ -3,6 +3,8 @@
 mod acl;
 mod error;
 mod hooks;
+#[cfg(unix)]
+mod ops;
 mod path;
 #[cfg(unix)]
 mod private;
@@ -21,11 +23,13 @@ pub use root::Root;
 #[cfg(unix)]
 pub use tree::Container;
 
-pub use error::{FileInfo, FileKind, FsafeError, Identity, OwnerCheck, TreeEntry};
+pub use error::{
+    FileInfo, FileKind, FsafeError, Identity, OwnerCheck, StatInfo, SyncMode, TreeEntry,
+};
 pub use hooks::{FaultHooks, FaultPoint, NoopHooks};
 pub use path::{
-    check_owner_policy, clean_lexical, has_parent_component, split_leaf, split_rel, trim_root,
-    valid_component, valid_rel,
+    check_owner_policy, clean_lexical, current_euid, has_parent_component, realpath_longest_prefix,
+    split_leaf, split_rel, standardize_path, trim_root, valid_component, valid_rel,
 };
 
 #[cfg(not(unix))]

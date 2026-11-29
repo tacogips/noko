@@ -1,7 +1,7 @@
 # IMPL-05 Wave 2: Work Runtime Crate (`crates/core/noko-work`)
 
 **Plan ID**: `p5-03-noko-work`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrellas**: `impl-plans/active/p5-work-runtime.md`
 **Depends On**: `p5-01-workspace-scaffolds-archtest`
 **Design Reference**: `design-docs/specs/design-work-pkg-registry.md` (§§1.2–1.3, 2.1–2.5, 7.1, 9.1 `D21-W6-01`..`D21-W6-04`, 10.1 `IMPL-05-DR-03`, `IMPL-05-DR-04`); `formal/NokoSpec/Runtime/WorkRuntime.lean`
@@ -123,3 +123,25 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (IMPL-05 Step 4 Plan Creation)
 **Tasks Completed**: Authored Wave 2 `noko-work` implementation plan.
 **Notes**: Parallelizable with `p5-02-noko-fsafe-ops`.
+
+### Session: 2026-11-29 (IMPL-05 Step 6 Partial Implementation)
+**Tasks Completed**: Added partial typed models, workspace interface, guard and completion evaluators, strict read-only store admission, Phase 4A attempt upgrade helper, offline answer validator, and focused validator/completion tests.
+**Remaining**: Complete T1–T5, including the 13-table workstore, transactional lifecycle and cancellation protocols, handover integration, dispatch, redaction, and required regression coverage. Reconcile completion policy semantics and validate the answer validator against the full contract. Completion criteria remain unchecked. Scoped verification results are recorded in the plan-local evidence directory.
+
+**Further progress**: Added task, attempt and policy records, revised completion evaluation, partial 13-table initialization and cancellation helpers, and schema migration regression tests. The reservation, launch, lease, reconciliation, decision, adoption and handover transactions, cancellation settlement, guard integration and other T1–T5 modules remain incomplete. Schema interoperability and validator conformance require additional coverage.
+**Verification**: Scoped fmt and clippy passed; combined nextest passed 72 tests and architecture nextest passed 28 tests. Complete logs are in `tmp/impl-05-p5-work-dirtxn-retention-pkg-registry/p5-03-noko-work/verify-final2-*.log`. Passing these subset tests does not satisfy the unchecked completion criteria.
+
+### Session: 2026-11-29 (Step 6 Continuation 1)
+**Progress**: Added partial launch and lease fencing, read-only cancellation, decision and placement helpers, deliverable and evidence projection helpers, handover redaction, packet preparation and digest helpers, with focused regression tests. Corrected a redaction marker boundary failure.
+**Remaining**: Complete reservation, recovery, reconciliation, orphan fencing, decision, adoption and handover transactions, cancellation settlement, complete packet/coordinator/dispatch/guard integration, reconcile shared finding models and verify the complete design and formal regressions. Completion criteria remain unchecked.
+**Verification**: Scoped fmt and clippy passed; combined nextest passed 85 tests and architecture nextest passed 28 tests. Logs: `tmp/impl-05-p5-work-dirtxn-retention-pkg-registry/p5-03-noko-work/continuation2-*.log`. Earlier redaction failure is in `continuation1-nextest.log` and was resolved on the current source.
+
+### Session: 2026-11-29 (Step 6 Continuation 2)
+**Progress**: Added partial orphan fencing, digest-verified handover reads and answer persistence, injected handover and guard coordinators, strict read-only dispatch preview, and focused tests. Fixed missing-root read-only behavior.
+**Remaining**: Implement the full 14-step reservation, recovery, reconciliation, adoption, handover sealing and takeover; integrate cancellation settlement and concrete coordinator adapters; reconcile packet and evidence wire models and verify full WorkRuntime and live gen-13 behavior. Completion criteria remain unchecked.
+**Verification**: Scoped fmt and clippy passed; combined nextest passed 95 tests and architecture nextest passed 28 tests. Logs are `tmp/impl-05-p5-work-dirtxn-retention-pkg-registry/p5-03-noko-work/continuation5-*.log`. Passing subset tests does not establish plan completion.
+
+### Session: 2026-11-29 (Step 6 Redispatch Audit)
+**Progress**: Reviewed the assigned lifecycle contract and current implementation; no Rust source was changed. Reservation, reconciliation, adoption, transactional decisions, handover sealing and takeover remain absent, as does dispatch reservation and live gen-13 lifecycle coverage.
+**Recovery question**: The design specifies Reserved-only admission and cancellation fencing, while `WorkRuntime.lean` models successful recovery as an unchanged state. Production recovery effects, session settlement and token handling are not specified in these artifacts. The completion criteria remain unchecked.
+**Verification**: Scoped fmt and clippy passed; combined nextest passed 95 tests and architecture nextest passed 28 tests. Complete logs are `tmp/impl-05-p5-work-dirtxn-retention-pkg-registry/p5-03-noko-work/redispatch6-*.log`. These tests do not cover the missing lifecycle operations.

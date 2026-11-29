@@ -113,3 +113,136 @@ fn loaded_metadata_follows_normal_edges_and_excludes_dev_edges() {
     assert!(specialist.contains("libsqlite3-sys"));
     assert!(graph.normal_closures["noko-surface"].is_empty());
 }
+
+#[test]
+fn phase_five_rejects_forbidden_normal_closures() {
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "noko-retention",
+            &["noko-work", "noko-dirtxn", "noko-registry", "noko-pkg"],
+        ),
+        (
+            "noko-dirtxn",
+            &[
+                "noko-work",
+                "noko-retention",
+                "noko-registry",
+                "noko-pkg",
+                "noko-memory",
+                "noko-sqlitex",
+                "rusqlite",
+                "libsqlite3-sys",
+                "noko-store-sqlite",
+            ],
+        ),
+        (
+            "noko-registry",
+            &[
+                "noko-work",
+                "noko-retention",
+                "noko-pkg",
+                "noko-memory",
+                "noko-sqlitex",
+                "rusqlite",
+                "libsqlite3-sys",
+                "noko-store-sqlite",
+            ],
+        ),
+        (
+            "noko-work",
+            &["noko-dirtxn", "noko-registry", "noko-pkg", "noko-retention"],
+        ),
+        ("noko-pkg", &["noko-work", "noko-retention"]),
+    ];
+    for (owner, dependencies) in cases {
+        for dep in *dependencies {
+            let found = violations(&graph(owner, &[], &["middle", dep]));
+            assert_eq!(found.len(), 1, "{owner} -> {dep}: {found:?}");
+            assert!(found[0].contains(dep));
+        }
+        assert!(violations(&graph(owner, dependencies, &[])).is_empty());
+        assert_eq!(violations(&graph(owner, &[], &["noko-plugin"])).len(), 1);
+    }
+    assert!(violations(&graph("noko-pkg", &[], &["noko-registry", "noko-dirtxn"])).is_empty());
+    assert!(violations(&graph("noko-registry", &[], &["noko-dirtxn"])).is_empty());
+}
+
+#[test]
+fn phase_five_rejects_plugins_by_workspace_path() {
+    for owner in [
+        "noko-work",
+        "noko-dirtxn",
+        "noko-retention",
+        "noko-registry",
+        "noko-pkg",
+    ] {
+        let mut plugin = package("custom-plugin", &[]);
+        plugin.path = "crates/plugins/custom/plugin".into();
+        let graph = WorkspaceGraph::with_normal_closures(
+            vec![package(owner, &[]), plugin],
+            BTreeMap::from([(owner.into(), BTreeSet::from(["custom-plugin".into()]))]),
+        );
+        assert_eq!(violations(&graph).len(), 1, "{owner}");
+    }
+}
+
+#[test]
+fn phase_four_rejects_all_phase_five_crates() {
+    for owner in [
+        "noko-workflow",
+        "noko-memory",
+        "noko-session",
+        "noko-store-sqlite",
+        "noko-loop",
+        "noko-runner",
+        "noko-distributed",
+        "noko-specialist",
+        "noko-observe",
+        "noko-surface",
+    ] {
+        for dep in ["noko-work", "noko-dirtxn", "noko-registry", "noko-pkg"] {
+            let found = violations(&graph(owner, &[], &[dep]));
+            assert_eq!(found.len(), 1, "{owner} -> {dep}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn phase_five_synthetic_fallback_follows_transitive_edges() {
+    let graph = WorkspaceGraph::new(vec![
+        package("noko-retention", &["middle"]),
+        package("middle", &["noko-dirtxn"]),
+    ]);
+    let found = violations(&graph);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].contains("noko-dirtxn"));
+}
+
+#[test]
+fn live_phase_five_normal_closures_respect_topology() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap();
+    let graph = WorkspaceGraph::load(root).unwrap();
+    for owner in ["noko-dirtxn", "noko-registry"] {
+        for dep in [
+            "rusqlite",
+            "libsqlite3-sys",
+            "noko-sqlitex",
+            "noko-memory",
+            "noko-store-sqlite",
+        ] {
+            assert!(
+                !graph.normal_closures[owner].contains(dep),
+                "{owner} -> {dep}"
+            );
+        }
+    }
+    for dep in ["noko-work", "noko-dirtxn", "noko-registry", "noko-pkg"] {
+        assert!(
+            !graph.normal_closures["noko-retention"].contains(dep),
+            "noko-retention -> {dep}"
+        );
+    }
+}

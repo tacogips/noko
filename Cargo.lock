@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1034,6 +1040,7 @@ dependencies = [
  "icu_provider",
  "smallvec",
  "utf16_iter",
+ "utf8_iter",
  "write16",
  "zerovec",
 ]
@@ -1212,6 +1219,15 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
+]
 
 [[package]]
 name = "mio"
@@ -1460,6 +1476,26 @@ dependencies = [
  "noko-workspace-hack",
  "proptest",
  "thiserror",
+]
+
+[[package]]
+name = "noko-dirtxn"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "noko-clock",
+ "noko-flock",
+ "noko-fsafe",
+ "noko-procrun",
+ "noko-workflow",
+ "proptest",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -2677,6 +2713,40 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "noko-pkg"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "form_urlencoded",
+ "http",
+ "icu_normalizer",
+ "miniz_oxide",
+ "noko-clock",
+ "noko-dirtxn",
+ "noko-flock",
+ "noko-fsafe",
+ "noko-httpx",
+ "noko-procrun",
+ "noko-redact",
+ "noko-registry",
+ "noko-workflow",
+ "proptest",
+ "regex",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "url",
+ "uuid",
+ "wiremock",
 ]
 
 [[package]]
@@ -9850,6 +9920,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "noko-registry"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "noko-clock",
+ "noko-cron",
+ "noko-dirtxn",
+ "noko-flock",
+ "noko-fsafe",
+ "noko-redact",
+ "noko-routine",
+ "noko-workflow",
+ "proptest",
+ "regex",
+ "ring",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "uuid",
+]
+
+[[package]]
 name = "noko-release-units"
 version = "0.1.0"
 dependencies = [
@@ -9924,6 +10019,29 @@ dependencies = [
  "tokio",
  "tokio-util",
  "wiremock",
+]
+
+[[package]]
+name = "noko-retention"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "noko-clock",
+ "noko-flock",
+ "noko-fsafe",
+ "noko-procrun",
+ "noko-session",
+ "noko-sqlitex",
+ "noko-store-sqlite",
+ "noko-workflow",
+ "proptest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -10292,6 +10410,30 @@ dependencies = [
  "tokio",
  "tokio-util",
  "wiremock",
+]
+
+[[package]]
+name = "noko-work"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "noko-clock",
+ "noko-fsafe",
+ "noko-redact",
+ "noko-session",
+ "noko-sqlitex",
+ "noko-store-sqlite",
+ "noko-workflow",
+ "proptest",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 # IMPL-05 Wave 2: Backward-Compatible Additive noko-fsafe FsafeOps Surface (Zero New Unsafe)
 
 **Plan ID**: `p5-02-noko-fsafe-ops`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrellas**: `impl-plans/active/p5-dirtxn-retention.md`, `impl-plans/active/p5-pkg-registry.md`
 **Depends On**: `p5-01-workspace-scaffolds-archtest`
 **Design Reference**: `design-docs/specs/design-work-pkg-registry.md` (§§3.1, 4.3, 6.3, 10 `W6-REC-02`, 10.1 `IMPL-05-DR-05`); `design-docs/specs/architecture.md` (§§3.1, 7.1)
@@ -108,10 +108,10 @@ Run in foreground from repo root (all must exit `0`):
 - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest --locked --offline`
 
 ### Completion Criteria
-- [ ] `StatInfo`, `SyncMode`, all `Root` `FsafeOps` methods (including `open_lock_file`), and path/euid helpers implemented in safe Rust with zero new `unsafe` allowances and `sys_other.rs` parity
-- [ ] Existing `FileInfo` struct unchanged; `noko-google-auth` and all `noko-fsafe` tests pass
-- [ ] Every modified/created `.rs` file `< 1000` lines
-- [ ] All verification commands exit `0` and Progress Log updated
+- [x] `StatInfo`, `SyncMode`, all `Root` `FsafeOps` methods (including `open_lock_file`), and path/euid helpers implemented in safe Rust with zero new `unsafe` allowances and `sys_other.rs` parity
+- [x] Existing `FileInfo` struct unchanged; `noko-google-auth` and all `noko-fsafe` tests pass
+- [x] Every modified/created `.rs` file `< 1000` lines
+- [x] All verification commands exit `0` and Progress Log updated
 
 ---
 
@@ -123,3 +123,8 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (IMPL-05 Step 4 Plan Revision — IMPL-05-PLAN-02)
 **Tasks Completed**: Added safe `Root::open_lock_file` contract, `sys_other.rs` stub, `fsafe_ops.rs` test case, and untracked-file-aware zero-new-unsafe verification command.
+
+### Session: 2026-11-29 (IMPL-05 Step 6 Implementation)
+**Tasks Completed**: Implemented additive safe filesystem operations, non-Unix parity, path helpers, and integration coverage. Existing `FileInfo` remains unchanged.
+**Verification**: Both unsafe scans, scoped formatting and clippy passed; scoped nextest passed 141 tests and architecture nextest passed 28 tests. Changed Rust files are below 1000 lines. Final logs are under `tmp/impl-05-p5-work-dirtxn-retention-pkg-registry/p5-02-noko-fsafe-ops/final2-*`.
+**Notes**: Formal review and serial integration remain downstream.

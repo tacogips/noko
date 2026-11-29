@@ -1,7 +1,7 @@
 # IMPL-05 Wave 3: Phase 4 Independent Retention & Garbage Collection (`crates/core/noko-retention`)
 
 **Plan ID**: `p5-04-noko-retention`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrellas**: `impl-plans/active/p5-dirtxn-retention.md` (T4)
 **Depends On**: `p5-01-workspace-scaffolds-archtest`, `p5-02-noko-fsafe-ops`
 **Design Reference**: `design-docs/specs/design-work-pkg-registry.md` (§§1.2–1.3, 4.1–4.4, 7.3, 9.1 `D21-W6-08`, 10.1 `IMPL-05-DR-04`, `IMPL-05-DR-05`, `IMPL-05-DR-06`); `formal/NokoSpec/Runtime/RetentionPolicy.lean`
@@ -110,3 +110,15 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (IMPL-05 Step 4 Plan Revision — IMPL-05-PLAN-02)
 **Tasks Completed**: Wired `exec_lock.rs` explicitly to `noko_fsafe::Root::open_lock_file` + `LockFile::from_file(file.try_clone()?)` + `stat_at` `(dev, ino)` verification.
+
+### Session: 2026-11-29 (IMPL-05 Step 6 Partial Implementation)
+**Progress**: Added initial configuration, lock, trigger, family planning, log retention and descendant-age modules with focused tests.
+**Remaining**: Implement the transactional family executor, verified pending-cleanup lock bypass, full garbage collector, and complete live-schema, crash-restart and other required regressions. Completion criteria remain unchecked pending implementation and verification.
+
+### Session: 2026-11-29 (IMPL-05 Step 6 Continuation 1)
+**Progress**: Added verified pending cleanup locking and recovery, a transactional family admission seam, collector scope and handover/ref cleanup paths, and expanded live and legacy trigger tests.
+**Remaining**: Complete executor orchestration, dry-run and message-only behavior, pinned secondary cleanup, lock sweeping and compaction; verify collector concurrency safety and complete the required fault and GC regressions. Completion criteria remain unchecked.
+
+### Session: 2026-11-29 (IMPL-05 Step 6 Continuation 2)
+**Progress**: Added results-retention orchestration, read-only dry run, bounded lock sweep and compaction, symlinked-ancestor rejection, and corrupt-database and local Git tests.
+**Remaining**: Implement message-only retention, concrete pinned secondary cleanup and live store adapters; resolve collector and lock-sweep concurrency safety and complete the fault and recovery matrix. Completion criteria remain unchecked.

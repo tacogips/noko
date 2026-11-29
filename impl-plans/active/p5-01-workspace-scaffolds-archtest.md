@@ -1,7 +1,7 @@
 # IMPL-05 Wave 1: Workspace Wiring, 5 Phase 5 Crate Scaffolds, Lockfile, and noko-archtest CoreIsolation
 
 **Plan ID**: `p5-01-workspace-scaffolds-archtest`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrellas**: `impl-plans/active/p5-work-runtime.md`, `impl-plans/active/p5-dirtxn-retention.md`, `impl-plans/active/p5-pkg-registry.md`
 **Depends On**: None
 **Design Reference**: `design-docs/specs/architecture.md` (§§3.5, 7.1, 7.2); `design-docs/specs/dependencies.md` (`IMPL-05-DR-03`); `design-docs/specs/design-work-pkg-registry.md` (§§1.1–1.2, 10.1 `IMPL-05-DR-01`, `IMPL-05-DR-02`, `IMPL-05-DR-03`, `IMPL-05-DR-06`); `design-docs/specs/decisions.md` (`D12`, `D14`, `D15`, `D19`, `D20`, `D21`, `D22`)
@@ -119,10 +119,10 @@ Run in foreground from repo root (all must exit `0`):
 - `CARGO_TERM_QUIET=true cargo tree --locked --offline -p noko-retention -e normal` -> confirms zero `noko-work`, `noko-dirtxn`, `noko-registry`, `noko-pkg`.
 
 ### Completion Criteria
-- [ ] Root `Cargo.toml` Option A `default-members`, `[workspace.dependencies]`, and offline `Cargo.lock` updated cleanly preserving dev/release profiles
-- [ ] All 5 package manifests and compiling `#![forbid(unsafe_code)]` stubs created under `crates/core/`
-- [ ] `noko-archtest` Phase 4/5 `CoreIsolation` rules and tests implemented and passing with 0 violations
-- [ ] All verification commands exit `0` and Progress Log updated
+- [x] Root `Cargo.toml` Option A `default-members`, `[workspace.dependencies]`, and offline `Cargo.lock` updated cleanly preserving dev/release profiles
+- [x] All 5 package manifests and compiling `#![forbid(unsafe_code)]` stubs created under `crates/core/`
+- [x] `noko-archtest` Phase 4/5 `CoreIsolation` rules and tests implemented and passing with 0 violations
+- [x] All verification commands exit `0` and Progress Log updated
 
 ---
 
@@ -134,3 +134,8 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (IMPL-05 Step 4 Plan Revision — IMPL-05-PLAN-01)
 **Tasks Completed**: Added `bytes = { workspace = true }` to `crates/core/noko-pkg/Cargo.toml` `[dependencies]` (§3.2 item 5) so Wave 5 `p5-07-noko-pkg` can construct `http::Request<bytes::Bytes>` for `noko_httpx::HttpDoer::execute` without modifying manifests.
+
+### Session: 2026-11-29 (IMPL-05 Step 6 Implementation)
+**Tasks Completed**: Added the five workspace scaffolds, offline lockfile, and Phase 4/5 normal-closure isolation rules and tests.
+**Verification**: Offline all-target check, scoped metadata, format, clippy, nextest (28 passed), and three dependency-tree checks passed. Complete logs are in `tmp/impl-05-p5-work-dirtxn-retention-pkg-registry/p5-01-workspace-scaffolds-archtest/`.
+**Notes**: Formal review and downstream implementation remain pending.

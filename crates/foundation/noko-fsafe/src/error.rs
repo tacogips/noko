@@ -75,3 +75,17 @@ pub struct TreeEntry {
     pub path: String,
     pub info: FileInfo,
 }
+
+/// Metadata including nanosecond modification time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatInfo {
+    pub info: FileInfo,
+    pub mtime_ns: i128,
+}
+/// Requested filesystem durability.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SyncMode {
+    #[default]
+    StandardFsync,
+    FullBarrier,
+}
