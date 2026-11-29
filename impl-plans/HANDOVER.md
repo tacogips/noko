@@ -39,16 +39,14 @@ Both paused waves have **zero uncommitted changes**, **zero files `>= 1,000` lin
 
 ### 2.2 `IMPL-04B` — Runner (+ D18 Stall Watchdog), Distributed, Specialist, Observe, Surface
 - **Worktree**: `/Users/taco/gits/tacogips/noko-impl-04b`
-- **Branch / HEAD**: `impl/p4b-runner-watchdog-distributed-specialist` @ `50d5066`
+- **Branch / HEAD**: `impl/p4b-runner-watchdog-distributed-specialist` @ `9fc83db`
 - **Session Store**: `/Users/taco/.riela/sessions-noko-impl-04b`
-- **Verified**: `cargo fmt -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass.
-- **Completed (3 / 5 crates + Phase 4B session/SQLite contracts)**: `noko-distributed` (6,035 LOC), `noko-observe` (570 LOC), `noko-surface` (986 LOC), plus `noko-session`/`noko-store-sqlite`/`noko-archtest` upgrades (72 files, +10,031 lines).
-- **Known WIP Issue (1 test)**: `noko-store-sqlite::nested_phase4b::strict_read_only_reads_live_wal_without_mutating_root` fails on macOS because `open_strict_read_only` stages into `/tmp/noko-schema-*` (symlink to `/private/tmp`) while passing `SqliteOptions { nofollow: true }`. Fix by canonicalizing the staged temp root (or using `tempfile::TempDir` with canonicalized path) before calling `Database::open`.
+- **Verified**: Full-workspace `cargo fmt -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo nextest run --workspace --locked` (**899 / 899 passed in 5.92s**) **all pass**.
+- **Completed (3 / 5 crates + Phase 4B session/SQLite contracts)**: `noko-distributed` (6,035 LOC), `noko-observe` (570 LOC), `noko-surface` (986 LOC), plus `noko-session`/`noko-store-sqlite`/`noko-archtest` upgrades (including macOS `/tmp` canonicalization fix in `staged.rs`).
 - **Remaining**:
-  1. Fix the 1 macOS `/tmp` canonicalization test in `noko-store-sqlite/src/schema/mod.rs`
-  2. `crates/core/noko-runner` (`p4-runner-core.md`, `p4-node-stall-recovery.md` D18 Stall Watchdog, `p4-runner-nested-fanout.md`; SQLite-free library deps)
-  3. `crates/core/noko-specialist` (`p4-specialist-surface-observe.md`)
-- **Resume Action**: Launch a focused `IMPL-04B-CONT` `riela` run in `/Users/taco/gits/tacogips/noko-impl-04b` scoped to the `open_strict_read_only` macOS fix + `noko-runner` + `noko-specialist`. Merge into `main`, then immediately delete `noko-impl-04b/target` and remove the worktree.
+  1. `crates/core/noko-runner` (`p4-runner-core.md`, `p4-node-stall-recovery.md` D18 Stall Watchdog, `p4-runner-nested-fanout.md`; SQLite-free library deps)
+  2. `crates/core/noko-specialist` (`p4-specialist-surface-observe.md`)
+- **Resume Action**: Launch a focused `IMPL-04B-CONT` `riela` run in `/Users/taco/gits/tacogips/noko-impl-04b` scoped strictly to `noko-runner` and `noko-specialist`. Merge into `main`, then immediately delete `noko-impl-04b/target` and remove the worktree.
 
 ---
 
