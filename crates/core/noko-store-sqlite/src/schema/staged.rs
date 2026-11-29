@@ -36,7 +36,10 @@ impl StagedCopy {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let dir = PathBuf::from("/tmp").join(format!("noko-schema-{name}"));
+        let tmp_root = PathBuf::from("/tmp")
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from("/tmp"));
+        let dir = tmp_root.join(format!("noko-schema-{name}"));
         fs::mkdir(&dir, Mode::from_raw_mode(0o700)).map_err(backend)?;
         let copy = Self {
             main: dir.join(ENTRIES[0]),
