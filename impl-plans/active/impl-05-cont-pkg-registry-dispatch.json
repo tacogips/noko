@@ -54,6 +54,10 @@
       {
         "decision": "IMPL-05-CONT-DES-02",
         "rationale": "The publication record provides an independent expected digest for a plugin-only tree."
+      },
+      {
+        "decision": "Amendment 2026-11-29 round 1: Pin sha256-chunks-v1 to the Riela workflow history writer.",
+        "rationale": "p5-06-noko-registry can resume using the Gear table and chunk boundaries from WorkflowSnapshotChunks.swift at 1ef4e014f076884356fb6bab608ac72bef31b64c. The history_chunks_reference regression checks the six persisted chunks, reconstruction and corrupt-chunk preservation."
       }
     ],
     "sourcePaths": [
@@ -106,14 +110,16 @@
         "Registry owns PackageManifestView and the deterministic workflow/plugin catalog. The package manager materializes the registry view while its installed read holds Shared.",
         "Audit all deliverables and regression requirements of impl-plans/active/p5-06-noko-registry.md against production entry points, named tests and applicable Lean definitions. Record a positive executed nextest count for noko-registry and the complete log path and final exit status of every verification command.",
         "Use independent post-modification verification and defensive source review of benign local fixtures. Remediate findings and repeat affected verification before accepting this wave.",
-        "Closed at plan review. All five definition mutations require a nonblank reason and an atomic version check. Five named public tests verify that stale and blank-reason rejections preserve the document, version ID and ordered history."
+        "Closed at plan review. All five definition mutations require a nonblank reason and an atomic version check. Five named public tests verify that stale and blank-reason rejections preserve the document, version ID and ordered history.",
+        "Round 1: verify sha256-chunks-v1 against the pinned Riela Gear table and public schema-2 write/read golden fixture in the registry plan amendment. Record the positive executed count and complete log for history_chunks_reference."
       ],
       "verification": [
         "CARGO_TERM_QUIET=true cargo fmt -p noko-registry -- --check",
         "CARGO_TERM_QUIET=true cargo clippy -p noko-registry --all-targets --locked --offline -- -D warnings",
         "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-registry --locked --offline",
         "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest --locked --offline",
-        "cargo nextest run -p noko-registry --locked --offline -E 'test(/^definition_edit_/)'"
+        "cargo nextest run -p noko-registry --locked --offline -E 'test(/^definition_edit_/)'",
+        "cargo nextest run -p noko-registry --locked --offline -E 'test(=history_chunks_reference)'"
       ],
       "wave": 1
     },

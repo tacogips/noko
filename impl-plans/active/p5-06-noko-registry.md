@@ -146,3 +146,32 @@ Update only this plan's progress after each session with completed and pending t
 ### Session: 2026-11-29 (IMPL-05-CONT checkpoint planning)
 
 Checkpoint wave 1 is planned. Implementation, public-entry tests and independent review are pending.
+
+### Session: 2026-11-29 (IMPL-05-CONT registry implementation)
+
+Implemented an initial registry-owned package view and deterministic workflow/plugin catalog seam, with two public catalog tests. T3–T5 remain incomplete; definition edit regressions and the other required modules are pending. Independent initial verification: clippy exited 0, registry nextest passed 2 tests, architecture nextest passed 28 tests, fmt exited 1 on test import ordering, and the definition filter exited 4 with zero tests. Logs: `tmp/impl-05-cont-pkg-registry/p5-06-noko-registry/verify-{fmt,clippy,registry,archtest,definition}.log`. These results precede any subsequent edits and are not completion evidence.
+
+Added conditional definition edit primitives and five named regressions, reglock, activation and a standalone mutable ID validator. Independent final-source checks all exited 0: fmt and clippy; registry nextest 12 passed; architecture nextest 28 passed; definition filter 5 passed. Complete logs: `tmp/impl-05-cont-pkg-registry/p5-06-noko-registry/verify5-{fmt,clippy,registry,archtest,definition}.log`. The previous activation fixture failures were resolved by canonicalizing temporary roots while retaining a symlink rejection test. Most T3–T5 modules and required integration regressions remain pending. The history chunk format specifies a Splitmix64 gear table without an initial seed or reference table; an authoritative value is needed before producing a compatible persisted writer. Formal review and integration remain pending.
+
+## Amendment 2026-11-29 (blocked-wave-scope-or-contract, round 1)
+
+**Decision and ownership.** Resume T3’s `sha256-chunks-v1` compatibility work under design §6.2. The authority for the table and split is `WorkflowSnapshotChunks.gear` and `WorkflowSnapshotChunks.split` in `Sources/RielaWorkflowRegistry/WorkflowSnapshotChunks.swift` at Riela commit `1ef4e014f076884356fb6bab608ac72bef31b64c`. This amendment assigns the splitter to `crates/core/noko-registry/src/wfhistory/chunks.rs` and its public regression to `crates/core/noko-registry/tests/history_chunks.rs`, both already owned by p5-06.
+
+**Table and split.** Derive each of the 256 entries independently from its unsigned byte index `i`. All arithmetic wraps modulo 2^64 and right shifts are logical. Start each entry at `x = i + 0x9e3779b97f4a7c15`. Replace `x` with `(x ^ (x >> 30)) * 0xbf58476d1ce4e5b9`, then with `(x ^ (x >> 27)) * 0x94d049bb133111eb`. The entry is `x ^ (x >> 31)`. There is no evolving seed across entries. Entries 0, 1 and 255 are `e220a8397b1dcdaf`, `910a2dec89025cc1` and `338c507146283fb4`. SHA-256 over the 256 unsigned 64-bit words, serialized big-endian in index order, is `ca301dd7f08f4ec4fd71001e0de91ea3c29abd83ac647af537172f0a7485b0e5`.
+
+Begin each chunk with a zero rolling value. Append the byte and compute `rolling = (rolling << 1) + gear[byte]` modulo 2^64. Cut after that byte when the chunk has at least 2048 bytes and either its rolling value has low 13 bits zero or its length is 16384. Reset length and rolling value after every cut. At EOF emit only a nonempty remainder. Empty input and a cut on the final byte add no trailing chunk.
+
+**Independent acceptance fixture.** In `history_chunks_reference`, use a benign history-owned file containing 16384 zero bytes followed by the concatenated 32-byte raw SHA-256 digests of counters 0 through 1023 inclusive, each counter encoded as four unsigned big-endian bytes. The input is 49152 bytes with SHA-256 `4421ecf9d278ad70b739a7df9cdc9b35d78fe93ed3530250bd4ec90fc11116ab`. The reference produced ordered lengths 16384, 9827, 2461, 10204, 3276 and 7000. Their respective SHA-256 identities are:
+
+| Length | SHA-256 |
+|---:|---|
+| 16384 | `4fe7b59af6de3b665b67788cc2f99892ab827efae3a467342b3bb4e3bc8e5bfe` |
+| 9827 | `fa7d85ebc0b0e00a5adf63399225858b494521c2b2c89d1fcbf23809a2853382` |
+| 2461 | `dbfb898f27efa6aa1116ce19bfdf66556a8ec1ec016501d5462578f3894b2708` |
+| 10204 | `b28417a81714f761a2d7302db200279d002829f8a2918132663c6f63cfb19207` |
+| 3276 | `3ba6416428b8a5eac48177060754090e79e530bd79498ed6994dec930b5c012e` |
+| 7000 | `6b1cf9abf8fd75ab1d9269db5cdc61097509ad81a3087c1702a5896c95e1b364` |
+
+Use the public schema-2 snapshot writer. Inspect the persisted chunk list for this file and compare format, byte count, all six ordered SHA-256 identities and the sizes of the referenced immutable chunks against the fixture. Use the normal verified reader to reconstruct the exact input and check the whole-object digest. Retain the existing corruption behavior: an existing corrupt chunk causes an integrity failure and its bytes remain untouched.
+
+Run `cargo nextest run -p noko-registry --locked --offline -E 'test(=history_chunks_reference)'` with the §5 environment. Record exit zero, one executed passing test and its complete task-local log. Carry its result into the existing independent review and full registry suite.
