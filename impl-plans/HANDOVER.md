@@ -1,13 +1,13 @@
 # noko CLI + D20 Official Plugins — Session Handover
 
-**Updated**: 2026-11-29 17:38 (JST)  
+**Updated**: 2026-11-29 20:13 (JST)  
 **Repository**: `/Users/taco/gits/tacogips/noko`  
-**`main` HEAD**: `2c9f8c4` (full workspace: `1,540 / 1,540` nextest tests passing across `361` binaries; Option A active: narrowed `default-members` + `cargo-hakari` `noko-workspace-hack`, `noko-archtest` `23/23`, default `nextest` `950/950`; `0` Rust files `>= 1,000` lines)  
+**`main` HEAD**: `5b31e6e` (ALL completed work merged on `main`, **0 leftover worktrees**; `noko-archtest` `28/28`, default core `nextest` `1,030/1,030`, `cargo fmt -- --check` and `cargo clippy --all-targets --locked -- -D warnings` passing; Option A active: narrowed `default-members` + `cargo-hakari` `noko-workspace-hack`; `0` Rust files `>= 1,000` lines)  
 **Milestone Boundary**: Complete `noko` CLI + D20 Official Plugins (Phases 0–7) + end-to-end CLI review & iterative improvement loop. **STOP before Phase 8 GPUI Desktop Dashboard (`noko-app`).**
 
 ---
 
-## 1. Completed & Merged on `main` (8 / 11 Implementation Waves)
+## 1. Completed & Merged on `main` (All Worktrees Cleaned)
 
 | Wave | Scope | Commit | Status |
 |---|---|---|---|
@@ -22,24 +22,17 @@
 | `IMPL-04B` | Phase 4B Core (`noko-runner` + D18 Stall Watchdog + nested/fanout, `noko-distributed`, `noko-specialist`, `noko-observe`, `noko-surface`) | `6e21f5f` | Merged & cleaned |
 | D22 | Workflow Node Container Selection & Registered Environment Default Container (`decisions.md`, `p6-sandbox-publicweb.md`, `p7-cli-noko-root.md`) | `e10aeb7` | Recorded on `main` |
 | Option A | Narrowed `default-members` to core/CLI + `cargo-hakari` (`crates/foundation/noko-workspace-hack` + `.config/hakari.toml` with `noko-surface` & SQLite isolation excludes) | `2c9f8c4` | Landed on `main` |
+| `IMPL-05` Part 1 | `noko-work` (5,198 LOC), `noko-dirtxn` (1,252 LOC), `noko-retention` (3,171 LOC), `noko-fsafe` ops + `noko-pkg`/`noko-registry` scaffolds + `cargo-hakari` refresh (`1,030/1,030` core tests, `28/28` `noko-archtest`) | `5b31e6e` | Merged & cleaned |
 
 ---
 
-## 2. Checkpointed Wave Ready for Continuation (`IMPL-05`)
+## 2. Next Wave to Launch (`IMPL-05-CONT`)
 
-- **Worktree**: `/Users/taco/gits/tacogips/noko-impl-05`
-- **Branch / HEAD**: `impl/p5-work-dirtxn-retention-pkg-registry` @ `4527713`
-- **Session Store**: `/Users/taco/.riela/sessions-noko-impl-05`
-- **Verified**: `cargo fmt -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo nextest run --locked` (**`1,030 / 1,030` passed in `10.825s`**) **all pass**; `0` files `>= 1,000` lines; Privacy Gate passed.
-- **Completed (3 / 5 crates + `noko-fsafe` ops)**:
-  - `crates/core/noko-work`: 49 files, 5,198 LOC
-  - `crates/core/noko-dirtxn`: 15 files, 1,252 LOC (including `0o755` pre-seal journal directory fix)
-  - `crates/core/noko-retention`: 24 files, 3,171 LOC
-  - `crates/foundation/noko-fsafe`: `ops.rs` + `tests/fsafe_ops.rs`
-- **Remaining (2 / 5 crates — already planned in `noko-impl-05/impl-plans/active/p5-06*.md` / `p5-pkg-registry.md`)**:
-  1. `crates/core/noko-pkg` (2 LOC scaffold)
-  2. `crates/core/noko-registry` (2 LOC scaffold)
-- **Resume Action**: Launch a focused `IMPL-05-CONT` `riela` run in `/Users/taco/gits/tacogips/noko-impl-05` scoped strictly to `noko-pkg` and `noko-registry`. Once complete, verify, merge into `main`, run `cargo hakari generate && cargo hakari manage-deps --yes` (preserving `noko-surface` exclusion), and immediately delete `noko-impl-05/target` and remove the worktree.
+Create a fresh worktree off `main` (e.g., `/Users/taco/gits/tacogips/noko-impl-05b`, branch `impl/p5b-pkg-registry`) and implement ONLY the remaining 2 Phase 5 crates (already scaffolded & wired into `Cargo.toml` and `noko-workspace-hack` on `main`):
+1. `crates/core/noko-pkg` (`impl-plans/active/p5-pkg-registry.md` / `p5-06*.md`)
+2. `crates/core/noko-registry` (`impl-plans/active/p5-pkg-registry.md` / `p5-07*.md`)
+
+Verify, merge into `main`, refresh `cargo hakari generate && cargo hakari manage-deps --yes` (preserving `noko-surface` zero-dep exclusion), and immediately delete `<wt>/target` and remove `<wt>`.
 
 ---
 
