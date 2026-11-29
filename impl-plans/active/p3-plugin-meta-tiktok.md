@@ -1,11 +1,11 @@
 # Meta Marketing and TikTok Business Official Plugins Implementation Plan
 
-**Status**: Planning (Gated by Global D17 Prerequisite)
-**Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` §1, §2.3–2.4, §7.2(1), §8 W4-D21-04..05, §9.2; `design-docs/specs/decisions.md` D1–D21
+**Status**: Ready (Owner-Authorized `IMPL-03B` — Delegated to Executable Child Plans `p3b-01`, `p3b-02a`, `p3b-05`, `p3b-06`)
+**Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` §1, §1.4 (`IMPL-03B-DR-01..DR-05`), §2.3–2.4, §7.2(1), §8 W4-D21-04..05, §9.2; `design-docs/specs/architecture.md` §3.8, §7.1; `design-docs/specs/dependencies.md`; `design-docs/specs/decisions.md` D1–D21
 **Created**: 2026-11-28
-**Last Updated**: 2026-11-28
+**Last Updated**: 2026-11-29
 
-**Global prerequisite**: No Rust or Cargo changes until the global D17/D21 cross-domain planning and Lean gate is accepted, including Lean 4.36.0 warning-as-error, zero proof placeholders and custom axioms, and required foundation/workspace dependencies.
+**`IMPL-03B` Owner Authorization & Reconciliation (`IMPL-03B-DR-01..DR-05`)**: Scoped owner authorization in `architecture.md` §7.1 supersedes the prior global D17/D21 pre-implementation gate. Offline `--locked` crate selection (`IMPL-03B-DR-01`) uses only cached workspace crates (`ring`, `subtle`, `zeroize`, `tokio::net::UnixStream::peer_cred` for safe `LOCAL_PEERCRED`/`SO_PEERCRED` under `unsafe_code = "forbid"`, `noko-cliargs`, `noko-tool-kit`, `noko-fsafe`, `noko-flock`, `noko-httpx`). Both `noko-plugin.toml` manifests declare `platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]` (`IMPL-03B-DR-03`), and `noko-release-units` enforces catalog-wide broker exclusion across all official manifests in both `validate_workspace_catalog` and `validate_present_workspace_catalog` (`IMPL-03B-DR-02`). `noko-formal-harness` remains deferred (`IMPL-03B-DR-05`). Execution is partitioned into `impl-plans/active/p3b-01-release-units-validation.md`, `impl-plans/active/p3b-02a-scaffold-social-messaging.md`, `impl-plans/active/p3b-05-plugin-meta-marketing.md`, and `impl-plans/active/p3b-06-plugin-tiktok-business.md`.
 
 ## Design Document Reference
 
@@ -106,7 +106,7 @@ External workspace edges only to Layer 0 foundation and Layer 1 SDK; approved sa
 | tiktok read | `noko-tiktok-business-reader` | `noko/tiktok-business-read`, `riela/tiktok-business-gateway-read` | `[]` |
 | tiktok write | `noko-tiktok-business-writer` | `noko/tiktok-business-write`, `riela/tiktok-business-gateway-write` | `[]` |
 
-Manifests specify id/name/version/min_noko_version/description, `platforms = ["macos", "linux"]`, tier-pinned actions and no broker registration. Workflow arguments never select another executable.
+Manifests specify id/name/version/min_noko_version/description, `platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]` (`IMPL-03B-DR-03`), tier-pinned actions, and catalog-wide broker exclusion enforced by both `noko-release-units::validate_workspace_catalog` and `validate_present_workspace_catalog` (`IMPL-03B-DR-02`). Workflow arguments never select another executable.
 
 ## Module Status
 
@@ -123,28 +123,28 @@ Manifests specify id/name/version/min_noko_version/description, `platforms = ["m
 
 | Feature | Depends On | Status |
 |---|---|---|
-| All tasks | D17/D21 gate, foundation, SDK and workspace | BLOCKED |
-| Meta tiers | Meta core/catalog; writer also broker/journal | BLOCKED |
-| TikTok tiers | TikTok core | BLOCKED |
+| All tasks | Owner-authorized `IMPL-03B` (`p3b-01`, `p3b-02a`, `p3b-02b`) | Ready |
+| Meta tiers | `p3b-05-plugin-meta-marketing` (Meta core/catalog; writer also broker/journal) | Ready |
+| TikTok tiers | `p3b-06-plugin-tiktok-business` (TikTok core) | Ready |
 
 ## Tasks and Completion Criteria
 
-1. **Meta core/catalog**: group 1 and catalog projection tests; pending.
-2. **Meta reader/deleter** (depends 1): group 2 and isolation tests; pending.
-3. **Meta broker/journal**: group 3, permissions, fault and CAS tests; pending.
-4. **Meta writer** (depends 1,3): group 4, manifest and policy/reconciliation tests; pending.
-5. **TikTok core**: group 5 and transport/retry/redaction tests; pending.
-6. **TikTok tiers** (depends 5): group 6 and manifest; pending.
-7. **Integration** (depends 2,4,6): architecture, offline regression, formal differential and platform gates below; pending.
+1. **Meta core/catalog**: group 1 and catalog projection tests (`p3b-05-plugin-meta-marketing`); pending.
+2. **Meta reader/deleter** (depends 1): group 2 and isolation tests (`p3b-05-plugin-meta-marketing`); pending.
+3. **Meta broker/journal**: group 3, permissions, fault and CAS tests (`p3b-05-plugin-meta-marketing`); pending.
+4. **Meta writer** (depends 1,3): group 4, manifest and policy/reconciliation tests (`p3b-05-plugin-meta-marketing`); pending.
+5. **TikTok core**: group 5 and transport/retry/redaction tests (`p3b-06-plugin-tiktok-business`); pending.
+6. **TikTok tiers** (depends 5): group 6 and manifest (`p3b-06-plugin-tiktok-business`); pending.
+7. **Integration** (depends 2,4,6): architecture, offline regression, crate-local Lean-invariant tests, and platform gates below; pending.
 
 - [ ] All groups and tier-pinned manifests implemented with design parity.
 - [ ] D21 and matrix cases pass; no live calls by default.
-- [ ] Transitive architecture and formal differential checks pass on both supported platforms.
+- [ ] Transitive architecture and crate-local Lean-invariant checks pass on both supported platforms.
 - [ ] Locked build, clippy and offline nextest pass.
 
 ## Verification Matrix and Lean Traceability
 
-`formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean`: `social_plugin_d20_loose_coupling_with_intraplugin` and `meta_four_tier_isolation` map to closure tests; `meta_denied_term_never_below_denied`, `meta_spend_only_verified_zero_liability`, `meta_succeeded_is_terminal`, `meta_unknown_only_exits_via_verified_reconcile`, `meta_f2_direct_apply_always_denied`, `tiktok_timeout_never_retries_write`, and `confirm_gates_fail_closed` map to policy, journal, retry and confirmation differential tests.
+`formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean`: `social_plugin_d20_loose_coupling_with_intraplugin` and `meta_four_tier_isolation` map to closure tests; `meta_denied_term_never_below_denied`, `meta_spend_only_verified_zero_liability`, `meta_succeeded_is_terminal`, `meta_unknown_only_exits_via_verified_reconcile`, `meta_f2_direct_apply_always_denied`, `tiktok_timeout_never_retries_write`, and `confirm_gates_fail_closed` map to crate-local offline unit and `proptest` suites (`noko-formal-harness` remains deferred outside `IMPL-03B` per `IMPL-03B-DR-05`).
 
 | Input | Expected outcome |
 |---|---|
@@ -159,11 +159,10 @@ Manifests specify id/name/version/min_noko_version/description, `platforms = ["m
 | ad group status update | `allow_partial_success = false` |
 
 ```sh
-CARGO_TERM_QUIET=true cargo build --workspace --locked
+CARGO_TERM_QUIET=true cargo fmt -- --check
 CARGO_TERM_QUIET=true cargo clippy --workspace --all-targets -- -D warnings
-CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --workspace
-CARGO_TERM_QUIET=true cargo test -p noko-archtest
-CARGO_TERM_QUIET=true NOKO_FORMAL_ORACLE=1 cargo test -p noko-formal-harness
+CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --workspace --locked
+CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest -p noko-release-units --locked
 ```
 
 ## Progress Log

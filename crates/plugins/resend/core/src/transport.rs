@@ -1,0 +1,100 @@
+//! Fail-closed redirect policy for Resend operations.
+use http::{Method, header::REFERER};
+use noko_httpx::{RedirectPolicy, RedirectRules};
+
+/// Mutations never redirect; authenticated reads use origin-aware stripping.
+#[must_use]
+pub fn redirect_policy(method: &Method) -> RedirectPolicy {
+    if *method != Method::GET {
+        return RedirectPolicy::RefuseRedirects;
+    }
+    RedirectPolicy::Follow(RedirectRules {
+        keep_credentials_on_same_host: true,
+        sensitive_headers: vec![REFERER],
+        max_redirects: 10,
+        ..RedirectRules::default()
+    })
+}
+
+use bytes::Bytes;
+use http::{Request, StatusCode};
+use noko_httpx::{ClientOptions, HttpDoer, HttpxClient, HttpxError};
+use tokio_util::sync::CancellationToken;
+
+/// Errors intentionally omit provider response and transport details, which may
+/// contain credentials.
+#[derive(Debug, thiserror::Error)]
+pub enum ExecuteError {
+    #[error("invalid Resend request")]
+    InvalidRequest,
+    #[error("Resend transport failed")]
+    Transport,
+    #[error("Resend mutation redirect refused")]
+    RedirectRefused,
+    #[error("Resend response exceeded its size limit or could not be read")]
+    ResponseBody,
+}
+
+pub struct Response {
+    pub status: StatusCode,
+    pub body: Vec<u8>,
+}
+
+/// Dispatch using the foundation HTTP/1 client, which opens a fresh connection
+/// per request. Non-retryable mutations are dispatched exactly once.
+pub async fn execute(
+    request: Request<Bytes>,
+    cancel: &CancellationToken,
+    max_body: u64,
+) -> Result<Response, ExecuteError> {
+    // Check the raw authority before URL normalization can remove empty userinfo.
+    let uri = request.uri().to_string();
+    if uri
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
+        .is_some_and(|authority| authority.contains('@'))
+    {
+        return Err(ExecuteError::InvalidRequest);
+    }
+    let (parts, body) = request.into_parts();
+    let retry =
+        crate::retry::allows_retry(&parts.method, parts.headers.contains_key("idempotency-key"));
+    let attempts = if retry { crate::retry::MAX_ATTEMPTS } else { 1 };
+    let client = HttpxClient::new(ClientOptions {
+        redirect: redirect_policy(&parts.method),
+        ..ClientOptions::default()
+    });
+    for attempt in 0..attempts {
+        let mut builder = Request::builder()
+            .method(parts.method.clone())
+            .uri(parts.uri.clone())
+            .version(parts.version);
+        if let Some(headers) = builder.headers_mut() {
+            *headers = parts.headers.clone();
+        }
+        let request = builder
+            .body(body.clone())
+            .map_err(|_| ExecuteError::InvalidRequest)?;
+        let response = match client.execute(request, cancel).await {
+            Ok(response) => response,
+            Err(HttpxError::RedirectRefused { .. }) => return Err(ExecuteError::RedirectRefused),
+            Err(_) if attempt + 1 < attempts && !cancel.is_cancelled() => continue,
+            Err(_) => return Err(ExecuteError::Transport),
+        };
+        let status = response.status();
+        if parts.method != Method::GET && status.is_redirection() {
+            return Err(ExecuteError::RedirectRefused);
+        }
+        if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+            && attempt + 1 < attempts
+            && !cancel.is_cancelled()
+        {
+            continue;
+        }
+        let body = noko_httpx::read_body(response, max_body)
+            .await
+            .map_err(|_| ExecuteError::ResponseBody)?;
+        return Ok(Response { status, body });
+    }
+    Err(ExecuteError::Transport)
+}

@@ -1,11 +1,11 @@
 # Web and Webhooky Implementation Plan
 
-**Status**: Ready
-**Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` sections 1, 4.1-4.2, 7.2(2)-(3), 8 (W4-D21-08/09), 9.2
+**Status**: Ready (Owner-Authorized `IMPL-03B` — Delegated to Executable Child Plans `p3b-01`, `p3b-02b`, `p3b-09`, `p3b-10`)
+**Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` sections 1, 1.4 (`IMPL-03B-DR-01..DR-05`), 4.1-4.2, 7.2(2)-(3), 8 (W4-D21-08/09), 9.2; `design-docs/specs/architecture.md` §3.8, §7.1; `design-docs/specs/dependencies.md`
 **Created**: 2026-11-28
-**Last Updated**: 2026-11-28
+**Last Updated**: 2026-11-29
 
-**Global prerequisite (D17/D21):** Do not begin Phase 3 Rust implementation until the global D17/D21 planning and formal gate has passed: Lean 4.36.0, `-DwarningAsError=true`, no sorry, admit, or custom axioms, and all defect dispositions accepted.
+**`IMPL-03B` Owner Authorization & Reconciliation (`IMPL-03B-DR-01..DR-05`):** Scoped owner authorization in `architecture.md` §7.1 supersedes the prior global D17/D21 pre-implementation gate. Offline `--locked` crate selection (`IMPL-03B-DR-01`) implements Webhooky RFC 6455 WebSocket directly over `tokio` + `tokio-rustls` + `ring` + `base64` (`tokio-tungstenite` deferred) and Web DTD-rejecting RSS/Atom and HTML/CSS extraction in safe pure Rust (`quick-xml`/`feed-rs`/`scraper` deferred), with `ring`+`subtle`+`zeroize` secrets/HMAC and `noko-cliargs` CLI parsing. Both `noko-plugin.toml` manifests declare `platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]` (`IMPL-03B-DR-03`). `noko-formal-harness` remains deferred (`IMPL-03B-DR-05`). Execution is partitioned into `impl-plans/active/p3b-01-release-units-validation.md`, `impl-plans/active/p3b-02b-scaffold-web-storage-apple.md`, `impl-plans/active/p3b-09-plugin-web.md`, and `impl-plans/active/p3b-10-plugin-webhooky.md`.
 
 ## Design Document Reference
 
@@ -43,7 +43,7 @@ Collector accepts version `"1"` or omitted, only `options`, `context`, `action` 
 
 ### 4. Webhooky core and stream
 
-Paths: `crates/plugins/webhooky/{core,stream,cli}`, `bins/noko-webhooky`. Native `tokio-tungstenite` and rustls, no Go, Swift or C shim. Config has base URL, secret key and secret, 30s timeout, extra headers and `noko-webhooky/<version>` user agent. Stream defaults to 500ms initial and 30s max backoff, supports reconnect, query credentials and max records. Connect `/_ws/{fetchUuid}`, cap frames at 8 MiB, use `Authorization: Bearer <key>:<secret>` by default without allowing extra headers to override it; optional query credentials are scrubbed. Preserve payload as `serde_json::RawValue`, process ready callback, ignore unknown frames, and shut down cleanly on cancellation. Close 1008 is terminal exit 4 even with reconnect; 1000/1001 return cleanly without reconnect or reconnect with bounded `min(initial * 2^min(attempt - 1, 20), max)` backoff. CLI supports stream, verify, dedupe-key, version and help; stream emits JSONL `{t,fetched,payload}`; exit 0 clean, 2 usage/config, 4 authentication/revocation, 5 transport.
+Paths: `crates/plugins/webhooky/{core,stream,cli}`, `bins/noko-webhooky`. Pure safe Rust RFC 6455 WebSocket over `tokio` + `tokio-rustls` + `ring` + `base64` (`tokio-tungstenite` deferred per `IMPL-03B-DR-01`), no Go, Swift or C shim. Config has base URL, secret key and secret, 30s timeout, extra headers and `noko-webhooky/<version>` user agent. Stream defaults to 500ms initial and 30s max backoff, supports reconnect, query credentials and max records. Connect `/_ws/{fetchUuid}`, cap frames at 8 MiB, use `Authorization: Bearer <key>:<secret>` by default without allowing extra headers to override it; optional query credentials are scrubbed. Preserve payload as `serde_json::RawValue`, process ready callback, ignore unknown frames, and shut down cleanly on cancellation. Close 1008 is terminal exit 4 even with reconnect; 1000/1001 return cleanly without reconnect or reconnect with bounded `min(initial * 2^min(attempt - 1, 20), max)` backoff. CLI supports stream, verify, dedupe-key, version and help; stream emits JSONL `{t,fetched,payload}`; exit 0 clean, 2 usage/config, 4 authentication/revocation, 5 transport.
 
 ### 5. Webhooky inbound verification
 
@@ -60,7 +60,7 @@ Workflow verification requires shared durable atomic cross-process check and ins
 
 ### 6. Manifests and execution boundaries
 
-Web manifest `crates/plugins/web/noko-plugin.toml` pins `noko-web` actions: collect -> `["noko/web-collect", "riela/web-collect"]`, fetch -> `["noko/web-fetch"]`, rest -> `["noko/web-rest"]`, strategy -> `["noko/web-strategy"]`; all `host_scopes = []`. Webhooky manifest pins `noko-webhooky` stream -> `["noko/webhooky-stream"]`, verify -> `["noko/webhooky-verify"]`, empty host scopes. Include id, name, version, minimum version, description and macOS/Linux platforms. Explicit one-shot event emission alone may request `events:emit:*`.
+Web manifest `crates/plugins/web/noko-plugin.toml` pins `noko-web` actions: collect -> `["noko/web-collect", "riela/web-collect"]`, fetch -> `["noko/web-fetch"]`, rest -> `["noko/web-rest"]`, strategy -> `["noko/web-strategy"]`; all `host_scopes = []`. Webhooky manifest pins `noko-webhooky` stream -> `["noko/webhooky-stream"]`, verify -> `["noko/webhooky-verify"]`, empty host scopes. Include id, name, version, minimum version, description, and `platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]` (`IMPL-03B-DR-03`). Explicit one-shot event emission alone may request `events:emit:*`.
 
 External workspace dependencies are Layer 0/1 only; permitted same-plugin edges form an acyclic DAG. No sibling plugin or Layer 2/4/5/6 dependency; hosts have no compile-time plugin edge. `noko-events` supervises stream as a subprocess via `noko-procrun`, stops on exit 4, restarts on runtime generation changes, filters fetched records unless configured, and handles relay dedupe, read-only receipts and dispatch. This relay deduplication is distinct from inbound authenticated verification. Binaries snapshot immutable `EnvMap`; libraries do not read process environment. Inject fail-closed defaults; secrets use protected types and complete-text redaction before truncation. All crates inherit `unsafe_code = "forbid"`; `noko-archtest` checks closure and D12/D14 names and descriptions.
 
@@ -93,7 +93,7 @@ External workspace dependencies are Layer 0/1 only; permitted same-plugin edges 
 
 ## Test Matrix and Formal Traceability
 
-Map `formal/NokoSpec/Plugins/SocialWebApple/WebPublicIpGuard.lean` theorems for IPv4/IPv6 blocking, mapped IPv4, all-address soundness, redirect revalidation, guarded workflow backend and subresources, sensitive header stripping and keyed redirect refusal to the cases below. Map `formal/NokoSpec/Plugins/SocialWebApple/WebhookySecurity.lean` framing injectivity, MAC check order, unchanged failure state, retention, atomic replay, saturation, fetched filtering, terminal close and bounded backoff to the cases below. Run the formal harness with `NOKO_FORMAL_ORACLE=1`.
+Map `formal/NokoSpec/Plugins/SocialWebApple/WebPublicIpGuard.lean` theorems for IPv4/IPv6 blocking, mapped IPv4, all-address soundness, redirect revalidation, guarded workflow backend and subresources, sensitive header stripping and keyed redirect refusal to the cases below. Map `formal/NokoSpec/Plugins/SocialWebApple/WebhookySecurity.lean` framing injectivity, MAC check order, unchanged failure state, retention, atomic replay, saturation, fetched filtering, terminal close and bounded backoff to the cases below. Verify all Lean theorems directly via crate-local offline unit and `proptest` suites (`noko-formal-harness` remains deferred outside `IMPL-03B` per `IMPL-03B-DR-05`).
 
 | Input | Expected outcome |
 |---|---|
@@ -114,17 +114,16 @@ Map `formal/NokoSpec/Plugins/SocialWebApple/WebPublicIpGuard.lean` theorems for 
 ## Completion Criteria
 
 - [ ] Complete design sections 4.1-4.2, W4-D21-08/09, manifests and test matrix.
-- [ ] Guard, framing, replay persistence, D20 isolation and formal differential tests pass.
+- [ ] Guard, framing, replay persistence, D20 isolation and crate-local Lean-invariant tests pass.
 - [ ] macOS and Linux build, clippy and offline nextest pass; live tests remain opt-in.
 
 ## Verification Commands
 
 ```sh
-CARGO_TERM_QUIET=true cargo build --workspace --locked
+CARGO_TERM_QUIET=true cargo fmt -- --check
 CARGO_TERM_QUIET=true cargo clippy --workspace --all-targets -- -D warnings
-CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --workspace
-CARGO_TERM_QUIET=true cargo test -p noko-archtest
-CARGO_TERM_QUIET=true NOKO_FORMAL_ORACLE=1 cargo test -p noko-formal-harness
+CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --workspace --locked
+CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest -p noko-release-units --locked
 ```
 
 ## Progress Log

@@ -1,0 +1,18 @@
+id = "tiktok-business"
+name = "tiktok-business"
+version = "0.1.0"
+min_noko_version = "0.1.0"
+description = "tiktok-business integration"
+platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+
+[[actions]]
+name = "read"
+executable = "noko-tiktok-business-reader"
+workflow_ids = ["noko/tiktok-business-read", "riela/tiktok-business-gateway-read"]
+host_scopes = []
+
+[[actions]]
+name = "write"
+executable = "noko-tiktok-business-writer"
+workflow_ids = ["noko/tiktok-business-write", "riela/tiktok-business-gateway-write"]
+host_scopes = []

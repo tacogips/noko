@@ -1,0 +1,18 @@
+id = "resend"
+name = "resend"
+version = "0.1.0"
+min_noko_version = "0.1.0"
+description = "resend integration"
+platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+
+[[actions]]
+name = "read"
+executable = "noko-resend-reader"
+workflow_ids = ["noko/resend-read", "riela/resend-gateway-read"]
+host_scopes = []
+
+[[actions]]
+name = "write"
+executable = "noko-resend-writer"
+workflow_ids = ["noko/resend-write", "riela/resend-gateway-write"]
+host_scopes = []

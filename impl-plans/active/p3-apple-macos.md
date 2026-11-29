@@ -1,11 +1,11 @@
 # Standalone Apple macOS Implementation Plan
 
-**Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` §§1, 6.1–6.2, 7.2(5), 8, 9.2; W4-D21-12.
-**Status**: Planning (Gated by Global D17 Prerequisite)
+**Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` §§1, 1.4 (`IMPL-03B-DR-01..DR-05`), 6.1–6.2, 7.2(5), 8, 9.2; W4-D21-12; `design-docs/specs/architecture.md` §3.8, §7.1; `design-docs/specs/dependencies.md`.
+**Status**: Ready (Owner-Authorized `IMPL-03B` — Delegated to Executable Child Plans `p3b-01`, `p3b-02b`, `p3b-13`)
 **Created**: 2026-11-28
-**Last Updated**: 2026-11-28
+**Last Updated**: 2026-11-29
 
-**Global D17 Production Start Gate**: No Rust implementation or Cargo manifest edits until the global D17/D21 planning and Lean verification gate passes and Foundation dependencies are available. This document is a Phase 3 execution plan.
+**`IMPL-03B` Owner Authorization & Reconciliation (`IMPL-03B-DR-01..DR-05`)**: Scoped owner authorization in `architecture.md` §7.1 supersedes the prior global D17/D21 pre-implementation gate. Per `IMPL-03B-DR-01` and `D16`, all `crates/plugins/apple/*` subcrates inherit workspace `unsafe_code = "forbid"` (macOS capabilities run via `noko-procrun` / `/usr/bin/osascript` / `/usr/bin/getconf` / `NokoAppleNotifier.app` helpers; `objc2` FFI bridges deferred; non-macOS builds compile clean `AppleError::PlatformUnavailable` stubs). Per `IMPL-03B-DR-02`, `crates/plugins/apple/` MUST NOT ship `noko-plugin.toml`, every direct subdirectory is a Cargo package (with `NokoAppleNotifier.app` plist/helper assets inside `crates/plugins/apple/notifier-helper/`), and `noko-release-units::validate_present_workspace_catalog` recognizes `apple` as the sole D16 standalone-only directory. Per `IMPL-03B-DR-05` and §9.2, `noko-formal-harness` remains deferred while locked Linux build + `AppleError::PlatformUnavailable` execution on an authorized Linux runner remains an explicit acceptance gate. Execution is partitioned into `impl-plans/active/p3b-01-release-units-validation.md`, `impl-plans/active/p3b-02b-scaffold-web-storage-apple.md`, and `impl-plans/active/p3b-13-apple-macos.md`.
 
 ## Design Document Reference
 
@@ -23,7 +23,7 @@
    - Hidden audio child commands (`__phone-audio-player`, `__phone-audio-listener`) are dispatched ONLY inside `bins/noko-apple` (full role) — NEVER in `bins/noko-apple-reader` and NEVER in `bins/noko`.
 2. **Cross-platform compilation (`#[cfg(target_os = "macos")]` + Linux stubs)**:
    - All pure-Rust crates (`core`, `config`, `filestore`, `osa`, `writeretry`, `gql`, `schema`, domain models/parsers/mappers, `read`, `write`, `cli`) compile and run unit tests on BOTH macOS and Linux.
-   - macOS framework capabilities (EventKit, UserNotifications, Contacts, Accessibility, AppKit, CoreAudio/AVFAudio) live behind consumer-side traits in `crates/plugins/apple/native`. On `#[cfg(target_os = "macos")]`, per **D16**, implementations invoke either small macOS Swift helper executables (via `noko-procrun`, zero `unsafe` in Rust) or narrow `objc2`/CoreFoundation bridges (under crate-boundary `unsafe_code = "deny"` with item-scoped `#[allow(unsafe_code)]` and `// SAFETY:` comments). On `#[cfg(not(target_os = "macos"))]`, stub implementations return typed `AppleError::PlatformUnavailable` so `cargo build --workspace` and `cargo nextest run` pass cleanly on Linux.
+   - macOS framework capabilities (EventKit, UserNotifications, Contacts, Accessibility, AppKit, CoreAudio/AVFAudio) live behind consumer-side traits in `crates/plugins/apple/native`. On `#[cfg(target_os = "macos")]`, per **D16** and `IMPL-03B-DR-01`, implementations invoke macOS helper executables / `/usr/bin/osascript` / `/usr/bin/getconf` / `NokoAppleNotifier.app` via `noko-procrun` with zero `unsafe` in Rust (all `crates/plugins/apple/*` subcrates inherit workspace `unsafe_code = "forbid"`; `objc2` FFI bridges remain deferred). On `#[cfg(not(target_os = "macos"))]`, stub implementations return typed `AppleError::PlatformUnavailable` so `cargo build --workspace --locked` and `cargo nextest run --workspace --locked` pass cleanly on Linux.
 3. **Compile-time tier isolation**:
    - `bins/noko-apple-reader` (role `Reader`) links `core + config + filestore + osa + gql + schema + domain-reads + read + cli + cli-reader` and FORBIDS `noko-plugin-apple-write`, `phone::audiocmd`, and `cli-full`. Mutations are absent from the reader registry and fail validation with `WRITE_DISABLED_IN_READER`.
    - `bins/noko-apple` (role `Full`) links `read + write + phone::audiocmd + cli-full`.
@@ -122,14 +122,13 @@ Foundation fsafe, sqlitex and procrun, SDK, packaging and Lean oracle must be av
 
 ## Verification Commands
 
-Run on macOS and Linux after the gate:
+Run on macOS and on an authorized Linux (`x86_64-unknown-linux-gnu`) runner per `design-plugins-social-web-apple.md` §9.2 (`noko-formal-harness` remains deferred outside `IMPL-03B` per `IMPL-03B-DR-05`; Lean theorems are verified directly via crate-local offline unit and `proptest` suites, and macOS-only sandboxes record Linux execution as an explicit verification gap):
 
 ```sh
-CARGO_TERM_QUIET=true cargo build --workspace --locked
+CARGO_TERM_QUIET=true cargo fmt -- --check
 CARGO_TERM_QUIET=true cargo clippy --workspace --all-targets -- -D warnings
-CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --workspace
-CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest
-NOKO_FORMAL_ORACLE=1 CARGO_TERM_QUIET=true cargo nextest run -p noko-formal-harness
+CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --workspace --locked
+CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest -p noko-release-units --locked
 ```
 
 ## Progress Log

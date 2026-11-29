@@ -1,0 +1,67 @@
+[package]
+name = "noko-plugin-apple-clock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+noko-buildinfo = { path = "../../../foundation/noko-buildinfo" }
+noko-cliargs = { path = "../../../foundation/noko-cliargs" }
+noko-clock = { path = "../../../foundation/noko-clock" }
+noko-flock = { path = "../../../foundation/noko-flock" }
+noko-fsafe = { path = "../../../foundation/noko-fsafe" }
+noko-httpx = { path = "../../../foundation/noko-httpx" }
+noko-kinko = { path = "../../../foundation/noko-kinko" }
+noko-procrun = { path = "../../../foundation/noko-procrun" }
+noko-redact = { path = "../../../foundation/noko-redact" }
+noko-retry = { path = "../../../foundation/noko-retry" }
+noko-sqlitex = { path = "../../../foundation/noko-sqlitex" }
+noko-tool-kit = { path = "../../../sdk/noko-tool-kit" }
+base64 = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+fancy-regex = { workspace = true }
+form_urlencoded = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+httpdate = { workspace = true }
+libc = { workspace = true }
+rand = { workspace = true }
+rand_core = { workspace = true }
+regex = { workspace = true }
+ring = { workspace = true }
+rusqlite = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio-util = { workspace = true }
+toml = { workspace = true }
+tower = { workspace = true }
+url = { workspace = true }
+webpki-roots = { workspace = true }
+zeroize = { workspace = true }
+hyper = { workspace = true, features = ["client", "server", "http1", "http2"] }
+hyper-util = { workspace = true, features = ["client", "client-legacy", "server", "server-auto", "http1", "http2", "tokio"] }
+rustix = { workspace = true, features = ["fs", "process"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+uuid = { workspace = true, features = ["v4"] }
+noko-plugin-apple-core = { path = "../core" }
+noko-plugin-apple-config = { path = "../config" }
+noko-plugin-apple-osa = { path = "../osa" }
+noko-plugin-apple-writeretry = { path = "../writeretry" }
+
+[dev-dependencies]
+proptest = { workspace = true }
+rcgen = { workspace = true }
+tempfile = { workspace = true }
+wiremock = { workspace = true }

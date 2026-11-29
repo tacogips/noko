@@ -309,3 +309,83 @@ fn incremental_catalog_and_tier_bindings() {
         .is_ok()
     );
 }
+
+#[test]
+fn broker_exclusion_and_standalone_apple() {
+    let m = manifest();
+    let tmp = tempfile::tempdir().unwrap();
+    let bins = tmp.path().join("bins");
+    let plugins = tmp.path().join("plugins");
+    for unit in &m.units {
+        for binary in &unit.binaries {
+            std::fs::create_dir_all(bins.join(binary)).unwrap();
+        }
+        if let Some(dir) = &unit.plugin_dir {
+            let path = plugins.join(dir.strip_prefix("crates/plugins/").unwrap());
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(
+                path.join("noko-plugin.toml"),
+                format!(
+                    "id = {:?}\n[[actions]]\nexecutable = {:?}\nworkflow_ids = [{:?}]\n",
+                    unit.name, unit.binaries[0], unit.name
+                ),
+            )
+            .unwrap();
+        }
+    }
+    // These existing plugins have additional tier-binding requirements.
+    let ocr = "id='ocr'\n[[actions]]\nname='read'\nexecutable='noko-google-document-ocr-reader'\nworkflow_ids=['noko/google-document-ocr-read']\n[[actions]]\nname='write'\nexecutable='noko-google-document-ocr-writer'\nworkflow_ids=['noko/google-document-ocr-write']\n[[actions]]\nname='delete'\nexecutable='noko-google-document-ocr-deleter'\nworkflow_ids=['noko/google-document-ocr-delete']\n";
+    let youtube = "id='youtube'\n[[actions]]\nname='read'\nexecutable='noko-youtube-reader'\nworkflow_ids=['noko/youtube-read','riela/youtube-gateway-read']\n[[actions]]\nname='collect'\nexecutable='noko-youtube-reader'\nworkflow_ids=['noko/youtube-collect','riela/youtube-collect']\n[[actions]]\nname='write'\nexecutable='noko-youtube'\nworkflow_ids=['noko/youtube-write']\n";
+    std::fs::write(plugins.join("google-document-ocr/noko-plugin.toml"), ocr).unwrap();
+    std::fs::write(plugins.join("youtube/noko-plugin.toml"), youtube).unwrap();
+    std::fs::create_dir_all(plugins.join("apple/core")).unwrap();
+    assert!(validate_workspace_catalog(&m, &bins, &plugins).is_ok());
+    assert!(validate_present_workspace_catalog(&m, &bins, &plugins).is_ok());
+
+    let apple_manifest = plugins.join("apple/noko-plugin.toml");
+    std::fs::write(&apple_manifest, "id='apple'\n").unwrap();
+    for result in [
+        validate_workspace_catalog(&m, &bins, &plugins),
+        validate_present_workspace_catalog(&m, &bins, &plugins),
+    ] {
+        assert!(
+            result
+                .unwrap_err()
+                .iter()
+                .any(|error| error.0.contains("Apple workflow binding forbidden"))
+        );
+    }
+    std::fs::remove_file(apple_manifest).unwrap();
+
+    for plugin in ["meta-marketing", "x"] {
+        let path = plugins.join(plugin).join("noko-plugin.toml");
+        let original = std::fs::read_to_string(&path).unwrap();
+        for section in ["actions", "events", "startup"] {
+            std::fs::write(
+                &path,
+                format!("{original}\n[[{section}]]\nexecutable='noko-meta-marketing-trusted-head-broker'\n"),
+            )
+            .unwrap();
+            for result in [
+                validate_workspace_catalog(&m, &bins, &plugins),
+                validate_present_workspace_catalog(&m, &bins, &plugins),
+            ] {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .iter()
+                        .any(|error| error.0.contains("forbidden workflow executable")),
+                    "{plugin} {section}"
+                );
+            }
+        }
+        std::fs::write(path, original).unwrap();
+    }
+    std::fs::create_dir_all(plugins.join("unknown-plugin")).unwrap();
+    assert!(
+        validate_present_workspace_catalog(&m, &bins, &plugins)
+            .unwrap_err()
+            .iter()
+            .any(|error| error.0.contains("unmapped plugin unknown-plugin"))
+    );
+}

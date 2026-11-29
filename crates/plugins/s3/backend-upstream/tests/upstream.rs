@@ -1,0 +1,176 @@
+#![forbid(unsafe_code)]
+use noko_plugin_s3_backend_upstream::UpstreamBackend;
+use noko_plugin_s3_config::UpstreamBackendConfig;
+use noko_plugin_s3_core::{
+    Backend, BucketName, ListRequest, ObjectKey, PutObjectRequest, SecretBytes,
+    UpstreamCredentials, WriteConditions,
+};
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{header_exists, method, path},
+};
+
+fn backend(server: &MockServer, dir: &std::path::Path, limit: usize) -> UpstreamBackend {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    noko_fsafe::ensure_private_dir(dir, &noko_fsafe::PrivateDirOptions::default()).unwrap();
+    UpstreamBackend::new(
+        UpstreamBackendConfig {
+            endpoint: server.uri(),
+            region: "us-east-1".into(),
+            ca_cert_path: None,
+            staging_dir: dir.to_path_buf(),
+        },
+        UpstreamCredentials {
+            access_key_id: "test-key".into(),
+            secret_access_key: SecretBytes::new(b"test-secret".to_vec()),
+        },
+        limit,
+        1024,
+    )
+    .unwrap()
+}
+fn put() -> PutObjectRequest {
+    PutObjectRequest {
+        bucket: BucketName::parse("bucket").unwrap(),
+        key: ObjectKey::parse("object").unwrap(),
+        body: b"data".to_vec(),
+        conditions: WriteConditions::default(),
+    }
+}
+fn list() -> ListRequest {
+    ListRequest {
+        bucket: BucketName::parse("bucket").unwrap(),
+        prefix: String::new(),
+        delimiter: None,
+        continuation_token: None,
+        max_keys: 100,
+    }
+}
+
+#[tokio::test]
+async fn signed_put_cleans_staging_on_success_and_error() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let client = backend(&server, &root, 1024);
+    Mock::given(method("PUT"))
+        .and(path("/bucket/object"))
+        .and(header_exists("authorization"))
+        .respond_with(ResponseTemplate::new(200).insert_header("etag", "\"abc\""))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(client.put_object(put()).await.is_ok());
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    server.reset().await;
+    Mock::given(method("PUT"))
+        .and(header_exists("authorization"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(client.put_object(put()).await.is_err());
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+}
+#[tokio::test]
+async fn redirects_and_unsafe_or_oversized_xml_are_rejected() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let client = backend(&server, &root, 128);
+    for status in [302, 307] {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(status).insert_header("location", "http://127.0.0.1:1/"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(client.list_objects_v2(&list()).await.is_err());
+    }
+    for xml in [
+        "<!DOCTYPE x><ListBucketResult/>",
+        "<!ENTITY x 'y'><ListBucketResult/>",
+        &"x".repeat(129),
+    ] {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(xml))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(client.list_objects_v2(&list()).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn staged_file_is_private_during_upload() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let client = backend(&server, &root, 1024);
+    let observed = Arc::new(AtomicBool::new(false));
+    let flag = observed.clone();
+    let staged = root.clone();
+    Mock::given(method("PUT"))
+        .respond_with(move |_: &wiremock::Request| {
+            let files: Vec<_> = std::fs::read_dir(&staged).unwrap().collect();
+            let mode = files
+                .first()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            flag.store(files.len() == 1 && mode == 0o600, Ordering::SeqCst);
+            ResponseTemplate::new(200)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    client.put_object(put()).await.unwrap();
+    assert!(observed.load(Ordering::SeqCst));
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn ranged_get_preserves_total_size() {
+    use noko_plugin_s3_core::{ByteRange, ReadConditions};
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let client = backend(&server, &root, 1024);
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 1-2/4")
+                .set_body_string("at"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let object = client
+        .get_object(
+            &BucketName::parse("bucket").unwrap(),
+            &ObjectKey::parse("object").unwrap(),
+            Some(ByteRange {
+                start: 1,
+                end_inclusive: 2,
+            }),
+            &ReadConditions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(object.metadata.size, 4);
+    assert_eq!(object.body, b"at");
+}

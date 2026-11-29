@@ -1,11 +1,11 @@
 # X and Instagram Official Plugins Implementation Plan
 
-**Status**: Planning (Gated by Global D17 Prerequisite)
-**Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` §1, §2.1–2.2, §7.2(1), §8 W4-D21-01..03, §9.2; `design-docs/specs/decisions.md` D1–D21
+**Status**: Ready (Owner-Authorized `IMPL-03B` — Delegated to Executable Child Plans `p3b-01`, `p3b-02a`, `p3b-03`, `p3b-04`)
+**Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` §1, §1.4 (`IMPL-03B-DR-01..DR-05`), §2.1–2.2, §7.2(1), §8 W4-D21-01..03, §9.2; `design-docs/specs/architecture.md` §3.8, §7.1; `design-docs/specs/dependencies.md`; `design-docs/specs/decisions.md` D1–D21
 **Created**: 2026-11-28
-**Last Updated**: 2026-11-28
+**Last Updated**: 2026-11-29
 
-**Global prerequisite**: No Rust or Cargo changes until the global D17/D21 cross-domain planning and Lean gate is accepted, including Lean 4.36.0 warning-as-error, zero proof placeholders and custom axioms, and required foundation/workspace dependencies.
+**`IMPL-03B` Owner Authorization & Reconciliation (`IMPL-03B-DR-01..DR-05`)**: Scoped owner authorization in `architecture.md` §7.1 supersedes the prior global D17/D21 pre-implementation gate. Offline `--locked` crate selection (`IMPL-03B-DR-01`) uses only cached workspace crates (`ring`, `subtle`, `zeroize`, `noko-cliargs`, `noko-tool-kit`, `noko-oauth`, `noko-kinko`, `noko-httpx`, `noko-sqlitex`, `noko-fsafe`; `secrecy`/`hmac`/`sha2`/`clap` deferred). Both `noko-plugin.toml` manifests declare `platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]` (`IMPL-03B-DR-03`). `noko-formal-harness` remains deferred outside `IMPL-03B`, with Lean theorems verified directly by crate-local offline and `proptest` suites (`IMPL-03B-DR-05`). Execution is partitioned into `impl-plans/active/p3b-01-release-units-validation.md`, `impl-plans/active/p3b-02a-scaffold-social-messaging.md`, `impl-plans/active/p3b-03-plugin-x.md`, and `impl-plans/active/p3b-04-plugin-instagram.md`.
 
 ## Design Document Reference
 
@@ -95,7 +95,7 @@ External workspace edges only to Layer 0 foundation and Layer 1 SDK; approved sa
 | instagram read | `noko-instagram-reader` | `noko/instagram-read`, `riela/instagram-gateway-read` | `[]` |
 | instagram write | `noko-instagram-writer` | `noko/instagram-write`, `riela/instagram-gateway-write` | `[]` |
 
-Both manifests specify id/name/version/min_noko_version/description, `platforms = ["macos", "linux"]` and tier-pinned actions. Instagram reader forbids write and cli-writer transitively; writer forbids read and cli-reader. Workflow arguments never select another executable.
+Both manifests specify id/name/version/min_noko_version/description, `platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]` (`IMPL-03B-DR-03`), and tier-pinned actions. Instagram reader forbids write and cli-writer transitively; writer forbids read and cli-reader. Workflow arguments never select another executable.
 
 ## Module Status
 
@@ -111,27 +111,27 @@ Both manifests specify id/name/version/min_noko_version/description, `platforms 
 
 | Feature | Depends On | Status |
 |---|---|---|
-| All tasks | D17/D21 gate, foundation, SDK and workspace | BLOCKED |
-| X adapters and tiers | X core/CLI | BLOCKED |
-| Instagram tiers | Instagram core/webhook/CLI | BLOCKED |
+| All tasks | Owner-authorized `IMPL-03B` (`p3b-01`, `p3b-02a`, `p3b-02b`) | Ready |
+| X adapters and tiers | `p3b-03-plugin-x` (X core/CLI) | Ready |
+| Instagram tiers | `p3b-04-plugin-instagram` (Instagram core/webhook/CLI) | Ready |
 
 ## Tasks and Completion Criteria
 
-1. **X core/CLI**: implement group 1, credential and parser tests; pending.
-2. **X reader/adapters** (depends 1): implement group 2 and manifest; prove operation and workflow parity with fixtures; pending.
-3. **X writer** (depends 1): implement group 3 and isolated binary; pending.
-4. **Instagram core/webhook/CLI**: implement group 4 and tests; pending.
-5. **Instagram tiers** (depends 4): implement group 5 and manifest; pending.
-6. **Integration** (depends 2,3,5): complete isolation, offline regression, formal differential and platform gates below; pending.
+1. **X core/CLI**: implement group 1, credential and parser tests (`p3b-03-plugin-x`); pending.
+2. **X reader/adapters** (depends 1): implement group 2 and manifest; prove operation and workflow parity with fixtures (`p3b-03-plugin-x`); pending.
+3. **X writer** (depends 1): implement group 3 and isolated binary (`p3b-03-plugin-x`); pending.
+4. **Instagram core/webhook/CLI**: implement group 4 and tests (`p3b-04-plugin-instagram`); pending.
+5. **Instagram tiers** (depends 4): implement group 5 and manifest (`p3b-04-plugin-instagram`); pending.
+6. **Integration** (depends 2,3,5): complete isolation, offline regression, crate-local Lean-invariant tests, and platform gates below; pending.
 
 - [ ] All groups and their tier-pinned manifests implemented with design parity.
 - [ ] D21 cases and test matrix pass; no live calls by default.
-- [ ] Transitive architecture and formal differential checks pass on both supported platforms.
+- [ ] Transitive architecture and crate-local Lean-invariant checks pass on both supported platforms.
 - [ ] Locked build, clippy and offline nextest pass.
 
 ## Verification Matrix and Lean Traceability
 
-`formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean`: `social_plugin_d20_loose_coupling_with_intraplugin` maps to transitive archtest for all four binaries; `confirm_gates_fail_closed` maps to Instagram pre-network confirmation tests. Run formal harness differential cases alongside these tests.
+`formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean`: `social_plugin_d20_loose_coupling_with_intraplugin` maps to transitive archtest for all four binaries; `confirm_gates_fail_closed` maps to Instagram pre-network confirmation tests. Verify all Lean theorems directly via crate-local offline unit and `proptest` suites (`noko-formal-harness` remains deferred outside `IMPL-03B` per `IMPL-03B-DR-05`).
 
 | Input | Expected outcome |
 |---|---|
@@ -148,11 +148,10 @@ Both manifests specify id/name/version/min_noko_version/description, `platforms 
 | rupload host mismatch, port, query or userinfo | reject before request |
 
 ```sh
-CARGO_TERM_QUIET=true cargo build --workspace --locked
+CARGO_TERM_QUIET=true cargo fmt -- --check
 CARGO_TERM_QUIET=true cargo clippy --workspace --all-targets -- -D warnings
-CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --workspace
-CARGO_TERM_QUIET=true cargo test -p noko-archtest
-CARGO_TERM_QUIET=true NOKO_FORMAL_ORACLE=1 cargo test -p noko-formal-harness
+CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --workspace --locked
+CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest -p noko-release-units --locked
 ```
 
 ## Progress Log

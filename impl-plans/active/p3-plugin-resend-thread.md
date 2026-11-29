@@ -1,11 +1,11 @@
 # Resend and Thread Implementation Plan
 
-**Status**: Ready
-**Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` sections 1, 3.1-3.2, 7.2(1), 8 (W4-D21-06/07), 9.2
+**Status**: Ready (Owner-Authorized `IMPL-03B` — Delegated to Executable Child Plans `p3b-01`, `p3b-02a`, `p3b-07`, `p3b-08`)
+**Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` sections 1, 1.4 (`IMPL-03B-DR-01..DR-05`), 3.1-3.2, 7.2(1), 8 (W4-D21-06/07), 9.2; `design-docs/specs/architecture.md` §3.8, §7.1; `design-docs/specs/dependencies.md`
 **Created**: 2026-11-28
-**Last Updated**: 2026-11-28
+**Last Updated**: 2026-11-29
 
-**Global prerequisite (D17/D21):** Do not begin Phase 3 Rust implementation until the global D17/D21 planning and formal gate has passed: Lean 4.36.0, `-DwarningAsError=true`, no sorry, admit, or custom axioms, and all defect dispositions accepted.
+**`IMPL-03B` Owner Authorization & Reconciliation (`IMPL-03B-DR-01..DR-05`):** Scoped owner authorization in `architecture.md` §7.1 supersedes the prior global D17/D21 pre-implementation gate. Offline `--locked` crate selection (`IMPL-03B-DR-01`) uses cached `ring` + `subtle` + `zeroize` + `noko-cliargs` + `noko-httpx` + `noko-kinko` (`secrecy`/`hmac`/`sha2`/`clap` deferred). Both `noko-plugin.toml` manifests declare `platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]` (`IMPL-03B-DR-03`). `noko-formal-harness` remains deferred outside `IMPL-03B`, replaced by crate-local offline and `proptest` Lean-invariant suites (`IMPL-03B-DR-05`). Execution is partitioned into `impl-plans/active/p3b-01-release-units-validation.md`, `impl-plans/active/p3b-02a-scaffold-social-messaging.md`, `impl-plans/active/p3b-07-plugin-resend.md`, and `impl-plans/active/p3b-08-plugin-thread.md`.
 
 ## Design Document Reference
 
@@ -56,7 +56,7 @@ Paths: `crates/plugins/thread/{read,write,cli,cli-reader,cli-writer}`, `bins/nok
 
 ### 5. Manifests and architecture
 
-Create `crates/plugins/resend/noko-plugin.toml` with `read`/`write` pinned to corresponding reader/writer and workflow IDs `noko/resend-read`, `riela/resend-gateway-read`, `noko/resend-write`, `riela/resend-gateway-write`; Thread manifest analogously uses `noko/thread-read`, `riela/thread-gateway-read`, `noko/thread-write`, `riela/thread-gateway-write`. All actions use `host_scopes = []`; include id, name, version, min_noko_version, description, macOS/Linux platforms and explicit executables. Arguments cannot select a higher tier.
+Create `crates/plugins/resend/noko-plugin.toml` with `read`/`write` pinned to corresponding reader/writer and workflow IDs `noko/resend-read`, `riela/resend-gateway-read`, `noko/resend-write`, `riela/resend-gateway-write`; Thread manifest analogously uses `noko/thread-read`, `riela/thread-gateway-read`, `noko/thread-write`, `riela/thread-gateway-write`. All actions use `host_scopes = []`; include id, name, version, min_noko_version, description, `platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]` (`IMPL-03B-DR-03`), and explicit executables. Arguments cannot select a higher tier.
 
 All plugin external workspace dependencies are limited to Layer 0 foundation and Layer 1 SDK. Approved same-plugin edges form an acyclic DAG from core/model to tier and CLI crates; no sibling plugins or Layer 2/4/5/6 dependencies. Resend reader forbids reachable resend-write and resend-cli-writer; writer forbids resend-cli-reader. Thread reader forbids thread-write and thread-cli-writer; writer forbids thread-read and thread-cli-reader. `noko-archtest` checks transitive closure, host isolation and runtime capability tables. All crates inherit `unsafe_code = "forbid"`. Binaries snapshot immutable `EnvMap` once and inject dependencies; libraries never read process environment and default test dependencies fail closed. D12/D14 prohibit legacy terminology in user-facing names, descriptions, diagnostics and help; aliases above are compatibility identifiers only.
 
@@ -87,7 +87,7 @@ All plugin external workspace dependencies are limited to Layer 0 foundation and
 
 ## Test Matrix and Formal Traceability
 
-`formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean`: map `social_plugin_d20_loose_coupling_with_intraplugin` to legal and forbidden transitive edges; `resend_delete_and_keyless_never_retry` to retry cases; `resend_mutations_never_redirect` to all mutation methods. Differential tests use `NOKO_FORMAL_ORACLE=1` and the formal harness.
+`formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean`: map `social_plugin_d20_loose_coupling_with_intraplugin` to legal and forbidden transitive edges; `resend_delete_and_keyless_never_retry` to retry cases; `resend_mutations_never_redirect` to all mutation methods. Verify all Lean theorems directly via crate-local offline unit and `proptest` suites (`noko-formal-harness` remains deferred outside `IMPL-03B` per `IMPL-03B-DR-05`).
 
 | Input | Expected outcome |
 |---|---|
@@ -106,17 +106,16 @@ All plugin external workspace dependencies are limited to Layer 0 foundation and
 ## Completion Criteria
 
 - [ ] Full design sections 3.1-3.2, W4-D21-06/07 and manifests implemented; all command and safety cases pass.
-- [ ] D20 transitive isolation, D12 naming, secret redaction, fail-closed injection and formal differential tests pass.
+- [ ] D20 transitive isolation, D12 naming, secret redaction, fail-closed injection and crate-local Lean-invariant tests pass.
 - [ ] macOS and Linux build, clippy and offline nextest pass; live tests remain opt-in.
 
 ## Verification Commands
 
 ```sh
-CARGO_TERM_QUIET=true cargo build --workspace --locked
+CARGO_TERM_QUIET=true cargo fmt -- --check
 CARGO_TERM_QUIET=true cargo clippy --workspace --all-targets -- -D warnings
-CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --workspace
-CARGO_TERM_QUIET=true cargo test -p noko-archtest
-CARGO_TERM_QUIET=true NOKO_FORMAL_ORACLE=1 cargo test -p noko-formal-harness
+CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --workspace --locked
+CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest -p noko-release-units --locked
 ```
 
 ## Progress Log
