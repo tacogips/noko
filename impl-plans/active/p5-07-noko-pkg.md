@@ -19,14 +19,15 @@ Implement the complete **Package Manager** crate (`crates/core/noko-pkg`, named 
 
 ### Write Ownership
 
-- **writePaths**: `crates/core/noko-pkg/src`, `crates/core/noko-pkg/tests`, `impl-plans/active/p5-07-noko-pkg.md`, `target`, `.mise/cache`
+- **writePaths**: `crates/core/noko-pkg/Cargo.toml`, `Cargo.lock`, `crates/core/noko-pkg/src`, `crates/core/noko-pkg/tests`, `impl-plans/active/p5-07-noko-pkg.md`, `target`, `.mise/cache`
 - **sharedPaths**: `[]`
 - **artifactRoots**: `target`, `.mise/cache`
 
 ### Non-Goals and Forbidden Actions
 
 - Do NOT import `noko-work`, `noko-retention`, SQLite crates, or any Layer 3/5 crate (`noko-plugin`, `noko-graphql`, `crates/plugins/*`).
-- Do NOT edit `Cargo.toml`, `Cargo.lock`, `crates/core/noko-pkg/Cargo.toml`, `crates/core/noko-registry/`, `crates/core/noko-dirtxn/`, `AGENTS.md`, `mise.toml`, or `formal/NokoSpec/`.
+- Limit dependency changes to adding the existing workspace Rustix dependency with its filesystem feature to the Unix target of `noko-pkg` and updating that package entry in `Cargo.lock`.
+- Do NOT edit workspace `Cargo.toml`, `crates/core/noko-registry/`, `crates/core/noko-dirtxn/`, `AGENTS.md`, `mise.toml`, or `formal/NokoSpec/`.
 - Do NOT spawn external `ditto`, `zip`, `unzip`, or `zipinfo` subprocesses, and NEVER load `native-bundle` via `dlopen`.
 - Do NOT emit two separate files for `.pkg-txn.json` + `.pkg-txn.json.sha256`; `.pkg-txn.json` is ONE single self-checksummed atomic file published via `write_atomic` and retired via single `unlink_at`.
 - Do NOT attempt ordinary `rename(backup, live)` over an occupied nonempty replacement directory during rollback; ALWAYS vacate `live` to `.noko-*-discard-<txn>` via `rename_at` + `sync_dir`, then restore via `rename_exclusive(backup, live)` + `sync_dir`.
@@ -61,10 +62,11 @@ Implement the complete **Package Manager** crate (`crates/core/noko-pkg`, named 
 
 ### 3.2 Lockfiles, Registries, Runner, GitHub/Publish, Scanner, Skills, and `pkgtxn` (`src/{lockfile.rs,registries.rs,search.rs,index.rs,runner.rs,github.rs,publish.rs,scanner.rs,pluginverify.rs,loop_readiness.rs,skills.rs,pkgtxn.rs,pkgtxn_recover.rs}`)
 - `lockfile.rs`, `registries.rs`, `search.rs`, `index.rs`: `noko-lock.json` (fallback `riela-lock.json`), `select_registries` precedence, candidate root ordering, `noko-httpx` atomic cache refresh, sorted search/list/status & text/table renderers, `generate_index` verifying `noko-pkg-sha256-v1` + single-percent-encoded `archiveURL` + `--check` staleness + dual-schema reader.
+- `publish.rs` and `index.rs` (IMPL-05-CONT-DES-02) preserve plugin-only shape. Publish records the validated tree's framed digest in `registry/<key>.json` field `checksum` before indexing. Index verifies the registry ID, package name (plugin ID), derived key and source path, then matches the current tree to that independent expectation before publishing. See design §5.3 for record fields and failure behavior.
 - `runner.rs`: `run` & `temp-run` (temp extraction under `<wd>/.noko/tmp/nokopkg/<uuid>` with `Drop` cleanup, `--dry-run`, consumer-side `WorkflowExecutor::run_package_workflow`, exact `exit_code` propagation, `--scope direct` -> exit `2`).
 - `github.rs`, `publish.rs` (`D21-W6-07`): strict GitHub URL parser, argv-only `noko-procrun` honoring `NOKO_GIT_EXECUTABLE` (fallback `RIELA_GIT_EXECUTABLE`) in both checkout & publish, stdout-only `rev-parse HEAD` validated `^[0-9a-f]{40}$`, publish staging under `<wd>/.noko/`, `--dry-run` non-mutating `PublishRecord`, `Direct`/`PullRequest` (`noko/publish-<key>`) using injected `Clock`.
 - `scanner.rs`, `pluginverify.rs`, `loop_readiness.rs`, `skills.rs`: `Off|Warn|Reject` 7-rule static scanner (`<= 512 KiB` UTF-8 via `noko-fsafe::Root`, `[REDACTED]` excerpts `<= 160` chars), `pluginverify` fail-closed digest & action binding check, `loop_readiness_issues` / `loop_notification_warnings`, 5-vendor skill projection (`codex|claude|cursor|agents|gemini`).
-- `pkgtxn.rs` & `pkgtxn_recover.rs` (`D21-W6-05`): exclusive `noko-flock` on `<scope-root>/packages/.packages.lock` + startup `recover_pkg_txn()`, single self-checksummed atomic `.pkg-txn.json` (`{ schemaVersion: 1, digest, record }`, `write_atomic` / single `unlink_at`, zero separate sidecar), topological sort with cycle detection, dual-path single durable commit point (`lock_changed == true` -> lockfile swap in `CommittingLock`; `lock_changed == false` unchanged-lock `ci` -> single-file `write_atomic(".pkg-txn.json", Committed)`), Step A/B/C idempotent rollback (vacate live to `.noko-*-discard-<txn>` + `rename_exclusive(backup, live)` with zero `ENOTEMPTY`), universal reader isolation (under `LockMode::Shared`: read-only stores fail closed `PendingPackageTransaction`; writable stores drop `Shared` -> `Exclusive` -> `recover_pkg_txn()` -> `Shared` -> verify `.pkg-txn.json` absent -> read), and locked `ci`.
+- `pkgtxn.rs` & `pkgtxn_recover.rs` (`D21-W6-05`): exclusive `noko-flock` on `<scope-root>/packages/.packages.lock` + startup `recover_pkg_txn()`, single self-checksummed atomic `.pkg-txn.json` (`{ schemaVersion: 1, digest, record }`, `write_atomic` / single `unlink_at`, zero separate sidecar), topological sort with cycle detection, dual-path single durable commit point (`lock_changed == true` -> lockfile swap in `CommittingLock`; `lock_changed == false` unchanged-lock `ci` -> single-file `write_atomic(".pkg-txn.json", Committed)`), Step A/B/C idempotent rollback (vacate live to `.noko-*-discard-<txn>` + `rename_exclusive(backup, live)` with zero `ENOTEMPTY`), universal reader isolation (use a package-local, descriptor-relative read-only opener as specified in IMPL-05-CONT-DES-01 and `LockFile::from_file`; hold `Shared` from journal inspection through the final installed tree, lockfile and verified registry-view reads; an unavailable lock fails closed; a journal found in read-only mode yields `PendingPackageTransaction`; writable stores drop `Shared` -> `Exclusive` -> `recover_pkg_txn()` -> `Shared` -> verify `.pkg-txn.json` absent -> read), and locked `ci`.
 
 ---
 
@@ -84,6 +86,8 @@ Implement the complete **Package Manager** crate (`crates/core/noko-pkg`, named 
     - Valid small streamed ZIP64 `Store` & `Deflate` (local `0xFFFFFFFF` + `0x0001` zeroes, 24-byte signed `PK\x07\x08` AND 20-byte signatureless) -> extract cleanly; mismatched/truncated ZIP64 descriptor -> fails closed, zero published files.
     - Valid ZIP64 directory count within `MAX_ENTRIES = 100_000` (e.g., `65,536` entries via `PK\x06\x07`/`PK\x06\x06`) -> accepted; `> MAX_ENTRIES` or malformed ZIP64 EOCD -> rejected fail-closed.
   - **`pkgtxn` crash & reader-isolation matrix (`D21-W6-05`)**: interrupt before/after `Preparing` swap, before/after unchanged-lock `ci` `ApplyingTrees -> Committed` swap, before/after lockfile swap (`lock_changed == true`), before/after single `unlink_at(".pkg-txn.json")`; nonempty-directory overwrite rollback interrupted before vacate, after vacate to `.noko-pkg-discard-<txn>`, and after `rename_exclusive(backup, live)` -> all restore cleanly with zero `ENOTEMPTY`; unexplained live v3 -> `AmbiguousPackageTransaction` mutating nothing; crashed `.pkg-txn.json` -> read-only store fails `PendingPackageTransaction`, writable store auto-recovers before read; tampered `.pkg-txn.json` -> `AmbiguousPackageTransaction`.
+  - **Installed reader interleaving (IMPL-05-CONT-DES-01).** Use barriers with public read-only status and installed plugin/workflow resolution on A v1. Pause each reader after its journal check, have a v2 updater attempt the exclusive lock, and establish that it cannot enter the swap until the reader returns the v1 tree and v1 lock digest. A subsequent read returns v2 with the v2 digest. Exercise an existing readable lock with write access denied, a missing lock and an unopenable lock. Only the first permits a read, with no files created or modified. Retain the pending-journal rejection and writable recovery/relock cases above.
+  - **Plugin-only publish/index (IMPL-05-CONT-DES-02).** Publish a local plugin manifest and benign action file, then generate and check the index using its publication record. Assert the tree is still plugin-only. Remove the expected checksum and require failure. Restore the original record, change only the action file and require a digest mismatch. Both failures preserve the last good index, including when archive bytes have a valid `archiveSHA256`. Retain the workflow-only and combined vectors.
   - **Registry/Runner/GitHub/Publish (`D21-W6-07`)**: search auto-refresh via `wiremock`, `temp-run` exit-code propagation & temp cleanup, `--dry-run` publish non-mutating, stderr warning on `rev-parse HEAD` never contaminates `git_revision`, `NOKO_GIT_EXECUTABLE` honored in both checkout & publish, `FakeClock` timestamps.
 
 ---
@@ -99,6 +103,7 @@ Run in foreground from repo root (all must exit `0`):
 ### Completion Criteria
 - [ ] All `noko-pkg` modules (T1–T2) implemented under `unsafe_code = "forbid"` with every `.rs` file `< 1000` lines
 - [ ] All `PkgRegistryResolve.lean`, `D21-W6-05`..`D21-W6-07`, `D21-W6-09`, and `IMPL-05-DR-03` (including 32-bit & ZIP64 descriptors and streaming output bounds) regressions pass
+- [ ] Both IMPL-05-CONT-DES-01 and IMPL-05-CONT-DES-02 public-entry regressions pass
 - [ ] All verification commands exit `0` and Progress Log updated
 
 ---
