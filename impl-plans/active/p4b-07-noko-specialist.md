@@ -3,7 +3,7 @@
 **Plan ID**: `p4b-07-noko-specialist`
 **Status**: Ready
 **Parent Umbrella**: `impl-plans/active/p4-specialist-surface-observe.md` (TASK-001–003, TASK-006 specialist portion)
-**Depends On**: `p4b-03-noko-store-sqlite-extensions`
+**Depends On**: `[]` (`p4b-03-noko-store-sqlite-extensions` already landed at HEAD `9fc83db`; Wave 1 parallel with `p4b-08-noko-runner-core-watchdog`)
 **Design Reference**: `design-docs/specs/design-workflow-runner.md` (§2 Rule 6, §10.1); `design-docs/specs/decisions.md` (`D12`, `D15`, `D19`, `D21`); `formal/NokoSpec/Core/SpecialistStore.lean`
 
 ---
@@ -85,11 +85,11 @@ Split under `crates/core/noko-specialist/src/` (`lib.rs`, `error.rs`, `model.rs`
   - Never allow `takeover_lease` when `now == stale_after` (strictly `now > stale_after` per `SpecialistStore.lean:167`).
   - Hash control tokens with `ring::digest::SHA256` before storing/comparing; never include raw control tokens in `SpecialistError` messages or outbox payloads.
 - **Test cases (`crates/core/noko-specialist/tests/{router,store_dispatch,delivery_lease_status}.rs`, input -> expected)**:
-  - Router: `Status`/`Cancel` -> `Status`; eligible `Status` alone vs `Status+Claim`; ineligible decisions ignored; duplicate/shuffled inputs (proptest permutation invariance); priority order + unlisted + lexicographic tie-break; 512 Unicode scalar truncation on multibyte CJK/emoji without panicking.
-  - Store & shared TX: optimistic version increment and stale-version zero-mutation; active-state capacity enforcement under concurrent contenders; request replay idempotence vs conflict; `reserve_dispatch_tx` commit persists both dispatch and child `Created` snapshot, while caller rollback leaves neither in `runtime-message-log.sqlite`.
-  - Launch & reopen: adjacent phase transitions succeed; skipped (`Preflighted -> MonitorBound`) and backward transitions rejected; non-`Prepared` cannot relaunch; `reopen_unstarted` succeeds only for `Created` child with 0 executions and pre-`NodeStarted`, fails otherwise.
-  - Delivery: head-of-line blocks later events on same `(task_id, destination)` without blocking other destinations; generation mismatch returns `DeliveryFence`; repeated completion fails once `Delivered`; stale `Delivering` -> `Uncertain` is never auto-retried until explicit reconciliation; backoff clamped to `[1, 60]`.
-  - Lease, monitor, status: takeover denied at `now == stale_after` and succeeds with `generation + 1` at `now > stale_after`; stale renew/release no-op; bad monitor token returns `Reject` with zero DB mutation; `300s` boundary (`300s -> Fresh`, `301s -> Stale`, `None -> Unavailable`); principal isolation & `<= 20` limit; deterministic IDs on status/clarification retries; optimistic `reopen_capacity_wait`.
+  - Router (`tests/router.rs`): `Status`/`Cancel` -> `Status`; eligible `Status` alone -> `Status` and eligible `Status + Clarify` -> `Status`; eligible `Status + Claim` -> `RoutingClarification`; ineligible `Status`/`Claim` decisions ignored; duplicate/shuffled inputs (proptest permutation invariance); priority order + unlisted + lexicographic tie-break; 512 Unicode scalar truncation on multibyte CJK/emoji without panicking.
+  - Store & shared TX (`tests/store_dispatch.rs`): optimistic version increment and stale-version zero-mutation; active-state capacity enforcement under concurrent contenders; request replay idempotence vs conflict; `reserve_dispatch_tx` commit persists both dispatch and child `Created` snapshot, while caller rollback leaves neither in `runtime-message-log.sqlite`.
+  - Launch & reopen (`tests/store_dispatch.rs`): adjacent phase transitions succeed; skipped (`Preflighted -> MonitorBound`) and backward transitions rejected; non-`Prepared` cannot relaunch; `reopen_unstarted` succeeds only for `Created` child with 0 executions and pre-`NodeStarted`, fails otherwise.
+  - Delivery (`tests/delivery_lease_status.rs`): head-of-line blocks later events on same `(task_id, destination)` without blocking other destinations; generation mismatch returns `DeliveryFence`; repeated completion fails once `Delivered`; stale `Delivering` -> `Uncertain` is never auto-retried until explicit reconciliation; backoff clamped to `[1, 60]`.
+  - Lease, monitor, status (`tests/delivery_lease_status.rs`): takeover denied at `now == stale_after` and succeeds with `generation + 1` at `now > stale_after`; stale renew/release no-op; authenticated unbound monitor poll (`bound == false`) returns `AwaitingBinding` for BOTH `cancel_requested == false` and `cancel_requested == true`; authenticated bound monitor poll (`bound == true`) returns `Cancel` iff `cancel_requested` else `Proceed`; mismatched monitor token returns `Reject` with zero DB mutation; `300s` boundary (`300s -> Fresh`, `301s -> Stale`, `None -> Unavailable`); principal isolation & `<= 20` limit; deterministic IDs on status/clarification retries; optimistic `reopen_capacity_wait`.
 
 ---
 
@@ -113,4 +113,4 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Session: 2026-11-29 (Step 4 Plan Creation)
 - Plan authored against accepted `design-docs/specs/design-workflow-runner.md` (§2 Rule 6, §10.1), `impl-plans/active/p4-specialist-surface-observe.md` (TASK-001–003), and `formal/NokoSpec/Core/SpecialistStore.lean`.
-- Pending Wave 4 execution after `p4b-03-noko-store-sqlite-extensions`.
+- Aligned for `IMPL-04B-CONT` Wave 1 parallel dispatch (`dependsOn: []`, `p4b-03` landed at HEAD `9fc83db`) with explicit `Status + Clarify` and `AwaitingBinding` test assertions (`IMPL-04B-CONT-DESREV-04`, `IMPL-04B-CONT-DESREV-05`).
