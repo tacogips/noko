@@ -1,7 +1,7 @@
 # IMPL-03B Wave 4: Instagram Official Plugin (`crates/plugins/instagram`, `bins/noko-instagram-{reader,writer}`)
 
 **Plan ID**: `p3b-04-plugin-instagram`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p3-plugin-x-instagram.md`
 **Depends On**: `p3b-02b-scaffold-web-storage-apple`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1.2–§1.4, §2.2, §7.2(1), §8 W4-D21-03); `formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean`
@@ -78,3 +78,17 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B` Wave 4.
+
+### Session: 2026-11-29 (implementation)
+- Added initial configuration, transport, webhook, validation, reader planning and tier CLI components.
+- Incomplete: operational writer and streaming upload, messaging schemas and authorization, webhook subscription, full reader endpoints and integration tests. Both completion criteria remain open.
+- Scoped final verification results are recorded in the plan-local evidence directory.
+
+### Session: 2026-11-29 (continuation)
+- Added webhook subscription, operation-specific reader planning, messaging authorization, writer operations, bounded schema validation and streamed upload; connected tier CLIs.
+- Remaining: complete provider-specific mutation payload transformations and validation, reader operation variants, and end-to-end regression coverage including streamed HTTPS upload. Completion criteria remain open pending these and final verification.
+
+### Session: 2026-11-29 (second continuation)
+- Added offline TLS upload regression, reader options, and mutation payload validation and transformations.
+- Completion remains pending full provider behavior assessment and final scoped verification.
+- Final3 scoped fmt and clippy passed; nextest passed 32 tests. Writer CLI does not expose every implemented messaging operation, and some attachment/template payload validation remains incomplete.

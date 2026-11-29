@@ -1,7 +1,7 @@
 # IMPL-03B Wave 3: Workspace Scaffold & Final Offline Lockfile Freeze — Web, Webhooky, S3, Anydoc & Apple (5 Domains, 51 Lib Crates, 6 Binaries)
 
 **Plan ID**: `p3b-02b-scaffold-web-storage-apple`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrellas**: `impl-plans/active/p3-plugin-web-webhooky.md`, `impl-plans/active/p3-plugin-s3-anydoc.md`, `impl-plans/active/p3-apple-macos.md`
 **Depends On**: `p3b-02a-scaffold-social-messaging`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1.1–§1.4, §4.1–§4.2, §5.1–§5.2, §6.1–§6.2); `design-docs/specs/dependencies.md`; `design-docs/specs/architecture.md` (§3.8, §7.1); `packaging/homebrew/units.toml`
@@ -72,8 +72,8 @@ Run in foreground:
 3. `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy --workspace --all-targets --locked -- -D warnings` -> exit 0.
 4. `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest -p noko-release-units --locked` -> exit 0 (confirms all 20 Phase 3B binaries + 10 manifests + D16 standalone Apple pass every graph, lint, D12, and catalog check).
 
-- [ ] All 51 library subcrates, 6 binaries, and 4 `noko-plugin.toml` manifests (zero Apple manifest) scaffolded and frozen in `Cargo.toml` + `Cargo.lock`.
-- [ ] All 4 verification commands exit 0 offline under `--locked`; Progress Log updated.
+- [x] All 51 library subcrates, 6 binaries, and 4 `noko-plugin.toml` manifests (zero Apple manifest) scaffolded and frozen in `Cargo.toml` + `Cargo.lock`.
+- [x] All 4 verification commands exit 0 offline under `--locked`; Progress Log updated.
 
 ---
 
@@ -81,3 +81,13 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B` Wave 3.
+
+### Implementation session: 2026-11-29
+- **Status**: Implementation complete; formal review and integration remain downstream.
+- Scaffolded 51 libraries, six binaries, and four official manifests; Apple has no manifest. Registered all 57 packages and generated the lockfile offline.
+- All four required offline gates passed with compiler wrappers cleared. Logs: `tmp/impl-03b-p3b-plugins-social-web-apple/p3b-02b-scaffold-web-storage-apple/{check-agent,fmt-agent,clippy-agent,nextest-agent}.log`; nextest ran 23 tests, all passed.
+- Used rustix features `fs` and `process`; the locked version has no `io` feature.
+
+### Retry session: 2026-11-29
+- Preserved Wave 3 scaffold SHA-256 `00c39aef2bd3a5eb184ecf4aa23df4ab88e9dbb6c321a4f1999590f4e1e01f20` (sorted paths and file-content digests); 51 library manifests, six binaries, four plugin manifests, no Apple manifest.
+- Offline check, fmt, clippy and nextest passed; nextest ran 23 tests, all passed. Fresh logs: `tmp/impl-03b-p3b-plugins-social-web-apple/p3b-02b-scaffold-web-storage-apple/retry-{check,fmt,clippy,nextest}.log`. Formal reviews and integration remain downstream.

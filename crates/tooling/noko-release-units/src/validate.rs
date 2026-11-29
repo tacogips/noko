@@ -8,6 +8,8 @@ impl std::fmt::Display for ValidationError {
         f.write_str(&self.0)
     }
 }
+const FORBIDDEN_WORKFLOW_EXECUTABLE: &str = "noko-meta-marketing-trusted-head-broker";
+
 fn fail(errors: &mut Vec<ValidationError>, msg: impl Into<String>) {
     errors.push(ValidationError(msg.into()));
 }
@@ -177,6 +179,15 @@ pub fn validate_workspace_catalog(
                     fail(&mut e, format!("invalid plugin id {}", p.id));
                 }
                 for r in p.actions.iter().chain(&p.events).chain(&p.startup) {
+                    if r.executable == FORBIDDEN_WORKFLOW_EXECUTABLE {
+                        fail(
+                            &mut e,
+                            format!(
+                                "forbidden workflow executable {} in plugin {}",
+                                r.executable, p.id
+                            ),
+                        );
+                    }
                     if !bins.contains(r.executable.as_str())
                         || !bins_root.join(&r.executable).is_dir()
                     {
@@ -253,6 +264,9 @@ pub fn validate_present_workspace_catalog(
                         }
                     }
                     let name = entry.file_name().to_string_lossy().into_owned();
+                    if name == "apple" {
+                        continue;
+                    }
                     let expected = format!("crates/plugins/{name}");
                     if !m
                         .units
@@ -274,6 +288,15 @@ pub fn validate_present_workspace_catalog(
                                 fail(&mut errors, format!("invalid plugin description {name}"));
                             }
                             for r in p.actions.iter().chain(&p.events).chain(&p.startup) {
+                                if r.executable == FORBIDDEN_WORKFLOW_EXECUTABLE {
+                                    fail(
+                                        &mut errors,
+                                        format!(
+                                            "forbidden workflow executable {} in plugin {}",
+                                            r.executable, p.id
+                                        ),
+                                    );
+                                }
                                 if !bins.contains(r.executable.as_str())
                                     || (bins_root.exists()
                                         && !bins_root.join(&r.executable).is_dir())

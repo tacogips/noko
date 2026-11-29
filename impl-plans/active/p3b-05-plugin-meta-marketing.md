@@ -1,7 +1,7 @@
 # IMPL-03B Wave 4: Meta Marketing Official Plugin & Trusted-Head Broker (`crates/plugins/meta-marketing`, 4 Binaries)
 
 **Plan ID**: `p3b-05-plugin-meta-marketing`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p3-plugin-meta-tiktok.md`
 **Depends On**: `p3b-02b-scaffold-web-storage-apple`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1.2–§1.4, §2.3, §7.2(1), §8 W4-D21-04); `formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean`
@@ -77,3 +77,18 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B` Wave 4.
+
+### Session: 2026-11-29 (implementation in progress)
+- Added partial Meta core validation, tier catalog, reader/deleter transports and CLIs, mutation policies, journal state/record primitives, and trusted-head broker.
+- Remaining: full query and operation allowlists, reader retry and cancellation behavior, complete writer Plan/Confirm/Apply/Reconcile and upload, journal namespace/rotation and broker synchronization, and broker filesystem race and end-to-end coverage. Acceptance criteria remain unchecked pending completion and final verification.
+- Final scoped fmt and clippy passed; nextest passed 23 tests (logs: `final-fmt-02.log`, `final-clippy-02.log`, `final-nextest-02.log` under plan evidence directory). These checks do not establish functional completeness. Broker pathname binding race and cross-UID integration remain unresolved.
+
+### Continuation: 2026-11-29
+- Added reader query validation, secure files, bounded collection and retry, typed reader routes, redirect tests, writer plan output and journal-first primitives, namespace rotation and fault recovery, broker CAS coordination, and fd-relative lock hardening.
+- Scoped fmt, clippy and nextest passed on final source; nextest ran 50 tests (logs `continuation-final-02-{fmt,clippy,nextest}.log` in plan evidence).
+- Still incomplete: production brokered apply and interrupted-CAS recovery, trusted mutation classification, compaction and complete multipart upload; reader collection CLI and typed deleter commands; pathname socket-bind race and distinct-UID end-to-end testing. Both acceptance criteria remain unchecked.
+
+### Continuation 2: 2026-11-29
+- Added bounded reader collection CLI, typed deleter routing, broker state and socket-group checks, broker-authenticated writer seams and conservative paused payload classification.
+- Scoped fmt and clippy passed; nextest passed 58 tests (plan evidence `continuation2-final-{fmt,clippy,nextest}.log`).
+- Remaining: production apply wiring, complete classifier and interrupted-CAS recovery, journal compaction, full multipart upload, multi-page and distinct-UID integration tests, and broker pathname-bind race. Acceptance criteria remain unchecked.

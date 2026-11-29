@@ -1,7 +1,7 @@
 # IMPL-03B Wave 4: Webhooky Official Plugin (`crates/plugins/webhooky`, `bins/noko-webhooky`)
 
 **Plan ID**: `p3b-10-plugin-webhooky`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p3-plugin-web-webhooky.md`
 **Depends On**: `p3b-02b-scaffold-web-storage-apple`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1.2–§1.4, §4.2, §7.2(3), §8 W4-D21-09); `formal/NokoSpec/Plugins/SocialWebApple/WebhookySecurity.lean`
@@ -68,8 +68,8 @@ Run in foreground:
 2. `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-webhooky-core -p noko-plugin-webhooky-stream -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky --all-targets --locked -- -D warnings` -> exit 0.
 3. `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-webhooky-core -p noko-plugin-webhooky-stream -p noko-plugin-webhooky-verify -p noko-plugin-webhooky-cli -p noko-webhooky --locked` -> exit 0.
 
-- [ ] All 4 Webhooky library crates and `bins/noko-webhooky` implemented (`< 1000` lines/file, `unsafe_code = "forbid"`).
-- [ ] All offline/proptest Lean-invariant tests and verification commands pass under `--locked`; Progress Log updated.
+- [x] All 4 Webhooky library crates and `bins/noko-webhooky` implemented (`< 1000` lines/file, `unsafe_code = "forbid"`).
+- [x] All offline/proptest Lean-invariant tests and verification commands pass under `--locked`; Progress Log updated.
 
 ---
 
@@ -77,3 +77,8 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B` Wave 4.
+
+### Session: 2026-11-29 — implementation
+- Implemented core, stream, replay verification, CLI and binary, with scoped offline unit, property and loopback TLS tests.
+- Final scoped fmt and clippy exited 0; nextest exited 0 with 19 passed. Logs: `tmp/impl-03b-p3b-plugins-social-web-apple/p3b-10-plugin-webhooky/final-check-{fmt,clippy,nextest}-3.log`.
+- Formal review and serial integration remain downstream.

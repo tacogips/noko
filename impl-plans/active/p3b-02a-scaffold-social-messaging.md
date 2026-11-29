@@ -1,7 +1,7 @@
 # IMPL-03B Wave 2: Workspace Scaffold & Offline Lockfile Freeze — Social & Messaging Plugins (6 Plugins, 40 Lib Crates, 14 Binaries)
 
 **Plan ID**: `p3b-02a-scaffold-social-messaging`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrellas**: `impl-plans/active/p3-plugin-x-instagram.md`, `impl-plans/active/p3-plugin-meta-tiktok.md`, `impl-plans/active/p3-plugin-resend-thread.md`
 **Depends On**: `p3b-01-release-units-validation`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1.1–§1.4, §2.1–§2.4, §3.1–§3.2); `design-docs/specs/dependencies.md`; `design-docs/specs/architecture.md` (§3.8, §7.1); `packaging/homebrew/units.toml`
@@ -88,8 +88,8 @@ Run in foreground:
 3. `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy --workspace --all-targets --locked -- -D warnings` -> exit 0.
 4. `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest -p noko-release-units --locked` -> exit 0 (proves all 14 new binary tier graphs, zero cross-plugin coupling, `unsafe_code = "forbid"`, D12 descriptions, and 6 manifests pass live validation).
 
-- [ ] All 40 library subcrates, 14 binaries, and 6 `noko-plugin.toml` manifests scaffolded and registered in `Cargo.toml` + `Cargo.lock`.
-- [ ] All 4 verification commands exit 0 offline under `--locked`; Progress Log updated.
+- [x] All 40 library subcrates, 14 binaries, and 6 `noko-plugin.toml` manifests scaffolded and registered in `Cargo.toml` + `Cargo.lock`.
+- [x] All 4 verification commands exit 0 offline under `--locked`; Progress Log updated.
 
 ---
 
@@ -97,3 +97,8 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B` Wave 2.
+
+### Session: 2026-11-29 — Implementation
+- Scaffolded 40 libraries, 14 binaries, and six manifests, registered default members, and generated the lockfile offline without changing external package versions.
+- All four plan verification gates passed: workspace check, formatting, clippy, and nextest (23 passed). Complete logs are in `tmp/impl-03b-p3b-plugins-social-web-apple/p3b-02a-scaffold-social-messaging/`. Verification used the installed Rust toolchain directly with the compiler wrapper disabled because the configured sccache was denied by the environment.
+- The locked rustix version has no `io` feature; its `fs` and `process` features are enabled. Formal review and integration remain downstream.

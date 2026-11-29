@@ -1,7 +1,7 @@
 # IMPL-03B Wave 4: Web Official Plugin & Public-Web SSRF Guard (`crates/plugins/web`, `bins/noko-web`)
 
 **Plan ID**: `p3b-09-plugin-web`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p3-plugin-web-webhooky.md`
 **Depends On**: `p3b-02b-scaffold-web-storage-apple`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1.2–§1.4, §4.1, §7.2(2), §8 W4-D21-08); `design-docs/specs/command.md` (§5.1); `formal/NokoSpec/Plugins/SocialWebApple/WebPublicIpGuard.lean`
@@ -77,3 +77,19 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B` Wave 4.
+
+### Session: 2026-11-29 — implementation in progress
+- Added public-IP policy and pinned HTTP transport, partial scraping and REST, strategy parsing and SQLite storage, LLM adapters and learning, and partial collection and CLI support.
+- Acceptance remains incomplete: browser proxy and backend execution, collector state and feed/HackerNews behavior, configuration and CLI integration, and required end-to-end security coverage remain outstanding. Workflow browser execution fails closed.
+- Scoped checks and per-edit intent records are under `tmp/impl-03b-p3b-plugins-social-web-apple/p3b-09-plugin-web/`; final verification is recorded by the implementation handoff.
+- Final scoped format and Clippy checks passed; nextest passed 26 tests. Logs: `final-agent-{fmt,clippy,nextest}-02.log` in the evidence directory. These checks do not cover the unfinished requirements above.
+
+### Session: 2026-11-29 — continuation
+- Added guarded HTTP/CONNECT proxy, configuration and schema helpers, hosted provider handling, collector state and partial feed/HackerNews acquisition, and CLI integrations with offline tests.
+- Acceptance remains incomplete: browser sandbox integration, complete collector acquisition and state semantics, LLM-based learning and non-feed strategies, and end-to-end security coverage remain outstanding. Browser execution remains fail-closed.
+- Final continuation scoped format and Clippy checks passed; nextest passed 44 tests. Complete logs are `continuation-final-{fmt,clippy,nextest}.log` in the plan evidence directory.
+
+### Session: 2026-11-29 — second continuation
+- Added historical Hacker News and guarded article acquisition, CLI JSONPath/CSS extraction and retry options, proxy request-body handling, and schema validation corrections with offline tests.
+- Acceptance remains incomplete: collector retry and completion semantics, LLM-based learning, browser egress isolation, and complete security and integration coverage remain outstanding.
+- Final scoped format and Clippy checks passed; nextest passed 50 tests. Complete logs are `second-cont-final-{fmt,clippy,nextest}.log` in the plan evidence directory.

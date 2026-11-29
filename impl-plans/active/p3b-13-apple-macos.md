@@ -1,7 +1,7 @@
 # IMPL-03B Wave 4: Standalone macOS Apple CLI (`crates/plugins/apple/*`, `bins/noko-apple`, `bins/noko-apple-reader`) — D16
 
 **Plan ID**: `p3b-13-apple-macos`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p3-apple-macos.md`
 **Depends On**: `p3b-02b-scaffold-web-storage-apple`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1.2–§1.4, §6.1–§6.2, §7.2(5), §8 W4-D21-12, §9.2); `design-docs/specs/decisions.md` (`D16`); `formal/NokoSpec/Plugins/SocialWebApple/ApplePlatformGate.lean`
@@ -82,3 +82,8 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B` Wave 4.
+
+### Session: 2026-11-29 — implementation started
+- Implemented initial D16 platform and role gates, retry decision and delay properties, preliminary native and OSA adapters, and notifier protocol and plist.
+- Remaining: complete 27 error codes and encoding, configuration and file storage, retry classification and integration, GraphQL and schema, all seven domain implementations, notifier application bundle, CLI wiring and all plan-required tests. Native macOS permission probing and OSA retry evidence remain incomplete.
+- Linux x86_64 verification remains unexecuted: this worker is macOS arm64, no Linux target is installed, and the local Docker daemon is unavailable. Plan-wide verification is pending.

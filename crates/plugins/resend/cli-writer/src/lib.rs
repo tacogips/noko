@@ -1,0 +1,213 @@
+#![forbid(unsafe_code)]
+
+/// Execute commands permitted by this tier.
+pub async fn run(
+    args: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+) -> noko_plugin_resend_cli::Output {
+    let operations = noko_plugin_resend_read::operations()
+        .into_iter()
+        .chain(noko_plugin_resend_write::operations())
+        .map(|op| noko_plugin_resend_cli::Operation {
+            name: op.name,
+            method: op.method,
+            path: op.path,
+        })
+        .collect::<Vec<_>>();
+    let mut args = args.to_vec();
+    let mut upload = None;
+    if args.starts_with(&["contacts".into(), "imports".into(), "create".into()]) {
+        if let Some(index) = args.iter().position(|arg| arg == "--csv") {
+            if index + 1 >= args.len() {
+                return error("Missing CSV path");
+            }
+            let path = args.remove(index + 1);
+            args.remove(index);
+            let Ok(csv) = std::fs::read(&path) else {
+                return error("Unable to read CSV file");
+            };
+            let mut fields = Vec::new();
+            for (flag, field) in [
+                ("--column-map", "column_map"),
+                ("--on-conflict", "on_conflict"),
+                ("--segments", "segments"),
+                ("--topics", "topics"),
+            ] {
+                if let Some(index) = args.iter().position(|arg| arg == flag) {
+                    if index + 1 >= args.len() {
+                        return error("Missing import field value");
+                    }
+                    fields.push((field, args.remove(index + 1)));
+                    args.remove(index);
+                }
+            }
+            let refs: Vec<_> = fields
+                .iter()
+                .map(|(name, value)| (*name, value.as_str()))
+                .collect();
+            let boundary = format!("noko-{}", uuid::Uuid::new_v4());
+            let Ok(bytes) = noko_plugin_resend_write::multipart_csv_with_fields(
+                "contacts.csv",
+                &csv,
+                &boundary,
+                &refs,
+            ) else {
+                return error("Invalid CSV import");
+            };
+            upload = Some((bytes, format!("multipart/form-data; boundary={boundary}")));
+        } else {
+            return error("CSV path is required");
+        }
+    }
+    if args.starts_with(&["emails".into(), "send".into()])
+        || args.starts_with(&["emails".into(), "batch".into()])
+    {
+        let Some(index) = args.iter().position(|arg| arg == "--json") else {
+            return error("JSON input is required");
+        };
+        let Some(input) = args.get(index + 1) else {
+            return error("JSON input is required");
+        };
+        let Ok(value) = serde_json::from_str(input) else {
+            return error("Invalid JSON input");
+        };
+        let result = if args[1] == "send" {
+            noko_plugin_resend_write::validate_email(&value)
+        } else {
+            noko_plugin_resend_write::validate_batch(&value)
+        };
+        if result.is_err() {
+            return error("Invalid email input");
+        }
+    }
+    noko_plugin_resend_cli::run_with_body(&args, env, &operations, upload).await
+}
+
+fn error(message: &str) -> noko_plugin_resend_cli::Output {
+    noko_plugin_resend_cli::Output {
+        stdout: String::new(),
+        stderr: format!("{message}\n"),
+        code: 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn commands_list_tier_and_doctor_is_secret_free() {
+        let env = std::collections::BTreeMap::from([(
+            "RESEND_API_KEY".to_owned(),
+            "re_private_sentinel".to_owned(),
+        )]);
+        let result = run(&["commands".into()], &env).await;
+        assert_eq!(result.code, 0);
+        assert_eq!(result.stdout.lines().count(), 98);
+        let result = run(&["doctor".into()], &env).await;
+        assert_eq!(result.code, 0);
+        assert!(!result.stdout.contains("re_private_sentinel"));
+        assert!(!result.stderr.contains("re_private_sentinel"));
+    }
+
+    #[tokio::test]
+    async fn local_validation_never_requires_credentials() {
+        let env = std::collections::BTreeMap::new();
+        let result = run(
+            &["emails".into(), "send".into(), "--json".into(), "{}".into()],
+            &env,
+        )
+        .await;
+        assert_ne!(result.code, 0);
+        assert!(result.stderr.contains("Invalid email input"));
+    }
+
+    #[tokio::test]
+    async fn issued_secrets_are_only_emitted_on_success_when_allowed() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api-keys"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{ "token":"re_issued_token", "echo":"input_secret" }"#,
+                "application/json",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/webhooks"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{ "signing_secret":"whsec_issued_secret", "echo":"input_secret" }"#,
+                "application/json",
+            ))
+            .mount(&server)
+            .await;
+        let env = std::collections::BTreeMap::from([
+            ("RESEND_BASE_URL".into(), server.uri()),
+            ("RESEND_API_KEY".into(), "input_secret".into()),
+        ]);
+        for (resource, issued) in [
+            ("api-keys", "re_issued_token"),
+            ("webhooks", "whsec_issued_secret"),
+        ] {
+            let out = run(&[resource.into(), "create".into()], &env).await;
+            assert_eq!(out.code, 0);
+            assert!(out.stdout.contains(issued));
+            assert!(!out.stdout.contains("input_secret"));
+            assert!(!out.stderr.contains(issued));
+            let out = run(
+                &[resource.into(), "create".into(), "--redact-issued".into()],
+                &env,
+            )
+            .await;
+            assert_eq!(out.code, 0);
+            assert!(!out.stdout.contains(issued));
+            assert!(!out.stdout.contains("input_secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn import_includes_optional_form_fields() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_string_contains, method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/contacts/imports"))
+            .and(body_string_contains("name=\"column_map\""))
+            .and(body_string_contains("name=\"on_conflict\""))
+            .and(body_string_contains("name=\"segments\""))
+            .and(body_string_contains("name=\"topics\""))
+            .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"email\na@example.com\n").unwrap();
+        let env = std::collections::BTreeMap::from([
+            ("RESEND_BASE_URL".into(), server.uri()),
+            ("RESEND_API_KEY".into(), "input_secret".into()),
+        ]);
+        let args = [
+            "contacts",
+            "imports",
+            "create",
+            "--csv",
+            file.path().to_str().unwrap(),
+            "--column-map",
+            "{}",
+            "--on-conflict",
+            "skip",
+            "--segments",
+            "[]",
+            "--topics",
+            "[]",
+        ]
+        .map(str::to_owned);
+        let out = run(&args, &env).await;
+        assert_eq!(out.code, 0);
+    }
+}

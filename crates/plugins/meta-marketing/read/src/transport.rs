@@ -1,0 +1,208 @@
+//! Pinned Graph GET transport.
+use bytes::Bytes;
+use http::{Request, StatusCode, header::AUTHORIZATION};
+use noko_httpx::{ClientOptions, HttpDoer, HttpxClient, HttpxError, RedirectPolicy};
+use noko_plugin_meta_core::{ApiVersion, GraphPath, GraphQuery, MAX_RESPONSE_BYTES, validate_json};
+use tokio_util::sync::CancellationToken;
+
+/// Read one Graph object using a pinned HTTPS origin and bounded body.
+pub async fn get(
+    version: &ApiVersion,
+    path: &GraphPath,
+    token: &str,
+) -> Result<(StatusCode, Vec<u8>), &'static str> {
+    get_with_cancel(version, path, token, &CancellationToken::new()).await
+}
+
+/// Read a Graph object while respecting the caller cancellation token.
+pub async fn get_with_cancel(
+    version: &ApiVersion,
+    path: &GraphPath,
+    token: &str,
+    cancel: &CancellationToken,
+) -> Result<(StatusCode, Vec<u8>), &'static str> {
+    get_with_query(version, path, &GraphQuery::default(), token, cancel).await
+}
+
+/// Read one object with validated query parameters and caller cancellation.
+pub async fn get_with_query(
+    version: &ApiVersion,
+    path: &GraphPath,
+    query: &GraphQuery,
+    token: &str,
+    cancel: &CancellationToken,
+) -> Result<(StatusCode, Vec<u8>), &'static str> {
+    if token.is_empty() {
+        return Err("missing credential");
+    }
+    let client = HttpxClient::new(ClientOptions {
+        redirect: RedirectPolicy::RefuseRedirects,
+        timeout: Some(std::time::Duration::from_secs(30)),
+        ..ClientOptions::default()
+    });
+    let mut uri = format!(
+        "https://graph.facebook.com/{}/{}",
+        version.as_str(),
+        path.as_str()
+    );
+    let encoded = query.encode();
+    if !encoded.is_empty() {
+        uri.push('?');
+        uri.push_str(&encoded);
+    }
+    get_from(&client, &uri, token, cancel).await
+}
+
+/// Follow a validated cursor on the fixed Graph host using the normal GET policy.
+pub async fn get_next(
+    next: &str,
+    version: &ApiVersion,
+    token: &str,
+    cancel: &CancellationToken,
+) -> Result<(StatusCode, Vec<u8>), &'static str> {
+    if token.is_empty() {
+        return Err("missing credential");
+    }
+    let url = super::cursor_from_next(next, "graph.facebook.com", version.as_str())?;
+    GraphQuery::parse(url.query().unwrap_or(""))?;
+    let client = HttpxClient::new(ClientOptions {
+        redirect: RedirectPolicy::RefuseRedirects,
+        timeout: Some(std::time::Duration::from_secs(30)),
+        ..ClientOptions::default()
+    });
+    get_from(&client, url.as_str(), token, cancel).await
+}
+
+async fn get_from(
+    client: &HttpxClient,
+    uri: &str,
+    token: &str,
+    cancel: &CancellationToken,
+) -> Result<(StatusCode, Vec<u8>), &'static str> {
+    for attempt in 0..super::MAX_ATTEMPTS {
+        let request = Request::get(uri)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(Bytes::new())
+            .map_err(|_| "invalid request")?;
+        let response = match client.execute(request, cancel).await {
+            Ok(response) => response,
+            Err(error) if attempt + 1 < super::MAX_ATTEMPTS && retryable_error(&error) => {
+                backoff(cancel, attempt).await?;
+                continue;
+            }
+            Err(_) => return Err("transport failure"),
+        };
+        let status = response.status();
+        let body = tokio::select! {
+            () = cancel.cancelled() => return Err("cancelled"),
+            body = noko_httpx::read_body(response, MAX_RESPONSE_BYTES as u64) => body.map_err(|_| "invalid response")?,
+        };
+        if super::retryable_status(status.as_u16()) && attempt + 1 < super::MAX_ATTEMPTS {
+            backoff(cancel, attempt).await?;
+            continue;
+        }
+        validate_json(&body).map_err(|_| "invalid response")?;
+        return Ok((status, body));
+    }
+    Err("transport failure")
+}
+
+async fn backoff(cancel: &CancellationToken, attempt: usize) -> Result<(), &'static str> {
+    tokio::select! {
+        () = cancel.cancelled() => Err("cancelled"),
+        () = tokio::time::sleep(std::time::Duration::from_millis(200 * (1 << attempt))) => Ok(()),
+    }
+}
+
+fn retryable_error(error: &HttpxError) -> bool {
+    let HttpxError::Transport { failure, source } = error else {
+        return false;
+    };
+    let stage = match failure.stage {
+        noko_httpx::Stage::Dns => super::Stage::Dns,
+        noko_httpx::Stage::Connect => super::Stage::Connect,
+        noko_httpx::Stage::Tls => super::Stage::Tls,
+        noko_httpx::Stage::RequestWriting | noko_httpx::Stage::RequestWritten => {
+            super::Stage::RequestWriting
+        }
+        noko_httpx::Stage::Response => super::Stage::ResponseReading,
+        noko_httpx::Stage::None => super::Stage::Other,
+    };
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(source.as_ref());
+    while let Some(error) = cause {
+        if let Some(error) = error.downcast_ref::<std::io::Error>() {
+            let kind = match error.kind() {
+                std::io::ErrorKind::TimedOut => super::Cause::Timeout,
+                std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable => {
+                    super::Cause::Offline
+                }
+                std::io::ErrorKind::ConnectionRefused => super::Cause::ConnectionRefused,
+                std::io::ErrorKind::ConnectionReset => super::Cause::Reset,
+                _ => super::Cause::Other,
+            };
+            if super::retryable(stage, kind) {
+                return true;
+            }
+        }
+        cause = error.source();
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn server_error_is_retried_at_most_three_times() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/object"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("{}"))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let client = HttpxClient::new(ClientOptions {
+            redirect: RedirectPolicy::RefuseRedirects,
+            ..ClientOptions::default()
+        });
+        let result = get_from(
+            &client,
+            &format!("{}/object", server.uri()),
+            "token",
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("response");
+        assert_eq!(result.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+    #[tokio::test]
+    async fn cancelled_backoff_returns_immediately() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert_eq!(backoff(&cancel, 0).await, Err("cancelled"));
+    }
+    #[test]
+    fn timeout_during_dns_retries_but_other_dns_failure_does_not() {
+        let failure = noko_httpx::DispatchFailure {
+            stage: noko_httpx::Stage::Dns,
+            last_stage: noko_httpx::Stage::Dns,
+            bytes_written: false,
+            reused_conn: false,
+            status: None,
+        };
+        let timeout = HttpxError::Transport {
+            failure,
+            source: Box::new(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        };
+        let other = HttpxError::Transport {
+            failure,
+            source: Box::new(std::io::Error::other("dns failure")),
+        };
+        assert!(retryable_error(&timeout));
+        assert!(!retryable_error(&other));
+    }
+}

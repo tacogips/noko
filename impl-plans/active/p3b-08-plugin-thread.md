@@ -1,7 +1,7 @@
 # IMPL-03B Wave 4: Thread Official Plugin (`crates/plugins/thread`, `bins/noko-thread-{reader,writer}`)
 
 **Plan ID**: `p3b-08-plugin-thread`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p3-plugin-resend-thread.md`
 **Depends On**: `p3b-02b-scaffold-web-storage-apple`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1.2–§1.4, §3.2, §7.2(1), §8 W4-D21-07); `formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean`
@@ -60,8 +60,8 @@ Run in foreground:
 2. `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-thread-core -p noko-plugin-thread-read -p noko-plugin-thread-write -p noko-plugin-thread-cli -p noko-plugin-thread-cli-reader -p noko-plugin-thread-cli-writer -p noko-thread-reader -p noko-thread-writer --all-targets --locked -- -D warnings` -> exit 0.
 3. `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-thread-core -p noko-plugin-thread-read -p noko-plugin-thread-write -p noko-plugin-thread-cli -p noko-plugin-thread-cli-reader -p noko-plugin-thread-cli-writer -p noko-thread-reader -p noko-thread-writer --locked` -> exit 0.
 
-- [ ] All 6 Thread library crates and 2 isolated binaries implemented (`< 1000` lines/file, `unsafe_code = "forbid"`).
-- [ ] All offline tests and verification commands pass under `--locked`; Progress Log updated.
+- [x] All 6 Thread library crates and 2 isolated binaries implemented (`< 1000` lines/file, `unsafe_code = "forbid"`).
+- [x] All offline tests and verification commands pass under `--locked`; Progress Log updated.
 
 ---
 
@@ -69,3 +69,12 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B` Wave 4.
+
+### Session: 2026-11-29 (implementation)
+- Implemented Thread core, isolated reader and writer crates, CLI dispatch, and binaries.
+- Independent offline scoped fmt and clippy passed; nextest passed 20 tests, 0 failed. Logs: `tmp/impl-03b-p3b-plugins-social-web-apple/p3b-08-plugin-thread/{fmt,clippy,nextest}-selfcheck-final.log`.
+- Formal reviews and serial integration remain downstream.
+
+### Session: 2026-11-29 (review revision)
+- Addressed IMPL-03B-THREAD-01: parse attached and separated CLI options, reject malformed tokens, and test privacy flags, reader validation, and secret handling.
+- Scoped offline fmt and clippy passed; nextest passed 24 tests with no failures. Fresh logs: `tmp/impl-03b-p3b-plugins-social-web-apple/p3b-08-plugin-thread/thread-01-final2-{fmt,clippy,nextest}.log`. Independent review remains pending.

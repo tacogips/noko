@@ -1,7 +1,7 @@
 # IMPL-03B Wave 4: Anydoc Official Plugin (`crates/plugins/anydoc`, `bins/noko-anydoc`)
 
 **Plan ID**: `p3b-12-plugin-anydoc`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p3-plugin-s3-anydoc.md`
 **Depends On**: `p3b-02b-scaffold-web-storage-apple`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1.2–§1.4 `IMPL-03B-DR-01`/`DR-04`, §5.2, §7.2(4), §8 W4-D21-11); `formal/NokoSpec/Plugins/SocialWebApple/S3AnydocPolicy.lean`
@@ -89,3 +89,11 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B` Wave 4.
+
+### Session: 2026-11-29 (implementation)
+- Implemented initial core format aliases, format precedence, limits, UTF-8 truncation, byte-only engine interface, and converter selection policy with focused unit tests.
+- Remaining: content detection, safe root reader and race suite, native and external converters, CLI/workflow wiring, 12-format fixtures, and full acceptance verification. The suggested `noko-memory` DEFLATE reference contains no decoder; a local bounded implementation remains necessary.
+
+### Session: 2026-11-29 (continuation 1)
+- Added fd-relative reader with race hooks and tests, an operator-exec backend, initial native ZIP/DEFLATE and format extractors, and workflow validation and envelope helpers.
+- Acceptance remains open: standalone and workflow execution are not wired; real-format conversion fidelity, particularly OLE, PDF streams and spreadsheet shared strings, remains incomplete. Native fixtures and execution bounds require further work. External failure/cancellation cleanup requires tests.

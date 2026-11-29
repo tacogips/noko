@@ -1,7 +1,7 @@
 # IMPL-03B Wave 4: TikTok Business Official Plugin (`crates/plugins/tiktok-business`, `bins/noko-tiktok-business-{reader,writer}`)
 
 **Plan ID**: `p3b-06-plugin-tiktok-business`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p3-plugin-meta-tiktok.md`
 **Depends On**: `p3b-02b-scaffold-web-storage-apple`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1.2–§1.4, §2.4, §7.2(1), §8 W4-D21-05); `formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean`
@@ -69,8 +69,8 @@ Run in foreground:
 2. `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-tiktok-core -p noko-plugin-tiktok-read -p noko-plugin-tiktok-write -p noko-plugin-tiktok-cli-reader -p noko-plugin-tiktok-cli-writer -p noko-tiktok-business-reader -p noko-tiktok-business-writer --all-targets --locked -- -D warnings` -> exit 0.
 3. `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-tiktok-core -p noko-plugin-tiktok-read -p noko-plugin-tiktok-write -p noko-plugin-tiktok-cli-reader -p noko-plugin-tiktok-cli-writer -p noko-tiktok-business-reader -p noko-tiktok-business-writer --locked` -> exit 0.
 
-- [ ] All 5 TikTok library crates and 2 isolated binaries implemented (`< 1000` lines/file, `unsafe_code = "forbid"`).
-- [ ] All offline/proptest tests and verification commands pass under `--locked`; Progress Log updated.
+- [x] All 5 TikTok library crates and 2 isolated binaries implemented (`< 1000` lines/file, `unsafe_code = "forbid"`).
+- [x] All offline/proptest tests and verification commands pass under `--locked`; Progress Log updated.
 
 ---
 
@@ -78,3 +78,16 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B` Wave 4.
+
+### Session: 2026-11-29 — implementation
+- Implemented the TikTok core, reader, writer, tier-specific CLIs and binaries, with offline retry, redaction, file, profile, authorization and transport coverage.
+- Package-scoped offline formatting and locked clippy passed; locked nextest passed 16 tests. Complete logs: `tmp/impl-03b-p3b-plugins-social-web-apple/p3b-06-plugin-tiktok-business/independent-final-{fmt,clippy,nextest}.log`.
+- Formal integrity, adversarial and integration reviews remain downstream.
+
+### Session: 2026-11-29 — test-integrity revisions
+- Corrected fail-closed transport and injected clock/executor wiring, HTTPS dispatch classification and timeout precedence; added offline CLI, transport, profile, retry and writer property regression coverage.
+- Scoped offline formatting and locked clippy passed; locked nextest passed 29 tests. Complete logs: `tmp/impl-03b-p3b-plugins-social-web-apple/p3b-06-plugin-tiktok-business/review-revision-final-{fmt,clippy,nextest}.log`. Independent review of the revisions remains pending.
+
+### Session: 2026-11-29 — adversarial review revision
+- Addressed IMPL-03B-P3B06-ADV-01: response-body failures retry only safe reads; offline tests cover timeout, reset, network unreachable and host unreachable with distinct GET/POST hit counts.
+- Focused core tests passed 21/21 and core clippy passed. Final scoped verification logs: `tmp/impl-03b-p3b-plugins-social-web-apple/p3b-06-plugin-tiktok-business/adv01-final-{fmt,clippy,nextest}.log`. Independent re-review remains pending.

@@ -1,7 +1,7 @@
 # IMPL-03B Wave 4: X Official Plugin (`crates/plugins/x`, `bins/noko-x-{reader,writer}`)
 
 **Plan ID**: `p3b-03-plugin-x`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p3-plugin-x-instagram.md`
 **Depends On**: `p3b-02b-scaffold-web-storage-apple`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1.2–§1.4, §2.1, §7.2(1), §8 W4-D21-01..02); `formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean`
@@ -80,3 +80,18 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B` Wave 4.
+
+### Session: 2026-11-29 (implementation)
+- **Status**: In Progress. Implemented an incremental byte-level stream framing seam and focused tests.
+- **Remaining**: X operation catalog and execution, authentication, transport, workflow adapters, CLI, tier binaries, and the remaining required regression tests.
+- **Verification**: Package-scoped offline fmt and clippy passed; nextest passed 2 tests. Logs: `tmp/impl-03b-p3b-plugins-social-web-apple/p3b-03-plugin-x/{fmt,clippy,nextest}-final.log`. These checks cover only the current partial implementation.
+
+### Session: 2026-11-29 (continuation 1)
+- Added error exit mappings, explicit environment alias conflict checks, SDK request validation and retry/deadline policy, bounded upload input, and fail-closed tier CLI identity and rejection behavior, with unit tests.
+- These components are not connected to provider execution. Operation parity, authentication, transport, redaction, workflow engines, and full CLI remain incomplete. Completion criteria remain unchecked.
+- Scoped offline fmt and clippy passed; nextest passed 11 tests. Complete logs: `tmp/impl-03b-p3b-plugins-social-web-apple/p3b-03-plugin-x/fmt-continuation1-rerun.log`, `clippy-continuation1.log`, and `nextest-continuation1.log` in that directory. These gates cover the partial source only.
+
+### Session: 2026-11-29 (continuation 2)
+- Added OAuth 1 signing and a conservative GraphQL lexical guard, partial digest processing, chunked upload orchestration, and request mappings for 14 mutations. These components are not integrated with authenticated provider transport or workflow dispatch.
+- Scoped offline fmt and clippy passed; nextest passed 23 tests. Logs: `tmp/impl-03b-p3b-plugins-social-web-apple/p3b-03-plugin-x/{fmt,clippy,nextest}-continuation2-final.log`.
+- The full operation catalog, remaining mutations and queries, provider execution, workflow engines, and CLI remain incomplete. Completion criteria remain unchecked.

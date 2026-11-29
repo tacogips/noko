@@ -1,0 +1,18 @@
+id = "webhooky"
+name = "webhooky"
+version = "0.1.0"
+min_noko_version = "0.1.0"
+description = "webhooky integration"
+platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+
+[[actions]]
+name = "stream"
+executable = "noko-webhooky"
+workflow_ids = ["noko/webhooky-stream"]
+host_scopes = []
+
+[[actions]]
+name = "verify"
+executable = "noko-webhooky"
+workflow_ids = ["noko/webhooky-verify"]
+host_scopes = []

@@ -1,0 +1,30 @@
+id = "x"
+name = "x"
+version = "0.1.0"
+min_noko_version = "0.1.0"
+description = "x integration"
+platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+
+[[actions]]
+name = "read"
+executable = "noko-x-reader"
+workflow_ids = ["noko/x-read", "riela/x-gateway-read", "riela/x-gateway-reader"]
+host_scopes = []
+
+[[actions]]
+name = "collect"
+executable = "noko-x-reader"
+workflow_ids = ["noko/x-collect", "riela/x-collect"]
+host_scopes = []
+
+[[actions]]
+name = "digest"
+executable = "noko-x-reader"
+workflow_ids = ["noko/x-digest", "riela/x-digest"]
+host_scopes = []
+
+[[actions]]
+name = "write"
+executable = "noko-x-writer"
+workflow_ids = ["noko/x-write", "riela/x-gateway-write"]
+host_scopes = []

@@ -1,7 +1,7 @@
 # IMPL-03B Wave 1: Release-Units Catalog-Wide Meta Broker Exclusion & D16 Apple Standalone Alignment
 
 **Plan ID**: `p3b-01-release-units-validation`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrellas**: `impl-plans/active/p3-plugin-meta-tiktok.md`, `impl-plans/active/p3-apple-macos.md`
 **Depends On**: None
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1.4 `IMPL-03B-DR-02`, §2.3, §6.1, §9.2); `design-docs/specs/architecture.md` (§3.8, §7.1); `design-docs/specs/decisions.md` (`D12`, `D14`, `D16`, `D20`)
@@ -69,9 +69,9 @@ Run in foreground:
 2. `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-release-units --all-targets --locked -- -D warnings` -> exit 0, zero warnings.
 3. `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-release-units --locked` -> exit 0, all existing + new broker/apple fixtures pass.
 
-- [ ] Both `validate_workspace_catalog` and `validate_present_workspace_catalog` enforce catalog-wide Meta broker exclusion across `actions`, `events`, and `startup`.
-- [ ] `validate_present_workspace_catalog` accepts `crates/plugins/apple/` without `noko-plugin.toml` while both validators reject `crates/plugins/apple/noko-plugin.toml`.
-- [ ] All positive and negative regression fixtures pass under `--locked`; Progress Log updated below.
+- [x] Both `validate_workspace_catalog` and `validate_present_workspace_catalog` enforce catalog-wide Meta broker exclusion across `actions`, `events`, and `startup`.
+- [x] `validate_present_workspace_catalog` accepts `crates/plugins/apple/` without `noko-plugin.toml` while both validators reject `crates/plugins/apple/noko-plugin.toml`.
+- [x] All positive and negative regression fixtures pass under `--locked`; Progress Log updated below.
 
 ---
 
@@ -79,3 +79,8 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B` Wave 1.
+
+### Session: 2026-11-29 — implementation
+- Implemented catalog-wide broker exclusion and D16 Apple directory handling in both validators, with positive and negative regression fixtures.
+- Offline scoped fmt and locked Clippy passed; locked nextest passed 6 tests. Logs are under `tmp/impl-03b-p3b-plugins-social-web-apple/p3b-01-release-units-validation/`.
+- Formal review and workflow finalization remain downstream.

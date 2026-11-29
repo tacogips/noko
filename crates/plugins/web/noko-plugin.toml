@@ -1,0 +1,30 @@
+id = "web"
+name = "web"
+version = "0.1.0"
+min_noko_version = "0.1.0"
+description = "web integration"
+platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+
+[[actions]]
+name = "collect"
+executable = "noko-web"
+workflow_ids = ["noko/web-collect", "riela/web-collect"]
+host_scopes = []
+
+[[actions]]
+name = "fetch"
+executable = "noko-web"
+workflow_ids = ["noko/web-fetch"]
+host_scopes = []
+
+[[actions]]
+name = "rest"
+executable = "noko-web"
+workflow_ids = ["noko/web-rest"]
+host_scopes = []
+
+[[actions]]
+name = "strategy"
+executable = "noko-web"
+workflow_ids = ["noko/web-strategy"]
+host_scopes = []

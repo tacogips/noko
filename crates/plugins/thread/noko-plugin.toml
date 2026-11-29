@@ -1,0 +1,18 @@
+id = "thread"
+name = "thread"
+version = "0.1.0"
+min_noko_version = "0.1.0"
+description = "thread integration"
+platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+
+[[actions]]
+name = "read"
+executable = "noko-thread-reader"
+workflow_ids = ["noko/thread-read", "riela/thread-gateway-read"]
+host_scopes = []
+
+[[actions]]
+name = "write"
+executable = "noko-thread-writer"
+workflow_ids = ["noko/thread-write", "riela/thread-gateway-write"]
+host_scopes = []

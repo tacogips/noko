@@ -1,7 +1,7 @@
 # IMPL-03B Wave 4: Resend Official Plugin (`crates/plugins/resend`, `bins/noko-resend-{reader,writer}`)
 
 **Plan ID**: `p3b-07-plugin-resend`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p3-plugin-resend-thread.md`
 **Depends On**: `p3b-02b-scaffold-web-storage-apple`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1.2–§1.4, §3.1, §7.2(1), §8 W4-D21-06); `formal/NokoSpec/Plugins/SocialWebApple/SocialTierPolicy.lean`
@@ -72,3 +72,17 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B` Wave 4.
+
+### Session: 2026-11-29 — partial implementation
+- Added initial retry, redirect, transport, environment selection, redaction, webhook, user-map, and command-matching seams.
+- Remaining: 43 read and 55 write operations, CLI binaries, complete credential and issued-secret handling, and the full required behavioral test matrix. Completion criteria remain open.
+- Verification results are recorded in plan-local evidence; passing partial tests do not establish acceptance.
+
+### Continuation: 2026-11-29
+- Added operation registries, tier CLI wiring, scoped contact and CSV helpers, validation, credential and response-redaction seams, and offline tests.
+- Remaining: verify command and endpoint parity, wire optional CSV import fields, complete model and CLI option coverage, and complete issued-secret and transport behavioral matrix. Both completion criteria remain open.
+- Final scoped gate results are recorded in the plan-local continuation evidence.
+
+### Continuation 2: 2026-11-29
+- Added CSV import options, endpoint ID flags, credential and issued-secret coverage, webhook header handling, and retry/redirect tests. Corrected operation path placeholders.
+- Scoped fmt and clippy passed; nextest passed 29 tests (see continuation-2-final logs). Complete resource models, per-command argument and query behavior, and full transport and failed-response security verification remain incomplete. Completion criteria remain open.

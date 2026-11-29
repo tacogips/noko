@@ -1,0 +1,18 @@
+id = "instagram"
+name = "instagram"
+version = "0.1.0"
+min_noko_version = "0.1.0"
+description = "instagram integration"
+platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+
+[[actions]]
+name = "read"
+executable = "noko-instagram-reader"
+workflow_ids = ["noko/instagram-read", "riela/instagram-gateway-read"]
+host_scopes = []
+
+[[actions]]
+name = "write"
+executable = "noko-instagram-writer"
+workflow_ids = ["noko/instagram-write", "riela/instagram-gateway-write"]
+host_scopes = []
