@@ -1,3 +1,15 @@
+mod approvals;
+#[cfg(unix)]
+mod home;
+#[cfg(unix)]
+mod homeauth;
+#[cfg(unix)]
+mod homeauth_extra;
+mod rate_limits;
+#[cfg(unix)]
+mod session;
+mod stderr_limits;
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -272,4 +284,199 @@ fn approvals_never_accept_cancelled_unknown_or_none() {
         "accept"
     );
     assert!(approval_response("unknown", PermissionMode::Ask, &options, &allow, false).is_none());
+}
+
+#[test]
+fn translation_maps_supported_flags_and_schema() {
+    use noko_ai_agents::{
+        core::{EnvMap, PermissionMode},
+        driver::codex::translate::translate,
+    };
+    let env = EnvMap::new();
+    for flag in ["-c", "--config"] {
+        let result = translate(
+            &[flag.into(), "model_reasoning_effort=high".into()],
+            false,
+            PermissionMode::Ask,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(result.turn.effort.as_deref(), Some("high"));
+        assert!(
+            translate(
+                &[flag.into(), "approval_policy=on-failure".into()],
+                false,
+                PermissionMode::Ask,
+                &env
+            )
+            .is_err()
+        );
+    }
+    for flag in ["--enable", "--disable", "-p", "--profile"] {
+        let result = translate(
+            &[flag.into(), "setting".into()],
+            false,
+            PermissionMode::Ask,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(result.launch_args, [flag, "setting"]);
+    }
+    for flag in ["-s", "--sandbox"] {
+        assert_eq!(
+            translate(
+                &[flag.into(), "read-only".into()],
+                false,
+                PermissionMode::Ask,
+                &env
+            )
+            .unwrap()
+            .thread
+            .sandbox
+            .as_deref(),
+            Some("read-only")
+        );
+    }
+    for flag in ["-a", "--ask-for-approval"] {
+        assert_eq!(
+            translate(
+                &[flag.into(), "on-request".into()],
+                false,
+                PermissionMode::Ask,
+                &env
+            )
+            .unwrap()
+            .thread
+            .approval_policy
+            .as_deref(),
+            Some("on-request")
+        );
+        assert!(
+            translate(
+                &[flag.into(), "on-failure".into()],
+                false,
+                PermissionMode::Ask,
+                &env
+            )
+            .is_err()
+        );
+    }
+    for flag in ["-i", "--image"] {
+        assert_eq!(
+            translate(
+                &[flag.into(), "image.png".into()],
+                false,
+                PermissionMode::Ask,
+                &env
+            )
+            .unwrap()
+            .turn
+            .images,
+            [std::path::PathBuf::from("image.png")]
+        );
+    }
+    for flag in ["-m", "--model"] {
+        assert_eq!(
+            translate(
+                &[flag.into(), "model".into()],
+                false,
+                PermissionMode::Ask,
+                &env
+            )
+            .unwrap()
+            .thread
+            .model
+            .as_deref(),
+            Some("model")
+        );
+    }
+    for flag in ["-C", "--cd"] {
+        assert_eq!(
+            translate(
+                &[flag.into(), "/work".into()],
+                false,
+                PermissionMode::Ask,
+                &env
+            )
+            .unwrap()
+            .thread
+            .cwd
+            .as_deref(),
+            Some("/work")
+        );
+    }
+    for flag in ["--ignore-user-config", "--ignore-rules"] {
+        assert!(
+            translate(&[flag.into()], false, PermissionMode::Ask, &env)
+                .unwrap()
+                .private_home
+        );
+    }
+    let bypass = translate(
+        &["--dangerously-bypass-approvals-and-sandbox".into()],
+        false,
+        PermissionMode::Ask,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(bypass.thread.sandbox.as_deref(), Some("danger-full-access"));
+    assert_eq!(bypass.thread.approval_policy.as_deref(), Some("never"));
+    let ephemeral = translate(&["--ephemeral".into()], false, PermissionMode::Ask, &env).unwrap();
+    assert!(ephemeral.ephemeral && ephemeral.thread.ephemeral);
+    let noop = translate(
+        &[
+            "--skip-git-repo-check".into(),
+            "--json".into(),
+            "--color".into(),
+            "never".into(),
+        ],
+        false,
+        PermissionMode::Ask,
+        &env,
+    )
+    .unwrap();
+    assert!(noop.launch_args.is_empty());
+    let strict = translate(
+        &["--strict-config".into()],
+        false,
+        PermissionMode::Ask,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(strict.launch_args, ["--strict-config"]);
+    let dir = tempfile::tempdir().unwrap();
+    let schema = dir.path().join("schema.json");
+    std::fs::write(&schema, br#"{"type":"object"}"#).unwrap();
+    let args = vec![
+        "--output-schema".into(),
+        schema.to_string_lossy().into_owned(),
+    ];
+    assert_eq!(
+        translate(&args, false, PermissionMode::Ask, &env)
+            .unwrap()
+            .turn
+            .output_schema
+            .unwrap()["type"],
+        "object"
+    );
+    std::fs::write(&schema, b"[]").unwrap();
+    assert!(translate(&args, false, PermissionMode::Ask, &env).is_err());
+}
+
+proptest::proptest! {
+    #[test]
+    fn translation_value_forms_agree_and_unknown_values_are_redacted(value in "[a-zA-Z0-9]{1,32}") {
+        use noko_ai_agents::{core::{EnvMap, PermissionMode}, driver::codex::translate::translate};
+        let env = EnvMap::new();
+        for flag in ["--enable", "--disable", "--profile", "--sandbox", "--ask-for-approval", "--image", "--model", "--cd", "--color"] {
+            let separate = translate(&[flag.into(), value.clone()], false, PermissionMode::Ask, &env).unwrap();
+            let inline = translate(&[format!("{flag}={value}")], false, PermissionMode::Ask, &env).unwrap();
+            proptest::prop_assert_eq!(separate, inline);
+        }
+        let secret = format!("secret-marker-{value}");
+        let unknown = translate(&[format!("--unknown={secret}")], false, PermissionMode::Ask, &env).unwrap_err().to_string();
+        proptest::prop_assert!(!unknown.contains(&secret));
+        let positional = translate(std::slice::from_ref(&secret), false, PermissionMode::Ask, &env).unwrap_err().to_string();
+        proptest::prop_assert!(!positional.contains(&secret));
+    }
 }

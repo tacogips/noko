@@ -1,7 +1,7 @@
 # IMPL-02-CONT-v2 Wave 1: Dual-Stack ACP Agent, Unified v2 Settlement & Error Frames, and In-Process Host
 
 **Plan ID**: `p2-05-agent-inproc`
-**Status**: In Progress (Normalized for `IMPL-02-CONT-v2`)
+**Status**: Completed
 **Parent Umbrella**: `impl-plans/active/p2-aiagents-agent-cli-embed.md`
 **Depends On**: `[]` (`p2-01-workspace-core-contracts` and `p2-02-routing-policy` are already landed in HEAD)
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§§1.1 item 3, 2.2, 2.5, 5.1, 5.5, 7.2, 8.1 item 3); `formal/NokoSpec/Protocol/AcpStateMachine.lean`; `formal/NokoSpec/Agents/AgentDriverPolicy.lean`
@@ -123,9 +123,9 @@ Run in foreground from repo root (all must exit `0`; scoped strictly to owned fi
 
 ### Completion Criteria
 
-- [ ] `src/agent/` and `src/inproc/` implement unified v2 outcome classification/settlement/embedded-error rendering, structured `map_error`, and all session lifecycle contracts with zero `driver::*` imports, zero edits to `noko-acp`, zero `std::env` calls, and every `.rs` file `< 1000` lines.
-- [ ] `tests/agent_inproc.rs` is migrated to `tests/agent_inproc/main.rs` + submodules (every file `< 1000` lines, `--test agent_inproc` preserved), and all existing 13 tests plus all new v2 error/cancelled-Ok/lifecycle/permission regressions pass under `--locked`.
-- [ ] All 3 verification commands exit `0`; Progress Log updated below.
+- [x] `src/agent/` and `src/inproc/` implement unified v2 outcome classification/settlement/embedded-error rendering, structured `map_error`, and all session lifecycle contracts with zero `driver::*` imports, zero edits to `noko-acp`, zero `std::env` calls, and every `.rs` file `< 1000` lines.
+- [x] `tests/agent_inproc.rs` is migrated to `tests/agent_inproc/main.rs` + submodules (every file `< 1000` lines, `--test agent_inproc` preserved), and all existing 13 tests plus all new v2 error/cancelled-Ok/lifecycle/permission regressions pass under `--locked`.
+- [x] All 3 verification commands exit `0`; Progress Log updated below.
 
 ---
 
@@ -159,3 +159,16 @@ Run in foreground from repo root (all must exit `0`; scoped strictly to owned fi
 ### Session: 2026-11-29 — Step 4 plan normalization (`IMPL-02-CONT-v2`)
 - **Status**: Ready (Wave 1 parallel with `p2-09-codex-driver`).
 - **Notes**: Normalized against accepted `design-docs/specs/design-aiagents-acp.md` §§5.5 and 8.1 (`IMPL02-CONT-P205-V2-ERROR-STOP-REASON`, `IMPL02-DES-P205-CANCEL-SETTLEMENT`), added `crates/ai-agents/noko-ai-agents/tests/agent_inproc` to `writePaths` for standard Cargo multi-file test split keeping `--test agent_inproc` intact and every file `< 1000` lines, and pinned structured `map_error`, unified v2 settlement/idle classification, and all missing lifecycle/permission/v2-error regressions.
+
+### Session: 2026-11-29 — IMPL-02-CONT-v2 implementation
+- Implemented structured v2 errors and unified settlement, session lifecycle handling, retained replay, and the multi-file integration test target. Added outcome, lifecycle, concurrency, and permission regressions.
+- Preliminary scoped format and Clippy checks passed; nextest passed 22 tests. Logs are under `tmp/impl-02-cont-v2-p2-aiagents/p2-05-agent-inproc/final-*-01.log`. Subsequent self-check corrections require a fresh final run.
+- Formal review and any review-dependent completion record remain downstream.
+- Final-source scoped rustfmt exited 0 and nextest passed 23 tests; logs: `final-fmt-02.log` and `final-nextest-02.log` in the evidence directory above. Scoped Clippy exited 101 on `src/driver/codex/homeauth.rs:182` (`collapsible_if`), a concurrent sibling-owned change; log: `final-clippy-02.log`. Rerun after the sibling correction. Completion criteria remain unchecked pending that gate and review.
+- Self-check corrected replay message and tool identity across turns and close/resume, added a multi-turn regression, and addressed terminal admission failure cleanup. Current scoped rustfmt exited 0 and nextest passed 24 tests (`final-fmt-03.log`, `final-nextest-03.log`). Clippy exited 101 on the sibling-owned `src/driver/codex/homeauth.rs:284` (`collapsible_if`); `final-clippy-03.log` contains the complete output. Rerun after the sibling resolves the warning.
+- Continuation: scoped rustfmt exited 0 and nextest passed 24 tests (`continuation-fmt-01.log`, `continuation-nextest-01.log`). Clippy exited 101 on sibling-owned `src/driver/codex/homeauth.rs:289` and `:355`; see `continuation-clippy-01.log`. The Clippy criterion remains open until the sibling changes pass the scoped gate.
+- Continuation 2: all three scoped verification commands exited 0; nextest passed 24 tests. Complete logs: `continuation-fmt-02.log`, `continuation-clippy-02.log`, and `continuation-nextest-02.log` in the evidence directory above. Implementation verification is complete; formal review and its completion record remain downstream.
+- Adversarial review repairs: P205-ADV-001 orders cancellation admission before active-token cancellation; P205-ADV-002 preserves nonempty vendor session IDs across clean turns and resume; P205-ADV-003 rejects configuration mutations on inactive sessions. Added three regressions. Scoped rustfmt and Clippy exited 0; nextest passed 27 tests. Complete logs: `adv-fmt-01.log`, `adv-clippy-01.log`, `adv-nextest-01.log` in the evidence directory above. Independent re-review remains pending.
+
+### Session: 2026-11-29 — Step 8 completion alignment (`IMPL-02-CONT-v2`)
+- **Status**: Completed. Accepted through test-integrity, adversarial, and combined-tree integration review (`wave-009`; full-workspace verification logs in `tmp/impl-02-cont-v2-p2-aiagents/reconcile-wave-009/{fmt-workspace,clippy-workspace,nextest-workspace,nextest-noko-archtest}.log`). Ready for archive to `impl-plans/completed/p2-05-agent-inproc.md`.

@@ -76,3 +76,124 @@ impl Transport for CodexIngressFilterTransport {
         self.inner.close()
     }
 }
+
+/// Reads the raw subscription limits over the Codex app-server stdio protocol.
+pub async fn read_rate_limits(
+    executable: &str,
+    env: &crate::core::EnvMap,
+    clock: Arc<dyn noko_clock::Clock>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<serde_json::Value, crate::core::AgentError> {
+    use crate::{
+        core::{AgentError, ChildEnvironment},
+        driver::proc::{
+            BoundedLineFramer, DEFAULT_KILL_GRACE, MAX_STREAM_LINE_BYTES, READ_CHUNK_BYTES,
+            StderrTail, spawn_piped_group, terminate_process_group,
+        },
+    };
+    use noko_acp::conn::{AdmissionFuture, Conn, ConnHandler, Disposition, NotificationFuture};
+    use noko_acp::wire::RequestId;
+    use tokio::io::AsyncReadExt;
+    use tokio_util::sync::CancellationToken;
+
+    struct Handler;
+    impl ConnHandler for Handler {
+        fn on_request<'a>(
+            &'a self,
+            _: &'a RequestId,
+            _: &'a str,
+            _: serde_json::Value,
+            _: CancellationToken,
+        ) -> AdmissionFuture<'a> {
+            Box::pin(async { Disposition::Unhandled })
+        }
+        fn on_notify<'a>(&'a self, _: &'a str, _: serde_json::Value) -> NotificationFuture<'a> {
+            Box::pin(async {})
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
+    let (mut child, pgid) = spawn_piped_group(
+        executable,
+        &["app-server".into()],
+        None,
+        env,
+        &ChildEnvironment::new(),
+    )
+    .map_err(|error| AgentError::Process(error.to_string()))?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stdin = child.stdin.take().expect("piped stdin");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let overflow = Arc::new(AtomicBool::new(false));
+    let transport = Arc::new(CodexIngressFilterTransport::from_streams(
+        stdout, stdin, overflow,
+    ));
+    let conn = Conn::new(
+        transport,
+        Dialect::codex_app_server(),
+        Arc::new(Handler),
+        None,
+    );
+    let stderr_failure = CancellationToken::new();
+    let stderr_signal = stderr_failure.clone();
+    let stderr_task = tokio::spawn(async move {
+        let mut framer = BoundedLineFramer::new(MAX_STREAM_LINE_BYTES);
+        let mut tail = StderrTail::new();
+        let redactor = noko_redact::Redactor::new();
+        let mut buf = vec![0; READ_CHUNK_BYTES];
+        loop {
+            let n = match stderr.read(&mut buf).await {
+                Ok(n) => n,
+                Err(_) => {
+                    stderr_signal.cancel();
+                    break;
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            match framer.push_chunk(&buf[..n]) {
+                Ok(lines) => {
+                    for line in lines {
+                        tail.push(&line, &redactor);
+                    }
+                }
+                Err(_) => {
+                    stderr_signal.cancel();
+                    break;
+                }
+            }
+        }
+    });
+    async fn call(
+        conn: &Conn,
+        cancel: &CancellationToken,
+        stderr_failure: &CancellationToken,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, AgentError> {
+        let req_cancel = CancellationToken::new();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(AgentError::Cancelled),
+            _ = stderr_failure.cancelled() => Err(AgentError::Transport { code: -32012, message: "Codex stderr failure".into(), unknown_outcome: false }),
+            reply = conn.call(&req_cancel, method, params) => reply.map_err(|error| AgentError::Transport { code: -32012, message: error.message, unknown_outcome: false }),
+        }
+    }
+    let result = async {
+        call(&conn, &cancel, &stderr_failure, "initialize", serde_json::json!({"clientInfo": {"name": "noko", "version": env!("CARGO_PKG_VERSION")}})).await?;
+        conn.notify("initialized", serde_json::json!({})).map_err(|error| AgentError::Transport { code: -32012, message: error.message, unknown_outcome: false })?;
+        call(&conn, &cancel, &stderr_failure, "account/rateLimits/read", serde_json::json!({})).await
+    }.await;
+    tokio::select! { _ = conn.close() => {}, _ = clock.sleep(DEFAULT_KILL_GRACE) => {} }
+    if let Some(pgid) = pgid {
+        terminate_process_group(pgid, DEFAULT_KILL_GRACE, clock.as_ref()).await;
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    stderr_task.abort();
+    let _ = stderr_task.await;
+    result
+}

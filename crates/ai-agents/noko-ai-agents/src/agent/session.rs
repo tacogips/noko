@@ -1,15 +1,16 @@
+use super::session_helpers::{
+    config_options, input, invalid, map_error, map_error_ref, mcp, normalized_path, session_id,
+};
 use super::{Agent, PermissionBridge, StreamBridge, V1_META_KEY, V2_META_KEY};
 use crate::{
-    core::{
-        AgentError, ChildEnvironment, Effort, ImageInput, McpServer, PermissionMode, SessionConfig,
-        TurnInput,
-    },
+    core::{AgentError, Effort, PermissionMode, TurnInput},
     executor::{BoxFuture, ClientHandle, Session},
     routing::{AcpMcpMode, validate_mcp_servers},
 };
 use noko_acp::{
     conn::{Disposition, HandlerError},
     server::turn::{Submission, TurnCoordinator},
+    types::shared::{decode_list_cursor, encode_list_cursor},
     wire::{AcpError, ErrorCode},
 };
 use serde_json::{Value, json};
@@ -23,16 +24,21 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) struct SessionEntry {
     pub session: Mutex<Box<dyn Session>>,
-    pub cancel: CancellationToken,
+    cancel: Mutex<CancellationToken>,
+    pub(super) closed: std::sync::atomic::AtomicBool,
+    history: Arc<std::sync::Mutex<Vec<Value>>>,
+    updated_at: Mutex<noko_clock::InstantUtc>,
+    pub(super) lifecycle: Mutex<Option<tokio::task::JoinHandle<Result<(), AgentError>>>>,
     active: Mutex<Option<CancellationToken>>,
     next_turn: std::sync::atomic::AtomicU64,
+    next_message: std::sync::atomic::AtomicU64,
     permission_turn: Arc<std::sync::atomic::AtomicU64>,
     config: Mutex<crate::core::SessionConfig>,
     admission: Mutex<Admission>,
 }
 impl SessionEntry {
     pub(super) async fn cancel_all(&self) {
-        self.cancel.cancel();
+        self.cancel.lock().await.cancel();
         let mut admission = self.admission.lock().await;
         for id in admission.coordinator.handle_session_cancel() {
             if let Some(record) = admission.turns.get(&id) {
@@ -65,161 +71,12 @@ struct Admission {
 struct TurnRecord {
     state: watch::Sender<u8>,
     started: bool,
+    message_id: String,
+    stream_turn: u64,
 }
 
 pub(super) fn internal(message: &str) -> AcpError {
     AcpError::new(ErrorCode::InternalError, message)
-}
-fn invalid(message: &str) -> AcpError {
-    AcpError::new(ErrorCode::InvalidParams, message)
-}
-fn map_error(error: AgentError) -> AcpError {
-    match error {
-        AgentError::Cancelled => AcpError::new(ErrorCode::RequestCancelled, "cancelled"),
-        AgentError::InvalidParams(message) => invalid(&message),
-        AgentError::Protocol { code, message } | AgentError::Transport { code, message, .. } => {
-            AcpError {
-                code,
-                message,
-                data: None,
-            }
-        }
-        other => internal(&other.to_string()),
-    }
-}
-fn session_id(params: &Value) -> Result<&str, AcpError> {
-    params
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid("sessionId required"))
-}
-fn input(params: &Value) -> TurnInput {
-    let prompt = params
-        .get("prompt")
-        .and_then(Value::as_array)
-        .map(|blocks| {
-            blocks
-                .iter()
-                .filter_map(|b| b.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("")
-        })
-        .or_else(|| {
-            params
-                .get("prompt")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_default();
-    TurnInput {
-        prompt,
-        images: params
-            .get("prompt")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|item| item.get("type").and_then(Value::as_str) == Some("image"))
-                    .map(|item| ImageInput {
-                        mime_type: item
-                            .get("mimeType")
-                            .and_then(Value::as_str)
-                            .unwrap_or("application/octet-stream")
-                            .into(),
-                        data_base64: item.get("data").and_then(Value::as_str).map(str::to_owned),
-                        local_path: item.get("path").and_then(Value::as_str).map(PathBuf::from),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-        output_schema: params.get("outputSchema").cloned(),
-        model_override: None,
-        effort_override: None,
-    }
-}
-fn mcp(params: &Value) -> Result<Vec<McpServer>, AcpError> {
-    let Some(raw) = params.get("mcpServers") else {
-        return Ok(Vec::new());
-    };
-    let array = raw
-        .as_array()
-        .ok_or_else(|| invalid("mcpServers must be an array"))?;
-    array
-        .iter()
-        .map(|item| {
-            let mut env = ChildEnvironment::new();
-            if let Some(entries) = item.get("env") {
-                for entry in entries
-                    .as_array()
-                    .ok_or_else(|| invalid("invalid MCP environment"))?
-                {
-                    let name = entry
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| invalid("invalid MCP environment name"))?;
-                    let value = entry
-                        .get("value")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| invalid("invalid MCP environment value"))?;
-                    env.insert(name, value);
-                }
-            }
-            let args = match item.get("args") {
-                None => Vec::new(),
-                Some(args) => args
-                    .as_array()
-                    .ok_or_else(|| invalid("invalid MCP arguments"))?
-                    .iter()
-                    .map(|arg| {
-                        arg.as_str()
-                            .map(str::to_owned)
-                            .ok_or_else(|| invalid("invalid MCP argument"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            };
-            Ok(McpServer {
-                name: item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| invalid("MCP name required"))?
-                    .into(),
-                server_type: item.get("type").and_then(Value::as_str).map(str::to_owned),
-                command: item
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .into(),
-                args,
-                env,
-            })
-        })
-        .collect()
-}
-
-fn config_options(config: &SessionConfig, v2: bool) -> Vec<Value> {
-    let Some(effort) = config.effort else {
-        return Vec::new();
-    };
-    let options: Vec<_> = [
-        Effort::None,
-        Effort::Low,
-        Effort::Medium,
-        Effort::High,
-        Effort::XHigh,
-        Effort::Max,
-    ]
-    .into_iter()
-    .map(|value| json!({"value":value.as_str(),"name":value.as_str()}))
-    .collect();
-    if v2 {
-        vec![
-            json!({"configId":"effort","name":"Effort","type":"select","currentValue":{"type":"select","value":effort.as_str()},"options":options}),
-        ]
-    } else {
-        vec![
-            json!({"id":"effort","name":"Effort","type":"select","currentValue":effort.as_str(),"options":options}),
-        ]
-    }
 }
 
 impl Agent {
@@ -239,7 +96,87 @@ impl Agent {
         params: Value,
     ) -> Result<Value, AcpError> {
         match method {
-            "session/new" | "session/resume" => {
+            "session/resume" => {
+                let id = session_id(&params)?.to_owned();
+                if v2
+                    && let Some(replay) = params.get("replayFrom")
+                    && replay.get("type").and_then(Value::as_str) != Some("start")
+                {
+                    return Err(invalid("unsupported replayFrom"));
+                }
+                let entry = self.entry(&id).await?;
+                let mut lifecycle = entry.lifecycle.lock().await;
+                if !self
+                    .sessions
+                    .lock()
+                    .await
+                    .get(&id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &entry))
+                {
+                    return Err(AcpError::new(
+                        ErrorCode::ResourceNotFound,
+                        "session not found",
+                    ));
+                }
+                if let Some(closing) = lifecycle.take() {
+                    closing
+                        .await
+                        .map_err(|error| internal(&error.to_string()))?
+                        .map_err(map_error)?;
+                }
+                if entry.closed.load(Ordering::Acquire) {
+                    let config = entry.config.lock().await.clone();
+                    let state = self.connection().await?;
+                    let bridge = Arc::new(SessionPermissionBridge {
+                        turn: entry.permission_turn.clone(),
+                        bridge: PermissionBridge {
+                            state,
+                            session_id: id.clone(),
+                            mode: config.permissions,
+                            v2,
+                            clock: self.clock.clone(),
+                            cancel_grace: self.config.permission_cancel_grace,
+                        },
+                    });
+                    let mut session = entry.session.lock().await;
+                    if entry.closed.load(Ordering::Acquire) {
+                        *session = self
+                            .executor
+                            .open_session(config, bridge)
+                            .await
+                            .map_err(map_error)?;
+                        *entry.cancel.lock().await = CancellationToken::new();
+                        *entry.admission.lock().await = Admission::default();
+                        entry.closed.store(false, Ordering::Release);
+                    }
+                }
+                let config = entry.config.lock().await;
+                let options = config_options(&config, v2);
+                if v2 {
+                    let conn = self.connection().await?.conn;
+                    let running = entry.active.lock().await.is_some();
+                    let history = entry
+                        .history
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if params.get("replayFrom").is_some() {
+                        for update in history.iter() {
+                            conn.notify("session/update", json!({"sessionId":id,"update":update}))
+                                .map_err(|e| internal(&e.message))?;
+                        }
+                        conn.notify(
+                            "session/update",
+                            json!({"sessionId":id,"update":{"sessionUpdate":"replay_complete"}}),
+                        )
+                        .map_err(|e| internal(&e.message))?;
+                    }
+                    let state = if running { "running" } else { "idle" };
+                    conn.notify("session/update",json!({"sessionId":id,"update":{"sessionUpdate":"state_update","state":state}})).map_err(|e| internal(&e.message))?;
+                    conn.notify("session/update",json!({"sessionId":id,"update":{"sessionUpdate":"session_info_update","configOptions":options}})).map_err(|e| internal(&e.message))?;
+                }
+                Ok(json!({"sessionId":id,"configOptions":options}))
+            }
+            "session/new" => {
                 if method == "session/new" {
                     let cwd = params
                         .get("cwd")
@@ -299,14 +236,22 @@ impl Agent {
                     .open_session(config.clone(), bridge)
                     .await
                     .map_err(map_error)?;
+                if let Some(id) = session.vendor_session_id().filter(|id| !id.is_empty()) {
+                    config.vendor_session_id = Some(id.to_owned());
+                }
                 let options = config_options(&config, v2);
                 self.sessions.lock().await.insert(
                     id.clone(),
                     Arc::new(SessionEntry {
                         session: Mutex::new(session),
-                        cancel: CancellationToken::new(),
+                        cancel: Mutex::new(CancellationToken::new()),
+                        closed: std::sync::atomic::AtomicBool::new(false),
+                        history: Arc::new(std::sync::Mutex::new(Vec::new())),
+                        updated_at: Mutex::new(self.clock.now()),
+                        lifecycle: Mutex::new(None),
                         active: Mutex::new(None),
                         next_turn: std::sync::atomic::AtomicU64::new(1),
+                        next_message: std::sync::atomic::AtomicU64::new(0),
                         permission_turn,
                         config: Mutex::new(config),
                         admission: Mutex::new(Admission::default()),
@@ -315,32 +260,94 @@ impl Agent {
                 Ok(json!({"sessionId":id,"configOptions":options}))
             }
             "session/list" => {
-                let sessions: Vec<_> = self
+                let entries: Vec<_> = self
                     .sessions
                     .lock()
                     .await
-                    .keys()
-                    .map(|id| json!({"sessionId":id}))
+                    .iter()
+                    .map(|(id, entry)| (id.clone(), entry.clone()))
                     .collect();
-                Ok(json!({"sessions":sessions}))
+                let cwd = params
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(|path| normalized_path(std::path::Path::new(path)));
+                let mut sessions = Vec::new();
+                for (id, entry) in entries {
+                    let config = entry.config.lock().await;
+                    if cwd.as_ref().is_none_or(|cwd| {
+                        config
+                            .working_dir
+                            .as_ref()
+                            .is_some_and(|path| normalized_path(path) == *cwd)
+                    }) {
+                        sessions.push((id, *entry.updated_at.lock().await));
+                    }
+                }
+                sessions.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let offset = match params.get("cursor") {
+                    None | Some(Value::Null) => 0,
+                    Some(Value::String(cursor)) => decode_list_cursor(cursor)?,
+                    Some(_) => return Err(invalid("invalid session cursor")),
+                };
+                if offset > sessions.len() {
+                    return Err(invalid("invalid session cursor"));
+                }
+                let end = offset.saturating_add(50).min(sessions.len());
+                let page: Vec<_> = sessions[offset..end]
+                    .iter()
+                    .map(|(id, updated)| json!({"sessionId":id,"updatedAt":updated.to_rfc3339()}))
+                    .collect();
+                let mut response = json!({"sessions":page});
+                if end < sessions.len() {
+                    response["nextCursor"] = json!(encode_list_cursor(end)?);
+                }
+                Ok(response)
             }
             "session/close" | "session/delete" => {
-                let entry = self
-                    .sessions
-                    .lock()
-                    .await
-                    .remove(session_id(&params)?)
-                    .ok_or_else(|| {
-                        AcpError::new(ErrorCode::ResourceNotFound, "session not found")
-                    })?;
+                let id = session_id(&params)?;
+                let entry = if method == "session/delete" {
+                    self.sessions.lock().await.remove(id)
+                } else {
+                    self.sessions.lock().await.get(id).cloned()
+                };
+                let Some(entry) = entry else {
+                    return Ok(json!({}));
+                };
+                let mut lifecycle = entry.lifecycle.lock().await;
+                if entry.closed.swap(true, Ordering::AcqRel) {
+                    return Ok(json!({}));
+                }
                 entry.cancel_all().await;
-                entry
-                    .session
-                    .lock()
-                    .await
-                    .close()
-                    .await
-                    .map_err(map_error)?;
+                if v2 {
+                    let mut running = {
+                        let admission = entry.admission.lock().await;
+                        admission
+                            .turns
+                            .values()
+                            .filter(|record| *record.state.borrow() == 1)
+                            .map(|record| record.state.subscribe())
+                            .collect::<Vec<_>>()
+                    };
+                    for state in &mut running {
+                        while *state.borrow_and_update() == 1 {
+                            if state.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    entry
+                        .session
+                        .lock()
+                        .await
+                        .close()
+                        .await
+                        .map_err(map_error)?;
+                } else {
+                    let closing_entry = entry.clone();
+                    *lifecycle = Some(tokio::spawn(async move {
+                        closing_entry.session.lock().await.close().await
+                    }));
+                }
                 Ok(json!({}))
             }
             "session/prompt" => {
@@ -359,6 +366,13 @@ impl Agent {
             }
             "session/set_model" if !v2 => {
                 let entry = self.entry(session_id(&params)?).await?;
+                let _lifecycle = entry.lifecycle.lock().await;
+                if entry.closed.load(Ordering::Acquire) {
+                    return Err(AcpError::new(
+                        ErrorCode::ResourceNotFound,
+                        "session not found",
+                    ));
+                }
                 let model = params
                     .get("modelId")
                     .and_then(Value::as_str)
@@ -370,6 +384,13 @@ impl Agent {
             "session/set_config_option" => {
                 let id = session_id(&params)?.to_owned();
                 let entry = self.entry(&id).await?;
+                let _lifecycle = entry.lifecycle.lock().await;
+                if entry.closed.load(Ordering::Acquire) {
+                    return Err(AcpError::new(
+                        ErrorCode::ResourceNotFound,
+                        "session not found",
+                    ));
+                }
                 let option = params
                     .get("configId")
                     .or_else(|| params.get("id"))
@@ -413,14 +434,16 @@ impl Agent {
             && let Ok(id) = session_id(&params)
             && let Ok(entry) = self.entry(id).await
         {
+            {
+                let mut admission = entry.admission.lock().await;
+                for id in admission.coordinator.handle_session_cancel() {
+                    if let Some(record) = admission.turns.get(&id) {
+                        record.state.send_replace(2);
+                    }
+                }
+            }
             if let Some(cancel) = entry.active.lock().await.as_ref() {
                 cancel.cancel();
-            }
-            let mut admission = entry.admission.lock().await;
-            for id in admission.coordinator.handle_session_cancel() {
-                if let Some(record) = admission.turns.get(&id) {
-                    record.state.send_replace(2);
-                }
             }
         }
     }
@@ -433,13 +456,30 @@ impl Agent {
         input: TurnInput,
         v2: bool,
     ) -> Result<crate::core::TurnResult, AgentError> {
+        if !v2 && entry.closed.load(Ordering::Acquire) {
+            return Err(AgentError::InvalidParams("session closed".into()));
+        }
         let state = self
             .connection()
             .await
             .map_err(|e| AgentError::Internal(e.message))?;
-        let bridge = StreamBridge::new(state.conn.clone(), id.clone(), turn).with_version(v2);
-        let turn_cancel = entry.cancel.child_token();
-        let mut session = entry.session.lock().await;
+        let bridge = StreamBridge::new(state.conn.clone(), id.clone(), turn)
+            .with_version(v2)
+            .with_history(entry.history.clone())
+            .with_message_id(format!(
+                "a{}",
+                entry.next_turn.fetch_add(1, Ordering::Relaxed)
+            ));
+        *entry.updated_at.lock().await = self.clock.now();
+        let turn_cancel = entry.cancel.lock().await.child_token();
+        let mut session = if v2 {
+            entry.session.lock().await
+        } else {
+            entry.session.try_lock().map_err(|_| AgentError::Protocol {
+                code: -32600,
+                message: "session already has an active prompt".into(),
+            })?
+        };
         entry.permission_turn.store(turn, Ordering::Release);
         *entry.active.lock().await = Some(turn_cancel.clone());
         if v2
@@ -453,29 +493,59 @@ impl Agent {
             turn_cancel.cancel();
         }
         if v2 {
-            let _ = state.conn.notify(
-                "session/update",
-                json!({"sessionId":id,"update":{"sessionUpdate":"state_update","state":"running"}}),
-            );
+            let _ = bridge.notify(json!({"sessionUpdate":"state_update","state":"running"}));
         }
         let mut input = input;
         let config = entry.config.lock().await;
         input.model_override = config.model.clone();
         input.effort_override = config.effort;
         drop(config);
-        let prompt = session.prompt(turn_cancel.clone(), input, &bridge);
-        tokio::pin!(prompt);
-        let result = tokio::select! {
-            () = cancel.cancelled() => { turn_cancel.cancel(); prompt.await },
-            result = &mut prompt => result,
+        let result = {
+            let prompt = session.prompt(turn_cancel.clone(), input, &bridge);
+            tokio::pin!(prompt);
+            tokio::select! {
+                () = cancel.cancelled() => { turn_cancel.cancel(); prompt.await },
+                result = &mut prompt => result,
+            }
         };
-        bridge.settle(result.is_ok()).await?;
-        *entry.active.lock().await = None;
-        if v2 {
-            let config = entry.config.lock().await;
-            let meta = result.as_ref().ok().map(|result| json!({"vendor":config.vendor.as_str(),"model":config.model,"resultText":result.result_text,"vendorSessionId":result.vendor_session_id,"usage":result.usage.as_ref().map(|u|json!({"inputTokens":u.input_tokens,"outputTokens":u.output_tokens,"contextUsed":u.context_used,"contextWindow":u.context_window}))}));
-            let _ = state.conn.notify("session/update",json!({"sessionId":id,"update":{"sessionUpdate":"state_update","state":"idle","stopReason":result.as_ref().map_or("cancelled", |r|r.stop_reason.as_str()),"_meta":{(V2_META_KEY):meta}}}));
+        if let Ok(result) = &result
+            && result.stop_reason != "cancelled"
+            && !turn_cancel.is_cancelled()
+            && let Some(id) = result
+                .vendor_session_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .or_else(|| session.vendor_session_id().filter(|id| !id.is_empty()))
+        {
+            entry.config.lock().await.vendor_session_id = Some(id.to_owned());
         }
+        if !v2 {
+            if let Err(error) = bridge.settle(result.is_ok()).await {
+                *entry.active.lock().await = None;
+                return Err(error);
+            }
+        } else {
+            let cancelled = turn_cancel.is_cancelled()
+                || matches!(&result, Err(AgentError::Cancelled))
+                || matches!(&result, Ok(result) if result.stop_reason == "cancelled");
+            if let Err(error) = bridge.settle(!cancelled && result.is_ok()).await {
+                *entry.active.lock().await = None;
+                return Err(error);
+            }
+            let config = entry.config.lock().await;
+            let update = if cancelled {
+                json!({"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"})
+            } else if let Ok(result) = &result {
+                let meta = json!({"vendor":config.vendor.as_str(),"model":config.model,"resultText":result.result_text,"vendorSessionId":result.vendor_session_id,"usage":result.usage.as_ref().map(|u|json!({"inputTokens":u.input_tokens,"outputTokens":u.output_tokens,"cachedInputTokens":u.cached_input_tokens,"contextUsed":u.context_used,"contextWindow":u.context_window,"costUsd":u.cost_usd}))});
+                json!({"sessionUpdate":"state_update","state":"idle","stopReason":result.stop_reason,"_meta":{(V2_META_KEY):meta}})
+            } else if let Err(error) = &result {
+                json!({"sessionUpdate":"state_update","state":"idle","stopReason":"error","error":map_error_ref(error)})
+            } else {
+                unreachable!()
+            };
+            let _ = bridge.notify(update);
+        }
+        *entry.active.lock().await = None;
         result
     }
     pub(super) async fn admit_impl(&self, cancel: CancellationToken, params: Value) -> Disposition {
@@ -487,12 +557,18 @@ impl Agent {
             Ok(entry) => entry,
             Err(e) => return Disposition::Reject(e),
         };
+        if entry.closed.load(Ordering::Acquire) {
+            return Disposition::Reject(invalid("session closed"));
+        }
         if cancel.is_cancelled() {
             return Disposition::Reject(AcpError::new(ErrorCode::RequestCancelled, "cancelled"));
         }
         let key = params.get("idempotencyKey").and_then(Value::as_str);
-        let (turn, mut state_rx) = {
+        let (turn, stream_turn, message_id, mut state_rx) = {
             let mut admission = entry.admission.lock().await;
+            if entry.closed.load(Ordering::Acquire) {
+                return Disposition::Reject(invalid("session closed"));
+            }
             let submission = match admission.coordinator.submit_prompt(key) {
                 Ok(s) => s,
                 Err(e) => return Disposition::Reject(e),
@@ -503,19 +579,28 @@ impl Agent {
             };
             let record = admission.turns.entry(turn).or_insert_with(|| {
                 let (state, _) = watch::channel(u8::from(ready));
+                let stream_turn = entry.next_message.fetch_add(1, Ordering::Relaxed);
                 TurnRecord {
                     state,
                     started: false,
+                    message_id: format!("m{stream_turn}"),
+                    stream_turn,
                 }
             });
-            (turn, record.state.subscribe())
+            (
+                turn,
+                record.stream_turn,
+                record.message_id.clone(),
+                record.state.subscribe(),
+            )
         };
         let agent = self.clone();
         let turn_input = input(&params);
+        let prompt_content = params.get("prompt").cloned().unwrap_or_else(|| json!([]));
         Disposition::Run(Box::pin(async move {
             loop {
                 let status = *state_rx.borrow_and_update();
-                if status == 1 {
+                if status == 1 || status == 3 {
                     break;
                 }
                 if status == 2 {
@@ -550,19 +635,46 @@ impl Agent {
                 }
             };
             if should_start {
+                let content = if prompt_content.is_array() {
+                    prompt_content
+                } else {
+                    json!([{"type":"text","text":prompt_content}])
+                };
+                let insertion = match agent.connection().await {
+                    Ok(state) => StreamBridge::new(state.conn, id.clone(), turn)
+                        .with_version(true)
+                        .with_history(entry.history.clone())
+                        .notify(json!({"sessionUpdate":"user_message","messageId":message_id,"content":content})),
+                    Err(error) => Err(AgentError::Internal(error.message)),
+                };
+                if insertion.is_err() {
+                    let mut admission = entry.admission.lock().await;
+                    if let Some(record) = admission.turns.get(&turn) {
+                        record.state.send_replace(3);
+                    }
+                    if let Some(next) = admission.coordinator.dequeue_at_idle()
+                        && let Some(record) = admission.turns.get(&next)
+                    {
+                        record.state.send_replace(1);
+                    }
+                    return Ok(json!({"messageId":message_id}));
+                }
                 let running_entry = entry.clone();
                 tokio::spawn(async move {
                     let _ = agent
                         .run_turn(
                             running_entry.clone(),
                             id,
-                            turn,
+                            stream_turn,
                             CancellationToken::new(),
                             turn_input,
                             true,
                         )
                         .await;
                     let mut admission = running_entry.admission.lock().await;
+                    if let Some(record) = admission.turns.get(&turn) {
+                        record.state.send_replace(3);
+                    }
                     if let Some(next) = admission.coordinator.dequeue_at_idle()
                         && let Some(record) = admission.turns.get(&next)
                     {
@@ -570,7 +682,7 @@ impl Agent {
                     }
                 });
             }
-            Ok(json!({"messageId":format!("m{turn}")}))
+            Ok(json!({"messageId":message_id}))
         }))
     }
 }

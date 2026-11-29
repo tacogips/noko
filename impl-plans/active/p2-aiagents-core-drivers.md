@@ -17,7 +17,7 @@ Implement the session-oriented AI Agents core, routing, policy, bounded process/
   - Wave 1: `impl-plans/active/p2-01-workspace-core-contracts.md` (`Cargo.toml`, `Cargo.lock`, crate manifests, frozen module tree, `src/core/`, `src/env.rs`, `src/executor.rs`).
   - Wave 2 (parallel): `impl-plans/active/p2-02-routing-policy.md` (`src/routing/`, `src/policy/`), `impl-plans/active/p2-03-proc-lineexchange.md` (`src/driver/proc/`, `src/driver/lineexchange/`), `impl-plans/active/p2-04-httpturn-transport.md` (`src/driver/httpturn/`).
   - Wave 3 (parallel): `impl-plans/active/p2-06-cli-drivers.md` (`src/driver/{cliturn,claudecode,cursor,antigravity}/`), `impl-plans/active/p2-07-http-vendors.md` (`src/driver/{openai,anthropic,gemini,openrouter,cursorapi}/`).
-  - Wave 4: `impl-plans/active/p2-10-usage-dispatch-cli-bin.md` (`src/driver/dispatch/` 9-vendor dispatch root + CLI/binary).
+  - Wave 4: `impl-plans/completed/p2-10-usage-dispatch-cli-bin.md` (`src/driver/dispatch/` 9-vendor dispatch root + CLI/binary).
 
 ## Modules and Locked Foundation Bindings
 

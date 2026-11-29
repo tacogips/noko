@@ -17,6 +17,15 @@ The root [`Cargo.toml`](Cargo.toml) configures the Phase 0 workspace (preserving
 | `noko-retry` | `crates/foundation/noko-retry` | `unsafe_code = "forbid"` | Idempotent-only async retry driver over `noko-clock::Clock`, saturating `2^62` ms exponential backoff, deterministic/uniform basis-point jitter, and `Retry-After` elapsed-budget enforcement matching `Foundation/Retry.lean`. |
 | `noko-archtest` | `crates/tooling/noko-archtest` | `unsafe_code = "forbid"` | Automated 7-rule workspace architectural boundary verifier (foundation dependency isolation, tier isolation, plugin loose coupling, `unsafe_code` allowlist, ambient `std::env` isolation, D12 user-facing naming hygiene, and `< 1000`-line source file limit). |
 
+## Shipped Phase 2 AI Agents (`IMPL-02` / `IMPL-02-CONT-v2`)
+
+Phase 2 adds the AI Agents runtime library and standalone CLI binary under `unsafe_code = "forbid"` with zero `std::env` usage inside library source and zero `"gateway"` strings in user-facing output (`D12`):
+
+| Crate | Path | Lint Boundary | Summary |
+|---|---|---|---|
+| `noko-ai-agents` | `crates/ai-agents/noko-ai-agents` | `unsafe_code = "forbid"` | Dual-stack ACP v1/v2 `Agent`, `StreamBridge`, `PermissionBridge`, and embeddable `inproc::Host`; total injective 9-vendor `MultiVendorExecutor` (`ClaudeCode`, `Codex`, `Cursor`, `Antigravity`, `CursorApi`, `OpenAi`, `Anthropic`, `Gemini`, `OpenRouter`; no OpenCode); Codex app-server driver with isolated `CODEX_HOME`, pinned-FD ACL checks, fail-closed guarded auth write-back, and stdio `appserver::read_rate_limits`; stdio-only subscription usage (`ClaudeCode`, `Codex`); HTTP utilities (`models`, `decisions`, `transcription`); and embeddable `noko-cliargs`/`noko-buildinfo` CLI library (`server`, `client`, `readiness`, `models`, `subscription-usage`, `transcribe`, `decide`) with `--permissions` + `--agent` exit-2 mutual exclusion, raw NDJSON stdout echo, and bounded 10s teardown. |
+| `noko-ai-agents-cli` | `bins/noko-ai-agents` | `unsafe_code = "forbid"` | Thin standalone `noko-ai-agents` binary composition root that snapshots `EnvMap` and CLI arguments once, installs Unix signal cancellation (`SIGINT`/`SIGTERM`/`SIGHUP`), and delegates to `noko_ai_agents::cli::run`. |
+
 ## Development Setup and Verification
 
 Install the pinned toolchain with `mise`:
@@ -40,6 +49,6 @@ cargo nextest run --workspace --locked
 
 ## Documentation and Specifications
 
-- Design specifications: [`design-docs/specs/`](design-docs/specs/) (`architecture.md`, `dependencies.md`, `decisions.md`, `design-lean-verification.md`)
+- Design specifications: [`design-docs/specs/`](design-docs/specs/) (`architecture.md`, `command.md`, `dependencies.md`, `decisions.md`, `design-aiagents-acp.md`, `design-lean-verification.md`)
 - Formal Lean 4 models: [`formal/NokoSpec/`](formal/NokoSpec/)
 - Implementation plans and schedule: [`impl-plans/README.md`](impl-plans/README.md) and [`impl-plans/SCHEDULE.md`](impl-plans/SCHEDULE.md)

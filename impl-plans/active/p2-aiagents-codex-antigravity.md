@@ -10,9 +10,9 @@
 Implement Codex app-server (`src/driver/codex/`) and Antigravity `agy` (`src/driver/antigravity/`) drivers inside `crates/ai-agents/noko-ai-agents` (`package = "noko-ai-agents"`). No legacy `codex exec` runtime fallback. Bind directly to landed Phase 0/Phase 1 crates (`noko-acp`, `noko-fsafe`, `noko-flock`, `noko-clock`, `noko-redact`, `ring`, `rustix`) under `unsafe_code = "forbid"` while keeping consumer-side `PrivateStorage`, `AclProbe`, `HomeAuthHooks`, and `Clock` seams for deterministic testing. OpenCode is explicitly OUT OF SCOPE (`IMPL02-DESIGN-OPENCODE-SCOPE` resolved).
 
 - **Child Plan Delegation** (`artifactRoots: ["target", ".mise/cache"]`, disjoint `writePaths`):
-  - Wave 3: `impl-plans/active/p2-09-codex-driver.md` (`crates/ai-agents/noko-ai-agents/src/driver/codex/` and `tests/codex_driver.rs`).
+  - Wave 3: `impl-plans/completed/p2-09-codex-driver.md` (`crates/ai-agents/noko-ai-agents/src/driver/codex/` and `tests/codex_driver/`).
   - Wave 3 (parallel): `impl-plans/active/p2-06-cli-drivers.md` (`crates/ai-agents/noko-ai-agents/src/driver/antigravity/` alongside `cliturn`/`claudecode`/`cursor`).
-  - Wave 4: `impl-plans/active/p2-10-usage-dispatch-cli-bin.md` (wires `CodexDriver`/`AntigravityDriver` into `MultiVendorExecutor` and reuses `codex::appserver::read_rate_limits` in `utilities::usage`).
+  - Wave 4: `impl-plans/completed/p2-10-usage-dispatch-cli-bin.md` (wires `CodexDriver`/`AntigravityDriver` into `MultiVendorExecutor` and reuses `codex::appserver::read_rate_limits` in `utilities::usage`).
 
 ## Modules
 

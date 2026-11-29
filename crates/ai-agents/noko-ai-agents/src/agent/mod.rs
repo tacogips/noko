@@ -1,6 +1,7 @@
 //! Vendor-independent ACP agent and connection bridges.
 mod permission;
 mod session;
+mod session_helpers;
 mod stream;
 
 pub use permission::{ConnState, PermissionBridge};
@@ -83,6 +84,22 @@ impl Agent {
         }
         let mut first_error = None;
         for entry in entries {
+            let mut lifecycle = entry.lifecycle.lock().await;
+            if let Some(closing) = lifecycle.take() {
+                let error = match closing.await {
+                    Ok(Err(error)) => Some(error),
+                    Err(error) => Some(AgentError::Internal(error.to_string())),
+                    Ok(Ok(())) => None,
+                };
+                if let Some(error) = error
+                    && (error.codex_home_kept().is_some() || first_error.is_none())
+                {
+                    first_error = Some(error);
+                }
+            }
+            if entry.closed.load(Ordering::Acquire) {
+                continue;
+            }
             if let Err(error) = entry.session.lock().await.close().await
                 && (error.codex_home_kept().is_some() || first_error.is_none())
             {

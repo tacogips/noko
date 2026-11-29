@@ -1,7 +1,7 @@
 # IMPL-02-CONT-v2 Wave 1: Codex App-Server Driver, Isolated Home, Guarded Auth Write-Back, and Stdio Rate-Limits Helper
 
 **Plan ID**: `p2-09-codex-driver`
-**Status**: In Progress (Normalized for `IMPL-02-CONT-v2`)
+**Status**: Completed
 **Parent Umbrella**: `impl-plans/active/p2-aiagents-codex-antigravity.md`
 **Depends On**: `[]` (`p2-01-workspace-core-contracts`, `p2-02-routing-policy`, and `p2-03-proc-lineexchange` are already landed in HEAD)
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§§1.1 item 3, 5.3, 6, 7.2, 8.1 item 3, 8.2 item 2); `formal/NokoSpec/Agents/CodexIsolatedResume.lean`
@@ -168,9 +168,9 @@ Run in foreground from repo root (all must exit `0`; scoped strictly to owned fi
 
 ### Completion Criteria
 
-- [ ] `src/driver/codex/` implements all submodules (`translate`, `home`, `homeauth`, `appserver` including `read_rate_limits`, `approvals`, `session`, `mod` re-exporting `CodexDriver`) with zero `unsafe`, zero `std::env`, and every `.rs` file `< 1000` lines.
-- [ ] `tests/codex_driver.rs` is migrated to `tests/codex_driver/main.rs` + submodules (every file `< 1000` lines, `--test codex_driver` preserved), and all 10 `homeauth` cases, ACL/EOPNOTSUPP checks, `32 MiB` framing tests, `read_rate_limits` responsive + 2 silent-peer cancellation tests, approval tests, crash recovery tests, and `proptest` suites pass deterministically under `--locked` with unset `NOKO_TEST_LIVE_CODEX`.
-- [ ] All 3 verification commands exit `0`; Progress Log updated below.
+- [x] `src/driver/codex/` implements all submodules (`translate`, `home`, `homeauth`, `appserver` including `read_rate_limits`, `approvals`, `session`, `mod` re-exporting `CodexDriver`) with zero `unsafe`, zero `std::env`, and every `.rs` file `< 1000` lines.
+- [x] `tests/codex_driver.rs` is migrated to `tests/codex_driver/main.rs` + submodules (every file `< 1000` lines, `--test codex_driver` preserved), and all 10 `homeauth` cases, ACL/EOPNOTSUPP checks, `32 MiB` framing tests, `read_rate_limits` responsive + 2 silent-peer cancellation tests, approval tests, crash recovery tests, and `proptest` suites pass deterministically under `--locked` with unset `NOKO_TEST_LIVE_CODEX`.
+- [x] All 3 verification commands exit `0`; Progress Log updated below.
 
 ---
 
@@ -201,3 +201,43 @@ Run in foreground from repo root (all must exit `0`; scoped strictly to owned fi
 ### Session: 2026-11-29 — Step 4 plan normalization (`IMPL-02-CONT-v2`)
 - **Status**: Ready (Wave 1 parallel with `p2-05-agent-inproc`).
 - **Notes**: Normalized against accepted `design-docs/specs/design-aiagents-acp.md` §§5.3 and 8.1 (`IMPL02-DES-P209-RATE-LIMITS-CANCEL`), pinned cross-plan signatures for `CodexDriver::new` and `appserver::read_rate_limits` with owner-boundary cancellation across both `initialize` and `account/rateLimits/read`, added silent-peer cancellation regressions at both stages, and added `crates/ai-agents/noko-ai-agents/tests/codex_driver` to `writePaths` for `< 1000`-line multi-file test organization preserving `--test codex_driver`.
+
+### Session: 2026-11-29 — Step 6 partial implementation
+- **Status**: In Progress. Added the stdio `read_rate_limits` helper with cancellation races around both RPC calls and bounded connection/process teardown; migrated the integration target to `tests/codex_driver/main.rs` and added responsive and silent-peer regressions.
+- **Verification**: Scoped rustfmt and offline locked clippy passed; offline locked nextest passed 11 tests with `NOKO_TEST_LIVE_CODEX` unset. Logs and per-edit intentions are in `tmp/impl-02-cont-v2-p2-aiagents/p2-09-codex-driver/`. These checks cover the current partial implementation only.
+- **Remaining**: Secure home provisioning and guarded auth publication, concurrent approvals, the CodexDriver session lifecycle and recovery, and the remaining regression matrix. All completion criteria remain open; formal review and finalization are downstream.
+
+### Session: 2026-11-29 — Step 6 continuation 1
+- **Status**: In Progress. Added isolated-home provisioning, guarded authentication close with post-acquisition lock identity validation, and a cancellable approval dispatcher, with focused offline regressions. The session executor remains unimplemented, so these components are not yet integrated into a Codex session.
+- **Verification**: Scoped rustfmt and offline locked clippy passed; offline locked nextest passed 26 tests with `NOKO_TEST_LIVE_CODEX` unset on the moving shared tree. Logs and per-edit intentions are under `tmp/impl-02-cont-v2-p2-aiagents/p2-09-codex-driver/`.
+- **Remaining**: Complete and integrate `CodexDriver`, the session mapper, lifecycle and crash recovery; finish the required authentication, ACL, two-process and approval regression matrix; verify security-sensitive cleanup and locking behavior. All completion criteria remain open.
+
+### Session: 2026-11-29 — Step 6 continuation 2
+- **Status**: In Progress. Added `CodexDriver`, session lifecycle, notification mapping, bounded startup and cancellation cleanup, and local mock regressions, plus additional ACL and write-back tests.
+- **Verification**: Scoped rustfmt and offline locked clippy passed; nextest passed 36 tests and mapper unit tests passed 2 tests with live Codex unset. Logs and edit intentions are in `tmp/impl-02-cont-v2-p2-aiagents/p2-09-codex-driver/`; the shared tree was moving during verification.
+- **Remaining**: Complete and verify the full session and authentication contracts, including session approval/overflow/HomeKept behavior, full ACL boundaries and the required two-process coordination test. All completion criteria remain open.
+
+### Session: 2026-11-29 — Step 6 continuation 3
+- **Status**: In Progress. Added a session-level regression confirming unwrapped `HomeKept(CoordinationUnavailable)`, retained recovery home, unchanged shared credentials, and no destination lock.
+- **Verification**: Scoped rustfmt and offline locked clippy passed; offline locked nextest passed 37 tests with live Codex unset. Complete logs: `tmp/impl-02-cont-v2-p2-aiagents/p2-09-codex-driver/cont3-{rustfmt,clippy,nextest}.log`.
+- **Remaining**: Required two-process cross-XDG lock coordination, complete ACL boundary matrix, session approval dispatch and overflow cleanup, and remaining auth publication and durability controls need implementation or behavioral verification. Completion criteria remain open.
+
+### Session: 2026-11-29 — Step 6 continuation 4
+- **Status**: In Progress. Added two-process cross-XDG and external vendor-lock coordination, ACL boundary, publication and destination replacement regressions, plus session approval and overflow cleanup checks.
+- **Verification**: Scoped rustfmt and offline locked clippy passed; offline locked nextest passed 48 tests with live Codex unset. Complete logs: `tmp/impl-02-cont-v2-p2-aiagents/p2-09-codex-driver/cont4-final2-{rustfmt,clippy,nextest}.log`.
+- **Remaining**: Verify the required translation property suite, invalid credential boundary matrix, stderr cap and complete approval method coverage. Completion criteria remain open pending this work and subsequent review.
+
+### Session: 2026-11-29 — Step 6 continuation 5
+- **Status**: Implementation complete; formal review remains downstream. Added translation properties, invalid credential and approval matrices, stderr limits, and both destination-conflict update forms.
+- **Verification**: Scoped rustfmt and offline locked clippy passed; offline locked nextest passed 56 tests with live Codex unset. Complete logs: `tmp/impl-02-cont-v2-p2-aiagents/p2-09-codex-driver/cont5-final2-{rustfmt,clippy,nextest}.log`.
+
+### Session: 2026-11-29 — Test-integrity repairs
+- **Status**: Implemented P209-TI-001 through P209-TI-004: optional/sign-out and linked teardown, live-grandchild cleanup, ACL boundary assertions, and isolated session handshake/mapper/stderr regressions. Independent re-review remains pending.
+- **Verification**: Scoped rustfmt and offline locked clippy passed; offline locked nextest passed 62 tests with live Codex unset. Complete logs: `tmp/impl-02-cont-v2-p2-aiagents/p2-09-codex-driver/ti-repair-final-{rustfmt,clippy,nextest}.log`.
+
+### Session: 2026-11-29 — Adversarial review repairs
+- **Status**: Implemented P209-ADV-001 through P209-ADV-004: MCP policy gating, bounded clean interrupt settlement, EOF notification ownership, and implicit provider/model routing. Independent re-review remains pending.
+- **Verification**: Scoped rustfmt and offline locked clippy passed; offline locked nextest passed 66 tests with live Codex unset. Complete logs: `tmp/impl-02-cont-v2-p2-aiagents/p2-09-codex-driver/adv-repair-final-{rustfmt,clippy,nextest}.log`.
+
+### Session: 2026-11-29 — Step 8 completion alignment (`IMPL-02-CONT-v2`)
+- **Status**: Completed. Accepted through test-integrity, adversarial, and combined-tree integration review (`wave-009`; full-workspace verification logs in `tmp/impl-02-cont-v2-p2-aiagents/reconcile-wave-009/{fmt-workspace,clippy-workspace,nextest-workspace,nextest-noko-archtest}.log`). Ready for archive to `impl-plans/completed/p2-09-codex-driver.md`.

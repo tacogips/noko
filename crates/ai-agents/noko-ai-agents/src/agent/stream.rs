@@ -4,7 +4,7 @@ use crate::{
 };
 use noko_acp::conn::Conn;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Mutex;
 
 #[derive(Default)]
@@ -18,8 +18,10 @@ pub struct StreamBridge {
     conn: Conn,
     session_id: String,
     turn: u64,
+    message_id: String,
     v2: bool,
     state: Mutex<StreamState>,
+    history: Option<Arc<std::sync::Mutex<Vec<Value>>>>,
 }
 impl StreamBridge {
     pub fn new(conn: Conn, session_id: String, turn: u64) -> Self {
@@ -27,21 +29,76 @@ impl StreamBridge {
             conn,
             session_id,
             turn,
+            message_id: format!("a{turn}"),
             v2: false,
             state: Mutex::new(StreamState::default()),
+            history: None,
         }
     }
     pub fn with_version(mut self, v2: bool) -> Self {
         self.v2 = v2;
         self
     }
-    fn notify(&self, update: Value) -> Result<(), AgentError> {
+    pub(super) fn with_history(mut self, history: Arc<std::sync::Mutex<Vec<Value>>>) -> Self {
+        self.history = Some(history);
+        self
+    }
+    pub(super) fn with_message_id(mut self, message_id: String) -> Self {
+        self.message_id = message_id;
+        self
+    }
+    fn message_id(&self, thought: bool) -> String {
+        if thought {
+            format!("{}-thought", self.message_id)
+        } else {
+            self.message_id.clone()
+        }
+    }
+    pub(super) fn notify(&self, update: Value) -> Result<(), AgentError> {
+        let mut history = self.history.as_ref().map(|history| {
+            history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         self.conn
             .notify(
                 "session/update",
                 json!({"sessionId":self.session_id,"update":update}),
             )
-            .map_err(|e| AgentError::Internal(e.message))
+            .map_err(|e| AgentError::Internal(e.message))?;
+        if let Some(history) = &mut history {
+            match update.get("sessionUpdate").and_then(Value::as_str) {
+                Some("user_message") => history.push(update),
+                Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => {
+                    let whole = if kind == "agent_message_chunk" {
+                        "agent_message"
+                    } else {
+                        "agent_thought"
+                    };
+                    let message_id = update
+                        .get("messageId")
+                        .cloned()
+                        .unwrap_or_else(|| json!(self.message_id(kind == "agent_thought_chunk")));
+                    let text = update
+                        .pointer("/content/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if let Some(existing) = history.iter_mut().find(|item| {
+                        item["sessionUpdate"] == whole && item["messageId"] == message_id
+                    }) {
+                        if let Some(content) = existing.pointer_mut("/content/0/text")
+                            && let Some(current) = content.as_str()
+                        {
+                            *content = json!(format!("{current}{text}"));
+                        }
+                    } else {
+                        history.push(json!({"sessionUpdate":whole,"messageId":message_id,"content":[{"type":"text","text":text}]}));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
     pub async fn settle(&self, success: bool) -> Result<(), AgentError> {
         let mut state = self.state.lock().await;
@@ -136,7 +193,8 @@ impl EventSink for StreamBridge {
                         Some("agent_message_chunk" | "agent_thought_chunk")
                     )
                 {
-                    update["messageId"] = json!(format!("m{}", self.turn));
+                    update["messageId"] =
+                        json!(self.message_id(update["sessionUpdate"] == "agent_thought_chunk"));
                 }
                 self.notify(update)?;
             }

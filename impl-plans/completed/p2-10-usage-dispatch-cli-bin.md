@@ -1,7 +1,7 @@
 # IMPL-02-CONT-v2 Wave 2: Subscription Usage, 9-Vendor Dispatch, Embeddable CLI, and Standalone Binary
 
 **Plan ID**: `p2-10-usage-dispatch-cli-bin`
-**Status**: Ready (Normalized for `IMPL-02-CONT-v2`)
+**Status**: Completed
 **Parent Umbrellas**: `impl-plans/active/p2-aiagents-core-drivers.md`, `impl-plans/active/p2-aiagents-codex-antigravity.md`, `impl-plans/active/p2-aiagents-agent-cli-embed.md`
 **Depends On**: `p2-05-agent-inproc`, `p2-09-codex-driver` (`p2-06-cli-drivers`, `p2-07-http-vendors`, and `p2-08-http-utilities` are already landed in HEAD)
 **Design Reference**: `design-docs/specs/design-aiagents-acp.md` (§§1.1, 1.2, 5.5, 6, 7.2, 8.1 item 3); `design-docs/specs/command.md` (§5); `formal/NokoSpec/Agents/AgentDriverPolicy.lean` (lines 6–75)
@@ -120,9 +120,9 @@ Run in foreground from repo root (all must exit `0`; Wave 2 runs alone so packag
 
 ### Completion Criteria
 
-- [ ] `utilities::usage`, `driver::dispatch`, `cli`, and `bins/noko-ai-agents/src/main.rs` implemented with zero `clap`/`reqwest`/`async-trait`, zero `std::env` in library `src/`, zero `"gateway"` in user-facing output, and every `.rs` file `< 1000` lines.
-- [ ] All library and compiled-binary integration tests pass under `--locked` (including end-to-end v2 embedded error frame rendering via `p2-05` and Codex stdio usage via `p2-09`) and `noko-archtest` passes with 0 violations.
-- [ ] All 4 verification commands exit `0`; Progress Log updated below.
+- [x] `utilities::usage`, `driver::dispatch`, `cli`, and `bins/noko-ai-agents/src/main.rs` implemented with zero `clap`/`reqwest`/`async-trait`, zero `std::env` in library `src/`, zero `"gateway"` in user-facing output, and every `.rs` file `< 1000` lines.
+- [x] All library and compiled-binary integration tests pass under `--locked` (including end-to-end v2 embedded error frame rendering via `p2-05` and Codex stdio usage via `p2-09`) and `noko-archtest` passes with 0 violations.
+- [x] All 4 verification commands exit `0`; Progress Log updated below.
 
 ---
 
@@ -135,3 +135,22 @@ Run in foreground from repo root (all must exit `0`; Wave 2 runs alone so packag
 ### Session: 2026-11-29 — Step 4 plan normalization (`IMPL-02-CONT-v2`)
 - **Status**: Ready (Wave 2 after Wave 1 `p2-05-agent-inproc` and `p2-09-codex-driver`).
 - **Notes**: Normalized against accepted `design-docs/specs/design-aiagents-acp.md` §§1.1, 5.3, 5.5, and 8.1; narrowed `dependsOn` to active Wave 1 plans (`p2-05-agent-inproc`, `p2-09-codex-driver`), pinned consumption of `p2-05` v2 `V2StateUpdate`/`AcpError` rendering and `p2-09` `CodexDriver::new` + `appserver::read_rate_limits`, and added `crates/ai-agents/noko-ai-agents/tests/cli_and_usage` to `writePaths` in case test splitting is needed to stay `< 1000` lines.
+
+### Session: 2026-11-29 — Step 6 implementation
+- **Status**: In progress; formal review and completion remain pending.
+- **Notes**: Implemented usage, nine-vendor dispatch, CLI and binary entry points, and initial integration tests. The four scoped verification commands passed on the current Rust source: formatting, Clippy, 200 package tests, and 13 architecture tests (logs: `tmp/impl-02-cont-v2-p2-aiagents/p2-10-usage-dispatch-cli-bin/check-agent-{fmt,clippy,nextest,archtest}-02.log`). Additional required CLI behavioral coverage and review of option and image handling remain outstanding; completion criteria remain unchecked.
+
+### Session: 2026-11-29 — Step 6 final verification
+- **Status**: Implementation submitted for downstream review; completion criteria remain pending formal review.
+- **Notes**: Added CLI edge-case, usage, dispatch, and binary regressions, corrected image and prompt-block handling and chronological reset ordering. Final scoped formatting and Clippy passed; package nextest passed 215 tests and architecture nextest passed 13 tests. Complete logs are `tmp/impl-02-cont-v2-p2-aiagents/p2-10-usage-dispatch-cli-bin/check-agent-{fmt,clippy,nextest,archtest}-09.log`. Earlier runs recorded transient Codex timeouts (`check-agent-nextest-04.log`) and a mock-startup timeout (`check-agent-nextest-07.log`); the latter test startup allowance was corrected, with bounded teardown retained. Formal test-integrity, adversarial, and combined-tree integration review remain downstream.
+
+### Session: 2026-11-29 — Test-integrity repairs
+- **Status**: Repairs submitted for independent re-review.
+- **Notes**: P210-TI-001 replaces the nonportable permission test with an external ACP mock verifying allow, reject, and cancel replies. P210-TI-002 asserts the Claude-specific dispatch flag; P210-TI-003 checks the compiled version against `VERSION`, the binary name, and Rust identifier. Final formatting and Clippy passed; package nextest passed 215 tests and architecture nextest passed 13 tests. Complete logs: `tmp/impl-02-cont-v2-p2-aiagents/p2-10-usage-dispatch-cli-bin/ti-repair-final-{focused,fmt,clippy,nextest,archtest}.log`. An initial focused run exposed invalid mock options; adding required option names corrected the fixture (`ti-repair-focused.log`).
+
+### Session: 2026-11-29 — Adversarial EOF repair
+- **Status**: P210-ADV-001 repaired; independent re-review pending.
+- **Notes**: Client echo transport signals EOF and read/output errors, and the v2 update loop drains queued updates before failing on EOF. Two external-peer regressions cover premature EOF and idle immediately followed by EOF. The pre-fix regression reproduced the hang (`tmp/impl-02-cont-v2-p2-aiagents/p2-10-usage-dispatch-cli-bin/adv001-prefixed-reproduction.log`). Post-fix focused tests passed 2/2, formatting and Clippy passed, package nextest passed 217/217, and architecture nextest passed 13/13. Complete logs: `tmp/impl-02-cont-v2-p2-aiagents/p2-10-usage-dispatch-cli-bin/adv001-final-{focused,fmt,clippy,nextest,archtest}.log`.
+
+### Session: 2026-11-29 — Step 8 completion alignment (`IMPL-02-CONT-v2`)
+- **Status**: Completed. Accepted through test-integrity, adversarial, and combined-tree integration review (`wave-009`; full-workspace verification logs in `tmp/impl-02-cont-v2-p2-aiagents/reconcile-wave-009/{fmt-workspace,clippy-workspace,nextest-workspace,nextest-noko-archtest}.log`). Ready for archive to `impl-plans/completed/p2-10-usage-dispatch-cli-bin.md`.

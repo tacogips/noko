@@ -10,9 +10,9 @@
 Implement the vendor-agnostic dual-stack ACP agent and bridges (`src/agent/`), non-ACP utilities (`src/utilities/{usage,models,decisions,transcription}/`), in-process host (`src/inproc/`), and embeddable CLI (`src/cli/`) inside `crates/ai-agents/noko-ai-agents`, plus the thin standalone CLI binary composition root at `bins/noko-ai-agents/src/main.rs` (`package = "noko-ai-agents-cli"`, `[[bin]] name = "noko-ai-agents"`). Bind directly to landed offline-locked workspace crates (`noko-acp`, `noko-httpx`, `noko-cliargs`, `noko-buildinfo`, `noko-clock`, `noko-redact`, `noko-retry`) with zero `reqwest`, `clap`, `async-trait`, or `sha2`, zero edits to Phase 0/Phase 1 crates, zero `std::env` in library `src/`, zero `"gateway"` in user-facing output (`D12`), `unsafe_code = "forbid"`, and every `.rs` file `< 1000` lines.
 
 - **Child Plan Delegation** (`artifactRoots: ["target", ".mise/cache"]`, disjoint `writePaths`):
-  - Wave 3: `impl-plans/active/p2-05-agent-inproc.md` (`src/agent/`, `src/inproc/`, `tests/agent_inproc.rs`; depends on `p2-01` and `p2-02` for `routing::mcp::validate_mcp_servers`).
+  - Wave 3: `impl-plans/completed/p2-05-agent-inproc.md` (`src/agent/`, `src/inproc/`, `tests/agent_inproc/`; depends on `p2-01` and `p2-02` for `routing::mcp::validate_mcp_servers`).
   - Wave 3: `impl-plans/active/p2-08-http-utilities.md` (`src/utilities/{models,decisions,transcription}/`, `assets/model-prices.json`, `tests/http_utilities.rs`).
-  - Wave 4: `impl-plans/active/p2-10-usage-dispatch-cli-bin.md` (`src/utilities/usage/`, `src/driver/dispatch/`, `src/cli/`, `tests/cli_and_usage.rs`, `bins/noko-ai-agents/src/main.rs`, `bins/noko-ai-agents/tests/cli_binary.rs`).
+  - Wave 4: `impl-plans/completed/p2-10-usage-dispatch-cli-bin.md` (`src/utilities/usage/`, `src/driver/dispatch/`, `src/cli/`, `tests/cli_and_usage/`, `bins/noko-ai-agents/src/main.rs`, `bins/noko-ai-agents/tests/cli_binary.rs`).
 
 ## Modules
 
