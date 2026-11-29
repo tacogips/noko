@@ -13,6 +13,7 @@ workspace = true
 noko-clock = { path = "../noko-clock" }
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
 tokio-util = { workspace = true }
+noko-workspace-hack = { version = "0.1", path = "../noko-workspace-hack" }
 
 [dev-dependencies]
 chrono = { workspace = true }

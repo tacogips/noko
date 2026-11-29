@@ -31,6 +31,7 @@ noko-plugin-meta-core = { path = "../../crates/plugins/meta-marketing/core" }
 noko-plugin-meta-catalog = { path = "../../crates/plugins/meta-marketing/catalog" }
 noko-plugin-meta-read = { path = "../../crates/plugins/meta-marketing/read" }
 noko-plugin-meta-cli-reader = { path = "../../crates/plugins/meta-marketing/cli-reader" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -53,6 +53,7 @@ zeroize = { workspace = true }
 noko-plugin-meta-core = { path = "../core" }
 noko-plugin-meta-catalog = { path = "../catalog" }
 noko-plugin-meta-read = { path = "../read" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

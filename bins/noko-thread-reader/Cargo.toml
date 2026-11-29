@@ -31,6 +31,7 @@ noko-plugin-thread-core = { path = "../../crates/plugins/thread/core" }
 noko-plugin-thread-read = { path = "../../crates/plugins/thread/read" }
 noko-plugin-thread-cli = { path = "../../crates/plugins/thread/cli" }
 noko-plugin-thread-cli-reader = { path = "../../crates/plugins/thread/cli-reader" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

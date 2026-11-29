@@ -35,6 +35,7 @@ noko-plugin-web-llm = { path = "../../crates/plugins/web/llm" }
 noko-plugin-web-learn = { path = "../../crates/plugins/web/learn" }
 noko-plugin-web-collect = { path = "../../crates/plugins/web/collect" }
 noko-plugin-web-cli = { path = "../../crates/plugins/web/cli" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -39,6 +39,7 @@ noko-plugin-s3-backend-smb = { path = "../../crates/plugins/s3/backend-smb" }
 noko-plugin-s3-app = { path = "../../crates/plugins/s3/app" }
 noko-plugin-s3-server = { path = "../../crates/plugins/s3/server" }
 noko-plugin-s3-cli = { path = "../../crates/plugins/s3/cli" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

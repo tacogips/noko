@@ -63,6 +63,7 @@ noko-plugin-s3-backend-upstream = { path = "../backend-upstream" }
 noko-plugin-s3-backend-smb = { path = "../backend-smb" }
 noko-plugin-s3-app = { path = "../app" }
 noko-plugin-s3-server = { path = "../server" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

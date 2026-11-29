@@ -33,6 +33,7 @@ noko-plugin-resend-read = { path = "../../crates/plugins/resend/read" }
 noko-plugin-resend-write = { path = "../../crates/plugins/resend/write" }
 noko-plugin-resend-cli = { path = "../../crates/plugins/resend/cli" }
 noko-plugin-resend-cli-writer = { path = "../../crates/plugins/resend/cli-writer" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

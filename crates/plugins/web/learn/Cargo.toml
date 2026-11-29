@@ -59,6 +59,7 @@ noko-plugin-web-core = { path = "../core" }
 noko-plugin-web-scrape = { path = "../scrape" }
 noko-plugin-web-strategy = { path = "../strategy" }
 noko-plugin-web-llm = { path = "../llm" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

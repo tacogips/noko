@@ -58,6 +58,7 @@ uuid = { workspace = true, features = ["v4"] }
 noko-plugin-apple-core = { path = "../core" }
 noko-plugin-apple-config = { path = "../config" }
 noko-plugin-apple-native = { path = "../native" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

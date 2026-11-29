@@ -8,3 +8,6 @@ repository.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+noko-workspace-hack = { version = "0.1", path = "../noko-workspace-hack" }

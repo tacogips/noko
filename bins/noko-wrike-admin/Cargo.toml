@@ -30,6 +30,7 @@ noko-plugin-wrike-read = { path = "../../crates/plugins/wrike/read" }
 noko-plugin-wrike-write = { path = "../../crates/plugins/wrike/write" }
 noko-plugin-wrike-admin = { path = "../../crates/plugins/wrike/admin" }
 noko-plugin-wrike-cli = { path = "../../crates/plugins/wrike/cli" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

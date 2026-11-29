@@ -52,6 +52,7 @@ webpki-roots = { workspace = true }
 zeroize = { workspace = true }
 noko-plugin-instagram-core = { path = "../core" }
 noko-plugin-instagram-webhook = { path = "../webhook" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

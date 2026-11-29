@@ -28,6 +28,7 @@ noko-plugin-ganalytics-core = { path = "../../crates/plugins/google-analytics/co
 noko-plugin-ganalytics-read = { path = "../../crates/plugins/google-analytics/read" }
 noko-plugin-ganalytics-write = { path = "../../crates/plugins/google-analytics/write" }
 noko-plugin-ganalytics-cli = { path = "../../crates/plugins/google-analytics/cli" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

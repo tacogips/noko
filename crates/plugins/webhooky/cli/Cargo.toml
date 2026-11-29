@@ -58,6 +58,7 @@ uuid = { workspace = true, features = ["v4"] }
 noko-plugin-webhooky-core = { path = "../core" }
 noko-plugin-webhooky-stream = { path = "../stream" }
 noko-plugin-webhooky-verify = { path = "../verify" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

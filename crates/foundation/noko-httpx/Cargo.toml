@@ -26,6 +26,7 @@ tokio-util = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 url = { workspace = true }
 webpki-roots = { workspace = true }
+noko-workspace-hack = { version = "0.1", path = "../noko-workspace-hack" }
 
 [dev-dependencies]
 hyper = { workspace = true, features = ["server", "http1", "http2"] }

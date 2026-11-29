@@ -17,6 +17,7 @@ path = "src/main.rs"
 noko-ai-agents = { path = "../../crates/ai-agents/noko-ai-agents" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time"] }
 tokio-util.workspace = true
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 serde_json.workspace = true

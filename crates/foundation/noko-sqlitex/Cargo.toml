@@ -13,6 +13,7 @@ workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
 tokio-util.workspace = true
+noko-workspace-hack = { version = "0.1", path = "../noko-workspace-hack" }
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -20,6 +20,7 @@ rusqlite = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 noko-sqlitex = { path = "../../foundation/noko-sqlitex" }

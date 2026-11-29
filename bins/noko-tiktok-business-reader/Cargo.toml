@@ -30,6 +30,7 @@ tokio-util = { workspace = true }
 noko-plugin-tiktok-core = { path = "../../crates/plugins/tiktok-business/core" }
 noko-plugin-tiktok-read = { path = "../../crates/plugins/tiktok-business/read" }
 noko-plugin-tiktok-cli-reader = { path = "../../crates/plugins/tiktok-business/cli-reader" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

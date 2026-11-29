@@ -59,6 +59,7 @@ noko-plugin-apple-core = { path = "../core" }
 noko-plugin-apple-config = { path = "../config" }
 noko-plugin-apple-osa = { path = "../osa" }
 noko-plugin-apple-writeretry = { path = "../writeretry" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

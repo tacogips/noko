@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 serde_json = { workspace = true }
+noko-workspace-hack = { version = "0.1", path = "../noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

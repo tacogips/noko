@@ -40,6 +40,7 @@ zeroize = { workspace = true }
 noko-plugin-gocr-core = { path = "../core" }
 noko-plugin-gocr-auth = { path = "../auth" }
 noko-plugin-gocr-read = { path = "../read" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

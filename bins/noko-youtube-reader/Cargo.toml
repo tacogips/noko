@@ -27,6 +27,7 @@ tokio-util = { workspace = true }
 noko-plugin-youtube-core = { path = "../../crates/plugins/youtube/core" }
 noko-plugin-youtube-read = { path = "../../crates/plugins/youtube/read" }
 noko-plugin-youtube-cli = { path = "../../crates/plugins/youtube/cli" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

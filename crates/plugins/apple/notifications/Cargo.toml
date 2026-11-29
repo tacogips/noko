@@ -61,6 +61,7 @@ noko-plugin-apple-filestore = { path = "../filestore" }
 noko-plugin-apple-osa = { path = "../osa" }
 noko-plugin-apple-native = { path = "../native" }
 noko-plugin-apple-notifier-helper = { path = "../notifier-helper" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

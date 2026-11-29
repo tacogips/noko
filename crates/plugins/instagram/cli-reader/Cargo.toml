@@ -54,6 +54,7 @@ noko-plugin-instagram-core = { path = "../core" }
 noko-plugin-instagram-webhook = { path = "../webhook" }
 noko-plugin-instagram-read = { path = "../read" }
 noko-plugin-instagram-cli = { path = "../cli" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

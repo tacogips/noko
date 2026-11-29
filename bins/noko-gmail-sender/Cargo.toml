@@ -30,6 +30,7 @@ noko-plugin-gmail-outbound = { path = "../../crates/plugins/gmail/outbound" }
 noko-plugin-gmail-draft = { path = "../../crates/plugins/gmail/draft" }
 noko-plugin-gmail-send = { path = "../../crates/plugins/gmail/send" }
 noko-plugin-gmail-cli = { path = "../../crates/plugins/gmail/cli" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

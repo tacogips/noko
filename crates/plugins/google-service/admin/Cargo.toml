@@ -39,6 +39,7 @@ uuid = { workspace = true, features = ["v4"] }
 zeroize = { workspace = true }
 noko-plugin-gservice-core = { path = "../core" }
 noko-plugin-gservice-read = { path = "../read" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

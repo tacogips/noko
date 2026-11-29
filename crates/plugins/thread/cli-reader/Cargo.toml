@@ -53,6 +53,7 @@ zeroize = { workspace = true }
 noko-plugin-thread-core = { path = "../core" }
 noko-plugin-thread-read = { path = "../read" }
 noko-plugin-thread-cli = { path = "../cli" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

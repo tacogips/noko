@@ -33,6 +33,7 @@ noko-plugin-meta-trustedhead = { path = "../../crates/plugins/meta-marketing/tru
 noko-plugin-meta-journal = { path = "../../crates/plugins/meta-marketing/journal" }
 noko-plugin-meta-write = { path = "../../crates/plugins/meta-marketing/write" }
 noko-plugin-meta-cli-writer = { path = "../../crates/plugins/meta-marketing/cli-writer" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

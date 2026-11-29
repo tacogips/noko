@@ -30,6 +30,7 @@ noko-plugin-anydoc-core = { path = "../../crates/plugins/anydoc/core" }
 noko-plugin-anydoc-native = { path = "../../crates/plugins/anydoc/native" }
 noko-plugin-anydoc-external = { path = "../../crates/plugins/anydoc/external" }
 noko-plugin-anydoc-cli = { path = "../../crates/plugins/anydoc/cli" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

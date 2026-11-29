@@ -29,6 +29,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-util = { workspace = true }
 noko-plugin-meta-trustedhead = { path = "../../crates/plugins/meta-marketing/trustedhead" }
 noko-plugin-meta-cli-broker = { path = "../../crates/plugins/meta-marketing/cli-broker" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

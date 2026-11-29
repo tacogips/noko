@@ -28,6 +28,7 @@ noko-plugin-gmail-core = { path = "../../crates/plugins/gmail/core" }
 noko-plugin-gmail-read = { path = "../../crates/plugins/gmail/read" }
 noko-plugin-gmail-mailbox = { path = "../../crates/plugins/gmail/mailbox" }
 noko-plugin-gmail-cli = { path = "../../crates/plugins/gmail/cli" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

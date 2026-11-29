@@ -16,6 +16,7 @@ all = "deny"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
 tokio-util = { workspace = true }
+noko-workspace-hack = { version = "0.1", path = "../noko-workspace-hack" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs"] }

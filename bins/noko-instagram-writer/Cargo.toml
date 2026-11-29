@@ -32,6 +32,7 @@ noko-plugin-instagram-webhook = { path = "../../crates/plugins/instagram/webhook
 noko-plugin-instagram-write = { path = "../../crates/plugins/instagram/write" }
 noko-plugin-instagram-cli = { path = "../../crates/plugins/instagram/cli" }
 noko-plugin-instagram-cli-writer = { path = "../../crates/plugins/instagram/cli-writer" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

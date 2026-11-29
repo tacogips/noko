@@ -15,6 +15,7 @@ all = "deny"
 [dependencies]
 thiserror = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
+noko-workspace-hack = { version = "0.1", path = "../noko-workspace-hack" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "process", "param"] }

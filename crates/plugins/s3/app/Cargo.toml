@@ -62,6 +62,7 @@ noko-plugin-s3-sigv4 = { path = "../sigv4" }
 noko-plugin-s3-authz = { path = "../authz" }
 noko-plugin-s3-pagetoken = { path = "../pagetoken" }
 noko-plugin-s3-protocol = { path = "../protocol" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

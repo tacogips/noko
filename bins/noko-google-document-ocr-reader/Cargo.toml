@@ -28,6 +28,7 @@ noko-plugin-gocr-core = { path = "../../crates/plugins/google-document-ocr/core"
 noko-plugin-gocr-auth = { path = "../../crates/plugins/google-document-ocr/auth" }
 noko-plugin-gocr-read = { path = "../../crates/plugins/google-document-ocr/read" }
 noko-plugin-gocr-cli = { path = "../../crates/plugins/google-document-ocr/cli" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

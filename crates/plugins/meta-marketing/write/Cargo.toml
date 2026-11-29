@@ -54,6 +54,7 @@ noko-plugin-meta-core = { path = "../core" }
 noko-plugin-meta-catalog = { path = "../catalog" }
 noko-plugin-meta-trustedhead = { path = "../trustedhead" }
 noko-plugin-meta-journal = { path = "../journal" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

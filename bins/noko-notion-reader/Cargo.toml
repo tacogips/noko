@@ -25,6 +25,7 @@ tokio-util = { workspace = true }
 noko-plugin-notion-core = { path = "../../crates/plugins/notion/core" }
 noko-plugin-notion-read = { path = "../../crates/plugins/notion/read" }
 noko-plugin-notion-cli = { path = "../../crates/plugins/notion/cli" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

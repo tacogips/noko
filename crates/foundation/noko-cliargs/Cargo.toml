@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
+noko-workspace-hack = { version = "0.1", path = "../noko-workspace-hack" }
 
 [dev-dependencies]
 proptest.workspace = true

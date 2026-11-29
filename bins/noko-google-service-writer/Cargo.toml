@@ -27,6 +27,7 @@ tokio-util = { workspace = true }
 noko-plugin-gservice-core = { path = "../../crates/plugins/google-service/core" }
 noko-plugin-gservice-write = { path = "../../crates/plugins/google-service/write" }
 noko-plugin-gservice-cli = { path = "../../crates/plugins/google-service/cli" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

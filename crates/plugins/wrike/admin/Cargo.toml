@@ -41,6 +41,7 @@ zeroize = { workspace = true }
 noko-plugin-wrike-core = { path = "../core" }
 noko-plugin-wrike-read = { path = "../read" }
 noko-plugin-wrike-write = { path = "../write" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

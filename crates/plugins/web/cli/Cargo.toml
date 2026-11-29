@@ -63,6 +63,7 @@ noko-plugin-web-rest = { path = "../rest" }
 noko-plugin-web-llm = { path = "../llm" }
 noko-plugin-web-learn = { path = "../learn" }
 noko-plugin-web-collect = { path = "../collect" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

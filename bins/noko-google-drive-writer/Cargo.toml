@@ -27,6 +27,7 @@ tokio-util = { workspace = true }
 noko-plugin-gdocs-core = { path = "../../crates/plugins/google-documents/core" }
 noko-plugin-gdocs-write = { path = "../../crates/plugins/google-documents/write" }
 noko-plugin-gdocs-cli = { path = "../../crates/plugins/google-documents/cli" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

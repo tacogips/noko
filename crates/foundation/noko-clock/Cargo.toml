@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 chrono = { workspace = true }
 tokio = { workspace = true, features = ["time", "sync"] }
+noko-workspace-hack = { version = "0.1", path = "../noko-workspace-hack" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }

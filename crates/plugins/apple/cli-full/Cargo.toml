@@ -74,6 +74,7 @@ noko-plugin-apple-read = { path = "../read" }
 noko-plugin-apple-write = { path = "../write" }
 noko-plugin-apple-cli = { path = "../cli" }
 noko-plugin-apple-notifier-helper = { path = "../notifier-helper" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

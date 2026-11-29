@@ -26,6 +26,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 tokio-util = { workspace = true }
 url = { workspace = true }
 zeroize = { workspace = true }
+noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 chrono = { workspace = true }

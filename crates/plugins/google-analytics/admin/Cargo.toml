@@ -40,6 +40,7 @@ zeroize = { workspace = true }
 noko-plugin-ganalytics-core = { path = "../core" }
 noko-plugin-ganalytics-read = { path = "../read" }
 noko-plugin-ganalytics-write = { path = "../write" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

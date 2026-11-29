@@ -30,6 +30,7 @@ noko-plugin-webhooky-core = { path = "../../crates/plugins/webhooky/core" }
 noko-plugin-webhooky-stream = { path = "../../crates/plugins/webhooky/stream" }
 noko-plugin-webhooky-verify = { path = "../../crates/plugins/webhooky/verify" }
 noko-plugin-webhooky-cli = { path = "../../crates/plugins/webhooky/cli" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -30,6 +30,7 @@ tokio-util = { workspace = true }
 noko-plugin-x-core = { path = "../../crates/plugins/x/core" }
 noko-plugin-x-write = { path = "../../crates/plugins/x/write" }
 noko-plugin-x-cli = { path = "../../crates/plugins/x/cli" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

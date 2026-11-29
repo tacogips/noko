@@ -45,6 +45,7 @@ noko-plugin-apple-phone = { path = "../../crates/plugins/apple/phone" }
 noko-plugin-apple-read = { path = "../../crates/plugins/apple/read" }
 noko-plugin-apple-cli = { path = "../../crates/plugins/apple/cli" }
 noko-plugin-apple-cli-reader = { path = "../../crates/plugins/apple/cli-reader" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -54,6 +54,7 @@ noko-plugin-resend-core = { path = "../core" }
 noko-plugin-resend-model = { path = "../model" }
 noko-plugin-resend-read = { path = "../read" }
 noko-plugin-resend-cli = { path = "../cli" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

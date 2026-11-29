@@ -47,6 +47,7 @@ noko-plugin-apple-write = { path = "../../crates/plugins/apple/write" }
 noko-plugin-apple-cli = { path = "../../crates/plugins/apple/cli" }
 noko-plugin-apple-cli-reader = { path = "../../crates/plugins/apple/cli-reader" }
 noko-plugin-apple-cli-full = { path = "../../crates/plugins/apple/cli-full" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

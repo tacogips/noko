@@ -23,6 +23,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-util = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
+noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "process"] }

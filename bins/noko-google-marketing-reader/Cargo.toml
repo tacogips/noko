@@ -27,6 +27,7 @@ tokio-util = { workspace = true }
 noko-plugin-gmarketing-core = { path = "../../crates/plugins/google-marketing/core" }
 noko-plugin-gmarketing-read = { path = "../../crates/plugins/google-marketing/read" }
 noko-plugin-gmarketing-cli = { path = "../../crates/plugins/google-marketing/cli" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

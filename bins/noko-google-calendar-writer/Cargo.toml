@@ -28,6 +28,7 @@ noko-plugin-gcal-core = { path = "../../crates/plugins/google-calendar/core" }
 noko-plugin-gcal-read = { path = "../../crates/plugins/google-calendar/read" }
 noko-plugin-gcal-write = { path = "../../crates/plugins/google-calendar/write" }
 noko-plugin-gcal-cli = { path = "../../crates/plugins/google-calendar/cli" }
+noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

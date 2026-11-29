@@ -154,6 +154,7 @@ pub fn check_graph_with_forbids(
                             | ("noko-retry", "noko-clock")
                             | ("noko-procrun", "noko-clock")
                             | ("noko-routine", "noko-clock")
+                            | (_, "noko-workspace-hack")
                     ))
             {
                 result.push(violation(

@@ -72,6 +72,7 @@ noko-plugin-apple-clock = { path = "../clock" }
 noko-plugin-apple-phone = { path = "../phone" }
 noko-plugin-apple-read = { path = "../read" }
 noko-plugin-apple-cli = { path = "../cli" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

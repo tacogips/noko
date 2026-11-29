@@ -70,6 +70,7 @@ noko-plugin-apple-mail = { path = "../mail" }
 noko-plugin-apple-notifications = { path = "../notifications" }
 noko-plugin-apple-clock = { path = "../clock" }
 noko-plugin-apple-phone = { path = "../phone" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

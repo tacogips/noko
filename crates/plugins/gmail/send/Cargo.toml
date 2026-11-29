@@ -41,6 +41,7 @@ noko-plugin-gmail-core = { path = "../core" }
 noko-plugin-gmail-read = { path = "../read" }
 noko-plugin-gmail-outbound = { path = "../outbound" }
 noko-plugin-gmail-draft = { path = "../draft" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }

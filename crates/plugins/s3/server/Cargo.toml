@@ -58,6 +58,7 @@ uuid = { workspace = true, features = ["v4"] }
 noko-plugin-s3-core = { path = "../core" }
 noko-plugin-s3-config = { path = "../config" }
 noko-plugin-s3-app = { path = "../app" }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
 proptest = { workspace = true }
