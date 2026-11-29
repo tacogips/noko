@@ -1,9 +1,10 @@
-# IMPL-05 Wave 5: Package Manager Crate (`crates/core/noko-pkg`)
+# IMPL-05-CONT Wave 2: Package Manager Crate (`crates/core/noko-pkg`)
 
 **Plan ID**: `p5-07-noko-pkg`
 **Status**: Ready
 **Parent Umbrellas**: `impl-plans/active/p5-pkg-registry.md` (T1–T2)
-**Depends On**: `p5-01-workspace-scaffolds-archtest`, `p5-02-noko-fsafe-ops`, `p5-05-noko-dirtxn`, `p5-06-noko-registry`
+**Plan Path**: `impl-plans/active/p5-07-noko-pkg.md`
+**Depends On**: `p5-06-noko-registry`
 **Design Reference**: `design-docs/specs/design-work-pkg-registry.md` (§§1.1–1.3, 5.1–5.3, 7.4, 9.1 `D21-W6-05`..`D21-W6-07`, `D21-W6-09`, 10.1 `IMPL-05-DR-02`, `IMPL-05-DR-03`, `IMPL-05-DR-06`); `design-docs/specs/dependencies.md` (`IMPL-05-DR-03`); `formal/NokoSpec/Runtime/PkgRegistryResolve.lean`
 
 ---
@@ -16,6 +17,27 @@ Implement the complete **Package Manager** crate (`crates/core/noko-pkg`, named 
 2. Framed SHA-256 integrity (`noko-pkg-sha256-v1`) binding typed canonical workflow-only / plugin-only / combined manifest metadata and Unicode NFC-normalized (`icu_normalizer::ComposingNormalizer::new_nfc()`) UTF-8 sorted files via pinned `noko-fsafe::Root` with fail-closed `UnsafeEntry` and `DuplicateNormalizedPath`, plus isolated safe pure-Rust RFC 1321 `legacy_md5.rs`.
 3. Safe pure-Rust bounded streaming `.nokopkg`/`.rielapkg`/`.zip` archive reader & writer (`miniz_oxide`, Store + Deflate, checked ZIP64 directory/extra-field resolution `PK\x06\x07`/`PK\x06\x06`/`0x0001` before `MAX_ENTRIES = 100_000` or seeking, ordinary bit-3-clear local/central matching, streamed bit-3 resolved local placeholder checks + trailing 12/16-byte 32-bit and 20/24-byte ZIP64 data-descriptor validation at `data_start + resolved_central.compressed_size`, actual per-entry and cumulative streaming decoded-output bounds BEFORE buffering/writing each chunk, exact decoded-length and CRC-32 verification in private staging before publication, staging cleanup on failure).
 4. Lockfiles (`noko-lock.json` / `riela-lock.json`), registry selection/ordered search roots/cache refresh (`noko-httpx`)/search/list/status/index (`generate_index` verifying `noko-pkg-sha256-v1`, single-percent-encoded `archiveURL`, dual-schema reader), `run`/`temp-run` with consumer-side `WorkflowExecutor`, GitHub sparse checkout & publish staging/dry-run/git/PR transport (argv-only `noko-procrun`, stdout-only `rev-parse HEAD` validated `^[0-9a-f]{40}$`, `NOKO_GIT_EXECUTABLE`/`RIELA_GIT_EXECUTABLE`, injected `Clock`), 7-rule static pre-install scanner, `pluginverify`, loop readiness, 5-vendor skill projection, and unified single-file `.pkg-txn.json` recoverable `pkgtxn` commit protocol with universal reader isolation.
+
+### Checkpoint tasks and handoff
+
+The checkpoint at `3fde090` includes the Phase 5 scaffolds, foundation APIs and directory transaction implementation. Use the accepted design, including the §1.2 read-only lock clarification, and preserve Option A and D12, D16, D20 and D22. Dispatch uses `impl-plans/active/impl-05-cont-pkg-registry-dispatch.json`.
+
+| Task | Deliverable and dependency | Status |
+|---|---|---|
+| T1 | Use the accepted registry view to implement §3.1 manifest conversion, integrity, legacy checksum and archive I/O. Test each package shape, archive branch and error outcome in §4. | After p5-06 |
+| T2 | Use T1 for §3.2 installed reads, transactions, locked replay, source/runner, publish/index, scan and projections. Exercise public package operations with the §4 local fixtures. | After T1 |
+
+`noko_registry::PackageManifestView` is the public, registry-owned package description shared between waves. It carries package name, version, normalized kind, workflow entries, integrity status (`verified`, `mismatch`, `unverified`) and plugin action views. Each action binds plugin ID, action name, workflow IDs, pinned executable and declared host scopes as modeled by `PluginActionBinding` in `formal/NokoSpec/Runtime/PkgRegistryResolve.lean`. Package decoding and digest verification belong to `noko-pkg`. Catalog selection, ambiguity and effective-scope decisions belong to `noko-registry`. A higher-ranked mismatch must reach the resolver as a failure, never disappear from the candidates.
+
+Use the public view produced in p5-06 and inspect its exports before writing the conversion. For IMPL-05-CONT-DES-01/03, use `crates/foundation/noko-flock/src/file_unix.rs:LockFile::from_file` after the §5.3 safe descriptor checks. In a serial package-only dependency synchronization before locked checks, add `rustix = { workspace = true, features = ["fs"] }` under `cfg(unix)` in `crates/core/noko-pkg/Cargo.toml`, run `cargo metadata --offline --format-version 1`, and inspect `git diff -- Cargo.lock`. The only permitted lockfile delta adds `rustix` to the `noko-pkg` dependency list. Resolve unrelated drift serially before verification.
+
+### T2 installed digest authority (IMPL-05-CONT-PLAN-02)
+
+For public installed workflow and plugin resolution, use the §5.3 shared lock for journal inspection, the trusted matching `noko-lock.json` entry, the installed manifest and files, and view construction. Recompute the installed tree's framed `noko-pkg-sha256-v1` digest and compare it to that lock entry before constructing a verified `PackageManifestView`. An internally consistent manifest alone cannot establish verification. Retain the failing candidate's rank and surface `DigestMismatch` for a winning mismatch. For public `ci` / `install --locked`, compare the freshly computed materialized digest to the trusted entry before publishing installed state or writing the lockfile (design §5.2, lines 365–366).
+
+In `tests/installed_integrity.rs`, add `installed_integrity_workflow_resolution` and `installed_integrity_plugin_resolution`. Each uses an ordinary local higher-ranked tree and manifest consistent at digest B, a matching-identity lock entry expecting digest A, and a valid lower-ranked candidate for the same workflow or plugin binding. Public resolution must return `DigestMismatch` without selecting the shadow. Change the expected digest to B and require resolution of the higher-ranked candidate. Add `installed_integrity_locked_replay`: replaying materialized B against lock A fails with a lock mismatch and preserves the entire installed state and lockfile bytes. With lock B the same public locked replay succeeds.
+
+Run `cargo nextest run -p noko-pkg --locked --offline -E 'test(/^installed_integrity_/)'` with the §5 environment and evidence procedure. Retain the complete log, exit status 0 and executed count covering all three named tests, in addition to the full scoped suite.
 
 ### Write Ownership
 
@@ -94,22 +116,40 @@ Implement the complete **Package Manager** crate (`crates/core/noko-pkg`, named 
 
 ## 5. Verification Commands and Completion Criteria
 
-Run in foreground from repo root (all must exit `0`):
+Use `.claude/agents/rust-coding.md` and `.codex/skills/rust-coding-standards/SKILL.md` for implementation. Invoke `.claude/agents/check-and-test-after-modify.md` after Rust changes. For each edit, freshly read the target and record its SHA-256 (or absence), expected edit and path in an immutable task-local intent snapshot. Check the preimage immediately before writing and record the postimage hash afterwards. On drift, preserve both intents, reread current source and reconcile serially after join before repeating affected checks. Keep these snapshots and command logs under this plan's evidence directory in `target/`.
+
+Run in the foreground from the worktree root. Export this environment in each command shell:
+
+- `CARGO_TERM_QUIET=true`, `RUSTC_WRAPPER=sccache`, `CARGO_TARGET_DIR="$PWD/target"`
+- `CARGO_HOME=/Users/taco/gits/tacogips/noko/.mise/cache/cargo`, `SCCACHE_DIR=/Users/taco/gits/tacogips/noko/.mise/cache/sccache`
+- `NEXTEST_STATUS_LEVEL=fail`, `NEXTEST_FAILURE_OUTPUT=immediate-final`, `NEXTEST_HIDE_PROGRESS_BAR=1`
+
+For every command retain complete stdout/stderr under `target/IMPL-05-CONT/p5-07-noko-pkg/` with a distinct log per run. Record the command, final process exit status and log path. Formatting must show clean owned files, Clippy must typecheck all owned targets with zero warnings, and nextest must report a **positive executed count** for the scoped crate and a passing architecture suite. A partial log or an empty test run cannot satisfy acceptance.
+
 - `CARGO_TERM_QUIET=true cargo fmt -p noko-pkg -- --check`
 - `CARGO_TERM_QUIET=true cargo clippy -p noko-pkg --all-targets --locked --offline -- -D warnings`
 - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-pkg --locked --offline`
 - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest --locked --offline`
 
 ### Completion Criteria
+- [ ] The three installed-integrity regressions demonstrate trusted-lock verification for both resolver paths and locked replay, including matching-digest controls and preserved state on rejection.
 - [ ] All `noko-pkg` modules (T1–T2) implemented under `unsafe_code = "forbid"` with every `.rs` file `< 1000` lines
 - [ ] All `PkgRegistryResolve.lean`, `D21-W6-05`..`D21-W6-07`, `D21-W6-09`, and `IMPL-05-DR-03` (including 32-bit & ZIP64 descriptors and streaming output bounds) regressions pass
 - [ ] Both IMPL-05-CONT-DES-01 and IMPL-05-CONT-DES-02 public-entry regressions pass
 - [ ] All verification commands exit `0` and Progress Log updated
+- [ ] Record every §§1, 3 and 4 requirement and each completion item against a normal public entry point, a named regression with its observed result, and the corresponding Lean definition/theorem where modeled. Explain filesystem and other integration assertions outside the model. Keep the coverage record with the task-local evidence.
+- [ ] Independent defensive source review confirms the public paths enforce the contracts. Fix findings, repeat the relevant checks, and record the final logs and positive executed count in this plan's progress log.
 
 ---
 
 ## 6. Progress Log
 
+Update only this plan's progress after each session with completed and pending tasks, named tests, counts, findings, fixes, exit statuses and evidence paths. The runner owns local Git commits and the AGENTS.md Git Email Privacy Gate. At serial integration, verify both waves together with `cargo fmt -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo nextest run -p noko-archtest --locked --offline`, and `cargo nextest run --locked` in the declared environment. Check every repository Rust source for fewer than 1000 lines, including new files. Reconcile any drift and reverify fixes before updating Phase 5 progress and `impl-plans/HANDOVER.md`; the workflow's `plan-archive` node moves the two completed plans to `impl-plans/completed/`.
+
 ### Session: 2026-11-29 (IMPL-05 Step 4 Plan Creation)
 **Tasks Completed**: Authored Wave 5 `noko-pkg` implementation plan.
 **Notes**: Depends on `p5-05-noko-dirtxn` and `p5-06-noko-registry`.
+
+### Session: 2026-11-29 (IMPL-05-CONT checkpoint planning)
+
+Checkpoint wave 2 is planned. Implementation, public-entry tests and independent review are pending.

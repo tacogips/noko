@@ -1,9 +1,10 @@
-# IMPL-05 Wave 4: Workflow & Plugin Registry Crate (`crates/core/noko-registry`)
+# IMPL-05-CONT Wave 1: Workflow & Plugin Registry Crate (`crates/core/noko-registry`)
 
 **Plan ID**: `p5-06-noko-registry`
 **Status**: Ready
 **Parent Umbrellas**: `impl-plans/active/p5-pkg-registry.md` (T3–T5)
-**Depends On**: `p5-01-workspace-scaffolds-archtest`, `p5-02-noko-fsafe-ops`, `p5-05-noko-dirtxn`
+**Plan Path**: `impl-plans/active/p5-06-noko-registry.md`
+**Depends On**: `[]`
 **Design Reference**: `design-docs/specs/design-work-pkg-registry.md` (§§1.1–1.3, 6.1–6.4, 7.4, 9.1 `D21-W6-09`, `D21-W6-10`, 10.1 `IMPL-05-DR-02`, `IMPL-05-DR-05`, `IMPL-05-DR-06`); `formal/NokoSpec/Runtime/{PkgRegistryResolve,DirTxnAtomicity}.lean`
 
 ---
@@ -20,6 +21,28 @@ Implement the complete zero-SQL **Workflow & Plugin Registry** crate (`crates/co
 6. `catalog` (deterministic multi-scope workflow resolution ranks `0..5` and D20 multi-scope plugin resolution ranks `0..2`, fail-closed `DigestMismatch` with zero silent fallthrough, `PluginDisabled`, `ExcludedStandaloneOnly` for `noko/apple-*`/`riela/apple-*` per `D16`, `AmbiguousBinding`, pinned executable independent of runtime args, `effective_scopes = manifest.host_scopes ∩ caller_policy_ceiling`).
 7. `coordinator` & 4-phase consolidation, revision-guarded `service` (`DefinitionRevision = sha256(raw workflow.json bytes)`, inside-lock + detached-copy `expected_definition_revision` CAS -> `REGISTRY_CONFLICT`, 512 KiB cap), `editor_settings` (copy-on-write, `asset_revision`, web redaction), `compact` catalog (`specialist-catalog.json`, streaming `ClosureRevision`, cursor pagination `1..=200`).
 8. Zero-SQL service facades: `definition` (consumer-side `DefinitionStore` trait, strict RFC 6902 JSON Patch subset, canonical `Document`, `classify_drift`, `sync_from_source_if_untouched`, `seed_if_absent`, `import_definition`, `update`/`update_prompt`/`restore`/`undo`/`redo`, `diff`, `prune`/`purge_history`, atomic `export`), `routine` (consumer-side `RoutineStore` + `Activator` traits, atomic SQLite + `<event_root>/sources/<id>-cron.json` + `bindings/<id>-binding.json` rollback on partial failure, 3-key `set_overlap_policy`, `complete`), and `gqlprovider` (Phase 6 consumer traits, web-principal guard, constant-time `subtle` HMAC-SHA256 `$nokoRetain` accepting `$rielaRetain`, `/nodes` & `/steps` ID rebinding, Ask `authoring_projection`).
+
+### Checkpoint tasks and handoff
+
+The checkpoint at `3fde090` includes the Phase 5 scaffolds, foundation APIs and directory transaction implementation. Use the accepted design, including the §1.2 read-only lock clarification, and preserve Option A and D12, D16, D20 and D22. Dispatch uses `impl-plans/active/impl-05-cont-pkg-registry-dispatch.json`.
+
+| Task | Deliverable and dependency | Status |
+|---|---|---|
+| T3 | Build §3.1 core/view, locking and activation, then §3.2 snapshot history and bundle loading. Export the registry-owned view through `src/lib.rs`. | Ready |
+| T4 | Use T3's view, lock token and snapshots for §3.3 mutable registry, catalog, consolidation, revision-guarded edits and compact reads. | After T3 |
+| T5 | Build §3.4 definition, routine and GraphQL-facing services on the T3–T4 contracts. Verify the normal registry APIs with in-memory store ports. | After T4 |
+
+`noko_registry::PackageManifestView` is the public, registry-owned package description shared between waves. It carries package name, version, normalized kind, workflow entries, integrity status (`verified`, `mismatch`, `unverified`) and plugin action views. Each action binds plugin ID, action name, workflow IDs, pinned executable and declared host scopes as modeled by `PluginActionBinding` in `formal/NokoSpec/Runtime/PkgRegistryResolve.lean`. Package decoding and digest verification belong to `noko-pkg`. Catalog selection, ambiguity and effective-scope decisions belong to `noko-registry`. A higher-ranked mismatch must reach the resolver as a failure, never disappear from the candidates.
+
+Publish the implemented view, its workflow/action entry types and the public catalog interface in the wave handoff with exact paths and signatures. p5-07 consumes that API. Use `crates/core/noko-dirtxn/src/dirtxn/recovery.rs:decide_mutable_recovery` for the recovery pattern and `crates/foundation/noko-fsafe/src/ops.rs:seal_execution_readonly` for execution snapshots.
+
+### T5 definition edit preconditions (IMPL-05-CONT-PLAN-01)
+
+For the public definition service in `src/definition/service.rs`, require a nonblank `reason` and the caller's `expected_version_id` on each of `update`, `update_prompt`, `restore`, `undo` and `redo` (design §6.4, line 513). Reject an empty or whitespace-only reason before mutation. Through the consumer-side `DefinitionStore` port, compare the expected ID with the current version and write the new document, version and history together as one atomic conditional operation. A stale ID returns a conflict. Competing edits based on the same version can produce at most one successful write.
+
+In `tests/definition_edits.rs`, run `definition_edit_update`, `definition_edit_update_prompt`, `definition_edit_restore`, `definition_edit_undo` and `definition_edit_redo` through their respective public methods using an in-memory store. Give each case valid history and a valid target for that operation, including redo history for redo. A valid edit with a nonblank reason and current ID v1 advances to v2. Capture the entire current document, version ID and ordered history at v2. Retry with stale v1 and a valid reason, then with current v2 and a whitespace-only reason. Assert the stale call reports a version conflict and the blank-reason call reports invalid input. Each rejection preserves the captured content, current ID and ordered history exactly.
+
+Run `cargo nextest run -p noko-registry --locked --offline -E 'test(/^definition_edit_/)'` with the §5 environment and evidence procedure. Retain the complete log, exit status 0 and executed count covering all five named tests, in addition to the full scoped suite.
 
 ### Write Ownership
 
@@ -87,21 +110,39 @@ Implement the complete zero-SQL **Workflow & Plugin Registry** crate (`crates/co
 
 ## 5. Verification Commands and Completion Criteria
 
-Run in foreground from repo root (all must exit `0`):
+Use `.claude/agents/rust-coding.md` and `.codex/skills/rust-coding-standards/SKILL.md` for implementation. Invoke `.claude/agents/check-and-test-after-modify.md` after Rust changes. For each edit, freshly read the target and record its SHA-256 (or absence), expected edit and path in an immutable task-local intent snapshot. Check the preimage immediately before writing and record the postimage hash afterwards. On drift, preserve both intents, reread current source and reconcile serially after join before repeating affected checks. Keep these snapshots and command logs under this plan's evidence directory in `target/`.
+
+Run in the foreground from the worktree root. Export this environment in each command shell:
+
+- `CARGO_TERM_QUIET=true`, `RUSTC_WRAPPER=sccache`, `CARGO_TARGET_DIR="$PWD/target"`
+- `CARGO_HOME=/Users/taco/gits/tacogips/noko/.mise/cache/cargo`, `SCCACHE_DIR=/Users/taco/gits/tacogips/noko/.mise/cache/sccache`
+- `NEXTEST_STATUS_LEVEL=fail`, `NEXTEST_FAILURE_OUTPUT=immediate-final`, `NEXTEST_HIDE_PROGRESS_BAR=1`
+
+For every command retain complete stdout/stderr under `target/IMPL-05-CONT/p5-06-noko-registry/` with a distinct log per run. Record the command, final process exit status and log path. Formatting must show clean owned files, Clippy must typecheck all owned targets with zero warnings, and nextest must report a **positive executed count** for the scoped crate and a passing architecture suite. A partial log or an empty test run cannot satisfy acceptance.
+
 - `CARGO_TERM_QUIET=true cargo fmt -p noko-registry -- --check`
 - `CARGO_TERM_QUIET=true cargo clippy -p noko-registry --all-targets --locked --offline -- -D warnings`
 - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-registry --locked --offline`
 - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest --locked --offline`
 
 ### Completion Criteria
+- [ ] The five public definition-edit regressions demonstrate atomic version checks and nonblank reasons, with complete content and ordered history preserved on rejection.
 - [ ] All `noko-registry` modules (T3–T5) implemented under `unsafe_code = "forbid"` with zero SQL and every `.rs` file `< 1000` lines
 - [ ] All `PkgRegistryResolve.lean`, `DirTxnAtomicity.lean`, `D20`, `D16`, and `D21-W6-09` regressions pass
 - [ ] All verification commands exit `0` and Progress Log updated
+- [ ] Record every §§1, 3 and 4 requirement and each completion item against a normal public entry point, a named regression with its observed result, and the corresponding Lean definition/theorem where modeled. Explain filesystem and other integration assertions outside the model. Keep the coverage record with the task-local evidence.
+- [ ] Independent defensive source review confirms the public paths enforce the contracts. Fix findings, repeat the relevant checks, and record the final logs and positive executed count in this plan's progress log.
 
 ---
 
 ## 6. Progress Log
 
+Update only this plan's progress after each session with completed and pending tasks, named tests, counts, findings, fixes, exit statuses and evidence paths. The runner owns local Git commits and the AGENTS.md Git Email Privacy Gate. At serial integration, verify both waves together with `cargo fmt -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo nextest run -p noko-archtest --locked --offline`, and `cargo nextest run --locked` in the declared environment. Check every repository Rust source for fewer than 1000 lines, including new files. Reconcile any drift and reverify fixes before updating Phase 5 progress and `impl-plans/HANDOVER.md`; the workflow's `plan-archive` node moves the two completed plans to `impl-plans/completed/`.
+
 ### Session: 2026-11-29 (IMPL-05 Step 4 Plan Creation)
 **Tasks Completed**: Authored Wave 4 `noko-registry` implementation plan.
 **Notes**: Depends on `p5-05-noko-dirtxn`.
+
+### Session: 2026-11-29 (IMPL-05-CONT checkpoint planning)
+
+Checkpoint wave 1 is planned. Implementation, public-entry tests and independent review are pending.
