@@ -126,10 +126,10 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] Additive `PluginExecutionEvent`, `PluginEventSink`, and defaulted `PluginExecutor::execute_with_events` implemented in `crates/core/noko-session/src/contracts.rs` without breaking `PluginExecutionRequest` or existing `PluginExecutor` impls
-- [ ] All D1–D5 modules (`model`, `store`, `artifact`, `controller`, `dispatch`, `worker`) implemented matching `DistributedLeaseFence.lean`, including authorized plugin event relay through `WorkerLoop`
-- [ ] All `W5-DES-01`, `W5-DES-02`, `W5-DES-04`, `IMPL-04B-DR-01`, `IMPL-04B-DR-04`, isolated aggregate artifact-byte limit, capacity/crash boundary, plugin-event relay, and real two-process lock-contention + end-to-end integration tests pass
-- [ ] Every `.rs` file is `< 1000` lines, `unsafe_code = "forbid"`, zero `std::env` in `src/`; Progress Log updated
+- [x] Additive `PluginExecutionEvent`, `PluginEventSink`, and defaulted `PluginExecutor::execute_with_events` implemented in `crates/core/noko-session/src/contracts.rs` without breaking `PluginExecutionRequest` or existing `PluginExecutor` impls
+- [x] All D1–D5 modules (`model`, `store`, `artifact`, `controller`, `dispatch`, `worker`) implemented matching `DistributedLeaseFence.lean`, including authorized plugin event relay through `WorkerLoop`
+- [x] All `W5-DES-01`, `W5-DES-02`, `W5-DES-04`, `IMPL-04B-DR-01`, `IMPL-04B-DR-04`, isolated aggregate artifact-byte limit, capacity/crash boundary, plugin-event relay, and real two-process lock-contention + end-to-end integration tests pass
+- [x] Every `.rs` file is `< 1000` lines, `unsafe_code = "forbid"`, zero `std::env` in `src/`; Progress Log updated
 
 ---
 
@@ -187,3 +187,22 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (Step 6 Redispatch)
 - Added operator event relay with bounded batches and group-aware registration, plus controller artifact rejection, capacity, archive and persisted fencing regressions.
 - Scoped pre-format checks passed except formatting; 46 tests passed. Final-source verification follows. Completion remains open: the full capacity and crash matrix, independent process lock contention, and plugin event production are not established.
+
+### Session: 2026-11-29 (Step 6 Amendment Redispatch)
+- Added the backward-compatible plugin event sink and default executor method, authorized worker relay, and event batching and denial regressions.
+- Added distinct aggregate artifact-limit and cross-process lock-contention tests. JSON byte arrays exceeding the aggregate limit necessarily exceed the encoded limit; aggregate validation now runs first so its rejection is observable.
+- Added subprocess crash tests at the temporary-write and rename hooks, followed by snapshot reopening and subsequent writes. Scoped check, format, clippy, dependency trees, and nextest (89 passed) succeeded. Completion criteria remain open pending a full capacity-boundary assessment; formal reviews and integration remain downstream.
+
+### Session: 2026-11-29 (Step 6 Capacity Continuation)
+- Added exact and over-limit coverage for snapshot reads, encoded jobs and results, event size and batch count, and artifact count; oversized snapshot reads now return `StoreCapacityExceeded` through the controller.
+- All six scoped verification gates passed; nextest ran 94 tests with zero failures. Independent review and integration remain downstream.
+
+### Session: 2026-11-29 (Test Integrity Revision)
+- Corrected the earlier artifact-limit conclusion: canonical base64 now keeps valid 512 KiB artifact results below the encoded limit while legacy numeric arrays remain readable. Exact and over-limit controller tests verify materialization and rejection.
+- Added deterministic dispatcher and controller stop-proof regressions, plus worker authorization, confinement, unsafe-export, and file-mode assertions.
+- All six scoped gates passed; nextest ran 104 tests with no failures. Independent re-review remains downstream.
+
+### Session: 2026-11-29 (Adversarial Review Revision)
+- Preserved lease-renewal deadlines during event streaming, closed the event receiver before waiting on cancelled executions, and acknowledged stopped jobs on trailing relay errors.
+- Sampled controller time under the store lock and added streaming, full-channel cancellation, trailing-event, and contended lease-expiry regressions.
+- All six scoped verification gates passed; nextest ran 109 tests with zero failures. Independent re-review remains downstream.

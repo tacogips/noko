@@ -99,6 +99,7 @@ impl SessionStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ExecutionStatus {
+    Skipped,
     Running,
     Completed,
     Failed,
@@ -161,6 +162,61 @@ pub struct StepExecution {
     pub backend: Option<String>,
     pub metadata: Value,
 }
+impl StepExecution {
+    fn set_metadata_value(&mut self, key: &str, value: Value) {
+        if !self.metadata.is_object() {
+            self.metadata = serde_json::json!({});
+        }
+        if let Some(object) = self.metadata.as_object_mut() {
+            object.insert(key.to_owned(), value);
+        }
+    }
+    /// Read `importedFrom` metadata.
+    pub fn imported_from(&self) -> Option<Value> {
+        self.metadata.get("importedFrom").cloned()
+    }
+    /// Set `importedFrom` metadata.
+    pub fn set_imported_from(&mut self, value: Value) {
+        self.set_metadata_value("importedFrom", value);
+    }
+    /// Read `recentBackendEvents` metadata.
+    pub fn recent_backend_events(&self) -> Option<Value> {
+        self.metadata.get("recentBackendEvents").cloned()
+    }
+    /// Set `recentBackendEvents` metadata.
+    pub fn set_recent_backend_events(&mut self, value: Value) {
+        self.set_metadata_value("recentBackendEvents", value);
+    }
+    /// Read `streamedResponseText` metadata.
+    pub fn streamed_response_text(&self) -> Option<String> {
+        self.metadata
+            .get("streamedResponseText")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+    /// Set `streamedResponseText` metadata.
+    pub fn set_streamed_response_text(&mut self, value: String) {
+        self.set_metadata_value("streamedResponseText", value.into());
+    }
+    /// Read `pendingRoutePublication` metadata.
+    pub fn pending_route_publication(&self) -> Option<Value> {
+        self.metadata.get("pendingRoutePublication").cloned()
+    }
+    /// Set `pendingRoutePublication` metadata.
+    pub fn set_pending_route_publication(&mut self, value: Value) {
+        self.set_metadata_value("pendingRoutePublication", value);
+    }
+    /// Read `completesRootWithoutOutput` metadata.
+    pub fn completes_root_without_output(&self) -> Option<bool> {
+        self.metadata
+            .get("completesRootWithoutOutput")
+            .and_then(Value::as_bool)
+    }
+    /// Set `completesRootWithoutOutput` metadata.
+    pub fn set_completes_root_without_output(&mut self, value: bool) {
+        self.set_metadata_value("completesRootWithoutOutput", value.into());
+    }
+}
 /// A message delivered between workflow steps.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -219,6 +275,19 @@ pub enum NestedInvocationPhase {
 #[serde(transparent)]
 pub struct InvocationKey(pub String);
 impl InvocationKey {
+    /// Return the deterministic parent communication identifier.
+    pub fn parent_communication_id(&self) -> Result<CommunicationId, crate::store::StoreError> {
+        if self.0.len() != 64
+            || !self
+                .0
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(crate::store::StoreError::InvalidId);
+        }
+        CommunicationId::new(format!("nested-{}", &self.0[..32]))
+            .map_err(|_| crate::store::StoreError::InvalidId)
+    }
     /// Derive a key from the length-prefixed parent, execution and branch identifiers.
     #[must_use]
     pub fn derive(parent: &SessionId, execution: &ExecutionId, branch: &str) -> Self {
@@ -255,4 +324,21 @@ pub struct NestedReservation {
 pub struct NestedInvocation {
     pub reservation: NestedReservation,
     pub phase: NestedInvocationPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_receipt_digest: Option<String>,
+}
+impl NestedInvocation {
+    /// Whether execution and delivery are fenced for recovery.
+    pub fn is_fenced(&self) -> bool {
+        self.phase == NestedInvocationPhase::RecoveryRequired || self.recovery_reason.is_some()
+    }
+    /// Return the recorded reason or a deterministic legacy diagnostic.
+    pub fn effective_recovery_reason(&self) -> Option<&str> {
+        self.recovery_reason.as_deref().or_else(|| {
+            (self.phase == NestedInvocationPhase::RecoveryRequired)
+                .then_some("recovery_required: legacy fence without recorded reason")
+        })
+    }
 }

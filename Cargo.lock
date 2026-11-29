@@ -1285,6 +1285,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "noko-distributed"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "noko-clock",
+ "noko-flock",
+ "noko-fsafe",
+ "noko-session",
+ "noko-workflow",
+ "proptest",
+ "ring",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "noko-flock"
 version = "0.1.0"
 dependencies = [
@@ -2238,6 +2260,21 @@ dependencies = [
  "url",
  "wiremock",
  "zeroize",
+]
+
+[[package]]
+name = "noko-observe"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "noko-clock",
+ "noko-loop",
+ "noko-session",
+ "noko-workflow",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -4244,6 +4281,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "noko-runner"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "noko-clock",
+ "noko-distributed",
+ "noko-fsafe",
+ "noko-loop",
+ "noko-memory",
+ "noko-redact",
+ "noko-session",
+ "noko-store-sqlite",
+ "noko-workflow",
+ "proptest",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "noko-session"
 version = "0.1.0"
 dependencies = [
@@ -4263,6 +4325,25 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "noko-specialist"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "noko-clock",
+ "noko-session",
+ "noko-sqlitex",
+ "noko-store-sqlite",
+ "noko-workflow",
+ "proptest",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]
@@ -4299,6 +4380,10 @@ dependencies = [
  "thiserror",
  "tokio-util",
 ]
+
+[[package]]
+name = "noko-surface"
+version = "0.1.0"
 
 [[package]]
 name = "noko-tool-kit"

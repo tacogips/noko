@@ -93,6 +93,7 @@ impl Database {
                 Connection::open_with_flags(path, rw | OpenFlags::SQLITE_OPEN_CREATE)?
             }
             OpenMode::StrictReadOnly => read_checked(path, ro, opts, &cancel)?,
+            OpenMode::ImmutableReadOnly => immutable_read_checked(path, ro, opts, &cancel, false)?,
             OpenMode::ReadOnly => match read_checked(path, ro, opts, &cancel) {
                 Ok(c) => c,
                 Err(SqlitexError::Sqlite(rusqlite::Error::SqliteFailure(e, _)))
@@ -114,26 +115,7 @@ impl Database {
                         {
                             return Err(e);
                         }
-                        let absolute = std::fs::canonicalize(path)?;
-                        let encoded = absolute
-                            .to_string_lossy()
-                            .bytes()
-                            .map(|b| {
-                                if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
-                                    (b as char).to_string()
-                                } else {
-                                    format!("%{b:02X}")
-                                }
-                            })
-                            .collect::<String>();
-                        let mut c = Connection::open_with_flags(
-                            format!("file:{encoded}?mode=ro&immutable=1"),
-                            ro | OpenFlags::SQLITE_OPEN_URI,
-                        )?;
-                        install_busy_handler(&mut c, opts, &cancel)?;
-                        c.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
-                            .map_err(|e| map_error(e, &cancel))?;
-                        c
+                        immutable_read_checked(path, ro, opts, &cancel, true)?
                     }
                 }
             }
@@ -351,6 +333,48 @@ fn read_checked(
         .map_err(|e| map_error(e, cancel))?;
     Ok(conn)
 }
+fn immutable_read_checked(
+    path: &Path,
+    flags: OpenFlags,
+    opts: &SqliteOptions,
+    cancel: &CancellationToken,
+    legacy_lossy: bool,
+) -> Result<Connection, SqlitexError> {
+    let absolute = std::fs::canonicalize(path)?;
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        if legacy_lossy {
+            absolute.to_string_lossy().as_bytes().to_vec()
+        } else {
+            absolute.as_os_str().as_bytes().to_vec()
+        }
+    };
+    #[cfg(not(unix))]
+    let bytes = {
+        let _ = legacy_lossy;
+        absolute.to_string_lossy().as_bytes().to_vec()
+    };
+    let encoded = bytes
+        .into_iter()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect::<String>();
+    let mut conn = Connection::open_with_flags(
+        format!("file:{encoded}?mode=ro&immutable=1"),
+        flags | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    install_busy_handler(&mut conn, opts, cancel)?;
+    conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+        .map_err(|e| map_error(e, cancel))?;
+    Ok(conn)
+}
+
 fn admit(conn: &Connection, max: u32, cancel: &CancellationToken) -> Result<(), SqlitexError> {
     let found: u32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))

@@ -1,7 +1,7 @@
 # IMPL-04B Wave 2: Zero-Dependency Control-Surface Parity Catalog (noko-surface)
 
 **Plan ID**: `p4b-04-noko-surface`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p4-specialist-surface-observe.md` (TASK-005, TASK-006 surface portion)
 **Depends On**: `p4b-01-workspace-scaffolds-archtest`
 **Design Reference**: `design-docs/specs/design-workflow-runner.md` (§2 Rule 6, §10.3, §12 `U-P4-07`); `design-docs/specs/command.md` (§4); `design-docs/specs/decisions.md` (`D12`, `D14`, `D16`, `D19`, `D20`, `D21`)
@@ -126,9 +126,9 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] `noko-surface` catalog, `invariant_violations`, and `check_surface` implemented with zero dependencies
-- [ ] All 11 `noko plugin` commands included; zero D12/D16/D20/U-P4-07 violations on `catalog()`
-- [ ] All parity, leakage, and bijection tests pass; every `.rs` file is `< 1000` lines; Progress Log updated
+- [x] `noko-surface` catalog, `invariant_violations`, and `check_surface` implemented with zero dependencies
+- [x] All 11 `noko plugin` commands included; zero D12/D16/D20/U-P4-07 violations on `catalog()`
+- [x] All parity, leakage, and bijection tests pass; every `.rs` file is `< 1000` lines; Progress Log updated
 
 ---
 
@@ -137,3 +137,12 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (Step 4 Plan Creation)
 - Plan authored against accepted `design-docs/specs/design-workflow-runner.md` (§2 Rule 6, §10.3) and `impl-plans/active/p4-specialist-surface-observe.md` (TASK-005).
 - Pending Wave 2 execution after `p4b-01-workspace-scaffolds-archtest`.
+
+### Session: 2026-11-29 (Step 6 Implementation)
+- Implemented the static catalog, invariant checks, surface bijection, and integration tests.
+- Final scoped check, fmt, clippy, nextest (6 passed), and normal dependency tree gates passed with `RUSTC_WRAPPER=`; logs are under `tmp/impl-04b-p4b-core-crates/p4b-04-noko-surface/final-v4-*.log`.
+- Formal reviews and integration are downstream.
+
+### Session: 2026-11-29 (Step 6 Continuation)
+- Compared command specification sections 4.1–4.17 with catalog routes and options; corrected session latest, workflow definition, sandbox run, and bot suggestion options and added regression tests.
+- Scoped check, formatting, clippy, nextest (9 passed), and normal dependency tree checks passed; complete logs use the `continuation-1-` prefix under the plan evidence directory.

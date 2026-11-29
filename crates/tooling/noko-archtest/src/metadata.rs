@@ -1,6 +1,9 @@
 //! Workspace package dependency graph.
 use anyhow::Context;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    path::{Path, PathBuf},
+};
 
 /// A workspace package and its direct workspace dependencies.
 #[derive(Clone, Debug)]
@@ -14,13 +17,30 @@ pub struct Package {
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceGraph {
     pub packages: Vec<Package>,
+    /// Resolved normal dependency closure for each workspace package.
+    pub normal_closures: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl WorkspaceGraph {
     /// Construct a graph from synthetic packages.
     #[must_use]
     pub fn new(packages: Vec<Package>) -> Self {
-        Self { packages }
+        Self {
+            packages,
+            normal_closures: BTreeMap::new(),
+        }
+    }
+
+    /// Construct a graph with explicit normal dependency closures.
+    #[must_use]
+    pub fn with_normal_closures(
+        packages: Vec<Package>,
+        normal_closures: BTreeMap<String, BTreeSet<String>>,
+    ) -> Self {
+        Self {
+            packages,
+            normal_closures,
+        }
     }
 
     /// Load workspace members and resolved edges using Cargo metadata.
@@ -67,6 +87,37 @@ impl WorkspaceGraph {
                 }
             })
             .collect();
-        Ok(Self { packages })
+        let mut normal_closures = BTreeMap::new();
+        if let Some(resolve) = &metadata.resolve {
+            for member in metadata.packages.iter().filter(|p| members.contains(&p.id)) {
+                let mut pending = vec![member.id.clone()];
+                let mut seen = HashSet::new();
+                let mut names = BTreeSet::new();
+                seen.insert(member.id.clone());
+                while let Some(id) = pending.pop() {
+                    if let Some(node) = resolve.nodes.iter().find(|node| node.id == id) {
+                        for dep in node.deps.iter().filter(|dep| {
+                            dep.dep_kinds
+                                .iter()
+                                .any(|kind| kind.kind == cargo_metadata::DependencyKind::Normal)
+                        }) {
+                            if let Some(package) =
+                                metadata.packages.iter().find(|p| p.id == dep.pkg)
+                            {
+                                names.insert(package.name.to_string());
+                            }
+                            if seen.insert(dep.pkg.clone()) {
+                                pending.push(dep.pkg.clone());
+                            }
+                        }
+                    }
+                }
+                normal_closures.insert(member.name.to_string(), names);
+            }
+        }
+        Ok(Self {
+            packages,
+            normal_closures,
+        })
     }
 }

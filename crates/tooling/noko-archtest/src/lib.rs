@@ -15,6 +15,7 @@ pub enum RuleId {
     EnvIsolation,
     GatewayBan,
     FileLengthLimit,
+    CoreIsolation,
 }
 
 /// A rule violation and its location.

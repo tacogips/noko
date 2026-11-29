@@ -1,7 +1,7 @@
 # IMPL-04B Wave 2: Additive Phase 4B Contracts in noko-session
 
 **Plan ID**: `p4b-02-noko-session-contracts`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrellas**: `impl-plans/active/p4-runner-core.md`, `impl-plans/active/p4-runner-nested-fanout.md`, `impl-plans/active/p4-distributed-controller-worker.md`, `impl-plans/active/p4-specialist-surface-observe.md`
 **Depends On**: `p4b-01-workspace-scaffolds-archtest`
 **Design Reference**: `design-docs/specs/design-workflow-runner.md` (§2 Rule 6, §5.3, §7.1, §8.1, §9.2–9.3, §10.2); `design-docs/specs/decisions.md` (`D15`, `D19`, `D20`, `D21`)
@@ -139,10 +139,10 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] `ExecutionStatus::Skipped`, `NestedInvocation` optional fields, extended `NestedInvocationStore` + `MemStore` atomic impl, `SnapshotLoader::list_child_snapshots`, `PluginExecutor`, and `StepExecution` metadata helpers implemented
-- [ ] Minimal 2-line compile-continuity initializer update (`recovery_reason: None, terminal_receipt_digest: None`) applied in `crates/core/noko-store-sqlite/src/journal.rs:59-62` (`journal::reserve`) and both `noko-session` and `noko-store-sqlite` pass `cargo check` and `cargo fmt --check` in Wave 2
-- [ ] All existing + new `phase4b_contracts.rs` tests pass under nextest; zero SQLite dependencies in `noko-session`
-- [ ] Every touched `.rs` file is `< 1000` lines, `unsafe_code = "forbid"`, zero `std::env` in `src/`; Progress Log updated
+- [x] `ExecutionStatus::Skipped`, `NestedInvocation` optional fields, extended `NestedInvocationStore` + `MemStore` atomic impl, `SnapshotLoader::list_child_snapshots`, `PluginExecutor`, and `StepExecution` metadata helpers implemented
+- [x] Minimal 2-line compile-continuity initializer update (`recovery_reason: None, terminal_receipt_digest: None`) applied in `crates/core/noko-store-sqlite/src/journal.rs:59-62` (`journal::reserve`) and both `noko-session` and `noko-store-sqlite` pass `cargo check` and `cargo fmt --check` in Wave 2
+- [x] All existing + new `phase4b_contracts.rs` tests pass under nextest; zero SQLite dependencies in `noko-session`
+- [x] Every touched `.rs` file is `< 1000` lines, `unsafe_code = "forbid"`, zero `std::env` in `src/`; Progress Log updated
 
 ---
 
@@ -151,3 +151,8 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (Step 4 Plan Creation)
 - Plan authored against accepted `design-docs/specs/design-workflow-runner.md` (§2 Rule 6, §8.1, `IMPL-04B-DR-01`, `IMPL-04B-DR-02`).
 - Pending Wave 2 execution after `p4b-01-workspace-scaffolds-archtest`.
+
+### Session: 2026-11-29 (Step 6 Implementation)
+- Implemented the session contracts, single-lock nested journal operations, legacy fences, metadata helpers, and the two-field SQLite initializer.
+- Scoped check, formatting, clippy, nextest (36 passed), and normal dependency tree passed. Logs are under `tmp/impl-04b-p4b-core-crates/p4b-02-noko-session-contracts/` (`gate-*-3.log`).
+- Formal integrity and adversarial review remain downstream.

@@ -2,8 +2,8 @@
 use crate::tx::Tx;
 use noko_memory::digest::sha256_hex;
 use noko_session::{
-    model::{InvocationKey, NestedInvocation, NestedInvocationPhase, NestedReservation},
-    store::StoreError,
+    model::{InvocationKey, NestedInvocation, NestedInvocationPhase, NestedReservation, SessionId},
+    store::{NestedJournalUpdate, NestedPublicationCommit, StoreError},
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -59,6 +59,8 @@ pub fn reserve(tx: &Tx<'_>, request: &NestedReservation) -> Result<NestedInvocat
     let entry = NestedInvocation {
         reservation: request.clone(),
         phase: NestedInvocationPhase::Prepared,
+        recovery_reason: None,
+        terminal_receipt_digest: None,
     };
     let json = serde_json::to_string(&entry).map_err(backend)?;
     tx.connection().execute(
@@ -128,7 +130,7 @@ pub fn require_recovery(tx: &Tx<'_>, key: &InvocationKey) -> Result<NestedInvoca
 /// Reject execution for an invocation fenced for recovery.
 pub fn ensure_child_allowed(tx: &Tx<'_>, key: &InvocationKey) -> Result<(), StoreError> {
     let entry = load(tx, key)?.ok_or(StoreError::NotFound)?;
-    if entry.phase == NestedInvocationPhase::RecoveryRequired {
+    if entry.is_fenced() {
         Err(StoreError::InvocationConflict)
     } else {
         Ok(())
@@ -142,7 +144,7 @@ pub fn deliver(
     message: &noko_session::model::WorkflowMessage,
 ) -> Result<bool, StoreError> {
     let entry = load(tx, key)?.ok_or(StoreError::NotFound)?;
-    if entry.phase == NestedInvocationPhase::RecoveryRequired {
+    if entry.is_fenced() {
         return Err(StoreError::InvocationConflict);
     }
     if message.communication_id.as_str() != communication_id(key)? {
@@ -211,4 +213,185 @@ pub fn hydrate(tx: &Tx<'_>, key: &InvocationKey, role: &str) -> Result<Vec<u8>, 
     let (digest, bytes): (String, Vec<u8>) = tx.connection().query_row("SELECT r.payload_sha256,p.payload FROM workflow_nested_invocation_refs r JOIN workflow_runtime_payloads p ON p.root_session_id=r.root_session_id AND p.sha256=r.payload_sha256 WHERE r.invocation_key=?1 AND r.role=?2", params![key.0,role], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(backend)?.ok_or(StoreError::NotFound)?;
     verify_payload(&bytes, &digest)?;
     Ok(bytes)
+}
+
+/// List invocations in deterministic key order.
+pub fn list_by_parent(
+    tx: &Tx<'_>,
+    parent: &SessionId,
+) -> Result<Vec<NestedInvocation>, StoreError> {
+    let mut stmt = tx.connection().prepare("SELECT entry_json FROM workflow_nested_invocations WHERE parent_session_id=?1 ORDER BY invocation_key").map_err(backend)?;
+    let rows = stmt
+        .query_map([parent.as_str()], |row| row.get::<_, String>(0))
+        .map_err(backend)?;
+    rows.map(|row| serde_json::from_str(&row.map_err(backend)?).map_err(backend))
+        .collect()
+}
+
+/// List distinct child session identifiers in deterministic order.
+pub fn list_child_session_ids(
+    tx: &Tx<'_>,
+    parent: &SessionId,
+) -> Result<Vec<SessionId>, StoreError> {
+    let mut stmt = tx.connection().prepare("SELECT DISTINCT child_session_id FROM workflow_nested_invocations WHERE parent_session_id=?1 ORDER BY child_session_id").map_err(backend)?;
+    let rows = stmt
+        .query_map([parent.as_str()], |row| row.get::<_, String>(0))
+        .map_err(backend)?;
+    rows.map(|row| SessionId::new(&row.map_err(backend)?).map_err(|_| StoreError::InvalidId))
+        .collect()
+}
+
+fn save_entry(
+    tx: &Tx<'_>,
+    key: &InvocationKey,
+    entry: &NestedInvocation,
+) -> Result<(), StoreError> {
+    let json = serde_json::to_string(entry).map_err(backend)?;
+    tx.connection()
+        .execute(
+            "UPDATE workflow_nested_invocations SET entry_json=?1 WHERE invocation_key=?2",
+            params![json, key.0],
+        )
+        .map_err(backend)?;
+    Ok(())
+}
+
+/// Fence an invocation with an immutable recovery reason.
+pub fn require_recovery_with_reason(
+    tx: &Tx<'_>,
+    key: &InvocationKey,
+    reason: &str,
+) -> Result<NestedInvocation, StoreError> {
+    let mut entry = load(tx, key)?.ok_or(StoreError::NotFound)?;
+    if entry.phase == NestedInvocationPhase::Delivered {
+        return Err(StoreError::InvocationConflict);
+    }
+    if entry.phase == NestedInvocationPhase::RecoveryRequired {
+        return if entry.recovery_reason.as_deref() == Some(reason) {
+            Ok(entry)
+        } else {
+            Err(StoreError::InvocationConflict)
+        };
+    }
+    if entry
+        .recovery_reason
+        .as_deref()
+        .is_some_and(|old| old != reason)
+    {
+        return Err(StoreError::InvocationConflict);
+    }
+    entry.phase = NestedInvocationPhase::RecoveryRequired;
+    entry.recovery_reason = Some(reason.to_owned());
+    save_entry(tx, key, &entry)?;
+    Ok(entry)
+}
+
+/// Atomically persist the terminal receipt and journal phase in the caller's transaction.
+pub fn record_child_terminal(
+    tx: &Tx<'_>,
+    key: &InvocationKey,
+    root: &SessionId,
+    bytes: &[u8],
+) -> Result<NestedInvocation, StoreError> {
+    let mut entry = load(tx, key)?.ok_or(StoreError::NotFound)?;
+    if entry.is_fenced() {
+        return Err(StoreError::InvocationConflict);
+    }
+    let digest = sha256_hex(bytes);
+    if entry
+        .terminal_receipt_digest
+        .as_ref()
+        .is_some_and(|old| old != &digest)
+    {
+        return Err(StoreError::InvocationConflict);
+    }
+    let old: Option<(String, String)> = tx.connection().query_row("SELECT root_session_id,payload_sha256 FROM workflow_nested_invocation_refs WHERE invocation_key=?1 AND role='terminal'", [&key.0], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(backend)?;
+    if let Some((old_root, old_digest)) = old {
+        if old_root != root.as_str() || old_digest != digest {
+            return Err(StoreError::InvocationConflict);
+        }
+        if hydrate(tx, key, "terminal")? != bytes {
+            return Err(StoreError::InvocationConflict);
+        }
+    } else if entry.terminal_receipt_digest.is_some()
+        || entry.phase == NestedInvocationPhase::Delivered
+    {
+        return Err(StoreError::InvocationConflict);
+    }
+    attach(tx, key, root, "terminal", bytes)?;
+    entry.terminal_receipt_digest = Some(digest);
+    if entry.phase < NestedInvocationPhase::ChildTerminal {
+        entry.phase = NestedInvocationPhase::ChildTerminal;
+    }
+    save_entry(tx, key, &entry)?;
+    Ok(entry)
+}
+
+/// Commit a parent snapshot and its nested journal update together.
+pub fn commit_nested_publication(
+    tx: &Tx<'_>,
+    commit: &NestedPublicationCommit,
+) -> Result<bool, StoreError> {
+    match &commit.update {
+        NestedJournalUpdate::Reserve(request) => {
+            if request.parent_session_id != commit.parent_snapshot.session_id {
+                return Err(StoreError::InvocationConflict);
+            }
+            if load(tx, &request.key)?.is_some_and(|entry| entry.is_fenced()) {
+                return Err(StoreError::InvocationConflict);
+            }
+            reserve(tx, request)?;
+            crate::session::save(tx, &commit.parent_snapshot)?;
+            Ok(true)
+        }
+        NestedJournalUpdate::Deliver { key, message } => {
+            let entry = load(tx, key)?.ok_or(StoreError::NotFound)?;
+            if entry.is_fenced()
+                || entry.reservation.parent_session_id != commit.parent_snapshot.session_id
+                || message.communication_id != key.parent_communication_id()?
+            {
+                return Err(StoreError::InvocationConflict);
+            }
+            if commit.parent_snapshot.messages.iter().any(|existing| {
+                existing.communication_id == message.communication_id && existing != message
+            }) {
+                return Err(StoreError::InvocationConflict);
+            }
+            let stored = match crate::session::load(tx, &commit.parent_snapshot.session_id) {
+                Ok(parent) => Some(parent),
+                Err(StoreError::NotFound) => None,
+                Err(error) => return Err(error),
+            };
+            if let Some(old) = stored.as_ref().and_then(|parent| {
+                parent
+                    .messages
+                    .iter()
+                    .find(|m| m.communication_id == message.communication_id)
+            }) {
+                if old != message {
+                    return Err(StoreError::InvocationConflict);
+                }
+                advance(tx, key, NestedInvocationPhase::Delivered)?;
+                return Ok(false);
+            }
+            if entry.phase == NestedInvocationPhase::Delivered {
+                return Err(StoreError::InvocationConflict);
+            }
+            let mut parent = commit.parent_snapshot.clone();
+            if let Some(old) = parent
+                .messages
+                .iter()
+                .find(|m| m.communication_id == message.communication_id)
+            {
+                if old != message {
+                    return Err(StoreError::InvocationConflict);
+                }
+            } else {
+                parent.messages.push(message.clone());
+            }
+            crate::session::save(tx, &parent)?;
+            advance(tx, key, NestedInvocationPhase::Delivered)?;
+            Ok(true)
+        }
+    }
 }

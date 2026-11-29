@@ -1,7 +1,7 @@
 # IMPL-04B Wave 1: Workspace Wiring, Phase 4B Crate Scaffolds, Lockfile, and noko-archtest CoreIsolation
 
 **Plan ID**: `p4b-01-workspace-scaffolds-archtest`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrellas**: `impl-plans/active/p4-runner-core.md`, `impl-plans/active/p4-node-stall-recovery.md`, `impl-plans/active/p4-runner-nested-fanout.md`, `impl-plans/active/p4-distributed-controller-worker.md`, `impl-plans/active/p4-specialist-surface-observe.md`
 **Depends On**: None
 **Design Reference**: `design-docs/specs/architecture.md` (§§3.5, 3.8, 7.1); `design-docs/specs/design-workflow-runner.md` (§1, §2 Rule 6); `design-docs/specs/decisions.md` (`D12`, `D15`, `D18`, `D19`, `D20`, `D21`)
@@ -120,10 +120,10 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] Root `Cargo.toml` wires all 5 Phase 4B crates into `default-members` and preserves `[profile.dev]` / `[profile.dev.package."*"]` / `[profile.release]` verbatim
-- [ ] All 5 `crates/core/noko-*/{Cargo.toml,src/lib.rs}` scaffolds exist with `[lints] workspace = true` and offline `Cargo.lock` resolves under `--locked`
-- [ ] `noko-archtest` implements `RuleId::CoreIsolation` over `DependencyKind::Normal` full transitive closures with all required negative and dev-only fixtures in `tests/core_isolation.rs`
-- [ ] All verification commands exit `0` and every touched `.rs` file is `< 1000` lines; Progress Log updated
+- [x] Root `Cargo.toml` wires all 5 Phase 4B crates into `default-members` and preserves `[profile.dev]` / `[profile.dev.package."*"]` / `[profile.release]` verbatim
+- [x] All 5 `crates/core/noko-*/{Cargo.toml,src/lib.rs}` scaffolds exist with `[lints] workspace = true` and offline `Cargo.lock` resolves under `--locked`
+- [x] `noko-archtest` implements `RuleId::CoreIsolation` over `DependencyKind::Normal` full transitive closures with all required negative and dev-only fixtures in `tests/core_isolation.rs`
+- [x] All verification commands exit `0` and every touched `.rs` file is `< 1000` lines; Progress Log updated
 
 ---
 
@@ -132,3 +132,9 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (Step 4 Plan Creation)
 - Plan authored against accepted `design-docs/specs/architecture.md` (§§3.8, 7.1) and `design-docs/specs/design-workflow-runner.md` (§1, §2 Rule 6, `IMPL-04B-DR-03`).
 - Pending Wave 1 execution.
+
+### Session: 2026-11-29 (Step 6 Implementation)
+- Added five Phase 4B scaffolds, workspace default members, and offline-resolved lockfile entries.
+- Implemented normal-dependency transitive isolation including external packages; added synthetic, dev-only, and live metadata regression fixtures.
+- All seven assigned gates passed; architecture nextest ran 23 tests with zero failures. Complete logs are under `tmp/impl-04b-p4b-core-crates/p4b-01-workspace-scaffolds-archtest/`.
+- Formal review and workflow finalization remain downstream.

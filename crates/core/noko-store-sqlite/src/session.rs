@@ -7,7 +7,10 @@ use crate::{
 use noko_memory::digest::{canonical_json, sha256_hex};
 use noko_session::{
     model::{InvocationKey, NestedInvocation, NestedReservation, SessionId, SessionSnapshot},
-    store::{NestedInvocationStore, RuntimeTx, SessionStore, SnapshotLoader, StoreError},
+    store::{
+        NestedInvocationStore, NestedPublicationCommit, RuntimeTx, SessionStore, SnapshotLoader,
+        StoreError,
+    },
 };
 use rusqlite::{OptionalExtension, params};
 use std::sync::Mutex;
@@ -36,7 +39,8 @@ impl SqliteStore {
             conn: Mutex::new(conn),
         }
     }
-    fn transaction<T>(
+    /// Run a closure in a caller-owned deferred transaction.
+    pub fn transaction<T>(
         &self,
         f: impl FnOnce(&mut Tx<'_>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
@@ -45,6 +49,23 @@ impl SqliteStore {
             .lock()
             .map_err(|_| StoreError::Backend("store lock poisoned".into()))?;
         let transaction = conn.connection_mut().transaction().map_err(backend)?;
+        let result = f(&mut Tx::new(&transaction))?;
+        transaction.commit().map_err(backend)?;
+        Ok(result)
+    }
+    /// Run a closure in a caller-owned immediate transaction.
+    pub fn immediate_transaction<T>(
+        &self,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StoreError::Backend("store lock poisoned".into()))?;
+        let transaction = conn
+            .connection_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(backend)?;
         let result = f(&mut Tx::new(&transaction))?;
         transaction.commit().map_err(backend)?;
         Ok(result)
@@ -62,6 +83,31 @@ impl SnapshotLoader for SqliteStore {
     fn load_snapshot(&self, id: &SessionId) -> Result<SessionSnapshot, StoreError> {
         SessionStore::load(self, id)
     }
+    fn list_child_snapshots(&self, parent: &SessionId) -> Result<Vec<SessionSnapshot>, StoreError> {
+        self.transaction(|tx| {
+            let mut stmt = tx
+                .connection()
+                .prepare(
+                    "SELECT session_id FROM workflow_runtime_snapshots WHERE parent_session_id=?1",
+                )
+                .map_err(backend)?;
+            let ids = stmt
+                .query_map([parent.as_str()], |row| row.get::<_, String>(0))
+                .map_err(backend)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(backend)?;
+            let mut children = ids
+                .into_iter()
+                .map(|id| {
+                    let id = SessionId::new(&id).map_err(|_| StoreError::InvalidId)?;
+                    load(tx, &id)
+                })
+                .collect::<Result<Vec<_>, StoreError>>()?;
+            children
+                .sort_by(|a, b| (a.created_at, &a.session_id).cmp(&(b.created_at, &b.session_id)));
+            Ok(children)
+        })
+    }
 }
 impl NestedInvocationStore for SqliteStore {
     fn reserve(&self, request: &NestedReservation) -> Result<NestedInvocation, StoreError> {
@@ -69,6 +115,51 @@ impl NestedInvocationStore for SqliteStore {
     }
     fn load(&self, key: &InvocationKey) -> Result<Option<NestedInvocation>, StoreError> {
         self.transaction(|tx| journal::load(tx, key))
+    }
+    fn list_by_parent(&self, parent: &SessionId) -> Result<Vec<NestedInvocation>, StoreError> {
+        self.immediate_transaction(|tx| journal::list_by_parent(tx, parent))
+    }
+    fn ensure_child_allowed(&self, key: &InvocationKey) -> Result<(), StoreError> {
+        self.immediate_transaction(|tx| journal::ensure_child_allowed(tx, key))
+    }
+    fn attach(
+        &self,
+        key: &InvocationKey,
+        root: &SessionId,
+        role: &str,
+        bytes: &[u8],
+    ) -> Result<String, StoreError> {
+        if !matches!(role, "reservation" | "callee") {
+            return Err(StoreError::InvalidId);
+        }
+        self.immediate_transaction(|tx| journal::attach(tx, key, root, role, bytes))
+    }
+    fn hydrate(&self, key: &InvocationKey, role: &str) -> Result<Vec<u8>, StoreError> {
+        if !matches!(role, "reservation" | "callee" | "terminal") {
+            return Err(StoreError::InvalidId);
+        }
+        self.immediate_transaction(|tx| journal::hydrate(tx, key, role))
+    }
+    fn require_recovery(
+        &self,
+        key: &InvocationKey,
+        reason: &str,
+    ) -> Result<NestedInvocation, StoreError> {
+        self.immediate_transaction(|tx| journal::require_recovery_with_reason(tx, key, reason))
+    }
+    fn record_child_terminal(
+        &self,
+        key: &InvocationKey,
+        root: &SessionId,
+        bytes: &[u8],
+    ) -> Result<NestedInvocation, StoreError> {
+        self.immediate_transaction(|tx| journal::record_child_terminal(tx, key, root, bytes))
+    }
+    fn commit_nested_publication(
+        &self,
+        commit: &NestedPublicationCommit,
+    ) -> Result<bool, StoreError> {
+        self.immediate_transaction(|tx| journal::commit_nested_publication(tx, commit))
     }
 }
 impl RuntimeTx for Tx<'_> {

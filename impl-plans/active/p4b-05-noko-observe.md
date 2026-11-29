@@ -1,7 +1,7 @@
 # IMPL-04B Wave 3: Read-Only Session Observability (noko-observe)
 
 **Plan ID**: `p4b-05-noko-observe`
-**Status**: Ready
+**Status**: In Progress
 **Parent Umbrella**: `impl-plans/active/p4-specialist-surface-observe.md` (TASK-004, TASK-006 observe portion)
 **Depends On**: `p4b-02-noko-session-contracts`
 **Design Reference**: `design-docs/specs/design-workflow-runner.md` (§2 Rule 6, §10.2); `design-docs/specs/decisions.md` (`D12`, `D15`, `D19`, `D21`)
@@ -180,9 +180,9 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] `ProgressDigest`, cycle-safe `rollup` + `is_terminal_node`, and `classify_activity` + `ProbeRegistry` implemented
-- [ ] Zero SQLite / `libsqlite3-sys` dependency in `noko-observe` normal tree
-- [ ] All digest, rollup, cycle, truncation, threshold, and probe tests pass; every `.rs` file `< 1000` lines; Progress Log updated
+- [x] `ProgressDigest`, cycle-safe `rollup` + `is_terminal_node`, and `classify_activity` + `ProbeRegistry` implemented
+- [x] Zero SQLite / `libsqlite3-sys` dependency in `noko-observe` normal tree
+- [x] All digest, rollup, cycle, truncation, threshold, and probe tests pass; every `.rs` file `< 1000` lines; Progress Log updated
 
 ---
 
@@ -191,3 +191,8 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (Step 4 Plan Creation)
 - Plan authored against accepted `design-docs/specs/design-workflow-runner.md` (§2 Rule 6, §10.2) and `impl-plans/active/p4-specialist-surface-observe.md` (TASK-004).
 - Pending Wave 3 execution after `p4b-02-noko-session-contracts`.
+
+### Session: 2026-11-29 (Step 6 Implementation)
+- Implemented read-only progress digests, cycle-safe bounded rollups, activity classification, and probe registry.
+- All five scoped verification commands passed; nextest ran 5 tests with 0 failures. Normal dependencies contain no SQLite crates; every crate Rust file is below 1000 lines.
+- Formal test-integrity and adversarial reviews remain downstream. The pre-existing unused `noko-loop` manifest dependency warning remains outside this plan’s write scope.
