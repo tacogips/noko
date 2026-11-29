@@ -36,6 +36,11 @@ default-members = [
     "crates/core/noko-specialist",
     "crates/core/noko-distributed",
     "crates/core/noko-runner",
+    "crates/core/noko-work",
+    "crates/core/noko-dirtxn",
+    "crates/core/noko-retention",
+    "crates/core/noko-registry",
+    "crates/core/noko-pkg",
 ]
 
 [workspace.package]
@@ -52,6 +57,8 @@ unsafe_code = "forbid"
 all = "deny"
 
 [workspace.dependencies]
+icu_normalizer = { version = "=2.3.0" }
+miniz_oxide = { version = "=0.8.9" }
 subtle = { version = "=2.6.1" }
 form_urlencoded = { version = "=1.2.3" }
 httpdate = { version = "=1.0.3" }

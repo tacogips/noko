@@ -30,7 +30,7 @@ hashbrown = { version = "0.17" }
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "server-auto"] }
 icu_locale_core = { version = "2", default-features = false, features = ["alloc", "zerovec"] }
-icu_normalizer = { version = "2", default-features = false, features = ["compiled_data", "utf16_iter"] }
+icu_normalizer = { version = "2" }
 icu_properties = { version = "2" }
 icu_provider = { version = "2", default-features = false, features = ["alloc", "baked"] }
 indexmap = { version = "2" }

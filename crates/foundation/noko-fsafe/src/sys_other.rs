@@ -54,6 +54,54 @@ impl Root {
     pub fn rename_exclusive(&self, _: &str, _: &str) -> Result<(), FsafeError> {
         Err(FsafeError::Unsupported)
     }
+    /// Open a lock file.
+    pub fn open_lock_file(
+        &self,
+        _: &str,
+        _: u32,
+    ) -> Result<(std::fs::File, crate::FileInfo), FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Inspect an entry.
+    pub fn stat_at(&self, _: &str) -> Result<crate::StatInfo, FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// List directory names.
+    pub fn names_at(&self, _: &str) -> Result<Vec<String>, FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Create a directory.
+    pub fn mkdir_at(&self, _: &str, _: u32) -> Result<(), FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Unlink an entry.
+    pub fn unlink_at(&self, _: &str) -> Result<(), FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Rename an entry.
+    pub fn rename_at(&self, _: &str, _: &str) -> Result<(), FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Sync a directory.
+    pub fn sync_dir(&self, _: crate::SyncMode) -> Result<(), FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Sync a tree.
+    pub fn sync_tree(&self, _: &str, _: crate::SyncMode) -> Result<(), FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Copy a tree.
+    pub fn copy_tree(&self, _: &str, _: &Root, _: &str) -> Result<(), FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Seal a tree for execution.
+    pub fn seal_execution_readonly(&self, _: &str) -> Result<(), FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Remove a sealed tree.
+    pub fn remove_sealed_tree(&self, _: &str) -> Result<(), FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
     /// Inventory the tree.
     pub fn inventory(&self) -> Result<Vec<TreeEntry>, FsafeError> {
         Err(FsafeError::Unsupported)

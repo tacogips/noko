@@ -4,7 +4,7 @@ use crate::{
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 use std::path::{Path, PathBuf};
 
-fn entries(root: &Root) -> Result<Vec<String>, FsafeError> {
+pub(crate) fn entries(root: &Root) -> Result<Vec<String>, FsafeError> {
     'restart: loop {
         let dir = sys_unix::retry(|| Dir::read_from(&root.fd))
             .map_err(|e| sys_unix::error("read directory", "", e))?;

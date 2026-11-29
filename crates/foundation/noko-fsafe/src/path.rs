@@ -110,3 +110,84 @@ pub fn check_owner_policy(
     }
     Ok(())
 }
+
+/// Resolve a path lexically to an absolute path.
+pub fn standardize_path(path: &std::path::Path) -> Result<std::path::PathBuf, FsafeError> {
+    let text = path.to_str().ok_or(FsafeError::InvalidPath)?;
+    if text.is_empty() || text.contains('\0') {
+        return Err(FsafeError::InvalidPath);
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::fs::canonicalize(".")
+            .map_err(|source| FsafeError::Io {
+                op: "current directory",
+                path: text.into(),
+                source,
+            })?
+            .join(path)
+    };
+    let text = absolute.to_str().ok_or(FsafeError::InvalidPath)?;
+    Ok(std::path::PathBuf::from(clean_lexical(text)))
+}
+/// Canonicalize the longest existing prefix and append its uncreated tail.
+pub fn realpath_longest_prefix(path: &std::path::Path) -> Result<std::path::PathBuf, FsafeError> {
+    let text = path.to_str().ok_or(FsafeError::InvalidPath)?;
+    if text.is_empty() || text.contains('\0') {
+        return Err(FsafeError::InvalidPath);
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::fs::canonicalize(".")
+            .map_err(|source| FsafeError::Io {
+                op: "current directory",
+                path: text.into(),
+                source,
+            })?
+            .join(path)
+    };
+    let mut prefix = absolute.as_path();
+    let mut tail = Vec::new();
+    loop {
+        match std::fs::canonicalize(prefix) {
+            Ok(mut canonical) => {
+                for part in tail.iter().rev() {
+                    canonical.push(part);
+                }
+                return Ok(canonical);
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                let name = prefix.file_name().ok_or(FsafeError::InvalidPath)?;
+                if name == ".." {
+                    return Err(FsafeError::InvalidPath);
+                }
+                tail.push(name.to_os_string());
+                prefix = prefix.parent().ok_or(FsafeError::InvalidPath)?;
+                if prefix.components().next_back() == Some(std::path::Component::ParentDir) {
+                    return Err(FsafeError::InvalidPath);
+                }
+            }
+            Err(source) => {
+                return Err(FsafeError::Io {
+                    op: "canonicalize",
+                    path: text.into(),
+                    source,
+                });
+            }
+        }
+    }
+}
+/// Return the effective user ID, or zero on non-Unix systems.
+#[must_use]
+pub fn current_euid() -> u32 {
+    #[cfg(unix)]
+    {
+        rustix::process::geteuid().as_raw()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}

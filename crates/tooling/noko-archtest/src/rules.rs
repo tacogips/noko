@@ -98,28 +98,34 @@ pub fn check_graph_with_forbids(
 ) -> Vec<ArchViolation> {
     let mut result = Vec::new();
     for p in &graph.packages {
-        let forbidden: &[&str] = match p.name.as_str() {
-            "noko-runner" => &[
-                "noko-store-sqlite",
-                "noko-sqlitex",
-                "rusqlite",
-                "libsqlite3-sys",
-                "noko-memory",
-                "noko-bot",
-            ],
-            "noko-observe" => &[
-                "noko-store-sqlite",
-                "noko-sqlitex",
-                "rusqlite",
-                "libsqlite3-sys",
-            ],
-            "noko-surface" => &[],
-            _ => &[],
-        };
-        if matches!(
-            p.name.as_str(),
-            "noko-runner" | "noko-observe" | "noko-surface"
-        ) {
+        let phase5 = ["noko-work", "noko-dirtxn", "noko-registry", "noko-pkg"];
+        let phase4 = [
+            "noko-workflow",
+            "noko-memory",
+            "noko-session",
+            "noko-store-sqlite",
+            "noko-loop",
+            "noko-runner",
+            "noko-distributed",
+            "noko-specialist",
+            "noko-observe",
+            "noko-surface",
+        ];
+        let storage = [
+            "noko-memory",
+            "noko-sqlitex",
+            "rusqlite",
+            "libsqlite3-sys",
+            "noko-store-sqlite",
+        ];
+        let isolated = [
+            "noko-work",
+            "noko-dirtxn",
+            "noko-retention",
+            "noko-registry",
+            "noko-pkg",
+        ];
+        if phase4.contains(&p.name.as_str()) || isolated.contains(&p.name.as_str()) {
             let fallback;
             let closure = if let Some(closure) = graph.normal_closures.get(&p.name) {
                 closure
@@ -128,7 +134,36 @@ pub fn check_graph_with_forbids(
                 &fallback
             };
             for name in closure {
-                if p.name == "noko-surface" || forbidden.contains(&name.as_str()) {
+                let dep = name.as_str();
+                let plugin = dep == "noko-plugin"
+                    || graph
+                        .packages
+                        .iter()
+                        .any(|pkg| pkg.name == *name && under(pkg, "crates/plugins"));
+                let forbidden = (phase4.contains(&p.name.as_str()) && phase5.contains(&dep))
+                    || (isolated.contains(&p.name.as_str()) && plugin)
+                    || match p.name.as_str() {
+                        "noko-surface" => true,
+                        "noko-runner" => storage.contains(&dep) || dep == "noko-bot",
+                        "noko-observe" => storage.contains(&dep) && dep != "noko-memory",
+                        "noko-retention" => phase5.contains(&dep),
+                        "noko-dirtxn" => {
+                            storage.contains(&dep)
+                                || ["noko-work", "noko-retention", "noko-registry", "noko-pkg"]
+                                    .contains(&dep)
+                        }
+                        "noko-registry" => {
+                            storage.contains(&dep)
+                                || ["noko-work", "noko-retention", "noko-pkg"].contains(&dep)
+                        }
+                        "noko-work" => {
+                            ["noko-dirtxn", "noko-registry", "noko-pkg", "noko-retention"]
+                                .contains(&dep)
+                        }
+                        "noko-pkg" => ["noko-work", "noko-retention"].contains(&dep),
+                        _ => false,
+                    };
+                if forbidden {
                     result.push(violation(
                         RuleId::CoreIsolation,
                         &p.path,

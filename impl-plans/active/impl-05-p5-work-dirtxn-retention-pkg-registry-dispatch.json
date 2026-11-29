@@ -1,0 +1,341 @@
+{
+  "taskId": "impl-05-p5-work-dirtxn-retention-pkg-registry",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "impl/p5-work-dirtxn-retention-pkg-registry",
+  "baseBranch": "impl/p5-work-dirtxn-retention-pkg-registry",
+  "remote": "origin",
+  "originalHead": "2c9f8c403010382653060d973a70b03ddbd632c6",
+  "designDocPaths": [
+    "design-docs/specs/architecture.md",
+    "design-docs/specs/dependencies.md",
+    "design-docs/specs/design-work-pkg-registry.md",
+    "design-docs/specs/decisions.md"
+  ],
+  "evidenceRoot": "tmp/impl-05-p5-work-dirtxn-retention-pkg-registry",
+  "reviewContext": {
+    "issueReference": "IMPL-05",
+    "userProblem": "Implement owner-authorized Phase 5 Runtime crates (IMPL-05) under crates/core/ for noko: wire all 5 named Layer 4 Cargo packages (noko-work, noko-dirtxn, noko-retention, noko-registry, noko-pkg) into the root Cargo workspace with offline Cargo.lock compatibility, enforce Phase 4/5 RuleId::CoreIsolation in noko-archtest, add backward-compatible zero-new-unsafe FsafeOps primitives to noko-fsafe, and implement all 5 crates strictly following design-docs/specs/design-work-pkg-registry.md, impl-plans/active/{p5-work-runtime,p5-dirtxn-retention,p5-pkg-registry}.md, and formal/NokoSpec/Runtime/{WorkRuntime,DirTxnAtomicity,RetentionPolicy,PkgRegistryResolve}.lean.",
+    "requiredOutcomes": [
+      "Root Cargo.toml appends crates/core/{noko-work,noko-dirtxn,noko-retention,noko-registry,noko-pkg} to workspace.default-members (preserving Option A narrowed default-members without plugins) and promotes only offline-cached icu_normalizer (=2.3.0) and miniz_oxide (=0.8.9) in [workspace.dependencies], preserving [profile.dev], [profile.dev.package.\"*\"], [profile.release], [workspace.lints], and root [package] verbatim with an offline-verified Cargo.lock.",
+      "crates/tooling/noko-archtest enforces Phase 4/5 RuleId::CoreIsolation over full DependencyKind::Normal transitive closures (SQLite/memory isolation on noko-dirtxn and noko-registry; Phase 5 isolation on noko-retention and all Phase 4 core crates; one-way noko-pkg -> noko-registry -> noko-dirtxn; zero plugin deps across all 5 crates).",
+      "crates/foundation/noko-fsafe provides backward-compatible additive StatInfo, SyncMode, Root::open_lock_file, FsafeOps tree/dir/stat/seal/remove methods, and path/euid helpers with zero new unsafe blocks or #[allow(unsafe_code)] allowances, preserving existing FileInfo struct-literal compatibility and sys_other.rs parity.",
+      "All 5 Phase 5 crates (noko-work, noko-retention, noko-dirtxn, noko-registry, noko-pkg) are implemented with full unit and integration test suites covering IMPL-05-DR-01..06, D21-W6-01..10, and all 4 Runtime Lean specifications.",
+      "Workspace gates (cargo fmt -- --check, cargo clippy --all-targets -- -D warnings, cargo nextest run --locked) and live noko-archtest pass with exit code 0; every Rust source file is strictly < 1000 lines under unsafe_code = \"forbid\", zero std::env in src/, zero \"gateway\" in user-facing text (D12), and D20 plugin terminology."
+    ],
+    "nonGoals": [
+      "Editing AGENTS.md, CLAUDE.md, mise.toml, or formal/NokoSpec/.",
+      "Writing to external sibling repositories (/Users/taco/gits/tacogips/vemna or /Users/taco/gits/tacogips/riela).",
+      "Adding uncached external crates (zip, tar, flate2, unicode-normalization, unicode-segmentation, jsonschema, sha2, hmac, md-5) to Cargo.toml or Cargo.lock.",
+      "Modifying crates/core/noko-session/ or crates/core/noko-store-sqlite/ (noko-work and noko-retention reconcile against live gen-13 schema directly).",
+      "Re-adding crates/plugins/* to workspace.default-members or requiring external Q&A files.",
+      "Pushing branches, switching branches, or merging into another branch."
+    ],
+    "constraints": [
+      "OWNER AUTHORIZATION: Rust production implementation is explicitly authorized. Resolve minor design edge cases pragmatically in favor of safe, working macOS + Linux CLI behavior.",
+      "ARTIFACT ROOTS: Every dispatched child implementation item declares artifactRoots: [\"target\", \".mise/cache\"] matching writePaths.",
+      "Preserve fast dev build profiles in root Cargo.toml ([profile.dev] and [profile.dev.package.\"*\"] ) and Option A narrowed default-members (add only the 5 Phase 5 crates; do not re-add plugins).",
+      "Follow AGENTS.md and design-docs/specs/decisions.md (D1-D22): Rust edition 2024, CARGO_TERM_QUIET=true, no Rust file >= 1000 lines, unsafe_code = \"forbid\", zero \"gateway\" in user-facing text (D12), EnvMap isolation, D20 plugin terminology (no \"addon\" as primary terminology).",
+      "Keep each child implementation task small and focused (1 crate per child in Waves 2-5) with strictly disjoint writePaths, empty sharedPaths, and --locked --offline scoped verification.",
+      "Write everything in English without emojis; commits carry no tool attribution, no Co-Authored-By trailer, and no private email address.",
+      "Do not push, do not switch branches, and do not merge into another branch."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "IMPL-05-DR-01: Scoped Owner Authorization & Gate Precedence for IMPL-05",
+        "rationale": "Explicit owner authorization supersedes the Wave 6 planning gate for all 5 Layer 4 Phase 5 crates while preserving formal/NokoSpec/, AGENTS.md, CLAUDE.md, and mise.toml unmodified."
+      },
+      {
+        "decision": "IMPL-05-DR-02: 5-Crate Layer 4 Topology & One-Crate-Per-Child Ownership (noko-work, noko-retention, noko-dirtxn, noko-registry, noko-pkg)",
+        "rationale": "Separating noko-dirtxn cleanly below noko-registry and noko-pkg keeps noko-retention Phase 4 independent (zero Phase 5 deps), keeps noko-dirtxn and noko-registry 100% SQLite-free, and enforces strictly one-way noko-pkg -> noko-registry -> noko-dirtxn with clean single-crate child tasks."
+      },
+      {
+        "decision": "IMPL-05-DR-03: Offline --locked Dependency, Draft 2020-12 Handover Validator, and Bounded Streaming ZIP/ZIP64 Extraction Ruling",
+        "rationale": "Promotes only offline-cached icu_normalizer (=2.3.0) and miniz_oxide (=0.8.9); implements an offline Draft 2020-12 object-only handover answer validator in noko-work (reusing only grapheme and regex_engine from noko-session, never validate_output); and implements a safe pure-Rust bounded streaming ZIP/ZIP64 reader/writer with checked 32-bit/ZIP64 data descriptors and per-entry/cumulative output caps plus isolated read-only RFC 1321 legacy_md5 in noko-pkg."
+      },
+      {
+        "decision": "IMPL-05-DR-04: Live noko-store-sqlite Gen-13 Schema & Retention Trigger Column Reconciliation",
+        "rationale": "noko-work upgrades Phase 4A stub work_attempts/work_cancellations tables in-place without modifying PRAGMA user_version = 13 while keeping session_id and (pending, pending_handover) synchronized and ON DELETE CASCADE/SET NULL compatible with payload::delete_family; noko-retention introspects PRAGMA table_info to fence all three workflow_runtime_snapshots lineage columns (session_id, root_session_id, non-null parent_session_id) at both cleanup_pending = 1 and 0 while remaining compatible with legacy workflow_execution_id/reservation_json schemas."
+      },
+      {
+        "decision": "IMPL-05-DR-05: Backward-Compatible Additive noko-fsafe FsafeOps Surface (W6-REC-02) with Zero New Unsafe",
+        "rationale": "Keeps FileInfo unchanged for existing external struct-literal callers (noko-google-auth, tiktok-business), adds StatInfo, SyncMode, safe rustix::fs::fcntl_fullfsync/fsync, Root::open_lock_file (for safe flock without replacing locked inodes), tree/dir/seal_execution_readonly/remove_sealed_tree methods, and path/euid helpers with zero new unsafe blocks or #[allow(unsafe_code)] allowances."
+      },
+      {
+        "decision": "IMPL-05-DR-06: noko-archtest Phase 4/5 CoreIsolation Enforcement",
+        "rationale": "Extends RuleId::CoreIsolation over full DependencyKind::Normal transitive closures for all 5 Phase 5 crates and all Phase 4 core crates so SQLite, Phase 5, and plugin boundaries are verified mechanically on every wave."
+      },
+      {
+        "decision": "5-wave acyclic DAG: Wave 1 (p5-01) -> Wave 2 parallel (p5-02, p5-03) -> Wave 3 parallel (p5-04, p5-05) -> Wave 4 (p5-06) -> Wave 5 (p5-07)",
+        "rationale": "Pre-scaffolding all 5 crate manifests (including bytes in noko-pkg), compiling stubs, offline Cargo.lock, and noko-archtest rules in Wave 1 eliminates manifest/lockfile contention and enables strictly disjoint parallel waves with scoped --locked --offline verification."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Pre-scaffold all 5 crates/core/* Cargo.toml manifests and minimal 2-line src/lib.rs stubs in Wave 1 (p5-01) so Waves 2-5 run under --locked --offline with zero shared Cargo.toml or Cargo.lock edits.",
+      "Keep noko-session and noko-store-sqlite untouched by performing additive schema upgrades and PRAGMA table_info column introspection inside noko-work and noko-retention.",
+      "Implement bounded pure-Rust ZIP/ZIP64 (backed by offline-cached miniz_oxide) and offline Draft 2020-12 handover JSON Schema validation directly inside noko-pkg and noko-work rather than adding uncached crates.",
+      "Run per-crate scoped verification during Waves 1-5 and reserve workspace-wide fmt/clippy/nextest gates for the serial reconciliation phase."
+    ],
+    "supportedEdgeCases": [
+      "noko-fsafe stat_at returns Ok(StatInfo) with FileKind::Symlink/Special without erroring so retention and dirtxn can classify and fail closed; seal_execution_readonly preserves 0500 owner-executables while sealing data files 0400 and dirs 0500; open_lock_file enables in-place owner-ID write and flock without inode replacement.",
+      "noko-work enforces D21-W6-01 fail-closed user_version != 13, D21-W6-02 strictly read-only reads creating zero WAL/SHM files, D21-W6-03 typed DecisionKind::Answer, D21-W6-04 required-gate blocking-finding UnmetRequirement::GateNotAccepted, pre-mutation object-only Draft 2020-12 answer validation, and redaction before grapheme-safe truncation.",
+      "noko-retention fences all three workflow_runtime_snapshots lineage columns at both cleanup_pending = 1 and 0, enforces 5-field StatInfo log revalidation, resumes cleanup_pending = 1 tombstones first under exclusive lock, and fails closed on unreadable descendant directories (D21-W6-08).",
+      "noko-dirtxn survives SIGKILL at all 21 fault-injection boundaries (D21-W6-10), preserves terminal-phase absorption during CleanupCommitted/CleanupFailed/CleanupRecovered, authenticates lone active.json.sha256 via unique terminal journal digest match, and fails closed as NoActionAmbiguous on any unexplained state.",
+      "noko-registry enforces Catalog < Activation < sorted origin_ids lock order, unified safe workflow ID grammar (D21-W6-09), PinnedExecutionRoot with 0500/0400 execution sealing and RevisionChangedBeforeLaunch drift checks, fail-closed DigestMismatch with zero fallthrough, D16 ExcludedStandaloneOnly for apple-* plugins, and constant-time subtle HMAC-SHA256 $nokoRetain/$rielaRetain.",
+      "noko-pkg enforces framed noko-pkg-sha256-v1 with NFC normalization and DuplicateNormalizedPath rejection (D21-W6-06), checked ZIP64/bit-3 data descriptors (12/16-byte 32-bit and 20/24-byte ZIP64) and streaming decoded-output caps, single-file self-checksummed .pkg-txn.json with discard-then-rename_exclusive rollback and universal reader isolation (D21-W6-05), and stdout-only git rev-parse HEAD with NOKO_GIT_EXECUTABLE (D21-W6-07)."
+    ],
+    "outOfScopeEdgeCases": [
+      "Loading legacy native-bundle packages via dlopen (intentionally inspected read-only and rejected fail-closed before execution).",
+      "Auto-repairing corrupt workflow history chunks or mutating disk on ambiguous dirtxn/pkgtxn recovery states (intentionally fails closed).",
+      "External subprocess archive tools (ditto, zip, unzip, zipinfo) and shell execution via sh -c (intentionally forbidden).",
+      "Phase 6+ CLI/GraphQL/server/bot/GPUI integration layers."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/architecture.md",
+      "design-docs/specs/dependencies.md",
+      "design-docs/specs/design-work-pkg-registry.md",
+      "design-docs/specs/decisions.md",
+      "impl-plans/active/p5-work-runtime.md",
+      "impl-plans/active/p5-dirtxn-retention.md",
+      "impl-plans/active/p5-pkg-registry.md",
+      "formal/NokoSpec/Runtime/WorkRuntime.lean",
+      "formal/NokoSpec/Runtime/DirTxnAtomicity.lean",
+      "formal/NokoSpec/Runtime/RetentionPolicy.lean",
+      "formal/NokoSpec/Runtime/PkgRegistryResolve.lean"
+    ]
+  },
+  "plans": [
+    {
+      "planId": "p5-01-workspace-scaffolds-archtest",
+      "planPath": "impl-plans/active/p5-01-workspace-scaffolds-archtest.md",
+      "dependsOn": [],
+      "writePaths": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/core/noko-work/Cargo.toml",
+        "crates/core/noko-work/src/lib.rs",
+        "crates/core/noko-dirtxn/Cargo.toml",
+        "crates/core/noko-dirtxn/src/lib.rs",
+        "crates/core/noko-retention/Cargo.toml",
+        "crates/core/noko-retention/src/lib.rs",
+        "crates/core/noko-registry/Cargo.toml",
+        "crates/core/noko-registry/src/lib.rs",
+        "crates/core/noko-pkg/Cargo.toml",
+        "crates/core/noko-pkg/src/lib.rs",
+        "crates/tooling/noko-archtest/src",
+        "crates/tooling/noko-archtest/tests",
+        "impl-plans/active/p5-01-workspace-scaffolds-archtest.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "Root Cargo.toml Option A default-members appends crates/core/{noko-work,noko-dirtxn,noko-retention,noko-registry,noko-pkg} without adding plugins, promotes icu_normalizer (=2.3.0) and miniz_oxide (=0.8.9) in [workspace.dependencies], preserves dev/release profiles and workspace lints verbatim, and regenerates Cargo.lock strictly offline.",
+        "All 5 Phase 5 Cargo.toml manifests (including bytes = { workspace = true } in noko-pkg) and compiling 2-line #![forbid(unsafe_code)] src/lib.rs stubs are created under crates/core/.",
+        "crates/tooling/noko-archtest enforces Phase 4/5 RuleId::CoreIsolation over normal_closures with full unit/integration tests and 0 live workspace violations.",
+        "All verification commands exit 0 and Progress Log is updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo metadata --locked --offline --no-deps --format-version 1",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-archtest -p noko-work -p noko-dirtxn -p noko-retention -p noko-registry -p noko-pkg -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-archtest -p noko-work -p noko-dirtxn -p noko-retention -p noko-registry -p noko-pkg --all-targets --locked --offline -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest --locked --offline",
+        "CARGO_TERM_QUIET=true cargo tree --locked --offline -p noko-dirtxn -e normal",
+        "CARGO_TERM_QUIET=true cargo tree --locked --offline -p noko-registry -e normal",
+        "CARGO_TERM_QUIET=true cargo tree --locked --offline -p noko-retention -e normal"
+      ]
+    },
+    {
+      "planId": "p5-02-noko-fsafe-ops",
+      "planPath": "impl-plans/active/p5-02-noko-fsafe-ops.md",
+      "dependsOn": [
+        "p5-01-workspace-scaffolds-archtest"
+      ],
+      "writePaths": [
+        "crates/foundation/noko-fsafe/src",
+        "crates/foundation/noko-fsafe/tests",
+        "impl-plans/active/p5-02-noko-fsafe-ops.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "StatInfo, SyncMode, safe sync_fd, all additive Root FsafeOps methods (including open_lock_file, stat_at, names_at, mkdir_at, unlink_at, rename_at, sync_dir, sync_tree, copy_tree, seal_execution_readonly, remove_sealed_tree), and path/euid helpers (standardize_path, realpath_longest_prefix, current_euid) are implemented in safe Rust with zero new unsafe blocks or #[allow(unsafe_code)] allowances and full sys_other.rs parity.",
+        "Existing FileInfo struct is unchanged; noko-google-auth and all noko-fsafe tests (including tests/fsafe_ops.rs) pass.",
+        "Every modified/created .rs file is strictly < 1000 lines; all verification commands exit 0 and Progress Log is updated."
+      ],
+      "verification": [
+        "! git --no-optional-locks diff -- crates/foundation/noko-fsafe | grep -E '^\\+.*(\\bunsafe[[:space:]]*(\\{|fn\\b|impl\\b|trait\\b)|allow\\(unsafe_code\\))'",
+        "for f in $(git --no-optional-locks ls-files --others --exclude-standard -- crates/foundation/noko-fsafe/src crates/foundation/noko-fsafe/tests); do ! grep -E '(\\bunsafe[[:space:]]*(\\{|fn\\b|impl\\b|trait\\b)|allow\\(unsafe_code\\))' \"$f\" || exit 1; done",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-fsafe -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-fsafe --all-targets --locked --offline -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-fsafe -p noko-google-auth --locked --offline",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest --locked --offline"
+      ]
+    },
+    {
+      "planId": "p5-03-noko-work",
+      "planPath": "impl-plans/active/p5-03-noko-work.md",
+      "dependsOn": [
+        "p5-01-workspace-scaffolds-archtest"
+      ],
+      "writePaths": [
+        "crates/core/noko-work/src",
+        "crates/core/noko-work/tests",
+        "impl-plans/active/p5-03-noko-work.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All noko-work modules (model/codecs, WorkspaceRuntime, DeliverableCollector, pure decide/evidence/placement, unified gen-13 SQLite workstore with Phase 4A stub upgrade, offline Draft 2020-12 object-only handover answer validator, redaction-before-truncation, PacketBuilder, HandoverCoordinator, TaskDispatcher, TaskGuardCoordinator) are implemented under unsafe_code = \"forbid\" with every .rs file < 1000 lines.",
+        "All WorkRuntime.lean, D21-W6-01..D21-W6-04, IMPL-05-DR-03, and IMPL-05-DR-04 regressions pass with zero std::env or wall-clock calls in src/.",
+        "All verification commands exit 0 and Progress Log is updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-work -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-work --all-targets --locked --offline -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-work -p noko-store-sqlite -p noko-session --locked --offline",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest --locked --offline"
+      ]
+    },
+    {
+      "planId": "p5-04-noko-retention",
+      "planPath": "impl-plans/active/p5-04-noko-retention.md",
+      "dependsOn": [
+        "p5-01-workspace-scaffolds-archtest",
+        "p5-02-noko-fsafe-ops"
+      ],
+      "writePaths": [
+        "crates/core/noko-retention/src",
+        "crates/core/noko-retention/tests",
+        "impl-plans/active/p5-04-noko-retention.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "noko-retention builds and tests independently with zero Phase 5 imports and every .rs file < 1000 lines under unsafe_code = \"forbid\", wiring SessionExecutionLockRegistry strictly through Root::open_lock_file + LockFile::from_file + stat_at identity verification.",
+        "All RetentionPolicy.lean, D21-W6-08, and IMPL-05-DR-04 live gen-13 & legacy trigger, lock, crash-restart, 5-field StatInfo log revalidation, and fail-closed GC regressions pass.",
+        "All verification commands exit 0 and Progress Log is updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-retention -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-retention --all-targets --locked --offline -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-retention -p noko-store-sqlite --locked --offline",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest --locked --offline"
+      ]
+    },
+    {
+      "planId": "p5-05-noko-dirtxn",
+      "planPath": "impl-plans/active/p5-05-noko-dirtxn.md",
+      "dependsOn": [
+        "p5-01-workspace-scaffolds-archtest",
+        "p5-02-noko-fsafe-ops"
+      ],
+      "writePaths": [
+        "crates/core/noko-dirtxn/src",
+        "crates/core/noko-dirtxn/tests",
+        "impl-plans/active/p5-05-noko-dirtxn.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "noko-dirtxn::pinfs and noko-dirtxn::dirtxn are implemented under unsafe_code = \"forbid\" with zero SQL and every .rs file < 1000 lines, wiring TargetLock strictly through Root::open_lock_file + LockFile::from_file + in-place truncate/seek/write/sync_all.",
+        "All 21 fault-injection boundaries (D21-W6-10), DirTxnAtomicity.lean invariants, interrupted terminal cleanup, authenticated SidecarOnly recovery, and fail-closed NoActionAmbiguous regressions pass.",
+        "All verification commands exit 0 and Progress Log is updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-dirtxn -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-dirtxn --all-targets --locked --offline -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-dirtxn --locked --offline",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest --locked --offline"
+      ]
+    },
+    {
+      "planId": "p5-06-noko-registry",
+      "planPath": "impl-plans/active/p5-06-noko-registry.md",
+      "dependsOn": [
+        "p5-01-workspace-scaffolds-archtest",
+        "p5-02-noko-fsafe-ops",
+        "p5-05-noko-dirtxn"
+      ],
+      "writePaths": [
+        "crates/core/noko-registry/src",
+        "crates/core/noko-registry/tests",
+        "impl-plans/active/p5-06-noko-registry.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All noko-registry modules (package_view, reglock, activation, wfhistory, bundle, mutable with PinnedExecutionRoot, workflow/plugin catalog, coordinator/consolidation, service, editor_settings, compact, zero-SQL definition/routine/gqlprovider) are implemented under unsafe_code = \"forbid\" with zero SQL and every .rs file < 1000 lines.",
+        "All PkgRegistryResolve.lean, DirTxnAtomicity.lean, D20, D16, and D21-W6-09 regressions pass.",
+        "All verification commands exit 0 and Progress Log is updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-registry -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-registry --all-targets --locked --offline -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-registry --locked --offline",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest --locked --offline"
+      ]
+    },
+    {
+      "planId": "p5-07-noko-pkg",
+      "planPath": "impl-plans/active/p5-07-noko-pkg.md",
+      "dependsOn": [
+        "p5-01-workspace-scaffolds-archtest",
+        "p5-02-noko-fsafe-ops",
+        "p5-05-noko-dirtxn",
+        "p5-06-noko-registry"
+      ],
+      "writePaths": [
+        "crates/core/noko-pkg/src",
+        "crates/core/noko-pkg/tests",
+        "impl-plans/active/p5-07-noko-pkg.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All noko-pkg modules (manifests, noko-pkg-sha256-v1 integrity, legacy_md5, bounded streaming ZIP/ZIP64 reader/writer, lockfiles, registries, search, index, runner, github, publish, scanner, pluginverify, loop_readiness, skills, single-file recoverable pkgtxn) are implemented under unsafe_code = \"forbid\" with every .rs file < 1000 lines.",
+        "All PkgRegistryResolve.lean, D21-W6-05..D21-W6-07, D21-W6-09, and IMPL-05-DR-03 (including 32-bit/ZIP64 descriptors and streaming output bounds) regressions pass.",
+        "All verification commands exit 0 and Progress Log is updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-pkg -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-pkg --all-targets --locked --offline -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-pkg --locked --offline",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest --locked --offline"
+      ]
+    }
+  ]
+}

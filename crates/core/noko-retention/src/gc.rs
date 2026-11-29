@@ -1,0 +1,95 @@
+//! Conservative age checks for garbage-collection candidates.
+use noko_fsafe::{FileKind, Root};
+
+/// Return false whenever a descendant cannot be safely inspected or is not old enough.
+/// Symlinks and special files are never followed or considered removable.
+pub fn descendants_are_older(root: &Root, relative_path: &str, cutoff_ns: i128) -> bool {
+    let Ok(stat) = root.stat_at(relative_path) else {
+        return false;
+    };
+    if stat.mtime_ns >= cutoff_ns {
+        return false;
+    }
+    match stat.info.kind {
+        FileKind::Regular => true,
+        FileKind::Directory => {
+            if stat.info.mode & 0o444 == 0 {
+                return false;
+            }
+            let Ok(names) = root.names_at(relative_path) else {
+                return false;
+            };
+            names.iter().all(|name| {
+                let path = if relative_path.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{relative_path}/{name}")
+                };
+                descendants_are_older(root, &path, cutoff_ns)
+            })
+        }
+        FileKind::Symlink | FileKind::Special => false,
+    }
+}
+
+/// Outcome of scanning aged history and receipt entries.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AgedCollectionReport {
+    pub removed: Vec<String>,
+    pub skipped: Vec<String>,
+    /// Session payload deletion is reserved for terminal retention.
+    pub removed_session_count: usize,
+}
+
+/// Remove eligible aged history snapshots and receipts beneath a pinned store root.
+pub fn collect_aged(root: &Root, cutoff_ns: i128) -> AgedCollectionReport {
+    let mut report = AgedCollectionReport::default();
+    scan_history(root, "workflow-history", cutoff_ns, &mut report);
+    collect_children(root, "events/receipts", cutoff_ns, &mut report);
+    report
+}
+
+fn scan_history(root: &Root, path: &str, cutoff: i128, report: &mut AgedCollectionReport) {
+    let Ok(stat) = root.stat_at(path) else { return };
+    if stat.info.kind != FileKind::Directory {
+        report.skipped.push(path.to_owned());
+        return;
+    }
+    let Ok(names) = root.names_at(path) else {
+        report.skipped.push(path.to_owned());
+        return;
+    };
+    for name in names {
+        let child = format!("{path}/{name}");
+        if name == "snapshots" {
+            collect_children(root, &child, cutoff, report);
+        } else if root
+            .stat_at(&child)
+            .is_ok_and(|s| s.info.kind == FileKind::Directory)
+        {
+            scan_history(root, &child, cutoff, report);
+        } else {
+            report.skipped.push(child);
+        }
+    }
+}
+
+fn collect_children(root: &Root, path: &str, cutoff: i128, report: &mut AgedCollectionReport) {
+    let Ok(stat) = root.stat_at(path) else { return };
+    if stat.info.kind != FileKind::Directory {
+        report.skipped.push(path.to_owned());
+        return;
+    }
+    let Ok(names) = root.names_at(path) else {
+        report.skipped.push(path.to_owned());
+        return;
+    };
+    for name in names {
+        let child = format!("{path}/{name}");
+        if descendants_are_older(root, &child, cutoff) && root.remove_sealed_tree(&child).is_ok() {
+            report.removed.push(child);
+        } else {
+            report.skipped.push(child);
+        }
+    }
+}
