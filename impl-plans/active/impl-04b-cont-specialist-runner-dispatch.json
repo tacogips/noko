@@ -48,6 +48,12 @@
       "planPath": "impl-plans/active/p4b-06-noko-distributed.md",
       "commit": "9fc83dba349944b434d8b51b2ac856c64f5f8782",
       "provides": "noko-distributed FileJobController, QueuedNodeExecutor, WorkerExecutor with preflight AuthorizedPluginTarget enforcement, and PluginEventSink relay."
+    },
+    {
+      "planId": "p4b-07-noko-specialist",
+      "planPath": "impl-plans/active/p4b-07-noko-specialist.md",
+      "status": "accepted_in_wave_1",
+      "provides": "Completed and integration-review-accepted crates/core/noko-specialist (25/25 nextest passing, router/store/dispatch/delivery/lease/monitor/status_reply over shared noko_store_sqlite::Tx<'_> matching formal/NokoSpec/Core/SpecialistStore.lean)."
     }
   ],
   "reviewContext": {
@@ -60,7 +66,7 @@
       "Workspace gates (cargo fmt -- --check, cargo clippy --workspace --all-targets -- -D warnings, cargo nextest run --workspace --locked) and noko-archtest pass with exit code 0; every Rust file is strictly < 1000 lines with unsafe_code = \"forbid\", zero std::env in src/, zero \"gateway\" in user-facing text, and zero SQLite/memory/bot normal dependencies in noko-runner."
     ],
     "nonGoals": [
-      "Reworking p4b-01 through p4b-06 or editing Cargo.toml, Cargo.lock, noko-session, noko-store-sqlite, noko-workflow, or noko-distributed.",
+      "Reworking p4b-01 through p4b-07 or editing Cargo.toml, Cargo.lock, noko-session, noko-store-sqlite, noko-workflow, noko-distributed, or noko-specialist (only additive Root::{read_file_checked, remove_file} in crates/foundation/noko-fsafe/src/{root.rs,sys_other.rs} is authorized under Amendment 2026-11-29 round 1 for p4b-08).",
       "Editing AGENTS.md, CLAUDE.md, mise.toml, or formal/NokoSpec/.",
       "Writing to /Users/taco/gits/tacogips/vemna or /Users/taco/gits/tacogips/riela.",
       "Implementing a future NestedJournalUpdate::ReserveWave store-contract amendment for uncooperative direct-SQLite external writers bypassing ParentSessionLock.",
@@ -93,8 +99,12 @@
         "rationale": "Aligns noko-specialist tests 1:1 with formal/NokoSpec/Core/SpecialistStore.lean for eligible Status + Clarify -> Status and authenticated unbound monitor polls returning AwaitingBinding regardless of cancel_requested."
       },
       {
-        "decision": "2-wave acyclic DAG: Wave 1 parallel [p4b-07-noko-specialist, p4b-08-noko-runner-core-watchdog] -> Wave 2 [p4b-09-noko-runner-nested-fanout-e1]",
-        "rationale": "Wave 1 plans own strictly disjoint crates (noko-specialist vs noko-runner) with empty sharedPaths and dependsOn: []; Wave 2 depends strictly on p4b-08 so p4b-09 builds on the committed noko-runner core and verifies p4b-08 tests survive p4b-09 writes."
+        "decision": "2-wave acyclic DAG: Wave 1 parallel [p4b-07-noko-specialist, p4b-08-noko-runner-core-watchdog] -> Wave 2 [p4b-09-noko-runner-nested-fanout-e1]; Wave 1 accepted p4b-07-noko-specialist (moved to acceptedDependencies)",
+        "rationale": "Wave 1 accepted p4b-07-noko-specialist independently; remaining pending plans form a strict sequential DAG [p4b-08-noko-runner-core-watchdog] -> [p4b-09-noko-runner-nested-fanout-e1] with zero same-level write clashes."
+      },
+      {
+        "decision": "Amendment 2026-11-29 round 1: Authorize exact files crates/foundation/noko-fsafe/src/root.rs and crates/foundation/noko-fsafe/src/sys_other.rs in p4b-08-noko-runner-core-watchdog for additive Root::{read_file_checked, remove_file}",
+        "rationale": "Blocked plan p4b-08-noko-runner-core-watchdog required descriptor-relative owner/mode/hard-link inspection and unlink for TOCTOU-free idempotent 0600 prompt spill reuse and staging cleanup after competing rename_exclusive; resolved by authorizing those two exact files with additive methods and zero Cargo.toml, Cargo.lock, or existing noko-fsafe method changes."
       }
     ],
     "intentionalTradeoffs": [
@@ -133,40 +143,14 @@
   },
   "plans": [
     {
-      "planId": "p4b-07-noko-specialist",
-      "planPath": "impl-plans/active/p4b-07-noko-specialist.md",
-      "dependsOn": [],
-      "writePaths": [
-        "crates/core/noko-specialist/src",
-        "crates/core/noko-specialist/tests",
-        "impl-plans/active/p4b-07-noko-specialist.md",
-        "target",
-        ".mise/cache"
-      ],
-      "sharedPaths": [],
-      "artifactRoots": [
-        "target",
-        ".mise/cache"
-      ],
-      "acceptanceCriteria": [
-        "Router (including eligible Status + Clarify -> Status and 512 Unicode scalar truncation), relational SQLite specialist store over shared Tx<'_>, strictly adjacent launch-phase fencing, shared-TX reserve_dispatch, head-of-line fenced outbox, single-holder generation-fenced lease, SHA-256 monitor control (including unbound AwaitingBinding regardless of cancel_requested), and status/continuation modules are implemented matching formal/NokoSpec/Core/SpecialistStore.lean.",
-        "Shared-DB transaction commit and rollback tests with noko-store-sqlite pass.",
-        "All router, store, dispatch, delivery, lease, monitor, and status tests pass; every .rs file is strictly < 1000 lines, unsafe_code = \"forbid\", zero std::env in src/, zero \"gateway\" in diagnostics; Progress Log updated."
-      ],
-      "verification": [
-        "CARGO_TERM_QUIET=true cargo check -p noko-specialist --all-targets --locked",
-        "CARGO_TERM_QUIET=true cargo fmt -p noko-specialist -- --check",
-        "CARGO_TERM_QUIET=true cargo clippy -p noko-specialist --all-targets --locked -- -D warnings",
-        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-specialist --locked"
-      ]
-    },
-    {
       "planId": "p4b-08-noko-runner-core-watchdog",
       "planPath": "impl-plans/active/p4b-08-noko-runner-core-watchdog.md",
       "dependsOn": [],
       "writePaths": [
         "crates/core/noko-runner/src",
         "crates/core/noko-runner/tests",
+        "crates/foundation/noko-fsafe/src/root.rs",
+        "crates/foundation/noko-fsafe/src/sys_other.rs",
         "impl-plans/active/p4b-08-noko-runner-core-watchdog.md",
         "target",
         ".mise/cache"
@@ -177,11 +161,16 @@
         ".mise/cache"
       ],
       "acceptanceCriteria": [
-        "Runner core R1-R5 (preflight, admission, 6 node dispatchers with runner-owned MonitoredNodeAdapter/MonitoredStdioExecutor, two-stage ingress-before-receipt AttemptEventSink, unified StepSupervisor+Watchdog LegacyTeardownHook gate, DistributedNodeExecutor over QueuedNodeExecutor, prompt guard, SQLite-free memory orchestration, activity threading, ScenarioAdapter) and D18 Node Stall Watchdog W2-W5 are implemented under crates/core/noko-runner/src/ with zero SQLite/memory/bot normal dependencies.",
-        "All core, fake-clock watchdog (including delayed receipt/activity forwarding U-P4-10, legacy teardown safety, workspace fingerprint U-P4-02), UTF-8 char-boundary <= 8192B redacted handover (U-P4-03), and SQLite reopen (U-P4-01) tests pass.",
-        "Every .rs file is strictly < 1000 lines, unsafe_code = \"forbid\", zero std::env in src/, zero \"gateway\" in diagnostics; cargo tree confirms zero SQLite/memory/bot normal dependencies; Progress Log updated."
+        "Additive noko_fsafe::Root::{read_file_checked, remove_file} are implemented in crates/foundation/noko-fsafe/src/{root.rs,sys_other.rs} with zero unsafe and unit tests verifying 0600 owner/mode/hard-link/symlink/size checks and descriptor-relative unlink.",
+        "Runner core R1-R5 (preflight, admission, 6 node dispatchers with runner-owned MonitoredNodeAdapter/MonitoredStdioExecutor, two-stage ingress-before-receipt AttemptEventSink, unified StepSupervisor+Watchdog LegacyTeardownHook gate, DistributedNodeExecutor over QueuedNodeExecutor, prompt guard with TOCTOU-free idempotent 0600 spill reuse and staging cleanup, SQLite-free memory orchestration, activity threading, ScenarioAdapter) and D18 Node Stall Watchdog W2-W5 are implemented under crates/core/noko-runner/src/ with zero SQLite/memory/bot normal dependencies.",
+        "All noko-fsafe unit tests plus noko-runner core, fake-clock watchdog (including delayed receipt/activity forwarding U-P4-10, legacy teardown safety, workspace fingerprint U-P4-02), UTF-8 char-boundary <= 8192B redacted handover (U-P4-03), and SQLite reopen (U-P4-01) tests pass.",
+        "Every .rs file is strictly < 1000 lines, unsafe_code = \"forbid\" (zero new unsafe in noko-fsafe), zero std::env in src/, zero \"gateway\" in diagnostics; cargo tree confirms zero SQLite/memory/bot normal dependencies; Progress Log updated."
       ],
       "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-fsafe --all-targets --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-fsafe -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-fsafe --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-fsafe --locked",
         "CARGO_TERM_QUIET=true cargo check -p noko-runner --all-targets --locked",
         "CARGO_TERM_QUIET=true cargo fmt -p noko-runner -- --check",
         "CARGO_TERM_QUIET=true cargo clippy -p noko-runner --all-targets --locked -- -D warnings",

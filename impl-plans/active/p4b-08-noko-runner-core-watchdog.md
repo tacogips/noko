@@ -20,13 +20,13 @@ Implement the sequential runner core and first-class **D18 Node Stall Watchdog &
 
 ### Write Ownership
 
-- **writePaths**: `crates/core/noko-runner/src`, `crates/core/noko-runner/tests`, `impl-plans/active/p4b-08-noko-runner-core-watchdog.md`, `target`, `.mise/cache`
+- **writePaths**: `crates/core/noko-runner/src`, `crates/core/noko-runner/tests`, `crates/foundation/noko-fsafe/src/root.rs`, `crates/foundation/noko-fsafe/src/sys_other.rs`, `impl-plans/active/p4b-08-noko-runner-core-watchdog.md`, `target`, `.mise/cache`
 - **sharedPaths**: `[]`
 - **artifactRoots**: `target`, `.mise/cache`
 
 ### Non-Goals and Forbidden Actions
 
-- Do NOT edit `Cargo.toml`, `Cargo.lock`, or any crate outside `crates/core/noko-runner/`.
+- Do NOT edit `Cargo.toml`, `Cargo.lock`, or any crate outside `crates/core/noko-runner/` EXCEPT the two additive pinned-root files authorized in Amendment 2026-11-29 (round 1): `crates/foundation/noko-fsafe/src/root.rs` and `crates/foundation/noko-fsafe/src/sys_other.rs`.
 - Do NOT import `noko-store-sqlite`, `noko-sqlitex`, `rusqlite`, `libsqlite3-sys`, `noko-memory`, or `noko-bot` anywhere in `crates/core/noko-runner/src/` (`D19`, `U-P4-08`, `IMPL-04B-DR-03`).
 - Do NOT implement nested/cross-workflow/dynamic/fanout/loop-guard/rerun-history/git-finalization in this plan (owned by Wave 5 `p4b-09-noko-runner-nested-fanout-e1`); expose clean internal dispatch/hook seams in `runner.rs` so Wave 5 plugs them in cleanly.
 - Do NOT use `ExecutionStatus::Cancelled` for watchdog-stopped attempts, do NOT slice UTF-8 strings by raw byte index, do NOT hardcode `PATH` in `WorkspaceSummaryProvider`, and do NOT spawn detached/unjoined tasks.
@@ -103,6 +103,10 @@ Split cleanly under `crates/core/noko-runner/src/` (`lib.rs`, `error.rs`, `prefl
 ## 5. Verification Commands and Completion Criteria
 
 Run in foreground from repo root (all must exit `0`):
+- `CARGO_TERM_QUIET=true cargo check -p noko-fsafe --all-targets --locked`
+- `CARGO_TERM_QUIET=true cargo fmt -p noko-fsafe -- --check`
+- `CARGO_TERM_QUIET=true cargo clippy -p noko-fsafe --all-targets --locked -- -D warnings`
+- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-fsafe --locked`
 - `CARGO_TERM_QUIET=true cargo check -p noko-runner --all-targets --locked`
 - `CARGO_TERM_QUIET=true cargo fmt -p noko-runner -- --check`
 - `CARGO_TERM_QUIET=true cargo clippy -p noko-runner --all-targets --locked -- -D warnings`
@@ -111,14 +115,72 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] Runner core R1–R5 and D18 Node Stall Watchdog W2–W5 implemented under `crates/core/noko-runner/src/` with zero SQLite/memory/bot normal dependencies
+- [ ] Additive `noko_fsafe::Root::{read_file_checked, remove_file}` implemented in `crates/foundation/noko-fsafe/src/{root.rs,sys_other.rs}` with unit tests passing and zero `unsafe`
+- [ ] Runner core R1–R5 (including TOCTOU-free idempotent `0600` prompt spill reuse, collision/mode/hard-link rejection, and zero orphan staging files) and D18 Node Stall Watchdog W2–W5 implemented under `crates/core/noko-runner/src/` with zero SQLite/memory/bot normal dependencies
 - [ ] All core, fake-clock watchdog, handover UTF-8/redaction, and SQLite reopen tests pass
-- [ ] Every `.rs` file is `< 1000` lines, `unsafe_code = "forbid"`, zero `std::env` in `src/`; Progress Log updated
+- [ ] Every `.rs` file is `< 1000` lines, `unsafe_code = "forbid"` (and zero new `unsafe` in `noko-fsafe`), zero `std::env` in `src/`; Progress Log updated
+
+---
+
+## Amendment 2026-11-29 (blocked-wave-scope-or-contract, round 1)
+
+### Blocker Resolution
+
+- **Blocker addressed**: `p4b-08-noko-runner-core-watchdog` reported a `write-scope gap` because `noko_fsafe::Root` lacked descriptor-relative file mode/ownership inspection and descriptor-relative unlink, preventing TOCTOU-free idempotent reuse of existing `0600` content-addressed spill files and orphan staging cleanup after a competing `rename_exclusive`.
+- **Authorized extra `writePaths`**: Added ONLY the two exact repository files `crates/foundation/noko-fsafe/src/root.rs` and `crates/foundation/noko-fsafe/src/sys_other.rs` to `p4b-08-noko-runner-core-watchdog` (no globs, no broader directories, no `Cargo.toml`/`Cargo.lock` edits, no `unsafe`).
+- **Ownership & clash prevention**: `p4b-07-noko-specialist` is accepted and moved to `acceptedDependencies`; `p4b-09-noko-runner-nested-fanout-e1` depends strictly on `p4b-08-noko-runner-core-watchdog` and does not touch `noko-fsafe`. Zero same-level write clashes exist.
+
+### Additive Pinned-Root Contract (`crates/foundation/noko-fsafe/src/{root.rs,sys_other.rs}`)
+
+1. `Root::read_file_checked(&self, rel: &str, max_bytes: u64, check: &OwnerCheck) -> Result<Vec<u8>, FsafeError>` (and matching `Err(FsafeError::Unsupported)` stub in `sys_other.rs`):
+   - Mirror `root.rs:read_file` and `private.rs:read_private`: resolve `(parent, leaf) = split_leaf(rel)?`, `let parent = self.open_dir(&parent)?;`, invoke `self.hook(FaultPoint::BeforeLeafOpen, rel)?;`, open with `openat(&parent.fd, leaf.as_str(), OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())`.
+   - Call `let info = sys_unix::info(&fd)?;` and `crate::check_owner_policy(&info, check, rustix::process::geteuid().as_raw())?;` on the **already-open descriptor** before reading (eliminating TOCTOU between mode/owner/link checks and byte read).
+   - Enforce `info.size <= max_bytes`, read at most `max_bytes.saturating_add(1)` bytes, enforce `bytes.len() as u64 <= max_bytes`, and return `Ok(bytes)`. Leave existing `Root::read_file` unchanged.
+2. `Root::remove_file(&self, rel: &str) -> Result<(), FsafeError>` (and matching `Err(FsafeError::Unsupported)` stub in `sys_other.rs`):
+   - Resolve `(parent, leaf) = split_leaf(rel)?`, `let parent = self.open_dir(&parent)?;`, invoke `self.hook(FaultPoint::BeforeLeafOpen, rel)?;`, and call `sys_unix::retry(|| fs::unlinkat(&parent.fd, leaf.as_str(), AtFlags::empty())).map_err(|e| sys_unix::error("unlink", rel, e))` (never follows leaf symlinks; never removes directories).
+
+### Prompt Spill Readback & Cleanup Contract (`crates/core/noko-runner/src/prompt_guard.rs`)
+
+- Verify existing `<sha256>.json` with `root.read_file_checked(&name, bytes.len() as u64, &OwnerCheck { want_dir: false, require_single_link: true, allowed_perm: Some(0o600) })`:
+  - `Ok(existing)` with `existing == bytes` -> idempotent reuse (`Ok(name)`).
+  - `Ok(existing)` with `existing != bytes` -> `Err(PromptSpillError::PolicyBlocked)`.
+  - `Err(FsafeError::TooLarge | Symlink | NotRegular | SpecialFile | NotOwner | PermissiveMode | HardLinked)` -> `Err(PromptSpillError::PolicyBlocked)`.
+  - `Err(FsafeError::Io { source, .. })` with `ErrorKind::NotFound` -> stage to `.spill-<uuid>` via `root.write_atomic(&staging, &bytes, 0o600)?` and publish via `root.rename_exclusive(&staging, &name)`.
+- On ANY `rename_exclusive` failure: ALWAYS run `let _ = root.remove_file(&staging);` so no orphan staging file remains. If the failure is `FsafeError::AlreadyExists` (competing writer won the rename), re-run the `read_file_checked` check on `&name` and return `Ok(name)` iff policy-compliant and byte-identical, else `Err(PromptSpillError::PolicyBlocked)` (or `PromptSpillError::Io` for unexpected I/O errors).
+- For creating `<workdir>/tmp/riela-prompt-spill/<sessionId>/<stepId>`, validate `sessionId` and `stepId` with `noko_fsafe::valid_component`, derive the canonical path from pinned `workspace_root.stable_path()?`, create/verify with `noko_fsafe::ensure_private_dir(&spill_dir, &PrivateDirOptions::default())`, and open via `workspace_root.open_dir(...)` (avoiding macOS `/var` symlink mismatches).
+
+### Required Amendment Tests
+
+- In `crates/foundation/noko-fsafe/src/root.rs` (`#[cfg(test)] mod tests`):
+  - `read_file_checked` accepts a `0600` single-link owned regular file -> `Ok(bytes)`.
+  - `read_file_checked` rejects `0644` -> `Err(FsafeError::PermissiveMode)`, hard link (`nlink > 1`) -> `Err(FsafeError::HardLinked)`, symlink -> `Err(FsafeError::Symlink)`, and oversized file -> `Err(FsafeError::TooLarge)`.
+  - `remove_file` unlinks a regular file, rejects a directory, and rejects `..` -> `Err(FsafeError::InvalidPath)`.
+- In `crates/core/noko-runner/src/prompt_guard.rs` / `tests/runner_core.rs`:
+  - Identical re-spill reuses existing `0600` `<sha256>.json` idempotently -> `Ok(name)`.
+  - Existing `<sha256>.json` with differing bytes, permissive mode (`0644`), hard link (`nlink > 1`), or symlink -> `Err(PromptSpillError::PolicyBlocked)` without overwriting existing content.
+  - Competing rename race (simulated via `FaultHooks` or concurrent writers) cleans up `.spill-*` so zero stray `.spill-*` entries remain in the spill directory.
 
 ---
 
 ## 6. Progress Log
 
+### Session: 2026-11-29 (Step 4 Amendment, blocked-wave-scope-or-contract, round 1)
+- Authorized exact extra `writePaths` (`crates/foundation/noko-fsafe/src/root.rs`, `crates/foundation/noko-fsafe/src/sys_other.rs`) for `p4b-08-noko-runner-core-watchdog`, specified the additive `Root::{read_file_checked, remove_file}` and `prompt_guard::spill_prompt` readback/cleanup contract, added scoped `-p noko-fsafe` verification commands, and moved accepted Wave 1 plan `p4b-07-noko-specialist` into `acceptedDependencies` in `impl-plans/active/impl-04b-cont-specialist-runner-dispatch.json`.
+
 ### Session: 2026-11-29 (Step 4 Plan Creation)
 - Plan authored against accepted `design-docs/specs/design-workflow-runner.md` (§2 Rule 6, §7), `design-docs/specs/design-node-stall-recovery.md`, `impl-plans/active/{p4-runner-core,p4-node-stall-recovery}.md`, and `formal/NokoSpec/Core/{RunnerCore,NodeStallWatchdog}.lean`.
 - Aligned for `IMPL-04B-CONT` Wave 1 parallel dispatch (`dependsOn: []`, `p4b-03` and `p4b-06` landed at HEAD `9fc83db`) incorporating accepted `IMPL-04B-CONT-DESREV-01` (two-stage ingress-before-receipt `AttemptEventSink`, runner-owned `MonitoredNodeAdapter`/`MonitoredStdioExecutor`, unified supervisor+watchdog `LegacyTeardownHook` gate, and concrete `DistributedNodeExecutor` wrapper over `QueuedNodeExecutor`).
+
+### Session: 2026-11-29 (Step 6 Implementation, partial)
+- Added the pure stall and delivery-failure decision foundation and exposed it through the runner crate, with focused unit tests.
+- Runner dispatch, supervision, durable watchdog recovery, and required end-to-end tests remain unimplemented; all completion criteria remain open. Crate-scoped check, format, clippy, nextest (2 tests), and normal-dependency tree passed on the partial implementation; these do not establish the missing end-to-end behavior.
+
+### Session: 2026-11-29 (Step 6 continuation, partial)
+- Added preflight and admission preparation, monitored adapter and ingress contracts, progress tracking, watchdog claims, supervised attempt, handover, memory, prompt, scenario, and placed executor foundations.
+- Runner execution and store lifecycle, six dispatch paths, durable recovery and resume, prompt spilling, safe memory I/O integration, activity threading, and end-to-end watchdog and SQLite reopen tests remain incomplete. Completion criteria remain open.
+- Crate-scoped check, format, clippy, nextest (27 tests), and normal-dependency tree passed on the partial source. These checks do not establish the missing end-to-end behavior.
+
+### Session: 2026-11-29 (Step 6 continuation 2, partial)
+- Added a sequential store/publication seam, monitored Agent/Stdio driver, individual dispatch boundaries, resume classification, ordered activity boundary, pinned memory root interface, and content-addressed prompt spill helper. Timeout and stall failure kinds are preserved on terminal settlement.
+- Durable non-terminal stall settlement and replacement, fresh-session handover reconstruction, complete dispatch and runner integration, prompt compaction, memory inbox/outbox integration, and required end-to-end and SQLite reopen tests remain incomplete. All completion criteria remain open.
+- Crate-scoped check, format, clippy, nextest (40 tests), and normal-dependency tree passed on this partial source; they do not establish the missing end-to-end behavior.
