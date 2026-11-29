@@ -1,0 +1,163 @@
+//! Embeddable command-line interface.
+mod client;
+mod commands;
+mod server;
+use crate::{
+    core::{EnvMap, Vendor},
+    driver::{
+        dispatch::MultiVendorExecutor,
+        httpturn::{HttpxTransport, StreamingHttpTransport},
+    },
+    executor::{
+        DefaultReadinessChecker, Executor, ReadinessChecker, ReadinessParams, ReadinessStatus,
+    },
+};
+use noko_cliargs::{Scanner, Token};
+use noko_clock::{Clock, SystemClock};
+use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
+
+pub struct CliIo {
+    pub stdin: Box<dyn AsyncRead + Send + Unpin>,
+    pub stdout: Box<dyn AsyncWrite + Send + Unpin>,
+    pub stderr: Box<dyn AsyncWrite + Send + Unpin>,
+}
+
+pub async fn run(args: Vec<String>, env: EnvMap, io: CliIo, cancel: CancellationToken) -> i32 {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let transport: Arc<dyn StreamingHttpTransport> = Arc::new(HttpxTransport::new());
+    let executor = Arc::new(MultiVendorExecutor::new(transport.clone(), clock.clone()));
+    run_with_executor(args, env, io, cancel, executor, transport, clock).await
+}
+
+pub async fn run_with_executor(
+    args: Vec<String>,
+    env: EnvMap,
+    mut io: CliIo,
+    cancel: CancellationToken,
+    executor: Arc<dyn Executor>,
+    transport: Arc<dyn StreamingHttpTransport>,
+    clock: Arc<dyn Clock>,
+) -> i32 {
+    let mut scanner = Scanner::new(&args);
+    let mut command = None;
+    let mut vendor = None;
+    let mut permissions = false;
+    let mut agent = false;
+    while let Some(token) = scanner.next_token() {
+        match token {
+            Token::LongFlag(name) if name == "help" => {
+                let _ = io.stdout.write_all(b"Usage: noko-ai-agents <server|client|readiness|models|subscription-usage|transcribe|decide> [options]\n").await;
+                return 0;
+            }
+            Token::ShortFlag(name) if name == "h" => {
+                let _ = io.stdout.write_all(b"Usage: noko-ai-agents <server|client|readiness|models|subscription-usage|transcribe|decide> [options]\n").await;
+                return 0;
+            }
+            Token::LongFlag(name) if name == "version" => {
+                let _ = io
+                    .stdout
+                    .write_all(
+                        format!("{}\n", noko_buildinfo::format_version("noko-ai-agents"))
+                            .as_bytes(),
+                    )
+                    .await;
+                return 0;
+            }
+            Token::Positional(value) if command.is_none() => command = Some(value),
+            Token::LongFlag(name)
+                if name == "vendor" || name == "permissions" || name == "agent" =>
+            {
+                let Ok(value) = scanner.consume_value(true) else {
+                    let _ = io
+                        .stderr
+                        .write_all(b"UsageError: missing or invalid option value\n")
+                        .await;
+                    return 2;
+                };
+                match name.as_str() {
+                    "vendor" => vendor = Some(value),
+                    "permissions" => permissions = true,
+                    _ => agent = true,
+                }
+            }
+            Token::AttachedValue { flag, value }
+                if flag == "vendor" || flag == "permissions" || flag == "agent" =>
+            {
+                if value.is_empty() || value.starts_with('-') {
+                    let _ = io
+                        .stderr
+                        .write_all(b"UsageError: missing or invalid option value\n")
+                        .await;
+                    return 2;
+                }
+                match flag.as_str() {
+                    "vendor" => vendor = Some(value),
+                    "permissions" => permissions = true,
+                    _ => agent = true,
+                }
+            }
+            Token::Terminator => {
+                let _ = scanner.rest();
+                break;
+            }
+            _ => {}
+        }
+    }
+    if permissions && agent {
+        let _ = io
+            .stderr
+            .write_all(b"UsageError: --permissions cannot be combined with --agent\n")
+            .await;
+        return 2;
+    }
+    if let Some(name @ ("models" | "subscription-usage" | "transcribe" | "decide")) =
+        command.as_deref()
+    {
+        return commands::run(name, &args, env, io, cancel, transport, clock).await;
+    }
+    if command.as_deref() == Some("server") {
+        let vendor = match vendor.as_deref().unwrap_or("claude-code").parse::<Vendor>() {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = io
+                    .stderr
+                    .write_all(format!("UsageError: {e}\n").as_bytes())
+                    .await;
+                return 2;
+            }
+        };
+        return server::run(env, io, cancel, executor, clock, vendor).await;
+    }
+    if command.as_deref() == Some("client") {
+        return client::run(&args, env, io, cancel, executor, clock).await;
+    }
+    if command.as_deref() == Some("readiness") {
+        let Some(vendor) = vendor.and_then(|s| s.parse::<Vendor>().ok()) else {
+            let _ = io
+                .stderr
+                .write_all(b"UsageError: valid --vendor is required\n")
+                .await;
+            return 2;
+        };
+        let status = DefaultReadinessChecker.readiness(&ReadinessParams {
+            vendor,
+            protocol_version: "1.0".into(),
+            executable: None,
+            api_key_env: None,
+            env,
+        });
+        let ready = status == ReadinessStatus::Ready;
+        let _ = io
+            .stdout
+            .write_all(if ready { b"ready\n" } else { b"unavailable\n" })
+            .await;
+        return i32::from(!ready);
+    }
+    let _ = io
+        .stderr
+        .write_all(b"UsageError: command is not available\n")
+        .await;
+    2
+}

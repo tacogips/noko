@@ -113,6 +113,9 @@ Large features are split into multiple related plans with cross-references.
 | [p0-05-noko-httpx.md](completed/p0-05-noko-httpx.md) | 2026-11-28 | `design-docs/specs/architecture.md` (§§3.1, 5.2), `design-docs/specs/dependencies.md` (§2.3), `design-docs/specs/design-lean-verification.md` (§4.2), `formal/NokoSpec/Foundation/Httpx.lean`, `formal/NokoSpec/Common/WriteRetry.lean` |
 | [p0-06-noko-retry.md](completed/p0-06-noko-retry.md) | 2026-11-28 | `design-docs/specs/architecture.md` (§3.1), `design-docs/specs/design-lean-verification.md` (§4.3), `formal/NokoSpec/Foundation/Retry.lean` |
 | [p0-07-noko-archtest.md](completed/p0-07-noko-archtest.md) | 2026-11-28 | `design-docs/specs/architecture.md` (§§1.2, 2, 3.8), `design-docs/specs/dependencies.md` (§1), `design-docs/specs/decisions.md` (`D12`, `D19`, `D20`) |
+| [p2-05-agent-inproc.md](completed/p2-05-agent-inproc.md) | 2026-11-29 | `design-docs/specs/design-aiagents-acp.md` (§§1.1, 2.2, 2.5, 5.1, 5.5, 7.2, 8.1), `formal/NokoSpec/Protocol/AcpStateMachine.lean`, `formal/NokoSpec/Agents/AgentDriverPolicy.lean` |
+| [p2-09-codex-driver.md](completed/p2-09-codex-driver.md) | 2026-11-29 | `design-docs/specs/design-aiagents-acp.md` (§§1.1, 5.3, 6, 7.2, 8.1–8.2), `formal/NokoSpec/Agents/CodexIsolatedResume.lean` |
+| [p2-10-usage-dispatch-cli-bin.md](completed/p2-10-usage-dispatch-cli-bin.md) | 2026-11-29 | `design-docs/specs/design-aiagents-acp.md` (§§1.1–1.2, 5.5, 6, 7.2, 8.1), `design-docs/specs/command.md` (§5), `formal/NokoSpec/Agents/AgentDriverPolicy.lean` |
 
 ## Phase Dependencies (for impl-exec-auto)
 
