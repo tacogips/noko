@@ -33,6 +33,19 @@ impl Root {
     pub fn read_file(&self, _: &str, _: u64) -> Result<Vec<u8>, FsafeError> {
         Err(FsafeError::Unsupported)
     }
+    /// Read a file after descriptor-based policy checks.
+    pub fn read_file_checked(
+        &self,
+        _: &str,
+        _: u64,
+        _: &OwnerCheck,
+    ) -> Result<Vec<u8>, FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Remove a file relative to the pinned root.
+    pub fn remove_file(&self, _: &str) -> Result<(), FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
     /// Write a file.
     pub fn write_atomic(&self, _: &str, _: &[u8], _: u32) -> Result<(), FsafeError> {
         Err(FsafeError::Unsupported)

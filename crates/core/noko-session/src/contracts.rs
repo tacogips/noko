@@ -3,7 +3,7 @@ use crate::model::{BackendSessionId, ExecutionId};
 use noko_workflow::plugin::AuthorizedPluginTarget;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 /// Future returned by an object-safe adapter method.
@@ -74,6 +74,41 @@ pub struct PluginError(pub String);
 /// Resolve only a target that was authorized at preflight.
 pub trait PluginResolver: Send + Sync {
     fn resolve(&self, target: &AuthorizedPluginTarget) -> Result<PluginAction, PluginError>;
+}
+/// Request to execute a preflight-authorized plugin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginExecutionRequest {
+    pub operation_id: String,
+    pub input: Value,
+    pub attachments: Vec<ProjectedAttachment>,
+    pub cancel: CancellationToken,
+}
+/// An event emitted by an authorized plugin execution.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginExecutionEvent {
+    pub kind: String,
+    pub payload: Value,
+}
+/// Receives plugin events while execution is in progress.
+pub trait PluginEventSink: Send + Sync {
+    fn emit<'a>(&'a self, event: PluginExecutionEvent) -> AdapterFuture<'a, ()>;
+}
+/// Execute an authorized plugin asynchronously.
+pub trait PluginExecutor: Send + Sync {
+    fn execute<'a>(
+        &'a self,
+        target: &'a AuthorizedPluginTarget,
+        request: &'a PluginExecutionRequest,
+    ) -> AdapterFuture<'a, NodeOutcome>;
+    /// Execute with an optional event sink; existing executors remain compatible.
+    fn execute_with_events<'a>(
+        &'a self,
+        target: &'a AuthorizedPluginTarget,
+        request: &'a PluginExecutionRequest,
+        _events: Option<Arc<dyn PluginEventSink>>,
+    ) -> AdapterFuture<'a, NodeOutcome> {
+        self.execute(target, request)
+    }
 }
 /// Receives the terminal event for a run.
 pub trait RunEndObserver: Send + Sync {

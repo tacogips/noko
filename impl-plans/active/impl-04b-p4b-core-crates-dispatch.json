@@ -1,0 +1,300 @@
+{
+  "taskId": "impl-04b-p4b-core-crates",
+  "workflowMode": "issue-resolution",
+  "implementationBranch": "impl/p4b-runner-watchdog-distributed-specialist",
+  "baseBranch": "impl/p4b-runner-watchdog-distributed-specialist",
+  "remote": "origin",
+  "originalHead": "8ea04bbb8817a730f2053f0dd5b07f92b92133c2",
+  "designDocPaths": [
+    "design-docs/specs/architecture.md",
+    "design-docs/specs/design-workflow-runner.md",
+    "design-docs/specs/design-node-stall-recovery.md",
+    "design-docs/specs/decisions.md",
+    "design-docs/specs/command.md"
+  ],
+  "evidenceRoot": "tmp/impl-04b-p4b-core-crates",
+  "reviewContext": {
+    "issueReference": "IMPL-04B",
+    "userProblem": "Implement owner-authorized Phase 4B Core crates (IMPL-04B) under crates/core/ for noko: wire the remaining 5 core crates (noko-surface, noko-observe, noko-specialist, noko-distributed, noko-runner with D18 Node Stall Watchdog and nested/fanout execution) into the Cargo workspace with offline Cargo.lock compatibility, enforce RuleId::CoreIsolation in noko-archtest, add backward-compatible Phase 4B contract extensions to noko-session and noko-store-sqlite, and implement all 5 crates strictly aligned with design-workflow-runner.md, design-node-stall-recovery.md, p4-*.md umbrella plans, and formal/NokoSpec/Core/{RunnerCore,NodeStallWatchdog,NestedFanout,DistributedLeaseFence,SpecialistStore}.lean.",
+    "requiredOutcomes": [
+      "Root Cargo.toml appends crates/core/{noko-surface,noko-observe,noko-specialist,noko-distributed,noko-runner} to workspace.default-members while preserving [profile.dev], [profile.dev.package.\"*\"], [profile.release], [workspace.lints], [workspace.dependencies], and root [package] verbatim, with verified offline Cargo.lock.",
+      "crates/tooling/noko-archtest implements RuleId::CoreIsolation over full DependencyKind::Normal transitive closures (workspace + external crates, separate from [dev-dependencies]), enforcing SQLite/memory/bot isolation on noko-runner, SQLite isolation on noko-observe, and zero production dependencies on noko-surface.",
+      "Additive Phase 4B contracts in noko-session (ExecutionStatus::Skipped, NestedInvocation optional fields, extended atomic NestedInvocationStore/SnapshotLoader, async PluginExecutor, StepExecution metadata helpers) and noko-store-sqlite (public transaction/immediate_transaction, atomic nested journal ops, list_child_snapshots, open_strict_read_only) are implemented without breaking Phase 4A tests or schema generation 13.",
+      "All 5 Phase 4B core crates (noko-surface, noko-observe, noko-distributed, noko-specialist, noko-runner including D18 Node Stall Watchdog, nested/cross-workflow/dynamic/fanout execution, loop guard, rerun, git finalization, operator cancel, and real-SQLite/real-memory/FakeClock E1 harness in tests/) are implemented and wired into the workspace.",
+      "Workspace gates (cargo fmt -- --check, cargo clippy --workspace --all-targets -- -D warnings, cargo nextest run --workspace --locked) and live noko-archtest boundary checks pass with exit code 0; every Rust source file is strictly < 1000 lines with unsafe_code = \"forbid\", zero std::env in src/, and zero \"gateway\" in user-facing text."
+    ],
+    "nonGoals": [
+      "Editing AGENTS.md, CLAUDE.md, mise.toml, or formal/NokoSpec/.",
+      "Editing crates/core/noko-workflow/ (noko-distributed uses a crate-local lossless serde adapter for Option<AuthorizedPluginTarget>).",
+      "Adding uncached external crates to Cargo.toml or Cargo.lock.",
+      "Implementing Phase 5+ runtime, CLI, server, bot, or GPUI crates.",
+      "Requiring external Q&A files outside the plan documents.",
+      "Pushing branches, switching branches, or merging into another branch."
+    ],
+    "constraints": [
+      "OWNER AUTHORIZATION: Rust production implementation is explicitly authorized. Resolve minor design edge cases pragmatically in favor of safe, working macOS + Linux CLI behavior.",
+      "ARTIFACT ROOTS: Every dispatched child implementation item declares artifactRoots: [\"target\", \".mise/cache\"] matching writePaths.",
+      "Preserve fast dev build profiles in root Cargo.toml ([profile.dev] and [profile.dev.package.\"*\"]).",
+      "Follow AGENTS.md and design-docs/specs/decisions.md (D1-D21): Rust edition 2024, CARGO_TERM_QUIET=true, no Rust file >= 1000 lines, unsafe_code = \"forbid\", zero \"gateway\" in user-facing text (D12), EnvMap isolation, D18 Node Stall Watchdog & Escalating Recovery first-class, D20 plugin terminology, strict feature-unification-proof SQLite isolation in noko-runner and noko-observe normal dependencies, and zero normal dependencies in noko-surface.",
+      "Keep each child implementation task small and focused (1 crate per child in Waves 2-5) with strictly disjoint writePaths, empty sharedPaths, and --locked scoped verification.",
+      "Write everything in English without emojis; commits carry no tool attribution, no Co-Authored-By trailer, and no private email address.",
+      "Do not push, do not switch branches, and do not merge into another branch."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "IMPL-04B-DR-01: Worker-owned canonical_id uniqueness selection in noko-distributed::WorkerExecutor strictly before inspecting job commitments",
+        "rationale": "noko_workflow::plugin::bind_plugin matches package_id/action_name without checking canonical_id and filters by job commitments before ambiguity detection; WorkerExecutor must enforce canonical_id uniqueness over worker-owned enabled bindings first and fail closed with PolicyBlocked and zero resolver/executor calls on mismatch or ambiguity."
+      },
+      {
+        "decision": "IMPL-04B-DR-02: Atomic single-transaction record_child_terminal and commit_nested_publication on NestedInvocationStore (MemStore + SqliteStore) with optional serde-default recovery_reason and terminal_receipt_digest on NestedInvocation",
+        "rationale": "Prevents split-brain between terminal payload ref and ChildTerminal phase on crash/rollback, preserves schema generation 13 compatibility with legacy Phase 4A entry_json rows (including legacy RecoveryRequired rows without recovery_reason), and keeps MemStore and SqliteStore semantically identical."
+      },
+      {
+        "decision": "IMPL-04B-DR-03: RuleId::CoreIsolation in noko-archtest over full DependencyKind::Normal transitive closures (workspace + external crates, excluding [dev-dependencies])",
+        "rationale": "Guarantees feature-unification-proof isolation for noko-runner (zero SQLite/memory/bot in normal deps while allowing noko-store-sqlite and noko-memory in [dev-dependencies] for tests/), noko-observe (zero SQLite in normal deps), and noko-surface (empty normal dependency graph)."
+      },
+      {
+        "decision": "IMPL-04B-DR-04: Mandatory controller preflight AuthorizedPluginTarget preserved unchanged across QueuedNodeExecutor into placed workflow plugin jobs and verified structurally by WorkerExecutor, serialized via a crate-local lossless serde adapter in noko-distributed",
+        "rationale": "Prevents silent version/digest/action drift between controller preflight and worker execution without modifying crates/core/noko-workflow/src/plugin.rs."
+      },
+      {
+        "decision": "5-wave acyclic DAG: Wave 1 (p4b-01) -> Wave 2 parallel (p4b-02, p4b-04) -> Wave 3 parallel (p4b-03, p4b-05, p4b-06) -> Wave 4 parallel (p4b-07, p4b-08) -> Wave 5 (p4b-09)",
+        "rationale": "Pre-scaffolding all 5 crates/core/* manifests, compiling stubs, offline Cargo.lock, and CoreIsolation in Wave 1 eliminates manifest/lockfile contention; p4b-02 includes the minimal 2-line compile-continuity initializer update in crates/core/noko-store-sqlite/src/journal.rs:59-62 while keeping Wave 2 sibling p4b-04 strictly disjoint and Wave 3 p4b-03 sequenced after p4b-02."
+      },
+      {
+        "decision": "Amendment 2026-11-29 round 1: Authorize additive noko-sqlitex OpenMode::ImmutableReadOnly + ReadOnlyDatabase staged live-WAL readback in p4b-03 and additive noko-session PluginEventSink/execute_with_events in p4b-06, ordering p4b-03 after p4b-06",
+        "rationale": "Resolves blocked-wave-scope-or-contract blockers for p4b-03-noko-store-sqlite-extensions (crates/foundation/noko-sqlitex/src/options.rs, crates/foundation/noko-sqlitex/src/conn.rs, crates/foundation/noko-sqlitex/tests/regressions.rs) and p4b-06-noko-distributed (crates/core/noko-session/src/contracts.rs, crates/core/noko-session/tests/phase4b_contracts.rs) without redesign or new dependencies, while recording accepted plans p4b-01, p4b-02, p4b-04, and p4b-05 in acceptedDependencies."
+      }
+    ],
+    "intentionalTradeoffs": [
+      "Include the minimal 2-line compile-continuity struct-literal update (recovery_reason: None, terminal_receipt_digest: None) in crates/core/noko-store-sqlite/src/journal.rs:59-62 inside Wave 2 p4b-02 so noko-store-sqlite compiles cleanly across Wave 2 before Wave 3 p4b-03 implements full SQLite journal extensions.",
+      "Keep crates/core/noko-workflow unmodified by implementing a crate-local lossless serde adapter for Option<AuthorizedPluginTarget> inside noko-distributed with PluginId::new validation and canonical JSON round-trip tests.",
+      "Split noko-runner implementation across Wave 4 (p4b-08: sequential runner core + D18 Node Stall Watchdog) and Wave 5 (p4b-09: nested/cross-workflow/dynamic/fanout, loop guard, rerun, git finalization, operator cancel, and E1 harness) to keep each child task focused and verifiable.",
+      "Run per-crate scoped verification during parallel waves (Waves 2-5) and reserve workspace-wide fmt/clippy/nextest gates for the serial reconciliation phase."
+    ],
+    "supportedEdgeCases": [
+      "noko-archtest CoreIsolation catches direct and transitive external crates (serde_json on noko-surface; libsqlite3-sys/rusqlite on noko-runner and noko-observe) while permitting noko-store-sqlite and noko-memory exclusively in noko-runner [dev-dependencies].",
+      "Legacy NestedInvocation JSON rows with phase == recoveryRequired and absent recoveryReason deserialize cleanly, remain fenced (is_fenced() == true), reject child execution and delivery, and report a deterministic fallback diagnostic.",
+      "noko-surface enforces D12/D16/D20/U-P4-07 exclusions across all catalog strings and verifies exact surface bijection for all 11 D20 noko plugin commands.",
+      "noko-observe rollup handles cyclic/duplicate parent-child graphs via visited-set cutting, omits truncation metadata when include_children == false, never marks truncated subtrees terminal, and handles missing/future timestamps and correlated-artifact gating deterministically.",
+      "noko-distributed enforces pre-materialization artifact export validation, absorbing terminals, idempotent archived Complete replay, post-expiry AcknowledgeStopped, W5-DES-01 cycle-safe descendant stop-proof (excluding imported and Skipped executions), and W5-DES-02/W5-DES-04/IMPL-04B-DR-01/IMPL-04B-DR-04 worker authorization with zero resolver/executor calls on denial.",
+      "noko-specialist shares runtime-message-log.sqlite over caller-owned Tx<'_> with whole-second UTC ISO-8601 timestamps, 512-Unicode-scalar reason truncation, strictly adjacent launch-phase advancement, head-of-line fenced outbox with zero auto-retry of Uncertain, strict now > stale_after lease takeover, and SHA-256 monitor token fencing.",
+      "noko-runner D18 Node Stall Watchdog activates on Agent and Stdio attempts even without deadline/retry, preserves pre-send progress baselines across follow-up error and delivery-only timeout (U-P4-10), truncates handover context strictly on UTF-8 char boundaries <= 8192B with redaction (U-P4-03), and reconstructs recomposed prompts and exact restart charge across both handover SQLite crash boundaries (U-P4-01).",
+      "noko-runner nested/fanout uses length-prefixed nested-v1-<sha256> child IDs distinct from InvocationKey::derive, preserves resumable Suspended/MaxStepsExceeded fanout branches without marking them terminal, enforces gate-aware terminal corridor reserve via noko-loop, verifies _rielaHistoryContract 4-tuple SHA-256 digests on rerun, and validates git finalization evidence across noko/vemna/riela wire aliases."
+    ],
+    "outOfScopeEdgeCases": [
+      "IsolatedWorkspace fanout write ownership mode (intentionally rejected per specification).",
+      "Automatic retry of DeliveryState::Uncertain specialist outbox entries (intentionally forbidden; requires explicit reconcile_uncertain_tx).",
+      "Silent local fallback when placed execution is unavailable (intentionally fails closed).",
+      "Phase 5+ CLI/GraphQL/Web runtime surface enumerators and GPUI desktop views."
+    ],
+    "sourcePaths": [
+      "design-docs/specs/architecture.md",
+      "design-docs/specs/design-workflow-runner.md",
+      "design-docs/specs/design-node-stall-recovery.md",
+      "design-docs/specs/decisions.md",
+      "design-docs/specs/command.md",
+      "impl-plans/active/p4-runner-core.md",
+      "impl-plans/active/p4-node-stall-recovery.md",
+      "impl-plans/active/p4-runner-nested-fanout.md",
+      "impl-plans/active/p4-distributed-controller-worker.md",
+      "impl-plans/active/p4-specialist-surface-observe.md",
+      "formal/NokoSpec/Core/RunnerCore.lean",
+      "formal/NokoSpec/Core/NodeStallWatchdog.lean",
+      "formal/NokoSpec/Core/NestedFanout.lean",
+      "formal/NokoSpec/Core/DistributedLeaseFence.lean",
+      "formal/NokoSpec/Core/SpecialistStore.lean"
+    ]
+  },
+  "acceptedDependencies": [
+    {
+      "planId": "p4b-01-workspace-scaffolds-archtest",
+      "planPath": "impl-plans/active/p4b-01-workspace-scaffolds-archtest.md",
+      "commit": "d9a3923048ea01dd51bb5680b498f8e01ecfb6e2",
+      "provides": "Workspace member wiring for all 5 Phase 4B core crates, offline Cargo.lock, and noko-archtest RuleId::CoreIsolation."
+    },
+    {
+      "planId": "p4b-02-noko-session-contracts",
+      "planPath": "impl-plans/active/p4b-02-noko-session-contracts.md",
+      "commit": "d9a3923048ea01dd51bb5680b498f8e01ecfb6e2",
+      "provides": "Additive Phase 4B noko-session contracts (ExecutionStatus::Skipped, NestedInvocation optional fields, NestedInvocationStore/SnapshotLoader, PluginExecutor, StepExecution metadata) and noko-store-sqlite journal::reserve compile continuity."
+    },
+    {
+      "planId": "p4b-04-noko-surface",
+      "planPath": "impl-plans/active/p4b-04-noko-surface.md",
+      "commit": "d9a3923048ea01dd51bb5680b498f8e01ecfb6e2",
+      "provides": "Zero-dependency noko-surface static control-surface catalog, invariant verifier, and D20 plugin bijection checks."
+    },
+    {
+      "planId": "p4b-05-noko-observe",
+      "planPath": "impl-plans/active/p4b-05-noko-observe.md",
+      "commit": "d9a3923048ea01dd51bb5680b498f8e01ecfb6e2",
+      "provides": "SQLite-free noko-observe ProgressDigest, cycle-safe session rollup tree, and activity classification probes."
+    }
+  ],
+  "plans": [
+    {
+      "planId": "p4b-06-noko-distributed",
+      "planPath": "impl-plans/active/p4b-06-noko-distributed.md",
+      "dependsOn": [
+        "p4b-02-noko-session-contracts"
+      ],
+      "writePaths": [
+        "crates/core/noko-distributed/src",
+        "crates/core/noko-distributed/tests",
+        "crates/core/noko-session/src/contracts.rs",
+        "crates/core/noko-session/tests/phase4b_contracts.rs",
+        "impl-plans/active/p4b-06-noko-distributed.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "Additive PluginExecutionEvent, PluginEventSink, and defaulted PluginExecutor::execute_with_events are implemented in crates/core/noko-session/src/contracts.rs without breaking PluginExecutionRequest or existing PluginExecutor impls.",
+        "All D1-D5 modules (model with crate-local lossless serde adapter for Option<AuthorizedPluginTarget>, store, artifact, controller, dispatch, worker) are implemented matching DistributedLeaseFence.lean without editing crates/core/noko-workflow/, including authorized plugin event relay through WorkerLoop.",
+        "All W5-DES-01, W5-DES-02, W5-DES-04, IMPL-04B-DR-01, IMPL-04B-DR-04, isolated aggregate artifact-byte limit, capacity/crash boundary, plugin-event relay, canonical JSON round-trip tests across None/BuiltIn/ManifestAction, and real two-process lock-contention + end-to-end integration tests pass.",
+        "Every .rs file is strictly < 1000 lines, unsafe_code = \"forbid\", zero std::env in src/, zero SQLite dependencies; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-session -p noko-distributed --all-targets --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-session -p noko-distributed -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-session -p noko-distributed --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-session -p noko-distributed --locked",
+        "CARGO_TERM_QUIET=true cargo tree --locked --all-features -p noko-session -e normal",
+        "CARGO_TERM_QUIET=true cargo tree --locked --all-features -p noko-distributed -e normal"
+      ]
+    },
+    {
+      "planId": "p4b-03-noko-store-sqlite-extensions",
+      "planPath": "impl-plans/active/p4b-03-noko-store-sqlite-extensions.md",
+      "dependsOn": [
+        "p4b-02-noko-session-contracts",
+        "p4b-06-noko-distributed"
+      ],
+      "writePaths": [
+        "crates/core/noko-store-sqlite/src",
+        "crates/core/noko-store-sqlite/tests",
+        "crates/foundation/noko-sqlitex/src/options.rs",
+        "crates/foundation/noko-sqlitex/src/conn.rs",
+        "crates/foundation/noko-sqlitex/tests/regressions.rs",
+        "impl-plans/active/p4b-03-noko-store-sqlite-extensions.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "noko-sqlitex exposes additive OpenMode::ImmutableReadOnly with regression coverage and zero regressions to existing OpenMode behavior.",
+        "SqliteStore::transaction and immediate_transaction, all extended NestedInvocationStore methods (including atomic record_child_terminal and commit_nested_publication), SnapshotLoader::list_child_snapshots, and schema::open_strict_read_only (ReadOnlyDatabase with cleanly-closed-WAL no-sidecar path and live-WAL coherent staged path) are implemented without changing CURRENT_GENERATION (13).",
+        "All existing Phase 4A tests (noko-sqlitex + noko-store-sqlite) and all new nested_phase4b.rs SQLite reopen/rollback/read-only live-WAL + cleanly-closed-WAL tests pass.",
+        "Every touched .rs file is strictly < 1000 lines, unsafe_code = \"forbid\", zero std::env in src/; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-sqlitex -p noko-store-sqlite --all-targets --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-sqlitex -p noko-store-sqlite -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-sqlitex -p noko-store-sqlite --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-sqlitex -p noko-store-sqlite --locked"
+      ]
+    },
+    {
+      "planId": "p4b-07-noko-specialist",
+      "planPath": "impl-plans/active/p4b-07-noko-specialist.md",
+      "dependsOn": [
+        "p4b-03-noko-store-sqlite-extensions"
+      ],
+      "writePaths": [
+        "crates/core/noko-specialist/src",
+        "crates/core/noko-specialist/tests",
+        "impl-plans/active/p4b-07-noko-specialist.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "Pure permutation-invariant router, relational SQLite specialist store over shared Tx<'_>, strictly adjacent launch-phase fencing, shared-TX reserve_dispatch, head-of-line fenced outbox, single-holder generation-fenced lease, SHA-256 monitor control, and status/continuation modules are implemented matching SpecialistStore.lean.",
+        "Shared-DB transaction commit and rollback tests with noko-store-sqlite pass.",
+        "All router, store, dispatch, delivery, lease, monitor, and status tests pass; every .rs file is strictly < 1000 lines, unsafe_code = \"forbid\", zero std::env in src/; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-specialist --all-targets --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-specialist -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-specialist --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-specialist --locked"
+      ]
+    },
+    {
+      "planId": "p4b-08-noko-runner-core-watchdog",
+      "planPath": "impl-plans/active/p4b-08-noko-runner-core-watchdog.md",
+      "dependsOn": [
+        "p4b-03-noko-store-sqlite-extensions",
+        "p4b-06-noko-distributed"
+      ],
+      "writePaths": [
+        "crates/core/noko-runner/src",
+        "crates/core/noko-runner/tests",
+        "impl-plans/active/p4b-08-noko-runner-core-watchdog.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "Runner core R1-R5 and D18 Node Stall Watchdog W2-W5 are implemented under crates/core/noko-runner/src/ matching RunnerCore.lean and NodeStallWatchdog.lean with zero SQLite/memory/bot normal dependencies.",
+        "All core, fake-clock watchdog, handover UTF-8/redaction, and real SQLite reopen tests pass.",
+        "Every .rs file is strictly < 1000 lines, unsafe_code = \"forbid\", zero std::env in src/; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-runner --all-targets --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-runner -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-runner --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-runner --locked",
+        "CARGO_TERM_QUIET=true cargo tree --locked --all-features -p noko-runner -e normal"
+      ]
+    },
+    {
+      "planId": "p4b-09-noko-runner-nested-fanout-e1",
+      "planPath": "impl-plans/active/p4b-09-noko-runner-nested-fanout-e1.md",
+      "dependsOn": [
+        "p4b-08-noko-runner-core-watchdog"
+      ],
+      "writePaths": [
+        "crates/core/noko-runner/src",
+        "crates/core/noko-runner/tests",
+        "impl-plans/active/p4b-09-noko-runner-nested-fanout-e1.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "Nested recovery, cross-workflow, dynamic, fanout, gate-aware loop guard, rerun/history import, git finalization evidence validation, and operator cancellation are implemented in crates/core/noko-runner/src/ matching NestedFanout.lean.",
+        "tests/e1_harness.rs passes all 4 SQLite reopen boundaries, D18 watchdog escalation, placed preflight-target end-to-end checks (IMPL-04B-DR-04), and leak assertions using [dev-dependencies] only.",
+        "Zero SQLite/memory/bot in noko-runner normal dependency tree; every .rs file is strictly < 1000 lines, unsafe_code = \"forbid\", zero std::env in src/; Progress Log updated."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo check -p noko-runner --all-targets --locked",
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-runner -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-runner --all-targets --locked -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-runner --locked",
+        "CARGO_TERM_QUIET=true cargo tree --locked --all-features -p noko-runner -e normal"
+      ]
+    }
+  ]
+}

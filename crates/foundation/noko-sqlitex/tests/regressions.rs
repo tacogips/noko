@@ -624,3 +624,99 @@ fn neutral_probe_succeeds_on_immutable_read_only_connection() {
     noko_sqlitex::probe_features(&conn, false, false).unwrap();
     assert_eq!(fs::read(&path).unwrap(), before);
 }
+
+#[test]
+fn immutable_read_only_preserves_clean_wal_and_rejects_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("db with # space");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(v); INSERT INTO t VALUES(42); PRAGMA user_version=7;")
+        .unwrap();
+    drop(conn);
+    let before = fs::read(&path).unwrap();
+    let opts = SqliteOptions::read_only_default();
+    let opened = Database::open(
+        &path,
+        OpenMode::ImmutableReadOnly,
+        &opts,
+        CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(opened.user_version().unwrap(), 7);
+    assert_eq!(
+        opened
+            .connection()
+            .query_row("SELECT v FROM t", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        42
+    );
+    assert!(
+        opened
+            .connection()
+            .execute("INSERT INTO t VALUES(3)", [])
+            .is_err()
+    );
+    drop(opened);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(!dir.path().join("db with # space-wal").exists());
+    assert!(!dir.path().join("db with # space-shm").exists());
+    let missing = dir.path().join("missing");
+    assert!(
+        Database::open(
+            &missing,
+            OpenMode::ImmutableReadOnly,
+            &opts,
+            CancellationToken::new()
+        )
+        .is_err()
+    );
+    assert!(!missing.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn immutable_read_only_rejects_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("db");
+    drop(Connection::open(&path).unwrap());
+    let link = dir.path().canonicalize().unwrap().join("link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    assert!(matches!(
+        Database::open(
+            &link,
+            OpenMode::ImmutableReadOnly,
+            &SqliteOptions::read_only_default(),
+            CancellationToken::new()
+        ),
+        Err(SqlitexError::SymlinkRejected(_))
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn immutable_read_only_accepts_non_utf8_path() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original");
+    let conn = Connection::open(&original).unwrap();
+    conn.execute_batch("CREATE TABLE t(v); INSERT INTO t VALUES(42)")
+        .unwrap();
+    drop(conn);
+    let path = dir
+        .path()
+        .join(std::ffi::OsString::from_vec(vec![b'd', b'b', 0xff]));
+    fs::rename(original, &path).unwrap();
+    let db = Database::open(
+        &path,
+        OpenMode::ImmutableReadOnly,
+        &SqliteOptions::read_only_default(),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        db.connection()
+            .query_row("SELECT v FROM t", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        42
+    );
+}

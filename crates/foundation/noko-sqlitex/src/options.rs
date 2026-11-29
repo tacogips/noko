@@ -6,6 +6,7 @@ pub enum OpenMode {
     ReadOnly,
     StrictReadOnly,
     StrictReadOnlyImmutableFallback,
+    ImmutableReadOnly,
     ReadWriteCreate,
 }
 

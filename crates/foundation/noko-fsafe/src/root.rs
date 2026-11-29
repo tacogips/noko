@@ -1,5 +1,6 @@
 use crate::{
-    FaultHooks, FaultPoint, FileKind, FsafeError, Identity, split_leaf, split_rel, sys_unix,
+    FaultHooks, FaultPoint, FileKind, FsafeError, Identity, OwnerCheck, split_leaf, split_rel,
+    sys_unix,
 };
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use std::{
@@ -141,6 +142,52 @@ impl Root {
         }
         Ok(bytes)
     }
+    /// Read a bounded file after checking ownership, permissions, and link count on its descriptor.
+    pub fn read_file_checked(
+        &self,
+        rel: &str,
+        max_bytes: u64,
+        check: &OwnerCheck,
+    ) -> Result<Vec<u8>, FsafeError> {
+        let (parent, leaf) = split_leaf(rel)?;
+        let parent = self.open_dir(&parent)?;
+        self.hook(FaultPoint::BeforeLeafOpen, rel)?;
+        let fd = sys_unix::retry(|| {
+            fs::openat(
+                &parent.fd,
+                leaf.as_str(),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        })
+        .map_err(|e| sys_unix::error("open file", rel, e))?;
+        let info = sys_unix::info(&fd)?;
+        crate::check_owner_policy(&info, check, rustix::process::geteuid().as_raw())?;
+        if info.size > max_bytes {
+            return Err(FsafeError::TooLarge);
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::from(fd)
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|source| FsafeError::Io {
+                op: "read",
+                path: rel.into(),
+                source,
+            })?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(FsafeError::TooLarge);
+        }
+        Ok(bytes)
+    }
+    /// Unlink a leaf relative to its pinned parent without following symbolic links.
+    pub fn remove_file(&self, rel: &str) -> Result<(), FsafeError> {
+        let (parent, leaf) = split_leaf(rel)?;
+        let parent = self.open_dir(&parent)?;
+        self.hook(FaultPoint::BeforeLeafOpen, rel)?;
+        sys_unix::retry(|| fs::unlinkat(&parent.fd, leaf.as_str(), AtFlags::empty()))
+            .map_err(|e| sys_unix::error("unlink", rel, e))
+    }
     /// Atomically replace a regular destination using a same-directory temporary file.
     pub fn write_atomic(&self, rel: &str, data: &[u8], mode: u32) -> Result<(), FsafeError> {
         let (parent, leaf) = split_leaf(rel)?;
@@ -203,6 +250,64 @@ impl Root {
 mod tests {
     use super::Root;
     use rustix::io::{FdFlags, fcntl_getfd};
+
+    #[test]
+    fn checked_read_enforces_file_policy_and_size() {
+        use crate::{FsafeError, OwnerCheck};
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file");
+        std::fs::write(&path, b"secret").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let root = Root::open(temp.path(), false, None).unwrap();
+        let check = OwnerCheck {
+            want_dir: false,
+            require_single_link: true,
+            allowed_perm: Some(0o600),
+        };
+        assert_eq!(
+            root.read_file_checked("file", 6, &check).unwrap(),
+            b"secret"
+        );
+        assert!(matches!(
+            root.read_file_checked("file", 5, &check),
+            Err(FsafeError::TooLarge)
+        ));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            root.read_file_checked("file", 6, &check),
+            Err(FsafeError::PermissiveMode)
+        ));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::hard_link(&path, temp.path().join("hard")).unwrap();
+        assert!(matches!(
+            root.read_file_checked("file", 6, &check),
+            Err(FsafeError::HardLinked)
+        ));
+        symlink("file", temp.path().join("link")).unwrap();
+        assert!(matches!(
+            root.read_file_checked("link", 6, &check),
+            Err(FsafeError::Symlink)
+        ));
+    }
+
+    #[test]
+    fn remove_file_is_relative_and_never_removes_directories() {
+        use crate::FsafeError;
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("file"), b"x").unwrap();
+        std::fs::create_dir(temp.path().join("dir")).unwrap();
+        let root = Root::open(temp.path(), false, None).unwrap();
+        root.remove_file("file").unwrap();
+        assert!(!temp.path().join("file").exists());
+        assert!(root.remove_file("dir").is_err());
+        assert!(temp.path().join("dir").is_dir());
+        assert!(matches!(
+            root.remove_file("../file"),
+            Err(FsafeError::InvalidPath)
+        ));
+    }
 
     #[test]
     fn open_dir_preserves_cloexec() {

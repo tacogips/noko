@@ -20,6 +20,92 @@ fn backend(error: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(error.to_string())
 }
 
+/// Read-only connection retaining any isolated recovery copy until close.
+pub struct ReadOnlyDatabase {
+    db: Database,
+    _staged: Option<staged::StagedCopy>,
+}
+
+impl std::ops::Deref for ReadOnlyDatabase {
+    type Target = Database;
+
+    fn deref(&self) -> &Self::Target {
+        &self.db
+    }
+}
+
+/// Open an existing runtime database without acquiring the schema lock or creating files.
+pub fn open_strict_read_only(root: &Path) -> Result<ReadOnlyDatabase, StoreError> {
+    for attempt in 0..3 {
+        match open_strict_read_only_once(root) {
+            Err(StoreError::ConcurrentProbeMutation) if attempt < 2 => continue,
+            result => return result,
+        }
+    }
+    Err(StoreError::ConcurrentProbeMutation)
+}
+
+fn open_strict_read_only_once(root: &Path) -> Result<ReadOnlyDatabase, StoreError> {
+    let pinned = PinnedInspection::open(root)?;
+    let path = root.join("runtime-message-log.sqlite");
+    if pinned.entries[0].is_none() {
+        return if pinned.entries[1..].iter().any(Option::is_some) {
+            Err(StoreError::OrphanSidecarsPresent { path })
+        } else {
+            Err(StoreError::NotFound)
+        };
+    }
+    let needs_recovery = [1, 3].iter().any(|&i| {
+        pinned.entries[i]
+            .as_ref()
+            .is_some_and(|entry| entry.size > 0)
+    });
+    let staged = if needs_recovery {
+        let copy = staged::StagedCopy::create(&pinned)?;
+        {
+            let connection = Connection::open_with_flags(
+                &copy.main,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .map_err(backend)?;
+            let mode = connection
+                .query_row("PRAGMA journal_mode = DELETE", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(backend)?;
+            if !mode.eq_ignore_ascii_case("delete") {
+                return Err(StoreError::Backend(
+                    "failed to recover staged database".into(),
+                ));
+            }
+        }
+        Some(copy)
+    } else {
+        None
+    };
+    let options = SqliteOptions {
+        nofollow: true,
+        wait_for_locks: false,
+        require_jsonb: false,
+        require_fts5: false,
+        ..SqliteOptions::read_only_default()
+    };
+    let db = Database::open(
+        staged
+            .as_ref()
+            .map_or(path.as_path(), |copy| copy.main.as_path()),
+        OpenMode::ImmutableReadOnly,
+        &options,
+        CancellationToken::new(),
+    )
+    .map_err(backend)?;
+    pinned.verify_unchanged()?;
+    Ok(ReadOnlyDatabase {
+        db,
+        _staged: staged,
+    })
+}
+
 /// Open a writable runtime database after non-mutating admission.
 ///
 /// Nonempty WAL and rollback journals are inspected in an isolated staged copy.

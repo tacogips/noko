@@ -119,6 +119,11 @@ default-members = [
     "crates/core/noko-loop",
     "crates/ai-agents/noko-ai-agents",
     "bins/noko-ai-agents",
+    "crates/core/noko-surface",
+    "crates/core/noko-observe",
+    "crates/core/noko-specialist",
+    "crates/core/noko-distributed",
+    "crates/core/noko-runner",
 ]
 
 [workspace.package]

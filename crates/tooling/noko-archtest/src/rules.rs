@@ -5,7 +5,7 @@ use crate::{
     scan, violation,
 };
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     path::Path,
 };
@@ -71,6 +71,19 @@ pub fn load_tier_forbids(root: &Path) -> anyhow::Result<BTreeMap<String, Vec<Str
     Ok(forbids)
 }
 
+fn synthetic_closure(graph: &WorkspaceGraph, package: &Package) -> BTreeSet<String> {
+    let mut pending = package.dependencies.clone();
+    let mut seen = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if seen.insert(name.clone())
+            && let Some(dep) = graph.packages.iter().find(|p| p.name == name)
+        {
+            pending.extend(dep.dependencies.iter().cloned());
+        }
+    }
+    seen
+}
+
 /// Check dependency rules against a graph, including transitive tier dependencies.
 #[must_use]
 pub fn check_graph(graph: &WorkspaceGraph) -> Vec<ArchViolation> {
@@ -85,6 +98,48 @@ pub fn check_graph_with_forbids(
 ) -> Vec<ArchViolation> {
     let mut result = Vec::new();
     for p in &graph.packages {
+        let forbidden: &[&str] = match p.name.as_str() {
+            "noko-runner" => &[
+                "noko-store-sqlite",
+                "noko-sqlitex",
+                "rusqlite",
+                "libsqlite3-sys",
+                "noko-memory",
+                "noko-bot",
+            ],
+            "noko-observe" => &[
+                "noko-store-sqlite",
+                "noko-sqlitex",
+                "rusqlite",
+                "libsqlite3-sys",
+            ],
+            "noko-surface" => &[],
+            _ => &[],
+        };
+        if matches!(
+            p.name.as_str(),
+            "noko-runner" | "noko-observe" | "noko-surface"
+        ) {
+            let fallback;
+            let closure = if let Some(closure) = graph.normal_closures.get(&p.name) {
+                closure
+            } else {
+                fallback = synthetic_closure(graph, p);
+                &fallback
+            };
+            for name in closure {
+                if p.name == "noko-surface" || forbidden.contains(&name.as_str()) {
+                    result.push(violation(
+                        RuleId::CoreIsolation,
+                        &p.path,
+                        format!(
+                            "{} transitively depends on forbidden normal dependency {}",
+                            p.name, name
+                        ),
+                    ));
+                }
+            }
+        }
         for name in &p.dependencies {
             let Some(dep) = graph.packages.iter().find(|x| &x.name == name) else {
                 continue;
