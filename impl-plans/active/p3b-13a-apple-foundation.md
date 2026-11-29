@@ -1,7 +1,7 @@
 # IMPL-03B-CONT Wave 1: Apple Foundation (`core`, `config`, `filestore`, `osa`, `writeretry`, `native`)
 
 **Plan ID**: `p3b-13a-apple-foundation`
-**Status**: Ready
+**Status**: In Progress
 **Parent Plan**: `impl-plans/active/p3b-13-apple-macos.md`
 **Depends On**: `[]`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§§1.1–1.4, §6.1–§6.2, §7.2(5)); `formal/NokoSpec/Plugins/SocialWebApple/ApplePlatformGate.lean`
@@ -88,3 +88,18 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B-CONT` Wave 1 (building on partial HEAD `d0ae185` baseline).
+
+### Session: 2026-11-29 — Foundation implementation
+- **Status**: In Progress; scoped gates and author self-check are pending.
+- Added the shared write-failure type, error and JSON interfaces, strict configuration parsing and secure file loading, HMAC download keys and confined cache/snapshot operations, OSA evidence/classification, retry executor, and fail-closed native capability interfaces.
+- Added focused unit tests for policy, secret redaction, key tampering and expiry, cache confinement, snapshotting, OSA classification, and retry outcomes.
+- Exit-code mappings and config defaults were chosen pragmatically where this plan does not state exact values; they require verification against the accepted contract. Native capabilities other than the macOS `getconf` adapter fail closed pending production wiring.
+- Completion criteria remain unchecked until required scoped commands and implementation review establish their outcomes. Formal review and workflow finalization belong to subsequent steps.
+- A scoped nextest run passed 11 tests after fixing macOS system temp path handling (`final-nextest-3.log`); a subsequent cache-path resolution fix and regression test changed the source, so final-source gates must be rerun. The initial test failure and complete logs remain in the plan-local evidence directory.
+- Final scoped macOS gates reported formatting exit 0, clippy exit 0, and nextest 13/13 passing with zero failures. Direct non-macOS `PlatformUnavailable` execution remains unverified because no Linux runner was available.
+- The locked dependency graph prevents a single test in the assigned crates from invoking both the OSA classifier and retry executor; current tests exercise each side of their shared `AppleWriteFailure` seam separately. Exact error-code mappings remain a contract verification question, since the accepted plan lists variants but no per-variant table.
+
+### Session: 2026-11-29 — Continuation
+- Changed the native permission status seam to return permission entries and added fail-closed reminder save/remove methods; added regression coverage for the permission trait object and non-macOS reminder stubs.
+- Cleaned user-facing structured error detail values and added a regression for the D12 wording rule.
+- Current scoped macOS verification: formatting and clippy exited 0; nextest passed 14 of 14 tests. Non-macOS stub execution remains unverified: the running Colima aarch64 environment has no Rust toolchain, and no x86_64 Linux runner has been established.

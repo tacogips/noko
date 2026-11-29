@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod error;
+pub use error::{Encoder, ErrorCode};
+
 /// Operating systems relevant to Apple capabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetOs {
@@ -42,7 +45,14 @@ pub fn evaluate_platform_gate(os: TargetOs, capability: AppleCapabilityKind) -> 
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// Proof available about a failed write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppleWriteFailure {
+    pub definitely_not_dispatched: bool,
+    pub transient: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AppleError {
     #[error("Apple native capabilities are unavailable on this platform")]
     PlatformUnavailable,
@@ -50,6 +60,12 @@ pub enum AppleError {
     NativeFailure,
     #[error("Apple is excluded from workflow plugins by D16")]
     ExcludedByD16,
+    #[error("{message}")]
+    Coded {
+        code: ErrorCode,
+        message: String,
+        details: std::collections::BTreeMap<String, String>,
+    },
 }
 
 #[must_use]

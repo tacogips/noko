@@ -1,7 +1,7 @@
 # IMPL-03B-CONT Wave 2: S3 POSIX Backend & Safe `rustix::fs` Durability Seam
 
 **Plan ID**: `p3b-11b-s3-backend-posix`
-**Status**: Ready
+**Status**: In Progress
 **Parent Plan**: `impl-plans/active/p3b-11-plugin-s3.md`
 **Depends On**: `["p3b-11a-s3-domain-security"]`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1.4 `IMPL-03B-DR-04`, §5.1, §8 `W4-D21-10`)
@@ -73,3 +73,8 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B-CONT` Wave 2.
+
+### Session: 2026-11-29 implementation
+- Added a provisional fd-relative backend, durability hooks, recovery, layouts, and focused tests. Scoped formatting and clippy passed; nine locked tests passed on the shared working tree.
+- Implementation remains incomplete: sidecar metadata and checksum verification, owner-policy enforcement, journal durability across power loss, and shared-layout prefix collisions need resolution. The core request has no caller-supplied checksum field; its ownership must be resolved before that validation can be integrated.
+- Formal review and integration remain downstream. Completion criteria remain unchecked.

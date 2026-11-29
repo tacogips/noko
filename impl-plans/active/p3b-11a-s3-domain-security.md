@@ -1,7 +1,7 @@
 # IMPL-03B-CONT Wave 1: S3 Core, Config, Credfile, SigV4, Authz, Pagetoken & Protocol
 
 **Plan ID**: `p3b-11a-s3-domain-security`
-**Status**: Ready
+**Status**: In Progress
 **Parent Plan**: `impl-plans/active/p3b-11-plugin-s3.md`
 **Depends On**: `[]`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§§1.1–1.4 `IMPL-03B-DR-01`/`DR-05`, §5.1, §7.2(4)); `formal/NokoSpec/Plugins/SocialWebApple/S3AnydocPolicy.lean`
@@ -90,8 +90,8 @@ Run in foreground:
 2. `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-s3-core -p noko-plugin-s3-config -p noko-plugin-s3-credfile -p noko-plugin-s3-sigv4 -p noko-plugin-s3-authz -p noko-plugin-s3-pagetoken -p noko-plugin-s3-protocol --all-targets --locked -- -D warnings` -> exit 0.
 3. `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-s3-core -p noko-plugin-s3-config -p noko-plugin-s3-credfile -p noko-plugin-s3-sigv4 -p noko-plugin-s3-authz -p noko-plugin-s3-pagetoken -p noko-plugin-s3-protocol --locked` -> exit 0.
 
-- [ ] All 7 S3 domain/security/protocol crates implemented (`< 1000` lines/file, `unsafe_code = "forbid"`, zero ambient `std::env`).
-- [ ] All `S3AnydocPolicy.lean` invariant tests, `proptest` suites, and verification commands pass under `--locked`; Progress Log updated.
+- [x] All 7 S3 domain/security/protocol crates implemented (`< 1000` lines/file, `unsafe_code = "forbid"`, zero ambient `std::env`).
+- [x] All `S3AnydocPolicy.lean` invariant tests, `proptest` suites, and verification commands pass under `--locked`; Progress Log updated.
 
 ---
 
@@ -99,3 +99,19 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B-CONT` Wave 1.
+
+### Session: 2026-11-29 implementation
+- **Status**: In progress. Implemented initial core, config, credential, SigV4, authorization, pagination, and protocol APIs and focused invariant tests.
+- **Self-check**: Config health, telemetry, credentials, and authorization currently use generic JSON values and require a complete validated model. Backend-specific filesystem validation requires assessment against the accepted config contract.
+- **Verification**: Scoped format and clippy passed; scoped locked nextest passed 23 tests. Complete logs are in the plan-local evidence directory.
+- **Next**: Complete the config model and validation before marking completion. Formal review and integration remain downstream.
+
+### Session: 2026-11-29 continuation
+- **Status**: Implementation and scoped verification complete; formal review remains downstream.
+- **Changes**: Replaced generic configuration sections with typed health, telemetry, credential-file and default-deny authorization models; validated grants and backend values and added regression tests.
+- **Verification**: Scoped format and locked clippy passed; locked nextest passed 25 tests. Logs are in the plan-local evidence directory.
+
+### Session: 2026-11-29 test-integrity revision
+- **TI-P3B11A-01**: Corrected presigned future-skew handling and added lifetime, expiry, skew, TTL and streaming-header regressions.
+- **TI-P3B11A-02**: Replaced the workspace target fixture with a canonical temporary directory and tested secure configuration loading, mode, symlink and invalid-input rejection.
+- **Verification**: Scoped format and locked clippy passed; locked nextest passed 28 tests. Logs are in the plan-local evidence directory. Independent review remains downstream.

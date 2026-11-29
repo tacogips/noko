@@ -1,7 +1,7 @@
 # IMPL-03B-CONT Wave 2: S3 Upstream & SMB Remote Backends
 
 **Plan ID**: `p3b-11c-s3-backends-remote`
-**Status**: Ready
+**Status**: In Progress
 **Parent Plan**: `impl-plans/active/p3b-11-plugin-s3.md`
 **Depends On**: `["p3b-11a-s3-domain-security"]`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1.4 `IMPL-03B-DR-01`, §5.1)
@@ -68,3 +68,9 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B-CONT` Wave 2.
+
+### Session: 2026-11-29 — implementation
+- Implemented upstream request handling and offline security tests, and the SMB Share adapter and fake-share test.
+- Production SMB2/3 transport remains absent. Upstream streaming, configurable header bounds, and staging-directory replacement protection remain unresolved. Completion criteria remain open pending corrections and verification.
+- Formal reviews and integration are downstream workflow steps.
+- Scoped offline fmt and clippy passed; nextest passed 5 tests (0 failures). Complete logs: `tmp/impl-03b-cont-s3-apple/p3b-11c-s3-backends-remote/verify-agent-{fmt,clippy,nextest}-03.log`.

@@ -1,7 +1,7 @@
 # IMPL-03B-CONT Wave 2: S3 Application Pipeline & Bounded `hyper` HTTP/1.1 Server
 
 **Plan ID**: `p3b-11d-s3-app-server`
-**Status**: Ready
+**Status**: In Progress
 **Parent Plan**: `impl-plans/active/p3b-11-plugin-s3.md`
 **Depends On**: `["p3b-11a-s3-domain-security"]`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1.4 `IMPL-03B-DR-01`, §5.1, §8 `W4-D21-10`)
@@ -71,3 +71,8 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B-CONT` Wave 2.
+
+### Session: 2026-11-29 (implementation)
+- Implemented the application pipeline, redacted telemetry, bounded HTTP server, and cancellation/drain ordering; added pipeline, privacy, readiness, limit, shutdown, and signed-payload regression tests.
+- Completion remains open: the accepted backend interface returns a fully allocated object body, so application/server limits cannot prevent an oversized backend allocation. A bounded read or streaming backend contract requires a cross-plan repair.
+- Scoped fmt and clippy passed; locked nextest passed 6 tests. Complete logs: `tmp/impl-03b-cont-s3-apple/p3b-11d-s3-app-server/check-agent-final-{fmt,clippy,nextest}-03.log`. Independent review remains pending.
