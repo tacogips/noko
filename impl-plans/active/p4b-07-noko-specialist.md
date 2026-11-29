@@ -103,9 +103,9 @@ Run in foreground from repo root (all must exit `0`):
 
 ### Completion Criteria
 
-- [ ] Router, relational store, adjacent launch-phase fencing, shared-TX `reserve_dispatch`, head-of-line fenced outbox, lease, monitor, and status/continuation modules implemented matching `SpecialistStore.lean`
-- [ ] Shared-DB transaction commit and rollback tests with `noko-store-sqlite` pass
-- [ ] All router, store, dispatch, delivery, lease, monitor, and status tests pass; every `.rs` file `< 1000` lines, `unsafe_code = "forbid"`, zero `std::env` in `src/`; Progress Log updated
+- [x] Router, relational store, adjacent launch-phase fencing, shared-TX `reserve_dispatch`, head-of-line fenced outbox, lease, monitor, and status/continuation modules implemented matching `SpecialistStore.lean`
+- [x] Shared-DB transaction commit and rollback tests with `noko-store-sqlite` pass
+- [x] All router, store, dispatch, delivery, lease, monitor, and status tests pass; every `.rs` file `< 1000` lines, `unsafe_code = "forbid"`, zero `std::env` in `src/`; Progress Log updated
 
 ---
 
@@ -114,3 +114,13 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (Step 4 Plan Creation)
 - Plan authored against accepted `design-docs/specs/design-workflow-runner.md` (§2 Rule 6, §10.1), `impl-plans/active/p4-specialist-surface-observe.md` (TASK-001–003), and `formal/NokoSpec/Core/SpecialistStore.lean`.
 - Aligned for `IMPL-04B-CONT` Wave 1 parallel dispatch (`dependsOn: []`, `p4b-03` landed at HEAD `9fc83db`) with explicit `Status + Clarify` and `AwaitingBinding` test assertions (`IMPL-04B-CONT-DESREV-04`, `IMPL-04B-CONT-DESREV-05`).
+
+### Session: 2026-11-29 (Step 6 Implementation)
+- Implemented specialist routing, shared SQLite store and dispatch, fenced delivery, lease, monitor controls, and status/continuation APIs.
+- Scoped check, format, and clippy passed; nextest passed 22 tests. Monitor polling derives binding and cancellation from the dispatch and task. Independent review and workflow finalization remain downstream.
+- Caller-owned transaction operations must propagate errors so the enclosing transaction rolls back.
+
+### Session: 2026-11-29 (Adversarial Review Revisions)
+- P4B07-ADV-01: Enforced child-session uniqueness and rejected existing dispatch or snapshot identities before reservation; regression tests preserve running execution history.
+- P4B07-ADV-02: Reopening revokes the previous monitor and permits a fresh binding, including when the monitor table is absent.
+- Scoped check, format, clippy, and nextest passed on the revised source; 25 tests passed. Independent review of these corrections remains downstream.

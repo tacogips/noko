@@ -184,3 +184,16 @@ Run in foreground from repo root (all must exit `0`):
 - Added a sequential store/publication seam, monitored Agent/Stdio driver, individual dispatch boundaries, resume classification, ordered activity boundary, pinned memory root interface, and content-addressed prompt spill helper. Timeout and stall failure kinds are preserved on terminal settlement.
 - Durable non-terminal stall settlement and replacement, fresh-session handover reconstruction, complete dispatch and runner integration, prompt compaction, memory inbox/outbox integration, and required end-to-end and SQLite reopen tests remain incomplete. All completion criteria remain open.
 - Crate-scoped check, format, clippy, nextest (40 tests), and normal-dependency tree passed on this partial source; they do not establish the missing end-to-end behavior.
+
+### Session: 2026-11-29 (Step 6 amendment implementation, partial)
+- Added descriptor-checked bounded file reads and descriptor-relative unlink, plus prompt spill reuse and cleanup after failed exclusive publication. Added focused filesystem and spill tests.
+- Crate nextest runs passed: noko-fsafe 31 tests and noko-runner 42 tests. These are partial-source results and do not establish the missing end-to-end behavior.
+- Durable watchdog replacement and resume, normal-path dispatch and prompt/memory/activity integration, and the required end-to-end and SQLite reopen tests remain incomplete. Completion criteria remain open.
+
+### Session: 2026-11-29 (Step 6 continuation after amendment, partial)
+- Added a configured dispatch router, verified-teardown watchdog rerun settlement with replacement linkage, and restart charge reconstruction. Added a deterministic competing-spill test and fake-clock ingress tests with delayed receipt and forwarding.
+- The partial noko-runner nextest run passed 46 tests. Handover reconstruction, automatic dispatch configuration, normal-path prompt/memory/activity integration, and full end-to-end and SQLite reopen coverage remain incomplete; completion criteria remain open.
+
+### Session: 2026-11-29 (Step 6 continuation 2 after amendment, partial)
+- Added configured dispatch consistency checks, terminal failure observer notification, and a fail-closed pending handover fence. Added teardown proof and real SQLite staged-publication reopen tests.
+- The partial noko-runner nextest run passed 51 tests. Handover prompt reconstruction and fresh-session dispatch, supervisor retries, preflight binding, normal-path prompt/memory/activity integration, and the required handover reopen and full watchdog tests remain incomplete. Completion criteria remain open.
