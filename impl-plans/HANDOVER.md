@@ -52,6 +52,11 @@ Both paused waves have **zero uncommitted changes**, **zero files `>= 1,000` lin
 
 ## 3. Queued Waves (Launch After Dependencies Merge)
 
+0. **Workspace Hygiene Pass (Option A — immediately after `IMPL-03B` and `IMPL-04B` merge, before `IMPL-05`)**:
+   - Narrow `default-members` in root `Cargo.toml` to core/CLI crates (`foundation`, `sdk`, `ai-agents`, `core`, `services`, `tooling`, core `bins/noko*`) while keeping all official plugins in `members` for `--workspace` and release builds.
+   - Wire `cargo-hakari` (`crates/foundation/noko-workspace-hack` or allowlisted in `noko-archtest`) + `.config/hakari.toml` for the benchmarked `-43%` cross-crate `cargo check` speedup (`38.74s -> 22.03s`).
+   - Verify `cargo fmt -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace --locked`, and `noko-archtest`.
+
 1. **`IMPL-05`** (`impl/p5-work-dirtxn-retention-pkg-registry`, depends on `IMPL-04B`):
    - Plans: `p5-work-runtime.md`, `p5-dirtxn-retention.md`, `p5-pkg-registry.md` (`noko-work`, `noko-dirtxn`, `noko-retention`, `noko-pkg`, `noko-registry`).
 2. **`IMPL-06`** (`impl/p6-server-sandbox-publicweb-pluginhost`, depends on `IMPL-04B`, `IMPL-05`):
