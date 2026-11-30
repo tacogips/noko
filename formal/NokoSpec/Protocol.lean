@@ -2,3 +2,4 @@ import NokoSpec.Protocol.AcpWire
 import NokoSpec.Protocol.AcpStateMachine
 import NokoSpec.Protocol.GatewayKitTier
 import NokoSpec.Protocol.GatewayKitGqlBudget
+import NokoSpec.Protocol.TailcatBotMesh
