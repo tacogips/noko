@@ -6,6 +6,8 @@ use std::{
 };
 
 use hyper::{HeaderMap, header};
+#[cfg(target_os = "linux")]
+use noko_publicweb::reader::{PublicWebRequest, ReaderError, ReaderMode, read};
 use noko_publicweb::{
     browser::{BrowserBridge, ConfinedBrowserBridge, GuardedFetch, Mediator},
     transport::{FetchBudget, FetchError, FetchOptions, FetchResponse, Method},
@@ -76,9 +78,7 @@ fn required_path(key: &'static str) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| panic!("cannot resolve {key}"))
 }
 
-#[tokio::test]
-#[ignore = "requires an installed Playwright runtime, matching Chromium cache and supported confinement"]
-async fn confined_chromium_renders_only_synthetic_responses() {
+fn browser_fixture(case: &str) -> (ConfinedBrowserBridge, PathBuf) {
     let python = required_path("NOKO_TEST_PLAYWRIGHT_PYTHON");
     let environment = required_path("NOKO_TEST_PLAYWRIGHT_VENV");
     let base_python = required_path("NOKO_TEST_PLAYWRIGHT_PYTHON_BASE");
@@ -87,10 +87,10 @@ async fn confined_chromium_renders_only_synthetic_responses() {
         python.starts_with(&environment),
         "use a copied venv interpreter"
     );
-    let root = env::temp_dir()
-        .canonicalize()
-        .unwrap()
-        .join(format!("noko-confined-chromium-{}", std::process::id()));
+    let root = env::temp_dir().canonicalize().unwrap().join(format!(
+        "noko-confined-chromium-{case}-{}",
+        std::process::id()
+    ));
     fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
     let stage_parent = root.join("stages");
     let app_root = root.join("app");
@@ -98,14 +98,23 @@ async fn confined_chromium_renders_only_synthetic_responses() {
     for dir in [&stage_parent, &app_root, &owner_home] {
         fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
     }
-    let bridge = ConfinedBrowserBridge {
-        python,
-        dependency_roots: vec![environment, base_python],
-        chromium_cache,
-        stage_parent: stage_parent.clone(),
-        app_root,
-        owner_home,
-    };
+    (
+        ConfinedBrowserBridge {
+            python,
+            dependency_roots: vec![environment, base_python],
+            chromium_cache,
+            stage_parent,
+            app_root,
+            owner_home,
+        },
+        root,
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires an installed Playwright runtime, matching Chromium cache and supported confinement"]
+async fn confined_chromium_renders_only_synthetic_responses() {
+    let (bridge, root) = browser_fixture("render");
     let fetch = SyntheticFetch::default();
     let cancel = CancellationToken::new();
     let mut mediator = Mediator::new(&fetch, &[], None, Duration::from_secs(20), &cancel);
@@ -115,11 +124,12 @@ async fn confined_chromium_renders_only_synthetic_responses() {
         .expect("the actual confined Playwright bridge must render and shut down cleanly");
     assert_eq!(text, format!("{FINAL} | {SCRIPT}"));
     assert_eq!(*fetch.0.lock().unwrap(), [PAGE, FINAL, SCRIPT]);
-    assert_eq!(fs::read_dir(&stage_parent).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&bridge.stage_parent).unwrap().count(), 0);
     fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Default)]
 struct BlockingFetch {
     delegate: SyntheticFetch,
     script_started: tokio::sync::Notify,
@@ -307,89 +317,184 @@ fn outer_namespace_init(mut pid: u32) -> std::io::Result<(u32, u64, fs::File)> {
 #[tokio::test]
 #[ignore = "requires an installed Playwright runtime, matching Chromium cache and supported confinement"]
 async fn confined_chromium_cancellation_reaps_observed_descendants() {
-    let python = required_path("NOKO_TEST_PLAYWRIGHT_PYTHON");
-    let environment = required_path("NOKO_TEST_PLAYWRIGHT_VENV");
-    let base_python = required_path("NOKO_TEST_PLAYWRIGHT_PYTHON_BASE");
-    let chromium_cache = required_path("NOKO_TEST_PLAYWRIGHT_BROWSERS");
-    assert!(python.starts_with(&environment));
-    let root = env::temp_dir().canonicalize().unwrap().join(format!(
-        "noko-confined-chromium-cancel-{}",
-        std::process::id()
-    ));
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-    let stage_parent = root.join("stages");
-    let app_root = root.join("app");
-    let owner_home = root.join("owner");
-    for dir in [&stage_parent, &app_root, &owner_home] {
-        fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
-    }
-    let bridge = ConfinedBrowserBridge {
-        python,
-        dependency_roots: vec![environment, base_python],
-        chromium_cache,
-        stage_parent: stage_parent.clone(),
-        app_root,
-        owner_home,
-    };
-    let fetch = BlockingFetch {
-        delegate: SyntheticFetch::default(),
-        script_started: tokio::sync::Notify::new(),
-    };
+    let (bridge, root) = browser_fixture("bridge-cancel");
+    let fetch = BlockingFetch::default();
     let cancel = CancellationToken::new();
     let mut mediator = Mediator::new(&fetch, &[], None, Duration::from_secs(30), &cancel);
-    let inspect_and_cancel = async {
-        tokio::time::timeout(Duration::from_secs(20), fetch.script_started.notified())
-            .await
-            .expect("Chromium must request the script");
-        let identities = chromium_processes(&stage_parent);
-        assert!(identities.len() > 1, "must observe Chromium descendants");
-        let (selected_pid, selected_start) = identities[0];
-        assert_eq!(
-            process_identity(selected_pid)
-                .expect("selected Chromium inspection must be conclusive")
-                .map(|(_, start)| start),
-            Some(selected_start)
-        );
-        let (init_pid, init_start, namespace) = outer_namespace_init(selected_pid)
-            .expect("must pin the live outer sandbox PID namespace init");
-        assert_eq!(
-            process_identity(selected_pid)
-                .expect("selected Chromium inspection must be conclusive")
-                .map(|(_, start)| start),
-            Some(selected_start)
-        );
-        cancel.cancel();
-        (identities, init_pid, init_start, namespace)
+    let render = bridge.render(PAGE, Duration::ZERO, 100, &mut mediator);
+    tokio::pin!(render);
+    let observed = tokio::select! {
+        biased;
+        result = &mut render => panic!("bridge returned before Chromium reached the script: {result:?}"),
+        observed = observe_blocked_chromium(&fetch, &bridge.stage_parent, Duration::from_secs(20)) => observed,
     };
-    let (result, (identities, init_pid, init_start, _namespace)) = tokio::join!(
-        bridge.render(PAGE, Duration::ZERO, 100, &mut mediator),
-        inspect_and_cancel
-    );
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(3), render)
+        .await
+        .expect("bridge must finish cancellation within its cleanup grace");
     assert!(result.is_err());
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            // Linux waits for all namespace members when its PID 1 exits. Keep the
-            // namespace pinned and fail closed on every inspection error.
-            let init_exited = process_exited(process_identity(init_pid), init_start)
-                .expect("sandbox init inspection must be conclusive");
-            let observed_exited = identities.iter().all(|(pid, start)| {
-                process_exited(process_identity(*pid), *start)
-                    .expect("Chromium process inspection must be conclusive")
-            });
-            if init_exited && observed_exited {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect(
-        "sandbox PID namespace init and observed Chromium processes must exit after cancellation",
-    );
-    assert_eq!(
-        fs::read_dir(&stage_parent).unwrap().count(),
-        0,
-        "verified namespace exit retires the interrupted stage"
-    );
+    observed.assert_reaped(&bridge.stage_parent).await;
     fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+struct ObservedChromium {
+    identities: Vec<(u32, u64)>,
+    init_pid: u32,
+    init_start: u64,
+    _namespace: fs::File,
+    stage: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+async fn observe_blocked_chromium(
+    fetch: &BlockingFetch,
+    stage_parent: &std::path::Path,
+    wait: Duration,
+) -> ObservedChromium {
+    tokio::time::timeout(wait, fetch.script_started.notified())
+        .await
+        .expect("Chromium must request the script before interruption");
+    let stages: Vec<_> = fs::read_dir(stage_parent)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let [stage] = stages.as_slice() else {
+        panic!("exactly one real browser stage must be active: {stages:?}");
+    };
+    assert!(stage.join("bridge.py").is_file());
+    let identities = chromium_processes(stage);
+    assert!(identities.len() > 1, "must observe Chromium descendants");
+    let (selected_pid, selected_start) = identities[0];
+    let require_same_process = || {
+        assert_eq!(
+            process_identity(selected_pid)
+                .expect("selected Chromium inspection must be conclusive")
+                .map(|(_, start)| start),
+            Some(selected_start)
+        );
+    };
+    require_same_process();
+    let (init_pid, init_start, namespace) = outer_namespace_init(selected_pid)
+        .expect("must pin the live outer sandbox PID namespace init");
+    require_same_process();
+    assert!(!process_exited(process_identity(init_pid), init_start).unwrap());
+    ObservedChromium {
+        identities,
+        init_pid,
+        init_start,
+        _namespace: namespace,
+        stage: stage.clone(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ObservedChromium {
+    async fn assert_reaped(&self, stage_parent: &std::path::Path) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                // Hold the outer namespace descriptor across interruption and verification.
+                let init_exited = process_exited(process_identity(self.init_pid), self.init_start)
+                    .expect("sandbox init inspection must be conclusive");
+                let observed_exited = self.identities.iter().all(|(pid, start)| {
+                    process_exited(process_identity(*pid), *start)
+                        .expect("Chromium process inspection must be conclusive")
+                });
+                if init_exited && observed_exited {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("sandbox PID namespace init and observed Chromium processes must exit");
+        assert_eq!(
+            fs::symlink_metadata(&self.stage).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+            "verified namespace exit must retire the original stage"
+        );
+        assert_eq!(
+            fs::read_dir(stage_parent).unwrap().count(),
+            0,
+            "no browser stage may remain after verified exit"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum ReaderInterruption {
+    Cancellation,
+    Deadline,
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_public_reader_interruption(interruption: ReaderInterruption) {
+    use tokio::time::Instant;
+
+    let (case, timeout, expected) = match interruption {
+        ReaderInterruption::Cancellation => (
+            "reader-cancel",
+            Duration::from_secs(30),
+            ReaderError::Fetch(FetchError::Cancelled),
+        ),
+        ReaderInterruption::Deadline => (
+            "reader-deadline",
+            Duration::from_secs(8),
+            ReaderError::Deadline,
+        ),
+    };
+    let (bridge, root) = browser_fixture(case);
+    let fetch = BlockingFetch::default();
+    let cancel = CancellationToken::new();
+    let mut request = PublicWebRequest::new(PAGE.parse().unwrap());
+    request.mode = ReaderMode::Browser;
+    request.wait = Duration::ZERO;
+    request.timeout = timeout;
+
+    let start = Instant::now();
+    let render = read(&fetch, &bridge, &request, &cancel);
+    tokio::pin!(render);
+    let observed = tokio::select! {
+        biased;
+        result = &mut render => panic!("reader returned before Chromium reached the script: {:?}", result.err()),
+        observed = observe_blocked_chromium(&fetch, &bridge.stage_parent, timeout - Duration::from_secs(1)) => observed,
+    };
+    assert!(
+        start.elapsed() < timeout,
+        "Chromium must be pinned before the reader deadline"
+    );
+    let completion_deadline = if matches!(interruption, ReaderInterruption::Cancellation) {
+        cancel.cancel();
+        Instant::now() + Duration::from_secs(3)
+    } else {
+        start + timeout + Duration::from_secs(3)
+    };
+    let result = tokio::time::timeout_at(completion_deadline, render)
+        .await
+        .expect("reader must finish interruption within its cleanup grace");
+    assert_eq!(result.err(), Some(expected));
+    if matches!(interruption, ReaderInterruption::Deadline) {
+        assert!(start.elapsed() >= timeout);
+        assert!(
+            !cancel.is_cancelled(),
+            "deadline must not cancel the caller token"
+        );
+    }
+    assert_eq!(*fetch.delegate.0.lock().unwrap(), [PAGE, FINAL]);
+    observed.assert_reaped(&bridge.stage_parent).await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires an installed Playwright runtime, matching Chromium cache and supported confinement"]
+async fn public_reader_cancellation_reaps_confined_chromium() {
+    assert_public_reader_interruption(ReaderInterruption::Cancellation).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires an installed Playwright runtime, matching Chromium cache and supported confinement"]
+async fn public_reader_deadline_reaps_confined_chromium() {
+    assert_public_reader_interruption(ReaderInterruption::Deadline).await;
 }
