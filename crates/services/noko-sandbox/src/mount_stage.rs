@@ -4,6 +4,7 @@
 //! The helper and engine must share visibility of the protected staging mount.
 
 use std::{
+    fmt,
     fs::File,
     io::{self, Read},
     os::fd::{AsFd, OwnedFd},
@@ -14,8 +15,8 @@ use std::{
 use noko_fsafe::Identity;
 use rustix::{
     fs::{
-        AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags, StatxFlags, fcntl_getfl, fstat,
-        mkdirat, openat2, statx, unlinkat,
+        AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags, StatVfsMountFlags, StatxFlags,
+        fcntl_getfl, fstat, fstatvfs, mkdirat, openat2, statx, unlinkat,
     },
     mount::{
         MountFlags, MountPropagationFlags, MoveMountFlags, OpenTreeFlags, UnmountFlags,
@@ -25,8 +26,7 @@ use rustix::{
 };
 
 const MAX_MOUNTINFO_BYTES: u64 = 4 * 1024 * 1024;
-const READ_ONLY: MountFlags = MountFlags::RDONLY
-    .union(MountFlags::NOSUID)
+const PROTECTED: MountFlags = MountFlags::NOSUID
     .union(MountFlags::NODEV)
     .union(MountFlags::NOEXEC);
 
@@ -44,7 +44,38 @@ pub enum MountStageError {
         /// Failure to verify removal.
         #[source]
         cleanup: io::Error,
+        /// Retain this witness to retry the exact slot's cleanup.
+        witness: MountRollback,
     },
+}
+
+/// An allocated slot with unverified rollback. It grants no engine path.
+pub struct MountRollback(RollbackSlot);
+
+enum RollbackSlot {
+    Identified(Box<Slot>),
+    Unidentified { root: Arc<Root>, name: String },
+}
+
+impl fmt::Debug for MountRollback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MountRollback").finish_non_exhaustive()
+    }
+}
+
+impl MountRollback {
+    /// Retry retirement using recorded mount and placeholder identities.
+    ///
+    /// If no identity was obtained, only verified absence can settle the slot.
+    pub fn retry(&mut self) -> io::Result<()> {
+        match &mut self.0 {
+            RollbackSlot::Identified(slot) => slot.retire(),
+            RollbackSlot::Unidentified { root, name } => {
+                root.verify()?;
+                verify_absent(root, name)
+            }
+        }
+    }
 }
 
 /// A root-owned private mount dedicated to stage directories.
@@ -102,6 +133,26 @@ impl MountStageRoot {
         source: impl AsFd,
         expected: Identity,
     ) -> Result<MountStage, MountStageError> {
+        self.stage(source, expected, true)
+    }
+
+    /// Clone an admitted writable directory into a private, nonrecursive mount.
+    ///
+    /// Existing source restrictions are preserved. A read-only source is refused.
+    pub fn stage_writable(
+        &self,
+        source: impl AsFd,
+        expected: Identity,
+    ) -> Result<MountStage, MountStageError> {
+        self.stage(source, expected, false)
+    }
+
+    fn stage(
+        &self,
+        source: impl AsFd,
+        expected: Identity,
+        read_only: bool,
+    ) -> Result<MountStage, MountStageError> {
         self.0.verify()?;
         let source = source.as_fd();
         if !fcntl_getfl(source)
@@ -115,7 +166,13 @@ impl MountStageRoot {
             return Err(invalid().into());
         }
         let source_options = MountTable::read()?.entry(source_stamp.mount_id)?.options;
-        let required_options = READ_ONLY | source_options;
+        if !read_only
+            && (source_options.contains(MountFlags::RDONLY) || effective_read_only(source)?)
+        {
+            return Err(io::Error::from(rustix::io::Errno::ROFS).into());
+        }
+        let mut required_options = PROTECTED | source_options;
+        required_options.set(MountFlags::RDONLY, read_only);
         let tree = open_tree(
             source,
             "",
@@ -127,6 +184,9 @@ impl MountStageRoot {
         let attached = Stamp::read(&tree)?;
         if attached.identity != expected || attached.mount_id == source_stamp.mount_id {
             return Err(invalid().into());
+        }
+        if !read_only && effective_read_only(&tree)? {
+            return Err(io::Error::from(rustix::io::Errno::ROFS).into());
         }
 
         let mut random = [0; 16];
@@ -147,6 +207,7 @@ impl MountStageRoot {
                 Err(cleanup) => Err(MountStageError::Unverified {
                     preparation,
                     cleanup,
+                    witness: MountRollback(RollbackSlot::Identified(Box::new(slot))),
                 }),
             },
         }
@@ -199,7 +260,7 @@ struct Slot {
     _placeholder_fd: OwnedFd,
     attached: Option<Stamp>,
     removal_id: Option<u64>,
-    removed: bool,
+    unlinked: bool,
 }
 
 impl Slot {
@@ -216,10 +277,16 @@ impl Slot {
             Ok((fd, stamp))
         };
         // An unidentified placeholder is retained for reconciliation.
-        let (fd, placeholder) = identify().map_err(|preparation| MountStageError::Unverified {
-            preparation,
-            cleanup: invalid(),
-        })?;
+        let (fd, placeholder) = match identify() {
+            Ok(identified) => identified,
+            Err(preparation) => {
+                return Err(MountStageError::Unverified {
+                    preparation,
+                    cleanup: invalid(),
+                    witness: MountRollback(RollbackSlot::Unidentified { root, name }),
+                });
+            }
+        };
         Ok(Self {
             path: root.path.join(&name),
             root,
@@ -228,7 +295,7 @@ impl Slot {
             _placeholder_fd: fd,
             attached: None,
             removal_id: None,
-            removed: false,
+            unlinked: false,
         })
     }
 
@@ -245,12 +312,25 @@ impl Slot {
             MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
         )?;
         self.attached = Some(expected);
-        self.verify_attachment(expected)?;
+        let current = self.verify_attachment(expected)?;
+        let inherited = current.entry(expected.mount_id)?.options;
+        let read_only = options.contains(MountFlags::RDONLY);
+        if !read_only && inherited.contains(MountFlags::RDONLY) {
+            return Err(rustix::io::Errno::ROFS.into());
+        }
+        // A source remount may have added restrictions before the clone.
+        let options = options | inherited;
         mount_change(&self.path, MountPropagationFlags::PRIVATE)?;
         mount_remount(&self.path, MountFlags::BIND | options, "")?;
         let table = self.verify_attachment(expected)?;
         let entry = table.entry(expected.mount_id)?;
-        if !entry.private || !entry.options.contains(options) {
+        let staged = open_directory(&self.root.fd, Path::new(&self.name))?;
+        if !entry.private
+            || !entry.options.contains(options)
+            || entry.options.contains(MountFlags::RDONLY) != read_only
+            || Stamp::read(&staged)? != expected
+            || effective_read_only(&staged)? != read_only
+        {
             return Err(invalid());
         }
         Ok(())
@@ -281,10 +361,10 @@ impl Slot {
     }
 
     fn retire(&mut self) -> io::Result<()> {
-        if self.removed {
-            return Ok(());
-        }
         self.root.verify()?;
+        if self.unlinked {
+            return verify_absent(&self.root, &self.name);
+        }
         if let Some(attached) = self.attached {
             self.verify_attachment(attached)?;
             unmount(&self.path, UnmountFlags::NOFOLLOW)?;
@@ -300,15 +380,21 @@ impl Slot {
             return Err(invalid());
         }
         unlinkat(&self.root.fd, self.name.as_str(), AtFlags::REMOVEDIR)?;
-        match open_directory(&self.root.fd, Path::new(&self.name)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.removed = true;
-                Ok(())
-            }
-            Ok(_) => Err(invalid()),
-            Err(error) => Err(error),
-        }
+        self.unlinked = true;
+        verify_absent(&self.root, &self.name)
     }
+}
+
+fn verify_absent(root: &Root, name: &str) -> io::Result<()> {
+    match open_directory(&root.fd, Path::new(name)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(invalid()),
+        Err(error) => Err(error),
+    }
+}
+
+fn effective_read_only(fd: impl AsFd) -> io::Result<bool> {
+    Ok(fstatvfs(fd)?.f_flag.contains(StatVfsMountFlags::RDONLY))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -471,7 +557,7 @@ mod tests {
         assert!(table.has_children(20));
         let child = table.entry(21).unwrap();
         assert!(!child.private);
-        assert!(child.options.contains(READ_ONLY));
+        assert!(child.options.contains(PROTECTED | MountFlags::RDONLY));
         assert!(!table.has_children(21));
         assert!(MountTable::parse(b"20 10 0:1 / /stage rw").is_err());
     }

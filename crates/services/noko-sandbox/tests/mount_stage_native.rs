@@ -3,7 +3,7 @@
 use std::{env, fs, io, os::unix::fs::MetadataExt, path::Path};
 
 use noko_fsafe::Identity;
-use noko_sandbox::mount_stage::MountStageRoot;
+use noko_sandbox::mount_stage::{MountStageError, MountStageRoot};
 use rustix::{
     fs::{CWD, Mode, OFlags, ResolveFlags, openat2},
     mount::{MountFlags, UnmountFlags, mount, unmount},
@@ -11,7 +11,7 @@ use rustix::{
 
 #[test]
 #[ignore = "requires an isolated Linux mount namespace and a protected test staging mount"]
-fn native_read_only_stage_uses_the_admitted_tree() -> Result<(), Box<dyn std::error::Error>> {
+fn native_stage_uses_the_admitted_tree() -> Result<(), Box<dyn std::error::Error>> {
     let stage_dir = env::var_os("NOKO_TEST_OCI_STAGE_ROOT").ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -25,13 +25,7 @@ fn native_read_only_stage_uses_the_admitted_tree() -> Result<(), Box<dyn std::er
     let mut mounted_nested = nested.clone();
     fs::create_dir_all(&nested)?;
     fs::write(source.join("marker"), b"admitted")?;
-    let source_fd = fs::File::from(openat2(
-        CWD,
-        &source,
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::NO_SYMLINKS,
-    )?);
+    let source_fd = open_source(&source)?;
     let source_info = source_fd.metadata()?;
     let identity = Identity {
         dev: source_info.dev(),
@@ -54,8 +48,36 @@ fn native_read_only_stage_uses_the_admitted_tree() -> Result<(), Box<dyn std::er
         let marker = fs::read(path.join("marker"));
         let nested_marker = fs::metadata(path.join("nested/nested-marker"));
         let write = fs::write(path.join("write"), b"denied");
+        let writable_from_read_only = (|| {
+            let fd = open_source(&path)?;
+            match root.stage_writable(fd, identity) {
+                Ok(mut unexpected) => {
+                    unexpected.retire()?;
+                    Ok(None)
+                }
+                Err(error) => Ok::<_, io::Error>(Some(error)),
+            }
+        })();
         stage.retire()?;
         assert!(stage.path().is_none());
+        assert!(matches!(
+            writable_from_read_only?,
+            Some(MountStageError::Preparation(error))
+                if error.raw_os_error() == Some(rustix::io::Errno::ROFS.raw_os_error())
+        ));
+
+        let mut writable = root.stage_writable(&source_fd, identity)?;
+        let writable_path = writable
+            .path()
+            .expect("verified writable stage exposes its path")
+            .to_owned();
+        let staged_write = fs::write(writable_path.join("write"), b"admitted write");
+        writable.retire()?;
+        assert!(writable.path().is_none());
+        staged_write?;
+        assert_eq!(fs::read(moved.join("write"))?, b"admitted write");
+        assert!(!source.join("write").exists());
+        assert!(!writable_path.exists());
         Ok((path, marker, nested_marker, write))
     })();
     unmount(&mounted_nested, UnmountFlags::NOFOLLOW)?;
@@ -68,4 +90,14 @@ fn native_read_only_stage_uses_the_admitted_tree() -> Result<(), Box<dyn std::er
     );
     assert!(!path.exists());
     Ok(())
+}
+
+fn open_source(path: &Path) -> io::Result<fs::File> {
+    Ok(fs::File::from(openat2(
+        CWD,
+        path,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?))
 }
