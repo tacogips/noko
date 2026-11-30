@@ -1,9 +1,14 @@
 //! Pinned Graph GET transport.
 use bytes::Bytes;
-use http::{Request, StatusCode, header::AUTHORIZATION};
+use http::{
+    Request, StatusCode,
+    header::{AUTHORIZATION, HeaderValue},
+};
 use noko_httpx::{ClientOptions, HttpDoer, HttpxClient, HttpxError, RedirectPolicy};
 use noko_plugin_meta_core::{ApiVersion, GraphPath, GraphQuery, MAX_RESPONSE_BYTES, validate_json};
 use tokio_util::sync::CancellationToken;
+
+const GRAPH_ORIGIN: &str = "https://graph.facebook.com";
 
 /// Read one Graph object using a pinned HTTPS origin and bounded body.
 pub async fn get(
@@ -32,25 +37,43 @@ pub async fn get_with_query(
     token: &str,
     cancel: &CancellationToken,
 ) -> Result<(StatusCode, Vec<u8>), &'static str> {
+    get_graph(version, path, query, token, cancel, super::MAX_ATTEMPTS).await
+}
+
+/// Read one object on the pinned Graph origin without retrying the request.
+pub async fn get_once_with_query(
+    version: &ApiVersion,
+    path: &GraphPath,
+    query: &GraphQuery,
+    token: &str,
+    cancel: &CancellationToken,
+) -> Result<(StatusCode, Vec<u8>), &'static str> {
+    get_graph(version, path, query, token, cancel, 1).await
+}
+
+async fn get_graph(
+    version: &ApiVersion,
+    path: &GraphPath,
+    query: &GraphQuery,
+    token: &str,
+    cancel: &CancellationToken,
+    max_attempts: usize,
+) -> Result<(StatusCode, Vec<u8>), &'static str> {
     if token.is_empty() {
         return Err("missing credential");
     }
-    let client = HttpxClient::new(ClientOptions {
-        redirect: RedirectPolicy::RefuseRedirects,
-        timeout: Some(std::time::Duration::from_secs(30)),
-        ..ClientOptions::default()
-    });
-    let mut uri = format!(
-        "https://graph.facebook.com/{}/{}",
-        version.as_str(),
-        path.as_str()
-    );
+    let uri = graph_uri(GRAPH_ORIGIN, version, path, query);
+    get_from(&graph_client(), &uri, token, cancel, max_attempts).await
+}
+
+fn graph_uri(origin: &str, version: &ApiVersion, path: &GraphPath, query: &GraphQuery) -> String {
+    let mut uri = format!("{origin}/{}/{}", version.as_str(), path.as_str());
     let encoded = query.encode();
     if !encoded.is_empty() {
         uri.push('?');
         uri.push_str(&encoded);
     }
-    get_from(&client, &uri, token, cancel).await
+    uri
 }
 
 /// Follow a validated cursor on the fixed Graph host using the normal GET policy.
@@ -65,12 +88,22 @@ pub async fn get_next(
     }
     let url = super::cursor_from_next(next, "graph.facebook.com", version.as_str())?;
     GraphQuery::parse(url.query().unwrap_or(""))?;
-    let client = HttpxClient::new(ClientOptions {
+    get_from(
+        &graph_client(),
+        url.as_str(),
+        token,
+        cancel,
+        super::MAX_ATTEMPTS,
+    )
+    .await
+}
+
+fn graph_client() -> HttpxClient {
+    HttpxClient::new(ClientOptions {
         redirect: RedirectPolicy::RefuseRedirects,
         timeout: Some(std::time::Duration::from_secs(30)),
         ..ClientOptions::default()
-    });
-    get_from(&client, url.as_str(), token, cancel).await
+    })
 }
 
 async fn get_from(
@@ -78,15 +111,19 @@ async fn get_from(
     uri: &str,
     token: &str,
     cancel: &CancellationToken,
+    max_attempts: usize,
 ) -> Result<(StatusCode, Vec<u8>), &'static str> {
-    for attempt in 0..super::MAX_ATTEMPTS {
+    let mut authorization =
+        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| "invalid request")?;
+    authorization.set_sensitive(true);
+    for attempt in 0..max_attempts {
         let request = Request::get(uri)
-            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(AUTHORIZATION, authorization.clone())
             .body(Bytes::new())
             .map_err(|_| "invalid request")?;
         let response = match client.execute(request, cancel).await {
             Ok(response) => response,
-            Err(error) if attempt + 1 < super::MAX_ATTEMPTS && retryable_error(&error) => {
+            Err(error) if attempt + 1 < max_attempts && retryable_error(&error) => {
                 backoff(cancel, attempt).await?;
                 continue;
             }
@@ -97,7 +134,7 @@ async fn get_from(
             () = cancel.cancelled() => return Err("cancelled"),
             body = noko_httpx::read_body(response, MAX_RESPONSE_BYTES as u64) => body.map_err(|_| "invalid response")?,
         };
-        if super::retryable_status(status.as_u16()) && attempt + 1 < super::MAX_ATTEMPTS {
+        if super::retryable_status(status.as_u16()) && attempt + 1 < max_attempts {
             backoff(cancel, attempt).await?;
             continue;
         }
@@ -152,12 +189,60 @@ fn retryable_error(error: &HttpxError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path, query_param},
+    };
+
+    async fn readiness_response(status: u16, body: &'static str) -> (StatusCode, Vec<u8>) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v25.0/me/adaccounts"))
+            .and(query_param("fields", "id"))
+            .and(query_param("limit", "1"))
+            .and(header("authorization", "Bearer fixture-token"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let uri = graph_uri(
+            &server.uri(),
+            &ApiVersion::parse("v25.0").unwrap(),
+            &GraphPath::parse("me/adaccounts").unwrap(),
+            &GraphQuery::parse("fields=id&limit=1").unwrap(),
+        );
+        let response = get_from(
+            &graph_client(),
+            &uri,
+            "fixture-token",
+            &CancellationToken::new(),
+            1,
+        )
+        .await
+        .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.query(), Some("fields=id&limit=1"));
+        assert!(requests[0].body.is_empty());
+        response
+    }
+
+    #[tokio::test]
+    async fn readiness_get_sends_only_the_bounded_account_query() {
+        let (status, bytes) = readiness_response(200, r#"{"data":[{"id":"act_123"}]}"#).await;
+        let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["data"][0]["id"], "act_123");
+    }
+
+    #[tokio::test]
+    async fn readiness_get_stops_after_the_first_retryable_response() {
+        let (status, _) = readiness_response(503, r#"{"error":{"code":2}}"#).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     #[tokio::test]
     async fn server_error_is_retried_at_most_three_times() {
-        use wiremock::{
-            Mock, MockServer, ResponseTemplate,
-            matchers::{method, path},
-        };
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/object"))
@@ -174,6 +259,7 @@ mod tests {
             &format!("{}/object", server.uri()),
             "token",
             &CancellationToken::new(),
+            crate::MAX_ATTEMPTS,
         )
         .await
         .expect("response");

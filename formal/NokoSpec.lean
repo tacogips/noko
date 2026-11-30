@@ -1,4 +1,5 @@
 import NokoSpec.Common.AssocMap
+import NokoSpec.Common.ExternalApiTestPolicy
 import NokoSpec.Common.ListLemmas
 import NokoSpec.Common.Rel
 import NokoSpec.Common.WriteRetry

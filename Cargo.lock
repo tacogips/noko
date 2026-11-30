@@ -9639,6 +9639,7 @@ dependencies = [
  "base64",
  "bytes",
  "chrono",
+ "chrono-tz",
  "form_urlencoded",
  "http",
  "http-body-util",
@@ -10606,7 +10607,9 @@ dependencies = [
 name = "noko-x-reader"
 version = "0.1.0"
 dependencies = [
- "anyhow",
+ "bytes",
+ "http",
+ "hyper",
  "noko-buildinfo",
  "noko-cliargs",
  "noko-clock",

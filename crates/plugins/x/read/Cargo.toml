@@ -26,6 +26,7 @@ noko-oauth = { path = "../../../sdk/noko-oauth" }
 base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
+chrono-tz = { workspace = true }
 form_urlencoded = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
@@ -39,7 +40,7 @@ rustix = { workspace = true, features = ["fs", "process"] }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true, features = ["raw_value"] }
+serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

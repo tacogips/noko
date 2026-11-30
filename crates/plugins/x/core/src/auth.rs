@@ -19,6 +19,26 @@ pub fn percent_encode(input: &str) -> String {
     out
 }
 
+/// Encode decoded request parameters as an RFC 5849 query string.
+///
+/// The result has no leading `?`. Pair order and repeated names are preserved.
+/// Supply the same decoded names and values to the OAuth signer. In particular,
+/// a literal plus or percent in an opaque continuation token must be encoded
+/// here so the provider decodes the exact value the signer saw.
+#[must_use]
+pub fn encode_request_query(parameters: &[(&str, &str)]) -> String {
+    let mut query = String::new();
+    for (name, value) in parameters {
+        if !query.is_empty() {
+            query.push('&');
+        }
+        query.push_str(&percent_encode(name));
+        query.push('=');
+        query.push_str(&percent_encode(value));
+    }
+    query
+}
+
 /// Sign a request using its normalized base URI and all decoded request parameters.
 ///
 /// Parameters must include OAuth fields, query fields and eligible form fields,
@@ -60,7 +80,7 @@ pub fn oauth1_signature(
 
 #[cfg(test)]
 mod tests {
-    use super::{oauth1_signature, percent_encode};
+    use super::{encode_request_query, oauth1_signature, percent_encode};
 
     #[test]
     fn rfc_5849_signature_example() {
@@ -86,6 +106,36 @@ mod tests {
                 "dh893hdasih9"
             ),
             "r6/TJjbCOr97/+UU0NsvSne7s5g="
+        );
+    }
+
+    #[test]
+    fn request_query_preserves_the_signed_continuation_and_duplicate_values() {
+        let parameters = [
+            ("query", "from:alice hello"),
+            ("next_token", "opaque+/%2F==☃"),
+            ("tag", ""),
+            ("tag", "a&b"),
+            ("field?", "x=y"),
+        ];
+        let wire = encode_request_query(&parameters);
+        assert_eq!(
+            wire,
+            "query=from%3Aalice%20hello&next_token=opaque%2B%2F%252F%3D%3D%E2%98%83&tag=&tag=a%26b&field%3F=x%3Dy"
+        );
+        assert!(encode_request_query(&[]).is_empty());
+
+        let decoded: Vec<_> = form_urlencoded::parse(wire.as_bytes()).collect();
+        let received: Vec<_> = decoded
+            .iter()
+            .map(|(name, value)| (name.as_ref(), value.as_ref()))
+            .collect();
+        assert_eq!(received, parameters);
+
+        let base = "https://example.test/2/tweets/search/recent";
+        assert_eq!(
+            oauth1_signature("GET", base, &received, "", ""),
+            oauth1_signature("GET", base, &parameters, "", "")
         );
     }
 

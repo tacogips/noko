@@ -5,24 +5,28 @@ use noko_plugin_resend_cli::{Operation, run};
 use std::collections::BTreeMap;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
+    matchers::{header, method, path},
 };
 
 #[tokio::test]
 async fn executes_operation_and_scrubs_input_key() {
+    const FAKE_KEY: &str = "re_offline_fixture_key";
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/domains/example"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_raw(r#"{"name":"custom_secret"}"#, "application/json"),
-        )
+        .and(path("/domains/fixture-domain-id"))
+        .and(header("authorization", "Bearer re_offline_fixture_key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": "domain",
+            "id": "fixture-domain-id",
+            "name": "sending-fixture.invalid",
+            "synthetic_echo": FAKE_KEY,
+        })))
         .expect(1)
         .mount(&server)
         .await;
     let env = BTreeMap::from([
         ("RESEND_BASE_URL".into(), server.uri()),
-        ("RESEND_API_KEY".into(), "custom_secret".into()),
+        ("RESEND_API_KEY".into(), FAKE_KEY.into()),
     ]);
     let ops = [Operation {
         name: "domains get",
@@ -34,13 +38,14 @@ async fn executes_operation_and_scrubs_input_key() {
             "domains".into(),
             "get".into(),
             "--id".into(),
-            "example".into(),
+            "fixture-domain-id".into(),
         ],
         &env,
         &ops,
     )
     .await;
     assert_eq!(result.code, 0);
-    assert!(!result.stdout.contains("custom_secret"));
-    assert!(!result.stderr.contains("custom_secret"));
+    assert!(result.stdout.contains("sending-fixture.invalid"));
+    assert!(!result.stdout.contains(FAKE_KEY));
+    assert!(!result.stderr.contains(FAKE_KEY));
 }

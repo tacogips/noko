@@ -98,15 +98,15 @@ mod tests {
     async fn commands_list_tier_and_doctor_is_secret_free() {
         let env = std::collections::BTreeMap::from([(
             "RESEND_API_KEY".to_owned(),
-            "re_private_sentinel".to_owned(),
+            "re_offline_fixture_writer_key".to_owned(),
         )]);
         let result = run(&["commands".into()], &env).await;
         assert_eq!(result.code, 0);
         assert_eq!(result.stdout.lines().count(), 98);
         let result = run(&["doctor".into()], &env).await;
         assert_eq!(result.code, 0);
-        assert!(!result.stdout.contains("re_private_sentinel"));
-        assert!(!result.stderr.contains("re_private_sentinel"));
+        assert!(!result.stdout.contains("re_offline_fixture_writer_key"));
+        assert!(!result.stderr.contains("re_offline_fixture_writer_key"));
     }
 
     #[tokio::test]
@@ -131,7 +131,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/api-keys"))
             .respond_with(ResponseTemplate::new(200).set_body_raw(
-                r#"{ "token":"re_issued_token", "echo":"input_secret" }"#,
+                r#"{ "token":"re_offline_fixture_issued_token", "echo":"re_offline_fixture_input" }"#,
                 "application/json",
             ))
             .mount(&server)
@@ -139,23 +139,23 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/webhooks"))
             .respond_with(ResponseTemplate::new(200).set_body_raw(
-                r#"{ "signing_secret":"whsec_issued_secret", "echo":"input_secret" }"#,
+                r#"{ "signing_secret":"whsec_offline_fixture_issued_key", "echo":"re_offline_fixture_input" }"#,
                 "application/json",
             ))
             .mount(&server)
             .await;
         let env = std::collections::BTreeMap::from([
             ("RESEND_BASE_URL".into(), server.uri()),
-            ("RESEND_API_KEY".into(), "input_secret".into()),
+            ("RESEND_API_KEY".into(), "re_offline_fixture_input".into()),
         ]);
         for (resource, issued) in [
-            ("api-keys", "re_issued_token"),
-            ("webhooks", "whsec_issued_secret"),
+            ("api-keys", "re_offline_fixture_issued_token"),
+            ("webhooks", "whsec_offline_fixture_issued_key"),
         ] {
             let out = run(&[resource.into(), "create".into()], &env).await;
             assert_eq!(out.code, 0);
             assert!(out.stdout.contains(issued));
-            assert!(!out.stdout.contains("input_secret"));
+            assert!(!out.stdout.contains("re_offline_fixture_input"));
             assert!(!out.stderr.contains(issued));
             let out = run(
                 &[resource.into(), "create".into(), "--redact-issued".into()],
@@ -164,7 +164,7 @@ mod tests {
             .await;
             assert_eq!(out.code, 0);
             assert!(!out.stdout.contains(issued));
-            assert!(!out.stdout.contains("input_secret"));
+            assert!(!out.stdout.contains("re_offline_fixture_input"));
         }
     }
 
@@ -186,10 +186,14 @@ mod tests {
             .mount(&server)
             .await;
         let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), b"email\na@example.com\n").unwrap();
+        std::fs::write(
+            file.path(),
+            b"email\noffline-import@resend-fixture.invalid\n",
+        )
+        .unwrap();
         let env = std::collections::BTreeMap::from([
             ("RESEND_BASE_URL".into(), server.uri()),
-            ("RESEND_API_KEY".into(), "input_secret".into()),
+            ("RESEND_API_KEY".into(), "re_offline_fixture_input".into()),
         ]);
         let args = [
             "contacts",

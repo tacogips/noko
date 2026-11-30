@@ -8,6 +8,7 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use url::Url;
+use zeroize::Zeroizing;
 
 /// A read operation. POST variants are Google read-only search endpoints.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -320,14 +321,36 @@ pub async fn execute_read(
     if max_bytes == 0 {
         return Err(ReadError::InvalidRequest);
     }
+    let request = authenticated_request(operation, ids, query, body, bearer)?;
+    execute_request(request, max_bytes, cancel).await
+}
+
+fn authenticated_request(
+    operation: ReadOperation,
+    ids: &[&str],
+    query: &[(&str, &str)],
+    body: Option<&Value>,
+    bearer: &str,
+) -> Result<Request<Bytes>, ReadError> {
     let (method, url, body) = operation.request(ids, query, body)?;
-    let request = Request::builder()
+    let bearer = Zeroizing::new(format!("Bearer {bearer}"));
+    let mut authorization =
+        header::HeaderValue::from_str(&bearer).map_err(|_| ReadError::InvalidRequest)?;
+    authorization.set_sensitive(true);
+    Request::builder()
         .method(method)
         .uri(url.as_str())
-        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+        .header(header::AUTHORIZATION, authorization)
         .header(header::CONTENT_TYPE, "application/json")
         .body(body)
-        .map_err(|_| ReadError::InvalidRequest)?;
+        .map_err(|_| ReadError::InvalidRequest)
+}
+
+async fn execute_request(
+    request: Request<Bytes>,
+    max_bytes: u64,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, ReadError> {
     let client = noko_plugin_gdocs_core::transport(Default::default());
     let response = client
         .execute(request, cancel)
@@ -340,6 +363,9 @@ pub async fn execute_read(
         .await
         .map_err(|_| ReadError::ResponseBody)
 }
+
+#[cfg(test)]
+mod transport_tests;
 
 #[cfg(test)]
 mod tests {

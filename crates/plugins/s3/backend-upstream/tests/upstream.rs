@@ -2,7 +2,7 @@
 use noko_plugin_s3_backend_upstream::UpstreamBackend;
 use noko_plugin_s3_config::UpstreamBackendConfig;
 use noko_plugin_s3_core::{
-    Backend, BucketName, ListRequest, ObjectKey, PutObjectRequest, SecretBytes,
+    Backend, BackendError, BucketName, ListRequest, ObjectKey, PutObjectRequest, SecretBytes,
     UpstreamCredentials, WriteConditions,
 };
 use wiremock::{
@@ -173,4 +173,56 @@ async fn ranged_get_preserves_total_size() {
         .unwrap();
     assert_eq!(object.metadata.size, 4);
     assert_eq!(object.body, b"at");
+}
+
+#[tokio::test]
+async fn signed_head_checks_metadata_and_fails_once_per_request() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let client = backend(&server, &root, 1024);
+    let bucket = BucketName::parse("fixture-bucket").unwrap();
+    let key = ObjectKey::parse("fixture/head-marker.txt").unwrap();
+
+    let success = ResponseTemplate::new(200)
+        .insert_header("etag", "\"fixture-etag\"")
+        .set_body_bytes(b"synthetic head fixture");
+    let denied = ResponseTemplate::new(403);
+    let redirect = ResponseTemplate::new(307)
+        .insert_header("location", format!("{}/unexpected-follow", server.uri()));
+    for (response, expected_error) in [
+        (success, None),
+        (denied, Some(BackendError::AccessDenied)),
+        (redirect, Some(BackendError::Unavailable)),
+    ] {
+        server.reset().await;
+        Mock::given(method("HEAD"))
+            .and(path("/fixture-bucket/fixture/head-marker.txt"))
+            .and(header_exists("authorization"))
+            .and(header_exists("x-amz-date"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.head_object(&bucket, &key).await;
+        if let Some(error) = expected_error {
+            assert_eq!(result.unwrap_err(), error);
+        } else {
+            let metadata = result.expect("read fixture metadata");
+            assert_eq!(metadata.key, key);
+            assert_eq!(metadata.size, 22);
+            assert_eq!(metadata.etag.unwrap().as_str(), "\"fixture-etag\"");
+        }
+        let requests = server.received_requests().await.expect("request log");
+        let [request] = requests.as_slice() else {
+            panic!("expected exactly one HEAD request");
+        };
+        let auth = request.headers["authorization"].to_str().unwrap();
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=test-key/"));
+        assert!(auth.contains("/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="));
+        assert!(!auth.contains("test-secret"));
+        assert!(request.body.is_empty());
+        assert!(request.url.query().is_none());
+    }
 }

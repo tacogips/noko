@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+mod service_state;
+
+pub use service_state::{ServiceState, ServiceStateError, get_service_state};
+
 /// Provider failure category for API Keys operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiKeysFailure {
@@ -186,6 +190,10 @@ pub fn build_request(
         }
         _ => return Err(RequestError::InvalidInput),
     };
+    let bearer = zeroize::Zeroizing::new(format!("Bearer {token}"));
+    let mut authorization =
+        http::HeaderValue::from_str(&bearer).map_err(|_| RequestError::Build)?;
+    authorization.set_sensitive(true);
     let mut builder = http::Request::builder()
         .method(if body.is_some() {
             http::Method::POST
@@ -193,7 +201,7 @@ pub fn build_request(
             http::Method::GET
         })
         .uri(url)
-        .header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+        .header(http::header::AUTHORIZATION, authorization);
     let payload = if let Some(body) = body {
         builder = builder.header(http::header::CONTENT_TYPE, "application/json");
         serde_json::to_vec(&body).map_err(|_| RequestError::Build)?

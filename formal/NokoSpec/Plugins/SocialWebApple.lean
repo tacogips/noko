@@ -3,3 +3,7 @@ import NokoSpec.Plugins.SocialWebApple.S3AnydocPolicy
 import NokoSpec.Plugins.SocialWebApple.SocialTierPolicy
 import NokoSpec.Plugins.SocialWebApple.WebhookySecurity
 import NokoSpec.Plugins.SocialWebApple.WebPublicIpGuard
+import NokoSpec.Plugins.SocialWebApple.XAuthorCollection
+import NokoSpec.Plugins.SocialWebApple.XDigest
+import NokoSpec.Plugins.SocialWebApple.XFollowingTimeline
+import NokoSpec.Plugins.SocialWebApple.XLookupCollection

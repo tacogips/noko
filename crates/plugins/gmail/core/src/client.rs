@@ -32,7 +32,10 @@ pub enum GmailHttpError {
 
 fn pinned_url(input: &str) -> bool {
     // The URL parser normalizes empty user information, so reject it before parsing.
-    let Some(authority) = input.strip_prefix("https://").and_then(|s| s.split(['/', '?', '#']).next()) else {
+    let Some(authority) = input
+        .strip_prefix("https://")
+        .and_then(|s| s.split(['/', '?', '#']).next())
+    else {
         return false;
     };
     if authority.contains('@') || authority.contains('\\') {
@@ -49,21 +52,27 @@ fn pinned_url(input: &str) -> bool {
         && url.fragment().is_none()
 }
 
-fn request(method: Method, url: &str, headers: HeaderMap, body: Bytes) -> Result<Request<Bytes>, GmailHttpError> {
-    if !pinned_url(url) || headers.contains_key(HOST) {
-        return Err(GmailHttpError::InvalidRequest);
-    }
-    let mut request = Request::builder().method(method).uri(url).body(body)
+fn request(
+    method: Method,
+    url: &str,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Request<Bytes>, GmailHttpError> {
+    require_pinned(url, &headers)?;
+    let mut request = Request::builder()
+        .method(method)
+        .uri(url)
+        .body(body)
         .map_err(|_| GmailHttpError::InvalidRequest)?;
     *request.headers_mut() = headers;
     Ok(request)
 }
 
-async fn collect(response: http::Response<hyper::body::Incoming>, limit: u64) -> Result<GmailResponse, HttpxError> {
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body = read_body(response, limit).await?;
-    Ok(GmailResponse { status, headers, body })
+fn require_pinned(url: &str, headers: &HeaderMap) -> Result<(), GmailHttpError> {
+    if !pinned_url(url) || headers.contains_key(HOST) {
+        return Err(GmailHttpError::InvalidRequest);
+    }
+    Ok(())
 }
 
 /// Uses ephemeral HTTP/1 connections and never follows redirects.
@@ -79,8 +88,23 @@ impl GmailHttpClient {
     }
 
     /// Read one Gmail response with a strict maximum response body size.
-    pub async fn bounded_get(&self, url: &str, headers: HeaderMap, limit: u64, cancel: &CancellationToken) -> Result<GmailResponse, GmailHttpError> {
+    pub async fn bounded_get(
+        &self,
+        url: &str,
+        headers: HeaderMap,
+        limit: u64,
+        cancel: &CancellationToken,
+    ) -> Result<GmailResponse, GmailHttpError> {
         let request = request(Method::GET, url, headers, Bytes::new())?;
+        self.dispatch_get(request, limit, cancel).await
+    }
+
+    async fn dispatch_get(
+        &self,
+        request: Request<Bytes>,
+        limit: u64,
+        cancel: &CancellationToken,
+    ) -> Result<GmailResponse, GmailHttpError> {
         if cancel.is_cancelled() {
             return Err(GmailHttpError::Cancelled);
         }
@@ -90,8 +114,20 @@ impl GmailHttpClient {
             ..Default::default()
         });
         let operation = async {
-            let response = client.execute(request, cancel).await.map_err(GmailHttpError::Http)?;
-            collect(response, limit).await.map_err(GmailHttpError::Http)
+            let response = client
+                .execute(request, cancel)
+                .await
+                .map_err(GmailHttpError::Http)?;
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = read_body(response, limit)
+                .await
+                .map_err(GmailHttpError::Http)?;
+            Ok(GmailResponse {
+                status,
+                headers,
+                body,
+            })
         };
         tokio::select! {
             _ = cancel.cancelled() => Err(GmailHttpError::Cancelled),
@@ -101,11 +137,21 @@ impl GmailHttpClient {
 
     /// Submit one mutation detached from caller cancellation after admission.
     /// An indeterminate error is never classified as safe to retry without positive evidence.
-    pub async fn mutation_once(&self, method: Method, url: &str, headers: HeaderMap, body: Bytes, limit: u64, cancel: &CancellationToken, attempt: usize, max_retries: usize) -> Result<GmailResponse, GmailHttpError> {
-        if !matches!(method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE) {
+    pub async fn mutation_once(
+        &self,
+        request: Request<Bytes>,
+        limit: u64,
+        cancel: &CancellationToken,
+        attempt: usize,
+        max_retries: usize,
+    ) -> Result<GmailResponse, GmailHttpError> {
+        if !matches!(
+            request.method(),
+            &Method::POST | &Method::PUT | &Method::PATCH | &Method::DELETE
+        ) {
             return Err(GmailHttpError::InvalidRequest);
         }
-        let request = request(method, url, headers, body)?;
+        require_pinned(&request.uri().to_string(), request.headers())?;
         if cancel.is_cancelled() {
             return Err(GmailHttpError::Cancelled);
         }
@@ -118,20 +164,48 @@ impl GmailHttpClient {
             });
             let detached_cancel = CancellationToken::new();
             let operation = async {
-                let response = client.execute(request, &detached_cancel).await
-                    .map_err(|error| GmailHttpError::Mutation(classify_mutation_error(&error, attempt, max_retries)))?;
+                let response =
+                    client
+                        .execute(request, &detached_cancel)
+                        .await
+                        .map_err(|error| {
+                            GmailHttpError::Mutation(classify_mutation_error(
+                                &error,
+                                attempt,
+                                max_retries,
+                            ))
+                        })?;
                 if response.status().is_redirection() {
-                    return Err(GmailHttpError::Mutation(MutationTransportResult::ProviderApiError));
+                    return Err(GmailHttpError::Mutation(
+                        MutationTransportResult::ProviderApiError,
+                    ));
                 }
-                collect(response, limit).await
-                    .map_err(|_| GmailHttpError::Mutation(MutationTransportResult::OutcomeUnknown))
+                let status = response.status();
+                let headers = response.headers().clone();
+                let body = read_body(response, limit).await.map_err(|_| {
+                    GmailHttpError::Mutation(MutationTransportResult::OutcomeUnknown)
+                })?;
+                Ok(GmailResponse {
+                    status,
+                    headers,
+                    body,
+                })
             };
-            tokio::time::timeout(deadline, operation).await
-                .unwrap_or(Err(GmailHttpError::Mutation(MutationTransportResult::OutcomeUnknown)))
+            tokio::time::timeout(deadline, operation)
+                .await
+                .unwrap_or(Err(GmailHttpError::Mutation(
+                    MutationTransportResult::OutcomeUnknown,
+                )))
         });
-        task.await.unwrap_or(Err(GmailHttpError::Mutation(MutationTransportResult::OutcomeUnknown)))
+        task.await.unwrap_or(Err(GmailHttpError::Mutation(
+            MutationTransportResult::OutcomeUnknown,
+        )))
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/api_contract.rs"]
+mod api_contract;
 
 #[cfg(test)]
 mod tests {
@@ -139,10 +213,20 @@ mod tests {
 
     #[test]
     fn pins_full_origin_and_rejects_userinfo() {
-        for url in ["https://gmail.googleapis.com/gmail/v1/users/me/profile", "https://gmail.googleapis.com:443/path?q=1"] {
+        for url in [
+            "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+            "https://gmail.googleapis.com:443/path?q=1",
+        ] {
             assert!(pinned_url(url), "{url}");
         }
-        for url in ["http://gmail.googleapis.com/path", "https://gmail.googleapis.com.evil/path", "https://gmail.googleapis.com:444/path", "https://@gmail.googleapis.com/path", "https://gmail.googleapis.com/path#fragment", "https://gmail.googleapis.com\\@evil/path"] {
+        for url in [
+            "http://gmail.googleapis.com/path",
+            "https://gmail.googleapis.com.evil/path",
+            "https://gmail.googleapis.com:444/path",
+            "https://@gmail.googleapis.com/path",
+            "https://gmail.googleapis.com/path#fragment",
+            "https://gmail.googleapis.com\\@evil/path",
+        ] {
             assert!(!pinned_url(url), "{url}");
         }
     }
@@ -152,9 +236,19 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
         let client = GmailHttpClient::new(Duration::from_secs(5));
-        let result = client.mutation_once(Method::POST, "https://gmail.googleapis.com/path", HeaderMap::new(), Bytes::new(), 10, &cancel, 0, 1).await;
+        let mutation = Request::post("https://gmail.googleapis.com/path")
+            .body(Bytes::new())
+            .unwrap();
+        let result = client.mutation_once(mutation, 10, &cancel, 0, 1).await;
         assert!(matches!(result, Err(GmailHttpError::Cancelled)));
-        let result = client.bounded_get("https://gmail.googleapis.com/path", HeaderMap::new(), 10, &cancel).await;
+        let result = client
+            .bounded_get(
+                "https://gmail.googleapis.com/path",
+                HeaderMap::new(),
+                10,
+                &cancel,
+            )
+            .await;
         assert!(matches!(result, Err(GmailHttpError::Cancelled)));
     }
 
@@ -162,11 +256,22 @@ mod tests {
     async fn mutation_rejects_read_method_and_host_override() {
         let client = GmailHttpClient::new(Duration::from_secs(5));
         let cancel = CancellationToken::new();
-        let result = client.mutation_once(Method::GET, "https://gmail.googleapis.com/path", HeaderMap::new(), Bytes::new(), 10, &cancel, 0, 1).await;
+        let read = Request::get("https://gmail.googleapis.com/path")
+            .body(Bytes::new())
+            .unwrap();
+        let result = client.mutation_once(read, 10, &cancel, 0, 1).await;
+        assert!(matches!(result, Err(GmailHttpError::InvalidRequest)));
+        let mutation = Request::post("https://gmail.googleapis.com/path")
+            .header(HOST, "evil.example")
+            .body(Bytes::new())
+            .unwrap();
+        let result = client.mutation_once(mutation, 10, &cancel, 0, 1).await;
         assert!(matches!(result, Err(GmailHttpError::InvalidRequest)));
         let mut headers = HeaderMap::new();
         headers.insert(HOST, "evil.example".parse().unwrap());
-        let result = client.bounded_get("https://gmail.googleapis.com/path", headers, 10, &cancel).await;
+        let result = client
+            .bounded_get("https://gmail.googleapis.com/path", headers, 10, &cancel)
+            .await;
         assert!(matches!(result, Err(GmailHttpError::InvalidRequest)));
     }
 }
