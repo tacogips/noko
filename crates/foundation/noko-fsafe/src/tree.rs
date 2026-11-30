@@ -182,6 +182,17 @@ impl Container {
             return Err(FsafeError::InvalidPath);
         }
         let parent = Root::open(temp_dir, false, None)?;
+        Self::create_under(parent, temp_dir, prefix)
+    }
+    /// Create a new container directly beneath a caller-pinned parent.
+    pub fn create_at(parent: Root, prefix: &str) -> Result<Self, FsafeError> {
+        if !valid_component(prefix.as_bytes()) {
+            return Err(FsafeError::InvalidPath);
+        }
+        let path = parent.stable_path()?;
+        Self::create_under(parent, &path, prefix)
+    }
+    fn create_under(parent: Root, temp_dir: &Path, prefix: &str) -> Result<Self, FsafeError> {
         let name = format!("{prefix}{}", uuid::Uuid::new_v4().simple());
         sys_unix::retry(|| fs::mkdirat(&parent.fd, name.as_str(), Mode::from_raw_mode(0o700)))
             .map_err(|e| sys_unix::error("mkdir", &name, e))?;

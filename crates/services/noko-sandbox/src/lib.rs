@@ -18,7 +18,7 @@ pub mod worker;
 mod workflow;
 
 pub use admission::{AdmissionError, AdmissionLease, AdmissionPool};
-pub use browser::{BrowserLaunch, BrowserLaunchError, spawn_browser_bridge};
+pub use browser::{BrowserLaunch, BrowserLaunchError, BrowserStage, spawn_browser_bridge};
 pub use bubblewrap::{BubblewrapError, run_bubblewrap};
 pub use container::{
     ContainerError, ContainerInventory, ContainerRuntime, ContainerSelection, ContainerTarget,

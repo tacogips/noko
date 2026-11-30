@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin, time::Duration};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, copy, sink},
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, sleep_until, timeout_at},
 };
 use tokio_util::task::AbortOnDropHandle;
 
@@ -64,7 +64,7 @@ struct Running {
     child: InteractiveChild,
     stage: StagedBridge,
     #[cfg(target_os = "linux")]
-    _witness: Option<noko_sandbox::browser_witness::BrowserNamespaceWitness>,
+    witness: Option<noko_sandbox::browser_witness::BrowserNamespaceWitness>,
 }
 
 impl BrowserBridge for ConfinedBrowserBridge {
@@ -134,7 +134,7 @@ impl BrowserBridge for ConfinedBrowserBridge {
                     BrowserLaunch {
                         executable: &self.python,
                         script: stage.script(),
-                        stage: stage.directory(),
+                        stage: &stage.pinned,
                         host: &host,
                         dependency_roots: &self.dependency_roots,
                         chromium_cache: &self.chromium_cache,
@@ -146,7 +146,7 @@ impl BrowserBridge for ConfinedBrowserBridge {
                     Ok(child) => (child, true),
                     Err(error) => {
                         if matches!(error, BrowserLaunchError::Unavailable) {
-                            stage.cleanup_on_drop = true;
+                            retire_stage(stage, Instant::now() + STOP_GRACE).await?;
                         }
                         return Err(BrowserError::Unavailable);
                     }
@@ -178,7 +178,7 @@ impl BrowserBridge for ConfinedBrowserBridge {
                 child,
                 stage,
                 #[cfg(target_os = "linux")]
-                _witness: witness,
+                witness,
             };
             let mut stdout = running.child.take_stdout().ok_or(BrowserError::Failed)?;
             let mut stderr = running.child.take_stderr().ok_or(BrowserError::Failed)?;
@@ -287,6 +287,7 @@ impl BrowserBridge for ConfinedBrowserBridge {
                     // The admitted bridge sends its terminal frame only after browser.close()
                     // and after Playwright's driver transport exits. Require natural zero exit,
                     // EOF without additional output, and a drained original process group.
+                    let exit_deadline = deadline.min(Instant::now() + EXIT_GRACE);
                     let complete = async {
                         let status = running.child.wait_for_exit().await;
                         if !status.is_ok_and(|status| status.success())
@@ -295,32 +296,71 @@ impl BrowserBridge for ConfinedBrowserBridge {
                         {
                             return Err(BrowserError::Failed);
                         }
+                        #[cfg(target_os = "linux")]
+                        if needs_witness {
+                            let witness = running.witness.as_ref().ok_or(BrowserError::Failed)?;
+                            wait_for_namespace_exit(witness).await?;
+                        }
                         Ok(text)
                     };
                     tokio::select! {
                         biased;
                         () = cancel.cancelled() => Err(BrowserError::Failed),
-                        () = sleep_until(deadline.min(Instant::now() + EXIT_GRACE)) => Err(BrowserError::Failed),
+                        () = sleep_until(exit_deadline) => Err(BrowserError::Failed),
                         result = complete => result,
                     }
                 }
                 Err(error) => Err(error),
             };
             if result.is_ok() {
-                running.stage.cleanup_on_drop = true;
+                retire_stage(running.stage, deadline.min(Instant::now() + STOP_GRACE)).await?;
             } else {
-                // Killing the original group is best effort. Without the trusted close
-                // handshake it cannot establish that detached Chromium descendants stopped.
-                let _ = timeout(
-                    STOP_GRACE,
-                    running.child.shutdown(Duration::from_millis(100)),
-                )
+                let stop_deadline = Instant::now() + STOP_GRACE;
+                let stopped = timeout_at(stop_deadline, async {
+                    running
+                        .child
+                        .shutdown(Duration::from_millis(100))
+                        .await
+                        .map_err(|_| BrowserError::Failed)?;
+                    #[cfg(target_os = "linux")]
+                    {
+                        let witness = running.witness.as_ref().ok_or(BrowserError::Failed)?;
+                        wait_for_namespace_exit(witness).await
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    Err::<(), _>(BrowserError::Failed)
+                })
                 .await;
+                // Group shutdown alone does not prove that detached Chromium
+                // descendants stopped. Keep the pinned stage on uncertainty.
+                if matches!(stopped, Ok(Ok(()))) {
+                    let _ = retire_stage(running.stage, stop_deadline).await;
+                }
             }
             result
         })
     }
 }
+// A timed-out or cancelled caller cannot discard directory authority. Once
+// submitted, the blocking job owns the pin until cleanup succeeds or fails.
+async fn retire_stage(stage: StagedBridge, deadline: Instant) -> Result<(), BrowserError> {
+    let retirement = tokio::task::spawn_blocking(move || stage.pinned.retire());
+    match timeout_at(deadline, retirement).await {
+        Ok(Ok(Ok(()))) => Ok(()),
+        _ => Err(BrowserError::Failed),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_namespace_exit(
+    witness: &noko_sandbox::browser_witness::BrowserNamespaceWitness,
+) -> Result<(), BrowserError> {
+    while !witness.exited().map_err(|_| BrowserError::Failed)? {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Ok(())
+}
+
 async fn write_json<T: Serialize>(
     child: &mut InteractiveChild,
     value: &T,
@@ -408,14 +448,20 @@ mod tests {
     }
     #[cfg(unix)]
     fn fixture_bridge(script: &'static str) -> (ConfinedBrowserBridge, PathBuf) {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::{
+            os::unix::fs::DirBuilderExt,
+            sync::atomic::{AtomicU64, Ordering},
+        };
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "noko-bridge-test-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&root).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
         let bridge = ConfinedBrowserBridge {
             python: PathBuf::from("/usr/bin/python3"),
             dependency_roots: vec![],

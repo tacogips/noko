@@ -204,8 +204,13 @@ async fn mediator_enforces_request_budget() {
 #[cfg(unix)]
 #[test]
 fn staging_has_private_modes_and_cleanup() {
-    use std::os::unix::fs::PermissionsExt;
-    let stage = StagedBridge::create(&std::env::temp_dir()).unwrap();
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let parent = std::env::temp_dir().join(format!("noko-bridge-modes-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&parent)
+        .unwrap();
+    let stage = StagedBridge::create(&parent).unwrap();
     let file = stage.script().to_owned();
     let dir = file.parent().unwrap().to_owned();
     assert_eq!(
@@ -218,6 +223,7 @@ fn staging_has_private_modes_and_cleanup() {
     );
     drop(stage);
     assert!(!dir.exists());
+    std::fs::remove_dir(parent).unwrap();
 }
 
 struct TimedFetch {

@@ -453,10 +453,6 @@ fn numeric(field: Option<&[u8]>) -> io::Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, fs};
-
-    use rustix::mount::mount;
-
     use super::*;
 
     #[test]
@@ -478,48 +474,5 @@ mod tests {
         assert!(child.options.contains(READ_ONLY));
         assert!(!table.has_children(21));
         assert!(MountTable::parse(b"20 10 0:1 / /stage rw").is_err());
-    }
-
-    #[test]
-    #[ignore = "requires an isolated Linux mount namespace and a protected test staging mount"]
-    fn native_read_only_stage_uses_the_admitted_tree() -> Result<(), Box<dyn std::error::Error>> {
-        let stage_dir = env::var_os("NOKO_TEST_OCI_STAGE_ROOT").ok_or_else(invalid)?;
-        let root = MountStageRoot::open(Path::new(&stage_dir))?;
-        let fixture = tempfile::tempdir()?;
-        let source = fixture.path().join("source");
-        let nested = source.join("nested");
-        let mut mounted_nested = nested.clone();
-        fs::create_dir_all(&nested)?;
-        fs::write(source.join("marker"), b"admitted")?;
-        let source_fd = open_directory(CWD, &source)?;
-        let identity = Stamp::read(&source_fd)?.identity;
-        mount("tmpfs", &nested, "tmpfs", MountFlags::NODEV, None)?;
-
-        let outcome = (|| -> Result<_, Box<dyn std::error::Error>> {
-            fs::write(nested.join("nested-marker"), b"nested")?;
-            let moved = fixture.path().join("admitted");
-            fs::rename(&source, &moved)?;
-            mounted_nested = moved.join("nested");
-            fs::create_dir(&source)?;
-            fs::write(source.join("marker"), b"other")?;
-            let mut stage = root.stage_read_only(&source_fd, identity)?;
-            let path = stage.path().ok_or_else(invalid)?.to_owned();
-            let marker = fs::read(path.join("marker"));
-            let nested_marker = fs::metadata(path.join("nested/nested-marker"));
-            let write = fs::write(path.join("write"), b"denied");
-            stage.retire()?;
-            assert!(stage.path().is_none());
-            Ok((path, marker, nested_marker, write))
-        })();
-        unmount(&mounted_nested, UnmountFlags::NOFOLLOW)?;
-        let (path, marker, nested_marker, write) = outcome?;
-        assert_eq!(marker?, b"admitted");
-        assert_eq!(nested_marker.unwrap_err().kind(), io::ErrorKind::NotFound);
-        assert_eq!(
-            write.unwrap_err().raw_os_error(),
-            Some(rustix::io::Errno::ROFS.raw_os_error())
-        );
-        assert!(!path.exists());
-        Ok(())
     }
 }

@@ -7,7 +7,7 @@ use crate::{
 pub use confined::ConfinedBrowserBridge;
 use std::{
     future::Future,
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
     pin::Pin,
     time::Duration,
@@ -185,62 +185,27 @@ pub fn python_executable(
         .map(PathBuf::from)
 }
 
-/// Private, automatically removed staging directory for the embedded bridge.
+/// Private staging for the embedded bridge, automatically removed before launch.
 pub struct StagedBridge {
-    dir: PathBuf,
+    pinned: noko_sandbox::BrowserStage,
     script: PathBuf,
     cleanup_on_drop: bool,
 }
 impl StagedBridge {
-    #[cfg(unix)]
     pub fn create(parent: &Path) -> io::Result<Self> {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        for _ in 0..128 {
-            let dir = parent.join(format!(
-                "noko-publicweb-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => {
-                    let script = dir.join("bridge.py");
-                    let result = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o400)
-                        .open(&script)
-                        .and_then(|mut file| file.write_all(BRIDGE_SCRIPT.as_bytes()));
-                    if let Err(error) = result {
-                        let _ = std::fs::remove_dir_all(&dir);
-                        return Err(error);
-                    }
-                    return Ok(Self {
-                        dir,
-                        script,
-                        cleanup_on_drop: true,
-                    });
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "could not allocate private bridge directory",
-        ))
+        let pinned = noko_sandbox::BrowserStage::create(parent)?;
+        let script = pinned.script();
+        Ok(Self {
+            pinned,
+            script,
+            cleanup_on_drop: true,
+        })
     }
-    #[cfg(not(unix))]
-    pub fn create(_parent: &Path) -> io::Result<Self> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "private staging is unavailable",
-        ))
-    }
+
     pub fn directory(&self) -> &Path {
-        &self.dir
+        self.pinned.directory()
     }
+
     pub fn script(&self) -> &Path {
         &self.script
     }
@@ -248,7 +213,7 @@ impl StagedBridge {
 impl Drop for StagedBridge {
     fn drop(&mut self) {
         if self.cleanup_on_drop {
-            let _ = std::fs::remove_dir_all(&self.dir);
+            let _ = self.pinned.retire();
         }
     }
 }

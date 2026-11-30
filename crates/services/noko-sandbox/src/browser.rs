@@ -1,9 +1,12 @@
 //! Narrow, network-denied interactive browser process preparation.
+mod stage;
+pub use stage::BrowserStage;
+
 use crate::{
     HostPaths, NetworkPolicy, PluginRootAccess, SandboxBackend, SandboxError, SandboxIpcProfile,
     SandboxPolicy, ValidatedPolicy,
 };
-use noko_fsafe::{FileInfo, FileKind, OwnerCheck, Root, current_euid};
+use noko_fsafe::{FileInfo, FileKind, Root, current_euid};
 use noko_procrun::{CommandSpec, InteractiveChild, ProcessRunner, SystemProcessRunner};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -16,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 pub struct BrowserLaunch<'a> {
     pub executable: &'a Path,
     pub script: &'a Path,
-    pub stage: &'a Path,
+    pub stage: &'a BrowserStage,
     pub host: &'a HostPaths,
     pub dependency_roots: &'a [PathBuf],
     /// Canonical trusted Chromium cache, mounted read-only.
@@ -53,14 +56,17 @@ async fn spawn_browser(
     expected_script: &[u8],
 ) -> Result<InteractiveChild, BrowserLaunchError> {
     let blocked = || BrowserLaunchError::Unavailable;
+    input.stage.require_identity().map_err(|_| blocked())?;
+    let directory = input.stage.directory();
     if cancel.is_cancelled()
-        || input.host.state_dir != input.stage
-        || input.script.parent() != Some(input.stage)
+        || input.host.state_dir != directory
+        || input.script.parent() != Some(directory)
     {
         return Err(blocked());
     }
-    let stage = path_info(input.stage)?;
-    if stage.kind != FileKind::Directory
+    let stage = path_info(directory)?;
+    if stage.identity != input.stage.root().identity()
+        || stage.kind != FileKind::Directory
         || stage.uid != current_euid()
         || stage.mode & 0o777 != 0o700
     {
@@ -74,19 +80,14 @@ async fn spawn_browser(
         return Err(blocked());
     }
     let script = path_info(input.script)?;
-    let root = Root::open(input.stage, true, None).map_err(|_| blocked())?;
+    let root = input.stage.root();
     let leaf = input
         .script
         .file_name()
         .and_then(|v| v.to_str())
         .ok_or_else(blocked)?;
-    let check = OwnerCheck {
-        want_dir: false,
-        require_single_link: true,
-        allowed_perm: Some(0o400),
-    };
     let bytes = root
-        .read_file_checked(leaf, expected_script.len() as u64, &check)
+        .read_file_at_identity(leaf, expected_script.len() as u64, script.identity)
         .map_err(|_| blocked())?;
     if bytes != expected_script
         || script.kind != FileKind::Regular
@@ -106,7 +107,7 @@ async fn spawn_browser(
         backend: SandboxBackend::Auto,
         ipc: SandboxIpcProfile::GeneralCommand,
         network: NetworkPolicy::Denied,
-        working_dir: input.stage.to_owned(),
+        working_dir: directory.to_owned(),
         read_paths: reads,
         write_paths: vec![],
         credential_paths: vec![],
@@ -191,7 +192,7 @@ async fn spawn_browser(
             return Err(blocked());
         }
     }
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() || input.stage.require_identity().is_err() {
         return Err(blocked());
     }
     runner
@@ -226,7 +227,11 @@ fn paths(policy: &ValidatedPolicy) -> BTreeSet<&Path> {
         .collect()
 }
 fn same(a: FileInfo, b: FileInfo) -> bool {
-    a.identity == b.identity && a.kind == b.kind && a.uid == b.uid && a.mode == b.mode
+    a.identity == b.identity
+        && a.kind == b.kind
+        && a.uid == b.uid
+        && a.mode == b.mode
+        && a.nlink == b.nlink
 }
 fn path_info(path: &Path) -> Result<FileInfo, SandboxError> {
     let blocked = || SandboxError::PolicyBlocked("browser sandbox path unavailable");
@@ -282,20 +287,19 @@ mod tests {
         let root = fs::canonicalize(temp.path()).unwrap();
         let app = root.join("app");
         let owner = root.join("owner");
-        let stage = root.join("stage");
         let cache = root.join("cache");
-        for path in [&app, &owner, &stage, &cache] {
+        for path in [&app, &owner, &cache] {
             fs::create_dir(path).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let script = stage.join("bridge.py");
+        let stage = BrowserStage::create(&root).unwrap();
+        let script = stage.script();
         let fixture = b"import socket,sys,json\nconfig=json.loads(sys.stdin.readline())\ns=socket.socket()\ntry:\n s.connect(('127.0.0.1', 9))\n print(json.dumps({'result':'connected'}),flush=True)\nexcept PermissionError:\n print(json.dumps({'url':config['url'],'method':'GET','resource_type':'document'}),flush=True)\n reply=json.loads(sys.stdin.readline())\n print(json.dumps({'result':reply['body']}),flush=True)\n";
-        fs::write(&script, fixture).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o400)).unwrap();
+        stage.write_fixture(fixture).unwrap();
         let host = HostPaths {
             app_root: app,
             owner_home: owner,
-            state_dir: stage.clone(),
+            state_dir: stage.directory().to_owned(),
         };
         let output = std::process::Command::new("/usr/bin/python3").args(["-c", "import os,sys;print(os.path.realpath(sys.executable));print(os.path.realpath(sys.prefix))"]).output().unwrap();
         assert!(output.status.success());

@@ -119,6 +119,10 @@ impl Root {
     pub fn unlink_at(&self, _: &str) -> Result<(), FsafeError> {
         Err(FsafeError::Unsupported)
     }
+    /// Removing an identity-bound empty directory is unsupported.
+    pub fn remove_private_empty_dir_at(&self, _: &str, _: Identity) -> Result<(), FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
     /// Rename an entry.
     pub fn rename_at(&self, _: &str, _: &str) -> Result<(), FsafeError> {
         Err(FsafeError::Unsupported)
@@ -180,6 +184,10 @@ pub struct Container {
 impl Container {
     /// Create a container.
     pub fn create(_: &Path, _: &str) -> Result<Self, FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Create a container beneath a pinned parent.
+    pub fn create_at(_: Root, _: &str) -> Result<Self, FsafeError> {
         Err(FsafeError::Unsupported)
     }
     /// Open a container.

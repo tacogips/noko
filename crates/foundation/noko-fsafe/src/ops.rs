@@ -146,6 +146,30 @@ impl Root {
     pub fn unlink_at(&self, rel: &str) -> Result<(), FsafeError> {
         self.remove_file(rel)
     }
+    /// Remove only a still-bound, private, owner-only empty directory.
+    pub fn remove_private_empty_dir_at(
+        &self,
+        rel: &str,
+        identity: Identity,
+    ) -> Result<(), FsafeError> {
+        let (parent, leaf) = split_leaf(rel)?;
+        let parent = self.open_dir(&parent)?;
+        let stat = parent.stat_at(&leaf)?.info;
+        if stat.identity != identity {
+            return Err(FsafeError::IdentityChanged);
+        }
+        crate::check_owner_policy(
+            &stat,
+            &crate::OwnerCheck {
+                want_dir: true,
+                require_single_link: false,
+                allowed_perm: Some(0o700),
+            },
+            crate::current_euid(),
+        )?;
+        sys_unix::retry(|| fs::unlinkat(&parent.fd, leaf.as_str(), AtFlags::REMOVEDIR))
+            .map_err(|e| sys_unix::error("remove empty directory", rel, e))
+    }
     /// Rename between pinned parent directories.
     pub fn rename_at(&self, from_rel: &str, to_rel: &str) -> Result<(), FsafeError> {
         let (a, from) = split_leaf(from_rel)?;

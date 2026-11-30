@@ -388,8 +388,8 @@ async fn confined_chromium_cancellation_reaps_observed_descendants() {
     );
     assert_eq!(
         fs::read_dir(&stage_parent).unwrap().count(),
-        1,
-        "unverified abnormal shutdown retains its stage"
+        0,
+        "verified namespace exit retires the interrupted stage"
     );
     fs::remove_dir_all(root).unwrap();
 }
