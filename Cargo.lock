@@ -2464,6 +2464,7 @@ dependencies = [
 name = "noko-adapter"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "chrono-tz",
  "icu_normalizer",
@@ -2474,6 +2475,7 @@ dependencies = [
  "noko-memory",
  "noko-plugin",
  "noko-procrun",
+ "noko-publicweb",
  "noko-redact",
  "noko-registry",
  "noko-routine",

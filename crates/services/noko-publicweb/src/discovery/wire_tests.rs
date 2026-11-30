@@ -1,4 +1,5 @@
 use super::*;
+use noko_httpx::{ClientOptions, HttpxClient, RedirectPolicy};
 use std::{future::Future, pin::Pin};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -68,7 +69,10 @@ async fn fixture(
             .is_ok();
         (String::from_utf8(request).unwrap(), followed)
     });
-    let client = discovery_client();
+    let client = HttpxClient::new(ClientOptions {
+        redirect: RedirectPolicy::RefuseRedirects,
+        ..ClientOptions::default()
+    });
     (
         Loopback {
             client,

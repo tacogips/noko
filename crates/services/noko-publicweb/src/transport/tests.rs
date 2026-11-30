@@ -446,9 +446,7 @@ impl rustls::time_provider::TimeProvider for FixtureTime {
     }
 }
 
-#[tokio::test]
-async fn trusted_tls_authenticates_original_host_and_preserves_sni_and_host() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+fn trusted_fixture_tls() -> (DirectTransport, tokio_rustls::TlsAcceptor) {
     let certificate = rustls::pki_types::CertificateDer::from(decode(CERT_HEX));
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(decode(KEY_HEX));
     let server_config = rustls::ServerConfig::builder()
@@ -468,14 +466,21 @@ async fn trusted_tls_authenticates_original_host_and_preserves_sni_and_host() {
     let transport = DirectTransport {
         config: Some(Arc::new(client_config)),
     };
+    (
+        transport,
+        tokio_rustls::TlsAcceptor::from(Arc::new(server_config)),
+    )
+}
+
+#[tokio::test]
+async fn trusted_tls_authenticates_original_host_and_preserves_sni_and_host() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (transport, acceptor) = trusted_fixture_tls();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
-        let mut tls = tokio_rustls::TlsAcceptor::from(Arc::new(server_config))
-            .accept(socket)
-            .await
-            .unwrap();
+        let mut tls = acceptor.accept(socket).await.unwrap();
         assert_eq!(tls.get_ref().1.server_name(), Some("safe.example"));
         let mut request = Vec::new();
         let mut chunk = [0; 1024];
@@ -514,6 +519,8 @@ async fn trusted_tls_authenticates_original_host_and_preserves_sni_and_host() {
         .unwrap()
         .unwrap();
 }
+
+mod exa;
 #[tokio::test]
 async fn direct_transport_rejects_presented_untrusted_certificate() {
     let certificate = rustls::pki_types::CertificateDer::from(decode(CERT_HEX));
@@ -731,4 +738,119 @@ async fn guarded_hop_rejects_duplicate_location_and_cancelled_continuation() {
     ));
     assert_eq!(transport.seen.lock().unwrap().len(), 1);
     assert_eq!(budget.requests_remaining, 0);
+}
+
+#[tokio::test]
+async fn pattern_checks_original_and_normalized_spelling_before_initial_dns() {
+    let admissions = Arc::new(Mutex::new(Vec::new()));
+    let fetcher = Fetcher::new(ResolverService::new(RecordingResolver(Arc::clone(
+        &admissions,
+    ))));
+    let cancel = CancellationToken::new();
+    let url = "https://SAFE.example:443/a/../ok";
+    let normalized_pattern = r"https://safe\.example/ok";
+    let raw_pattern = r"https://SAFE\.example:443/a/\.\./ok";
+    let denied = mock(vec![]);
+    for pattern in [normalized_pattern, raw_pattern] {
+        let options = FetchOptions {
+            allowed_url_pattern: Some(pattern),
+            ..FetchOptions::default()
+        };
+        let mut budget = FetchBudget {
+            requests_remaining: 1,
+            bytes_remaining: 10,
+        };
+        assert!(matches!(
+            fetcher
+                .fetch_with_budget(url, &options, &cancel, &denied, Some(&mut budget))
+                .await,
+            Err(FetchError::PatternMismatch)
+        ));
+        assert_eq!(budget.requests_remaining, 0);
+        assert_eq!(budget.bytes_remaining, 10);
+    }
+    assert!(admissions.lock().unwrap().is_empty());
+    assert!(denied.seen.lock().unwrap().is_empty());
+
+    let allowed = mock(vec![(200, None)]);
+    let response = fetcher
+        .fetch_with_budget(
+            "https://safe.example/ok",
+            &FetchOptions {
+                allowed_url_pattern: Some(normalized_pattern),
+                ..FetchOptions::default()
+            },
+            &cancel,
+            &allowed,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.url, "https://safe.example/ok");
+    assert_eq!(*admissions.lock().unwrap(), ["safe.example"]);
+    assert_eq!(allowed.seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn redirect_pattern_preserves_absolute_spelling_and_resolves_relative_locations() {
+    let admissions = Arc::new(Mutex::new(Vec::new()));
+    let fetcher = Fetcher::new(ResolverService::new(RecordingResolver(Arc::clone(
+        &admissions,
+    ))));
+    let cancel = CancellationToken::new();
+    let opts = FetchOptions {
+        allowed_url_pattern: Some(r"https://safe\.example/(?:start|next)#(?:fragment|explicit)"),
+        ..FetchOptions::default()
+    };
+    let start = "https://safe.example/start#fragment";
+    for location in [
+        "https://SAFE.example:443/old/../next",
+        "//SAFE.example:443/old/../next",
+    ] {
+        admissions.lock().unwrap().clear();
+        let denied = mock(vec![(302, Some(location))]);
+        let mut budget = FetchBudget {
+            requests_remaining: 2,
+            bytes_remaining: 10,
+        };
+        assert!(matches!(
+            fetcher
+                .fetch_with_budget(start, &opts, &cancel, &denied, Some(&mut budget))
+                .await,
+            Err(FetchError::PatternMismatch)
+        ));
+        assert_eq!(*admissions.lock().unwrap(), ["safe.example"]);
+        assert_eq!(denied.seen.lock().unwrap().len(), 1);
+        assert_eq!(budget.requests_remaining, 0);
+        assert_eq!(budget.bytes_remaining, 10);
+    }
+
+    for (location, final_fragment) in [
+        ("https://safe.example/next", "fragment"),
+        ("//safe.example/next", "fragment"),
+        ("old/../next", "fragment"),
+        ("old/../next#explicit", "explicit"),
+    ] {
+        admissions.lock().unwrap().clear();
+        let allowed = mock(vec![(302, Some(location)), (200, None)]);
+        let mut budget = FetchBudget {
+            requests_remaining: 2,
+            bytes_remaining: 10,
+        };
+        let response = fetcher
+            .fetch_with_budget(start, &opts, &cancel, &allowed, Some(&mut budget))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.url,
+            format!("https://safe.example/next#{final_fragment}"),
+        );
+        assert_eq!(
+            *admissions.lock().unwrap(),
+            ["safe.example", "safe.example"]
+        );
+        assert_eq!(allowed.seen.lock().unwrap().len(), 2);
+        assert_eq!(budget.requests_remaining, 0);
+        assert_eq!(budget.bytes_remaining, 9);
+    }
 }

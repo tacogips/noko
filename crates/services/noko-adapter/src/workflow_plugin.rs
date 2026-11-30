@@ -463,3 +463,9 @@ pub mod cache;
 pub mod memory;
 
 mod time_signal;
+
+/// Guarded public-web built-in family.
+pub mod public_web;
+
+/// Host-bound public discovery workflow.
+pub mod discovery;

@@ -141,6 +141,11 @@ or credentials.
   blog Atom feed and checks its entry shape without fetching articles.
 - **PublicWeb Exa discovery** uses `NOKO_TEST_PUBLICWEB_EXA_API_KEY` with a
   dedicated OpenRouter test key for one bounded public query.
+- **PublicWeb discovery** also has credential-free Bing, DuckDuckGo, GitHub,
+  and Hacker News checks in `discovery_providers_live`. Select the named test
+  explicitly and set its matching `NOKO_TEST_LIVE_DISCOVERY_BING`,
+  `NOKO_TEST_LIVE_DISCOVERY_DUCKDUCKGO`, `NOKO_TEST_LIVE_DISCOVERY_GITHUB`, or
+  `NOKO_TEST_LIVE_DISCOVERY_HN` to `1`. Each check allows one read-only request.
 - **Direct Web fetch** needs no credential. The smoke makes one request
   to the HTTPBingo status endpoint and checks for an empty HTTP 204.
 - **Firecrawl** uses `NOKO_TEST_FIRECRAWL_API_KEY` with a dedicated test

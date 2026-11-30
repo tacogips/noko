@@ -1,5 +1,8 @@
 //! Bounded, offline parsing of public-web feeds and documents.
 
+mod page;
+pub use page::{PageLinkPattern, PageProjection, parse_page};
+
 use quick_xml::{Reader, events::Event};
 use scraper::{Html, Selector};
 use std::collections::BTreeMap;
@@ -300,16 +303,34 @@ pub fn parse_html(bytes: &[u8]) -> Result<WebDocument, ParseError> {
             }
         }
     }
+    let metadata = html_metadata(&html, false)?;
+    let publication_dates = html_publication_dates(&html)?;
+    Ok(WebDocument {
+        text,
+        metadata,
+        publication_dates,
+    })
+}
+
+fn html_metadata(html: &Html, head_only: bool) -> Result<BTreeMap<String, String>, ParseError> {
     let mut metadata = BTreeMap::new();
-    let title = Selector::parse("title").map_err(|_| ParseError::InvalidMarkup)?;
-    if let Some(element) = html.select(&title).next() {
+    let title = Selector::parse(if head_only { "head title" } else { "title" })
+        .map_err(|_| ParseError::InvalidMarkup)?;
+    if let Some(element) = html
+        .select(&title)
+        .find(|element| !head_only || page::visible(element))
+    {
         let value = normalized(&element.text().collect::<String>(), MAX_FIELD);
         if !value.is_empty() {
             metadata.insert("title".into(), value);
         }
     }
-    let meta = Selector::parse("meta").map_err(|_| ParseError::InvalidMarkup)?;
+    let meta = Selector::parse(if head_only { "head meta" } else { "meta" })
+        .map_err(|_| ParseError::InvalidMarkup)?;
     for element in html.select(&meta).take(MAX_ITEMS) {
+        if head_only && !page::visible(&element) {
+            continue;
+        }
         let key = element
             .value()
             .attr("property")
@@ -323,6 +344,7 @@ pub fn parse_html(bytes: &[u8]) -> Result<WebDocument, ParseError> {
                 | "author"
                 | "keywords"
                 | "date"
+                | "datepublished"
                 | "published"
                 | "article:published_time"
                 | "og:title"
@@ -338,6 +360,10 @@ pub fn parse_html(bytes: &[u8]) -> Result<WebDocument, ParseError> {
                 .or_insert_with(|| normalized(content, MAX_FIELD));
         }
     }
+    Ok(metadata)
+}
+
+fn html_publication_dates(html: &Html) -> Result<Vec<String>, ParseError> {
     let mut publication_dates = Vec::new();
     let scripts = Selector::parse("script[type]").map_err(|_| ParseError::InvalidMarkup)?;
     for script in html.select(&scripts).take(MAX_ITEMS) {
@@ -354,11 +380,7 @@ pub fn parse_html(bytes: &[u8]) -> Result<WebDocument, ParseError> {
             }
         }
     }
-    Ok(WebDocument {
-        text,
-        metadata,
-        publication_dates,
-    })
+    Ok(publication_dates)
 }
 
 #[cfg(test)]

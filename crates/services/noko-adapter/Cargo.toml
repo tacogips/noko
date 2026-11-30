@@ -10,6 +10,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
+noko-publicweb = { path = "../noko-publicweb" }
 icu_normalizer = "=2.3.0"
 chrono.workspace = true
 chrono-tz.workspace = true

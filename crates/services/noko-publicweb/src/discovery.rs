@@ -1,15 +1,22 @@
 //! Fixed-origin OpenRouter Exa discovery.
+use crate::transport::EXA_ENDPOINT;
 use bytes::Bytes;
-use hyper::{Request, Response, header};
-use noko_httpx::{ClientOptions, HttpDoer, HttpxClient, HttpxError, RedirectPolicy};
+#[cfg(test)]
+use hyper::Response;
+use hyper::{Request, header};
+#[cfg(test)]
+use noko_httpx::{HttpDoer, HttpxError};
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::Instant;
+#[cfg(test)]
+use tokio::time::timeout_at;
 use tokio_util::sync::CancellationToken;
-use zeroize::Zeroizing;
+/// Secret storage used by the trusted host credential boundary.
+pub use zeroize::Zeroizing;
 
-const ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
 const REQUEST_LIMIT: usize = 50_000;
+#[cfg(test)]
 const RESPONSE_LIMIT: u64 = 500_000;
 const MAX_TIMEOUT: Duration = Duration::from_secs(25);
 
@@ -49,7 +56,10 @@ impl std::fmt::Display for DiscoveryError {
 }
 impl std::error::Error for DiscoveryError {}
 
-fn request(token: &str, query: &DiscoveryQuery) -> Result<Request<Bytes>, DiscoveryError> {
+pub(super) fn request(
+    token: &str,
+    query: &DiscoveryQuery,
+) -> Result<Request<Bytes>, DiscoveryError> {
     if token.is_empty() || token.len() > 8192 || !token.bytes().all(|b| (33..=126).contains(&b)) {
         return Err(DiscoveryError::InvalidToken);
     }
@@ -72,7 +82,7 @@ fn request(token: &str, query: &DiscoveryQuery) -> Result<Request<Bytes>, Discov
     let mut value =
         header::HeaderValue::from_str(&authorization).map_err(|_| DiscoveryError::InvalidToken)?;
     value.set_sensitive(true);
-    Request::post(ENDPOINT)
+    Request::post(EXA_ENDPOINT)
         .header(header::AUTHORIZATION, value)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Bytes::from(body))
@@ -108,6 +118,7 @@ fn parse(body: &[u8], maximum: usize) -> Result<DiscoveryResult, DiscoveryError>
     Ok(DiscoveryResult { urls })
 }
 
+#[cfg(test)]
 async fn run<D: HttpDoer>(
     client: &D,
     token: Zeroizing<String>,
@@ -129,6 +140,7 @@ async fn run<D: HttpDoer>(
     finish(response, deadline, &query).await
 }
 
+#[cfg(test)]
 async fn finish<B>(
     response: Response<B>,
     deadline: Instant,
@@ -156,19 +168,35 @@ where
     parse(&body, query.max_results)
 }
 
-fn discovery_client() -> HttpxClient {
-    HttpxClient::new(ClientOptions {
-        redirect: RedirectPolicy::RefuseRedirects,
-        ..ClientOptions::default()
-    })
-}
-
 /// Execute a fixed-origin discovery request with a 25-second maximum deadline.
 pub async fn discovery_exa(
     token: Zeroizing<String>,
     query: DiscoveryQuery,
 ) -> Result<DiscoveryResult, DiscoveryError> {
-    run(&discovery_client(), token, query).await
+    if query.cancellation.is_cancelled() {
+        return Err(DiscoveryError::Cancelled);
+    }
+    let deadline = Instant::now() + query.timeout.min(MAX_TIMEOUT);
+    let req = request(&token, &query)?;
+    let authorization = req.headers()[header::AUTHORIZATION].clone();
+    let response = crate::transport::exa_post(
+        authorization,
+        req.into_body(),
+        deadline,
+        &query.cancellation,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::transport::FetchError::Cancelled => DiscoveryError::Cancelled,
+        crate::transport::FetchError::Deadline => DiscoveryError::Deadline,
+        crate::transport::FetchError::BodyTooLarge => DiscoveryError::ResponseTooLarge,
+        crate::transport::FetchError::InvalidRedirect => DiscoveryError::Redirect,
+        _ => DiscoveryError::Transport,
+    })?;
+    if response.status != 200 {
+        return Err(DiscoveryError::Status(response.status));
+    }
+    parse(&response.body, query.max_results)
 }
 
 #[cfg(test)]
@@ -186,7 +214,7 @@ mod tests {
     #[test]
     fn wire_and_tokens() {
         let r = request("token", &query("rust".into())).unwrap();
-        assert_eq!(r.uri(), ENDPOINT);
+        assert_eq!(r.uri(), EXA_ENDPOINT);
         assert_eq!(r.method(), hyper::Method::POST);
         assert_eq!(r.headers()[header::AUTHORIZATION], "Bearer token");
         assert!(r.headers()[header::AUTHORIZATION].is_sensitive());
@@ -314,7 +342,7 @@ mod tests {
         {
             let requests = fake.requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].uri(), ENDPOINT);
+            assert_eq!(requests[0].uri(), EXA_ENDPOINT);
             assert_eq!(requests[0].method(), hyper::Method::POST);
             assert_eq!(requests[0].headers()[header::AUTHORIZATION], "Bearer token");
             let body: Value = serde_json::from_slice(requests[0].body()).unwrap();
@@ -392,3 +420,6 @@ mod tests {
 
 #[cfg(test)]
 mod wire_tests;
+
+/// Fixed public discovery provider support.
+pub mod providers;

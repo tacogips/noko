@@ -1,7 +1,7 @@
 //! Direct, DNS-pinned HTTPS requests with manually admitted redirects.
 use crate::dns::{AdmittedDestination, ResolveError, Resolver, ResolverService};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper::{Request, StatusCode, header};
 use hyper_util::rt::TokioIo;
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
@@ -66,7 +66,7 @@ pub enum FetchError {
     BodyTooLarge,
     InvalidRedirect,
     TooManyRedirects,
-    Status,
+    Status(u16),
 }
 
 fn invalid_conditional_headers(options: &FetchOptions<'_>) -> bool {
@@ -126,95 +126,141 @@ impl Transport for DirectTransport {
         opts: &'a FetchOptions<'a>,
         deadline: Instant,
     ) -> Pin<Box<dyn Future<Output = Result<HopResponse, FetchError>> + Send + 'a>> {
-        Box::pin(async move {
-            if invalid_conditional_headers(opts) {
-                return Err(FetchError::InvalidOptions);
-            }
-            let connect_deadline = deadline.min(Instant::now() + Duration::from_secs(10));
-            let socket =
-                tokio::time::timeout_at(connect_deadline, TcpStream::connect(destination.address))
-                    .await
-                    .map_err(|_| FetchError::Deadline)?
-                    .map_err(|_| FetchError::Connect)?;
-            if socket.peer_addr().map_err(|_| FetchError::Connect)? != destination.address {
-                return Err(FetchError::PeerMismatch);
-            }
-            let host = destination
-                .url
-                .host_str()
-                .ok_or(FetchError::Tls)?
-                .trim_matches(['[', ']']);
-            let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
-                .map_err(|_| FetchError::Tls)?;
-            let roots =
-                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let config = rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            #[cfg(test)]
-            let config = self.config.clone().unwrap_or_else(|| Arc::new(config));
-            #[cfg(not(test))]
-            let config = Arc::new(config);
-            let connector = TlsConnector::from(config);
-            let tls =
-                tokio::time::timeout_at(connect_deadline, connector.connect(server_name, socket))
-                    .await
-                    .map_err(|_| FetchError::Deadline)?
-                    .map_err(|_| FetchError::Tls)?;
-            let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
-                .max_buf_size(65_536)
-                .handshake(TokioIo::new(tls))
+        Box::pin(self.send_request(destination, opts, deadline, None))
+    }
+}
+impl DirectTransport {
+    async fn send_exa(
+        &self,
+        destination: &AdmittedDestination,
+        authorization: header::HeaderValue,
+        body: Bytes,
+        deadline: Instant,
+    ) -> Result<FetchResponse, FetchError> {
+        let options = FetchOptions {
+            timeout: deadline.saturating_duration_since(Instant::now()),
+            body_limit: 500_000,
+            ..FetchOptions::default()
+        };
+        let response = self
+            .send_request(destination, &options, deadline, Some((authorization, body)))
+            .await?;
+        if response.status.is_redirection() {
+            return Err(FetchError::InvalidRedirect);
+        }
+        Ok(FetchResponse {
+            status: response.status.as_u16(),
+            url: destination.url.to_string(),
+            headers: response.headers,
+            body: response.body,
+        })
+    }
+
+    async fn send_request(
+        &self,
+        destination: &AdmittedDestination,
+        opts: &FetchOptions<'_>,
+        deadline: Instant,
+        post: Option<(header::HeaderValue, Bytes)>,
+    ) -> Result<HopResponse, FetchError> {
+        if invalid_conditional_headers(opts) {
+            return Err(FetchError::InvalidOptions);
+        }
+        let connect_deadline = deadline.min(Instant::now() + Duration::from_secs(10));
+        let socket =
+            tokio::time::timeout_at(connect_deadline, TcpStream::connect(destination.address))
                 .await
-                .map_err(|_| FetchError::Http)?;
-            let _connection = AbortOnDrop(tokio::spawn(async move {
-                let _ = connection.await;
-            }));
-            let mut path = destination.url.path().to_owned();
-            if let Some(query) = destination.url.query() {
-                path.push('?');
-                path.push_str(query);
-            }
-            let mut request = Request::builder()
-                .method(match opts.method {
+                .map_err(|_| FetchError::Deadline)?
+                .map_err(|_| FetchError::Connect)?;
+        if socket.peer_addr().map_err(|_| FetchError::Connect)? != destination.address {
+            return Err(FetchError::PeerMismatch);
+        }
+        let host = destination
+            .url
+            .host_str()
+            .ok_or(FetchError::Tls)?
+            .trim_matches(['[', ']']);
+        let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
+            .map_err(|_| FetchError::Tls)?;
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        #[cfg(test)]
+        let config = self.config.clone().unwrap_or_else(|| Arc::new(config));
+        #[cfg(not(test))]
+        let config = Arc::new(config);
+        let connector = TlsConnector::from(config);
+        let tls = tokio::time::timeout_at(connect_deadline, connector.connect(server_name, socket))
+            .await
+            .map_err(|_| FetchError::Deadline)?
+            .map_err(|_| FetchError::Tls)?;
+        let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+            .max_buf_size(65_536)
+            .handshake(TokioIo::new(tls))
+            .await
+            .map_err(|_| FetchError::Http)?;
+        let _connection = AbortOnDrop(tokio::spawn(async move {
+            let _ = connection.await;
+        }));
+        let mut path = destination.url.path().to_owned();
+        if let Some(query) = destination.url.query() {
+            path.push('?');
+            path.push_str(query);
+        }
+        let mut request = Request::builder()
+            .method(if post.is_some() {
+                "POST"
+            } else {
+                match opts.method {
                     Method::Get => "GET",
                     Method::Head => "HEAD",
-                })
-                .uri(path)
-                .header(
-                    header::HOST,
-                    destination.url.host_str().ok_or(FetchError::Http)?,
-                );
-            if let Some(value) = opts.if_none_match {
-                request = request.header(header::IF_NONE_MATCH, value);
-            }
-            if let Some(value) = opts.if_modified_since {
-                request = request.header(header::IF_MODIFIED_SINCE, value);
-            }
-            let mut response = sender
-                .send_request(
-                    request
-                        .body(Empty::<Bytes>::new())
-                        .map_err(|_| FetchError::InvalidOptions)?,
-                )
-                .await
-                .map_err(|_| FetchError::Http)?;
-            check_headers(response.headers())?;
-            let status = response.status();
-            let headers = response.headers().clone();
-            let mut body = Vec::new();
-            if status == StatusCode::OK && opts.method != Method::Head {
-                while let Some(frame) = response.body_mut().frame().await {
-                    let frame = frame.map_err(|_| FetchError::Http)?;
-                    if let Some(data) = frame.data_ref() {
-                        append_body(&mut body, data, opts.body_limit)?;
-                    }
+                }
+            })
+            .uri(path)
+            .header(
+                header::HOST,
+                destination.url.host_str().ok_or(FetchError::Http)?,
+            );
+        if let Some(value) = opts.if_none_match {
+            request = request.header(header::IF_NONE_MATCH, value);
+        }
+        if let Some(value) = opts.if_modified_since {
+            request = request.header(header::IF_MODIFIED_SINCE, value);
+        }
+        let body = if let Some((authorization, body)) = post {
+            request = request
+                .header(header::AUTHORIZATION, authorization)
+                .header(header::CONTENT_TYPE, "application/json");
+            body
+        } else {
+            Bytes::new()
+        };
+        let mut response = sender
+            .send_request(
+                request
+                    .body(Full::new(body))
+                    .map_err(|_| FetchError::InvalidOptions)?,
+            )
+            .await
+            .map_err(|_| FetchError::Http)?;
+        check_headers(response.headers())?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let mut body = Vec::new();
+        if status == StatusCode::OK && opts.method != Method::Head {
+            while let Some(frame) = response.body_mut().frame().await {
+                let frame = frame.map_err(|_| FetchError::Http)?;
+                if let Some(data) = frame.data_ref() {
+                    append_body(&mut body, data, opts.body_limit)?;
                 }
             }
-            Ok(HopResponse {
-                status,
-                headers,
-                body,
-            })
+        }
+        Ok(HopResponse {
+            status,
+            headers,
+            body,
         })
     }
 }
@@ -301,3 +347,25 @@ pub use hop::{GuardedHop, HopContinuation, HopSession};
 
 #[cfg(test)]
 mod tests;
+
+pub(super) const EXA_ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
+
+/// One fixed-origin authenticated request through the same pinned direct TLS transport.
+pub(crate) async fn exa_post(
+    authorization: header::HeaderValue,
+    body: Bytes,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<FetchResponse, FetchError> {
+    let resolver = ResolverService::new(crate::dns::SystemResolver);
+    let operation = async {
+        let destination = resolver
+            .admit(EXA_ENDPOINT, &[], deadline, cancel)
+            .await
+            .map_err(FetchError::Resolve)?;
+        DirectTransport::default()
+            .send_exa(&destination, authorization, body, deadline)
+            .await
+    };
+    tokio::select! { biased; () = cancel.cancelled() => Err(FetchError::Cancelled), () = tokio::time::sleep_until(deadline) => Err(FetchError::Deadline), result = operation => result }
+}

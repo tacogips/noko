@@ -70,6 +70,28 @@ impl BuiltinWorkflow for DataBuiltinWorkflow<'_> {
         )
     }
 
+    fn execute_for_workflow<'a>(
+        &'a self,
+        id: &'a str,
+        request: &'a PluginExecutionRequest,
+        authored: PluginAuthoredContext<'a>,
+        workflow_id: &'a noko_workflow::model::WorkflowId,
+    ) -> AdapterFuture<'a, NodeOutcome> {
+        if matches!(
+            id,
+            "noko/json-route"
+                | "noko/json-compose"
+                | "noko/array-batch"
+                | "noko/json-transform"
+                | "noko/array-select"
+        ) {
+            self.execute_authored(id, request, authored)
+        } else {
+            self.fallback
+                .execute_for_workflow(id, request, authored, workflow_id)
+        }
+    }
+
     fn execute_authored<'a>(
         &'a self,
         id: &'a str,
@@ -122,7 +144,7 @@ impl BuiltinWorkflow for DataBuiltinWorkflow<'_> {
 
 // Render only authored syntax. Resolved application values are cloned without
 // further traversal, so data containing template delimiters stays literal.
-fn render_config(
+pub(super) fn render_config(
     id: &str,
     authored: &Map<String, Value>,
     input: &Value,

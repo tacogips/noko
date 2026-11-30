@@ -139,8 +139,13 @@ impl<'a, R: Resolver> HopSession<'a, R> {
             }
             budget.requests_remaining -= 1;
         }
-        let admitted = self
-            .fetcher
+        if let Some(pattern) = &self.pattern {
+            require_pattern(pattern, url)?;
+            let normalized = crate::url::parse_destination(url, self.options.blocked_hosts)
+                .map_err(|error| FetchError::Resolve(ResolveError::Admission(error)))?;
+            require_pattern(pattern, normalized.as_str())?;
+        }
+        self.fetcher
             .resolver
             .admit(url, self.options.blocked_hosts, self.deadline, self.cancel)
             .await
@@ -148,15 +153,7 @@ impl<'a, R: Resolver> HopSession<'a, R> {
                 ResolveError::Cancelled => FetchError::Cancelled,
                 ResolveError::Deadline => FetchError::Deadline,
                 other => FetchError::Resolve(other),
-            })?;
-        if let Some(pattern) = &self.pattern
-            && !pattern
-                .is_match(admitted.url.as_str())
-                .map_err(|_| FetchError::InvalidPattern)?
-        {
-            return Err(FetchError::PatternMismatch);
-        }
-        Ok(admitted)
+            })
     }
     async fn send<T: Transport>(
         &self,
@@ -209,7 +206,7 @@ impl<'a, R: Resolver> HopSession<'a, R> {
                     return Err(FetchError::TooManyRedirects);
                 }
                 let next =
-                    redirect_url(&admitted.url, &result.headers, self.options.blocked_hosts)?;
+                    redirect_input(&admitted.url, &result.headers, self.options.blocked_hosts)?;
                 let destination = self.admit(&next, budget).await?;
                 Ok(GuardedHop::Redirect {
                     response: result,
@@ -220,11 +217,23 @@ impl<'a, R: Resolver> HopSession<'a, R> {
                     },
                 })
             }
-            _ => Err(FetchError::Status),
+            _ => Err(FetchError::Status(status.as_u16())),
         }
     }
 }
-fn redirect_url(
+fn require_pattern(pattern: &Regexpx, url: &str) -> Result<(), FetchError> {
+    if !pattern
+        .is_match(url)
+        .map_err(|_| FetchError::InvalidPattern)?
+    {
+        return Err(FetchError::PatternMismatch);
+    }
+    Ok(())
+}
+
+// Absolute targets keep their wire spelling until both policy checks run.
+// Resolve relative locations against the admitted base before matching a full URL.
+fn redirect_input(
     base: &::url::Url,
     headers: &hyper::HeaderMap,
     blocked: &[&str],
@@ -259,8 +268,15 @@ fn redirect_url(
         }
         None
     };
-    if let Some(raw) = absolute {
+    if let Some(mut raw) = absolute {
         crate::url::parse_destination(&raw, blocked).map_err(|_| FetchError::InvalidRedirect)?;
+        if !location.contains('#')
+            && let Some(fragment) = base.fragment()
+        {
+            raw.push('#');
+            raw.push_str(fragment);
+        }
+        return Ok(raw);
     }
     let mut next = base
         .join(location)

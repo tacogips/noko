@@ -583,3 +583,9 @@ Plan authored; Rust implementation and verification are future work.
 ### 2026-12-01 — Canonical time signal
 
 - Implemented the bound `noko/time-signal` adapter with explicit scheduled time, IANA timezone, authored interval and version validation; unrelated built-ins retain injected dispatch. The focused authorized-adapter test covers DST, default and explicit intervals, invalid inputs, and cancellation.
+
+### 2026-12-01 — PublicWeb authored actions and provider discovery
+
+- The authorized adapter implements PublicWeb response, parse, and HTTP page actions with bounded projection, one rendering pass for authored configuration, and distinct cancellation and response failures. Raw and normalized URL policy is checked before DNS or HTTP. Browser page projection and application composition remain open.
+- Discovery dispatches all five providers through host-approved capabilities. The guarded Exa sender uses pinned TCP and TLS and refuses redirects. Three local TLS fixtures cover the request, exact response limit, and refusal to send a second request.
+- The egress-isolated run passed 64 PublicWeb tests and six authorized adapter tests, independently of the four ignored live provider checks. Scoped adapter Clippy passed. Evidence is in `target/IMPL-06/phase6-regression-audit/publicweb-authored-qualification-e43ba9b/`.
