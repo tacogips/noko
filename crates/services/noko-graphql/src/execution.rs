@@ -1,5 +1,8 @@
 //! Isolated workflow execution and session-control GraphQL boundary.
 
+mod native_dispatch;
+pub use native_dispatch::{NativeDispatchFactory, NativeHost, NativeInputs};
+
 mod launch;
 mod read;
 pub use launch::{ExecutionFactory, SqliteExecutionProvider, TrustedWorkflow};

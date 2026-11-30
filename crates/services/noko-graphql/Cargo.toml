@@ -10,6 +10,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+noko-adapter = { path = "../noko-adapter" }
+noko-sandbox = { path = "../noko-sandbox" }
 noko-routine = { path = "../../foundation/noko-routine" }
 noko-clock = { path = "../../foundation/noko-clock" }
 noko-cron = { path = "../../foundation/noko-cron" }
@@ -37,5 +39,6 @@ tokio = { workspace = true, features = ["rt", "sync"] }
 tokio-util = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
+noko-procrun = { path = "../../foundation/noko-procrun" }
 tokio = { workspace = true, features = ["macros", "rt"] }
 noko-surface = { path = "../../core/noko-surface" }
