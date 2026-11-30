@@ -13,7 +13,8 @@ use noko_publicweb::{
 use tokio_util::sync::CancellationToken;
 
 const PAGE: &str = "https://chromium-fixture.invalid/";
-const SCRIPT: &str = "https://chromium-fixture.invalid/application.js";
+const FINAL: &str = "https://redirected-fixture.invalid/directory/page#section";
+const SCRIPT: &str = "https://redirected-fixture.invalid/directory/application.js";
 
 #[derive(Default)]
 struct SyntheticFetch(Mutex<Vec<String>>);
@@ -34,14 +35,21 @@ impl GuardedFetch for SyntheticFetch {
             let (content_type, body) = match url {
                 PAGE => (
                     "text/html",
-                    r#"<!DOCTYPE html><head><link rel="icon" href="data:,"></head><body><p id="result">unrendered fixture</p><img src="/blocked.png"><script src="/application.js"></script></body>"#,
+                    r#"<!DOCTYPE html><head><link rel="icon" href="data:,"></head><body><p id="result">unrendered fixture</p><img src="/blocked.png"><script src="application.js"></script></body>"#,
                 ),
                 SCRIPT => (
                     "text/javascript",
-                    "document.querySelector('#result').textContent = document.cookie ? 'cookie leaked' : 'synthetic script rendered';",
+                    "document.querySelector('#result').textContent = document.cookie ? 'cookie leaked' : location.href + ' | ' + document.currentScript.src;",
                 ),
                 _ => return Err(FetchError::PatternMismatch),
             };
+            if url == PAGE {
+                self.0.lock().unwrap().push(FINAL.to_owned());
+                budget.requests_remaining = budget
+                    .requests_remaining
+                    .checked_sub(1)
+                    .ok_or(FetchError::BudgetExceeded)?;
+            }
             budget.requests_remaining = budget
                 .requests_remaining
                 .checked_sub(1)
@@ -55,7 +63,7 @@ impl GuardedFetch for SyntheticFetch {
             headers.insert(header::SET_COOKIE, "fixture=discard".parse().unwrap());
             Ok(FetchResponse {
                 status: 200,
-                url: url.to_owned(),
+                url: if url == PAGE { FINAL } else { url }.to_owned(),
                 headers,
                 body: body.as_bytes().to_vec(),
             })
@@ -102,11 +110,11 @@ async fn confined_chromium_renders_only_synthetic_responses() {
     let cancel = CancellationToken::new();
     let mut mediator = Mediator::new(&fetch, &[], None, Duration::from_secs(20), &cancel);
     let text = bridge
-        .render(PAGE, Duration::ZERO, 100, &mut mediator)
+        .render(PAGE, Duration::ZERO, 256, &mut mediator)
         .await
         .expect("the actual confined Playwright bridge must render and shut down cleanly");
-    assert_eq!(text, "synthetic script rendered");
-    assert_eq!(*fetch.0.lock().unwrap(), [PAGE, SCRIPT]);
+    assert_eq!(text, format!("{FINAL} | {SCRIPT}"));
+    assert_eq!(*fetch.0.lock().unwrap(), [PAGE, FINAL, SCRIPT]);
     assert_eq!(fs::read_dir(&stage_parent).unwrap().count(), 0);
     fs::remove_dir_all(root).unwrap();
 }

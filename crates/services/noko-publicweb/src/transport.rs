@@ -563,7 +563,9 @@ mod tests {
             )
             .await;
         assert!(matches!(result, Err(FetchError::PatternMismatch)));
-        assert_eq!(transport.seen.lock().unwrap().len(), 1);
+        let seen = transport.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "https://safe.example/");
         assert_eq!(budget.requests_remaining, 98);
     }
 

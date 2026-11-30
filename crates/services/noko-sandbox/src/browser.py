@@ -34,7 +34,8 @@ async def main():
             try:
                 async with lock:
                     print(json.dumps({"url": request.url, "method": request.method,
-                                      "resource_type": request.resource_type}), flush=True)
+                                      "resource_type": request.resource_type,
+                                      "main_navigation": request.is_navigation_request() and request.frame == page.main_frame}), flush=True)
                     line = await asyncio.to_thread(sys.stdin.readline)
                     reply = json.loads(line)
                 if not reply.get("ok"):

@@ -46,6 +46,7 @@ enum Frame {
         url: String,
         method: String,
         resource_type: String,
+        main_navigation: bool,
     },
     Result {
         result: String,
@@ -76,6 +77,18 @@ impl BrowserBridge for ConfinedBrowserBridge {
             if url.len() > 4096 || max_text_chars == 0 || max_text_chars > 20_000 {
                 return Err(BrowserError::Blocked);
             }
+            let initial = mediator
+                .route(RouteRequest {
+                    url,
+                    method: "GET",
+                    resource_type: "document",
+                })
+                .await?;
+            let final_url = crate::url::parse_destination(&initial.url, &[])
+                .map_err(|_| BrowserError::Blocked)?;
+            let mut request_url = final_url.clone();
+            request_url.set_fragment(None);
+            let mut initial = Some(initial);
             let mut stage =
                 StagedBridge::create(&self.stage_parent).map_err(|_| BrowserError::Unavailable)?;
             #[cfg(test)]
@@ -145,7 +158,7 @@ impl BrowserBridge for ConfinedBrowserBridge {
             }));
             let remaining = mediator.deadline.saturating_duration_since(Instant::now());
             let cfg = Config {
-                url,
+                url: final_url.as_str(),
                 timeout_ms: remaining.as_millis().min(u64::MAX as u128) as u64,
                 wait_ms: wait.as_millis().min(u64::MAX as u128) as u64,
                 max_text_chars,
@@ -169,17 +182,28 @@ impl BrowserBridge for ConfinedBrowserBridge {
                             url,
                             method,
                             resource_type,
+                            main_navigation,
                         } => {
                             if url.len() > 4096 || method.len() > 16 || resource_type.len() > 64 {
                                 return Err(BrowserError::Failed);
                             }
-                            let response = mediator
-                                .route(RouteRequest {
-                                    url: &url,
-                                    method: &method,
-                                    resource_type: &resource_type,
-                                })
-                                .await;
+                            let response = if main_navigation && initial.is_some() {
+                                if method != "GET"
+                                    || resource_type != "document"
+                                    || url != request_url.as_str()
+                                {
+                                    return Err(BrowserError::Failed);
+                                }
+                                initial.take().ok_or(BrowserError::Failed)
+                            } else {
+                                mediator
+                                    .route(RouteRequest {
+                                        url: &url,
+                                        method: &method,
+                                        resource_type: &resource_type,
+                                    })
+                                    .await
+                            };
                             let reply = match response {
                                 Ok(response) => {
                                     if response.body.len() > MAX_RESPONSE_BYTES {
@@ -343,7 +367,7 @@ mod tests {
                 headers.insert(hyper::header::SET_COOKIE, "private=value".parse().unwrap());
                 Ok(crate::transport::FetchResponse {
                     status: 200,
-                    url: "https://example.test/".into(),
+                    url: "https://example.test/#section".into(),
                     headers,
                     body: b"safe".to_vec(),
                 })
@@ -374,7 +398,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn concrete_bridge_mediates_fixture_and_cleans_stage() {
-        let script = "import json,sys,base64\nconfig=json.loads(sys.stdin.readline())\nprint(json.dumps({'url':config['url'],'method':'GET','resource_type':'document'}),flush=True)\nr=json.loads(sys.stdin.readline())\nassert r['ok'] and 'set-cookie' not in r['headers']\nprint(json.dumps({'result':base64.b64decode(r['body']).decode()}),flush=True)\n";
+        let script = "import json,sys,base64\nconfig=json.loads(sys.stdin.readline())\nprint(json.dumps({'url':config['url'].split('#')[0],'method':'GET','resource_type':'document','main_navigation':True}),flush=True)\nr=json.loads(sys.stdin.readline())\nassert r['ok'] and 'set-cookie' not in r['headers']\nprint(json.dumps({'result':base64.b64decode(r['body']).decode()}),flush=True)\n";
         let (bridge, root) = fixture_bridge(script);
         let cancel = tokio_util::sync::CancellationToken::new();
         let fetch = FakeFetch;
@@ -385,6 +409,26 @@ mod tests {
             .unwrap();
         assert_eq!(result, "safe");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::remove_dir(root).unwrap();
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn initial_response_is_reserved_for_exact_main_frame_without_fragment() {
+        let script = "import json,sys\nc=json.loads(sys.stdin.readline())\nu=c['url'].split('#')[0]\nassert c['url'].endswith('#section')\nfor main in (False, True, True):\n print(json.dumps({'url':u,'method':'GET','resource_type':'document','main_navigation':main}),flush=True)\n assert json.loads(sys.stdin.readline())['ok']\nprint(json.dumps({'result':'ok'}),flush=True)\n";
+        let (bridge, root) = fixture_bridge(script);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut mediator = Mediator::new(&FakeFetch, &[], None, Duration::from_secs(5), &cancel);
+        assert_eq!(
+            bridge
+                .render("https://example.test/", Duration::ZERO, 100, &mut mediator)
+                .await
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            mediator.budget.requests_remaining,
+            super::super::MAX_REQUESTS - 3
+        );
         std::fs::remove_dir(root).unwrap();
     }
     #[cfg(unix)]
