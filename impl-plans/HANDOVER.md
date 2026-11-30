@@ -1,13 +1,16 @@
 # noko CLI + D20 Official Plugins — Session Handover
 
-**Updated**: 2026-11-29 20:13 (JST)  
-**Repository**: `/Users/taco/gits/tacogips/noko`  
-**`main` HEAD**: `5b31e6e` (ALL completed work merged on `main`, **0 leftover worktrees**; `noko-archtest` `28/28`, default core `nextest` `1,030/1,030`, `cargo fmt -- --check` and `cargo clippy --all-targets --locked -- -D warnings` passing; Option A active: narrowed `default-members` + `cargo-hakari` `noko-workspace-hack`; `0` Rust files `>= 1,000` lines)  
+**Updated**: 2026-11-30 (JST)
+
+**Repository**: `/Users/taco/gits/tacogips/noko`
+
+**Phase 5 integration**: `50267f6`. Default-member Nextest passed 1,564 tests with three skipped. All 28 architecture tests, formatting, strict Clippy, and the 132-job Lean build passed. Option A and the zero-dependency `noko-surface` exclusion remain in effect.
+
 **Milestone Boundary**: Complete `noko` CLI + D20 Official Plugins (Phases 0–7) + end-to-end CLI review & iterative improvement loop. **STOP before Phase 8 GPUI Desktop Dashboard (`noko-app`).**
 
 ---
 
-## 1. Completed & Merged on `main` (All Worktrees Cleaned)
+## 1. Completed and Merged on `main`
 
 | Wave | Scope | Commit | Status |
 |---|---|---|---|
@@ -23,28 +26,26 @@
 | D22 | Workflow Node Container Selection & Registered Environment Default Container (`decisions.md`, `p6-sandbox-publicweb.md`, `p7-cli-noko-root.md`) | `e10aeb7` | Recorded on `main` |
 | Option A | Narrowed `default-members` to core/CLI + `cargo-hakari` (`crates/foundation/noko-workspace-hack` + `.config/hakari.toml` with `noko-surface` & SQLite isolation excludes) | `2c9f8c4` | Landed on `main` |
 | `IMPL-05` Part 1 | `noko-work` (5,198 LOC), `noko-dirtxn` (1,252 LOC), `noko-retention` (3,171 LOC), `noko-fsafe` ops + `noko-pkg`/`noko-registry` scaffolds + `cargo-hakari` refresh (`1,030/1,030` core tests, `28/28` `noko-archtest`) | `5b31e6e` | Merged & cleaned |
+| `IMPL-05-CONT` | Package and registry implementations, publication rollback, recovery, and archive of both task plans | `50267f6` | Merged |
 
 ---
 
-## 2. Next Wave to Launch (`IMPL-05-CONT`)
+## 2. Next Wave to Launch (`IMPL-06`)
 
-Create a fresh worktree off `main` (e.g., `/Users/taco/gits/tacogips/noko-impl-05b`, branch `impl/p5b-pkg-registry`) and implement ONLY the remaining 2 Phase 5 crates (already scaffolded & wired into `Cargo.toml` and `noko-workspace-hack` on `main`):
-1. `crates/core/noko-pkg` (`impl-plans/active/p5-pkg-registry.md` / `p5-06*.md`)
-2. `crates/core/noko-registry` (`impl-plans/active/p5-pkg-registry.md` / `p5-07*.md`)
-
-Verify, merge into `main`, refresh `cargo hakari generate && cargo hakari manage-deps --yes` (preserving `noko-surface` zero-dep exclusion), and immediately delete `<wt>/target` and remove `<wt>`.
+Create a fresh worktree from `main` on `impl/p6-server-sandbox-publicweb-pluginhost`.
+Follow `p6-server-http-graphql.md`, `p6-sandbox-publicweb.md`, and `p6-plugin-host-catalog.md`.
+Implement D22 `Runtime::Default`, concrete versus registered default container selection,
+and the per-environment `ContainerRegistry`. Verify and merge before starting Phase 7.
+Phase 5 evidence is under `target/phase5-completion`.
 
 ---
 
-## 3. Queued Waves (Launch Only When User Resumes)
+## 3. Waves After Phase 6
 
-1. **`IMPL-06`** (`impl/p6-server-sandbox-publicweb-pluginhost`, depends on `IMPL-05`):
-   - Plans: `p6-server-http-graphql.md`, `p6-sandbox-publicweb.md`, `p6-plugin-host-catalog.md`.
-   - **Must include D22**: `Runtime::Default` in `noko-workflow` + `ContainerSelection::{Default, Concrete(ContainerTarget)}` and per-environment `ContainerRegistry` (`~/.noko/nokoapp/containers.toml` + `NOKO_DEFAULT_CONTAINER_{RUNTIME,IMAGE,PROFILE}`) in `noko-sandbox`.
-2. **`IMPL-07`** (`impl/p7-cli-noko-root`, depends on `IMPL-06`):
+1. **`IMPL-07`** (`impl/p7-cli-noko-root`, depends on `IMPL-06`):
    - Plans: `p7-cli-noko-root.md`, `p7-bots-pairing.md`, `p7-ask-routing.md`.
    - **Must include D22**: `noko sandbox container {list,register,remove,default,show}` CLI subcommands.
-3. **End-to-End CLI Smoke Tests & Adversarial Review Loop** (after `IMPL-07` merges):
+2. **End-to-End CLI Smoke Tests & Adversarial Review Loop** (after `IMPL-07` merges):
    - Build and smoke-test real `noko` CLI and official `noko-*` plugin binaries.
    - Run a final `riela` adversarial review & improvement pass across the entire CLI + plugin workspace (also cleaning up remaining `unused_dependencies` warnings).
    - Verify `cargo fmt -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace --locked`, `noko-archtest`, `cd formal && lake build`, Privacy Gate, and `0` leftover worktrees.

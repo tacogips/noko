@@ -3,7 +3,7 @@
 **Plan ID**: `p5-06-noko-registry`
 **Status**: Completed
 **Parent Umbrellas**: `impl-plans/active/p5-pkg-registry.md` (T3–T5)
-**Plan Path**: `impl-plans/active/p5-06-noko-registry.md`
+**Plan Path**: `impl-plans/completed/p5-06-noko-registry.md`
 **Depends On**: `[]`
 **Design Reference**: `design-docs/specs/design-work-pkg-registry.md` (§§1.1–1.3, 6.1–6.4, 7.4, 9.1 `D21-W6-09`, `D21-W6-10`, 10.1 `IMPL-05-DR-02`, `IMPL-05-DR-05`, `IMPL-05-DR-06`); `formal/NokoSpec/Runtime/{PkgRegistryResolve,DirTxnAtomicity}.lean`
 

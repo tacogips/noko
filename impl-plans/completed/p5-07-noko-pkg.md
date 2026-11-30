@@ -1,9 +1,9 @@
 # IMPL-05-CONT Wave 2: Package Manager Crate (`crates/core/noko-pkg`)
 
 **Plan ID**: `p5-07-noko-pkg`
-**Status**: In Progress
+**Status**: Completed
 **Parent Umbrellas**: `impl-plans/active/p5-pkg-registry.md` (T1–T2)
-**Plan Path**: `impl-plans/active/p5-07-noko-pkg.md`
+**Plan Path**: `impl-plans/completed/p5-07-noko-pkg.md`
 **Depends On**: `p5-06-noko-registry`
 **Design Reference**: `design-docs/specs/design-work-pkg-registry.md` (§§1.1–1.3, 5.1–5.3, 7.4, 9.1 `D21-W6-05`..`D21-W6-07`, `D21-W6-09`, 10.1 `IMPL-05-DR-02`, `IMPL-05-DR-03`, `IMPL-05-DR-06`); `design-docs/specs/dependencies.md` (`IMPL-05-DR-03`); `formal/NokoSpec/Runtime/PkgRegistryResolve.lean`
 
@@ -133,12 +133,12 @@ For every command retain complete stdout/stderr under `target/IMPL-05-CONT/p5-07
 
 ### Completion Criteria
 - [x] The three installed-integrity regressions demonstrate trusted-lock verification for both resolver paths and locked replay, including matching-digest controls and preserved state on rejection.
-- [ ] All `noko-pkg` modules (T1–T2) implemented under `unsafe_code = "forbid"` with every `.rs` file `< 1000` lines
-- [ ] All `PkgRegistryResolve.lean`, `D21-W6-05`..`D21-W6-07`, `D21-W6-09`, and `IMPL-05-DR-03` (including 32-bit & ZIP64 descriptors and streaming output bounds) regressions pass
-- [ ] Both IMPL-05-CONT-DES-01 and IMPL-05-CONT-DES-02 public-entry regressions pass
-- [ ] All verification commands exit `0` and Progress Log updated
-- [ ] Record every §§1, 3 and 4 requirement and each completion item against a normal public entry point, a named regression with its observed result, and the corresponding Lean definition/theorem where modeled. Explain filesystem and other integration assertions outside the model. Keep the coverage record with the task-local evidence.
-- [ ] Independent defensive source review confirms the public paths enforce the contracts. Fix findings, repeat the relevant checks, and record the final logs and positive executed count in this plan's progress log.
+- [x] All `noko-pkg` modules (T1–T2) implemented under `unsafe_code = "forbid"` with every `.rs` file `< 1000` lines
+- [x] All `PkgRegistryResolve.lean`, `D21-W6-05`..`D21-W6-07`, `D21-W6-09`, and `IMPL-05-DR-03` (including 32-bit & ZIP64 descriptors and streaming output bounds) regressions pass
+- [x] Both IMPL-05-CONT-DES-01 and IMPL-05-CONT-DES-02 public-entry regressions pass
+- [x] All verification commands exit `0` and Progress Log updated
+- [x] Record every §§1, 3 and 4 requirement and each completion item against a normal public entry point, a named regression with its observed result, and the corresponding Lean definition/theorem where modeled. Explain filesystem and other integration assertions outside the model. Keep the coverage record with the task-local evidence.
+- [x] Independent defensive source review confirms the public paths enforce the contracts. Fix findings, repeat the relevant checks, and record the final logs and positive executed count in this plan's progress log.
 
 ---
 
@@ -1296,6 +1296,12 @@ fingerprints matched across both crate trees. Compared with the prior
 accepted crate snapshots, only the four publication files changed.
 The latest path preflight found zero overlap with the main worktree's
 committed changes or its 37 local paths.
+
+The serial integration on the merged source passed 1,564 default-member
+tests with three skipped, 28 architecture tests, strict Clippy,
+formatting, and the 132-job Lean build. The dependency refresh found no
+changes to generate. All 1,111 staged Rust files were below 1,000 lines.
+Preserved evidence is under `target/phase5-completion`.
 
 The read-only merge preflight compared the 195 current Phase 5 paths
 with the 3 committed changes on main since the merge base and the
