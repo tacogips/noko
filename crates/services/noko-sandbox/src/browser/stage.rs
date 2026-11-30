@@ -1,11 +1,60 @@
 //! Private browser state whose cleanup is bound to the directory created for the launch.
-use noko_fsafe::{Container, FileKind, FsafeError, Root, current_euid};
+use noko_fsafe::{
+    Container, ContainerCreateError, FileKind, FsafeError, Root, SyncMode, current_euid,
+};
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
 
 const SCRIPT: &str = "bridge.py";
+
+/// Validated and pinned authority for browser stage creation.
+pub struct BrowserStageParent {
+    root: Root,
+    path: PathBuf,
+}
+
+impl BrowserStageParent {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let path = fs::canonicalize(path)?;
+        let root = Root::open(&path, true, None).map_err(io_error)?;
+        check_parent(&root)?;
+        Ok(Self { root, path })
+    }
+
+    pub fn validate(&self) -> io::Result<()> {
+        check_parent(&self.root)?;
+        let current = Root::open(&self.path, true, None).map_err(io_error)?;
+        if current.identity() != self.root.identity() {
+            return Err(identity_changed());
+        }
+        Ok(())
+    }
+
+    pub fn create(self) -> io::Result<BrowserStage> {
+        self.create_classified().map_err(|error| match error {
+            BrowserStageCreateError::NoStage(error) | BrowserStageCreateError::Uncertain(error) => {
+                error
+            }
+        })
+    }
+
+    /// Create a stage, classifying errors at the creation boundary.
+    pub fn create_classified(self) -> Result<BrowserStage, BrowserStageCreateError> {
+        self.validate().map_err(BrowserStageCreateError::NoStage)?;
+        BrowserStage::create_pinned(self.root, self.path)
+    }
+}
+
+/// A failed stage creation and whether a directory may remain.
+#[derive(Debug)]
+pub enum BrowserStageCreateError {
+    /// No directory was created, or its identity-bound retirement was synced.
+    NoStage(io::Error),
+    /// A directory may remain and its admission slot must stay fenced.
+    Uncertain(io::Error),
+}
 
 /// Owner of one newly created, identity-pinned browser directory.
 pub struct BrowserStage {
@@ -17,30 +66,44 @@ pub struct BrowserStage {
 impl BrowserStage {
     /// Allocate a private stage and write the exact bridge through its pinned root.
     pub fn create(parent: &Path) -> io::Result<Self> {
-        let directory = fs::canonicalize(parent)?;
-        let parent = Root::open(&directory, true, None).map_err(io_error)?;
-        check_parent(&parent)?;
-        let container =
-            Container::create_at(parent.open_dir("").map_err(io_error)?, "noko-publicweb-")
-                .map_err(io_error)?;
+        BrowserStageParent::open(parent)?.create()
+    }
+
+    fn create_pinned(parent: Root, directory: PathBuf) -> Result<Self, BrowserStageCreateError> {
+        let pinned = parent
+            .open_dir("")
+            .map_err(io_error)
+            .map_err(BrowserStageCreateError::NoStage)?;
+        let container = Container::create_at_classified(pinned, "noko-publicweb-").map_err(
+            |error| match error {
+                ContainerCreateError::NoCreate(error) => {
+                    BrowserStageCreateError::NoStage(io_error(error))
+                }
+                ContainerCreateError::Uncertain(error) => {
+                    BrowserStageCreateError::Uncertain(io_error(error))
+                }
+            },
+        )?;
         if container.path().parent() != Some(directory.as_path()) {
-            return Err(identity_changed());
+            return Err(BrowserStageCreateError::Uncertain(identity_changed()));
         }
         let name = container
             .path()
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or_else(identity_changed)?
+            .ok_or_else(|| BrowserStageCreateError::Uncertain(identity_changed()))?
             .to_owned();
         let stage = Self {
             container,
             parent,
             name,
         };
-        stage.require_identity()?;
+        stage
+            .require_identity()
+            .map_err(BrowserStageCreateError::Uncertain)?;
         if let Err(error) = stage.write_script(crate::BROWSER_BRIDGE_SCRIPT.as_bytes()) {
-            stage.retire()?;
-            return Err(error);
+            stage.retire().map_err(BrowserStageCreateError::Uncertain)?;
+            return Err(BrowserStageCreateError::NoStage(error));
         }
         Ok(stage)
     }
@@ -96,7 +159,7 @@ impl BrowserStage {
         self.require_identity()?;
         #[cfg(target_os = "linux")]
         {
-            linux::retire(self)
+            linux::retire(self)?;
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -122,8 +185,11 @@ impl BrowserStage {
             self.require_identity()?;
             self.parent
                 .remove_private_empty_dir_at(&self.name, self.root().identity())
-                .map_err(io_error)
+                .map_err(io_error)?;
         }
+        self.parent
+            .sync_dir(SyncMode::StandardFsync)
+            .map_err(io_error)
     }
 }
 
@@ -272,6 +338,23 @@ mod linux {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replaced_parent_is_classified_before_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("parent");
+        fs::create_dir(&path).unwrap();
+        let parent = BrowserStageParent::open(&path).unwrap();
+        let original = root.path().join("original");
+        fs::rename(&path, &original).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            parent.create_classified(),
+            Err(BrowserStageCreateError::NoStage(_))
+        ));
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&original).unwrap().count(), 0);
+    }
 
     #[test]
     fn staging_refuses_parents_other_users_can_write() {

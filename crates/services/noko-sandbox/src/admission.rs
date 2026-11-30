@@ -48,6 +48,7 @@ pub struct AdmissionPool {
     capacity: u8,
     wait_timeout: Duration,
     minimum_remaining: Duration,
+    quarantine_fenced: bool,
 }
 
 /// Dropping the lease closes every slot descriptor and releases its weight.
@@ -156,9 +157,18 @@ impl AdmissionPool {
             capacity,
             wait_timeout,
             minimum_remaining,
+            quarantine_fenced: false,
         };
         pool.verify_root()?;
         Ok(pool)
+    }
+
+    /// Opt in to treating fenced slots as individually unavailable. Intended for
+    /// bounded browser stages whose orphan charges must not block healthy slots.
+    #[must_use]
+    pub fn with_fenced_slot_quarantine(mut self) -> Self {
+        self.quarantine_fenced = true;
+        self
     }
 
     /// Resolve the host-only directory binding from injected workflow environment.
@@ -308,16 +318,16 @@ impl AdmissionPool {
             );
             if lock(&lock_file)? {
                 let mut marker = [0; 1];
-                file.rewind()
+                let count = file
+                    .rewind()
                     .and_then(|()| file.read(&mut marker))
-                    .map_err(|_| blocked("cannot read admission fail-stop marker"))
-                    .and_then(|count| {
-                        if count == 0 {
-                            Ok(())
-                        } else {
-                            Err(blocked("admission slot requires shutdown recovery"))
-                        }
-                    })?;
+                    .map_err(|_| blocked("cannot read admission fail-stop marker"))?;
+                if count != 0 {
+                    if self.quarantine_fenced {
+                        continue;
+                    }
+                    return Err(blocked("admission slot requires shutdown recovery"));
+                }
                 slots.push((name, identity, lock_file, file));
             }
             if slots.len() == usize::from(weight) {
@@ -396,6 +406,8 @@ fn open_or_create(path: &Path) -> Result<Root, AdmissionError> {
                     Ok(()) | Err(FsafeError::AlreadyExists) => {}
                     Err(_) => return Err(unavailable()),
                 }
+                root.sync_dir(SyncMode::StandardFsync)
+                    .map_err(|_| unavailable())?;
                 root.open_dir(name).map_err(|_| unavailable())?
             }
             Err(_) => return Err(unavailable()),

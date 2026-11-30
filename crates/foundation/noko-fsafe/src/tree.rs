@@ -186,11 +186,25 @@ impl Container {
     }
     /// Create a new container directly beneath a caller-pinned parent.
     pub fn create_at(parent: Root, prefix: &str) -> Result<Self, FsafeError> {
+        Self::create_at_classified(parent, prefix).map_err(|error| match error {
+            crate::ContainerCreateError::NoCreate(error)
+            | crate::ContainerCreateError::Uncertain(error) => error,
+        })
+    }
+    /// Create beneath a pinned parent, distinguishing pre-mutation failures.
+    pub fn create_at_classified(
+        parent: Root,
+        prefix: &str,
+    ) -> Result<Self, crate::ContainerCreateError> {
         if !valid_component(prefix.as_bytes()) {
-            return Err(FsafeError::InvalidPath);
+            return Err(crate::ContainerCreateError::NoCreate(
+                FsafeError::InvalidPath,
+            ));
         }
-        let path = parent.stable_path()?;
-        Self::create_under(parent, &path, prefix)
+        let path = parent
+            .stable_path()
+            .map_err(crate::ContainerCreateError::NoCreate)?;
+        Self::create_under(parent, &path, prefix).map_err(crate::ContainerCreateError::Uncertain)
     }
     fn create_under(parent: Root, temp_dir: &Path, prefix: &str) -> Result<Self, FsafeError> {
         let name = format!("{prefix}{}", uuid::Uuid::new_v4().simple());

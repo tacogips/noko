@@ -1,6 +1,6 @@
 //! Narrow, network-denied interactive browser process preparation.
 mod stage;
-pub use stage::BrowserStage;
+pub use stage::{BrowserStage, BrowserStageCreateError, BrowserStageParent};
 
 use crate::{
     HostPaths, NetworkPolicy, PluginRootAccess, SandboxBackend, SandboxError, SandboxIpcProfile,

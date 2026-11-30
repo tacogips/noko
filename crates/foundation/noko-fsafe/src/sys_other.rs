@@ -190,6 +190,12 @@ impl Container {
     pub fn create_at(_: Root, _: &str) -> Result<Self, FsafeError> {
         Err(FsafeError::Unsupported)
     }
+    /// Create beneath a pinned parent with a classified outcome.
+    pub fn create_at_classified(_: Root, _: &str) -> Result<Self, crate::ContainerCreateError> {
+        Err(crate::ContainerCreateError::NoCreate(
+            FsafeError::Unsupported,
+        ))
+    }
     /// Open a container.
     pub fn open(_: &Path, _: &str) -> Result<Self, FsafeError> {
         Err(FsafeError::Unsupported)

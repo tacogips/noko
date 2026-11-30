@@ -2,6 +2,16 @@
 #[cfg(unix)]
 mod acl;
 mod error;
+
+/// Whether container creation reached the filesystem mutation boundary.
+#[derive(Debug)]
+pub enum ContainerCreateError {
+    /// No creation syscall was attempted.
+    NoCreate(FsafeError),
+    /// Creation was attempted and its outcome is not proven safe.
+    Uncertain(FsafeError),
+}
+
 mod hooks;
 #[cfg(unix)]
 mod ops;

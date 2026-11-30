@@ -96,3 +96,37 @@ async fn fail_stop_survives_process_exit_and_pool_reopen() {
         ))
     );
 }
+
+#[tokio::test]
+async fn quarantined_slots_are_bounded_and_healthy_slots_reopen() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let pool = || {
+        AdmissionPool::new(temp.path(), 8, Duration::from_secs(1), Duration::ZERO)
+            .unwrap()
+            .with_fenced_slot_quarantine()
+    };
+    let cancel = CancellationToken::new();
+    let deadline = || Instant::now() + Duration::from_secs(2);
+    let first = pool();
+    let mut orphan = first.acquire(1, deadline(), &cancel).await.unwrap();
+    orphan.arm_fail_stop().unwrap();
+    drop(orphan);
+    let second = pool();
+    let mut leases = Vec::new();
+    for _ in 0..7 {
+        let mut lease = second.acquire(1, deadline(), &cancel).await.unwrap();
+        lease.arm_fail_stop().unwrap();
+        leases.push(lease);
+    }
+    assert!(matches!(
+        first.acquire(1, deadline(), &cancel).await,
+        Err(AdmissionError::TimedOut)
+    ));
+    let mut clean = leases.pop().unwrap();
+    clean
+        .confirm_stopped(ShutdownProof::ConfirmedStopped)
+        .unwrap();
+    drop(clean);
+    let reopened = pool();
+    assert!(reopened.acquire(1, deadline(), &cancel).await.is_ok());
+}

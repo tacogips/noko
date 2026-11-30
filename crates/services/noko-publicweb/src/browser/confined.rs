@@ -4,8 +4,11 @@ use super::{
     StagedBridge,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use noko_procrun::InteractiveChild;
-use noko_sandbox::{BrowserLaunch, BrowserLaunchError, HostPaths, spawn_browser_bridge};
+use noko_procrun::{InteractiveChild, ShutdownProof};
+use noko_sandbox::{
+    AdmissionLease, AdmissionPool, BrowserLaunch, BrowserLaunchError, BrowserStageCreateError,
+    BrowserStageParent, HostPaths, spawn_browser_bridge,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin, time::Duration};
 use tokio::{
@@ -18,6 +21,8 @@ const MAX_FRAME: usize = 512 * 1024;
 const MAX_REPLY: usize = 3 * 1024 * 1024;
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 const STOP_GRACE: Duration = Duration::from_millis(500);
+const STAGE_CAPACITY: u8 = 8;
+const POOL_DIRECTORY: &str = "publicweb-browser-admission";
 
 /// Host-owned interpreter and approved read-only runtime roots.
 pub struct ConfinedBrowserBridge {
@@ -30,6 +35,8 @@ pub struct ConfinedBrowserBridge {
     pub owner_home: PathBuf,
     #[cfg(test)]
     fixture: Option<&'static str>,
+    #[cfg(test)]
+    stage_failure: Option<bool>,
 }
 #[derive(Serialize)]
 struct Config<'a> {
@@ -62,9 +69,169 @@ struct Reply {
 
 struct Running {
     child: InteractiveChild,
-    stage: StagedBridge,
+    lifecycle: StageLifecycle,
     #[cfg(target_os = "linux")]
     witness: Option<noko_sandbox::browser_witness::BrowserNamespaceWitness>,
+}
+
+// An armed lease remains charged on every ambiguous exit, including dropped futures
+// and panicking blocking tasks. Only exact retirement after shutdown clears it.
+struct StageLifecycle {
+    stage: StagedBridge,
+    lease: AdmissionLease,
+    unlaunched: bool,
+}
+
+impl StageLifecycle {
+    fn mark_launching(
+        &mut self,
+        cancel: &tokio_util::sync::CancellationToken,
+        deadline: Instant,
+    ) -> Result<(), BrowserError> {
+        if cancel.is_cancelled() || Instant::now() >= deadline {
+            return Err(BrowserError::Failed);
+        }
+        self.unlaunched = false;
+        Ok(())
+    }
+
+    async fn reserve(
+        bridge: &ConfinedBrowserBridge,
+        mediator_cancel: &tokio_util::sync::CancellationToken,
+        deadline: Instant,
+    ) -> Result<Self, BrowserError> {
+        let app_path = bridge.app_root.clone();
+        let stage_path = bridge.stage_parent.clone();
+        let token = mediator_cancel.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            if token.is_cancelled() || Instant::now() >= deadline {
+                return Err(BrowserError::Failed);
+            }
+            let parent_path =
+                std::fs::canonicalize(&stage_path).map_err(|_| BrowserError::Unavailable)?;
+            let app = std::fs::canonicalize(&app_path).map_err(|_| BrowserError::Unavailable)?;
+            let app_authority =
+                BrowserStageParent::open(&app).map_err(|_| BrowserError::Unavailable)?;
+            let parent =
+                BrowserStageParent::open(&parent_path).map_err(|_| BrowserError::Unavailable)?;
+            if app.join(POOL_DIRECTORY).starts_with(&parent_path) {
+                return Err(BrowserError::Unavailable);
+            }
+            let pool_path = app.join(POOL_DIRECTORY);
+            let pool = AdmissionPool::new(
+                &pool_path,
+                STAGE_CAPACITY,
+                Duration::from_secs(1),
+                Duration::ZERO,
+            )
+            .map_err(|_| BrowserError::Unavailable)?
+            .with_fenced_slot_quarantine();
+            let pool_authority =
+                BrowserStageParent::open(&pool_path).map_err(|_| BrowserError::Unavailable)?;
+            app_authority
+                .validate()
+                .map_err(|_| BrowserError::Unavailable)?;
+            Ok((pool, parent, app_authority, pool_authority))
+        });
+        let (pool, parent, app_authority, pool_authority) = tokio::select! {
+            biased;
+            () = mediator_cancel.cancelled() => return Err(BrowserError::Failed),
+            () = sleep_until(deadline) => return Err(BrowserError::Failed),
+            result = prepared => result.map_err(|_| BrowserError::Unavailable)??,
+        };
+        let lease = pool
+            .acquire(1, deadline, mediator_cancel)
+            .await
+            .map_err(|_| BrowserError::Unavailable)?;
+        let token = mediator_cancel.clone();
+        #[cfg(test)]
+        let stage_failure = bridge.stage_failure;
+        let setup = tokio::task::spawn_blocking(move || {
+            let mut lease = lease;
+            if token.is_cancelled() || Instant::now() >= deadline {
+                return Err(BrowserError::Failed);
+            }
+            app_authority
+                .validate()
+                .map_err(|_| BrowserError::Unavailable)?;
+            pool_authority
+                .validate()
+                .map_err(|_| BrowserError::Unavailable)?;
+            parent.validate().map_err(|_| BrowserError::Unavailable)?;
+            lease
+                .arm_fail_stop()
+                .map_err(|_| BrowserError::Unavailable)?;
+            if token.is_cancelled() || Instant::now() >= deadline {
+                lease
+                    .confirm_stopped(ShutdownProof::ConfirmedStopped)
+                    .map_err(|_| BrowserError::Failed)?;
+                return Err(BrowserError::Failed);
+            }
+            if app_authority.validate().is_err()
+                || pool_authority.validate().is_err()
+                || parent.validate().is_err()
+            {
+                lease
+                    .confirm_stopped(ShutdownProof::ConfirmedStopped)
+                    .map_err(|_| BrowserError::Failed)?;
+                return Err(BrowserError::Unavailable);
+            }
+            #[cfg(test)]
+            let created = match stage_failure {
+                Some(false) => Err(BrowserStageCreateError::NoStage(std::io::Error::other(
+                    "injected pre-create failure",
+                ))),
+                Some(true) => {
+                    let stage = parent
+                        .create_classified()
+                        .map_err(|_| BrowserError::Unavailable)?;
+                    drop(stage);
+                    Err(BrowserStageCreateError::Uncertain(std::io::Error::other(
+                        "injected ambiguous failure",
+                    )))
+                }
+                None => parent.create_classified(),
+            };
+            #[cfg(not(test))]
+            let created = parent.create_classified();
+            let pinned = match created {
+                Ok(stage) => stage,
+                Err(BrowserStageCreateError::NoStage(_)) => {
+                    lease
+                        .confirm_stopped(ShutdownProof::ConfirmedStopped)
+                        .map_err(|_| BrowserError::Unavailable)?;
+                    return Err(BrowserError::Unavailable);
+                }
+                Err(BrowserStageCreateError::Uncertain(_)) => {
+                    return Err(BrowserError::Unavailable);
+                }
+            };
+            let stage = StagedBridge {
+                script: pinned.script(),
+                pinned,
+                cleanup_on_drop: false,
+            };
+            Ok(Self {
+                stage,
+                lease,
+                unlaunched: true,
+            })
+        });
+        tokio::select! {
+            biased;
+            () = mediator_cancel.cancelled() => Err(BrowserError::Failed),
+            () = sleep_until(deadline) => Err(BrowserError::Failed),
+            result = setup => result.map_err(|_| BrowserError::Failed)?,
+        }
+    }
+}
+
+impl Drop for StageLifecycle {
+    fn drop(&mut self) {
+        if self.unlaunched && self.stage.pinned.retire().is_ok() {
+            let _ = self.lease.confirm_stopped(ShutdownProof::ConfirmedStopped);
+        }
+    }
 }
 
 impl BrowserBridge for ConfinedBrowserBridge {
@@ -91,8 +258,10 @@ impl BrowserBridge for ConfinedBrowserBridge {
             let mut request_url = final_url.clone();
             request_url.set_fragment(None);
             let mut initial = Some(initial);
-            let mut stage =
-                StagedBridge::create(&self.stage_parent).map_err(|_| BrowserError::Unavailable)?;
+            let mut lifecycle =
+                StageLifecycle::reserve(self, mediator.cancel, mediator.deadline).await?;
+            lifecycle.mark_launching(mediator.cancel, mediator.deadline)?;
+            let stage = &lifecycle.stage;
             #[cfg(test)]
             let fixture_child = if let Some(fixture) = self.fixture {
                 use std::os::unix::fs::PermissionsExt;
@@ -121,7 +290,6 @@ impl BrowserBridge for ConfinedBrowserBridge {
             let fixture_child: Option<InteractiveChild> = None;
             // Dropping a future can kill the original process group, but cannot attest to
             // detached descendants. Keep the private stage until normal shutdown is verified.
-            stage.cleanup_on_drop = false;
             let (child, needs_witness) = if let Some(child) = fixture_child {
                 (child, false)
             } else {
@@ -146,7 +314,7 @@ impl BrowserBridge for ConfinedBrowserBridge {
                     Ok(child) => (child, true),
                     Err(error) => {
                         if matches!(error, BrowserLaunchError::Unavailable) {
-                            retire_stage(stage, Instant::now() + STOP_GRACE).await?;
+                            retire_stage(lifecycle, Instant::now() + STOP_GRACE).await?;
                         }
                         return Err(BrowserError::Unavailable);
                     }
@@ -176,7 +344,7 @@ impl BrowserBridge for ConfinedBrowserBridge {
             let _ = needs_witness;
             let mut running = Running {
                 child,
-                stage,
+                lifecycle,
                 #[cfg(target_os = "linux")]
                 witness,
             };
@@ -313,7 +481,7 @@ impl BrowserBridge for ConfinedBrowserBridge {
                 Err(error) => Err(error),
             };
             if result.is_ok() {
-                retire_stage(running.stage, deadline.min(Instant::now() + STOP_GRACE)).await?;
+                retire_stage(running.lifecycle, deadline.min(Instant::now() + STOP_GRACE)).await?;
             } else {
                 let stop_deadline = Instant::now() + STOP_GRACE;
                 let stopped = timeout_at(stop_deadline, async {
@@ -334,7 +502,7 @@ impl BrowserBridge for ConfinedBrowserBridge {
                 // Group shutdown alone does not prove that detached Chromium
                 // descendants stopped. Keep the pinned stage on uncertainty.
                 if matches!(stopped, Ok(Ok(()))) {
-                    let _ = retire_stage(running.stage, stop_deadline).await;
+                    let _ = retire_stage(running.lifecycle, stop_deadline).await;
                 }
             }
             result
@@ -343,8 +511,22 @@ impl BrowserBridge for ConfinedBrowserBridge {
 }
 // A timed-out or cancelled caller cannot discard directory authority. Once
 // submitted, the blocking job owns the pin until cleanup succeeds or fails.
-async fn retire_stage(stage: StagedBridge, deadline: Instant) -> Result<(), BrowserError> {
-    let retirement = tokio::task::spawn_blocking(move || stage.pinned.retire());
+async fn retire_stage(
+    mut lifecycle: StageLifecycle,
+    deadline: Instant,
+) -> Result<(), BrowserError> {
+    let retirement = tokio::task::spawn_blocking(move || {
+        lifecycle.unlaunched = false;
+        lifecycle
+            .stage
+            .pinned
+            .retire()
+            .map_err(|_| BrowserError::Failed)?;
+        lifecycle
+            .lease
+            .confirm_stopped(ShutdownProof::ConfirmedStopped)
+            .map_err(|_| BrowserError::Failed)
+    });
     match timeout_at(deadline, retirement).await {
         Ok(Ok(Ok(()))) => Ok(()),
         _ => Err(BrowserError::Failed),
@@ -398,6 +580,178 @@ async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Vec<u8>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn durable_stage_admission_reuses_only_verified_retirement() {
+        let (bridge, root) = fixture_bridge("");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let deadline = || Instant::now() + Duration::from_secs(3);
+        let first = StageLifecycle::reserve(&bridge, &cancel, deadline())
+            .await
+            .unwrap();
+        let second = StageLifecycle::reserve(&bridge, &cancel, deadline())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&bridge.stage_parent).unwrap().count(), 2);
+        retire_stage(first, deadline()).await.unwrap();
+        retire_stage(second, deadline()).await.unwrap();
+        let mut abandoned = StageLifecycle::reserve(&bridge, &cancel, deadline())
+            .await
+            .unwrap();
+        abandoned.unlaunched = false;
+        drop(abandoned);
+        for _ in 0..3 {
+            let healthy = StageLifecycle::reserve(&bridge, &cancel, deadline())
+                .await
+                .unwrap();
+            retire_stage(healthy, deadline()).await.unwrap();
+            assert_eq!(std::fs::read_dir(&bridge.stage_parent).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn expired_cancelled_and_invalid_parent_do_not_fence() {
+        use std::os::unix::fs::PermissionsExt;
+        let (bridge, root) = fixture_bridge("");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        assert!(
+            StageLifecycle::reserve(&bridge, &cancel, Instant::now())
+                .await
+                .is_err()
+        );
+        cancel.cancel();
+        assert!(
+            StageLifecycle::reserve(&bridge, &cancel, Instant::now() + Duration::from_secs(2))
+                .await
+                .is_err()
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        std::fs::set_permissions(&bridge.stage_parent, std::fs::Permissions::from_mode(0o777))
+            .unwrap();
+        assert!(
+            StageLifecycle::reserve(&bridge, &cancel, Instant::now() + Duration::from_secs(2))
+                .await
+                .is_err()
+        );
+        std::fs::set_permissions(&bridge.stage_parent, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let lifecycle =
+            StageLifecycle::reserve(&bridge, &cancel, Instant::now() + Duration::from_secs(2))
+                .await
+                .unwrap();
+        drop(lifecycle);
+        assert_eq!(std::fs::read_dir(&bridge.stage_parent).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn classified_failures_preserve_exact_capacity() {
+        let (mut bridge, root) = fixture_bridge("");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let deadline = || Instant::now() + Duration::from_secs(3);
+        bridge.stage_failure = Some(false);
+        assert!(
+            StageLifecycle::reserve(&bridge, &cancel, deadline())
+                .await
+                .is_err()
+        );
+        assert!(
+            StageLifecycle::reserve(&bridge, &cancel, Instant::now())
+                .await
+                .is_err()
+        );
+        cancel.cancel();
+        assert!(
+            StageLifecycle::reserve(&bridge, &cancel, deadline())
+                .await
+                .is_err()
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        bridge.stage_failure = None;
+        let mut expired = StageLifecycle::reserve(&bridge, &cancel, deadline())
+            .await
+            .unwrap();
+        assert!(expired.mark_launching(&cancel, Instant::now()).is_err());
+        drop(expired);
+        let mut cancelled = StageLifecycle::reserve(&bridge, &cancel, deadline())
+            .await
+            .unwrap();
+        let ready_cancel = tokio_util::sync::CancellationToken::new();
+        ready_cancel.cancel();
+        assert!(cancelled.mark_launching(&ready_cancel, deadline()).is_err());
+        drop(cancelled);
+        let mut leases = Vec::new();
+        for _ in 0..8 {
+            leases.push(
+                StageLifecycle::reserve(&bridge, &cancel, deadline())
+                    .await
+                    .unwrap(),
+            );
+        }
+        for lease in leases {
+            retire_stage(lease, deadline()).await.unwrap();
+        }
+        bridge.stage_failure = Some(true);
+        assert!(
+            StageLifecycle::reserve(&bridge, &cancel, deadline())
+                .await
+                .is_err()
+        );
+        bridge.stage_failure = None;
+        let mut leases = Vec::new();
+        for _ in 0..7 {
+            leases.push(
+                StageLifecycle::reserve(&bridge, &cancel, deadline())
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert!(
+            StageLifecycle::reserve(
+                &bridge,
+                &cancel,
+                Instant::now() + Duration::from_millis(100)
+            )
+            .await
+            .is_err()
+        );
+        for lease in leases {
+            retire_stage(lease, deadline()).await.unwrap();
+        }
+        let again = StageLifecycle::reserve(&bridge, &cancel, deadline())
+            .await
+            .unwrap();
+        retire_stage(again, deadline()).await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropped_render_keeps_durable_stage_charge() {
+        let (bridge, root) =
+            fixture_bridge("import sys,time\nsys.stdin.readline()\ntime.sleep(10)\n");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut mediator = Mediator::new(&FakeFetch, &[], None, Duration::from_secs(5), &cancel);
+        let mut render = bridge.render("https://example.test/", Duration::ZERO, 100, &mut mediator);
+        tokio::select! {
+            _ = &mut render => panic!("render finished before drop"),
+            () = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+        drop(render);
+        assert_eq!(std::fs::read_dir(&bridge.stage_parent).unwrap().count(), 1);
+        let healthy =
+            StageLifecycle::reserve(&bridge, &cancel, Instant::now() + Duration::from_secs(2))
+                .await
+                .unwrap();
+        retire_stage(healthy, Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn framed_output_is_bounded_and_requires_newline() {
         let mut valid = tokio::io::BufReader::new(&b"{\"result\":\"ok\"}\n"[..]);
@@ -462,14 +816,17 @@ mod tests {
             .mode(0o700)
             .create(&root)
             .unwrap();
+        std::fs::create_dir(root.join("stages")).unwrap();
+        std::fs::create_dir(root.join("app")).unwrap();
         let bridge = ConfinedBrowserBridge {
             python: PathBuf::from("/usr/bin/python3"),
             dependency_roots: vec![],
             chromium_cache: root.clone(),
-            stage_parent: root.clone(),
-            app_root: root.clone(),
+            stage_parent: root.join("stages"),
+            app_root: root.join("app"),
             owner_home: root.clone(),
             fixture: Some(script),
+            stage_failure: None,
         };
         (bridge, root)
     }
@@ -486,8 +843,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result, "safe");
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-        std::fs::remove_dir(root).unwrap();
+        assert_eq!(std::fs::read_dir(&bridge.stage_parent).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(unix)]
     #[tokio::test]
@@ -507,7 +864,7 @@ mod tests {
             mediator.budget.requests_remaining,
             super::super::MAX_REQUESTS - 3
         );
-        std::fs::remove_dir(root).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(unix)]
     #[tokio::test]
@@ -526,7 +883,7 @@ mod tests {
             cancellation
         );
         assert!(result.is_err());
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&bridge.stage_parent).unwrap().count(), 1);
         // This test fixture starts only one Python process, without Chromium descendants.
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -546,7 +903,7 @@ mod tests {
                 .render("https://example.test/", Duration::ZERO, 100, &mut mediator)
                 .await;
             assert_eq!(result, Err(BrowserError::Failed));
-            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+            assert_eq!(std::fs::read_dir(&bridge.stage_parent).unwrap().count(), 1);
             std::fs::remove_dir_all(root).unwrap();
         }
     }
@@ -565,7 +922,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-        std::fs::remove_dir(root).unwrap();
+        assert_eq!(std::fs::read_dir(&bridge.stage_parent).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
