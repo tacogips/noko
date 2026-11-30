@@ -249,6 +249,9 @@ impl noko_session::PluginExecutor for WorkflowPluginAdapter<'_> {
                 if canonical_id.as_str() == "noko/utterance-match" {
                     return utterance_match::execute(request, authored);
                 }
+                if canonical_id.as_str() == "noko/progress-tracker" {
+                    return progress_tracker::execute(request, authored);
+                }
                 if canonical_id.as_str() == "noko/time-signal" {
                     return time_signal::execute(request, authored);
                 }
@@ -318,6 +321,9 @@ impl WorkflowPluginAdapter<'_> {
                 };
                 if canonical_id.as_str() == "noko/utterance-match" {
                     return utterance_match::execute(request, authored);
+                }
+                if canonical_id.as_str() == "noko/progress-tracker" {
+                    return progress_tracker::execute(request, authored);
                 }
                 if canonical_id.as_str() == "noko/time-signal" {
                     return time_signal::execute(request, authored);
@@ -468,6 +474,7 @@ pub mod cache;
 /// Owner-bound workflow memory operations.
 pub mod memory;
 
+mod progress_tracker;
 mod time_signal;
 mod utterance_match;
 

@@ -600,3 +600,8 @@ Plan authored; Rust implementation and verification are future work.
 - Added a per-validated-workflow adapter composition with explicit host-supplied state grants, clock, PublicWeb and discovery ports, credentials, and an unavailable terminus. The authorized runner fixture exercises data, KV and cache, authored configuration, identity and scope rejection, cancellation, local PublicWeb parsing and discovery provider denial without network access.
 - Locked offline Rust 1.100 adapter check, strict all-targets Clippy, focused runner fixture and scoped formatting passed. Complete logs and exit statuses: `target/IMPL-06/builtin-composition-verification/final-{check,clippy,test,format}.{log,exit}`.
 - Application factory wiring and remaining unimplemented built-ins remain open; this composition is constructible by a host through `WorkflowPluginAdapter`.
+
+### 2026-12-01 — Canonical progress tracker
+
+- Implemented the authorized `noko/progress-tracker` action with identity sweeps, decreasing counters, and round-robin scheduling. It validates opaque state, preserves literal identifiers, and applies the authored turn budget.
+- Focused unit and authorized integration tests cover replay, limits, incompatible modes, and complete state chains using synthetic data. This is a pure scheduling action.
