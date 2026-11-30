@@ -162,7 +162,11 @@ impl ExecutionFactory for Factory {
             max_loop_iterations: 0,
         })
     }
-    fn driver(&self, workflow: &ValidatedWorkflow) -> Result<DispatchDriver, ExecutionRejection> {
+    fn driver(
+        &self,
+        workflow: &ValidatedWorkflow,
+        _payloads: &NodePayloads,
+    ) -> Result<DispatchDriver, ExecutionRejection> {
         Ok(DispatchDriver {
             workflow: Arc::new(workflow.clone()),
             nodes: BTreeMap::from([(NodeId::new("work").unwrap(), DispatchNode::Monitored)]),
@@ -178,6 +182,7 @@ impl ExecutionFactory for Factory {
     fn monitored_driver(
         &self,
         _: &ValidatedWorkflow,
+        _: &NodePayloads,
     ) -> Result<MonitoredDriver, ExecutionRejection> {
         Ok(self.monitored())
     }
@@ -597,5 +602,122 @@ async fn repeated_node_first_step_uses_its_own_watchdog_threshold() {
     drop(reopened);
     drop(provider);
     drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// Records the exact trusted snapshot seen at each post-preflight factory boundary.
+struct PayloadFactory {
+    inner: Factory,
+    seen: Arc<Mutex<Vec<NodePayloads>>>,
+}
+impl ExecutionFactory for PayloadFactory {
+    fn resolve(
+        &self,
+        name: &str,
+        instance: Option<&str>,
+    ) -> Result<TrustedWorkflow, ExecutionRejection> {
+        let mut trusted = self.inner.resolve("trusted", instance)?;
+        trusted.payloads = NodePayloads::from([(
+            NodeId::new("work").unwrap(),
+            if name == "invalid" {
+                json!({"nodeType":"agent", "timeoutMs":0})
+            } else {
+                json!({"nodeType":"agent", "model":"fixture-model", "sandbox":{"backend":"container", "container":{"runtime":"default"}}})
+            },
+        )]);
+        Ok(trusted)
+    }
+    fn driver(
+        &self,
+        workflow: &ValidatedWorkflow,
+        payloads: &NodePayloads,
+    ) -> Result<DispatchDriver, ExecutionRejection> {
+        self.seen.lock().unwrap().push(payloads.clone());
+        self.inner.driver(workflow, payloads)
+    }
+    fn monitored_driver(
+        &self,
+        _: &ValidatedWorkflow,
+        payloads: &NodePayloads,
+    ) -> Result<MonitoredDriver, ExecutionRejection> {
+        self.seen.lock().unwrap().push(payloads.clone());
+        Err(ExecutionRejection {
+            code: "FIXTURE_STOP".into(),
+            message: "fixture stops before execution".into(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn authenticated_admission_binds_validated_payloads_to_both_factories() {
+    use async_graphql::{EmptySubscription, Request, Schema};
+    use noko_graphql::execution::{ExecutionMutation, ExecutionQuery};
+
+    let root = std::env::temp_dir().join(format!("noko-payload-binding-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = root.canonicalize().unwrap();
+    let store = Arc::new(SqliteStore::from_database(schema::open(&root).unwrap()));
+    let clock = Arc::new(FakeClock::new(SystemClock.now()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let factory = PayloadFactory {
+        inner: Factory {
+            clock: clock.clone(),
+            calls: Arc::new(AtomicUsize::new(0)),
+            started: Arc::new(Notify::new()),
+            session: Arc::new(Mutex::new(None)),
+            repeated: false,
+            block_first: false,
+        },
+        seen: seen.clone(),
+    };
+    let provider = Arc::new(SqliteExecutionProvider::new(
+        store,
+        Arc::new(factory),
+        clock,
+    ));
+    let schema = Schema::build(
+        ExecutionQuery(provider.clone()),
+        ExecutionMutation(provider),
+        EmptySubscription,
+    )
+    .finish();
+    let mutation = |name: &str| {
+        format!(
+            "mutation {{ executeWorkflow(input: {{workflowName: \"{name}\", stallRecovery: {{enabled: true, checkIntervalSeconds: 5, stallThresholdSeconds: 5}}}}) {{ status }} }}"
+        )
+    };
+    let unauthenticated = schema.execute(Request::new(mutation("trusted"))).await;
+    assert!(!unauthenticated.errors.is_empty());
+    assert!(seen.lock().unwrap().is_empty());
+    let invalid = schema
+        .execute(Request::new(mutation("invalid")).data(principal("owner")))
+        .await;
+    assert!(
+        invalid
+            .errors
+            .iter()
+            .any(|e| e.message.contains("Workflow failed validation")),
+        "{:?}",
+        invalid.errors
+    );
+    assert!(seen.lock().unwrap().is_empty());
+    let valid = schema
+        .execute(Request::new(mutation("trusted")).data(principal("owner")))
+        .await;
+    assert!(
+        valid
+            .errors
+            .iter()
+            .any(|e| e.message.contains("fixture stops")),
+        "{:?}",
+        valid.errors
+    );
+    let expected = NodePayloads::from([(
+        NodeId::new("work").unwrap(),
+        json!({"nodeType":"agent", "model":"fixture-model", "sandbox":{"backend":"container", "container":{"runtime":"default"}}}),
+    )]);
+    assert_eq!(*seen.lock().unwrap(), vec![expected.clone(), expected]);
+    drop(schema);
     std::fs::remove_dir_all(root).unwrap();
 }

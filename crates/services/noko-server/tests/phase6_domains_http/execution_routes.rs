@@ -83,7 +83,11 @@ impl ExecutionFactory for Factory {
             payloads: NodePayloads::new(), catalog: PluginCatalog::default(), actions: vec![], max_loop_iterations: 0,
         })
     }
-    fn driver(&self, workflow: &ValidatedWorkflow) -> Result<DispatchDriver, ExecutionRejection> {
+    fn driver(
+        &self,
+        workflow: &ValidatedWorkflow,
+        _payloads: &NodePayloads,
+    ) -> Result<DispatchDriver, ExecutionRejection> {
         let output: Arc<dyn MonitoredOutput> = Arc::new(Output);
         Ok(DispatchDriver {
             workflow: Arc::new(workflow.clone()),

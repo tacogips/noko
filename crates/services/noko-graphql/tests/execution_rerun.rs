@@ -92,7 +92,11 @@ impl ExecutionFactory for Factory {
         }
         Ok(TrustedWorkflow { name: "trusted".into(), definition: WorkflowDefinition::materialize(serde_json::from_value(json!({"id":"fixture", "nodes":[{"id":"start","kind":"projection"},{"id":"wait","kind":"projection"}], "transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"wait"}}]})).unwrap()).unwrap(), payloads: NodePayloads::new(), catalog: PluginCatalog::default(), actions: vec![], max_loop_iterations: 0 })
     }
-    fn driver(&self, workflow: &ValidatedWorkflow) -> Result<DispatchDriver, ExecutionRejection> {
+    fn driver(
+        &self,
+        workflow: &ValidatedWorkflow,
+        _payloads: &NodePayloads,
+    ) -> Result<DispatchDriver, ExecutionRejection> {
         let output: Arc<dyn MonitoredOutput> = self.output.clone();
         Ok(DispatchDriver {
             workflow: Arc::new(workflow.clone()),
@@ -144,8 +148,12 @@ impl ExecutionFactory for LocalRouteFactory {
         })).unwrap()).unwrap();
         Ok(trusted)
     }
-    fn driver(&self, workflow: &ValidatedWorkflow) -> Result<DispatchDriver, ExecutionRejection> {
-        self.0.driver(workflow)
+    fn driver(
+        &self,
+        workflow: &ValidatedWorkflow,
+        _payloads: &NodePayloads,
+    ) -> Result<DispatchDriver, ExecutionRejection> {
+        self.0.driver(workflow, _payloads)
     }
 }
 
@@ -292,7 +300,7 @@ async fn graphql_rerun_runs_with_source_inbox_and_owner_bound_lineage() {
         let failed_id = SessionId::new("failed-mixed-source").unwrap();
         let failing_driver = FailWait(
             factory
-                .driver(&workflow)
+                .driver(&workflow, &trusted.payloads)
                 .unwrap()
                 .with_local_routes(&trusted.payloads)
                 .unwrap(),
@@ -359,7 +367,7 @@ async fn graphql_rerun_runs_with_source_inbox_and_owner_bound_lineage() {
             "fix it"
         );
         let driver = factory
-            .driver(&workflow)
+            .driver(&workflow, &trusted.payloads)
             .unwrap()
             .with_local_routes(&trusted.payloads)
             .unwrap();
@@ -815,6 +823,7 @@ mod watchdog_rerun {
         fn driver(
             &self,
             workflow: &ValidatedWorkflow,
+            _payloads: &NodePayloads,
         ) -> Result<DispatchDriver, ExecutionRejection> {
             Ok(DispatchDriver {
                 workflow: Arc::new(workflow.clone()),
@@ -831,6 +840,7 @@ mod watchdog_rerun {
         fn monitored_driver(
             &self,
             _: &ValidatedWorkflow,
+            _: &NodePayloads,
         ) -> Result<MonitoredDriver, ExecutionRejection> {
             Ok(self.monitored())
         }

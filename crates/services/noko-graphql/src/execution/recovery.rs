@@ -189,7 +189,11 @@ impl SqliteExecutionProvider {
         let validated = runner
             .prepare(request, &context)
             .map_err(|_| unavailable())?;
-        if validated.workflow.definition.authored().id.as_str() != input.workflow_id {
+        if validated.workflow.definition.authored().id.as_str() != input.workflow_id
+            || trusted.name != name
+            || witness.get("definition") != expected.get("definition")
+            || witness.get("payloads") != expected.get("payloads")
+        {
             return Err(unavailable());
         }
         let mut driver = self
@@ -197,7 +201,7 @@ impl SqliteExecutionProvider {
             .map_err(|_| unavailable())?;
         if let Some(policy) = &stall_recovery {
             let effective = self
-                .override_driver(&validated.workflow, &mut driver, policy)
+                .override_driver(&validated.workflow, &mut driver, &trusted.payloads, policy)
                 .map_err(|_| unavailable())?;
             expected["stallRecovery"] = json!({"input": policy, "effective": effective});
         }

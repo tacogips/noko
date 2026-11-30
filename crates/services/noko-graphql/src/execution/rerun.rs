@@ -85,6 +85,8 @@ impl SqliteExecutionProvider {
             .map_err(|_| unavailable())?;
         if trusted.name != name
             || validated.workflow.definition.authored().id != source.workflow_id
+            || witness.get("definition") != expected.get("definition")
+            || witness.get("payloads") != expected.get("payloads")
             || validated
                 .workflow
                 .definition
@@ -101,7 +103,7 @@ impl SqliteExecutionProvider {
             .map_err(|_| unavailable())?;
         if let Some(policy) = &stall {
             let effective = self
-                .override_driver(&validated.workflow, &mut driver, policy)
+                .override_driver(&validated.workflow, &mut driver, &trusted.payloads, policy)
                 .map_err(|_| unavailable())?;
             expected["stallRecovery"] = json!({"input":policy, "effective":effective});
         }

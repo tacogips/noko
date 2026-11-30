@@ -50,11 +50,18 @@ pub trait ExecutionFactory: Send + Sync + 'static {
         name: &str,
         instance: Option<&str>,
     ) -> Result<TrustedWorkflow, ExecutionRejection>;
-    fn driver(&self, workflow: &ValidatedWorkflow) -> Result<DispatchDriver, ExecutionRejection>;
+    /// Build dispatch from the workflow and the exact payloads accepted by preparation.
+    /// A factory can look up each validated node's effective declaration by node ID.
+    fn driver(
+        &self,
+        workflow: &ValidatedWorkflow,
+        payloads: &NodePayloads,
+    ) -> Result<DispatchDriver, ExecutionRejection>;
     /// Construct the concrete monitored executor for validated watchdog overrides.
     fn monitored_driver(
         &self,
         _workflow: &ValidatedWorkflow,
+        _payloads: &NodePayloads,
     ) -> Result<MonitoredDriver, ExecutionRejection> {
         Err(reject(
             "UNSUPPORTED_OVERRIDE",
@@ -225,7 +232,7 @@ impl SqliteExecutionProvider {
         workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
     ) -> Result<DispatchDriver, ExecutionRejection> {
-        let driver = self.factory.driver(workflow)?;
+        let driver = self.factory.driver(workflow, payloads)?;
         if *driver.workflow != *workflow {
             return Err(reject(
                 "INVALID_EXECUTION",
@@ -252,9 +259,10 @@ impl SqliteExecutionProvider {
         &self,
         workflow: &ValidatedWorkflow,
         driver: &mut DispatchDriver,
+        payloads: &NodePayloads,
         policy: &noko_workflow::model::StallRecoveryPolicy,
     ) -> Result<serde_json::Value, ExecutionRejection> {
-        let concrete = self.factory.monitored_driver(workflow)?;
+        let concrete = self.factory.monitored_driver(workflow, payloads)?;
         let bindings = overrides::bindings(workflow, driver, &concrete, policy)?;
         let monitored = concrete.with_step_policies(bindings.clone()).map_err(|_| {
             reject(
@@ -372,7 +380,9 @@ impl ExecutionProvider for SqliteExecutionProvider {
         let mut driver = self.admitted_driver(&validated.workflow, &trusted.payloads)?;
         let effective_stall = stall_recovery
             .as_ref()
-            .map(|policy| self.override_driver(&validated.workflow, &mut driver, policy))
+            .map(|policy| {
+                self.override_driver(&validated.workflow, &mut driver, &trusted.payloads, policy)
+            })
             .transpose()?;
         let id = SessionId::new(uuid::Uuid::new_v4().to_string())
             .map_err(|_| reject("EXECUTION_FAILED", "Unable to create session"))?;

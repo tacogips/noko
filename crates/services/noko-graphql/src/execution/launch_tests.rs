@@ -40,7 +40,11 @@ impl ExecutionFactory for NoFactory {
     fn resolve(&self, _: &str, _: Option<&str>) -> Result<TrustedWorkflow, ExecutionRejection> {
         unreachable!()
     }
-    fn driver(&self, _: &ValidatedWorkflow) -> Result<DispatchDriver, ExecutionRejection> {
+    fn driver(
+        &self,
+        _: &ValidatedWorkflow,
+        _: &NodePayloads,
+    ) -> Result<DispatchDriver, ExecutionRejection> {
         unreachable!()
     }
 }
