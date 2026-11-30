@@ -1,6 +1,6 @@
 use crate::{
-    CommandSpec, ProcrunError, RunResult, StreamKind, TerminationProfile, command::OutputCallback,
-    proctree,
+    CommandSpec, ProcessReport, ProcrunError, RunResult, ShutdownProof, StreamKind,
+    TerminationProfile, UnverifiedProcess, command::OutputCallback, proctree,
 };
 use rustix::process::{Pid, Signal};
 use std::{
@@ -79,6 +79,30 @@ pub(crate) fn spawn(spec: &CommandSpec) -> Result<Child, ProcrunError> {
     cmd.spawn().map_err(ProcrunError::Launch)
 }
 
+pub(crate) async fn stop_owner(owner: &UnverifiedProcess) -> Result<(), ProcrunError> {
+    let mut child = owner.child.lock().await;
+    let id = child
+        .id()
+        .filter(|id| Some(*id) == owner.process_group)
+        .ok_or(ProcrunError::OwnershipLost)?;
+    let pid = Pid::from_raw(id as i32).ok_or(ProcrunError::OwnershipLost)?;
+    proctree::signal(pid, true, Signal::KILL);
+    tokio::time::timeout(Duration::from_secs(2), child.wait())
+        .await
+        .map_err(|_| ProcrunError::Cleanup("process wait timed out".into()))?
+        .map_err(ProcrunError::Io)?;
+    proctree::barrier(pid).await
+}
+
+struct AbortTasks(Vec<tokio::task::AbortHandle>);
+impl Drop for AbortTasks {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 struct DrainState {
     kind: StreamKind,
     cap: Option<u64>,
@@ -152,11 +176,57 @@ pub(crate) async fn run(
     spec: CommandSpec,
     cancel: CancellationToken,
 ) -> Result<RunResult, ProcrunError> {
+    run_with_shutdown(spec, cancel).await.result
+}
+
+pub(crate) async fn run_with_shutdown(
+    spec: CommandSpec,
+    cancel: CancellationToken,
+) -> ProcessReport {
+    run_with_owner(spec, cancel, Arc::new(|_| {})).await
+}
+
+pub(crate) async fn run_with_owner(
+    spec: CommandSpec,
+    cancel: CancellationToken,
+    observer: Arc<dyn Fn(UnverifiedProcess) + Send + Sync>,
+) -> ProcessReport {
+    let mut shutdown = ShutdownProof::NeverStarted;
+    let mut child = None;
+    let result = run_tracked(spec, cancel, &mut shutdown, &mut child, &observer).await;
+    let owner = if shutdown == ShutdownProof::Unverified {
+        child
+    } else {
+        None
+    };
+    ProcessReport {
+        result,
+        shutdown,
+        owner,
+    }
+}
+
+async fn run_tracked(
+    spec: CommandSpec,
+    cancel: CancellationToken,
+    shutdown: &mut ShutdownProof,
+    owner: &mut Option<UnverifiedProcess>,
+    observer: &Arc<dyn Fn(UnverifiedProcess) + Send + Sync>,
+) -> Result<RunResult, ProcrunError> {
     spec.validate()?;
     if cancel.is_cancelled() {
         return Err(ProcrunError::Cancelled);
     }
-    let mut child = spawn(&spec)?;
+    let child = spawn(&spec)?;
+    let process_group = child.id();
+    let shared = UnverifiedProcess {
+        child: Arc::new(tokio::sync::Mutex::new(child)),
+        process_group,
+    };
+    *owner = Some(shared.clone());
+    *shutdown = ShutdownProof::Unverified;
+    observer(shared.clone());
+    let mut child = shared.child.lock().await;
     let pid = Pid::from_raw(child.id().ok_or(ProcrunError::OwnershipLost)? as i32)
         .ok_or(ProcrunError::OwnershipLost)?;
     let stdin = child.stdin.take();
@@ -170,6 +240,7 @@ pub(crate) async fn run(
             }
         }
     });
+    let mut cleanup_tasks = AbortTasks(vec![writer.abort_handle()]);
     let total = Arc::new(AtomicU64::new(0));
     let notify = Arc::new(Notify::new());
     let out_data = Arc::new(Mutex::new(Vec::new()));
@@ -189,6 +260,7 @@ pub(crate) async fn run(
             capped: capped.clone(),
         },
     ));
+    cleanup_tasks.0.push(stdout.abort_handle());
     let mut stderr = tokio::spawn(drain(
         child.stderr.take().ok_or(ProcrunError::OwnershipLost)?,
         DrainState {
@@ -203,6 +275,7 @@ pub(crate) async fn run(
             capped: capped.clone(),
         },
     ));
+    cleanup_tasks.0.push(stderr.abort_handle());
     let deadline = spec
         .deadline
         .map(|d| (d - chrono::Utc::now()).to_std().unwrap_or_default());
@@ -229,6 +302,7 @@ pub(crate) async fn run(
     if failure.is_some() || spec.termination != TerminationProfile::AwaitOwner {
         proctree::signal(pid, true, Signal::KILL);
         proctree::barrier(pid).await?;
+        *shutdown = ShutdownProof::ConfirmedStopped;
     }
     writer.abort();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(500);

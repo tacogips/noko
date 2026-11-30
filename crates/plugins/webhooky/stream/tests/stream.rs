@@ -222,3 +222,70 @@ async fn invalid_configuration_does_not_reconnect() {
     .expect("invalid configuration must return promptly");
     assert!(matches!(result, Err(WebhookyError::InvalidConfig(_))));
 }
+
+#[tokio::test]
+async fn readiness_stops_at_first_marker_with_header_only_auth() {
+    let before = br#"{"t":1,"fetched":false,"payload":{"fixture":"discard"}}"#;
+    let ready = br#"{"type":"ready"}"#;
+    let mut frames = vec![0x81, before.len() as u8];
+    frames.extend_from_slice(before);
+    frames.extend_from_slice(&[0x81, ready.len() as u8]);
+    frames.extend_from_slice(ready);
+    // Reading after readiness would fail on this oversized frame header.
+    frames.extend_from_slice(&[0x82, 127]);
+    frames.extend_from_slice(&(8_388_609u64).to_be_bytes());
+
+    let (base, server) = mock(frames).await;
+    let mut config = Config::new(base, "fixture-key".into(), "fixture-secret".into());
+    config.timeout = std::time::Duration::from_secs(1);
+    noko_plugin_webhooky_stream::wait_until_ready(&config, "fixture-source")
+        .await
+        .expect("receive readiness before later frames");
+
+    let request = server.await.unwrap();
+    assert_eq!(
+        request.lines().next(),
+        Some("GET /_ws/fixture-source HTTP/1.1")
+    );
+    assert_eq!(
+        request
+            .lines()
+            .filter(|line| line.starts_with("Authorization: "))
+            .collect::<Vec<_>>(),
+        ["Authorization: Bearer fixture-key:fixture-secret"]
+    );
+}
+
+#[tokio::test]
+async fn readiness_fails_on_normal_close_before_marker() {
+    let (base, server) = mock(vec![0x88, 2, 3, 232]).await;
+    let mut config = Config::new(base, "fixture-key".into(), "fixture-secret".into());
+    config.timeout = std::time::Duration::from_secs(1);
+    let result = noko_plugin_webhooky_stream::wait_until_ready(&config, "fixture-source").await;
+    assert!(matches!(
+        result,
+        Err(WebhookyError::Transport(message)) if message == "websocket closed before readiness"
+    ));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn readiness_times_out_during_a_stalled_upgrade() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        socket.read_to_end(&mut request).await.unwrap();
+        request
+    });
+    let mut config = Config::new(base, "fixture-key".into(), "fixture-secret".into());
+    config.timeout = std::time::Duration::from_secs(1);
+    let result = noko_plugin_webhooky_stream::wait_until_ready(&config, "fixture-source").await;
+    assert!(matches!(
+        result,
+        Err(WebhookyError::Transport(message)) if message == "websocket readiness timed out"
+    ));
+    let request = server.await.unwrap();
+    assert!(request.starts_with(b"GET /_ws/fixture-source HTTP/1.1\r\n"));
+}

@@ -1,0 +1,52 @@
+[package]
+name = "noko-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_cbor_2.workspace = true
+webauthn-rs-core.workspace = true
+noko-clock = { path = "../../foundation/noko-clock" }
+noko-distributed = { path = "../../core/noko-distributed" }
+ciborium.workspace = true
+url.workspace = true
+webauthn-rs = { workspace = true, features = ["danger-credential-internals", "conditional-ui"] }
+base64.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+ring.workspace = true
+serde = { workspace = true, features = ["derive"] }
+thiserror.workspace = true
+uuid = { workspace = true, features = ["serde", "v4"] }
+zeroize.workspace = true
+noko-fsafe = { path = "../../foundation/noko-fsafe" }
+noko-flock = { path = "../../foundation/noko-flock" }
+async-graphql.workspace = true
+axum.workspace = true
+bytes.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio", "service"] }
+http-body-util.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "io-util", "rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+noko-graphql = { path = "../noko-graphql" }
+noko-registry = { path = "../../core/noko-registry" }
+noko-workflow = { path = "../../core/noko-workflow" }
+noko-plugin = { path = "../noko-plugin" }
+http.workspace = true
+subtle.workspace = true
+noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+noko-runner = { path = "../../core/noko-runner" }
+noko-session = { path = "../../core/noko-session" }
+noko-store-sqlite = { path = "../../core/noko-store-sqlite" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

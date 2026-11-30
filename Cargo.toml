@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/foundation/*", "crates/foundation/noko-workspace-hack", "crates/sdk/*", "crates/ai-agents/*", "crates/core/*", "crates/tooling/*", "crates/plugins/*/*", "bins/*"]
+members = ["crates/foundation/*", "crates/foundation/noko-workspace-hack", "crates/sdk/*", "crates/ai-agents/*", "crates/core/*", "crates/services/noko-sandbox", "crates/services/noko-plugin", "crates/services/noko-publicweb", "crates/services/noko-graphql", "crates/services/noko-server", "crates/services/noko-hook", "crates/services/noko-telemetry", "crates/services/noko-adapter", "crates/tooling/*", "crates/plugins/*/*", "bins/*"]
 default-members = [
     ".",
     "crates/foundation/noko-buildinfo",
@@ -41,6 +41,14 @@ default-members = [
     "crates/core/noko-retention",
     "crates/core/noko-registry",
     "crates/core/noko-pkg",
+    "crates/services/noko-sandbox",
+    "crates/services/noko-plugin",
+    "crates/services/noko-publicweb",
+    "crates/services/noko-graphql",
+    "crates/services/noko-server",
+    "crates/services/noko-hook",
+    "crates/services/noko-telemetry",
+    "crates/services/noko-adapter",
 ]
 
 [workspace.package]
@@ -69,7 +77,25 @@ regex = { version = "=1.13.2" }
 regex-syntax = { version = "=0.8.12" }
 ring = { version = "=0.17.14" }
 rusqlite = { version = "=0.43.0", features = ["bundled", "modern_sqlite", "backup", "functions", "vtab"] }
+sqlite-plugin = { version = "=0.11.0", default-features = false, features = ["static"] }
+bindgen = { version = "=0.72.1", default-features = false, features = ["runtime"] }
+nix = { version = "=0.28.0", default-features = false, features = ["fs"] }
 anyhow = { version = "=1.0.105" }
+async-graphql = { version = "=7.2.1", default-features = false }
+async-graphql-parser = { version = "=7.2.1" }
+async-graphql-value = { version = "=7.2.1" }
+axum = { version = "=0.8.9", default-features = false }
+webauthn-rs = { version = "=0.6.2", default-features = false }
+serde_cbor_2 = { version = "=0.13.0" }
+webauthn-rs-core = { version = "=0.6.2", default-features = false }
+ciborium = { version = "=0.2.2" }
+scraper = { version = "=0.29.0", default-features = false }
+feed-rs = { version = "=3.1.0", default-features = false }
+quick-xml = { version = "=0.42.0", default-features = false }
+opentelemetry_sdk = { version = "=0.33.1", default-features = false }
+opentelemetry-otlp = { version = "=0.33.1", default-features = false }
+opentelemetry-http = { version = "=0.33.1", default-features = false }
+opentelemetry = { version = "=0.33.1", default-features = false }
 base64 = { version = "=0.22.1" }
 bytes = { version = "=1.12.2" }
 cargo_metadata = { version = "=0.19.2" }

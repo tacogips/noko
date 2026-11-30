@@ -3,6 +3,38 @@ use proptest::prelude::*;
 use serde_json::json;
 
 #[test]
+fn stream_redacts_split_overlaps_and_utf8_without_crossing_streams() {
+    let mut redactor = Redactor::new();
+    redactor.register_secret("abcde");
+    redactor.register_secret("bcdefg");
+    redactor.register_secret("秘密の値");
+    let mut first = redactor.stream();
+    let mut second = redactor.stream();
+    let mut output = first.push("前 abc");
+    assert_eq!(second.push("ordinary"), "");
+    output.push_str(&first.push("defg 後 秘密"));
+    output.push_str(&first.push("の値!"));
+    output.push_str(&first.finish());
+    assert_eq!(output, "前 [REDACTED] 後 [REDACTED]!");
+    assert_eq!(second.finish(), "ordinary");
+    assert_eq!(redactor.redact_str("abcdefg"), "a[REDACTED]");
+}
+
+#[test]
+fn stream_masks_ambiguous_eof_and_discards_cancelled_suffix() {
+    let mut redactor = Redactor::new();
+    redactor.register_secret("secret-token");
+    let mut stream = redactor.stream();
+    let mut result = stream.push("before secret-");
+    result.push_str(&stream.finish());
+    assert_eq!(result, "before [REDACTED]");
+    let mut cancelled = redactor.stream();
+    let emitted = cancelled.push("safe secret-");
+    cancelled.cancel();
+    assert!(!emitted.contains("secret-"));
+}
+
+#[test]
 fn longest_match_and_debug_do_not_expose_secrets() {
     let mut redactor = Redactor::new();
     redactor.register_env_values([

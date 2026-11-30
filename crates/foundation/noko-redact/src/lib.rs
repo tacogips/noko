@@ -1,6 +1,9 @@
 //! Secret redaction for text, bytes, and structured JSON.
 
 mod json;
+mod stream;
+
+pub use stream::StreamingRedactor;
 
 use std::fmt;
 
@@ -32,6 +35,12 @@ impl Default for Redactor {
 }
 
 impl Redactor {
+    /// Creates an independent, bounded redaction stream from the current secrets.
+    #[must_use]
+    pub fn stream(&self) -> StreamingRedactor {
+        StreamingRedactor::new(self.clone())
+    }
+
     /// Creates a redactor with the default minimum secret length.
     #[must_use]
     pub fn new() -> Self {

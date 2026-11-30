@@ -9,6 +9,8 @@ mod path;
 #[cfg(unix)]
 mod private;
 #[cfg(unix)]
+mod publication;
+#[cfg(unix)]
 pub use private::{PrivateDirOptions, ensure_private_dir, read_private, write_private};
 #[cfg(unix)]
 mod root;

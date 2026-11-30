@@ -6,6 +6,8 @@ pub mod home;
 pub mod homeauth;
 pub mod translate;
 
+#[cfg(unix)]
+mod live;
 mod mapper;
 #[cfg(unix)]
 mod session;

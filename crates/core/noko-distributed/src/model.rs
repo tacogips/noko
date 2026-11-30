@@ -66,6 +66,35 @@ pub enum JobRequest {
     Typed(Box<NodeRequest>),
     Raw(Value),
 }
+
+impl JobRequest {
+    /// Whether this request can be sent to the native Rust worker wire.
+    /// Raw plugin execution remains subject to worker-side authorization.
+    #[must_use]
+    pub fn supports_native_wire(&self) -> bool {
+        match self {
+            Self::Typed(_) => true,
+            Self::Raw(value) => serde_json::from_value::<NativeRawPlugin>(value.clone())
+                .is_ok_and(|raw| raw.kind.as_deref().is_none_or(|kind| kind == "plugin")),
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeRawPlugin {
+    kind: Option<String>,
+    plugin_id: PluginId,
+    workspace: String,
+    operation_id: String,
+    #[serde(default)]
+    input: Value,
+    #[serde(default, with = "target_serde")]
+    preflight_plugin_target: Option<AuthorizedPluginTarget>,
+    version: Option<String>,
+    integrity_digest: Option<String>,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum JobOutcome {

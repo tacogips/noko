@@ -3,6 +3,8 @@
 /// Maximum payload size for the collect workflow.
 pub const COLLECT_PAYLOAD_LIMIT: usize = 8 * 1024 * 1024;
 
+const API_ORIGIN: &str = "https://www.googleapis.com";
+
 /// Read-only Data API resource selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Resource {
@@ -76,6 +78,17 @@ pub async fn get_resource(
     query: &[(&str, &str)],
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<(http::StatusCode, Vec<u8>), ReadError> {
+    get_resource_at(transport, API_ORIGIN, resource, token, query, cancel).await
+}
+
+async fn get_resource_at(
+    transport: &noko_plugin_youtube_core::YouTubeTransport,
+    origin: &str,
+    resource: Resource,
+    token: &str,
+    query: &[(&str, &str)],
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(http::StatusCode, Vec<u8>), ReadError> {
     if token.is_empty() {
         return Err(ReadError::InvalidRequest);
     }
@@ -89,12 +102,16 @@ pub async fn get_resource(
             return Err(ReadError::InvalidRequest);
         }
     }
-    let mut url = url::Url::parse("https://www.googleapis.com/youtube/v3/")
-        .map_err(|_| ReadError::InvalidRequest)?;
+    let mut url = url::Url::parse(origin).map_err(|_| ReadError::InvalidRequest)?;
     url.set_path(&format!("/youtube/v3/{}", resource.path()));
     url.query_pairs_mut().extend_pairs(query.iter().copied());
+    let header = zeroize::Zeroizing::new(format!("Bearer {token}"));
+    let mut authorization =
+        http::HeaderValue::from_bytes(header.as_bytes()).map_err(|_| ReadError::InvalidRequest)?;
+    authorization.set_sensitive(true);
+    drop(header);
     let request = http::Request::get(url.as_str())
-        .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(http::header::AUTHORIZATION, authorization)
         .body(bytes::Bytes::new())
         .map_err(|_| ReadError::InvalidRequest)?;
     Ok(transport.execute(request, cancel).await?)
@@ -144,3 +161,6 @@ mod tests {
         assert!(parse_read_args(&["videos".into(), "--id".into()]).is_err());
     }
 }
+
+#[cfg(test)]
+mod transport_tests;

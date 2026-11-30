@@ -1,0 +1,37 @@
+[package]
+name = "noko-publicweb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
+url.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time", "macros"] }
+tokio-util = { workspace = true, features = ["rt"] }
+bytes.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+noko-regexpx = { path = "../../foundation/noko-regexpx" }
+
+
+quick-xml = { workspace = true, features = ["encoding"] }
+feed-rs.workspace = true
+scraper.workspace = true
+serde_json.workspace = true
+
+noko-httpx = { path = "../../foundation/noko-httpx" }
+noko-sandbox = { path = "../noko-sandbox" }
+noko-procrun = { path = "../../foundation/noko-procrun" }
+base64.workspace = true
+serde.workspace = true
+zeroize.workspace = true

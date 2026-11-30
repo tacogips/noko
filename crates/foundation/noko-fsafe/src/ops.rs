@@ -58,6 +58,28 @@ fn chmod(fd: &impl std::os::fd::AsFd, mode: u32, path: &str) -> Result<(), Fsafe
         .map_err(|e| sys_unix::error("chmod", path, e))
 }
 impl Root {
+    /// Check whether this pinned directory may host sensitive staging.
+    pub fn staging_parent_acl_safe(&self) -> Result<bool, FsafeError> {
+        sys_unix::staging_parent_acl_safe(&self.fd)
+    }
+    /// Check for extended ACLs on this pinned directory.
+    pub fn has_extended_acl(&self) -> Result<bool, FsafeError> {
+        sys_unix::has_extended_acl(&self.fd)
+    }
+    /// Inspect a regular file and enforce an ACL-free descriptor.
+    pub fn stat_regular_without_acl(&self, rel: &str) -> Result<FileInfo, FsafeError> {
+        let (parent, leaf) = split_leaf(rel)?;
+        let parent = self.open_dir(&parent)?;
+        let info = parent.stat_at(&leaf)?.info;
+        if info.kind != FileKind::Regular {
+            return Err(FsafeError::NotRegular);
+        }
+        let fd = opened(&parent, &leaf, info)?;
+        if sys_unix::has_extended_acl(&fd)? {
+            return Err(FsafeError::PermissiveMode);
+        }
+        sys_unix::info(fd)
+    }
     /// Open or create a lock file without replacing its inode.
     pub fn open_lock_file(
         &self,

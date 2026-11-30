@@ -5,14 +5,14 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicI64, Ordering},
     },
 };
 
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Mutex, mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
@@ -63,15 +63,38 @@ pub trait LineObserver: Send + Sync {
 type Reply = Result<Value, AcpError>;
 #[derive(Default)]
 struct State {
-    pending: HashMap<RequestId, oneshot::Sender<Reply>>,
+    pending: HashMap<RequestId, Pending>,
     in_flight: HashMap<RequestId, CancellationToken>,
+}
+
+struct Pending {
+    sender: oneshot::Sender<Reply>,
+    started: bool,
+}
+
+struct Outbound {
+    message: WireMessage,
+    request: Option<(RequestId, CancellationToken, CancellationToken)>,
+}
+
+struct Writer(mpsc::UnboundedSender<Outbound>);
+
+impl Writer {
+    fn send(&self, message: WireMessage) -> Result<(), ()> {
+        self.0
+            .send(Outbound {
+                message,
+                request: None,
+            })
+            .map_err(|_| ())
+    }
 }
 
 struct Inner {
     dialect: Dialect,
     state: Mutex<State>,
     next_id: AtomicI64,
-    writer: mpsc::UnboundedSender<WireMessage>,
+    writer: Writer,
     closed: CancellationToken,
     done: watch::Sender<bool>,
 }
@@ -83,6 +106,26 @@ pub struct Conn(Arc<Inner>);
 fn closed_error() -> AcpError {
     AcpError::new(ErrorCode::InternalError, "connection closed")
 }
+fn cancelled_error() -> AcpError {
+    AcpError::new(ErrorCode::RequestCancelled, "request cancelled")
+}
+
+struct PendingGuard {
+    inner: Arc<Inner>,
+    id: RequestId,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .remove(&self.id);
+    }
+}
+
 fn internal_error() -> AcpError {
     AcpError::new(ErrorCode::InternalError, "internal error")
 }
@@ -113,7 +156,7 @@ impl Conn {
             dialect,
             state: Mutex::new(State::default()),
             next_id: AtomicI64::new(0),
-            writer,
+            writer: Writer(writer),
             closed: CancellationToken::new(),
             done,
         });
@@ -129,6 +172,18 @@ impl Conn {
     }
 
     pub async fn call(&self, cancel: &CancellationToken, method: &str, params: Value) -> Reply {
+        self.call_with_admission_cancel(cancel, cancel, method, params)
+            .await
+    }
+
+    /// Also reject a queued request when the enclosing operation is cancelled.
+    pub async fn call_with_admission_cancel(
+        &self,
+        cancel: &CancellationToken,
+        admission_cancel: &CancellationToken,
+        method: &str,
+        params: Value,
+    ) -> Reply {
         let id = self
             .0
             .next_id
@@ -137,18 +192,28 @@ impl Conn {
             .map_err(|_| internal_error())?;
         let (sender, receiver) = oneshot::channel();
         {
-            let mut state = self.0.state.lock().await;
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
             if self.0.closed.is_cancelled() {
                 return Err(closed_error());
             }
-            state.pending.insert(id.clone(), sender);
+            state.pending.insert(
+                id.clone(),
+                Pending {
+                    sender,
+                    started: false,
+                },
+            );
             if self
                 .0
                 .writer
-                .send(WireMessage::Request {
-                    id: id.clone(),
-                    method: method.to_owned(),
-                    params,
+                .0
+                .send(Outbound {
+                    message: WireMessage::Request {
+                        id: id.clone(),
+                        method: method.to_owned(),
+                        params,
+                    },
+                    request: Some((id.clone(), cancel.clone(), admission_cancel.clone())),
                 })
                 .is_err()
             {
@@ -156,14 +221,31 @@ impl Conn {
                 return Err(closed_error());
             }
         }
+        let _guard = PendingGuard {
+            inner: Arc::clone(&self.0),
+            id: id.clone(),
+        };
         tokio::pin!(receiver);
         tokio::select! {
             result = &mut receiver => result.unwrap_or_else(|_| Err(closed_error())),
             () = cancel.cancelled() => {
-                if self.0.dialect.supports_cancel {
-                    let _ = self.0.writer.send(WireMessage::Notification { method: "$/cancel_request".to_owned(), params: json!({"requestId": id}) });
-                }
-                receiver.await.unwrap_or_else(|_| Err(closed_error()))
+                let queued = {
+                    let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                    match state.pending.get(&id) {
+                        Some(pending) if !pending.started => {
+                            state.pending.remove(&id);
+                            true
+                        }
+                        Some(_) => {
+                            if self.0.dialect.supports_cancel {
+                                let _ = self.0.writer.send(WireMessage::Notification { method: "$/cancel_request".to_owned(), params: json!({"requestId": id}) });
+                            }
+                            false
+                        }
+                        None => false,
+                    }
+                };
+                if queued { Err(cancelled_error()) } else { receiver.await.unwrap_or_else(|_| Err(closed_error())) }
             }
         }
     }
@@ -195,14 +277,27 @@ impl Conn {
 async fn write_loop(
     inner: Arc<Inner>,
     transport: Arc<dyn Transport>,
-    mut rx: mpsc::UnboundedReceiver<WireMessage>,
+    mut rx: mpsc::UnboundedReceiver<Outbound>,
 ) {
     loop {
         let message = tokio::select! {
             () = inner.closed.cancelled() => break,
             message = rx.recv() => match message { Some(value) => value, None => break },
         };
-        let Ok(bytes) = encode_message(inner.dialect, &message) else {
+        if let Some((id, cancel, admission_cancel)) = &message.request {
+            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if cancel.is_cancelled() || admission_cancel.is_cancelled() {
+                if let Some(pending) = state.pending.remove(id) {
+                    let _ = pending.sender.send(Err(cancelled_error()));
+                }
+                continue;
+            }
+            let Some(pending) = state.pending.get_mut(id) else {
+                continue;
+            };
+            pending.started = true;
+        }
+        let Ok(bytes) = encode_message(inner.dialect, &message.message) else {
             inner.closed.cancel();
             break;
         };
@@ -232,7 +327,7 @@ async fn read_loop(
                     Err(error) => (error.id(), Err(HandlerError::Internal("request task failed".into()))),
                 };
                 if let Some(id) = task_requests.remove(&task_id)
-                    && inner.state.lock().await.in_flight.remove(&id).is_some() {
+                    && inner.state.lock().unwrap_or_else(|e| e.into_inner()).in_flight.remove(&id).is_some() {
                     let _ = inner.writer.send(response(id, outcome));
                 }
             }
@@ -241,20 +336,20 @@ async fn read_loop(
                 if let Some(observer) = &observer { observer.on_line(&line); }
                 match parse_message(inner.dialect, &line) {
                     WireMessage::Response { id, outcome } => {
-                        if let Some(sender) = inner.state.lock().await.pending.remove(&id) {
+                        if let Some(pending) = inner.state.lock().unwrap_or_else(|e| e.into_inner()).pending.remove(&id) {
                             let result = match outcome { ResponseOutcome::Result(value) => Ok(value.unwrap_or(Value::Null)), ResponseOutcome::Error(error) => Err(error) };
-                            let _ = sender.send(result);
+                            let _ = pending.sender.send(result);
                         }
                     }
                     WireMessage::Notification { method, params } if method == "$/cancel_request" && inner.dialect.supports_cancel => {
                         if let Some(id) = params.get("requestId").and_then(|v| serde_json::from_value::<RequestId>(v.clone()).ok())
-                            && let Some(token) = inner.state.lock().await.in_flight.get(&id) {
+                            && let Some(token) = inner.state.lock().unwrap_or_else(|e| e.into_inner()).in_flight.get(&id) {
                             token.cancel();
                         }
                     }
                     WireMessage::Notification { method, params } => handler.on_notify(&method, params).await,
                     WireMessage::Request { id, method, params } => {
-                        if inner.state.lock().await.in_flight.contains_key(&id) {
+                        if inner.state.lock().unwrap_or_else(|e| e.into_inner()).in_flight.contains_key(&id) {
                             let _ = inner.writer.send(response(id, Err(HandlerError::Protocol(AcpError::new(ErrorCode::InvalidRequest, "duplicate request id")))));
                             continue;
                         }
@@ -264,7 +359,7 @@ async fn read_loop(
                             Disposition::Reject(error) => { let _ = inner.writer.send(response(id, Err(HandlerError::Protocol(error)))); }
                             Disposition::Unhandled => { let error = AcpError::new(ErrorCode::MethodNotFound, format!("method not found: {method}")); let _ = inner.writer.send(response(id, Err(HandlerError::Protocol(error)))); }
                             Disposition::Run(future) => {
-                                inner.state.lock().await.in_flight.insert(id.clone(), cancel);
+                                inner.state.lock().unwrap_or_else(|e| e.into_inner()).in_flight.insert(id.clone(), cancel);
                                 let task = tasks.spawn(future);
                                 task_requests.insert(task.id(), id);
                             }
@@ -279,9 +374,9 @@ async fn read_loop(
     inner.closed.cancel();
     let _ = transport.close().await;
     {
-        let mut state = inner.state.lock().await;
-        for (_, sender) in state.pending.drain() {
-            let _ = sender.send(Err(closed_error()));
+        let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, pending) in state.pending.drain() {
+            let _ = pending.sender.send(Err(closed_error()));
         }
         for (_, token) in state.in_flight.drain() {
             token.cancel();
@@ -327,6 +422,162 @@ mod tests {
         fn on_notify<'a>(&'a self, _method: &'a str, _params: Value) -> NotificationFuture<'a> {
             Box::pin(async {})
         }
+    }
+
+    #[tokio::test]
+    async fn queued_cancel_and_drop_do_not_reach_peer() {
+        let (a, b) = new_memory_pipe(1);
+        let conn = Conn::new(Arc::new(a), Dialect::acp(), Arc::new(Echo), None);
+        conn.notify("first", json!({})).unwrap();
+        conn.notify("blocking", json!({})).unwrap();
+        // FIFO delivery and the one-slot channel keep the second frame ahead
+        // of both requests until the peer begins reading.
+        tokio::task::yield_now().await;
+        let cancel = CancellationToken::new();
+        let c = conn.clone();
+        let token = cancel.clone();
+        let cancelled = tokio::spawn(async move { c.call(&token, "cancelled", json!({})).await });
+        loop {
+            if conn.0.state.lock().unwrap().pending.len() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+        assert_eq!(cancelled.await.unwrap().unwrap_err().code, -32800);
+        let c = conn.clone();
+        let dropped = tokio::spawn(async move {
+            c.call(&CancellationToken::new(), "dropped", json!({}))
+                .await
+        });
+        loop {
+            if conn.0.state.lock().unwrap().pending.len() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        dropped.abort();
+        let _ = dropped.await;
+        assert!(conn.0.state.lock().unwrap().pending.is_empty());
+        conn.notify("last", json!({})).unwrap();
+        for expected in ["first", "blocking", "last"] {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(2), b.read_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let message: Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(message["method"], expected);
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), b.read_line())
+                .await
+                .is_err()
+        );
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn started_cancel_and_out_of_order_responses_are_correlated() {
+        let (a, b) = new_memory_pipe(4);
+        let conn = Conn::new(Arc::new(a), Dialect::acp(), Arc::new(Echo), None);
+        let cancel = CancellationToken::new();
+        let c = conn.clone();
+        let token = cancel.clone();
+        let first = tokio::spawn(async move { c.call(&token, "first", json!({})).await });
+        let first_line = b.read_line().await.unwrap().unwrap();
+        let first_id = serde_json::from_slice::<Value>(&first_line).unwrap()["id"].clone();
+        let c = conn.clone();
+        let second =
+            tokio::spawn(
+                async move { c.call(&CancellationToken::new(), "second", json!({})).await },
+            );
+        let second_line = b.read_line().await.unwrap().unwrap();
+        let second_id = serde_json::from_slice::<Value>(&second_line).unwrap()["id"].clone();
+        cancel.cancel();
+        let cancellation: Value =
+            serde_json::from_slice(&b.read_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(cancellation["method"], "$/cancel_request");
+        assert_eq!(cancellation["params"]["requestId"], first_id);
+        b.write_line(
+            &serde_json::to_vec(&json!({"jsonrpc":"2.0", "id":second_id, "result":"second"}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        b.write_line(
+            &serde_json::to_vec(&json!({"jsonrpc":"2.0", "id":first_id, "result":"first"}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.await.unwrap().unwrap(), json!("second"));
+        assert_eq!(first.await.unwrap().unwrap(), json!("first"));
+        assert!(conn.0.state.lock().unwrap().pending.is_empty());
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_partial_stream_frame_preserves_framing() {
+        use crate::transport::StreamTransport;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (client, peer) = tokio::io::duplex(64);
+            let (reader, writer) = tokio::io::split(client);
+            let conn = Conn::new(
+                Arc::new(StreamTransport::new(reader, writer, 16384)),
+                Dialect::acp(),
+                Arc::new(Echo),
+                None,
+            );
+            let (peer_reader, mut peer_writer) = tokio::io::split(peer);
+            let mut peer_reader = BufReader::new(peer_reader);
+            let payload = "x".repeat(4096);
+            let cancel = CancellationToken::new();
+            let c = conn.clone();
+            let token = cancel.clone();
+            let sent = payload.clone();
+            let first =
+                tokio::spawn(async move { c.call(&token, "first", json!({"text": sent})).await });
+            let mut prefix = [0];
+            peer_reader.read_exact(&mut prefix).await.unwrap();
+            cancel.cancel();
+            let mut frame = prefix.to_vec();
+            peer_reader.read_until(b'\n', &mut frame).await.unwrap();
+            let request: Value = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(request["method"], "first");
+            assert_eq!(request["params"]["text"], payload);
+            let id = request["id"].clone();
+            frame.clear();
+            peer_reader.read_until(b'\n', &mut frame).await.unwrap();
+            let cancellation: Value = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(cancellation["method"], "$/cancel_request");
+            assert_eq!(cancellation["params"]["requestId"], id);
+            let response = format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0", "id":id, "result":"first-result"})
+            );
+            peer_writer.write_all(response.as_bytes()).await.unwrap();
+            assert_eq!(first.await.unwrap().unwrap(), json!("first-result"));
+            let c = conn.clone();
+            let second = tokio::spawn(async move {
+                c.call(&CancellationToken::new(), "second", json!({})).await
+            });
+            frame.clear();
+            peer_reader.read_until(b'\n', &mut frame).await.unwrap();
+            let request: Value = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(request["method"], "second");
+            let response = format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0", "id":request["id"], "result":"second-result"})
+            );
+            peer_writer.write_all(response.as_bytes()).await.unwrap();
+            assert_eq!(second.await.unwrap().unwrap(), json!("second-result"));
+            conn.close().await;
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

@@ -92,3 +92,24 @@ fn live_linux_acl_when_supported() {
     assert!(has_extended_acl(&fd).unwrap());
     assert!(!staging_parent_acl_safe(&fd).unwrap());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn acl_free_write_refuses_inherited_file_permissions() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap();
+    assert!(
+        std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read,file_inherit"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let root = noko_fsafe::Root::open(&path, true, None).unwrap();
+    assert!(matches!(
+        root.write_atomic_without_acl("private", b"invented fixture", 0o400),
+        Err(noko_fsafe::FsafeError::PermissiveMode),
+    ));
+    assert!(root.names_at("").unwrap().is_empty());
+}

@@ -12,7 +12,6 @@ workspace = true
 [dependencies]
 noko-clock = { path = "../../foundation/noko-clock" }
 noko-fsafe = { path = "../../foundation/noko-fsafe" }
-noko-redact = { path = "../../foundation/noko-redact" }
 noko-workflow = { path = "../noko-workflow" }
 chrono = { workspace = true, features = ["serde"] }
 fancy-regex = { workspace = true }

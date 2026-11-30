@@ -1,0 +1,191 @@
+//! Local-only execution for a host-resolved workflow container.
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod command;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(all(test, unix))]
+mod tests;
+
+use std::time::Duration;
+
+use noko_procrun::{CommandSpec, ProcessRunner, ProcrunError, RunResult};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    ContainerRuntime, EnvMap, HostPaths, ResolvedContainer, SandboxBackend, SandboxError,
+    SandboxPolicy, WorkflowContainer,
+};
+
+/// Finite resource ceilings for one ephemeral workflow container.
+#[derive(Debug, Clone, Copy)]
+pub struct ContainerLimits {
+    pub memory_mib: u32,
+    pub cpus: u8,
+    pub pids: u16,
+    pub timeout: Duration,
+    pub minimum_free_mib: u32,
+}
+
+impl Default for ContainerLimits {
+    fn default() -> Self {
+        Self {
+            memory_mib: 512,
+            cpus: 1,
+            pids: 128,
+            timeout: Duration::from_secs(300),
+            minimum_free_mib: 1024,
+        }
+    }
+}
+
+impl ContainerLimits {
+    /// Apply the runtime storage floor from trusted host configuration. Image
+    /// builds and their cache budgets are outside this local-image launch path.
+    pub fn from_host_environment(env: &EnvMap) -> Result<Self, SandboxError> {
+        let mut limits = Self::default();
+        if let Some(value) = env.get("NOKO_CONTAINER_MIN_FREE_MIB") {
+            limits.minimum_free_mib = value
+                .parse()
+                .map_err(|_| blocked("invalid minimum container storage in host configuration"))?;
+        }
+        limits.validate()?;
+        Ok(limits)
+    }
+
+    fn validate(self) -> Result<(), SandboxError> {
+        if !(64..=32768).contains(&self.memory_mib)
+            || !(1..=32).contains(&self.cpus)
+            || !(16..=4096).contains(&self.pids)
+            || !(Duration::from_secs(1)..=Duration::from_secs(3600)).contains(&self.timeout)
+            || !(1..=1_048_576).contains(&self.minimum_free_mib)
+        {
+            return Err(blocked("invalid container resource ceilings"));
+        }
+        Ok(())
+    }
+}
+
+/// Resources whose container shutdown could not be verified. The host must retain
+/// this owner while the container lifecycle remains unresolved.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct UnverifiedContainer {
+    pub(crate) name: String,
+    pub(crate) pins: noko_procrun::ProcessResources,
+}
+
+#[cfg(unix)]
+impl UnverifiedContainer {
+    /// Name used by the approved local OCI engine for cleanup.
+    #[must_use]
+    pub fn container_name(&self) -> &str {
+        &self.name
+    }
+
+    /// Number of pinned source descriptors retained by this owner.
+    #[must_use]
+    pub fn pinned_sources(&self) -> usize {
+        self.pins.descriptors().len()
+    }
+}
+
+/// OCI launch errors before an admitted worker can execute.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum OciRunError {
+    #[error(transparent)]
+    Policy(#[from] SandboxError),
+    #[error("container process failed")]
+    Process(#[source] ProcrunError),
+    #[error("could not verify removal of the ephemeral container")]
+    Cleanup,
+    /// The caller must retain this owner in a fail-stop lifecycle.
+    #[cfg(unix)]
+    #[error("could not verify removal of the ephemeral container")]
+    Unverified(UnverifiedContainer),
+}
+
+impl OciRunError {
+    /// Exit status reserved for an isolation guard failure.
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::Process(ProcrunError::Cancelled) => 130,
+            Self::Process(ProcrunError::Timeout) => 124,
+            Self::Policy(_) | Self::Process(_) | Self::Cleanup => 125,
+            #[cfg(unix)]
+            Self::Unverified(_) => 125,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn cleanup_outcome(
+    removal: Result<(), OciRunError>,
+    name: String,
+    pins: noko_procrun::ProcessResources,
+) -> Result<(), OciRunError> {
+    match removal {
+        Ok(()) => Ok(()),
+        Err(_) => Err(OciRunError::Unverified(UnverifiedContainer { name, pins })),
+    }
+}
+
+fn blocked(reason: &'static str) -> SandboxError {
+    SandboxError::PolicyBlocked(reason)
+}
+
+fn select<'a>(
+    decision: &'a WorkflowContainer<'_>,
+    policy: &SandboxPolicy,
+    limits: ContainerLimits,
+) -> Result<&'a ResolvedContainer, SandboxError> {
+    if policy.backend != SandboxBackend::Container {
+        return Err(blocked("policy does not select an OCI container"));
+    }
+    limits.validate()?;
+    match decision {
+        WorkflowContainer::Resolved(resolved) => Ok(resolved),
+        WorkflowContainer::LegacyAuto { .. } | WorkflowContainer::LegacyExecution(_) => Err(
+            blocked("select a registered container default or a concrete local runtime and image"),
+        ),
+    }
+}
+
+fn require_local(runtime: ContainerRuntime, is_linux: bool) -> Result<(), SandboxError> {
+    match runtime {
+        ContainerRuntime::AppleContainer => Err(blocked(
+            "Apple Container lacks an enforced local-only image run policy",
+        )),
+        ContainerRuntime::Docker | ContainerRuntime::Podman if !is_linux => Err(blocked(
+            "verified OCI bind mounts require a native Linux runtime",
+        )),
+        ContainerRuntime::Docker | ContainerRuntime::Podman => Ok(()),
+    }
+}
+
+/// Launch a D22-resolved target with an admitted local image and no build/pull.
+/// The caller should drive the future through cooperative cancellation so it
+/// can perform bounded removal after an interrupted client operation.
+pub async fn run_workflow_container(
+    decision: &WorkflowContainer<'_>,
+    policy: &SandboxPolicy,
+    host: &HostPaths,
+    limits: ContainerLimits,
+    command: CommandSpec,
+    runner: &dyn ProcessRunner,
+    cancel: CancellationToken,
+) -> Result<RunResult, OciRunError> {
+    let resolved = select(decision, policy, limits)?;
+    require_local(resolved.runtime(), cfg!(target_os = "linux"))?;
+    #[cfg(target_os = "linux")]
+    {
+        linux::run(resolved, policy, host, limits, command, runner, cancel).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (host, command, runner, cancel);
+        Err(blocked("verified OCI bind mounts require a native Linux runtime").into())
+    }
+}

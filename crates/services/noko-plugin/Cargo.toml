@@ -1,0 +1,38 @@
+[package]
+name = "noko-plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+noko-flock = { path = "../../foundation/noko-flock" }
+noko-fsafe = { path = "../../foundation/noko-fsafe" }
+noko-procrun = { path = "../../foundation/noko-procrun" }
+noko-redact = { path = "../../foundation/noko-redact" }
+noko-sandbox = { path = "../noko-sandbox" }
+noko-session = { path = "../../core/noko-session" }
+noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
+ring.workspace = true
+semver = { version = "=1.0.28", features = ["serde"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio-util.workspace = true
+toml.workspace = true
+url = { workspace = true, features = ["serde"] }
+uuid.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+tempfile.workspace = true

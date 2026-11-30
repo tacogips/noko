@@ -3,6 +3,12 @@
 use crate::{CollectConfig, CollectError, CollectionLimits, MAX_BYTES, fetch_public};
 use serde_json::{Value, json};
 
+/// Official Hacker News endpoint for the current top-story ranking.
+pub const HN_TOP_STORIES_URL: &str = "https://hacker-news.firebaseio.com/v0/topstories.json";
+
+/// Public Algolia endpoint for historical Hacker News search rankings.
+pub const HN_ALGOLIA_SEARCH_URL: &str = "https://hn.algolia.com/api/v1/search";
+
 fn window(
     options: &Value,
 ) -> Result<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>), String> {
@@ -361,14 +367,40 @@ pub fn hn_record(value: &Value, id: u64, options: &Value) -> Result<Option<Value
     ))
 }
 
-/// Acquire the current Hacker News ranking and stories through the public HTTPS connector.
+/// Acquire a current or historical Hacker News ranking and its bounded story set.
 pub async fn collect_hacker_news(config: &CollectConfig) -> Result<Value, String> {
     collect_hacker_news_with(config, |source, hosts, bounds| async move {
+        if source
+            .strip_prefix(HN_ALGOLIA_SEARCH_URL)
+            .is_some_and(|query| query.starts_with('?'))
+        {
+            return fetch_algolia_ranking(&source, bounds).await;
+        }
         fetch_public(&source, &hosts, bounds)
             .await
             .map_err(|_| "story acquisition failed".to_owned())
     })
     .await
+}
+
+async fn fetch_algolia_ranking(
+    source: &str,
+    bounds: CollectionLimits,
+) -> Result<http::Response<Vec<u8>>, String> {
+    let deadline = bounds
+        .deadline
+        .duration_since(std::time::SystemTime::now())
+        .map_err(|_| "ranking deadline elapsed")?;
+    let url = url::Url::parse(source).map_err(|_| "invalid ranking URL")?;
+    let request = http::Request::new(bytes::Bytes::new());
+    // This provider has a fixed HTTPS endpoint, so a redirect is a failed ranking.
+    tokio::time::timeout(
+        deadline,
+        noko_plugin_web_core::transport::send_public(&url, request, bounds.response_bytes),
+    )
+    .await
+    .map_err(|_| "ranking deadline elapsed")?
+    .map_err(|_| "ranking request failed".to_owned())
 }
 
 async fn collect_hacker_news_with<F, Fut>(config: &CollectConfig, fetch: F) -> Result<Value, String>
@@ -401,8 +433,7 @@ where
             .map_or(Some(20), Value::as_i64)
             .filter(|value| (0..=10000).contains(value))
             .ok_or("invalid minimumPoints")?;
-        let mut url = url::Url::parse("https://hn.algolia.com/api/v1/search")
-            .map_err(|_| "invalid ranking URL")?;
+        let mut url = url::Url::parse(HN_ALGOLIA_SEARCH_URL).map_err(|_| "invalid ranking URL")?;
         url.query_pairs_mut()
             .append_pair("query", "")
             .append_pair("tags", "story")
@@ -418,7 +449,7 @@ where
             .append_pair("page", "0");
         url.to_string()
     } else {
-        "https://hacker-news.firebaseio.com/v0/topstories.json".to_owned()
+        HN_TOP_STORIES_URL.to_owned()
     };
     let response = fetch(ranking_url, Vec::new(), limits).await?;
     if !response.status().is_success() {
@@ -658,3 +689,9 @@ mod tests {
         assert!(failed.is_err());
     }
 }
+
+#[cfg(test)]
+mod hn_loopback;
+
+#[cfg(test)]
+mod rss_loopback;

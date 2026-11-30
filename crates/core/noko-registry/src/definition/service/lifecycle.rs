@@ -440,9 +440,27 @@ impl<S: DefinitionLifecycleStore> DefinitionService<S> {
         })
     }
 
+    fn state_document(
+        &self,
+        state: &DefinitionState,
+        version_id: Option<&str>,
+    ) -> Result<Document, EditError> {
+        match state.document(version_id) {
+            Err(EditError::NotFound) => {
+                let version_id = version_id.ok_or(EditError::NotFound)?;
+                let revision = self
+                    .store
+                    .find_revision(version_id)?
+                    .ok_or(EditError::NotFound)?;
+                super::canonical_document(&revision.document)
+            }
+            result => result,
+        }
+    }
+
     /// Return the canonical current or selected saved definition.
     pub fn show(&self, version_id: Option<&str>) -> Result<Document, EditError> {
-        self.state()?.document(version_id)
+        self.state_document(&self.state()?, version_id)
     }
 
     /// Compare two saved versions, or one saved version and the resolved file source.
@@ -454,7 +472,7 @@ impl<S: DefinitionLifecycleStore> DefinitionService<S> {
         let state = self.state()?;
         let document = |target| match target {
             DiffTarget::Current => state.document(None),
-            DiffTarget::Version(id) => state.document(Some(id)),
+            DiffTarget::Version(id) => self.state_document(&state, Some(id)),
             DiffTarget::Source(document) => {
                 document.validate().map_err(|_| EditError::InvalidInput)?;
                 Ok(document.clone())

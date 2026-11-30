@@ -1,0 +1,247 @@
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+use noko_fsafe::{FsafeError, OwnerCheck, Root, check_owner_policy, current_euid};
+use serde::Deserialize;
+
+use crate::container::{
+    ContainerError, ContainerInventory, ContainerRuntime, ContainerSelection, ContainerTarget,
+    ResolvedContainer, valid_image, valid_profile, valid_runner_path,
+};
+
+/// The host-owned environment snapshot supplied by the caller.
+pub type EnvMap = BTreeMap<String, String>;
+
+/// Filename under the private per-environment Noko application directory.
+pub const REGISTRY_FILE: &str = "containers.toml";
+
+const REGISTRY_BYTES: u64 = 256 * 1024;
+const MAX_PROFILES: usize = 256;
+const DEFAULT_RUNTIME: &str = "NOKO_DEFAULT_CONTAINER_RUNTIME";
+const DEFAULT_IMAGE: &str = "NOKO_DEFAULT_CONTAINER_IMAGE";
+const DEFAULT_PROFILE: &str = "NOKO_DEFAULT_CONTAINER_PROFILE";
+
+/// The approved container defaults and named profiles for one environment.
+///
+/// Set `default = "profile-name"` or use a `[default]` runtime/image table.
+/// Named profiles use `[profiles.NAME]` with `runtime`, `image`, and optional
+/// `runnerPath`.
+#[derive(Debug, Default)]
+pub struct ContainerRegistry {
+    default: Option<RegistryDefault>,
+    profiles: BTreeMap<String, Registration>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegistryFile {
+    default: Option<RegistryDefault>,
+    #[serde(default)]
+    profiles: BTreeMap<String, Registration>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RegistryDefault {
+    Profile(String),
+    Runtime(Registration),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Registration {
+    runtime: ContainerRuntime,
+    image: String,
+    runner_path: Option<PathBuf>,
+}
+
+impl ContainerRegistry {
+    /// Read a registry from an absolute private application root without following symlinks.
+    ///
+    /// A missing application directory or registry file represents an empty
+    /// registry. Other filesystem and configuration errors are returned.
+    pub fn load(app_root: &Path) -> Result<Self, ContainerError> {
+        if !valid_runner_path(app_root) {
+            return Err(ContainerError::InvalidRegistry("application root"));
+        }
+        let root = match Root::open(app_root, true, None) {
+            Ok(root) => root,
+            Err(error) if missing(&error) => return Ok(Self::default()),
+            Err(error) => return Err(ContainerError::RegistryRead(error)),
+        };
+        let directory = root.stat_at("").map_err(ContainerError::RegistryRead)?;
+        check_owner_policy(
+            &directory.info,
+            &OwnerCheck {
+                want_dir: true,
+                allowed_perm: Some(0o700),
+                require_single_link: false,
+            },
+            current_euid(),
+        )
+        .map_err(ContainerError::RegistryRead)?;
+
+        let file = root.read_file_checked(
+            REGISTRY_FILE,
+            REGISTRY_BYTES,
+            &OwnerCheck {
+                want_dir: false,
+                allowed_perm: Some(0o600),
+                require_single_link: true,
+            },
+        );
+        let bytes = match file {
+            Ok(bytes) => bytes,
+            Err(error) if missing(&error) => return Ok(Self::default()),
+            Err(error) => return Err(ContainerError::RegistryRead(error)),
+        };
+        let text =
+            std::str::from_utf8(&bytes).map_err(|_| ContainerError::InvalidRegistry("encoding"))?;
+        Self::parse_toml(text)
+    }
+
+    /// Parse and validate registry contents with the same bounds as the file reader.
+    pub fn parse_toml(text: &str) -> Result<Self, ContainerError> {
+        if text.len() as u64 > REGISTRY_BYTES {
+            return Err(ContainerError::InvalidRegistry("size"));
+        }
+        let RegistryFile { default, profiles } =
+            toml::from_str(text).map_err(|_| ContainerError::InvalidRegistry("TOML schema"))?;
+        let registry = Self { default, profiles };
+        if registry.profiles.len() > MAX_PROFILES {
+            return Err(ContainerError::InvalidRegistry("number of profiles"));
+        }
+        for (name, target) in &registry.profiles {
+            if !valid_profile(name) {
+                return Err(ContainerError::InvalidRegistry("profile name"));
+            }
+            target.validate()?;
+        }
+        match registry.default.as_ref() {
+            Some(RegistryDefault::Profile(name)) if !registry.profiles.contains_key(name) => {
+                return Err(ContainerError::InvalidRegistry("default profile"));
+            }
+            Some(RegistryDefault::Runtime(target)) => target.validate()?,
+            _ => {}
+        }
+        Ok(registry)
+    }
+
+    /// Resolve a typed request against the supplied host registry and inventory.
+    ///
+    /// Environment overrides apply only to `Default`. They may select a named
+    /// profile, override its image, or supply a concrete runtime and image.
+    pub fn resolve(
+        &self,
+        selection: &ContainerSelection,
+        env: &EnvMap,
+        inventory: &ContainerInventory,
+    ) -> Result<ResolvedContainer, ContainerError> {
+        match selection {
+            ContainerSelection::Default => self.resolve_default(env, inventory),
+            ContainerSelection::Concrete(ContainerTarget::Runtime {
+                runtime,
+                image,
+                runner_path,
+            }) => inventory.resolve(*runtime, image.as_deref(), runner_path.as_deref()),
+            ContainerSelection::Concrete(ContainerTarget::Profile {
+                name,
+                image,
+                runner_path,
+            }) => {
+                let profile = self.profile(name)?;
+                inventory.resolve(
+                    profile.runtime,
+                    image.as_deref().or(Some(&profile.image)),
+                    runner_path.as_deref().or(profile.runner_path.as_deref()),
+                )
+            }
+        }
+    }
+
+    fn profile(&self, name: &str) -> Result<&Registration, ContainerError> {
+        if !valid_profile(name) {
+            return Err(ContainerError::InvalidTarget("profile name"));
+        }
+        self.profiles
+            .get(name)
+            .ok_or(ContainerError::ProfileUnavailable)
+    }
+
+    fn resolve_default(
+        &self,
+        env: &EnvMap,
+        inventory: &ContainerInventory,
+    ) -> Result<ResolvedContainer, ContainerError> {
+        let runtime = env
+            .get(DEFAULT_RUNTIME)
+            .map(|value| {
+                ContainerRuntime::parse(value)
+                    .ok_or(ContainerError::InvalidDefaultEnvironment(DEFAULT_RUNTIME))
+            })
+            .transpose()?;
+        let image = env.get(DEFAULT_IMAGE).map(String::as_str);
+        if image.is_some_and(|image| !valid_image(image)) {
+            return Err(ContainerError::InvalidDefaultEnvironment(DEFAULT_IMAGE));
+        }
+
+        if let Some(name) = env.get(DEFAULT_PROFILE) {
+            if !valid_profile(name) {
+                return Err(ContainerError::InvalidDefaultEnvironment(DEFAULT_PROFILE));
+            }
+            let profile = self.profile(name)?;
+            if runtime.is_some_and(|runtime| profile.runtime != runtime) {
+                return Err(ContainerError::InvalidDefaultEnvironment(
+                    "profile and runtime select different runtimes",
+                ));
+            }
+            return inventory.resolve(
+                profile.runtime,
+                image.or(Some(&profile.image)),
+                profile.runner_path.as_deref(),
+            );
+        }
+
+        let stored = match self.default.as_ref() {
+            Some(RegistryDefault::Runtime(target)) => Some(target),
+            Some(RegistryDefault::Profile(name)) => Some(self.profile(name)?),
+            None => None,
+        };
+        let selected = runtime.or(stored.map(|target| target.runtime));
+        let Some(runtime) = selected else {
+            return Err(if image.is_some() {
+                ContainerError::InvalidDefaultEnvironment(DEFAULT_RUNTIME)
+            } else {
+                ContainerError::DefaultUnavailable
+            });
+        };
+        let same_runtime = stored.filter(|target| target.runtime == runtime);
+        let image = image
+            .or(same_runtime.map(|target| target.image.as_str()))
+            .ok_or(ContainerError::InvalidDefaultEnvironment(DEFAULT_IMAGE))?;
+        let runner = same_runtime.and_then(|target| target.runner_path.as_deref());
+        inventory.resolve(runtime, Some(image), runner)
+    }
+}
+
+impl Registration {
+    fn validate(&self) -> Result<(), ContainerError> {
+        if !valid_image(&self.image) {
+            return Err(ContainerError::InvalidRegistry("image"));
+        }
+        if self
+            .runner_path
+            .as_deref()
+            .is_some_and(|path| !valid_runner_path(path))
+        {
+            return Err(ContainerError::InvalidRegistry("runner path"));
+        }
+        Ok(())
+    }
+}
+
+fn missing(error: &FsafeError) -> bool {
+    matches!(error, FsafeError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
+}

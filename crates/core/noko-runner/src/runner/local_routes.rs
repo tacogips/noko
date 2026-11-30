@@ -1,0 +1,459 @@
+//! Checked and replayable publication for a sequential local workflow.
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use noko_session::{
+    ExecutionStatus, FailureKind, SessionSnapshot, StepExecution,
+    outputschema::{ValidationStatus, ValidatorOptions, validate_output},
+    resolve_inbox,
+};
+use noko_workflow::{
+    expr::evaluate_expression,
+    model::{NodeKind, StepId, Transition, TransitionLabel, TransitionTarget},
+    validate::{NodePayloads, ValidatedStep, ValidatedWorkflow, validate_output_schema},
+};
+use ring::digest::{SHA256, digest};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::dispatch::driver::DispatchDriver;
+
+use super::{
+    dispatch::MonitoredOutput,
+    execution::{PublishedStepRoute, StagedStepOutput, StepFailure, StepPublication},
+};
+
+const RECEIPT_VERSION: u8 = 1;
+const MAX_DYNAMIC_SCHEMA_BYTES: usize = 1_000_000;
+
+/// Output or graph outside the supported sequential local publication contract.
+#[derive(Debug, thiserror::Error)]
+pub enum LocalRouteError {
+    #[error("workflow needs a nonlocal publication driver")]
+    NonlocalTransition,
+    #[error("local publication workflow binding is invalid")]
+    InvalidWorkflow,
+    #[error("output contract is unsupported by local publication")]
+    UnsupportedOutput,
+}
+
+impl DispatchDriver {
+    /// Bind publication to this driver's exact validated graph and host-resolved node payloads.
+    /// Monitored nodes must implement the publication-aware execution seam.
+    pub fn with_local_routes(mut self, payloads: &NodePayloads) -> Result<Self, LocalRouteError> {
+        self.output = Arc::new(LocalRoutePublisher::new(
+            Arc::clone(&self.workflow),
+            payloads,
+        )?);
+        Ok(self)
+    }
+}
+
+/// A publisher built from preflight data, with no external side effects to repeat on recovery.
+pub struct LocalRoutePublisher {
+    workflow: Arc<ValidatedWorkflow>,
+    contracts: BTreeMap<StepId, OutputContract>,
+    plan: [u8; 32],
+}
+
+#[derive(Serialize)]
+struct OutputContract {
+    schema: Option<Value>,
+    from: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LocalRouteReceipt {
+    version: u8,
+    plan: [u8; 32],
+    source: StepId,
+    selected: Option<usize>,
+    output: [u8; 32],
+}
+
+impl LocalRoutePublisher {
+    /// Bind directly when composing a monitored driver without a dispatch wrapper.
+    pub fn new(
+        workflow: Arc<ValidatedWorkflow>,
+        payloads: &NodePayloads,
+    ) -> Result<Self, LocalRouteError> {
+        if workflow
+            .definition
+            .transitions()
+            .iter()
+            .any(|transition| !matches!(transition.target, TransitionTarget::Local { .. }))
+        {
+            return Err(LocalRouteError::NonlocalTransition);
+        }
+        let source = workflow.definition.authored();
+        let mut contracts = BTreeMap::new();
+        for step in &workflow.steps {
+            let node = source
+                .nodes
+                .iter()
+                .find(|node| node.id == step.step.node_id)
+                .or_else(|| {
+                    source
+                        .node_registry
+                        .iter()
+                        .find(|node| node.id == step.step.node_id)
+                })
+                .ok_or(LocalRouteError::InvalidWorkflow)?;
+            let contract = OutputContract::new(&node.kind, payloads.get(&node.id))?;
+            contracts.insert(step.step.id.clone(), contract);
+        }
+        let plan =
+            value_digest(&(source, &contracts)).map_err(|_| LocalRouteError::InvalidWorkflow)?;
+        Ok(Self {
+            workflow,
+            contracts,
+            plan,
+        })
+    }
+
+    fn outgoing<'a>(&'a self, step: &'a StepId) -> impl Iterator<Item = &'a Transition> + 'a {
+        self.workflow
+            .definition
+            .transitions()
+            .iter()
+            .filter(move |transition| &transition.from_step_id == step)
+    }
+
+    fn checked_stage(
+        &self,
+        step: &ValidatedStep,
+        snapshot: Option<&SessionSnapshot>,
+        output: Value,
+    ) -> Result<StagedStepOutput, String> {
+        if !self.workflow.steps.contains(step)
+            || snapshot.is_some_and(|snapshot| {
+                snapshot.workflow_id != self.workflow.definition.authored().id
+            })
+        {
+            return Err("local publication does not match the validated workflow".into());
+        }
+        let (payload, when, completed) = normalize(output)?;
+        let contract = self
+            .contracts
+            .get(&step.step.id)
+            .ok_or("local publication output contract is missing")?;
+        contract.validate(step, snapshot, &payload, completed)?;
+
+        let mut selected = None;
+        let mut predicates = None;
+        for (index, transition) in self.outgoing(&step.step.id).enumerate() {
+            let TransitionTarget::Local {
+                condition, label, ..
+            } = &transition.target
+            else {
+                return Err("local publication encountered a nonlocal transition".into());
+            };
+            if !matches_label(label.as_ref(), &when, &payload) {
+                continue;
+            }
+            if let Some(condition) = condition {
+                let scope = predicates.get_or_insert_with(|| {
+                    let mut scope = payload.as_object().cloned().unwrap_or_default();
+                    scope.insert("payload".into(), payload.clone());
+                    scope.insert("when".into(), Value::Object(when.clone()));
+                    Value::Object(scope)
+                });
+                if !evaluate_expression(condition, scope)
+                    .map_err(|_| "local route condition could not be evaluated")?
+                {
+                    continue;
+                }
+            }
+            if selected.replace(index).is_some() {
+                return Err("multiple local routes matched a sequential step".into());
+            }
+        }
+        let receipt = LocalRouteReceipt {
+            version: RECEIPT_VERSION,
+            plan: self.plan,
+            source: step.step.id.clone(),
+            selected,
+            output: value_digest(&payload)
+                .map_err(|_| "local publication output could not be bound")?,
+        };
+        Ok(StagedStepOutput {
+            accepted_output: payload,
+            pending_route_publication: serde_json::to_value(receipt)
+                .map_err(|_| "local route receipt could not be staged")?,
+        })
+    }
+
+    fn checked_route(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution: &StepExecution,
+    ) -> Result<PublishedStepRoute, String> {
+        let invalid = || "invalid local publication receipt".to_owned();
+        if snapshot.workflow_id != self.workflow.definition.authored().id
+            || !self.workflow.steps.contains(step)
+            || step.step.id != execution.step_id
+            || step.step.node_id != execution.node_id
+            || execution.status != ExecutionStatus::Running
+        {
+            return Err(invalid());
+        }
+        let receipt: LocalRouteReceipt =
+            serde_json::from_value(execution.pending_route_publication().ok_or_else(invalid)?)
+                .map_err(|_| invalid())?;
+        let payload = execution.accepted_output.as_ref().ok_or_else(invalid)?;
+        if receipt.version != RECEIPT_VERSION
+            || receipt.plan != self.plan
+            || receipt.source != step.step.id
+            || receipt.output != value_digest(payload).map_err(|_| invalid())?
+        {
+            return Err(invalid());
+        }
+        let Some(index) = receipt.selected else {
+            return Ok(PublishedStepRoute::default());
+        };
+        let edge = self
+            .outgoing(&step.step.id)
+            .nth(index)
+            .ok_or_else(invalid)?;
+        let TransitionTarget::Local {
+            to_step_id, label, ..
+        } = &edge.target
+        else {
+            return Err(invalid());
+        };
+        Ok(PublishedStepRoute {
+            next_step_id: Some(to_step_id.clone()),
+            transition_label: label.clone(),
+        })
+    }
+}
+
+impl MonitoredOutput for LocalRoutePublisher {
+    fn validate_and_stage(
+        &self,
+        step: &ValidatedStep,
+        output: Value,
+    ) -> Result<StagedStepOutput, String> {
+        self.checked_stage(step, None, output)
+    }
+
+    fn requires_shared_staging(&self) -> bool {
+        true
+    }
+
+    fn validate_in_session(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        output: Value,
+    ) -> Result<StagedStepOutput, StepFailure> {
+        self.checked_stage(step, Some(snapshot), output)
+            .map_err(|message| StepFailure {
+                kind: FailureKind::InvalidOutput,
+                message,
+                rerun_restart: None,
+            })
+    }
+
+    fn publish(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution: &StepExecution,
+    ) -> Result<Option<StepId>, String> {
+        self.checked_route(step, snapshot, execution)
+            .map(|route| route.next_step_id)
+    }
+
+    fn publish_route(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution: &StepExecution,
+    ) -> Result<PublishedStepRoute, String> {
+        self.checked_route(step, snapshot, execution)
+    }
+
+    fn publish_step(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution: &StepExecution,
+    ) -> Result<StepPublication, String> {
+        let route = self.checked_route(step, snapshot, execution)?;
+        let authored = self.workflow.definition.authored();
+        let mut gates = authored
+            .loop_metadata
+            .iter()
+            .flat_map(|metadata| &metadata.gates)
+            .filter(|gate| gate.step_id == step.step.id.as_str());
+        let gate = gates.next();
+        if gates.next().is_some() {
+            return Err("ambiguous review gate".into());
+        }
+        let accepted_review = if let Some(gate) = gate {
+            Some(noko_session::AcceptedReviewReceipt {
+                gate_id: gate.id.clone(),
+                workflow_digest: super::rerun::history::commitment(
+                    &serde_json::to_value(authored).map_err(|_| "workflow serialization failed")?,
+                ),
+                output_digest: super::rerun::history::commitment(
+                    execution
+                        .accepted_output
+                        .as_ref()
+                        .ok_or("accepted output missing")?,
+                ),
+            })
+        } else {
+            None
+        };
+        Ok(StepPublication {
+            deliver_accepted_output: route.next_step_id.is_some(),
+            accepted_review,
+            route,
+        })
+    }
+}
+
+impl OutputContract {
+    fn new(node: &NodeKind, payload: Option<&Value>) -> Result<Self, LocalRouteError> {
+        let attrs = match node {
+            NodeKind::Agent(node) => &node.attributes,
+            NodeKind::Command(node) => &node.attributes,
+            NodeKind::Container(node) => &node.attributes,
+            NodeKind::Plugin(node) => &node.attributes,
+            NodeKind::Projection(node) => &node.attributes,
+            NodeKind::Sleep(node) => &node.attributes,
+            NodeKind::Registry(node) => &node.attributes,
+        };
+        let output = payload
+            .and_then(|payload| payload.get("output"))
+            .or_else(|| attrs.get("outputSchema"));
+        if output.is_some_and(|output| {
+            output.get("deliverables").is_some() || output.get("projection").is_some()
+        }) {
+            return Err(LocalRouteError::UnsupportedOutput);
+        }
+        let field = |key| {
+            output
+                .and_then(|output| output.get(key))
+                .or_else(|| attrs.get(key))
+        };
+        let schema = field("jsonSchema");
+        if schema.is_some_and(|schema| !valid_schema(schema)) {
+            return Err(LocalRouteError::UnsupportedOutput);
+        }
+        let from = field("jsonSchemaFrom")
+            .map(|from| from.as_str().ok_or(LocalRouteError::UnsupportedOutput))
+            .transpose()?
+            .map(str::to_owned);
+        Ok(Self {
+            schema: schema.cloned(),
+            from,
+        })
+    }
+
+    fn validate(
+        &self,
+        step: &ValidatedStep,
+        snapshot: Option<&SessionSnapshot>,
+        payload: &Value,
+        completed: bool,
+    ) -> Result<(), String> {
+        if !completed {
+            return Err("local output reported an incomplete result".into());
+        }
+        let options = ValidatorOptions::default();
+        if let Some(schema) = &self.schema {
+            check_schema(schema, payload, &options)?;
+        }
+        if let Some(pointer) = &self.from {
+            let snapshot = snapshot.ok_or("local dynamic output schema needs a session")?;
+            let input = resolve_inbox(snapshot, &step.step.id)
+                .map_err(|_| "local dynamic output schema input could not be resolved")?;
+            let schema = input
+                .pointer(pointer)
+                .ok_or("local dynamic output schema is missing")?;
+            if !valid_schema(schema)
+                || serde_json::to_vec(schema)
+                    .map_err(|_| "invalid local dynamic output schema")?
+                    .len()
+                    > MAX_DYNAMIC_SCHEMA_BYTES
+            {
+                return Err("invalid local dynamic output schema".into());
+            }
+            check_schema(schema, payload, &options)?;
+        }
+        Ok(())
+    }
+}
+
+fn check_schema(schema: &Value, payload: &Value, options: &ValidatorOptions) -> Result<(), String> {
+    if !payload.is_object() {
+        return Err("local output failed its declared schema".into());
+    }
+    match validate_output(schema, payload, true, options) {
+        Ok(ValidationStatus::Accepted) => Ok(()),
+        _ => Err("local output failed its declared schema".into()),
+    }
+}
+
+fn valid_schema(schema: &Value) -> bool {
+    validate_output_schema(schema).is_ok() && schema.pointer("/properties/handover").is_none()
+}
+
+fn normalize(output: Value) -> Result<(Value, Map<String, Value>, bool), String> {
+    let (payload, when, completed) = match output {
+        Value::Object(mut fields) if fields.contains_key("when") => {
+            let Some(Value::Object(when)) = fields.remove("when") else {
+                return Err("local output when must contain boolean flags".into());
+            };
+            if when.values().any(|flag| !flag.is_boolean()) {
+                return Err("local output when must contain boolean flags".into());
+            }
+            let completed = fields
+                .remove("completionPassed")
+                .map_or(Some(true), |value| value.as_bool())
+                .ok_or("local output completion flag must be boolean")?;
+            let payload = match fields.remove("payload") {
+                Some(payload @ Value::Object(_)) => payload,
+                Some(_) => return Err("local routed payload must be an object".into()),
+                None => Value::Object(fields),
+            };
+            (payload, when, completed)
+        }
+        payload => (payload, Map::new(), true),
+    };
+    if payload.get("handover").is_some() {
+        return Err("handover requires a dedicated publication driver".into());
+    }
+    Ok((payload, when, completed))
+}
+
+fn matches_label(
+    label: Option<&TransitionLabel>,
+    when: &Map<String, Value>,
+    payload: &Value,
+) -> bool {
+    match label.map(TransitionLabel::as_str) {
+        None | Some("always" | "true") => true,
+        Some("never" | "false") => false,
+        Some(label) => {
+            when.get(label)
+                .or_else(|| payload.get(label))
+                .and_then(Value::as_bool)
+                == Some(true)
+        }
+    }
+}
+
+fn value_digest(value: &impl Serialize) -> Result<[u8; 32], serde_json::Error> {
+    let mut canonical = serde_json::to_value(value)?;
+    canonical.sort_all_objects();
+    let bytes = serde_json::to_vec(&canonical)?;
+    let mut hash = [0_u8; 32];
+    hash.copy_from_slice(digest(&SHA256, &bytes).as_ref());
+    Ok(hash)
+}

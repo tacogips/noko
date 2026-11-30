@@ -13,6 +13,10 @@ pub enum KvError {
     InvalidStoreId,
     #[error("scope or key exceeds its byte limit")]
     KeyTooLong,
+    #[error("invalid list bounds")]
+    InvalidListBounds,
+    #[error("stored values exceed byte limit")]
+    ValueTooLarge,
     #[error("unsupported store schema")]
     UnsupportedSchema,
     #[error("database error: {0}")]
@@ -26,6 +30,15 @@ pub enum KvError {
 pub struct KvEntry {
     pub key: String,
     pub value: Value,
+}
+
+/// A stored value and its creation and last update timestamps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KvRecord {
+    pub key: String,
+    pub value: Value,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 /// A SQLite-backed store, scoped to a validated file name.
@@ -49,7 +62,7 @@ impl KvStore {
         })
     }
     fn open(&self) -> Result<Connection, KvError> {
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             &self.path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
@@ -61,7 +74,21 @@ impl KvStore {
             return Err(KvError::UnsupportedSchema);
         }
         conn.pragma_update(None, "journal_mode", "DELETE")?;
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS kv_entries (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(scope, key));")?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS kv_entries (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '', PRIMARY KEY(scope, key));")?;
+        let columns = {
+            let mut statement = tx.prepare("PRAGMA table_info(kv_entries)")?;
+            let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+            columns.collect::<Result<Vec<_>, _>>()?
+        };
+        for column in ["created_at", "updated_at"] {
+            if !columns.iter().any(|name| name == column) {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE kv_entries ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
+                ))?;
+            }
+        }
+        tx.commit()?;
         Ok(conn)
     }
     fn validate(scope: &str, key: &str) -> Result<(), KvError> {
@@ -84,6 +111,204 @@ impl KvStore {
             .optional()?;
         data.map(|v| serde_json::from_str(&v).map_err(KvError::from))
             .transpose()
+    }
+    /// Retrieve an entry including timestamps. Legacy records have empty timestamps.
+    pub fn get_entry(&self, scope: &str, key: &str) -> Result<Option<KvRecord>, KvError> {
+        Self::validate(scope, key)?;
+        let conn = self.open()?;
+        let row: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT value, created_at, updated_at FROM kv_entries WHERE scope=?1 AND key=?2",
+                params![scope, key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        row.map(|(value, created_at, updated_at)| {
+            Ok(KvRecord {
+                key: key.to_owned(),
+                value: serde_json::from_str(&value)?,
+                created_at,
+                updated_at,
+            })
+        })
+        .transpose()
+    }
+
+    /// Retrieve an entry only if its stored key, JSON and timestamps fit the byte limit.
+    pub fn get_entry_bounded(
+        &self,
+        scope: &str,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<Option<KvRecord>, KvError> {
+        Self::validate(scope, key)?;
+        let conn = self.open()?;
+        let limit = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+        let row: Option<(Option<String>, Option<String>, Option<String>)> = conn.query_row(
+            "SELECT CASE WHEN octet_length(key)+octet_length(value)+octet_length(created_at)+octet_length(updated_at) <= ?3 THEN value END, CASE WHEN octet_length(key)+octet_length(value)+octet_length(created_at)+octet_length(updated_at) <= ?3 THEN created_at END, CASE WHEN octet_length(key)+octet_length(value)+octet_length(created_at)+octet_length(updated_at) <= ?3 THEN updated_at END FROM kv_entries WHERE scope=?1 AND key=?2",
+            params![scope, key, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).optional()?;
+        row.map(|(value, created_at, updated_at)| {
+            Ok(KvRecord {
+                key: key.to_owned(),
+                value: serde_json::from_str(&value.ok_or(KvError::ValueTooLarge)?)?,
+                created_at: created_at.ok_or(KvError::ValueTooLarge)?,
+                updated_at: updated_at.ok_or(KvError::ValueTooLarge)?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Set a value atomically, preserving its original creation timestamp.
+    pub fn set(
+        &self,
+        scope: &str,
+        key: &str,
+        value: &Value,
+        timestamp: &str,
+    ) -> Result<KvRecord, KvError> {
+        Self::validate(scope, key)?;
+        let mut conn = self.open()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("INSERT INTO kv_entries(scope,key,value,created_at,updated_at) VALUES(?1,?2,?3,?4,?4) ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at", params![scope, key, serde_json::to_string(value)?, timestamp])?;
+        let created_at = tx.query_row(
+            "SELECT created_at FROM kv_entries WHERE scope=?1 AND key=?2",
+            params![scope, key],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(KvRecord {
+            key: key.to_owned(),
+            value: value.clone(),
+            created_at,
+            updated_at: timestamp.to_owned(),
+        })
+    }
+
+    /// Set a value only if the resulting stored record fits the byte limit.
+    pub fn set_bounded(
+        &self,
+        scope: &str,
+        key: &str,
+        value: &Value,
+        timestamp: &str,
+        max_bytes: usize,
+    ) -> Result<KvRecord, KvError> {
+        Self::validate(scope, key)?;
+        let encoded = serde_json::to_string(value)?;
+        let mut conn = self.open()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT length(CAST(created_at AS BLOB)) FROM kv_entries WHERE scope=?1 AND key=?2",
+                params![scope, key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let created_len = match existing {
+            Some(bytes) => usize::try_from(bytes).map_err(|_| KvError::ValueTooLarge)?,
+            None => timestamp.len(),
+        };
+        let fits = [key.len(), encoded.len(), created_len, timestamp.len()]
+            .into_iter()
+            .try_fold(max_bytes, |remaining, size| remaining.checked_sub(size));
+        if fits.is_none() {
+            return Err(KvError::ValueTooLarge);
+        }
+        tx.execute("INSERT INTO kv_entries(scope,key,value,created_at,updated_at) VALUES(?1,?2,?3,?4,?4) ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at", params![scope, key, encoded, timestamp])?;
+        let created_at = tx.query_row(
+            "SELECT created_at FROM kv_entries WHERE scope=?1 AND key=?2",
+            params![scope, key],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(KvRecord {
+            key: key.to_owned(),
+            value: value.clone(),
+            created_at,
+            updated_at: timestamp.to_owned(),
+        })
+    }
+
+    /// Delete one entry and return whether it existed.
+    pub fn delete(&self, scope: &str, key: &str) -> Result<bool, KvError> {
+        Self::validate(scope, key)?;
+        Ok(self.open()?.execute(
+            "DELETE FROM kv_entries WHERE scope=?1 AND key=?2",
+            params![scope, key],
+        )? > 0)
+    }
+
+    /// List literal-prefix matches in key order with bounded pagination.
+    pub fn list(
+        &self,
+        scope: &str,
+        prefix: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<KvRecord>, KvError> {
+        Self::validate(scope, prefix)?;
+        if !(1..=1000).contains(&limit) || offset > 100_000 {
+            return Err(KvError::InvalidListBounds);
+        }
+        let conn = self.open()?;
+        let mut statement = conn.prepare("SELECT key,value,created_at,updated_at FROM kv_entries WHERE scope=?1 AND substr(CAST(key AS BLOB),1,length(CAST(?2 AS BLOB)))=CAST(?2 AS BLOB) ORDER BY key LIMIT ?3 OFFSET ?4")?;
+        let mut rows = statement.query(params![scope, prefix, limit as i64, offset as i64])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let value: String = row.get(1)?;
+            result.push(KvRecord {
+                key: row.get(0)?,
+                value: serde_json::from_str(&value)?,
+                created_at: row.get(2)?,
+                updated_at: row.get(3)?,
+            });
+        }
+        Ok(result)
+    }
+
+    /// List records while limiting combined key, JSON and timestamp bytes read.
+    pub fn list_bounded(
+        &self,
+        scope: &str,
+        prefix: &str,
+        limit: usize,
+        offset: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<KvRecord>, KvError> {
+        Self::validate(scope, prefix)?;
+        if !(1..=1000).contains(&limit) || offset > 100_000 {
+            return Err(KvError::InvalidListBounds);
+        }
+        let mut conn = self.open()?;
+        let tx = conn.transaction()?;
+        let mut statement = tx.prepare("SELECT CASE WHEN length(CAST(key AS BLOB)) <= ?5 THEN key END,length(CAST(key AS BLOB)),length(CAST(value AS BLOB)),length(CAST(created_at AS BLOB)),length(CAST(updated_at AS BLOB)) FROM kv_entries WHERE scope=?1 AND substr(CAST(key AS BLOB),1,length(CAST(?2 AS BLOB)))=CAST(?2 AS BLOB) ORDER BY key LIMIT ?3 OFFSET ?4")?;
+        let max = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+        let mut rows = statement.query(params![scope, prefix, limit as i64, offset as i64, max])?;
+        let mut remaining = max_bytes;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let key: String = row
+                .get::<_, Option<String>>(0)?
+                .ok_or(KvError::ValueTooLarge)?;
+            for index in 1..=4 {
+                let bytes = usize::try_from(row.get::<_, i64>(index)?)
+                    .map_err(|_| KvError::ValueTooLarge)?;
+                remaining = remaining.checked_sub(bytes).ok_or(KvError::ValueTooLarge)?;
+            }
+            let (value, created_at, updated_at): (String, String, String) = tx.query_row(
+                "SELECT value,created_at,updated_at FROM kv_entries WHERE scope=?1 AND key=?2",
+                params![scope, key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            result.push(KvRecord {
+                key,
+                value: serde_json::from_str(&value)?,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(result)
     }
     /// Read all keys with the given literal prefix, in key order.
     pub fn scan_prefix(&self, scope: &str, prefix: &str) -> Result<Vec<KvEntry>, KvError> {
@@ -114,22 +339,41 @@ impl KvStore {
         expected: Option<&Value>,
         next: Option<&Value>,
     ) -> Result<bool, KvError> {
+        self.compare_exchange_bounded(scope, key, expected, next, usize::MAX)
+    }
+
+    /// Compare and exchange without materializing a stored JSON value over the byte limit.
+    pub fn compare_exchange_bounded(
+        &self,
+        scope: &str,
+        key: &str,
+        expected: Option<&Value>,
+        next: Option<&Value>,
+        max_value_bytes: usize,
+    ) -> Result<bool, KvError> {
         Self::validate(scope, key)?;
         let mut conn = self.open()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let data: Option<String> = tx
+        let limit = i64::try_from(max_value_bytes).unwrap_or(i64::MAX);
+        let data: Option<Option<String>> = tx
             .query_row(
-                "SELECT value FROM kv_entries WHERE scope=?1 AND key=?2",
-                params![scope, key],
+                "SELECT CASE WHEN octet_length(value)<=?3 THEN value END FROM kv_entries WHERE scope=?1 AND key=?2",
+                params![scope, key, limit],
                 |r| r.get(0),
             )
             .optional()?;
-        let current: Option<Value> = data.map(|v| serde_json::from_str(&v)).transpose()?;
+        let current: Option<Value> = data
+            .map(|v| Ok::<_, KvError>(serde_json::from_str(&v.ok_or(KvError::ValueTooLarge)?)?))
+            .transpose()?;
         if current.as_ref() != expected {
             return Ok(false);
         }
         if let Some(value) = next {
-            tx.execute("INSERT INTO kv_entries(scope,key,value) VALUES(?1,?2,?3) ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value", params![scope,key,serde_json::to_string(value)?])?;
+            let encoded = serde_json::to_string(value)?;
+            if encoded.len() > max_value_bytes {
+                return Err(KvError::ValueTooLarge);
+            }
+            tx.execute("INSERT INTO kv_entries(scope,key,value,created_at,updated_at) VALUES(?1,?2,?3,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", params![scope,key,encoded])?;
         } else {
             tx.execute(
                 "DELETE FROM kv_entries WHERE scope=?1 AND key=?2",

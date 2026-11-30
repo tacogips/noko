@@ -1,0 +1,31 @@
+[package]
+name = "noko-telemetry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+noko-redact = { path = "../../foundation/noko-redact" }
+noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
+
+http.workspace = true
+bytes.workspace = true
+noko-httpx = { path = "../../foundation/noko-httpx" }
+opentelemetry = { workspace = true, features = ["logs", "metrics", "trace"] }
+opentelemetry-http.workspace = true
+opentelemetry-otlp = { workspace = true, features = ["http-json", "logs", "metrics", "trace"] }
+opentelemetry_sdk = { workspace = true, features = ["logs", "metrics", "trace", "experimental_metrics_custom_reader"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+tokio-util.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+opentelemetry_sdk = { workspace = true, features = ["experimental_metrics_custom_reader"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "io-util"] }

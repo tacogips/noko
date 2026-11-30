@@ -68,15 +68,9 @@ dir = "{{ config_root }}/formal"
 run = "lake build"
 
 [tasks."formal:verify"]
-description = "Build all Lean 4 specs and verify zero sorry/admit placeholders"
-dir = "{{ config_root }}/formal"
-run = '''
-lake build
-if grep -rnE '\b(sorry|admit)\b' NokoSpec NokoSpec.lean; then
-  echo "ERROR: sorry/admit found in formal Lean 4 specifications"
-  exit 1
-fi
-'''
+description = "Verify all Lean 4 specs with compiler warnings treated as errors"
+# The NokoSpec Lake library rejects both proof placeholders as compiler warnings.
+depends = ["formal:build"]
 
 [tasks.default]
 description = "Show available tasks"
@@ -97,6 +91,37 @@ run = "cargo run"
 [tasks.test]
 description = "Run tests with nextest"
 run = "cargo nextest run"
+
+[tasks."test:api"]
+description = "Run external API tests with loopback networking only"
+run = '''
+set -e
+sh scripts/test-external-api-offline.sh \
+  -p 'noko-plugin-x-*' \
+  -p noko-x-reader -p noko-x-writer \
+  -p 'noko-plugin-instagram-*' \
+  -p 'noko-plugin-notion-*' \
+  -p 'noko-plugin-resend-*' \
+  -p 'noko-plugin-gcal-*' \
+  -p 'noko-plugin-gmail-*' \
+  -p 'noko-plugin-youtube-*' \
+  -p 'noko-plugin-wrike-*' \
+  -p 'noko-plugin-ganalytics-*' \
+  -p 'noko-plugin-gdocs-*' \
+  -p 'noko-plugin-gmarketing-*' \
+  -p 'noko-plugin-thread-*' \
+  -p 'noko-plugin-meta-*' \
+  -p 'noko-plugin-gservice-*' \
+  -p 'noko-plugin-tiktok-*' \
+  -p 'noko-plugin-gocr-*' \
+  -p noko-plugin-s3-backend-upstream \
+  -p noko-plugin-web-collect -p noko-plugin-web-scrape -p noko-plugin-web-llm \
+  -p noko-oauth -p noko-google-auth \
+  -p 'noko-plugin-webhooky-*' -p noko-webhooky \
+  -p noko-ai-agents -p noko-ai-agents-cli
+# Keep the PublicWeb feature graph separate from the provider test build.
+sh scripts/test-external-api-offline.sh -p noko-publicweb
+'''
 
 [tasks.test-verbose]
 description = "Run tests with verbose output"

@@ -1,9 +1,16 @@
 //! Read-only admission and Phase 4A upgrade helpers for the unified runtime database.
 pub mod cancel;
+mod deliverable;
 pub mod handover;
 pub mod launch;
 pub mod lease;
 pub mod orphan;
+pub mod report;
+pub mod request;
+pub mod takeover;
+mod terminal_policy;
+mod transition;
+pub use transition::TransitionError;
 pub mod schema;
 use crate::error::WorkStoreError;
 use noko_session::store::StoreError;

@@ -78,6 +78,20 @@ where
             }
             completed.as_ref().is_some_and(Result::is_ok)
         }
+        LegacyTeardownPolicy::MonitoredVerifiedBy(hook) => {
+            if completed.is_none() {
+                completed = tasks.join_next().await;
+            }
+            if completed.as_ref().is_some_and(Result::is_ok) {
+                tokio::select! {
+                    biased;
+                    result = hook.stop_and_wait(&ctx) => result.is_ok(),
+                    () = clock.sleep(teardown.timeout) => false,
+                }
+            } else {
+                false
+            }
+        }
         LegacyTeardownPolicy::Unverified => {
             tasks.abort_all();
             if completed.is_none() {
@@ -246,6 +260,51 @@ mod tests {
             assert_eq!(result.outcome, RaceOutcome::SupervisorDeadline);
             assert!(hook.called.load(Ordering::SeqCst));
             assert_eq!(result.replacement_allowed, succeeds);
+        }
+    }
+    #[tokio::test]
+    async fn watchdog_replacement_requires_explicit_monitored_proof() {
+        use crate::dispatch::LegacyTeardownHook;
+        use noko_session::AdapterError;
+
+        struct Proof(bool);
+        impl LegacyTeardownHook for Proof {
+            fn stop_and_wait<'a>(
+                &'a self,
+                _: &'a AttemptExecutionContext,
+            ) -> AdapterFuture<'a, ()> {
+                Box::pin(async move {
+                    if self.0 {
+                        Ok(())
+                    } else {
+                        Err(AdapterError("unverified".into()))
+                    }
+                })
+            }
+        }
+        for verified in [false, true] {
+            let claim = CancellationToken::new();
+            claim.cancel();
+            let ctx = context();
+            let cancel = ctx.cancel.clone();
+            let result = supervise_attempt(
+                Arc::new(FakeClock::new(chrono::Utc::now())),
+                CancellationToken::new(),
+                ctx,
+                None,
+                claim,
+                TeardownOptions {
+                    policy: LegacyTeardownPolicy::MonitoredVerifiedBy(Arc::new(Proof(verified))),
+                    timeout: Duration::from_secs(1),
+                },
+                async move {
+                    cancel.cancelled().await;
+                    Err::<(), _>(AdapterError("backend error".into()))
+                },
+            )
+            .await;
+            assert_eq!(result.outcome, RaceOutcome::WatchdogClaim);
+            assert_eq!(result.replacement_allowed, verified);
         }
     }
 }

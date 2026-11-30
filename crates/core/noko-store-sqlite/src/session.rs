@@ -1,4 +1,5 @@
 //! SQLite-backed snapshots and transaction facade.
+mod rerun;
 use crate::{
     journal,
     policy::{SnapshotMeta, TerminalWriteInput, decide_terminal_write},
@@ -6,10 +7,13 @@ use crate::{
 };
 use noko_memory::digest::{canonical_json, sha256_hex};
 use noko_session::{
-    model::{InvocationKey, NestedInvocation, NestedReservation, SessionId, SessionSnapshot},
+    model::{
+        AcceptedReviewReceipt, ExecutionId, ExecutionStatus, InvocationKey, NestedInvocation,
+        NestedReservation, SessionId, SessionSnapshot,
+    },
     store::{
-        NestedInvocationStore, NestedPublicationCommit, RuntimeTx, SessionStore, SnapshotLoader,
-        StoreError,
+        NestedInvocationStore, NestedPublicationCommit, RerunCommit, RerunStore, RuntimeTx,
+        SessionStore, SnapshotLoader, StoreError,
     },
 };
 use rusqlite::{OptionalExtension, params};
@@ -20,9 +24,50 @@ CREATE TABLE IF NOT EXISTS workflow_runtime_snapshots (session_id TEXT PRIMARY K
 CREATE TABLE IF NOT EXISTS workflow_runtime_executions (session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, root_session_id TEXT NOT NULL, payload_sha256 TEXT NOT NULL, PRIMARY KEY(session_id,ordinal));
 CREATE TABLE IF NOT EXISTS workflow_runtime_payloads (root_session_id TEXT NOT NULL, sha256 TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(root_session_id,sha256));
 CREATE TABLE IF NOT EXISTS workflow_runtime_payload_refs (root_session_id TEXT NOT NULL, parent_sha256 TEXT NOT NULL, child_sha256 TEXT NOT NULL, PRIMARY KEY(root_session_id,parent_sha256,child_sha256));
+CREATE TABLE IF NOT EXISTS workflow_execution_owners (session_id TEXT PRIMARY KEY, owner TEXT NOT NULL, workflow_name TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS workflow_review_receipts (session_id TEXT NOT NULL, execution_id TEXT NOT NULL, receipt_json TEXT NOT NULL, PRIMARY KEY(session_id, execution_id));
+CREATE TABLE IF NOT EXISTS workflow_review_stages (session_id TEXT NOT NULL, execution_id TEXT NOT NULL, execution_json TEXT NOT NULL, PRIMARY KEY(session_id, execution_id));
+CREATE TRIGGER IF NOT EXISTS workflow_execution_owner_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_execution_owners WHERE session_id=OLD.session_id; END;
+CREATE TRIGGER IF NOT EXISTS workflow_review_receipt_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_review_receipts WHERE session_id=OLD.session_id; END;
+CREATE TRIGGER IF NOT EXISTS workflow_review_stage_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_review_stages WHERE session_id=OLD.session_id; END;
 CREATE TABLE IF NOT EXISTS work_attempts (session_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS work_cancellations (session_id TEXT PRIMARY KEY, pending INTEGER NOT NULL DEFAULT 0, pending_handover INTEGER NOT NULL DEFAULT 0);
 ";
+/// A borrowed, authenticated review write bound to the original snapshot.
+pub enum ReviewPublication<'a> {
+    /// Stage a checked pending review.
+    Stage {
+        snapshot: &'a SessionSnapshot,
+        execution: &'a ExecutionId,
+    },
+    /// Publish the checked receipt.
+    Receipt {
+        snapshot: &'a SessionSnapshot,
+        execution: &'a ExecutionId,
+        receipt: &'a AcceptedReviewReceipt,
+    },
+}
+impl<'a> ReviewPublication<'a> {
+    fn parts(
+        &self,
+    ) -> (
+        &'a SessionSnapshot,
+        &'a ExecutionId,
+        Option<&'a AcceptedReviewReceipt>,
+    ) {
+        match self {
+            Self::Stage {
+                snapshot,
+                execution,
+            } => (snapshot, execution, None),
+            Self::Receipt {
+                snapshot,
+                execution,
+                receipt,
+            } => (snapshot, execution, Some(receipt)),
+        }
+    }
+}
 fn backend(error: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(error.to_string())
 }
@@ -32,6 +77,14 @@ pub struct SqliteStore {
     conn: Mutex<noko_sqlitex::Database>,
 }
 impl SqliteStore {
+    /// Atomically save a snapshot and its explicit review publication.
+    pub fn save_review_publication(
+        &self,
+        snapshot: &SessionSnapshot,
+        publication: &ReviewPublication<'_>,
+    ) -> Result<(), StoreError> {
+        self.transaction(|tx| save_with_review_publication(tx, snapshot, false, Some(publication)))
+    }
     /// Wrap a connection that has passed schema admission and migration.
     #[must_use]
     pub fn from_database(conn: noko_sqlitex::Database) -> Self {
@@ -71,12 +124,193 @@ impl SqliteStore {
         Ok(result)
     }
 }
+impl SqliteStore {
+    /// Atomically create a snapshot and its host-authenticated ownership binding.
+    /// The caller must supply identity and workflow name from trusted admission,
+    /// never from GraphQL arguments. Existing sessions cannot be claimed.
+    pub fn create_owned_snapshot(
+        &self,
+        snapshot: &SessionSnapshot,
+        owner: &str,
+        workflow_name: &str,
+    ) -> Result<(), StoreError> {
+        if owner.is_empty() || workflow_name.is_empty() {
+            return Err(StoreError::InvalidId);
+        }
+        self.immediate_transaction(|tx| {
+            let exists: bool = tx.connection().query_row(
+                "SELECT EXISTS(SELECT 1 FROM workflow_runtime_snapshots WHERE session_id=?1) OR EXISTS(SELECT 1 FROM workflow_execution_owners WHERE session_id=?1)",
+                [snapshot.session_id.as_str()], |row| row.get(0),
+            ).map_err(backend)?;
+            if exists { return Err(StoreError::InvocationConflict); }
+            save(tx, snapshot)?;
+            tx.connection().execute(
+                "INSERT INTO workflow_execution_owners(session_id,owner,workflow_name) VALUES(?1,?2,?3)",
+                params![snapshot.session_id.as_str(), owner, workflow_name],
+            ).map_err(backend)?;
+            Ok(())
+        })
+    }
+
+    /// Load a snapshot only when its persisted binding exactly matches the owner.
+    pub fn load_owned_snapshot(
+        &self,
+        id: &SessionId,
+        owner: &str,
+    ) -> Result<Option<(String, SessionSnapshot)>, StoreError> {
+        self.transaction(|tx| load_owned(tx, id, owner))
+    }
+
+    /// Load an owned snapshot without waiting for this store's connection lock.
+    pub fn try_load_owned_snapshot(
+        &self,
+        id: &SessionId,
+        owner: &str,
+    ) -> Result<Option<(String, SessionSnapshot)>, StoreError> {
+        let mut conn = self
+            .conn
+            .try_lock()
+            .map_err(|_| StoreError::Backend("store connection unavailable".into()))?;
+        let transaction = conn.connection_mut().transaction().map_err(backend)?;
+        let result = load_owned(&Tx::new(&transaction), id, owner)?;
+        transaction.commit().map_err(backend)?;
+        Ok(result)
+    }
+}
+
+fn load_owned(
+    tx: &Tx<'_>,
+    id: &SessionId,
+    owner: &str,
+) -> Result<Option<(String, SessionSnapshot)>, StoreError> {
+    let name: Option<String> = tx
+        .connection()
+        .query_row(
+            "SELECT workflow_name FROM workflow_execution_owners WHERE session_id=?1 AND owner=?2",
+            params![id.as_str(), owner],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(backend)?;
+    name.map(|name| load(tx, id).map(|snapshot| (name, snapshot)))
+        .transpose()
+}
+
 impl SessionStore for SqliteStore {
     fn load(&self, id: &SessionId) -> Result<SessionSnapshot, StoreError> {
         self.transaction(|tx| tx.load_snapshot_tx(id))
     }
     fn save(&self, snap: &SessionSnapshot) -> Result<(), StoreError> {
         self.transaction(|tx| tx.save_snapshot_tx(snap))
+    }
+    fn review_receipt(
+        &self,
+        session: &SessionId,
+        execution: &ExecutionId,
+    ) -> Result<Option<AcceptedReviewReceipt>, StoreError> {
+        self.transaction(|tx| read_review_receipt(tx, session, execution))
+    }
+}
+impl noko_session::ReviewPublisher for SqliteStore {
+    fn save_review_stage(
+        &self,
+        snapshot: &SessionSnapshot,
+        execution: &ExecutionId,
+    ) -> Result<(), StoreError> {
+        self.save_review_publication(
+            snapshot,
+            &ReviewPublication::Stage {
+                snapshot,
+                execution,
+            },
+        )
+    }
+    fn check_review_stage(
+        &self,
+        snapshot: &SessionSnapshot,
+        execution: &ExecutionId,
+    ) -> Result<bool, StoreError> {
+        let matches: Vec<_> = snapshot
+            .executions
+            .iter()
+            .filter(|item| &item.execution_id == execution)
+            .collect();
+        if matches.len() != 1 {
+            return Ok(false);
+        }
+        let expected = serde_json::to_string(matches[0]).map_err(backend)?;
+        self.transaction(|tx| {
+            let actual: Option<String> = tx.connection().query_row("SELECT execution_json FROM workflow_review_stages WHERE session_id=?1 AND execution_id=?2", params![snapshot.session_id.as_str(), execution.as_str()], |row| row.get(0)).optional().map_err(backend)?;
+            Ok(actual.as_deref() == Some(expected.as_str()))
+        })
+    }
+    fn save_published_review(
+        &self,
+        snapshot: &SessionSnapshot,
+        execution: &ExecutionId,
+        receipt: &AcceptedReviewReceipt,
+    ) -> Result<(), StoreError> {
+        self.save_review_publication(
+            snapshot,
+            &ReviewPublication::Receipt {
+                snapshot,
+                execution,
+                receipt,
+            },
+        )
+    }
+}
+fn read_review_receipt(
+    tx: &Tx<'_>,
+    session: &SessionId,
+    execution: &ExecutionId,
+) -> Result<Option<AcceptedReviewReceipt>, StoreError> {
+    let table_exists: bool = tx.connection().query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workflow_review_receipts')",
+        [], |row| row.get(0),
+    ).map_err(backend)?;
+    if !table_exists {
+        return Ok(None);
+    }
+    let json: Option<String> = tx.connection().query_row("SELECT receipt_json FROM workflow_review_receipts WHERE session_id=?1 AND execution_id=?2", params![session.as_str(), execution.as_str()], |row| row.get(0)).optional().map_err(backend)?;
+    json.map(|value| serde_json::from_str(&value).map_err(backend))
+        .transpose()
+}
+impl RerunStore for SqliteStore {
+    fn commit_rerun(&self, commit: &RerunCommit) -> Result<(), StoreError> {
+        if commit.owner.is_empty() || commit.workflow_name.is_empty() {
+            return Err(StoreError::InvalidId);
+        }
+        if commit.expected_source.session_id == commit.destination.session_id
+            || commit.expected_source.workflow_id != commit.destination.workflow_id
+        {
+            return Err(StoreError::InvocationConflict);
+        }
+        self.immediate_transaction(|tx| {
+            let (workflow_name, source) = load_owned(
+                tx,
+                &commit.expected_source.session_id,
+                &commit.owner,
+            )?
+            .ok_or(StoreError::NotFound)?;
+            if workflow_name != commit.workflow_name || source != commit.expected_source {
+                return Err(StoreError::InvocationConflict);
+            }
+            rerun::validate_read_set(tx, commit, &source)?;
+            let exists: bool = tx.connection().query_row(
+                "SELECT EXISTS(SELECT 1 FROM workflow_runtime_snapshots WHERE session_id=?1) OR EXISTS(SELECT 1 FROM workflow_execution_owners WHERE session_id=?1)",
+                [commit.destination.session_id.as_str()], |row| row.get(0),
+            ).map_err(backend)?;
+            if exists {
+                return Err(StoreError::InvocationConflict);
+            }
+            save(tx, &commit.destination)?;
+            tx.connection().execute(
+                "INSERT INTO workflow_execution_owners(session_id,owner,workflow_name) VALUES(?1,?2,?3)",
+                params![commit.destination.session_id.as_str(), commit.owner, commit.workflow_name],
+            ).map_err(backend)?;
+            Ok(())
+        })
     }
 }
 impl SnapshotLoader for SqliteStore {
@@ -191,6 +425,48 @@ pub fn save_with_cancellation_settlement(
     snap: &SessionSnapshot,
     is_cancellation: bool,
 ) -> Result<(), StoreError> {
+    save_with_review_publication(tx, snap, is_cancellation, None)
+}
+
+/// Save with an explicit borrowed review publication in the caller's transaction.
+pub fn save_with_review_publication(
+    tx: &Tx<'_>,
+    snap: &SessionSnapshot,
+    is_cancellation: bool,
+    publication: Option<&ReviewPublication<'_>>,
+) -> Result<(), StoreError> {
+    if let Some(publication) = publication {
+        let (original, execution, receipt) = publication.parts();
+        if original.status == noko_session::SessionStatus::Cancelled
+            || original
+                .executions
+                .iter()
+                .filter(|item| {
+                    &item.execution_id == execution
+                        && if receipt.is_some() {
+                            item.status == ExecutionStatus::Completed
+                        } else {
+                            item.status == ExecutionStatus::Running
+                                && item.accepted_output.is_some()
+                                && item.pending_route_publication().is_some()
+                        }
+                })
+                .count()
+                != 1
+        {
+            return Err(StoreError::InvalidHistory(
+                "invalid published review execution".into(),
+            ));
+        }
+        if original != snap {
+            let mut cancelled = original.clone();
+            cancelled.status = noko_session::SessionStatus::Cancelled;
+            cancelled.failure_kind = Some(noko_session::FailureKind::Cancelled);
+            if !is_cancellation || !original.status.is_terminal() || cancelled != *snap {
+                return Err(StoreError::InvocationConflict);
+            }
+        }
+    }
     let conn = tx.connection();
     let has_attempt: bool = conn
         .query_row(
@@ -290,6 +566,37 @@ pub fn save_with_cancellation_settlement(
         .map_err(backend)?;
     }
     crate::payload::release_root(tx, snap.root_session_id.as_str())?;
+    if let Some(publication) = publication {
+        let (original, execution, receipt) = publication.parts();
+        if original != snap {
+            return Ok(());
+        }
+        if receipt.is_none() {
+            let stage = snap
+                .executions
+                .iter()
+                .find(|e| e.execution_id == *execution)
+                .ok_or(StoreError::InvocationConflict)?;
+            let json = serde_json::to_string(stage).map_err(backend)?;
+            conn.execute("INSERT INTO workflow_review_stages VALUES(?1,?2,?3) ON CONFLICT(session_id,execution_id) DO UPDATE SET execution_json=excluded.execution_json WHERE execution_json=excluded.execution_json", params![snap.session_id.as_str(), execution.as_str(), json]).map_err(backend)?;
+            let existing: String = conn.query_row("SELECT execution_json FROM workflow_review_stages WHERE session_id=?1 AND execution_id=?2", params![snap.session_id.as_str(), execution.as_str()], |row| row.get(0)).map_err(backend)?;
+            if existing != json {
+                return Err(StoreError::InvocationConflict);
+            }
+            return Ok(());
+        }
+        let receipt = receipt.ok_or(StoreError::InvocationConflict)?;
+        let json = serde_json::to_string(receipt).map_err(backend)?;
+        let existing = read_review_receipt(tx, &snap.session_id, execution)?;
+        if existing.as_ref().is_some_and(|old| old != receipt) {
+            return Err(StoreError::InvocationConflict);
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO workflow_review_receipts VALUES(?1,?2,?3)",
+            params![snap.session_id.as_str(), execution.as_str(), json],
+        )
+        .map_err(backend)?;
+    }
     Ok(())
 }
 /// Load and verify a snapshot's ordered execution payloads.

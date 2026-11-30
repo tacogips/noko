@@ -21,6 +21,9 @@ noko-workspace-hack = { version = "0.1", path = "../noko-workspace-hack" }
 rustix = { workspace = true, features = ["fs", "process", "param"] }
 libc = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+tempfile = { workspace = true }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 proptest = { workspace = true }

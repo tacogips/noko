@@ -167,3 +167,317 @@ fn redirect_to_identical_content_is_detected() {
         Err(StoreError::DigestMismatch)
     ));
 }
+
+#[test]
+fn conditional_history_is_scoped_and_rolls_back_on_conflict() {
+    let mut conn = database();
+    let transaction = conn.transaction().unwrap();
+    let tx = Tx::new(&transaction);
+    let a = commit_if_head(&tx, "one", None, &json!({"v": 1})).unwrap();
+    let other = commit_if_head(&tx, "other", None, &json!({"v": "secret"})).unwrap();
+    let b = commit_if_head(&tx, "one", Some(a), &json!({"v": 2})).unwrap();
+    let revision_before_navigation = revision(&tx, "one").unwrap();
+    assert_eq!(revision_before_navigation, 2);
+    assert_eq!(history(&tx, "one", 1).unwrap(), vec![b]);
+    assert!(reconstruct_for(&tx, "one", other).is_err());
+    assert!(restore_if_head(&tx, "one", b, other).is_err());
+    assert!(commit_if_head(&tx, "one", Some(a), &json!({"v": 3})).is_err());
+    assert!(undo_if_head(&tx, "one", a).is_err());
+    assert_eq!(head(&tx, "one").unwrap(), Some(b));
+    assert_eq!(undo_if_head(&tx, "one", b).unwrap(), Some(a));
+    assert_eq!(reconstruct_for(&tx, "one", b).unwrap(), json!({"v": 2}));
+    assert!(redo_if_head(&tx, "one", b).is_err());
+    assert_eq!(redo_if_head(&tx, "one", a).unwrap(), Some(b));
+    assert_eq!(revision(&tx, "one").unwrap(), 4);
+    assert!(require_revision(&tx, "one", revision_before_navigation).is_err());
+    assert!(require_revision(&tx, "one", 4).is_ok());
+    let restored = restore_if_head(&tx, "one", b, a).unwrap();
+    assert_eq!(
+        reconstruct_for(&tx, "one", restored).unwrap(),
+        json!({"v": 1})
+    );
+    transaction.rollback().unwrap();
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM definition_versions", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+    let revisions: i64 = conn
+        .query_row("SELECT count(*) FROM definition_revisions", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(revisions, 0);
+}
+
+#[test]
+fn abandoned_ownership_survives_reopen_and_retention() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.sqlite");
+    let mut conn = Connection::open(&path).unwrap();
+    conn.execute_batch(SCHEMA).unwrap();
+    let abandoned;
+    let current;
+    {
+        let transaction = conn.transaction().unwrap();
+        let tx = Tx::new(&transaction);
+        let first = commit(&tx, "one", &json!({"v": 1})).unwrap();
+        abandoned = commit(&tx, "one", &json!({"v": 2})).unwrap();
+        assert_eq!(undo(&tx, "one").unwrap(), Some(first));
+        current = commit(&tx, "one", &json!({"v": 3})).unwrap();
+        assert!(reconstruct_for(&tx, "other", abandoned).is_err());
+        transaction.commit().unwrap();
+    }
+    drop(conn);
+    let mut conn = Connection::open(&path).unwrap();
+    let transaction = conn.transaction().unwrap();
+    let tx = Tx::new(&transaction);
+    assert_eq!(
+        reconstruct_for(&tx, "one", abandoned).unwrap(),
+        json!({"v": 2})
+    );
+    assert!(reconstruct_for(&tx, "other", abandoned).is_err());
+    retain_versions(&tx, &[current]).unwrap();
+    let count: i64 = tx
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM definition_version_owners WHERE version_id=?1",
+            [abandoned],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn legacy_membership_is_recorded_before_branch_and_rollback_is_atomic() {
+    let mut conn = database();
+    let transaction = conn.transaction().unwrap();
+    let tx = Tx::new(&transaction);
+    let a = commit(&tx, "one", &json!({"v": 1})).unwrap();
+    let b = commit(&tx, "one", &json!({"v": 2})).unwrap();
+    let orphan = commit(&tx, "other", &json!({"v": 9})).unwrap();
+    assert_eq!(undo(&tx, "one").unwrap(), Some(a));
+    tx.connection()
+        .execute("DELETE FROM definition_version_owners", [])
+        .unwrap();
+    let new = commit(&tx, "one", &json!({"v": 3})).unwrap();
+    assert_eq!(reconstruct_for(&tx, "one", b).unwrap(), json!({"v": 2}));
+    assert!(reconstruct_for(&tx, "one", orphan).is_err());
+    assert_eq!(reconstruct_for(&tx, "one", new).unwrap(), json!({"v": 3}));
+    transaction.rollback().unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM definition_version_owners",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn unrelated_legacy_redo_cannot_be_attributed() {
+    let mut conn = database();
+    let transaction = conn.transaction().unwrap();
+    let tx = Tx::new(&transaction);
+    let a = commit(&tx, "one", &json!({"v": 1})).unwrap();
+    let b = commit(&tx, "other", &json!({"v": 2})).unwrap();
+    tx.connection()
+        .execute("DELETE FROM definition_version_owners", [])
+        .unwrap();
+    tx.connection()
+        .execute(
+            "INSERT INTO definition_redo(name,position,version_id) VALUES('one',1,?1)",
+            [b],
+        )
+        .unwrap();
+    assert!(reconstruct_for(&tx, "one", b).is_err());
+    assert!(commit_if_head(&tx, "one", Some(a), &json!({"v": 3})).is_err());
+    assert_eq!(head(&tx, "one").unwrap(), Some(a));
+}
+
+#[test]
+fn source_baseline_and_audit_rollback_and_retention() {
+    let mut conn = database();
+    let transaction = conn.transaction().unwrap();
+    let tx = Tx::new(&transaction);
+    let source = commit(&tx, "one", &json!({"v": 1})).unwrap();
+    record_source(&tx, "one", source, "digest", "actor", "import", "import").unwrap();
+    assert_eq!(
+        source_baseline(&tx, "one").unwrap(),
+        Some((source, "digest".into()))
+    );
+    let head = commit(&tx, "one", &json!({"v": 2})).unwrap();
+    assert!(record_source(&tx, "one", source, "bad", "actor", "reason", "import").is_err());
+    retain_versions(&tx, &[head]).unwrap();
+    assert_eq!(
+        reconstruct_for(&tx, "one", source).unwrap(),
+        json!({"v": 1})
+    );
+    let audits: i64 = tx
+        .connection()
+        .query_row("SELECT count(*) FROM definition_audit", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(audits, 1);
+    transaction.rollback().unwrap();
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM definition_versions", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn navigation_view_and_pin_changes_fence_revision() {
+    let mut conn = database();
+    let transaction = conn.transaction().unwrap();
+    let tx = Tx::new(&transaction);
+    let first = commit(&tx, "one", &json!({"v": 1})).unwrap();
+    let second = commit(&tx, "one", &json!({"v": 2})).unwrap();
+    assert_eq!(undo(&tx, "one").unwrap(), Some(first));
+    assert_eq!(
+        history_with_redo(&tx, "one").unwrap(),
+        (vec![first, second], 0)
+    );
+    let before = revision(&tx, "one").unwrap();
+    pin_version(&tx, "session", second).unwrap();
+    assert!(require_revision(&tx, "one", before).is_err());
+    assert_eq!(pinned_for(&tx, "one").unwrap(), BTreeSet::from([second]));
+    let after = revision(&tx, "one").unwrap();
+    pin_version(&tx, "session", second).unwrap();
+    assert_eq!(revision(&tx, "one").unwrap(), after);
+    unpin_version(&tx, "session", second).unwrap();
+    assert!(require_revision(&tx, "one", after).is_err());
+}
+
+#[test]
+fn pinned_reads_check_ownership_and_propagate_corruption() {
+    let mut conn = database();
+    let transaction = conn.transaction().unwrap();
+    let tx = Tx::new(&transaction);
+    let one = commit(&tx, "one", &json!({"v": 1})).unwrap();
+    let other = commit(&tx, "other", &json!({"v": 2})).unwrap();
+    pin_version(&tx, "session", one).unwrap();
+    pin_version(&tx, "session", other).unwrap();
+    assert_eq!(pinned_for(&tx, "one").unwrap(), BTreeSet::from([one]));
+    tx.connection()
+        .execute(
+            "UPDATE definition_versions SET digest='corrupt' WHERE id=?1",
+            [other],
+        )
+        .unwrap();
+    assert!(pinned_for(&tx, "one").is_err());
+}
+
+#[test]
+fn scoped_removal_preserves_other_workflows_and_rejects_protected_versions() {
+    let mut conn = database();
+    let transaction = conn.transaction().unwrap();
+    let tx = Tx::new(&transaction);
+    let old = commit(&tx, "one", &json!({"v": 1})).unwrap();
+    let head = commit(&tx, "one", &json!({"v": 2})).unwrap();
+    let other = commit(&tx, "other", &json!({"v": 3})).unwrap();
+    assert!(remove_owned_versions(&tx, "one", &BTreeSet::from([head])).is_err());
+    assert!(remove_owned_versions(&tx, "one", &BTreeSet::from([other])).is_err());
+    remove_owned_versions(&tx, "one", &BTreeSet::from([old])).unwrap();
+    assert_eq!(
+        reconstruct_for(&tx, "other", other).unwrap(),
+        json!({"v": 3})
+    );
+    assert_eq!(reconstruct_for(&tx, "one", head).unwrap(), json!({"v": 2}));
+}
+
+#[test]
+fn retention_reconnects_surviving_ancestors() {
+    let mut conn = database();
+    let transaction = conn.transaction().unwrap();
+    let tx = Tx::new(&transaction);
+    let first = commit(&tx, "one", &json!({"v": 1})).unwrap();
+    let middle = commit(&tx, "one", &json!({"v": 2})).unwrap();
+    let head = commit(&tx, "one", &json!({"v": 3})).unwrap();
+    remove_owned_versions(&tx, "one", &BTreeSet::from([middle])).unwrap();
+    assert_eq!(history(&tx, "one", 10).unwrap(), vec![head, first]);
+    assert_eq!(undo(&tx, "one").unwrap(), Some(first));
+    assert_eq!(redo(&tx, "one").unwrap(), Some(head));
+}
+
+#[test]
+fn scoped_retention_prunes_redo_and_preserves_pinned_redo_navigation() {
+    let mut conn = database();
+    let transaction = conn.transaction().unwrap();
+    let tx = Tx::new(&transaction);
+    let first = commit(&tx, "one", &json!({"v": 1})).unwrap();
+    let second = commit(&tx, "one", &json!({"v": 2})).unwrap();
+    let third = commit(&tx, "one", &json!({"v": 3})).unwrap();
+    assert_eq!(undo(&tx, "one").unwrap(), Some(second));
+    assert_eq!(undo(&tx, "one").unwrap(), Some(first));
+    pin_version(&tx, "session", third).unwrap();
+    assert!(remove_owned_versions(&tx, "one", &BTreeSet::from([third])).is_err());
+    assert_eq!(
+        history_with_redo(&tx, "one").unwrap(),
+        (vec![first, second, third], 0)
+    );
+    remove_owned_versions(&tx, "one", &BTreeSet::from([second])).unwrap();
+    assert_eq!(
+        history_with_redo(&tx, "one").unwrap(),
+        (vec![first, third], 0)
+    );
+    assert_eq!(redo(&tx, "one").unwrap(), Some(third));
+}
+
+#[test]
+fn audit_reads_are_scoped_bounded_and_indicate_retention() {
+    let mut conn = database();
+    let transaction = conn.transaction().unwrap();
+    let tx = Tx::new(&transaction);
+    let first = commit(&tx, "one", &json!({"v": 1})).unwrap();
+    record_audit(&tx, "one", first, "actor-one", "reason-one", "first").unwrap();
+    let second = commit(&tx, "one", &json!({"v": 2})).unwrap();
+    record_audit(&tx, "one", second, "actor-one", "reason-two", "second").unwrap();
+    let other = commit(&tx, "two", &json!({"v": 3})).unwrap();
+    record_audit(&tx, "two", other, "actor-two", "private", "other").unwrap();
+    let records = audit_records(&tx, "one", 1).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].operation, "second");
+    assert!(records[0].retained);
+    assert!(
+        records[0]
+            .created_at
+            .as_deref()
+            .is_some_and(|value| value.ends_with('Z'))
+    );
+    assert!(audit_records(&tx, "one", 0).unwrap().is_empty());
+    assert!(audit_records(&tx, "one", 1001).is_err());
+    retain_versions(&tx, &[second, other]).unwrap();
+    let records = audit_records(&tx, "one", 10).unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].version_id, first);
+    assert!(!records[1].retained);
+    assert!(records.iter().all(|record| record.actor == "actor-one"));
+}
+
+#[test]
+fn legacy_audit_timestamp_migration_keeps_unknown_dates() {
+    let mut conn = database();
+    conn.execute_batch("CREATE TABLE definition_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, version_id INTEGER NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL, operation TEXT NOT NULL);").unwrap();
+    let transaction = conn.transaction().unwrap();
+    let tx = Tx::new(&transaction);
+    let id = commit(&tx, "workflow", &json!({"v": 1})).unwrap();
+    tx.connection().execute("INSERT INTO definition_audit(name,version_id,actor,reason,operation) VALUES(?1,?2,?3,?4,?5)", params!["workflow", id, "actor", "reason", "old"]).unwrap();
+    let old = audit_records(&tx, "workflow", 10).unwrap();
+    assert_eq!(old[0].created_at, None);
+    record_audit(&tx, "workflow", id, "actor", "reason", "new").unwrap();
+    let records = audit_records(&tx, "workflow", 10).unwrap();
+    assert!(
+        records[0]
+            .created_at
+            .as_deref()
+            .is_some_and(|value| value.ends_with('Z'))
+    );
+    assert_eq!(records[1].created_at, None);
+}

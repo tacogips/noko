@@ -249,14 +249,27 @@ pub async fn fetch(
 
 /// Fetch and return the final validated URL alongside the response.
 pub async fn fetch_with_final_url(
+    url: Url,
+    headers: HeaderMap,
+    limit: usize,
+) -> Result<(Response<Vec<u8>>, Url), Box<dyn Error + Send + Sync>> {
+    fetch_with_connector(url, headers, limit, transport::send_public).await
+}
+
+async fn fetch_with_connector(
     mut url: Url,
     mut headers: HeaderMap,
     limit: usize,
+    mut send: impl AsyncFnMut(
+        &Url,
+        Request<Bytes>,
+        usize,
+    ) -> Result<Response<Vec<u8>>, Box<dyn Error + Send + Sync>>,
 ) -> Result<(Response<Vec<u8>>, Url), Box<dyn Error + Send + Sync>> {
     for hop in 0..=10 {
         let mut request = Request::builder().body(Bytes::new())?;
         *request.headers_mut() = headers.clone();
-        let response = transport::send_public(&url, request, limit).await?;
+        let response = send(&url, request, limit).await?;
         if !response.status().is_redirection() {
             return Ok((response, url));
         }
@@ -301,6 +314,9 @@ pub async fn fetch_with_final_url(
     }
     Err(std::io::Error::other("redirect limit exceeded").into())
 }
+
+#[cfg(test)]
+mod direct_tests;
 
 #[cfg(test)]
 mod tests {

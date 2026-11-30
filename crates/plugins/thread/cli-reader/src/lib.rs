@@ -7,6 +7,17 @@ use tokio_util::sync::CancellationToken;
 
 /// Execute a reader command against an injected environment snapshot.
 pub async fn run(args: &[String], env: &EnvMap) -> Result<String, String> {
+    run_with_target(args, env, Target::Production).await
+}
+
+// The alternate target exists only in unit-test builds and accepts a loopback socket.
+enum Target {
+    Production,
+    #[cfg(test)]
+    Loopback(std::net::SocketAddr),
+}
+
+async fn run_with_target(args: &[String], env: &EnvMap, target: Target) -> Result<String, String> {
     if args.is_empty() || args[0] == "help" || args.iter().any(|a| a == "--help") {
         return Ok(format!(
             "noko-thread-reader\nCommands: scopes, auth-url, intent-post, intent-follow, webhook-verify, webhook-parse, {}",
@@ -86,6 +97,31 @@ pub async fn run(args: &[String], env: &EnvMap) -> Result<String, String> {
                 .unwrap_or_default();
             let request = noko_plugin_thread_read::request_for(command, &o, &token)
                 .map_err(|e| e.to_string())?;
+            #[cfg(test)]
+            let request = match target {
+                Target::Production => request,
+                Target::Loopback(address) => {
+                    if !address.ip().is_loopback()
+                        || request.uri().scheme_str() != Some("https")
+                        || request.uri().authority().map(|a| a.as_str())
+                            != Some("graph.threads.com")
+                    {
+                        return Err("invalid Threads request".into());
+                    }
+                    let path = request
+                        .uri()
+                        .path_and_query()
+                        .ok_or("invalid Threads request")?;
+                    let uri = format!("http://{address}{path}")
+                        .parse()
+                        .map_err(|_| "invalid Threads request")?;
+                    let (mut parts, body) = request.into_parts();
+                    parts.uri = uri;
+                    http::Request::from_parts(parts, body)
+                }
+            };
+            #[cfg(not(test))]
+            let _ = target;
             let data = Transport::default()
                 .execute(request, &CancellationToken::new())
                 .await
@@ -196,5 +232,43 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn me_uses_authenticated_request_and_transport_against_loopback() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "synthetic-id", "username": "synthetic-user"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut env = EnvMap::new();
+        env.insert("THREADS_ACCESS_TOKEN".into(), "synthetic-token".into());
+        let args = ["me", "--fields", "id,username"].map(str::to_owned);
+        let address = *server.address();
+        let output = run_with_target(&args, &env, Target::Loopback(address))
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(value["id"], "synthetic-id");
+        assert_eq!(value["username"], "synthetic-user");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method.as_str(), "GET");
+        assert_eq!(request.url.path(), "/v1.0/me");
+        assert_eq!(
+            request.url.query(),
+            Some("fields=id%2Cusername&access_token=synthetic-token")
+        );
+        assert!(!request.headers.contains_key("authorization"));
+        assert!(request.body.is_empty());
     }
 }

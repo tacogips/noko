@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 //! Tier-aware command entry point for the X executables.
 
+use std::{collections::BTreeSet, time::Duration};
+
+use noko_plugin_x_core::error::XErrorCode;
 use serde_json::{Value, json};
 
 /// The capability tier selected by the executable.
@@ -34,20 +37,9 @@ pub struct Outcome {
 /// Unimplemented commands fail closed rather than reporting false success.
 #[must_use]
 pub fn run(tier: Tier, args: &[String]) -> Outcome {
-    let mut index = 0;
-    while let Some(arg) = args.get(index) {
-        match arg.as_str() {
-            "--json" | "--pretty" => index += 1,
-            "--trace-id" | "--timeout-ms" | "--retry" | "--retry-backoff" | "--retry-base-ms"
-            | "--retry-max-ms" | "--media-root-dir" => {
-                if args.get(index + 1).is_none() {
-                    return error(2, "VALIDATION_ERROR");
-                }
-                index += 2;
-            }
-            _ => break,
-        }
-    }
+    let Ok(index) = command_start(args) else {
+        return error(XErrorCode::ValidationError);
+    };
     match args.get(index).map(String::as_str) {
         Some("version" | "--version") if args.len() == index + 1 => Outcome {
             code: 0,
@@ -57,21 +49,176 @@ pub fn run(tier: Tier, args: &[String]) -> Outcome {
             code: 0,
             output: json!({"name": tier.binary(), "runtime": "rust", "status": "ok"}),
         },
-        Some(_) => error(10, "UNSUPPORTED"),
-        None => error(2, "VALIDATION_ERROR"),
+        Some(_) => error(XErrorCode::Unsupported),
+        None => error(XErrorCode::ValidationError),
     }
 }
 
-fn error(code: i32, name: &str) -> Outcome {
+/// Arguments for the reader's canonical GraphQL query command.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReaderGraphqlQuery<'a> {
+    /// One GraphQL document.
+    pub document: &'a str,
+    /// Deadline for the provider request and response.
+    pub timeout: Duration,
+    /// Wrap the GraphQL result in the CLI JSON envelope.
+    pub json: bool,
+    /// Pretty-print the CLI output.
+    pub pretty: bool,
+}
+
+/// Workflow read options for a command that takes its input on standard input.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReaderSdkQuery {
+    /// Workflow timeout for the read.
+    pub timeout: Duration,
+    /// Wrap the result in the CLI JSON envelope.
+    pub json: bool,
+    /// Pretty-print the CLI output.
+    pub pretty: bool,
+}
+
+/// Recognize `sdk-query` and validate its workflow flags without reading standard input.
+pub fn reader_sdk_query(args: &[String]) -> Result<Option<ReaderSdkQuery>, Outcome> {
+    reader_stdin_command(args, "sdk-query", ReaderOptionsPolicy::Sdk)
+}
+
+/// Recognize `collect` and validate its workflow flags without reading standard input.
+pub fn reader_collect(args: &[String]) -> Result<Option<ReaderSdkQuery>, Outcome> {
+    reader_stdin_command(args, "collect", ReaderOptionsPolicy::Sdk)
+}
+
+/// Recognize the local `digest` command and its output flags.
+pub fn reader_digest(args: &[String]) -> Result<Option<ReaderSdkQuery>, Outcome> {
+    reader_stdin_command(args, "digest", ReaderOptionsPolicy::Digest)
+}
+
+fn reader_stdin_command(
+    args: &[String],
+    command: &str,
+    policy: ReaderOptionsPolicy,
+) -> Result<Option<ReaderSdkQuery>, Outcome> {
+    let index = command_start(args).map_err(|()| error(XErrorCode::ValidationError))?;
+    if args.get(index).map(String::as_str) != Some(command) {
+        return Ok(None);
+    }
+    reader_options(args[..index].iter().chain(&args[index + 1..]), policy).map(Some)
+}
+
+/// Parse reader GraphQL options while leaving shared and unsupported commands to `run`.
+pub fn reader_graphql_query(args: &[String]) -> Result<Option<ReaderGraphqlQuery<'_>>, Outcome> {
+    let index = command_start(args).map_err(|()| error(XErrorCode::ValidationError))?;
+    if args.get(index).map(String::as_str) != Some("graphql") {
+        return Ok(None);
+    }
+    let invalid = || error(XErrorCode::ValidationError);
+    match args.get(index + 1).map(String::as_str) {
+        Some("query") => {}
+        Some(_) => return Ok(None),
+        None => return Err(invalid()),
+    }
+    let document = args
+        .get(index + 2)
+        .filter(|value| !value.starts_with("--"))
+        .ok_or_else(invalid)?;
+    let options = reader_options(
+        args[..index].iter().chain(&args[index + 3..]),
+        ReaderOptionsPolicy::Graphql,
+    )?;
+    Ok(Some(ReaderGraphqlQuery {
+        document,
+        timeout: options.timeout,
+        json: options.json,
+        pretty: options.pretty,
+    }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReaderOptionsPolicy {
+    Graphql,
+    Sdk,
+    Digest,
+}
+
+fn reader_options<'a>(
+    mut flags: impl Iterator<Item = &'a String>,
+    policy: ReaderOptionsPolicy,
+) -> Result<ReaderSdkQuery, Outcome> {
+    let invalid = || error(XErrorCode::ValidationError);
+    let mut options = ReaderSdkQuery {
+        timeout: Duration::from_secs(30),
+        json: false,
+        pretty: false,
+    };
+    let mut seen = BTreeSet::new();
+    while let Some(flag) = flags.next() {
+        if policy != ReaderOptionsPolicy::Graphql && !seen.insert(flag.as_str()) {
+            return Err(invalid());
+        }
+        match flag.as_str() {
+            "--json" => options.json = true,
+            "--pretty" => options.pretty = true,
+            "--timeout-ms" if policy != ReaderOptionsPolicy::Digest => {
+                let timeout = flags
+                    .next()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .filter(|value| (1..=600_000).contains(value))
+                    .ok_or_else(invalid)?;
+                options.timeout = Duration::from_millis(timeout);
+            }
+            "--retry" if policy != ReaderOptionsPolicy::Digest => {
+                if flags.next().and_then(|value| value.parse::<u32>().ok()) != Some(0) {
+                    return Err(invalid());
+                }
+            }
+            "--trace-id" | "--retry-backoff" | "--retry-base-ms" | "--retry-max-ms"
+            | "--media-root-dir"
+                if policy == ReaderOptionsPolicy::Graphql =>
+            {
+                flags.next().ok_or_else(invalid)?;
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(options)
+}
+
+fn command_start(args: &[String]) -> Result<usize, ()> {
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        match arg.as_str() {
+            "--json" | "--pretty" => index += 1,
+            "--trace-id" | "--timeout-ms" | "--retry" | "--retry-backoff" | "--retry-base-ms"
+            | "--retry-max-ms" | "--media-root-dir" => {
+                args.get(index + 1).ok_or(())?;
+                index += 2;
+            }
+            _ => break,
+        }
+    }
+    Ok(index)
+}
+
+/// Describe an error using its stable, provider-independent code.
+#[must_use]
+pub fn error(category: XErrorCode) -> Outcome {
     Outcome {
-        code,
-        output: json!({"ok": false, "error": {"code": name}}),
+        code: category.exit_code(),
+        output: json!({"ok": false, "error": {"code": category.as_str()}}),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Tier, run};
+    use super::{
+        ReaderSdkQuery, Tier, reader_collect, reader_digest, reader_graphql_query,
+        reader_sdk_query, run,
+    };
+    use std::time::Duration;
+
+    fn argv(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
 
     #[test]
     fn writer_fails_closed_for_read_commands() {
@@ -92,6 +239,134 @@ mod tests {
             assert_eq!(result.code, 0);
             assert_eq!(result.output["name"], name);
             assert_eq!(result.output["runtime"], "rust");
+        }
+    }
+
+    #[test]
+    fn sdk_query_accepts_only_the_bounded_workflow_options() {
+        assert_eq!(
+            reader_sdk_query(&argv(&["sdk-query"])).unwrap(),
+            Some(ReaderSdkQuery {
+                timeout: Duration::from_secs(30),
+                json: false,
+                pretty: false,
+            })
+        );
+        let options = reader_sdk_query(&argv(&[
+            "--json",
+            "--timeout-ms",
+            "600000",
+            "sdk-query",
+            "--pretty",
+            "--retry",
+            "0",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(options.timeout, Duration::from_millis(600_000));
+        assert!(options.json);
+        assert!(options.pretty);
+        assert_eq!(
+            reader_sdk_query(&argv(&["graphql", "query", "{ accountMe { id } }"])).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn sdk_query_rejects_positional_config_and_ambiguous_flags() {
+        for invalid in [
+            &["sdk-query", "{\"operation\":\"accountMe\"}"][..],
+            &["sdk-query", "-"],
+            &["sdk-query", "--timeout-ms"],
+            &["sdk-query", "--timeout-ms", "0"],
+            &["sdk-query", "--timeout-ms", "600001"],
+            &["sdk-query", "--timeout-ms", "later"],
+            &["sdk-query", "--retry"],
+            &["sdk-query", "--retry", "1"],
+            &["sdk-query", "--retry", "no"],
+            &["--json", "sdk-query", "--json"],
+            &["--pretty", "sdk-query", "--pretty"],
+            &["--timeout-ms", "1", "sdk-query", "--timeout-ms", "2"],
+            &["sdk-query", "--retry", "0", "--retry", "0"],
+            &["--trace-id", "fixture", "sdk-query"],
+            &["sdk-query", "--media-root-dir", "/fixture"],
+            &["sdk-query", "--unknown"],
+            &["sdk-query", "--"],
+        ] {
+            let outcome = reader_sdk_query(&argv(invalid)).unwrap_err();
+            assert_eq!(outcome.code, 2, "{invalid:?}");
+            assert_eq!(outcome.output["error"]["code"], "VALIDATION_ERROR");
+        }
+    }
+
+    #[test]
+    fn graphql_keeps_its_document_and_legacy_option_behavior() {
+        let args = argv(&[
+            "--timeout-ms",
+            "5",
+            "--trace-id",
+            "fixture",
+            "graphql",
+            "query",
+            "{ accountMe { id } }",
+            "--timeout-ms",
+            "20",
+            "--retry",
+            "0",
+            "--pretty",
+        ]);
+        let options = reader_graphql_query(&args).unwrap().unwrap();
+        assert_eq!(options.document, "{ accountMe { id } }");
+        assert_eq!(options.timeout, Duration::from_millis(20));
+        assert!(options.pretty);
+        assert!(!options.json);
+        assert_eq!(
+            run(
+                Tier::Writer,
+                &argv(&["--json", "sdk-query", "--retry", "0"])
+            )
+            .output["error"]["code"],
+            "UNSUPPORTED"
+        );
+    }
+    #[test]
+    fn collect_shares_stdin_reader_flags_without_claiming_other_commands() {
+        let options = reader_collect(&argv(&[
+            "--pretty",
+            "collect",
+            "--retry",
+            "0",
+            "--timeout-ms",
+            "250",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(options.pretty);
+        assert_eq!(options.timeout, Duration::from_millis(250));
+        assert_eq!(reader_collect(&argv(&["sdk-query"])).unwrap(), None);
+        for invalid in [
+            &["collect", "lookup"][..],
+            &["collect", "--retry", "1"][..],
+            &["--json", "collect", "--json"][..],
+        ] {
+            assert_eq!(reader_collect(&argv(invalid)).unwrap_err().code, 2);
+        }
+    }
+    #[test]
+    fn digest_admits_only_local_output_flags() {
+        let options = reader_digest(&argv(&["--json", "digest", "--pretty"]))
+            .unwrap()
+            .unwrap();
+        assert!(options.json);
+        assert!(options.pretty);
+        assert_eq!(reader_digest(&argv(&["collect"])).unwrap(), None);
+        for invalid in [
+            &["digest", "read-state"][..],
+            &["digest", "--retry", "0"][..],
+            &["--timeout-ms", "250", "digest"][..],
+            &["--json", "digest", "--json"][..],
+        ] {
+            assert_eq!(reader_digest(&argv(invalid)).unwrap_err().code, 2);
         }
     }
 }

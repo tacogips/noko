@@ -30,6 +30,64 @@ pub struct HandoverQuestion {
     pub answer_schema: Value,
 }
 
+/// An identified packet and its verified store state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IdentifiedHandover {
+    pub id: String,
+    pub handover: StoredHandover,
+}
+
+/// Read the latest packet for a task without creating a store.
+pub fn latest_handover(
+    root: &Path,
+    task_id: &str,
+) -> Result<Option<StoredHandover>, WorkStoreError> {
+    let Some(db) = super::open_read_only(root)? else {
+        return Ok(None);
+    };
+    let conn = db.connection();
+    if !table_exists(conn, "work_handovers")? {
+        return Ok(None);
+    }
+    let id: Option<String> = conn.query_row(
+        "SELECT id FROM work_handovers WHERE task_id=?1 ORDER BY json_extract(payload_json,'$.createdAt') DESC, id DESC LIMIT 1",
+        [task_id], |row| row.get(0),
+    ).optional().map_err(backend)?;
+    id.map(|id| load_verified(conn, &id))
+        .transpose()
+        .map(Option::flatten)
+}
+
+/// Read the latest sealed handover for each nonterminal task.
+/// Every returned packet is checked against its canonical digest.
+pub fn awaiting_handovers(root: &Path) -> Result<Vec<IdentifiedHandover>, WorkStoreError> {
+    let Some(db) = super::open_read_only(root)? else {
+        return Ok(Vec::new());
+    };
+    let conn = db.connection();
+    if !table_exists(conn, "work_handovers")? || !table_exists(conn, "work_tasks")? {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn.prepare(
+        "SELECT h.id FROM work_handovers h JOIN work_tasks t ON t.id=h.task_id \
+         WHERE h.status='sealed' AND t.state NOT IN ('succeeded','failed','cancelled','superseded') \
+         AND h.id=(SELECT newer.id FROM work_handovers newer WHERE newer.task_id=h.task_id \
+         ORDER BY json_extract(newer.payload_json,'$.createdAt') DESC, newer.id DESC LIMIT 1) \
+         ORDER BY json_extract(h.payload_json,'$.createdAt'), h.id",
+    ).map_err(backend)?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(backend)?;
+    let mut result = Vec::new();
+    for id in ids {
+        let id = id.map_err(backend)?;
+        let handover = load_verified(conn, &id)?
+            .ok_or_else(|| WorkStoreError::Backend("handover disappeared during read".into()))?;
+        result.push(IdentifiedHandover { id, handover });
+    }
+    Ok(result)
+}
+
 /// Load and verify a packet without creating a database or sidecar files.
 pub fn load_handover(root: &Path, id: &str) -> Result<Option<StoredHandover>, WorkStoreError> {
     let Some(db) = super::open_read_only(root)? else {
@@ -41,7 +99,10 @@ pub fn load_handover(root: &Path, id: &str) -> Result<Option<StoredHandover>, Wo
     load_verified(db.connection(), id)
 }
 
-fn load_verified(conn: &Connection, id: &str) -> Result<Option<StoredHandover>, WorkStoreError> {
+pub(super) fn load_verified(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<StoredHandover>, WorkStoreError> {
     let row: Option<(String, Option<String>, String, String, String)> = conn
         .query_row(
             "SELECT task_id, session_id, status, json(payload_json), digest FROM work_handovers WHERE id=?1",
@@ -58,7 +119,13 @@ fn load_verified(conn: &Connection, id: &str) -> Result<Option<StoredHandover>, 
     let actual = packet
         .canonical_digest()
         .map_err(|_| WorkStoreError::HandoverDigestMismatch)?;
-    if packet.digest != digest || actual != digest {
+    if packet.digest != digest
+        || actual != digest
+        || packet
+            .properties
+            .get("taskId")
+            .is_some_and(|value| value.as_str() != Some(&task_id))
+    {
         return Err(WorkStoreError::HandoverDigestMismatch);
     }
     Ok(Some(StoredHandover {
@@ -141,17 +208,39 @@ pub fn record_answer(
             "handover is not available for this task".into(),
         ));
     }
-    let questions: Vec<HandoverQuestion> = serde_json::from_value(
-        handover
-            .packet
-            .properties
-            .get("questions")
-            .cloned()
-            .ok_or_else(|| {
-                WorkStoreError::InvalidAnswerSchema("handover questions are missing".into())
-            })?,
-    )
-    .map_err(|error| WorkStoreError::InvalidAnswerSchema(error.to_string()))?;
+    let questions: Vec<HandoverQuestion> =
+        if let Some(questions) = handover.packet.properties.get("questions") {
+            serde_json::from_value(questions.clone())
+                .map_err(|error| WorkStoreError::InvalidAnswerSchema(error.to_string()))?
+        } else {
+            let question = handover
+                .packet
+                .properties
+                .get("reason")
+                .filter(|reason| {
+                    reason.get("kind").and_then(Value::as_str) == Some("userInputRequired")
+                })
+                .and_then(|reason| reason.get("question"))
+                .ok_or_else(|| {
+                    WorkStoreError::InvalidAnswerSchema("handover questions are missing".into())
+                })?;
+            let id = question
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    WorkStoreError::InvalidAnswerSchema("invalid question identifier".into())
+                })?;
+            let answer_schema = question
+                .get("answerSchema")
+                .filter(|value| !value.is_null())
+                .cloned()
+                .unwrap_or_else(|| json!({"type":"object"}));
+            vec![HandoverQuestion {
+                id: id.into(),
+                answer_schema,
+            }]
+        };
     let mut matches = questions
         .iter()
         .filter(|question| question.id == *question_id);

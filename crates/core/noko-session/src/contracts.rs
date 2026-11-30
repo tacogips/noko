@@ -2,7 +2,7 @@
 use crate::model::{BackendSessionId, ExecutionId};
 use noko_workflow::plugin::AuthorizedPluginTarget;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
@@ -83,6 +83,12 @@ pub struct PluginExecutionRequest {
     pub attachments: Vec<ProjectedAttachment>,
     pub cancel: CancellationToken,
 }
+/// Authored plugin metadata, independent of caller input and manifest identity.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PluginAuthoredContext<'a> {
+    pub version: Option<&'a str>,
+    pub config: Option<&'a Map<String, Value>>,
+}
 /// An event emitted by an authorized plugin execution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginExecutionEvent {
@@ -100,6 +106,37 @@ pub trait PluginExecutor: Send + Sync {
         target: &'a AuthorizedPluginTarget,
         request: &'a PluginExecutionRequest,
     ) -> AdapterFuture<'a, NodeOutcome>;
+    /// Execute with configuration taken from the host-validated authored node.
+    /// Configuration is separate from the caller's runtime input. Existing
+    /// executors may continue to implement only `execute`.
+    fn execute_configured<'a>(
+        &'a self,
+        target: &'a AuthorizedPluginTarget,
+        request: &'a PluginExecutionRequest,
+        _configuration: Option<&'a Map<String, Value>>,
+    ) -> AdapterFuture<'a, NodeOutcome> {
+        self.execute(target, request)
+    }
+    /// Execute with validated authored metadata while preserving existing overrides.
+    fn execute_authored<'a>(
+        &'a self,
+        target: &'a AuthorizedPluginTarget,
+        request: &'a PluginExecutionRequest,
+        authored: PluginAuthoredContext<'a>,
+    ) -> AdapterFuture<'a, NodeOutcome> {
+        self.execute_configured(target, request, authored.config)
+    }
+    /// Execute for the workflow validated by the dispatching host.
+    /// Existing executors retain their authored execution behavior by default.
+    fn execute_for_workflow<'a>(
+        &'a self,
+        target: &'a AuthorizedPluginTarget,
+        request: &'a PluginExecutionRequest,
+        authored: PluginAuthoredContext<'a>,
+        _workflow_id: &'a noko_workflow::model::WorkflowId,
+    ) -> AdapterFuture<'a, NodeOutcome> {
+        self.execute_authored(target, request, authored)
+    }
     /// Execute with an optional event sink; existing executors remain compatible.
     fn execute_with_events<'a>(
         &'a self,

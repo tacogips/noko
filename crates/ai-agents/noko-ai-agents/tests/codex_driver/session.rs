@@ -16,7 +16,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-struct Client;
+pub(super) struct Client;
 impl ClientHandle for Client {
     fn request_permission(
         &self,
@@ -27,7 +27,7 @@ impl ClientHandle for Client {
     }
 }
 #[derive(Default)]
-struct Sink(Mutex<Vec<AgentEvent>>);
+pub(super) struct Sink(Mutex<Vec<AgentEvent>>);
 impl EventSink for Sink {
     fn emit(&self, event: AgentEvent) -> BoxFuture<'_, Result<(), AgentError>> {
         Box::pin(async move {
@@ -37,7 +37,7 @@ impl EventSink for Sink {
     }
 }
 
-fn fixture(mode: &str, ephemeral: bool) -> (tempfile::TempDir, SessionConfig) {
+pub(super) fn fixture(mode: &str, ephemeral: bool) -> (tempfile::TempDir, SessionConfig) {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("codex");
     std::fs::write(
@@ -81,6 +81,25 @@ if [ "$MODE" = silent ]; then
   exit 0
 fi
 printf '%s\n' '{"id":2,"result":{"turn":{"id":"turn-1"}}}'
+if [ "$MODE" = steer ]; then
+  IFS= read -r steer1 || exit 30
+  printf '%s\n' "$steer1" >> "$LOG"
+  printf '%s\n' '{"id":3,"result":{"turnId":"turn-1"}}'
+  while [ ! -e "$RELEASE" ]; do /bin/sleep 0.01; done
+  /bin/rm "$RELEASE"
+  printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}'
+  IFS= read -r turn2 || exit 31
+  printf '%s\n' "$turn2" >> "$LOG"
+  printf '%s\n' '{"id":4,"result":{"turn":{"id":"turn-2"}}}'
+  IFS= read -r steer2 || exit 32
+  printf '%s\n' "$steer2" >> "$LOG"
+  printf '%s\n' '{"id":5,"result":{"turnId":"turn-2"}}'
+  while [ ! -e "$RELEASE" ]; do /bin/sleep 0.01; done
+  /bin/rm "$RELEASE"
+  printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-2","status":"completed"}}}'
+  while IFS= read -r ignored; do :; done
+  exit 0
+fi
 if [ "$MODE" = eof ]; then
   exec 1>&-
   while IFS= read -r ignored; do :; done
@@ -210,7 +229,7 @@ while IFS= read -r ignored; do :; done
     };
     (dir, config)
 }
-fn input() -> TurnInput {
+pub(super) fn input() -> TurnInput {
     TurnInput {
         prompt: "question".into(),
         images: vec![],

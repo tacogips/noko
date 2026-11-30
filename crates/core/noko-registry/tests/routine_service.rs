@@ -7,7 +7,7 @@ use std::{
 
 use noko_clock::SystemClock;
 use noko_registry::routine::{Activator, RoutineService, RoutineStore};
-use noko_routine::{OverlapSettings, RoutineRecord, RoutineStatus};
+use noko_routine::{OverlapSettings, RoutineFilter, RoutineRecord, RoutineStatus};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -58,8 +58,21 @@ impl RoutineStore for Store {
         }
         Ok(())
     }
-    fn list(&self) -> Result<Vec<RoutineRecord>, String> {
-        Ok(self.records.borrow().values().cloned().collect())
+    fn list(&self, filter: &RoutineFilter) -> Result<Vec<RoutineRecord>, String> {
+        Ok(self
+            .records
+            .borrow()
+            .values()
+            .filter(|record| {
+                filter.status.is_none_or(|status| record.status == status)
+                    && filter
+                        .workflow
+                        .as_ref()
+                        .is_none_or(|workflow| record.workflow == *workflow)
+            })
+            .take(filter.limit.map_or(usize::MAX, |limit| limit as usize))
+            .cloned()
+            .collect())
     }
 }
 struct FailingActivator;
@@ -84,6 +97,8 @@ fn record() -> RoutineRecord {
         overlap: None,
         instruction: None,
         status: RoutineStatus::Active,
+        completed_at: None,
+        completion_note: None,
         last_run_at: None,
         run_count: 0,
         created_at: now,

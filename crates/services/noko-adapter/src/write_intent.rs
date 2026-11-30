@@ -1,0 +1,196 @@
+//! Host-bound write-intent workflow action.
+use crate::workflow_plugin::BuiltinWorkflow;
+use noko_memory::write_intent::{IntentReference, WriteIntentStore};
+use noko_session::{
+    AdapterError, AdapterFuture, NodeOutcome, PluginAuthoredContext, PluginExecutionRequest,
+};
+use noko_workflow::model::WorkflowId;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+/// Explicit host grant for one workflow and one write-intent owner.
+pub struct WriteIntentBuiltinWorkflow<'a> {
+    pub root: PathBuf,
+    pub store_id: String,
+    pub scope: String,
+    pub workflow_id: WorkflowId,
+    pub fallback: &'a dyn BuiltinWorkflow,
+}
+fn invalid() -> AdapterError {
+    AdapterError("write intent storage failed; retain the journal-selected target".into())
+}
+fn resolve<'a>(path: &str, input: &'a Value) -> Result<&'a Value, AdapterError> {
+    if path.is_empty()
+        || !path
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+    {
+        return Err(invalid());
+    }
+    let mut current = input;
+    for (i, part) in path.split('.').enumerate() {
+        if i == 0 && part == "input" {
+            continue;
+        }
+        current = current.get(part).ok_or_else(invalid)?;
+    }
+    Ok(current)
+}
+fn render(value: &Value, input: &Value, depth: usize) -> Result<Value, AdapterError> {
+    if depth > 64 {
+        return Err(invalid());
+    }
+    match value {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if let Some(inner) = trimmed
+                .strip_prefix("{{")
+                .and_then(|s| s.strip_suffix("}}"))
+                && !inner.contains("{{")
+                && !inner.contains("}}")
+            {
+                return Ok(resolve(inner.trim(), input)?.clone());
+            }
+            let mut rest = text.as_str();
+            let mut output = String::new();
+            while let Some(start) = rest.find("{{") {
+                output.push_str(&rest[..start]);
+                let tail = &rest[start + 2..];
+                let end = tail.find("}}").ok_or_else(invalid)?;
+                let value = resolve(tail[..end].trim(), input)?;
+                match value {
+                    Value::Null => (),
+                    Value::String(s) => output.push_str(s),
+                    _ => output.push_str(&value.to_string()),
+                }
+                rest = &tail[end + 2..];
+            }
+            output.push_str(rest);
+            Ok(Value::String(output))
+        }
+        Value::Array(a) => Ok(Value::Array(
+            a.iter()
+                .map(|v| render(v, input, depth + 1))
+                .collect::<Result<_, _>>()?,
+        )),
+        Value::Object(o) => Ok(Value::Object(
+            o.iter()
+                .map(|(k, v)| Ok((k.clone(), render(v, input, depth + 1)?)))
+                .collect::<Result<_, AdapterError>>()?,
+        )),
+        _ => Ok(value.clone()),
+    }
+}
+fn keys(value: &Value, expected: &[&str]) -> bool {
+    value
+        .as_object()
+        .is_some_and(|o| o.len() == expected.len() && expected.iter().all(|k| o.contains_key(*k)))
+}
+impl BuiltinWorkflow for WriteIntentBuiltinWorkflow<'_> {
+    fn execute<'a>(
+        &'a self,
+        id: &'a str,
+        request: &'a PluginExecutionRequest,
+    ) -> AdapterFuture<'a, NodeOutcome> {
+        if id == "noko/write-intent-store" {
+            Box::pin(async { Err(invalid()) })
+        } else {
+            self.fallback.execute(id, request)
+        }
+    }
+    fn execute_authored<'a>(
+        &'a self,
+        id: &'a str,
+        request: &'a PluginExecutionRequest,
+        authored: PluginAuthoredContext<'a>,
+    ) -> AdapterFuture<'a, NodeOutcome> {
+        if id == "noko/write-intent-store" {
+            Box::pin(async { Err(invalid()) })
+        } else {
+            self.fallback.execute_authored(id, request, authored)
+        }
+    }
+    fn execute_for_workflow<'a>(
+        &'a self,
+        id: &'a str,
+        request: &'a PluginExecutionRequest,
+        authored: PluginAuthoredContext<'a>,
+        workflow_id: &'a WorkflowId,
+    ) -> AdapterFuture<'a, NodeOutcome> {
+        if id != "noko/write-intent-store" {
+            return self
+                .fallback
+                .execute_for_workflow(id, request, authored, workflow_id);
+        }
+        Box::pin(async move {
+            if workflow_id != &self.workflow_id
+                || request.cancel.is_cancelled()
+                || authored.version.is_some_and(|v| v != "1")
+            {
+                return Err(invalid());
+            }
+            let config = render(
+                &Value::Object(authored.config.cloned().ok_or_else(invalid)?),
+                &request.input,
+                0,
+            )?;
+            let storage = config.get("storage").ok_or_else(invalid)?;
+            if !keys(storage, &["rootDirectory", "storeId", "scope"])
+                || storage.get("rootDirectory").and_then(Value::as_str) != self.root.to_str()
+                || storage.get("storeId").and_then(Value::as_str) != Some(&self.store_id)
+                || storage.get("scope").and_then(Value::as_str) != Some(&self.scope)
+            {
+                return Err(invalid());
+            }
+            let store =
+                WriteIntentStore::new(self.root.clone(), self.store_id.clone(), self.scope.clone());
+            let output = match config.get("action").and_then(Value::as_str) {
+                Some("stage")
+                    if keys(
+                        &config,
+                        &[
+                            "action",
+                            "storage",
+                            "key",
+                            "serializedJSON",
+                            "selectedReference",
+                        ],
+                    ) =>
+                {
+                    let key = config
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .ok_or_else(invalid)?;
+                    let payload = config
+                        .get("serializedJSON")
+                        .and_then(Value::as_str)
+                        .ok_or_else(invalid)?;
+                    let selected = config.get("selectedReference").ok_or_else(invalid)?;
+                    let selected: Option<IntentReference> = if selected.is_null() {
+                        None
+                    } else {
+                        Some(serde_json::from_value(selected.clone()).map_err(|_| invalid())?)
+                    };
+                    json!({"reference":store.stage(key,payload,selected.as_ref()).map_err(|_| invalid())?})
+                }
+                Some("load") if keys(&config, &["action", "storage", "reference"]) => {
+                    let reference = serde_json::from_value(
+                        config.get("reference").ok_or_else(invalid)?.clone(),
+                    )
+                    .map_err(|_| invalid())?;
+                    let value = store.load(&reference).map_err(|_| invalid())?;
+                    json!({"found":value.is_some(),"serializedJSON":value})
+                }
+                Some("clear")
+                    if keys(&config, &["action", "storage", "released"])
+                        && config.get("released") == Some(&Value::Bool(true)) =>
+                {
+                    store.clear().map_err(|_| invalid())?;
+                    json!({"cleared":true})
+                }
+                _ => return Err(invalid()),
+            };
+            Ok(NodeOutcome { output })
+        })
+    }
+}

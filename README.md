@@ -34,6 +34,10 @@ Install the pinned toolchain with `mise`:
 mise install
 ```
 
+The SQLite cache build requires libclang. On macOS, install and select an
+Xcode toolchain. On Linux, install your distribution's libclang development
+package, such as `libclang-dev` on Debian or Ubuntu.
+
 Run the workspace verification gates with quiet Cargo output:
 
 ```sh
@@ -46,6 +50,359 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo nextest run --workspace --locked
 ```
+
+## External API tests
+
+This testing policy applies to every integration that calls an external
+API. Normal tests use loopback mocks or injected fakes and synthetic
+credentials. Run live smoke tests separately with a provider-specific
+opt-in and a dedicated test credential. Smoke tests use an approved
+HTTPS origin and a read-only request. Use mock servers for mutation tests.
+
+### Mock tests for verified integrations
+
+Run the default mock tests without provider credentials.
+
+```sh
+mise run test:api
+```
+
+The runner limits IP connections to loopback and clears proxy settings.
+On macOS it also allows Unix sockets inside a temporary directory created
+for the test run.
+Linux requires `unshare`, `ip`, and permission to map the current user and
+create a network namespace. If namespace creation fails, the runner exits
+before Cargo starts.
+
+Use provider documentation for response shapes and invent the values in
+fixtures. Keep provider responses, account identifiers, post and message
+content, tokens, and other personal data out of tests and test logs.
+[X API reference](https://docs.x.com/x-api/posts/search-recent-posts) ·
+[Instagram API reference](https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user/)
+
+### Opt-in live smoke tests
+
+Provide the credentials through your secret manager before running a
+smoke test. The live tests make one read-only request each. Assertions
+check response shape and report failures without printing provider data
+or credentials.
+
+- **X recent search** uses `NOKO_TEST_X_BEARER_TOKEN` with recent-search access.
+- **X account lookup** uses `NOKO_TEST_X_USER_BEARER_TOKEN`, a dedicated
+  OAuth 2.0 user access token with `tweet.read` and `users.read`.
+- **X following and user posts** use the same dedicated user token and
+  `NOKO_TEST_X_TIMELINE_USER_ID` for a dedicated test account. The
+  following read also needs `follows.read`. Each smoke runs one endpoint
+  request. [Following reference](https://docs.x.com/x-api/users/get-following)
+- **Instagram** uses `NOKO_TEST_INSTAGRAM_ACCESS_TOKEN` from Instagram
+  Login for a professional account with `instagram_business_basic`.
+- **Notion** uses `NOKO_TEST_NOTION_ACCESS_TOKEN` for a dedicated test
+  integration.
+- **Resend** uses `NOKO_TEST_RESEND_API_KEY` with domain-list access in a
+  dedicated test account.
+- **Google Calendar** uses `NOKO_TEST_GCAL_ACCESS_TOKEN` with the
+  `calendar.calendarlist.readonly` scope.
+- **Gmail** uses `NOKO_TEST_GMAIL_ACCESS_TOKEN` with the
+  `gmail.metadata` scope.
+- **YouTube** uses `NOKO_TEST_YOUTUBE_ACCESS_TOKEN` with the
+  `youtube.readonly` scope.
+- **Wrike** uses `NOKO_TEST_WRIKE_ACCESS_TOKEN` with `wsReadOnly` for the
+  standard `www.wrike.com` region.
+- **Google Analytics** uses `NOKO_TEST_GA_ACCESS_TOKEN` with the
+  `analytics.readonly` scope.
+- **Google Docs** uses `NOKO_TEST_GDOCS_ACCESS_TOKEN` with the
+  `documents.readonly` scope and `NOKO_TEST_GDOCS_DOCUMENT_ID` for a
+  dedicated synthetic test document.
+- **Google Marketing** uses `NOKO_TEST_GMARKETING_ACCESS_TOKEN` with the
+  `analytics.readonly` scope and the Google Analytics Data API enabled.
+  The smoke reads universal metadata and requires no property ID.
+- **Threads** uses `NOKO_TEST_THREAD_ACCESS_TOKEN` with the `threads_basic`
+  scope for a dedicated test profile.
+- **Meta Marketing** uses `NOKO_TEST_META_MARKETING_ACCESS_TOKEN` with
+  read access to a dedicated test ad account.
+- **Google Service Usage** uses `NOKO_TEST_GSERVICE_ACCESS_TOKEN` with
+  read-only Cloud scope, `serviceusage.services.get` permission, and
+  `NOKO_TEST_GSERVICE_PROJECT_NUMBER` for a dedicated test project.
+- **TikTok Business** uses `NOKO_TEST_TIKTOK_ACCESS_TOKEN` with read
+  access to the test advertiser identified by `NOKO_TEST_TIKTOK_ADVERTISER_ID`.
+- **Google Document AI** uses `NOKO_TEST_GOCR_ACCESS_TOKEN` with
+  `documentai.processors.list` permission on the dedicated test project
+  named by `NOKO_TEST_GOCR_PROJECT_ID`. The smoke lists processor IDs
+  in the US location.
+- **AWS S3** uses `NOKO_TEST_S3_ACCESS_KEY_ID` and
+  `NOKO_TEST_S3_SECRET_ACCESS_KEY` with `s3:GetObject` permission on the
+  preseeded, nonempty synthetic object `noko-fixtures/head-readiness.txt`.
+  Set `NOKO_TEST_S3_REGION` and `NOKO_TEST_S3_BUCKET` to the commercial
+  AWS region and dedicated bucket that hold it.
+- **Hacker News** needs no credential. The smoke checks the public ranking
+  response and does not fetch story contents. The separate Algolia smoke
+  runs one public ranking query with an invented search term.
+- **Web RSS** needs no credential. The smoke fetches the public Rust
+  blog Atom feed and checks its entry shape without fetching articles.
+- **PublicWeb Exa discovery** uses `NOKO_TEST_PUBLICWEB_EXA_API_KEY` with a
+  dedicated OpenRouter test key for one bounded public query.
+- **Direct Web fetch** needs no credential. The smoke makes one request
+  to the HTTPBingo status endpoint and checks for an empty HTTP 204.
+- **Firecrawl** uses `NOKO_TEST_FIRECRAWL_API_KEY` with a dedicated test
+  workspace key. Its smoke reads credit-usage metadata.
+- **ZenRows** uses `NOKO_TEST_ZENROWS_API_KEY` with a dedicated test
+  subscription key. Its smoke reads subscription metadata.
+- **Webhooky** uses `NOKO_TEST_WEBHOOKY_BASE_URL` as a bare HTTPS or WSS
+  staging origin and `NOKO_TEST_WEBHOOKY_ALLOWED_AUTHORITY` as its
+  separately approved host and optional port. Supply
+  `NOKO_TEST_WEBHOOKY_FETCH_UUID` for a dedicated synthetic source and
+  `NOKO_TEST_WEBHOOKY_CREDENTIAL` as `key:secret` scoped to that source.
+  The smoke opens one subscription and stops at the ready marker.
+- **OpenRouter** uses `NOKO_TEST_OPENROUTER_API_KEY` with a dedicated
+  test key. The smoke lists model metadata through the public API and
+  disables pricing lookup.
+- **OpenAI** uses `NOKO_TEST_OPENAI_API_KEY` with a dedicated test key
+  authorized to read the model list. The smoke lists model metadata with
+  pricing lookup disabled.
+- **Anthropic** uses `NOKO_TEST_ANTHROPIC_API_KEY` with a dedicated
+  workspace key. The smoke lists the first page of model metadata with
+  pricing lookup disabled.
+- **Gemini** uses `NOKO_TEST_GEMINI_API_KEY` with a dedicated Google AI
+  Studio key. The smoke lists one page of model metadata with pricing
+  lookup disabled.
+- **Cursor API** uses `NOKO_TEST_CURSOR_API_KEY` with a dedicated key.
+  The smoke lists model identifiers with pricing lookup disabled.
+
+```sh
+NOKO_TEST_LIVE_X=1 mise exec -- cargo test --locked \
+  -p noko-plugin-x-read --test live_recent_search \
+  -- --ignored --exact live_x_recent_search_smoke
+
+NOKO_TEST_LIVE_X_ACCOUNT=1 mise exec -- cargo test --locked \
+  -p noko-plugin-x-read --test live_account_me \
+  -- --ignored --exact live_x_account_me_smoke
+
+NOKO_TEST_LIVE_X_FOLLOWING=1 mise exec -- cargo test --locked \
+  -p noko-plugin-x-read --test live_following_timeline \
+  -- --ignored --exact live_x_following_smoke
+
+NOKO_TEST_LIVE_X_USER_POSTS=1 mise exec -- cargo test --locked \
+  -p noko-plugin-x-read --test live_following_timeline \
+  -- --ignored --exact live_x_user_posts_smoke
+
+NOKO_TEST_LIVE_INSTAGRAM=1 mise exec -- cargo test --locked \
+  -p noko-plugin-instagram-read --test instagram_live \
+  -- --ignored --exact live_instagram_me
+
+NOKO_TEST_LIVE_NOTION=1 mise exec -- cargo test --locked \
+  -p noko-plugin-notion-read --test notion_live \
+  -- --ignored --exact live_notion_me
+
+NOKO_TEST_LIVE_RESEND=1 mise exec -- cargo test --locked \
+  -p noko-plugin-resend-core --test readiness \
+  -- --ignored --exact live_resend_readiness_smoke
+
+NOKO_TEST_LIVE_RESEND=1 mise exec -- cargo test --locked \
+  -p noko-plugin-resend-cli --test runner \
+  -- --ignored --exact live_resend_domains_smoke
+
+NOKO_TEST_LIVE_GCAL=1 mise exec -- cargo test --locked \
+  -p noko-plugin-gcal-read --lib \
+  -- --ignored --exact api_contract::live_gcal_calendar_list
+
+NOKO_TEST_LIVE_GMAIL=1 mise exec -- cargo test --locked \
+  -p noko-plugin-gmail-core --lib \
+  -- --ignored --exact client::api_contract::live_gmail_profile
+
+NOKO_TEST_LIVE_YOUTUBE=1 mise exec -- cargo test --locked \
+  -p noko-plugin-youtube-read --test youtube_live \
+  -- --ignored --exact live_youtube_channels_readiness
+
+NOKO_TEST_LIVE_WRIKE=1 mise exec -- cargo test --locked \
+  -p noko-plugin-wrike-core --test wrike_live \
+  -- --ignored --exact live_wrike_contact_readiness
+
+NOKO_TEST_LIVE_GA=1 mise exec -- cargo test --locked \
+  -p noko-plugin-ganalytics-read --lib \
+  -- --ignored --exact account::api_contract::live_ga_account_summaries
+
+NOKO_TEST_LIVE_GDOCS=1 mise exec -- cargo test --locked \
+  -p noko-plugin-gdocs-read --test gdocs_live \
+  -- --ignored --exact live_gdocs_document_readiness
+
+NOKO_TEST_LIVE_GMARKETING=1 mise exec -- cargo test --locked \
+  -p noko-plugin-gmarketing-read --test gmarketing_live \
+  -- --ignored --exact live_gmarketing_analytics_metadata
+
+NOKO_TEST_LIVE_THREAD=1 mise exec -- cargo test --locked \
+  -p noko-plugin-thread-read --test thread_live \
+  -- --ignored --exact live_thread_profile_readiness
+
+NOKO_TEST_LIVE_THREAD=1 mise exec -- cargo test --locked \
+  -p noko-plugin-thread-cli-reader --test live_readiness \
+  -- --ignored --exact live_me_read_only_smoke
+
+NOKO_TEST_LIVE_META_MARKETING=1 mise exec -- cargo test --locked \
+  -p noko-plugin-meta-read --test meta_marketing_live \
+  -- --ignored --exact live_meta_marketing_ad_accounts_readiness
+
+NOKO_TEST_LIVE_GSERVICE=1 mise exec -- cargo test --locked \
+  -p noko-plugin-gservice-read --test gservice_live \
+  -- --ignored --exact live_gservice_service_state
+
+NOKO_TEST_LIVE_TIKTOK=1 mise exec -- cargo test --locked \
+  -p noko-plugin-tiktok-read --test tiktok_live \
+  -- --ignored --exact live_tiktok_advertiser_readiness
+
+NOKO_TEST_LIVE_GOCR=1 mise exec -- cargo test --locked \
+  -p noko-plugin-gocr-read --test gocr_readiness \
+  -- --ignored --exact live_gocr_processor_list_readiness
+
+NOKO_TEST_LIVE_S3=1 mise exec -- cargo test --locked \
+  -p noko-plugin-s3-backend-upstream --test s3_live \
+  -- --ignored --exact live_s3_head_object_readiness
+
+NOKO_TEST_LIVE_HN=1 mise exec -- cargo test --locked \
+  -p noko-plugin-web-collect --test live_hacker_news \
+  -- --ignored --exact live_hacker_news_ranking_smoke
+
+NOKO_TEST_LIVE_HN_ALGOLIA=1 mise exec -- cargo test --locked \
+  -p noko-plugin-web-collect --test live_hacker_news_algolia \
+  -- --ignored --exact live_hacker_news_algolia_search_smoke
+
+NOKO_TEST_LIVE_WEB_RSS=1 mise exec -- cargo test --locked \
+  -p noko-plugin-web-collect --test live_web_rss \
+  -- --ignored --exact live_web_rss_atom_readiness
+
+NOKO_TEST_LIVE_PUBLICWEB_EXA=1 mise exec -- cargo test --locked \
+  -p noko-publicweb --test discovery_live \
+  -- --ignored --exact live_publicweb_exa_discovery
+
+NOKO_TEST_LIVE_WEB_FETCH=1 mise exec -- cargo test --locked \
+  -p noko-plugin-web-scrape --test live_public_fetch \
+  -- --ignored --exact live_public_fetch_no_content
+
+NOKO_TEST_LIVE_FIRECRAWL=1 mise exec -- cargo test --locked \
+  -p noko-plugin-web-scrape --test live_firecrawl \
+  -- --ignored --exact live_firecrawl_credit_usage_readiness
+
+NOKO_TEST_LIVE_ZENROWS=1 mise exec -- cargo test --locked \
+  -p noko-plugin-web-scrape --test live_zenrows \
+  -- --ignored --exact live_zenrows_subscription_readiness
+
+NOKO_TEST_LIVE_WEBHOOKY=1 mise exec -- cargo test --locked \
+  -p noko-plugin-webhooky-stream --test webhooky_live \
+  -- --ignored --exact live_webhooky_stream_readiness
+
+NOKO_TEST_LIVE_OPENROUTER=1 mise exec -- cargo test --locked \
+  -p noko-ai-agents --test models_openrouter \
+  -- --ignored --exact live_openrouter_model_listing
+
+NOKO_TEST_LIVE_OPENAI=1 mise exec -- cargo test --locked \
+  -p noko-ai-agents --test models_openai \
+  -- --ignored --exact live_openai_model_listing
+
+NOKO_TEST_LIVE_ANTHROPIC=1 mise exec -- cargo test --locked \
+  -p noko-ai-agents --test models_anthropic \
+  -- --ignored --exact live_anthropic_model_listing
+
+NOKO_TEST_LIVE_GEMINI=1 mise exec -- cargo test --locked \
+  -p noko-ai-agents --test models_gemini \
+  -- --ignored --exact live_gemini_model_listing
+
+NOKO_TEST_LIVE_CURSOR=1 mise exec -- cargo test --locked \
+  -p noko-ai-agents --test models_cursor \
+  -- --ignored --exact live_cursor_model_listing
+```
+
+See the [coverage tracker](impl-plans/active/external-api-test-policy.md)
+for verification by integration.
+
+## X reader SDK command
+
+`noko-x-reader sdk-query` reads one JSON config from stdin, up to 8 MiB.
+It supports `accountMe`, `searchPosts`, `posts`, and `followingTimeline`
+through `operation` with an optional `select`, or through a single
+`queryTemplate`. Set `X_BEARER_TOKEN` for the operation. `accountMe`
+and `followingTimeline` require a user access token.
+
+### Example
+
+```sh
+printf '%s\n' '{"operation":"accountMe","select":{"id":true}}' |
+  noko-x-reader sdk-query --timeout-ms 5000 --retry 0
+```
+
+The command returns a JSON envelope around the GraphQL result. With
+`"providerFailure":"output"`, a failed provider attempt can return a
+structured GraphQL error. Request validation and credential failures
+still use the CLI error exit. Close stdin after sending the config.
+The read and optional cache work then share a timeout capped at 30 seconds.
+
+For an opted-in post read with `"userCache":true`, the host supplies
+an absolute, owner-only `NOKO_PLUGIN_STATE_DIR` and `NOKO_PLUGIN_ID=x`.
+The same host settings support `"usageCache":true` on all four read
+operations. Set `"usageScope"` to a stable application identifier of up
+to 128 ASCII letters, digits, dots, underscores, or hyphens. If omitted,
+the cache uses a fingerprint of the bearer used for the request.
+
+Each usage-cache write prunes observations older than 35 days and caps
+the snapshot at 10 MiB. The cache stores fingerprints and response
+counts, including from failed provider attempts. `usageCacheStatus`
+appears in the GraphQL result's `extensions` or the CLI error object.
+The provider result is preserved if the cache write fails. Use provider
+billing records for charges.
+
+`followingTimeline` reads the authenticated account, one following page,
+and one post page per selected followed account. It applies `maxResults`
+to the merged page, `maxUsers` to the followed accounts, and
+`maxResultsPerUser` to each post page. For the digest, select `id`,
+`text`, `createdAt`, and any required author or `metrics` fields under
+`posts`. When author caching is enabled, the reader can fill missing
+profiles from private local state without adding any provider requests.
+Only profiles from the completed timeline can update the author cache.
+
+### Exact-ID collection
+
+`noko-x-reader collect` accepts one JSON config of up to 8,000,000 bytes
+on stdin. In lookup mode, it verifies the authenticated account before
+fetching the requested prefix of the ID list. Set `X_BEARER_TOKEN` to a
+user access token for the account. An empty list completes locally.
+
+```sh
+printf '%s\n' '{"options":{"mode":"lookup","ids":["101","102"],"expectedHandle":"fixture_owner","expectedAccount":"7","maxPosts":1},"context":{"source":"fixture"}}' |
+  noko-x-reader collect --timeout-ms 5000 --retry 0
+```
+
+The payload reports `requestedIds`, `returnedIds`, `deferredIds`, and
+`pendingIds`. IDs with missing or oversized bodies remain pending and
+can be supplied in a later lookup. The optional `context` is copied into
+the result and counts toward the response budget. The lookup accepts the
+same cache options as `sdk-query` and uses at most two provider requests.
+
+### Author collection
+
+Omit `options.mode` to collect posts by author. Supply `expectedHandle`
+for the authenticated account, `authorHandles` for the authors to search,
+and RFC 3339 `start`, `end`, and `earliest` times. Use a user access token
+in `X_BEARER_TOKEN`. The reader verifies the account and validates saved
+shard cursors before searching.
+
+The result contains `posts`, `checkpoint`, `complete`, and `failures`.
+After inspecting the posts, pass the `checkpoint` back as
+`options.previous` to resume. A partial result can retain both accepted
+posts and the cursor needed for the next run. Keep `--retry 0` and use
+`--timeout-ms` to set the time budget for the turn.
+
+### Digest processing
+
+`noko-x-reader digest` reads one JSON object from stdin. Set `operation`
+to `read-state`, `normalize-fetched-posts`, `validate-summary-output`,
+`persist-state`, or `no-digest-output`. Supply earlier stage results in
+`upstream[].output.payload`. The command returns a JSON envelope with
+the stage result and its `when` routing conditions.
+
+Digest processing makes no X API requests. For the state operations,
+set `NOKO_PLUGIN_ID=x` and supply a private runtime state directory in
+`NOKO_PLUGIN_STATE_DIR`. Use `stateBackend: "kv"` for SQLite-backed
+state, scoped by `workflowId` or an explicit `stateScope`. `read-state`
+requires `workflowInput.accountUsername` or an explicit account
+environment variable.
 
 ## Documentation and Specifications
 

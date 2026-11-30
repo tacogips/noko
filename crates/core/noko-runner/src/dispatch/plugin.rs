@@ -1,8 +1,8 @@
 //! Dispatch plugins using the exact preflight-authorized identity.
 
 use noko_session::{
-    Attachment, AttachmentProjector, NodeOutcome, PluginExecutionRequest, PluginExecutor,
-    PluginResolver,
+    Attachment, AttachmentProjector, NodeOutcome, PluginAuthoredContext, PluginExecutionRequest,
+    PluginExecutor, PluginResolver,
 };
 use noko_workflow::validate::ValidatedStep;
 use ring::digest::{Context, SHA256};
@@ -60,6 +60,29 @@ pub struct PluginDispatch<'a> {
 pub async fn execute_plugin(
     request: PluginDispatch<'_>,
 ) -> Result<NodeOutcome, PluginDispatchError> {
+    execute_plugin_configured(request, PluginAuthoredContext::default()).await
+}
+
+pub(super) async fn execute_plugin_configured(
+    request: PluginDispatch<'_>,
+    authored: PluginAuthoredContext<'_>,
+) -> Result<NodeOutcome, PluginDispatchError> {
+    execute_plugin_inner(request, authored, None).await
+}
+
+pub(super) async fn execute_plugin_for_workflow<'a>(
+    request: PluginDispatch<'a>,
+    authored: PluginAuthoredContext<'a>,
+    workflow_id: &'a noko_workflow::model::WorkflowId,
+) -> Result<NodeOutcome, PluginDispatchError> {
+    execute_plugin_inner(request, authored, Some(workflow_id)).await
+}
+
+async fn execute_plugin_inner<'a>(
+    request: PluginDispatch<'a>,
+    authored: PluginAuthoredContext<'a>,
+    workflow_id: Option<&'a noko_workflow::model::WorkflowId>,
+) -> Result<NodeOutcome, PluginDispatchError> {
     let target = request
         .step
         .plugin_target
@@ -92,10 +115,16 @@ pub async fn execute_plugin(
         attachments,
         cancel: request.cancel,
     };
-    executor
-        .execute(target, &execution)
-        .await
-        .map_err(|err| PluginDispatchError::Execution(err.to_string()))
+    let result = if let Some(workflow_id) = workflow_id {
+        executor
+            .execute_for_workflow(target, &execution, authored, workflow_id)
+            .await
+    } else {
+        executor
+            .execute_authored(target, &execution, authored)
+            .await
+    };
+    result.map_err(|err| PluginDispatchError::Execution(err.to_string()))
 }
 
 #[cfg(test)]

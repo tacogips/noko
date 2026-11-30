@@ -50,7 +50,6 @@ url = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 webpki-roots = { workspace = true }
 zeroize = { workspace = true }
-noko-plugin-resend-core = { path = "../core" }
 noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]

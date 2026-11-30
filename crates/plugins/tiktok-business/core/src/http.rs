@@ -82,13 +82,35 @@ impl TikTokExecutor {
         &self,
         request: &TikTokRequest<'_>,
     ) -> Result<(TikTokData, RequestId), TikTokError> {
-        tokio::time::timeout(Duration::from_secs(45), self.execute_inner(request))
+        self.execute_with_attempt_limit(request, retry::MAX_ATTEMPTS)
             .await
-            .map_err(|_| TikTokError::TransportFailure("request deadline exceeded".into()))?
     }
+
+    /// Execute a pinned request once, with the same deadline and response validation.
+    pub async fn execute_once(
+        &self,
+        request: &TikTokRequest<'_>,
+    ) -> Result<(TikTokData, RequestId), TikTokError> {
+        self.execute_with_attempt_limit(request, 1).await
+    }
+
+    async fn execute_with_attempt_limit(
+        &self,
+        request: &TikTokRequest<'_>,
+        attempt_limit: u32,
+    ) -> Result<(TikTokData, RequestId), TikTokError> {
+        tokio::time::timeout(
+            Duration::from_secs(45),
+            self.execute_inner(request, attempt_limit),
+        )
+        .await
+        .map_err(|_| TikTokError::TransportFailure("request deadline exceeded".into()))?
+    }
+
     async fn execute_inner(
         &self,
         request: &TikTokRequest<'_>,
+        attempt_limit: u32,
     ) -> Result<(TikTokData, RequestId), TikTokError> {
         if (request.mode == Mode::SafeRead && request.method != Method::GET)
             || (request.mode == Mode::Write && request.method != Method::POST)
@@ -144,7 +166,10 @@ impl TikTokExecutor {
             redirect: RedirectPolicy::RefuseRedirects,
             ..Default::default()
         });
-        for attempt in 1..=retry::MAX_ATTEMPTS {
+        for attempt in 1..=attempt_limit {
+            let retry_delay = (attempt < attempt_limit)
+                .then_some(attempt)
+                .and_then(retry::backoff);
             let http_request = Request::builder()
                 .method(request.method.clone())
                 .uri(url.as_str())
@@ -214,7 +239,7 @@ impl TikTokExecutor {
             let response = match dispatch {
                 Err(_) => {
                     if retry::allows_retry(request.mode, retry::Class::UnknownTransient, attempt)
-                        && let Some(delay) = retry::backoff(attempt)
+                        && let Some(delay) = retry_delay
                     {
                         tokio::time::sleep(delay).await;
                         continue;
@@ -228,7 +253,7 @@ impl TikTokExecutor {
                     let (class, proven) = classify_transport(&error);
                     if (request.mode == Mode::SafeRead || proven)
                         && retry::allows_retry(request.mode, class, attempt)
-                        && let Some(delay) = retry::backoff(attempt)
+                        && let Some(delay) = retry_delay
                     {
                         tokio::time::sleep(delay).await;
                         continue;
@@ -270,7 +295,7 @@ impl TikTokExecutor {
                     let class = retry::classify(Stage::ResponseReading, cause);
                     if request.mode == Mode::SafeRead
                         && retry::allows_retry(request.mode, class, attempt)
-                        && let Some(delay) = retry::backoff(attempt)
+                        && let Some(delay) = retry_delay
                     {
                         tokio::time::sleep(delay).await;
                         continue;
@@ -289,7 +314,7 @@ impl TikTokExecutor {
                 == Some(40100);
             if !throttled
                 && retry::allows_http_retry(request.mode, status, attempt)
-                && let Some(delay) = retry::backoff(attempt)
+                && let Some(delay) = retry_delay
             {
                 tokio::time::sleep(delay).await;
                 continue;

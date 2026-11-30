@@ -2,6 +2,8 @@
 
 pub mod dispatch;
 pub mod execution;
+pub mod local_routes;
+pub mod rerun;
 
 use std::sync::Arc;
 

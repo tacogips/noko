@@ -140,7 +140,24 @@ pub struct SleepExecution {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ContainerExecution {
-    pub image: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::instance::sandbox::optional_field",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub image: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::instance::sandbox::optional_field",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub runtime: Option<crate::instance::sandbox::Runtime>,
+    #[serde(
+        default,
+        deserialize_with = "crate::instance::sandbox::optional_field",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,6 +170,32 @@ pub struct ContainerExecution {
     pub working_directory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored_working_directory: Option<String>,
+}
+impl ContainerExecution {
+    /// Return the D22 selection, using the registered default when no selector is present.
+    ///
+    /// Legacy execution with image or runner inputs keeps its prior fields.
+    #[must_use]
+    pub fn container_selection(&self) -> Option<crate::instance::sandbox::ContainerSelection<'_>> {
+        use crate::instance::sandbox::{Runtime, select_container};
+
+        if self.runtime.is_none() && self.profile.is_none() {
+            return if self.image.is_none()
+                && self.runner_kind.is_none()
+                && self.runner_path.is_none()
+            {
+                Some(crate::instance::sandbox::ContainerSelection::Default)
+            } else {
+                None
+            };
+        }
+        Some(select_container(
+            self.runtime.as_ref().unwrap_or(&Runtime::Auto),
+            self.profile.as_deref(),
+            self.image.as_deref(),
+            self.runner_path.as_deref(),
+        ))
+    }
 }
 /// Decode a command execution, normalizing the legacy command field names.
 pub fn decode_command(mut value: Value) -> Result<CommandExecution, String> {
@@ -191,9 +234,29 @@ fn move_legacy(map: &mut Map<String, Value>, canonical: &str, legacy: &str) {
 }
 /// Decode a container execution and materialize its canonical wire form.
 pub fn decode_container(mut value: Value) -> Result<ContainerExecution, String> {
+    use crate::instance::sandbox::{Runtime, validate_container_selection};
+
+    if value.as_str() == Some("default") {
+        value = serde_json::json!({"runtime":"default"});
+    }
     let map = value.as_object_mut().ok_or("container must be an object")?;
     let build = map.remove("build");
-    if !map.contains_key("image") {
+    if build.is_none()
+        && ["runtime", "profile", "image", "runnerKind", "runnerPath"]
+            .iter()
+            .all(|key| !map.contains_key(*key))
+    {
+        map.insert("runtime".into(), Value::String("default".into()));
+    }
+    let runtime = map.get("runtime").and_then(Value::as_str);
+    let profile = map.contains_key("profile");
+    if runtime == Some("default")
+        && (build.is_some() || map.contains_key("runnerPath") || map.contains_key("runnerKind"))
+    {
+        return Err("default container cannot specify an override".into());
+    }
+    let legacy_image = !profile && (runtime.is_none() || runtime == Some("auto"));
+    if !map.contains_key("image") && (legacy_image || build.is_some()) {
         let image = build
             .as_ref()
             .and_then(Value::as_object)
@@ -217,7 +280,19 @@ pub fn decode_container(mut value: Value) -> Result<ContainerExecution, String> 
         map.insert("command".into(), Value::Array(command));
     }
     move_legacy(map, "environment", "envTemplate");
-    serde_json::from_value(value).map_err(|e| e.to_string())
+    let execution: ContainerExecution = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    if execution.container_selection().is_some() {
+        if execution.runner_kind.is_some() {
+            return Err("container selection conflicts with legacy runner kind".into());
+        }
+        validate_container_selection(
+            execution.runtime.as_ref().unwrap_or(&Runtime::Auto),
+            execution.profile.as_deref(),
+            execution.image.as_deref(),
+            execution.runner_path.as_deref(),
+        )?;
+    }
+    Ok(execution)
 }
 #[cfg(test)]
 mod tests {
@@ -244,8 +319,83 @@ mod tests {
         assert_eq!(command.executable, "./run");
         assert_eq!(command.arguments, ["a"]);
         let container = decode_container(json!({"build":{"contextPath":"example"}, "entrypoint":["echo"], "argsTemplate":["hi"]})).unwrap();
-        assert_eq!(container.image, "example");
+        assert_eq!(container.image.as_deref(), Some("example"));
         assert_eq!(container.command, ["echo", "hi"]);
-        assert_eq!(decode_container(json!({})).unwrap().image, "local-build");
+        for input in [
+            json!({"runnerKind":"docker"}),
+            json!({"runnerPath":"/usr/bin/podman"}),
+            json!({"image":"local-build"}),
+        ] {
+            let execution = decode_container(input).unwrap();
+            assert_eq!(execution.image.as_deref(), Some("local-build"));
+            assert!(execution.container_selection().is_none());
+        }
+        let explicit_auto = decode_container(json!({"runtime":"auto"})).unwrap();
+        assert_eq!(explicit_auto.image.as_deref(), Some("local-build"));
+        assert!(matches!(
+            explicit_auto.container_selection(),
+            Some(crate::instance::sandbox::ContainerSelection::Runtime {
+                runtime: crate::instance::sandbox::Runtime::Auto,
+                ..
+            })
+        ));
+    }
+    #[test]
+    fn direct_container_execution_admits_registered_default_and_concrete_profile() {
+        use crate::instance::sandbox::{ContainerSelection, Runtime};
+
+        for input in [
+            json!("default"),
+            json!({"runtime":"default","command":["fixture"]}),
+            json!({}),
+            json!({"command":["fixture"],"environment":{"MODE":"test"}}),
+            json!({"entrypoint":["fixture"],"argsTemplate":["--test"]}),
+        ] {
+            let execution = decode_container(input).unwrap();
+            assert_eq!(
+                execution.container_selection(),
+                Some(ContainerSelection::Default)
+            );
+            let wire = serde_json::to_value(execution).unwrap();
+            assert_eq!(wire["runtime"], "default");
+            assert!(wire.get("image").is_none());
+            assert_eq!(
+                decode_container(wire).unwrap().container_selection(),
+                Some(ContainerSelection::Default)
+            );
+        }
+        let legacy = decode_container(json!({"runnerKind":"docker"})).unwrap();
+        assert_eq!(legacy.image.as_deref(), Some("local-build"));
+        assert_eq!(legacy.container_selection(), None);
+        let explicit =
+            decode_container(json!({"runtime":"podman","image":"example:local"})).unwrap();
+        assert!(matches!(
+            explicit.container_selection(),
+            Some(ContainerSelection::Runtime {
+                runtime: Runtime::Podman,
+                image: Some("example:local"),
+                ..
+            })
+        ));
+        let profile = decode_container(json!({"profile":"Build-Linux"})).unwrap();
+        assert_eq!(
+            profile.container_selection(),
+            Some(ContainerSelection::Profile {
+                name: "Build-Linux",
+                image: None,
+                runner_path: None
+            })
+        );
+
+        for invalid in [
+            json!({"runtime":"default","image":"example:local"}),
+            json!({"runtime":"default","runnerPath":"/usr/bin/podman"}),
+            json!({"runtime":"default","runnerKind":"docker"}),
+            json!({"runtime":"default","profile":"Build-Linux"}),
+            json!({"runtime":"default","build":{"contextPath":"example"}}),
+            json!({"runtime":null}),
+        ] {
+            assert!(decode_container(invalid).is_err());
+        }
     }
 }

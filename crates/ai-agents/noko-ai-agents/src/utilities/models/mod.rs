@@ -122,21 +122,7 @@ pub async fn list_models(
         })?;
     let mut models: Vec<_> = entries
         .iter()
-        .filter_map(|v| {
-            Some(ModelInfo {
-                id: v.get("id").or_else(|| v.get("name"))?.as_str()?.to_owned(),
-                display_name: v
-                    .get("display_name")
-                    .or_else(|| v.get("displayName"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                context_window: v
-                    .get("context_window")
-                    .or_else(|| v.get("inputTokenLimit"))
-                    .and_then(Value::as_u64),
-                pricing: None,
-            })
-        })
+        .filter_map(|value| model_info(value, req.vendor))
         .collect();
     if req.pricing_mode != PricingMode::Off {
         let mut tables = Vec::new();
@@ -201,6 +187,58 @@ pub async fn list_models(
         }
     }
     Ok(models)
+}
+
+fn model_info(value: &Value, vendor: Vendor) -> Option<ModelInfo> {
+    if vendor == Vendor::CursorApi
+        && let Some(id) = value.as_str()
+    {
+        return (!id.trim().is_empty()).then(|| ModelInfo {
+            id: id.to_owned(),
+            display_name: None,
+            context_window: None,
+            pricing: None,
+        });
+    }
+
+    let (id, display_name, context_window) = if vendor == Vendor::OpenRouter {
+        (
+            value
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())?,
+            value.get("name").and_then(Value::as_str),
+            value.get("context_length").and_then(Value::as_u64),
+        )
+    } else {
+        (
+            value.get("id").or_else(|| value.get("name"))?.as_str()?,
+            None,
+            if vendor == Vendor::Anthropic {
+                value.get("max_input_tokens").and_then(Value::as_u64)
+            } else {
+                None
+            },
+        )
+    };
+    Some(ModelInfo {
+        id: id.to_owned(),
+        display_name: display_name
+            .or_else(|| {
+                value
+                    .get("display_name")
+                    .or_else(|| value.get("displayName"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_owned),
+        context_window: context_window.or_else(|| {
+            value
+                .get("context_window")
+                .or_else(|| value.get("inputTokenLimit"))
+                .and_then(Value::as_u64)
+        }),
+        pricing: None,
+    })
 }
 
 fn price_fields(value: &Value) -> Option<(f64, f64)> {

@@ -1,0 +1,601 @@
+#![cfg(unix)]
+
+use std::{
+    collections::BTreeMap,
+    os::unix::fs::PermissionsExt,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use noko_clock::{Clock, FakeClock, SystemClock};
+use noko_graphql::{
+    Scope,
+    execution::{
+        ExecuteWorkflowInput, ExecutionFactory, ExecutionPrincipal, ExecutionProvider,
+        ExecutionRejection, ResumeSessionInput, SqliteExecutionProvider, StallRecoveryInput,
+        StallStrategyInput, TrustedWorkflow,
+    },
+};
+use noko_runner::{
+    dispatch::{
+        AttemptExecutionContext, BackendEventReceipt, MonitoredNodeAdapter, ObservedBackendEvent,
+        driver::{DispatchDriver, DispatchNode},
+    },
+    runner::{
+        dispatch::{MonitoredConfig, MonitoredDriver, MonitoredKind, MonitoredOutput},
+        execution::StagedStepOutput,
+    },
+};
+use noko_session::{
+    AdapterError, AdapterFuture, Attachment, AttachmentProjector, FailureKind, NodeOutcome,
+    NodePayload, ProjectedAttachment, ProjectionError, SessionId, SessionSnapshot, SessionStatus,
+    StepExecution, ToolPolicy, ToolPolicyPreset,
+};
+use noko_store_sqlite::{SqliteStore, schema};
+use noko_workflow::{
+    model::{NodeId, StepId, WorkflowDefinition, policy::resolve_stall_recovery},
+    validate::{NodePayloads, PluginCatalog, ValidatedStep, ValidatedWorkflow},
+};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+struct Agent {
+    calls: Arc<AtomicUsize>,
+    started: Arc<Notify>,
+    session: Arc<Mutex<Option<String>>>,
+    block_first: bool,
+}
+impl MonitoredNodeAdapter for Agent {
+    fn execute_monitored<'a>(
+        &'a self,
+        _: &'a NodePayload,
+        context: &'a AttemptExecutionContext,
+    ) -> AdapterFuture<'a, NodeOutcome> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.session.lock().unwrap() =
+            Some(context.session_envelope.session_id.as_str().to_owned());
+        self.started.notify_one();
+        if context.step_envelope.step_id.as_str() == "first" && !self.block_first {
+            return Box::pin(async { Ok(NodeOutcome { output: json!({}) }) });
+        }
+        Box::pin(async move {
+            context.cancel.cancelled().await;
+            Err(AdapterError("cancelled".into()))
+        })
+    }
+}
+struct Host;
+impl BackendEventReceipt for Host {
+    fn persist<'a>(&'a self, _: &'a ObservedBackendEvent) -> AdapterFuture<'a, ()> {
+        unreachable!()
+    }
+}
+impl AttachmentProjector for Host {
+    fn project(&self, _: &Attachment) -> Result<ProjectedAttachment, ProjectionError> {
+        unreachable!()
+    }
+}
+impl MonitoredOutput for Host {
+    fn validate_and_stage(
+        &self,
+        _: &ValidatedStep,
+        output: Value,
+    ) -> Result<StagedStepOutput, String> {
+        Ok(StagedStepOutput {
+            accepted_output: output,
+            pending_route_publication: json!({}),
+        })
+    }
+    fn publish(
+        &self,
+        step: &ValidatedStep,
+        _: &SessionSnapshot,
+        _: &StepExecution,
+    ) -> Result<Option<StepId>, String> {
+        Ok((step.step.id.as_str() == "first").then(|| StepId::new("second").unwrap()))
+    }
+}
+struct Factory {
+    clock: Arc<FakeClock>,
+    calls: Arc<AtomicUsize>,
+    started: Arc<Notify>,
+    session: Arc<Mutex<Option<String>>>,
+    repeated: bool,
+    block_first: bool,
+}
+impl Factory {
+    fn monitored(&self) -> MonitoredDriver {
+        MonitoredDriver {
+            nodes: BTreeMap::from([(
+                NodeId::new("work").unwrap(),
+                MonitoredConfig {
+                    kind: MonitoredKind::Agent {
+                        adapter: Arc::new(Agent {
+                            calls: self.calls.clone(),
+                            started: self.started.clone(),
+                            session: self.session.clone(),
+                            block_first: self.block_first,
+                        }),
+                        force_read_only: true,
+                    },
+                    payload: NodePayload {
+                        input: json!({}),
+                        tool_policy: ToolPolicy {
+                            preset: ToolPolicyPreset::Default,
+                        },
+                    },
+                    stall: resolve_stall_recovery(None, None, None, None),
+                    deadline: None,
+                    teardown_timeout: Duration::from_secs(1),
+                },
+            )]),
+            clock: self.clock.clone(),
+            receipt: Arc::new(Host),
+            observer: None,
+            follow_up: None,
+            workspace_probe: None,
+            output: Arc::new(Host),
+        }
+    }
+}
+impl ExecutionFactory for Factory {
+    fn resolve(&self, name: &str, _: Option<&str>) -> Result<TrustedWorkflow, ExecutionRejection> {
+        assert_eq!(name, "trusted");
+        Ok(TrustedWorkflow {
+            name: "trusted".into(),
+            definition: WorkflowDefinition::materialize(
+                serde_json::from_value(if self.repeated { json!({
+                    "id":"fixture", "defaults":{"stallRecovery":{"checkIntervalSeconds":5,"stallThresholdSeconds":30}},
+                    "nodes":[{"id":"work", "kind":"agent", "stallRecovery":{"stallThresholdSeconds":20}}],
+                    "steps":[{"id":"first","nodeId":"work","stallRecovery":{"stallThresholdSeconds":10}}, {"id":"second","nodeId":"work","stallRecovery":{"stallThresholdSeconds":15}}],
+                    "transitions":[{"fromStepId":"first","target":{"kind":"local","toStepId":"second"}}]
+                }) } else { json!({"id":"fixture", "nodes":[{"id":"work", "kind":"agent"}]}) })
+                .unwrap(),
+            )
+            .unwrap(),
+            payloads: NodePayloads::new(),
+            catalog: PluginCatalog::default(),
+            actions: vec![],
+            max_loop_iterations: 0,
+        })
+    }
+    fn driver(&self, workflow: &ValidatedWorkflow) -> Result<DispatchDriver, ExecutionRejection> {
+        Ok(DispatchDriver {
+            workflow: Arc::new(workflow.clone()),
+            nodes: BTreeMap::from([(NodeId::new("work").unwrap(), DispatchNode::Monitored)]),
+            monitored: Arc::new(self.monitored()),
+            output: Arc::new(Host),
+            clock: self.clock.clone(),
+            plugin_resolver: None,
+            plugin_executor: None,
+            projector: Arc::new(Host),
+            distributed: None,
+        })
+    }
+    fn monitored_driver(
+        &self,
+        _: &ValidatedWorkflow,
+    ) -> Result<MonitoredDriver, ExecutionRejection> {
+        Ok(self.monitored())
+    }
+}
+fn principal(id: &str) -> ExecutionPrincipal {
+    ExecutionPrincipal {
+        id: id.into(),
+        locally_trusted: true,
+        scope: Scope::Operate,
+    }
+}
+fn input() -> ExecuteWorkflowInput {
+    ExecuteWorkflowInput {
+        workflow_name: "trusted".into(),
+        runtime_variables: None,
+        instance_identity: None,
+        node_patch: None,
+        max_steps: Some(1),
+        max_concurrency: None,
+        max_loop_iterations: None,
+        disable_default_loop_guard: None,
+        default_timeout_ms: None,
+        bot_id: None,
+        stall_recovery: Some(StallRecoveryInput {
+            enabled: Some(true),
+            check_interval_seconds: Some(5),
+            stall_threshold_seconds: Some(5),
+            nudge_grace_seconds: None,
+            strategy: Some(StallStrategyInput::Rerun),
+            nudge_prompt: None,
+            max_nudges: None,
+            max_handover_restarts: Some(0),
+            handover_prompt_template: None,
+        }),
+    }
+}
+#[tokio::test]
+async fn override_drives_real_watchdog_and_persists_owner_bound_evidence() {
+    let root = std::env::temp_dir().join(format!("noko-overrides-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = root.canonicalize().unwrap();
+    let store = Arc::new(SqliteStore::from_database(schema::open(&root).unwrap()));
+    let clock = Arc::new(FakeClock::new(SystemClock.now()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(Notify::new());
+    let session = Arc::new(Mutex::new(None));
+    let provider = Arc::new(SqliteExecutionProvider::new(
+        store.clone(),
+        Arc::new(Factory {
+            clock: clock.clone(),
+            calls: calls.clone(),
+            started: started.clone(),
+            session: session.clone(),
+            repeated: false,
+            block_first: false,
+        }),
+        clock.clone(),
+    ));
+    let mut invalid = input();
+    invalid
+        .stall_recovery
+        .as_mut()
+        .unwrap()
+        .stall_threshold_seconds = Some(4);
+    assert!(
+        provider
+            .execute_workflow(&principal("owner"), invalid)
+            .await
+            .is_err()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let run = {
+        let provider = provider.clone();
+        tokio::spawn(async move {
+            provider
+                .execute_workflow(&principal("owner"), input())
+                .await
+        })
+    };
+    started.notified().await;
+    for _ in 0..1000 {
+        if clock.pending_waiters() > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        clock.pending_waiters() > 0,
+        "watchdog did not register its timer"
+    );
+    clock.advance(Duration::from_secs(5));
+    let result = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.err().unwrap().code, "EXECUTION_FAILED");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let id = SessionId::new(session.lock().unwrap().clone().unwrap()).unwrap();
+    let reopened = SqliteStore::from_database(schema::open(&root).unwrap());
+    assert!(
+        reopened
+            .load_owned_snapshot(&id, "other")
+            .unwrap()
+            .is_none()
+    );
+    let (_, snapshot) = reopened.load_owned_snapshot(&id, "owner").unwrap().unwrap();
+    assert_eq!(snapshot.executions.len(), 1);
+    assert_eq!(
+        snapshot.executions[0].failure_kind,
+        Some(FailureKind::Stalled)
+    );
+    let policy = &snapshot.metadata["_nokoRecoveryWitness"]["stallRecovery"];
+    assert_eq!(
+        policy["input"],
+        json!({
+            "enabled": true, "checkIntervalSeconds": 5, "stallThresholdSeconds": 5,
+            "strategy": "rerun", "maxHandoverRestarts": 0
+        })
+    );
+    assert_eq!(policy["effective"]["work"]["node"], "work");
+    assert_eq!(policy["effective"]["work"]["stallThresholdSeconds"], 5);
+    assert_eq!(policy["effective"]["work"]["checkIntervalSeconds"], 5);
+    assert_eq!(policy["effective"]["work"]["maxHandoverRestarts"], 0);
+    drop(reopened);
+    drop(provider);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn repeated_node_step_policies_are_restored_on_owner_resume() {
+    use noko_retention::exec_lock::SessionExecutionLockRegistry;
+    let root = std::env::temp_dir().join(format!("noko-overrides-repeat-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = root.canonicalize().unwrap();
+    let locks = root.join("locks");
+    std::fs::create_dir(&locks).unwrap();
+    let registry = Arc::new(SessionExecutionLockRegistry::new(
+        noko_fsafe::Root::open(&locks, true, None).unwrap(),
+        root.join("runtime-message-log.sqlite"),
+    ));
+    let store = Arc::new(SqliteStore::from_database(schema::open(&root).unwrap()));
+    let clock = Arc::new(FakeClock::new(SystemClock.now()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(Notify::new());
+    let session = Arc::new(Mutex::new(None));
+    let provider = Arc::new(
+        SqliteExecutionProvider::new(
+            store.clone(),
+            Arc::new(Factory {
+                clock: clock.clone(),
+                calls: calls.clone(),
+                started: started.clone(),
+                session: session.clone(),
+                repeated: true,
+                block_first: false,
+            }),
+            clock.clone(),
+        )
+        .with_execution_locks(registry.clone()),
+    );
+    let mut request = input();
+    request.max_steps = Some(2);
+    request
+        .stall_recovery
+        .as_mut()
+        .unwrap()
+        .stall_threshold_seconds = None;
+    let run = {
+        let provider = provider.clone();
+        tokio::spawn(async move {
+            provider
+                .execute_workflow(&principal("owner"), request)
+                .await
+        })
+    };
+    for _ in 0..10000 {
+        if calls.load(Ordering::SeqCst) == 2 && clock.pending_waiters() > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(clock.pending_waiters() > 0);
+    clock.advance(Duration::from_secs(10));
+    for _ in 0..10000 {
+        if clock.pending_waiters() > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(!run.is_finished());
+    assert!(clock.pending_waiters() > 0);
+    clock.advance(Duration::from_secs(5));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap()
+            .unwrap()
+            .err()
+            .unwrap()
+            .code,
+        "EXECUTION_FAILED"
+    );
+    let id = SessionId::new(session.lock().unwrap().clone().unwrap()).unwrap();
+    let (_, snapshot) = store.load_owned_snapshot(&id, "owner").unwrap().unwrap();
+    assert_eq!(
+        snapshot.executions.last().unwrap().failure_kind,
+        Some(FailureKind::Stalled)
+    );
+    let effective = &snapshot.metadata["_nokoRecoveryWitness"]["stallRecovery"]["effective"];
+    assert_eq!(effective["first"]["node"], "work");
+    assert_eq!(effective["second"]["node"], "work");
+    assert_eq!(effective["first"]["stallThresholdSeconds"], 10);
+    assert_eq!(effective["second"]["stallThresholdSeconds"], 15);
+    let mut suspended = snapshot.clone();
+    let resumed_id = SessionId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    suspended.session_id = resumed_id.clone();
+    suspended.root_session_id = resumed_id.clone();
+    suspended.status = SessionStatus::Suspended;
+    suspended.failure_kind = None;
+    suspended.current_step_id = Some(StepId::new("second").unwrap());
+    suspended.executions.clear();
+    store
+        .create_owned_snapshot(&suspended, "owner", "trusted")
+        .unwrap();
+    let mut tampered = suspended.clone();
+    let tampered_id = SessionId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    tampered.session_id = tampered_id.clone();
+    tampered.root_session_id = tampered_id.clone();
+    tampered.metadata["_nokoRecoveryWitness"]["stallRecovery"]["effective"]["second"]["stallThresholdSeconds"] =
+        json!(5);
+    store
+        .create_owned_snapshot(&tampered, "owner", "trusted")
+        .unwrap();
+    let mut deleted = suspended.clone();
+    let deleted_id = SessionId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    deleted.session_id = deleted_id.clone();
+    deleted.root_session_id = deleted_id.clone();
+    deleted.metadata["_nokoRecoveryWitness"]
+        .as_object_mut()
+        .unwrap()
+        .remove("stallRecovery");
+    store
+        .create_owned_snapshot(&deleted, "owner", "trusted")
+        .unwrap();
+    let resume = |id: &SessionId| ResumeSessionInput {
+        workflow_id: "fixture".into(),
+        session_id: id.as_str().into(),
+        manager_session_id: None,
+    };
+    assert!(
+        provider
+            .resume_session(&principal("other"), resume(&resumed_id))
+            .await
+            .is_err()
+    );
+    assert!(
+        provider
+            .resume_session(&principal("owner"), resume(&tampered_id))
+            .await
+            .is_err()
+    );
+    assert!(
+        provider
+            .resume_session(&principal("owner"), resume(&deleted_id))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .load_owned_snapshot(&deleted_id, "owner")
+            .unwrap()
+            .unwrap()
+            .1,
+        deleted
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let task = {
+        let provider = provider.clone();
+        let request = resume(&resumed_id);
+        tokio::spawn(async move { provider.resume_session(&principal("owner"), request).await })
+    };
+    for _ in 0..10000 {
+        if calls.load(Ordering::SeqCst) == 3 && clock.pending_waiters() > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(clock.pending_waiters() > 0);
+    clock.advance(Duration::from_secs(15));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    let reopened = SqliteStore::from_database(schema::open(&root).unwrap());
+    assert!(
+        reopened
+            .load_owned_snapshot(&resumed_id, "other")
+            .unwrap()
+            .is_none()
+    );
+    let resumed = reopened
+        .load_owned_snapshot(&resumed_id, "owner")
+        .unwrap()
+        .unwrap()
+        .1;
+    assert_eq!(
+        resumed.executions.last().unwrap().failure_kind,
+        Some(FailureKind::Stalled)
+    );
+    assert_eq!(
+        resumed.metadata["_nokoRecoveryWitness"],
+        snapshot.metadata["_nokoRecoveryWitness"]
+    );
+    drop(reopened);
+    drop(provider);
+    drop(store);
+    drop(registry);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn repeated_node_first_step_uses_its_own_watchdog_threshold() {
+    let root = std::env::temp_dir().join(format!("noko-overrides-first-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = root.canonicalize().unwrap();
+    let store = Arc::new(SqliteStore::from_database(schema::open(&root).unwrap()));
+    let clock = Arc::new(FakeClock::new(SystemClock.now()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let session = Arc::new(Mutex::new(None));
+    let provider = Arc::new(SqliteExecutionProvider::new(
+        store.clone(),
+        Arc::new(Factory {
+            clock: clock.clone(),
+            calls: calls.clone(),
+            started: Arc::new(Notify::new()),
+            session: session.clone(),
+            repeated: true,
+            block_first: true,
+        }),
+        clock.clone(),
+    ));
+    let mut request = input();
+    request.max_steps = Some(2);
+    request
+        .stall_recovery
+        .as_mut()
+        .unwrap()
+        .stall_threshold_seconds = None;
+    let run = {
+        let provider = provider.clone();
+        tokio::spawn(async move {
+            provider
+                .execute_workflow(&principal("owner"), request)
+                .await
+        })
+    };
+    for _ in 0..10000 {
+        if calls.load(Ordering::SeqCst) == 1 && clock.pending_waiters() > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(clock.pending_waiters() > 0);
+    clock.advance(Duration::from_secs(5));
+    for _ in 0..10000 {
+        if clock.pending_waiters() > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(clock.pending_waiters() > 0);
+    assert!(!run.is_finished());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    clock.advance(Duration::from_secs(5));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap()
+            .unwrap()
+            .err()
+            .unwrap()
+            .code,
+        "EXECUTION_FAILED"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let id = SessionId::new(session.lock().unwrap().clone().unwrap()).unwrap();
+    let reopened = SqliteStore::from_database(schema::open(&root).unwrap());
+    let snapshot = reopened
+        .load_owned_snapshot(&id, "owner")
+        .unwrap()
+        .unwrap()
+        .1;
+    assert_eq!(snapshot.executions.len(), 1);
+    assert_eq!(snapshot.executions[0].step_id.as_str(), "first");
+    assert_eq!(
+        snapshot.executions[0].failure_kind,
+        Some(FailureKind::Stalled)
+    );
+    assert_eq!(
+        snapshot.metadata["_nokoRecoveryWitness"]["stallRecovery"]["effective"]["first"]["stallThresholdSeconds"],
+        10
+    );
+    assert_eq!(
+        snapshot.metadata["_nokoRecoveryWitness"]["stallRecovery"]["effective"]["second"]["stallThresholdSeconds"],
+        15
+    );
+    drop(reopened);
+    drop(provider);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}

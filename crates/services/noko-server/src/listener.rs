@@ -1,0 +1,148 @@
+//! Bounded HTTP/1 listener for the Axum application.
+
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{Extension, Router};
+use hyper::server::conn::http1;
+use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    task::JoinSet,
+    time::{Instant, timeout, timeout_at},
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::application::{Connection, HttpApplication};
+
+mod wire;
+use wire::{Head, PolicyIo, read_head, write_error};
+
+/// Raw request line and headers budget, including their final CRLF separator.
+pub const HTTP_MAX_HEADER_BYTES: usize = 32 * 1024;
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const ERROR_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Bounds applied to the TCP listener and each request read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionLimits {
+    pub max_connections: usize,
+    pub request_read_timeout: Duration,
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: 128,
+            request_read_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+/// Parse a bind address without resolving caller-supplied DNS hostnames.
+pub fn bind_address(host: &str, port: u16) -> io::Result<SocketAddr> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a literal IP or localhost and a nonzero port",
+        )
+    };
+    let ip = if host == "localhost" {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        host.parse().map_err(|_| invalid())?
+    };
+    if port == 0 {
+        return Err(invalid());
+    }
+    Ok(SocketAddr::new(ip, port))
+}
+
+/// Serve a bound listener. Each connection handles a single bounded HTTP request.
+///
+/// Cancellation stops new connections, delivers a stopping error to pending
+/// requests where possible, and bounds the time spent draining connections.
+pub async fn serve(
+    listener: TcpListener,
+    application: Arc<HttpApplication>,
+    limits: ConnectionLimits,
+    shutdown: CancellationToken,
+) -> io::Result<()> {
+    let maximum = limits.max_connections.max(1);
+    let read_timeout = limits
+        .request_read_timeout
+        .clamp(Duration::from_millis(10), Duration::from_secs(300));
+    let router = application.router();
+    let connections = shutdown.child_token();
+    let mut tasks = JoinSet::new();
+    let result = loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break Ok(()),
+            _ = tasks.join_next(), if !tasks.is_empty() => {}
+            next = listener.accept(), if tasks.len() < maximum => {
+                let (stream, peer) = match next {
+                    Ok(next) => next,
+                    Err(error) => break Err(error),
+                };
+                tasks.spawn(serve_connection(stream, peer, read_timeout, router.clone(), connections.child_token()));
+            }
+        }
+    };
+    drop(listener);
+    connections.cancel();
+    if timeout(SHUTDOWN_GRACE, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        tasks.shutdown().await;
+    }
+    result
+}
+
+async fn serve_connection(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    read_timeout: Duration,
+    router: Router,
+    cancelled: CancellationToken,
+) {
+    let deadline = Instant::now() + read_timeout;
+    let read = tokio::select! {
+        biased;
+        () = cancelled.cancelled() => Head::Stopping,
+        result = timeout_at(deadline, read_head(&mut stream)) => match result {
+            Ok(Ok(head)) => head,
+            Ok(Err(_)) => return,
+            Err(_) => Head::TimedOut,
+        },
+    };
+    let prefix = match read {
+        Head::Ready(bytes) => bytes,
+        Head::Eof => return,
+        error => {
+            let _ = timeout(ERROR_WRITE_TIMEOUT, write_error(&mut stream, error)).await;
+            return;
+        }
+    };
+    let io = TokioIo::new(PolicyIo::new(stream, prefix));
+    let service = TowerToHyperService::new(router.layer(Extension(Connection {
+        peer,
+        deadline,
+        cancelled,
+    })));
+    if let Ok(parts) = http1::Builder::new()
+        .keep_alive(false)
+        .serve_connection(io, service)
+        .without_shutdown()
+        .await
+    {
+        let _ = timeout(ERROR_WRITE_TIMEOUT, parts.io.into_inner().close()).await;
+    }
+}

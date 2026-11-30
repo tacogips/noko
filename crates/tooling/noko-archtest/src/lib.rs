@@ -5,6 +5,8 @@ pub mod scan;
 
 use std::path::{Path, PathBuf};
 
+use noko_workspace_hack as _;
+
 /// The architectural invariant that was violated.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuleId {

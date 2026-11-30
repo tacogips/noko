@@ -66,6 +66,8 @@ pub enum MemoryError {
     Sqlite(#[from] rusqlite::Error),
     #[error("invalid memory JSON: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("invalid or excessive memory query: {0}")]
+    Query(String),
 }
 
 /// Memory databases within a caller-supplied root and clock.
@@ -201,3 +203,6 @@ impl<'a> MemoryStore<'a> {
         self.read_matching(id, None, Some(&query.text))
     }
 }
+
+/// Workflow-scoped durable record APIs.
+pub mod records;

@@ -4,6 +4,7 @@ use super::{
     appserver::CodexIngressFilterTransport,
     home::{self, AuthMode, IsolatedHome},
     homeauth::{HomeAuthHooks, NoopHomeAuthHooks, close_home},
+    live::LiveTurn,
     mapper::Mapper,
     translate::{Translation, translate},
 };
@@ -17,7 +18,10 @@ use crate::{
         spawn_piped_group, terminate_process_group,
     },
     env::resolve_vendor_executable,
-    executor::{AclProbe, BoxFuture, ClientHandle, EventSink, Executor, FsafeAclProbe, Session},
+    executor::{
+        AclProbe, BoxFuture, ClientHandle, EventSink, Executor, FsafeAclProbe, LiveFollowUp,
+        LiveTurnIdentity, Session,
+    },
 };
 use noko_acp::{
     conn::{AdmissionFuture, Conn, ConnHandler, Disposition, NotificationFuture},
@@ -64,6 +68,7 @@ enum Notice {
     Complete(Value),
 }
 struct Handler {
+    live: Arc<LiveTurn>,
     mapper: Arc<Mutex<Mapper>>,
     notices: mpsc::UnboundedSender<Notice>,
     approvals: ApprovalDispatcher,
@@ -106,6 +111,7 @@ impl ConnHandler for Handler {
                 }
             }
             if method == "turn/completed" {
+                self.live.complete(&params);
                 let _ = self.notices.send(Notice::Complete(params));
             }
         })
@@ -122,6 +128,7 @@ struct Running {
     stderr_failure: CancellationToken,
 }
 struct CodexSession {
+    live: Arc<LiveTurn>,
     config: SessionConfig,
     translation: Translation,
     executable: String,
@@ -224,6 +231,7 @@ impl CodexSession {
         let (tx, notices) = mpsc::unbounded_channel();
         let mapper = Arc::new(Mutex::new(Mapper::default()));
         let handler = Arc::new(Handler {
+            live: self.live.clone(),
             mapper: mapper.clone(),
             notices: tx,
             approvals: ApprovalDispatcher::default(),
@@ -341,6 +349,7 @@ impl CodexSession {
         result
     }
     async fn stop(&mut self) {
+        self.live.clear();
         if let Some(mut running) = self.running.take() {
             tokio::select! { _ = running.conn.close() => {}, _ = self.clock.sleep(DEFAULT_KILL_GRACE) => {} }
             if let Some(pgid) = running.pgid {
@@ -415,6 +424,7 @@ impl CodexSession {
         {
             obj.insert("outputSchema".into(), schema.clone());
         }
+        self.live.begin();
         let reply = tokio::select! { biased; _ = cancel.cancelled() => None, _ = running.stderr_failure.cancelled() => Some(Err(transport("Codex stderr failure"))), _ = running.child.wait() => Some(Err(transport("Codex process exited"))), r = call(&running.conn, "turn/start", params) => Some(r) };
         let Some(reply) = reply else {
             self.dead = self.translation.ephemeral;
@@ -434,11 +444,18 @@ impl CodexSession {
             .or_else(|| reply.get("turnId"))
             .and_then(Value::as_str)
             .map(str::to_owned);
+        if let (Some(thread), Some(turn)) = (self.thread.clone(), self.turn.clone())
+            && let Some(identity) = LiveTurnIdentity::new(thread, turn)
+        {
+            self.live
+                .activate(identity, running.conn.clone(), cancel.clone());
+        }
         let mut result_text = String::new();
         let mut poll = tokio::time::interval(std::time::Duration::from_millis(20));
         loop {
             tokio::select! { biased;
                 _ = cancel.cancelled() => {
+                    self.live.clear();
                     let clean = if let Some(id) = self.turn.as_deref() {
                         interrupt_and_settle(running, self.thread.as_deref(), id, self.clock.as_ref()).await
                     } else { false };
@@ -524,6 +541,7 @@ impl Executor for CodexDriver {
                 None
             };
             let mut session = CodexSession {
+                live: Arc::new(LiveTurn::default()),
                 thread: config.vendor_session_id.clone(),
                 config,
                 translation,
@@ -555,13 +573,20 @@ impl Executor for CodexDriver {
     }
 }
 impl Session for CodexSession {
+    fn live_follow_up(&self) -> Option<Arc<dyn LiveFollowUp>> {
+        Some(self.live.clone())
+    }
     fn prompt<'a>(
         &'a mut self,
         cancel: CancellationToken,
         input: TurnInput,
         sink: &'a dyn EventSink,
     ) -> BoxFuture<'a, Result<TurnResult, AgentError>> {
-        Box::pin(self.prompt_inner(cancel, input, sink))
+        Box::pin(async move {
+            let result = self.prompt_inner(cancel, input, sink).await;
+            self.live.clear();
+            result
+        })
     }
     fn interrupt(&mut self) -> BoxFuture<'_, Result<(), AgentError>> {
         Box::pin(async move {

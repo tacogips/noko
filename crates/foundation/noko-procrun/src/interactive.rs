@@ -1,5 +1,5 @@
 use crate::{CommandSpec, ProcrunError};
-use std::time::Duration;
+use std::{process::ExitStatus, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, ChildStdout},
@@ -59,6 +59,19 @@ impl InteractiveChild {
     pub fn take_stderr(&mut self) -> Option<ChildStderr> {
         self.child.stderr.take()
     }
+    /// Close input and wait for natural exit and an empty original process group.
+    /// The caller supplies its own deadline. This does not attest to detached descendants.
+    pub async fn wait_for_exit(&mut self) -> Result<ExitStatus, ProcrunError> {
+        self.close_stdin();
+        let status = self.child.wait().await.map_err(ProcrunError::Io)?;
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            crate::proctree::barrier(pid).await?;
+            self.pid = None;
+        }
+        Ok(status)
+    }
+
     pub async fn shutdown(&mut self, grace: Duration) -> Result<(), ProcrunError> {
         self.close_stdin();
         #[cfg(unix)]

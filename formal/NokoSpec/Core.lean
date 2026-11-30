@@ -1,6 +1,8 @@
 import NokoSpec.Core.WorkflowGraph
 import NokoSpec.Core.WorkflowValidate
 import NokoSpec.Core.SessionStore
+import NokoSpec.Core.MemorySearch
+import NokoSpec.Core.CacheBoundIO
 import NokoSpec.Core.LoopPolicy
 import NokoSpec.Core.LoopConvergence
 import NokoSpec.Core.RunnerCore

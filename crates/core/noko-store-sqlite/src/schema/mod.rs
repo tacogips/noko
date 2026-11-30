@@ -365,6 +365,7 @@ pub fn open_with_authority(
     tx.execute_batch(crate::journal::SCHEMA).map_err(backend)?;
     tx.execute_batch(crate::definition_history::SCHEMA)
         .map_err(backend)?;
+    tx.execute_batch(crate::routine::SCHEMA).map_err(backend)?;
     tx.pragma_update(None, "user_version", CURRENT_GENERATION)
         .map_err(backend)?;
     tx.commit().map_err(backend)?;

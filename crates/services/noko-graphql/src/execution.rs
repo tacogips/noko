@@ -1,0 +1,275 @@
+//! Isolated workflow execution and session-control GraphQL boundary.
+
+mod launch;
+mod read;
+pub use launch::{ExecutionFactory, SqliteExecutionProvider, TrustedWorkflow};
+pub use read::SqliteExecutionReader;
+
+use std::sync::Arc;
+
+use async_graphql::{
+    Context, Enum, ErrorExtensions, InputObject, Object, SimpleObject, async_trait::async_trait,
+};
+
+use crate::{Scope, registry::WorkflowJsonObject};
+
+/// Transport-authenticated identity, never decoded from GraphQL input.
+#[derive(Clone)]
+pub struct ExecutionPrincipal {
+    pub id: String,
+    pub locally_trusted: bool,
+    pub scope: Scope,
+}
+
+#[derive(Debug, Clone, Copy, Enum, Eq, PartialEq)]
+pub enum StallStrategyInput {
+    Nudge,
+    Rerun,
+}
+
+#[derive(Clone, InputObject)]
+pub struct StallRecoveryInput {
+    pub enabled: Option<bool>,
+    pub check_interval_seconds: Option<i32>,
+    pub stall_threshold_seconds: Option<i32>,
+    pub nudge_grace_seconds: Option<i32>,
+    pub strategy: Option<StallStrategyInput>,
+    pub nudge_prompt: Option<String>,
+    pub max_nudges: Option<i32>,
+    pub max_handover_restarts: Option<i32>,
+    pub handover_prompt_template: Option<String>,
+}
+
+#[derive(Clone, InputObject)]
+pub struct ExecuteWorkflowInput {
+    pub workflow_name: String,
+    pub runtime_variables: Option<WorkflowJsonObject>,
+    pub instance_identity: Option<String>,
+    pub node_patch: Option<WorkflowJsonObject>,
+    pub max_steps: Option<i32>,
+    pub max_concurrency: Option<i32>,
+    pub max_loop_iterations: Option<i32>,
+    pub disable_default_loop_guard: Option<bool>,
+    pub default_timeout_ms: Option<i32>,
+    pub bot_id: Option<String>,
+    pub stall_recovery: Option<StallRecoveryInput>,
+}
+
+#[derive(Clone, InputObject)]
+pub struct RerunSessionInput {
+    pub workflow_id: String,
+    pub session_id: String,
+    pub step_id: String,
+    pub manager_session_id: Option<String>,
+}
+#[derive(Clone, InputObject)]
+pub struct ResumeSessionInput {
+    pub workflow_id: String,
+    pub session_id: String,
+    pub manager_session_id: Option<String>,
+}
+#[derive(Clone, InputObject)]
+pub struct StopSessionInput {
+    pub workflow_id: String,
+    pub session_id: String,
+    pub reason: Option<String>,
+    pub manager_session_id: Option<String>,
+}
+#[derive(Clone, InputObject)]
+pub struct ContinueSessionInput {
+    pub workflow_id: String,
+    pub session_id: String,
+    pub input: WorkflowJsonObject,
+}
+
+#[derive(SimpleObject)]
+pub struct ExecuteWorkflowPayload {
+    pub workflow_execution_id: String,
+    pub session_id: String,
+    pub status: String,
+    pub exit_code: i32,
+}
+#[derive(SimpleObject)]
+pub struct WorkflowExecutionSummary {
+    pub session: WorkflowExecutionSessionSummary,
+    pub node_executions: Vec<WorkflowExecutionNodeSummary>,
+}
+#[derive(SimpleObject)]
+pub struct WorkflowExecutionSessionSummary {
+    pub session_id: String,
+    pub workflow_name: String,
+    pub workflow_id: String,
+    pub transitions: Vec<WorkflowExecutionTransitionSummary>,
+}
+#[derive(SimpleObject)]
+pub struct WorkflowExecutionTransitionSummary {
+    pub when: Option<String>,
+}
+#[derive(SimpleObject)]
+pub struct WorkflowExecutionNodeSummary {
+    pub node_exec_id: String,
+}
+#[derive(SimpleObject)]
+pub struct ControlPlaneResult {
+    pub accepted: bool,
+    pub status: String,
+    pub diagnostics: Vec<String>,
+}
+#[derive(SimpleObject)]
+pub struct SessionLineage {
+    pub session_id: String,
+    pub parent_session_id: Option<String>,
+    pub root_session_id: String,
+    pub entry_mode: String,
+    pub source_step_id: Option<String>,
+}
+#[derive(SimpleObject)]
+pub struct SessionMutationPayload {
+    pub result: ControlPlaneResult,
+    pub session_id: Option<String>,
+    pub status: Option<String>,
+    pub lineage: Option<SessionLineage>,
+}
+
+/// Non-sensitive, domain-specific rejection returned in GraphQL error extensions.
+#[derive(Debug)]
+pub struct ExecutionRejection {
+    pub code: String,
+    pub message: String,
+}
+impl ExecutionRejection {
+    fn graphql(self) -> async_graphql::Error {
+        async_graphql::Error::new(self.message).extend_with(|_, ext| ext.set("code", self.code))
+    }
+}
+
+/// Host provider must enforce persisted ownership, workflow identity and admission.
+#[async_trait]
+pub trait ExecutionProvider: Send + Sync + 'static {
+    async fn workflow_execution(
+        &self,
+        principal: &ExecutionPrincipal,
+        id: &str,
+    ) -> Result<Option<WorkflowExecutionSummary>, ExecutionRejection>;
+    async fn execute_workflow(
+        &self,
+        principal: &ExecutionPrincipal,
+        input: ExecuteWorkflowInput,
+    ) -> Result<ExecuteWorkflowPayload, ExecutionRejection>;
+    async fn rerun_session(
+        &self,
+        principal: &ExecutionPrincipal,
+        input: RerunSessionInput,
+    ) -> Result<SessionMutationPayload, ExecutionRejection>;
+    async fn resume_session(
+        &self,
+        principal: &ExecutionPrincipal,
+        input: ResumeSessionInput,
+    ) -> Result<SessionMutationPayload, ExecutionRejection>;
+    async fn stop_session(
+        &self,
+        principal: &ExecutionPrincipal,
+        input: StopSessionInput,
+    ) -> Result<SessionMutationPayload, ExecutionRejection>;
+    async fn continue_session(
+        &self,
+        principal: &ExecutionPrincipal,
+        input: ContinueSessionInput,
+    ) -> Result<ControlPlaneResult, ExecutionRejection>;
+}
+
+fn principal<'a>(
+    ctx: &'a Context<'_>,
+    scope: Scope,
+    local: bool,
+) -> async_graphql::Result<&'a ExecutionPrincipal> {
+    let principal = ctx.data::<ExecutionPrincipal>()?;
+    if !principal.scope.allows(scope) || (local && !principal.locally_trusted) {
+        return Err(async_graphql::Error::new("scope_insufficient")
+            .extend_with(|_, ext| ext.set("code", "scope_insufficient")));
+    }
+    Ok(principal)
+}
+
+/// Query root for use in an isolated schema.
+pub struct ExecutionQuery(pub Arc<dyn ExecutionProvider>);
+#[Object]
+impl ExecutionQuery {
+    async fn workflow_execution(
+        &self,
+        ctx: &Context<'_>,
+        workflow_execution_id: String,
+    ) -> async_graphql::Result<Option<WorkflowExecutionSummary>> {
+        self.0
+            .workflow_execution(principal(ctx, Scope::Read, false)?, &workflow_execution_id)
+            .await
+            .map_err(ExecutionRejection::graphql)
+    }
+}
+
+/// Mutation root for use in an isolated schema.
+pub struct ExecutionMutation(pub Arc<dyn ExecutionProvider>);
+#[Object]
+impl ExecutionMutation {
+    async fn execute_workflow(
+        &self,
+        ctx: &Context<'_>,
+        mut input: ExecuteWorkflowInput,
+    ) -> async_graphql::Result<ExecuteWorkflowPayload> {
+        let principal = principal(ctx, Scope::Operate, false)?;
+        if let Some(bot) = input.bot_id.as_mut() {
+            *bot = bot.trim().to_owned();
+            if bot.is_empty() {
+                return Err(ExecutionRejection {
+                    code: "INVALID_EXECUTION".into(),
+                    message: "botId must not be blank".into(),
+                }
+                .graphql());
+            }
+        }
+        self.0
+            .execute_workflow(principal, input)
+            .await
+            .map_err(ExecutionRejection::graphql)
+    }
+    async fn rerun_session(
+        &self,
+        ctx: &Context<'_>,
+        input: RerunSessionInput,
+    ) -> async_graphql::Result<SessionMutationPayload> {
+        self.0
+            .rerun_session(principal(ctx, Scope::Operate, true)?, input)
+            .await
+            .map_err(ExecutionRejection::graphql)
+    }
+    async fn resume_session(
+        &self,
+        ctx: &Context<'_>,
+        input: ResumeSessionInput,
+    ) -> async_graphql::Result<SessionMutationPayload> {
+        self.0
+            .resume_session(principal(ctx, Scope::Operate, true)?, input)
+            .await
+            .map_err(ExecutionRejection::graphql)
+    }
+    async fn stop_session(
+        &self,
+        ctx: &Context<'_>,
+        input: StopSessionInput,
+    ) -> async_graphql::Result<SessionMutationPayload> {
+        self.0
+            .stop_session(principal(ctx, Scope::Operate, true)?, input)
+            .await
+            .map_err(ExecutionRejection::graphql)
+    }
+    async fn continue_session(
+        &self,
+        ctx: &Context<'_>,
+        input: ContinueSessionInput,
+    ) -> async_graphql::Result<ControlPlaneResult> {
+        self.0
+            .continue_session(principal(ctx, Scope::Operate, true)?, input)
+            .await
+            .map_err(ExecutionRejection::graphql)
+    }
+}

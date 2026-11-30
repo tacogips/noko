@@ -80,6 +80,21 @@ pub(super) fn internal(message: &str) -> AcpError {
 }
 
 impl Agent {
+    pub(crate) async fn live_follow_up(
+        &self,
+        id: &str,
+    ) -> Option<Arc<dyn crate::executor::LiveFollowUp>> {
+        let entry = self.entry(id).await.ok()?;
+        if entry.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let session = entry.session.lock().await;
+        if entry.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        session.live_follow_up()
+    }
+
     async fn entry(&self, id: &str) -> Result<Arc<SessionEntry>, AcpError> {
         self.sessions
             .lock()

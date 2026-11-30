@@ -113,6 +113,14 @@ impl Host {
         &self.inproc.client
     }
 
+    /// Retrieves the live capability before starting the named session's prompt.
+    pub async fn live_follow_up(
+        &self,
+        session_id: &str,
+    ) -> Option<Arc<dyn crate::executor::LiveFollowUp>> {
+        self.agent.live_follow_up(session_id).await
+    }
+
     /// Cancels callbacks and closes both peers within one shared time budget.
     pub async fn close(&self, timeout: Duration) -> Result<(), AgentError> {
         let mut cached = self.outcome.lock().await;

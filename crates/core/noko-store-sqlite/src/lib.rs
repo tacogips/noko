@@ -6,6 +6,7 @@ pub mod definition_history;
 pub mod journal;
 pub mod payload;
 pub mod policy;
+pub mod routine;
 pub mod schema;
 pub mod session;
 pub mod tx;

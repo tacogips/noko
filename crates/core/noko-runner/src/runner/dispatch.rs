@@ -8,7 +8,13 @@ use noko_session::{
     StepEnvelope, StepExecution,
 };
 use noko_workflow::{
-    model::{NodeId, StepId, policy::ResolvedStallPolicy},
+    model::{
+        NodeId, StepId,
+        policy::{
+            ResolvedStallPolicy, StallRecoveryPolicy, validate_resolved_stall_policy,
+            validate_stall_policy_fields,
+        },
+    },
     validate::ValidatedStep,
 };
 use serde_json::Value;
@@ -22,7 +28,9 @@ use crate::{
         agent::{AgentAttempt, execute_agent},
         stdio::{StdioAttempt, execute_stdio},
     },
-    runner::execution::{StagedStepOutput, StepExecutionDriver, StepFailure},
+    runner::execution::{
+        PublishedStepRoute, StagedStepOutput, StepExecutionDriver, StepFailure, StepPublication,
+    },
     stall::{
         progress::{ProgressTracker, WorkspaceFingerprintProbe},
         watchdog::{Watchdog, WatchdogOutcome},
@@ -59,12 +67,57 @@ pub trait MonitoredOutput: Send + Sync {
         step: &ValidatedStep,
         output: Value,
     ) -> Result<StagedStepOutput, String>;
+    /// Use the same publisher when DispatchDriver delegates monitored execution.
+    fn requires_shared_staging(&self) -> bool {
+        false
+    }
+
+    /// Allow a policy to validate output against trusted session input.
+    fn validate_in_session(
+        &self,
+        step: &ValidatedStep,
+        _snapshot: &SessionSnapshot,
+        output: Value,
+    ) -> Result<StagedStepOutput, StepFailure> {
+        self.validate_and_stage(step, output)
+            .map_err(StepFailure::from)
+    }
+
     fn publish(
         &self,
         step: &ValidatedStep,
         snapshot: &SessionSnapshot,
         execution: &StepExecution,
     ) -> Result<Option<StepId>, String>;
+
+    /// Return the trusted selected route, replaying its committed receipt if present.
+    fn publish_route(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution: &StepExecution,
+    ) -> Result<PublishedStepRoute, String> {
+        self.publish(step, snapshot, execution)
+            .map(|next_step_id| PublishedStepRoute {
+                next_step_id,
+                transition_label: None,
+            })
+    }
+
+    /// Return the selected route and optional transaction-local output delivery.
+    fn publish_step(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution: &StepExecution,
+    ) -> Result<StepPublication, String> {
+        self.publish_route(step, snapshot, execution)
+            .map(|route| StepPublication {
+                route,
+                deliver_accepted_output: false,
+                accepted_review: None,
+            })
+    }
 }
 
 /// Driver for explicitly configured monitored Agent and Stdio steps.
@@ -78,6 +131,67 @@ pub struct MonitoredDriver {
     pub output: Arc<dyn MonitoredOutput>,
 }
 
+/// Concrete monitored driver with prevalidated, step-specific watchdog policies.
+/// Bindings are checked against the actual driver before it is erased behind a trait.
+pub struct StepPolicyMonitoredDriver {
+    driver: MonitoredDriver,
+    bindings: BTreeMap<StepId, (NodeId, ResolvedStallPolicy)>,
+}
+
+impl MonitoredDriver {
+    /// Bind each step to a configured concrete node and its effective watchdog policy.
+    pub fn with_step_policies(
+        self,
+        bindings: BTreeMap<StepId, (NodeId, ResolvedStallPolicy)>,
+    ) -> Result<StepPolicyMonitoredDriver, String> {
+        for (node, policy) in bindings.values() {
+            if !self.nodes.contains_key(node) {
+                return Err("monitored node is not configured".into());
+            }
+            let fields = StallRecoveryPolicy {
+                enabled: Some(policy.enabled),
+                check_interval_seconds: Some(policy.check_interval_seconds),
+                stall_threshold_seconds: Some(policy.stall_threshold_seconds),
+                nudge_grace_seconds: Some(policy.nudge_grace_seconds),
+                strategy: Some(policy.strategy),
+                nudge_prompt: Some(policy.nudge_prompt.clone()),
+                max_nudges: Some(policy.max_nudges),
+                max_handover_restarts: Some(policy.max_handover_restarts),
+                handover_prompt_template: Some(policy.handover_prompt_template.clone()),
+            };
+            validate_stall_policy_fields(&fields).map_err(|error| error.to_string())?;
+            validate_resolved_stall_policy(policy).map_err(|error| error.to_string())?;
+        }
+        Ok(StepPolicyMonitoredDriver {
+            driver: self,
+            bindings,
+        })
+    }
+
+    fn execute_using_policy<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        execution_id: &'a ExecutionId,
+        cancel: CancellationToken,
+        publication: &'a dyn MonitoredOutput,
+        policy: Option<&'a ResolvedStallPolicy>,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        Box::pin(async move {
+            self.execute_monitored(step, snapshot, execution_id, cancel, publication, policy)
+                .await
+        })
+    }
+}
+
+impl StepPolicyMonitoredDriver {
+    /// Read the bindings attached to this concrete driver.
+    #[must_use]
+    pub fn bindings(&self) -> &BTreeMap<StepId, (NodeId, ResolvedStallPolicy)> {
+        &self.bindings
+    }
+}
+
 impl StepExecutionDriver for MonitoredDriver {
     fn execute_and_validate<'a>(
         &'a self,
@@ -85,6 +199,57 @@ impl StepExecutionDriver for MonitoredDriver {
         snapshot: &'a SessionSnapshot,
         execution_id: &'a ExecutionId,
         cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        self.execute_with_publication(step, snapshot, execution_id, cancel, self.output.as_ref())
+    }
+
+    fn execute_with_publication<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        execution_id: &'a ExecutionId,
+        cancel: CancellationToken,
+        publication: &'a dyn MonitoredOutput,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        self.execute_using_policy(step, snapshot, execution_id, cancel, publication, None)
+    }
+    fn publish(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution: &StepExecution,
+    ) -> Result<Option<StepId>, String> {
+        self.output.publish(step, snapshot, execution)
+    }
+
+    fn publish_route(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution: &StepExecution,
+    ) -> Result<PublishedStepRoute, String> {
+        self.output.publish_route(step, snapshot, execution)
+    }
+
+    fn publish_step(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution: &StepExecution,
+    ) -> Result<StepPublication, String> {
+        self.output.publish_step(step, snapshot, execution)
+    }
+}
+
+impl MonitoredDriver {
+    fn execute_monitored<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        execution_id: &'a ExecutionId,
+        cancel: CancellationToken,
+        publication: &'a dyn MonitoredOutput,
+        policy: Option<&'a ResolvedStallPolicy>,
     ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
         Box::pin(async move {
             let config = self
@@ -116,7 +281,7 @@ impl StepExecutionDriver for MonitoredDriver {
             ))
             .unwrap_or(u32::MAX);
             let monitor = Watchdog {
-                policy: &config.stall,
+                policy: policy.unwrap_or(&config.stall),
                 clock: self.clock.clone(),
                 progress,
                 follow_up: self.follow_up.as_deref(),
@@ -198,9 +363,7 @@ impl StepExecutionDriver for MonitoredDriver {
                         .map_err(|error| error.to_string())?
                         .map_err(|error| error.to_string())?
                         .output;
-                    self.output
-                        .validate_and_stage(step, output)
-                        .map_err(StepFailure::from)
+                    publication.validate_in_session(step, snapshot, output)
                 }
                 RaceOutcome::ParentCancel => Err(StepFailure {
                     kind: FailureKind::Cancelled,
@@ -225,13 +388,73 @@ impl StepExecutionDriver for MonitoredDriver {
             }
         })
     }
+}
+
+impl StepExecutionDriver for StepPolicyMonitoredDriver {
+    fn execute_and_validate<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        execution_id: &'a ExecutionId,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        self.execute_with_publication(
+            step,
+            snapshot,
+            execution_id,
+            cancel,
+            self.driver.output.as_ref(),
+        )
+    }
+
+    fn execute_with_publication<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        execution_id: &'a ExecutionId,
+        cancel: CancellationToken,
+        publication: &'a dyn MonitoredOutput,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        match self.bindings.get(&step.step.id) {
+            Some((node, policy)) if node == &step.step.node_id => self.driver.execute_using_policy(
+                step,
+                snapshot,
+                execution_id,
+                cancel,
+                publication,
+                Some(policy),
+            ),
+            _ => Box::pin(async {
+                Err(StepFailure::from(
+                    "monitored step policy is not bound".to_owned(),
+                ))
+            }),
+        }
+    }
+
     fn publish(
         &self,
         step: &ValidatedStep,
         snapshot: &SessionSnapshot,
         execution: &StepExecution,
     ) -> Result<Option<StepId>, String> {
-        self.output.publish(step, snapshot, execution)
+        self.driver.publish(step, snapshot, execution)
+    }
+    fn publish_route(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution: &StepExecution,
+    ) -> Result<PublishedStepRoute, String> {
+        self.driver.publish_route(step, snapshot, execution)
+    }
+    fn publish_step(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution: &StepExecution,
+    ) -> Result<StepPublication, String> {
+        self.driver.publish_step(step, snapshot, execution)
     }
 }
 

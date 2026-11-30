@@ -13,12 +13,12 @@ workspace = true
 noko-clock = { path = "../../foundation/noko-clock" }
 noko-flock = { path = "../../foundation/noko-flock" }
 noko-fsafe = { path = "../../foundation/noko-fsafe" }
-noko-redact = { path = "../../foundation/noko-redact" }
+noko-regexpx = { path = "../../foundation/noko-regexpx" }
 noko-routine = { path = "../../foundation/noko-routine" }
-noko-sqlitex = { path = "../../foundation/noko-sqlitex" }
 chrono = { workspace = true, features = ["serde"] }
+icu_normalizer.workspace = true
 ring = { workspace = true }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["serialize"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -27,7 +27,12 @@ uuid = { workspace = true, features = ["v4"] }
 noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
 
 [target.'cfg(unix)'.dependencies]
+nix.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
+sqlite-plugin.workspace = true
+
+[target.'cfg(unix)'.build-dependencies]
+bindgen.workspace = true
 
 [dev-dependencies]
 proptest = { workspace = true }

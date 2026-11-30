@@ -28,6 +28,10 @@ pub struct RoutineRecord {
     pub overlap: Option<OverlapSettings>,
     pub instruction: Option<String>,
     pub status: RoutineStatus,
+    #[serde(default)]
+    pub completed_at: Option<InstantUtc>,
+    #[serde(default)]
+    pub completion_note: Option<String>,
     pub last_run_at: Option<InstantUtc>,
     pub run_count: u64,
     pub created_at: InstantUtc,
@@ -38,14 +42,18 @@ pub struct RoutineRecord {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoutineFilter {
     pub status: Option<RoutineStatus>,
+    pub workflow: Option<String>,
     pub limit: Option<u32>,
 }
 
 impl RoutineFilter {
+    /// Maximum supported explicit list limit.
+    pub const MAX_LIMIT: u32 = 1000;
+
     /// Validate the optional listing limit.
     pub fn validate(&self) -> Result<(), RoutineError> {
         if let Some(limit) = self.limit
-            && !(1..=1000).contains(&limit)
+            && !(1..=Self::MAX_LIMIT).contains(&limit)
         {
             return Err(RoutineError::InvalidLimit(limit));
         }

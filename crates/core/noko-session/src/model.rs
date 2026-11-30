@@ -3,11 +3,11 @@
 use chrono::{DateTime, Utc};
 use noko_workflow::{
     loop_evidence::RecoveryLineage,
-    model::ids::{NodeId, StepId, WorkflowId},
+    model::ids::{NodeId, StepId, TransitionLabel, WorkflowId},
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::Value;
-use std::{fmt, str::FromStr};
+use std::{collections::BTreeMap, fmt, str::FromStr};
 
 /// Error returned when constructing an invalid identifier.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -140,6 +140,16 @@ pub enum MessageDeliveryKind {
     CrossWorkflow,
 }
 
+/// Original execution and message identities for an imported execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedExecutionSource {
+    pub session_id: SessionId,
+    pub execution_id: ExecutionId,
+    pub communication_ids: BTreeMap<CommunicationId, CommunicationId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover_id: Option<String>,
+}
 /// A single step execution and its persisted result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -162,6 +172,15 @@ pub struct StepExecution {
     pub backend: Option<String>,
     pub metadata: Value,
 }
+/// Host-published proof that an execution passed the checked review gate publisher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AcceptedReviewReceipt {
+    pub gate_id: String,
+    pub workflow_digest: String,
+    pub output_digest: String,
+}
+
 impl StepExecution {
     fn set_metadata_value(&mut self, key: &str, value: Value) {
         if !self.metadata.is_object() {
@@ -170,6 +189,32 @@ impl StepExecution {
         if let Some(object) = self.metadata.as_object_mut() {
             object.insert(key.to_owned(), value);
         }
+    }
+    /// Decode a host-published review acceptance receipt.
+    pub fn accepted_review_receipt(
+        &self,
+    ) -> Result<Option<AcceptedReviewReceipt>, serde_json::Error> {
+        self.metadata
+            .get("acceptedReviewReceipt")
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+    }
+    /// Store a host-published receipt alongside execution completion.
+    pub fn set_accepted_review_receipt(
+        &mut self,
+        receipt: &AcceptedReviewReceipt,
+    ) -> Result<(), serde_json::Error> {
+        self.set_metadata_value("acceptedReviewReceipt", serde_json::to_value(receipt)?);
+        Ok(())
+    }
+    /// Decode provenance strictly, distinguishing absent metadata from malformed data.
+    pub fn imported_execution_source(
+        &self,
+    ) -> Result<Option<ImportedExecutionSource>, serde_json::Error> {
+        self.metadata
+            .get("importedFrom")
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
     }
     /// Read `importedFrom` metadata.
     pub fn imported_from(&self) -> Option<Value> {
@@ -205,6 +250,25 @@ impl StepExecution {
     /// Set `pendingRoutePublication` metadata.
     pub fn set_pending_route_publication(&mut self, value: Value) {
         self.set_metadata_value("pendingRoutePublication", value);
+    }
+    /// Return the publisher's selected transition label for a completed execution.
+    #[must_use]
+    pub fn selected_transition_label(&self) -> Option<TransitionLabel> {
+        if self.status != ExecutionStatus::Completed {
+            return None;
+        }
+        self.metadata
+            .get("selectedTransitionLabel")
+            .and_then(Value::as_str)
+            .and_then(|label| label.parse().ok())
+    }
+    /// Record the trusted publication result without inventing legacy labels.
+    pub fn set_selected_transition_label(&mut self, label: Option<&TransitionLabel>) {
+        if let Some(label) = label {
+            self.set_metadata_value("selectedTransitionLabel", label.as_str().into());
+        } else if let Some(metadata) = self.metadata.as_object_mut() {
+            metadata.remove("selectedTransitionLabel");
+        }
     }
     /// Read `completesRootWithoutOutput` metadata.
     pub fn completes_root_without_output(&self) -> Option<bool> {

@@ -33,6 +33,22 @@ impl Root {
     pub fn read_file(&self, _: &str, _: u64) -> Result<Vec<u8>, FsafeError> {
         Err(FsafeError::Unsupported)
     }
+    /// Read a bounded tail and report whether its first line is partial.
+    pub fn read_file_tail(&self, _: &str, _: u64) -> Result<(Vec<u8>, bool), FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Return the size of a bounded regular file from its opened, no-follow descriptor.
+    pub fn regular_file_len(&self, _: &str, _: u64) -> Result<u64, FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Open a bounded reader and return its descriptor identity and size.
+    pub fn open_bounded_reader(
+        &self,
+        _: &str,
+        _: u64,
+    ) -> Result<(Box<dyn std::io::Read + Send>, Identity, u64), FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
     /// Read a file after descriptor-based policy checks.
     pub fn read_file_checked(
         &self,
@@ -42,12 +58,37 @@ impl Root {
     ) -> Result<Vec<u8>, FsafeError> {
         Err(FsafeError::Unsupported)
     }
+    /// Read a file only after verifying its descriptor identity.
+    pub fn read_file_at_identity(
+        &self,
+        _: &str,
+        _: u64,
+        _: Identity,
+    ) -> Result<Vec<u8>, FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
     /// Remove a file relative to the pinned root.
     pub fn remove_file(&self, _: &str) -> Result<(), FsafeError> {
         Err(FsafeError::Unsupported)
     }
     /// Write a file.
     pub fn write_atomic(&self, _: &str, _: &[u8], _: u32) -> Result<(), FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Write atomically after checking the new file ACL.
+    pub fn write_atomic_without_acl(&self, _: &str, _: &[u8], _: u32) -> Result<(), FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Check whether this pinned directory may host sensitive staging.
+    pub fn staging_parent_acl_safe(&self) -> Result<bool, FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Check for extended ACLs on this pinned directory.
+    pub fn has_extended_acl(&self) -> Result<bool, FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Inspect an ACL-free regular file.
+    pub fn stat_regular_without_acl(&self, _: &str) -> Result<crate::FileInfo, FsafeError> {
         Err(FsafeError::Unsupported)
     }
     /// Exclusively rename an entry.

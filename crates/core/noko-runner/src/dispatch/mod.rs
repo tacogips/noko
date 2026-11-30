@@ -92,6 +92,8 @@ pub enum LegacyTeardownPolicy {
     VerifiedBy(Arc<dyn LegacyTeardownHook>),
     /// Native monitored work observes cancellation and resolves only once stopped.
     Monitored,
+    /// Monitored work joins cooperatively and then supplies explicit shutdown proof.
+    MonitoredVerifiedBy(Arc<dyn LegacyTeardownHook>),
 }
 
 /// Runner-owned agent execution contract.

@@ -308,8 +308,15 @@ pub(super) fn validate_node(
             "timeoutMs" | "durationSeconds" => value.as_u64().is_some(),
             "sandbox" => serde_json::from_value::<crate::instance::sandbox::Sandbox>(value.clone())
                 .is_ok_and(|sandbox| sandbox.validate().is_ok()),
-            "container" | "sessionPolicy" | "retry" | "handover" | "jsonSchema"
-            | "outputSchema" | "config" | "inputs" | "env" => value.is_object(),
+            "container" => {
+                value.as_str() == Some("default")
+                    || value.as_object().is_some_and(|settings| {
+                        (!settings.contains_key("runtime") && !settings.contains_key("profile"))
+                            || crate::model::decode_container(value.clone()).is_ok()
+                    })
+            }
+            "sessionPolicy" | "retry" | "handover" | "jsonSchema" | "outputSchema" | "config"
+            | "inputs" | "env" => value.is_object(),
             "agentSandbox" => {
                 serde_json::from_value::<crate::instance::AgentSandbox>(value.clone()).is_ok()
             }
@@ -355,6 +362,17 @@ pub(super) fn validate_node(
             "plugin sandbox and container cannot be combined",
         ));
     }
+    if attrs.contains_key("image")
+        && attrs.get("container").is_some_and(|container| {
+            container.as_str() == Some("default") || container["runtime"] == "default"
+        })
+    {
+        issues.push(issue(
+            path,
+            "incompatiblePolicy",
+            "default container cannot specify an override",
+        ));
+    }
     if attrs.contains_key("jsonSchema") && attrs.contains_key("jsonSchemaFrom") {
         issues.push(issue(
             path,
@@ -373,5 +391,75 @@ pub(super) fn validate_node(
             "reservedOutput",
             "handover is a reserved output property",
         ));
+    }
+}
+
+#[cfg(test)]
+mod container_selection_tests {
+    use crate::model::{NodeId, WorkflowDefinition};
+    use crate::plugin::{PluginCatalog, ValidationContext};
+    use crate::validate::{DefaultValidator, NodePayloads};
+    use serde_json::json;
+
+    #[test]
+    fn workflow_boundary_admits_default_container_and_rejects_hidden_overrides() {
+        let catalog = PluginCatalog::default();
+        let context = ValidationContext {
+            catalog: &catalog,
+            actions: &[],
+        };
+        let definitions = |node| {
+            let source = serde_json::from_value(json!({"id":"w", "nodes":[node]})).unwrap();
+            WorkflowDefinition::materialize(source).unwrap()
+        };
+        let node = |container| json!({"id":"n","kind":"container","container":container});
+        assert!(
+            DefaultValidator
+                .validate(definitions(node(json!("default"))), &context)
+                .is_ok()
+        );
+        assert!(
+            DefaultValidator
+                .validate(
+                    definitions(node(json!({
+                        "runtime":"default","image":"shadowed:local"
+                    }))),
+                    &context
+                )
+                .is_err()
+        );
+
+        assert!(
+            DefaultValidator
+                .validate(
+                    definitions(json!({
+                        "id":"n","kind":"container","container":"default","image":"shadowed:local"
+                    })),
+                    &context
+                )
+                .is_err()
+        );
+
+        let definition = definitions(json!({"id":"n","kind":"container"}));
+        for (container, valid) in [
+            (json!("default"), true),
+            (
+                json!({"runtime":"default","runnerPath":"/usr/bin/podman"}),
+                false,
+            ),
+        ] {
+            let payload = NodePayloads::from([(
+                NodeId::new("n").unwrap(),
+                json!({
+                    "nodeType":"container","container":container
+                }),
+            )]);
+            assert_eq!(
+                DefaultValidator
+                    .validate_with_payloads(definition.clone(), &payload, &context)
+                    .is_ok(),
+                valid
+            );
+        }
     }
 }

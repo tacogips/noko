@@ -6,7 +6,7 @@ use std::{
 use noko_clock::Clock;
 use noko_dirtxn::pinfs::PinnedRoot;
 use noko_fsafe::{FaultHooks, FsafeError, Root};
-use noko_routine::{OverlapSettings, RoutineRecord, RoutineStatus};
+use noko_routine::{OverlapSettings, RoutineFilter, RoutineRecord, RoutineStatus};
 use serde_json::{Value, json};
 
 use super::set_overlap_policy;
@@ -18,7 +18,7 @@ pub trait RoutineStore {
     /// Root consumed by event workers when they open the routine store.
     fn routine_store_root(&self) -> &str;
     fn load(&self, id: &str) -> Result<Option<RoutineRecord>, String>;
-    fn list(&self) -> Result<Vec<RoutineRecord>, String>;
+    fn list(&self, filter: &RoutineFilter) -> Result<Vec<RoutineRecord>, String>;
     /// Atomically replace the exact expected record (or absence); conflict must not mutate it.
     fn compare_write(
         &mut self,
@@ -121,7 +121,17 @@ impl<'a> RoutineService<'a> {
     }
 
     pub fn list(&self) -> Result<Vec<RoutineRecord>, RoutineServiceError> {
-        self.store.list().map_err(RoutineServiceError)
+        self.list_filtered(&RoutineFilter::default())
+    }
+
+    pub fn list_filtered(
+        &self,
+        filter: &RoutineFilter,
+    ) -> Result<Vec<RoutineRecord>, RoutineServiceError> {
+        filter
+            .validate()
+            .map_err(|error| RoutineServiceError(error.to_string()))?;
+        self.store.list(filter).map_err(RoutineServiceError)
     }
 
     pub fn create(
@@ -172,6 +182,10 @@ impl<'a> RoutineService<'a> {
         let mut record = self.get(id)?;
         let expected = record.clone();
         record.status = status;
+        if status == RoutineStatus::Active {
+            record.completed_at = None;
+            record.completion_note = None;
+        }
         record.updated_at = self.clock.now();
         let (mut source, mut binding, original) = self.read_pair(&lock, id)?;
         set_enabled(&mut source, status == RoutineStatus::Active)?;
@@ -187,11 +201,22 @@ impl<'a> RoutineService<'a> {
     }
 
     pub fn complete(&mut self, id: &str) -> Result<RoutineMutationResult, RoutineServiceError> {
+        self.complete_with_note(id, None)
+    }
+
+    /// Complete the management lifecycle, recording the note and disabling event files.
+    pub fn complete_with_note(
+        &mut self,
+        id: &str,
+        note: Option<String>,
+    ) -> Result<RoutineMutationResult, RoutineServiceError> {
         let lock = self.lock()?;
         let mut record = self.get(id)?;
         let expected = record.clone();
         record.status = RoutineStatus::Completed;
         record.updated_at = self.clock.now();
+        record.completed_at = Some(record.updated_at);
+        record.completion_note = note;
         let (mut source, mut binding, original) = self.read_pair(&lock, id)?;
         set_enabled(&mut source, false)?;
         set_enabled(&mut binding, false)?;

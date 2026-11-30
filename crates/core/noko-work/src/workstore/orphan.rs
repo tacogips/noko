@@ -11,6 +11,97 @@ use crate::{
     task::Task,
 };
 
+/// Exact identity of an immediate handover whose runtime owner has expired.
+pub struct ReconcileExpiredOwner<'a> {
+    pub request_id: &'a str,
+    pub task_id: &'a str,
+    pub attempt_id: &'a str,
+    pub session_id: &'a str,
+    pub host_id: &'a str,
+    pub fence: u64,
+    pub now: DateTime<Utc>,
+}
+
+/// Supersede the exact pending handover and fence its expired owner atomically.
+/// The caller must own an immediate transaction and authenticate the host.
+pub fn reconcile_expired_owner(
+    tx: &Tx<'_>,
+    input: ReconcileExpiredOwner<'_>,
+) -> Result<u64, WorkStoreError> {
+    let conn = tx.connection();
+    conn.execute_batch("SAVEPOINT noko_work_orphan")
+        .map_err(backend)?;
+    let result = reconcile_inner(tx, &input);
+    match result {
+        Ok(fence) => {
+            conn.execute_batch("RELEASE noko_work_orphan")
+                .map_err(backend)?;
+            Ok(fence)
+        }
+        Err(error) => {
+            conn.execute_batch("ROLLBACK TO noko_work_orphan; RELEASE noko_work_orphan")
+                .map_err(backend)?;
+            Err(error)
+        }
+    }
+}
+
+fn reconcile_inner(tx: &Tx<'_>, input: &ReconcileExpiredOwner<'_>) -> Result<u64, WorkStoreError> {
+    let conn = tx.connection();
+    let fence = i64::try_from(input.fence).map_err(backend)?;
+    let payload: Option<String> = conn.query_row(
+        "SELECT r.payload_json FROM work_handover_requests r JOIN work_cancellations c ON c.session_id=r.session_id JOIN work_attempts a ON a.session_id=r.session_id JOIN work_tasks t ON t.id=a.task_id JOIN work_leases l ON l.session_id=a.session_id WHERE r.id=?1 AND r.session_id=?2 AND r.consumed=0 AND c.pending=1 AND c.pending_handover=1 AND c.cancellation_kind='handover' AND a.attempt_id=?3 AND a.task_id=?4 AND a.state='running' AND a.launch_phase='nodeStarted' AND t.state='running' AND t.fence=?5 AND l.fence=?5 AND l.state='active'",
+        rusqlite::params![input.request_id,input.session_id,input.attempt_id,input.task_id,fence], |row| row.get(0),
+    ).optional().map_err(backend)?;
+    let payload = payload
+        .ok_or_else(|| WorkStoreError::Backend("pending handover owner not found".into()))?;
+    let request: super::request::HandoverRequest =
+        serde_json::from_str(&payload).map_err(backend)?;
+    if request.request_id != input.request_id
+        || request.task_id != input.task_id
+        || request.attempt_id != input.attempt_id
+        || !request.immediate
+        || input.host_id.is_empty()
+    {
+        return Err(WorkStoreError::Backend("handover identity mismatch".into()));
+    }
+    let placement: Option<String> = conn
+        .query_row(
+            "SELECT payload_json FROM work_evidence WHERE id=?1 AND task_id=?2 AND session_id=?3",
+            rusqlite::params![
+                format!("evidence-placement-{}", input.attempt_id),
+                input.task_id,
+                input.session_id
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(backend)?;
+    let placement: serde_json::Value = serde_json::from_str(
+        &placement.ok_or_else(|| WorkStoreError::Backend("placement not found".into()))?,
+    )
+    .map_err(backend)?;
+    if placement.get("kind").and_then(|v| v.as_str()) != Some("placement")
+        || placement.get("hostId").and_then(|v| v.as_str()) != Some(input.host_id)
+    {
+        return Err(WorkStoreError::Backend("placement mismatch".into()));
+    }
+    let changed = conn.execute("UPDATE work_cancellations SET pending=0,pending_handover=0 WHERE session_id=?1 AND pending=1 AND pending_handover=1 AND cancellation_kind='handover'", [input.session_id]).map_err(backend)?;
+    if changed != 1 {
+        return Err(WorkStoreError::VersionConflict);
+    }
+    let changed = conn.execute("UPDATE work_handover_requests SET consumed=1 WHERE id=?1 AND session_id=?2 AND consumed=0", rusqlite::params![input.request_id,input.session_id]).map_err(backend)?;
+    if changed != 1 {
+        return Err(WorkStoreError::VersionConflict);
+    }
+    let next = fence_inner(tx, input.session_id, input.now)?;
+    let changed = conn.execute("UPDATE work_evidence SET payload_json=json_set(payload_json,'$.requestId',?1,'$.handoverDisposition','ownerLoss') WHERE id=?2 AND task_id=?3 AND session_id=?4", rusqlite::params![input.request_id,format!("evidence-{}-owner-loss",input.attempt_id),input.task_id,input.session_id]).map_err(backend)?;
+    if changed != 1 {
+        return Err(WorkStoreError::VersionConflict);
+    }
+    Ok(next)
+}
+
 /// Fence an expired live attempt, settle its session, and persist owner-loss evidence.
 /// The enclosing transaction remains owned by the caller. A savepoint protects
 /// against partial writes if the caller commits after this operation returns an error.

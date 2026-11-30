@@ -1,19 +1,19 @@
 # Phase 6 Sandbox and PublicWeb Implementation Plan
 
-**Status**: Ready  
-**Design Reference**: `design-docs/specs/design-server-cli-bots-ask.md` §§3, 9, 11, 12 C1; `design-docs/specs/decisions.md` D1–D21  
-**Created / Last Updated**: 2026-11-28
+**Status**: In Progress
+**Design Reference**: `design-docs/specs/design-server-cli-bots-ask.md` §§3, 9, 11, 12 C1; `design-docs/specs/decisions.md` D1–D22
+**Created / Last Updated**: 2026-11-28 / 2026-11-30
 
 Build strict `noko-sandbox` isolation and pure-Rust `noko-publicweb`. Plugin lifecycle is owned by `p6-plugin-host-catalog.md`; this plan owns the confinement and guarded-fetch interfaces it consumes. This is a specification for downstream implementation, not production code.
 
 | Task | Deliverables | Dependencies | Status |
 |---|---|---|---|
-| P1 | sandbox policy, paths, environment | fsafe, procrun | NOT_STARTED |
-| P2 | Seatbelt, Bubblewrap, OCI backends | P1 | NOT_STARTED |
-| P3 | admission pool, credentials, node worker | P1, flock | NOT_STARTED |
-| P4 | IP policy, DNS, pinned HTTP and parsers | httpx, regexpx | NOT_STARTED |
-| P5 | mediated browser and discovery | P2, P4 | NOT_STARTED |
-| P6 | cross-platform security test matrix | P1–P5 | NOT_STARTED |
+| P1 | sandbox policy, paths, environment | fsafe, procrun | IN_PROGRESS |
+| P2 | Seatbelt, Bubblewrap, OCI backends | P1 | IN_PROGRESS |
+| P3 | admission pool, credentials, node worker | P1, flock | IN_PROGRESS |
+| P4 | IP policy, DNS, pinned HTTP and parsers | httpx, regexpx | IN_PROGRESS |
+| P5 | mediated browser and discovery | P2, P4 | IN_PROGRESS |
+| P6 | cross-platform security test matrix | P1–P5 | IN_PROGRESS |
 
 ## Modules and interface targets
 
@@ -106,3 +106,95 @@ After downstream implementation run `CARGO_TERM_QUIET=true cargo test -p noko-sa
 
 ### 2026-11-28
 Plan authored; implementation and validation are downstream work.
+
+### 2026-11-30
+
+- Added the D22 workflow wire forms and the environment-specific container registry. Locked offline Nextest passed all 91 workflow tests and all 7 registry tests. Scoped formatting and strict Clippy passed.
+- Added [the D22 selection model](../../formal/NokoSpec/Services/ContainerSelection.lean). It models concrete selection independently of environment overrides, profile resolution, mixed override validation, and denial on missing or unavailable targets. The full Lean library built in 134 jobs with warnings treated as errors.
+- Riela Terra implemented public IP classification and strict HTTPS destination admission. Follow-up validation rejects malformed blocked-host entries, DNS labels, and explicit ports. The integrated crate passed all 7 offline tests, formatting, and strict Clippy. P4 still requires DNS, pinned HTTP, and parsers.
+- The D22 workflow-to-registry adapter passed 5 contract tests. After review, empty and policy-only sandbox objects and selectorless container execution now resolve the registered default. Explicit legacy Auto, image, build and runner declarations retain their selection behavior. All 91 workflow tests and 5 adapter tests passed after the correction. P1 policy validation is in progress. Runtime launchers and cross-platform backend verification remain pending.
+
+- The sandbox policy and D22 runtime-only image correction passed all 114 targeted workflow and sandbox tests, including the new unique and ambiguous image cases. Independent verification and backend launch checks remain open.
+- Riela Terra added guarded DNS admission. The bounded implementation run produced passing offline results for 10 public-web tests. Integrated review, pinned transport, and browser work remain open.
+
+- P4 HTTPS transport: added guarded URL-and-address admission, direct pinned TLS/HTTP with bounded responses and manual per-hop redirect admission. Offline public-web tests passed 17/17 and scoped strict Clippy passed. Parser, browser, discovery, integration review, and shared lockfile/hakari regeneration remain downstream.
+- Follow-up: added an offline self-signed certificate rejection test after the 17-test run. Final-source locked Cargo verification is blocked until the shared Cargo.lock is refreshed at serial integration; the earlier passing tests and Clippy do not verify that final addition.
+
+- P4 HTTPS follow-up (2026-11-30): corrected DER decoding for strict Clippy and added a synthetic trusted loopback TLS test verifying original-host certificate authentication, SNI, and HTTP Host; production webpki roots remain unchanged. Scoped formatting, locked offline strict Clippy, and all 19 public-web tests passed. Formal review and other P4 work remain pending.
+
+- The macOS Seatbelt runner passed all 29 sandbox tests independently, including three local OS tests for file access, the dedicated plugin socket, and loopback egress. Linux descriptor-backed Bubblewrap and OCI runtime integration remain open.
+- Combined verification passed all 27 offline public-web and HTTP admission tests, including pinned TLS with a local certificate fixture, guarded redirects, and route and header admission. Scoped formatting, strict Clippy, and input fingerprints matched. Browser and parser integration remain open.
+
+- The final aarch64 Linux unit harness passed 23 tests after the private runtime directory reuse fix. It exercised native identity pinning and memfd sealing, plus injected Docker and Podman command and cleanup flows. The external Bubblewrap smoke test was skipped because the guest has no Bubblewrap binary. The x86_64 Linux test code compiled.
+
+- P4 parser implementation: added bounded offline XML feed validation and RSS/Atom parsing plus HTML text, metadata and JSON-LD publication-date extraction. Synthetic parser boundary and rejection tests were added; formal review and P5 reader integration remain pending.
+
+- P5 discovery: implemented fixed-origin Exa POST with typed query/results, redacted errors, bounded token and streaming bodies, cancellation and deadlines. Offline package verification passed 28 tests, scoped cargo check, strict Clippy and formatting. Browser bridge and mediation and formal review remain pending.
+
+- P5 reader and mediated browser: implemented HTTP-first modes, guarded per-hop budgets and owner URL policy, private bridge staging, and offline fixtures. Final-source scoped verification passed 35 Rust tests, one JavaScript initialization test, cargo check, strict Clippy, and formatting. The real browser provider remains unavailable until noko-sandbox exposes verified interactive stdio with network denial. Formal review and P6 cross-platform integration remain downstream. Evidence: `target/IMPL-06/publicweb-browser-reader/evidence/P6-P5-BROWSER-READER/`.
+
+- P5 browser runtime in progress: added an explicit-interpreter, network-denied sandbox bridge with token-free backend probing, private-stage lifetime protection and bounded JSONL mediation. A real macOS confined JSON route/reply fixture passed with loopback denied; full provider verification, Linux build, and independent review remain pending. The local Python lacks Playwright, so the real browser smoke is unavailable without an owner-selected installed toolchain. Evidence: `target/IMPL-06/publicweb-browser-runtime-ready/evidence/P6-P5-BROWSER-RUNTIME-READY/`.
+- P5 runtime final-source scoped formatting and strict Clippy passed; locked offline Nextest passed 102/102 tests, including real confined macOS IPC and public-web mediation/cancellation fixtures. Linux cross-build remains unverified because its target dependency cache is not warm and this run prohibits cold builds. No selected Python with Playwright and Chromium is installed, so real browser smoke remains unavailable. Independent review remains downstream. Final gate evidence: `target/IMPL-06/publicweb-browser-runtime-ready/evidence/P6-P5-BROWSER-RUNTIME-READY/`.
+
+- P5 Chromium packaging follow-up (2026-12-01): moved the shared bridge into the sandbox package, added explicit Chromium cache configuration and descriptor-relative script validation, and ordered browser shutdown before the success frame. Production currently fails closed and preserves the stage because detached Chromium descendant containment is unproven on Darwin and Linux; preserved stages are not bounded cleanup. A cancellation-safe supervisor, confined real Chromium synthetic fixture, and platform cleanup verification remain required. Evidence: `target/IMPL-06/publicweb-chromium-authorized/evidence/P6-P5-CHROMIUM-AUTHORIZED/`.
+- P5 Chromium locked verification stopped before compilation because the shared `Cargo.lock` requires an update outside this assignment's write scope. The unlocked offline package tests passed before the final formatting-only edit; they do not establish final-source locked verification. Serial integration must reconcile the lockfile and rerun the scoped gates.
+
+### 2026-12-01 — P5 Chromium smoke and process outcome
+
+- The bridge now returns a rendered result after browser closure, natural exit, and EOF on its pipes. Scoped offline Nextest passed 125 tests. The native Seatbelt Python fixture confirmed denied loopback networking and natural exit.
+- The opt-in Darwin Chromium test reached renderer startup during diagnosis. macOS denied Chromium helper sandbox initialization inside Seatbelt. Both sandbox requirements remain enabled. Linux Chromium runtime and detached-descendant cleanup after abnormal termination remain open.
+
+### 2026-12-01 — P6 Linux sandbox rerun
+
+- Cross-built the current locked ARM64 sandbox library test binary and ran it in the existing Colima guest. All 38 selected tests passed, with the external Bubblewrap smoke ignored. Logs are in `target/IMPL-06/sandbox-linux-check/arm64-01h12-tests.log`.
+- The guest has no Bubblewrap or Chromium executable, and its unprivileged user cannot create the requested user and network namespaces. Live Linux browser isolation remains unverified. Evidence is in `target/IMPL-06/phase6-regression-audit/linux-browser-current/`.
+
+### 2026-12-01 — P6 real Linux Bubblewrap smoke
+
+- Built Bubblewrap 0.13.1 from the upstream release archive after checking its published SHA-256. Ran the existing ARM64 Sandbox test binary in the Colima guest with an elevated, private mount namespace. The native smoke passed: the admitted synthetic file was readable, the owner-only file was inaccessible, and writes to the admitted file were denied. The guest-wide executable paths were left intact and the temporary mount files were removed. Evidence: `target/IMPL-06/phase6-regression-audit/linux-browser-current/bubblewrap-native-smoke.log` and `bubblewrap-native-cleanup.log`.
+- The same native smoke passed as the unprivileged guest user with Ubuntu namespace mediation enabled. The harness used a disposable AppArmor profile for the Bubblewrap executable in the private mount and removed the profile on exit. Evidence: `target/IMPL-06/phase6-regression-audit/linux-browser-current/bubblewrap-unprivileged-smoke.log`. The real confined Chromium run remains pending.
+
+### 2026-12-01 — P6 Linux confined Chromium diagnostic
+
+- Reproduced the synthetic ARM64 fixture failure before rendering: `BrowserError::Unavailable` (0/1 passed). The fixture supplies `/usr/lib/python3.12`, which overlaps the existing Bubblewrap system mount; this admission explanation remains a hypothesis pending a rebuilt test.
+- Stopped the locked ARM64 rebuild as free space fell from 2.8 GiB to 2.3 GiB during dependency recompilation. No Rust source was changed. Rebuild, actual rendering, abnormal detached-descendant containment, and final scoped checks remain open. macOS nested Chromium sandbox startup remains an acknowledged platform gap. Evidence: `target/IMPL-06/publicweb-linux-browser-runtime/evidence/P6-P5-LINUX-CONFINED-BROWSER-RUNTIME/`.
+
+### 2026-12-01 — P5 Linux Chromium admission baseline
+
+- Built the locked ARM64 public-web integration test and a temporary Linux fixture with Playwright 1.64.1, matching headless Chromium, and the verified Bubblewrap 0.13.1 executable. The test's four explicitly named runtime paths point inside the fixture.
+- The first container-based attempt failed the general Bubblewrap control at its nested proc mount. Re-ran both tests from a private mount and network namespace in the Linux guest, using the fixture as the mount root. The native Bubblewrap control passed under UID 501. The public-web test still returned `BrowserError::Unavailable` before proving renderer startup. The reusable runner and baseline are `target/IMPL-06/phase6-regression-audit/linux-browser-current/run-browser-guest-private-root.sh` and `browser-guest-private-root.log`. This establishes a distinct browser-admission failure in a harness that passes the general Bubblewrap control.
+- The syscall trace reached mount planning before any browser launch. The explicitly provided Python stdlib under `/usr/lib/python3.12` overlaps the existing read-only system mount at `/usr/lib`. An independent fixture with a copied stdlib under `/opt` got past admission and reached the real Chromium executable, which then terminated with SIGTRAP before replying. Evidence: `browser-guest-strace.log`, `browser-guest-copied-stdlib.log`, and `browser-guest-render-trace.log` in the same audit directory. Browser-specific mount admission and Chromium startup both remain open.
+- In the same isolated Linux fixture, an unprivileged Playwright control with Chromium sandboxing enabled rendered synthetic HTML and exited cleanly. The Noko-confined production test then failed before it returned a rendered result. This separates runtime provisioning from the remaining Noko confinement issue. Evidence: `browser-standalone-control.log` and `run-browser-standalone-control.sh` in the same audit directory.
+
+### 2026-12-01 — P5 Linux browser native admission follow-up
+
+- Browser-only Linux admission validates the full policy, pins canonical trusted system dependency descriptors, and omits redundant covered mounts; generic Bubblewrap validation remains unchanged. Locked package tests passed 108 with the production Chromium test ignored; strict Clippy, formatting, both affected Lean proofs, and locked ARM64 rebuild passed.
+- The native guest Bubblewrap control passed, and the production browser advanced beyond admission but failed before rendering. Earlier detailed tracing located an intentional ARM64 `brk #0` in the Chromium browser executable at file offset `0x463d248` before observed Chromium child or sandbox setup; its triggering condition remains unproven. Native cancellation descendant containment and the Linux-only admission unit test remain unverified. Evidence: `target/IMPL-06/publicweb-browser-native-admission/evidence/P6-P5-BROWSER-NATIVE-ADMISSION/`.
+
+- Three guest-only comparative probes retained Chromium's sandbox and used synthetic content. Adding read-only timezone and font data, allowing nested user namespace creation only in the temporary browser harness, and using a short browser temporary directory each left the startup SIGTRAP unchanged while the standalone control passed. Evidence: `browser-data-mount-probe.log`, `browser-nested-namespace-probe.log`, and `browser-short-profile-probe.log` in `target/IMPL-06/phase6-regression-audit/linux-browser-current/`.
+- Rebuilt the current sandbox library for ARM64 Linux. All 39 default tests passed, including the Linux-only browser dependency admission regression. The native Bubblewrap smoke passed separately against the same executable. The standalone Chromium control also passed with the exact production browser flags, while Noko confinement still failed before render. Evidence: `linux-sandbox-current-tests.log`, `linux-sandbox-current-native.log`, and `browser-exact-flags-control.log` in the same audit directory.
+
+### 2026-12-01 — P5 confined Chromium matched syscall diagnosis
+
+- Matched ARM64 guest traces show the standalone Chromium control successfully creates `socketpair(AF_UNIX, SOCK_SEQPACKET)`, whereas the confined browser receives `EPERM` on that call immediately before SIGTRAP. The guest Bubblewrap control and standalone synthetic render passed; the production synthetic render failed. Evidence: `target/IMPL-06/publicweb-chromium-confined-startup/evidence/P6-P5-CHROMIUM-CONFINED-STARTUP/matched-trace.log`.
+- No source change was made. Browser-specific policy design, fresh Linux build and synthetic rendering, abnormal Chromium descendant lifecycle, and final verification remain open. Host free space fell to approximately 1.2 GiB during scoped checks; restore sufficient build capacity before continuing. Generic Bubblewrap policy and Chromium sandbox must remain intact.
+
+### 2026-12-01 — P5 Chromium local IPC and native lifecycle
+
+- [x] Added browser-only Unix seqpacket socketpairs, nested user namespaces for Chromium sandboxing, and pinned read-only system font resources; generic and plugin policies retain their existing behavior.
+- [x] Native ARM64 guest rendered the mediated synthetic fixture and passed cancellation checks for observed Chromium processes and their pinned PID namespaces. Abnormal shutdown still retains the stage when browser close is unverified.
+- [x] Host tests (112), Linux sandbox tests (42), strict scoped Clippy, formatting, LOC, and affected Lean checks passed. Earlier guest failures exposed sandbox initialization and missing font resources and were resolved by the current changes.
+- [ ] Independent integrity, adversarial and integration review remain downstream. Evidence and source digests: `target/IMPL-06/publicweb-chromium-local-ipc/evidence/P6-P5-CHROMIUM-LOCAL-IPC/`.
+
+### 2026-12-01 — Independent Linux Chromium render and cancellation
+
+- Ran both opt-in production Chromium regressions serially from the same locked ARM64 executable in the network-denied guest. The synthetic HTML and JavaScript rendered the expected text, and cancellation reaped the observed Chromium descendants. The native Bubblewrap control also passed. Source digests matched before and after the rerun. Evidence: `target/IMPL-06/phase6-regression-audit/linux-browser-current/browser-current-independent.log` and `browser-current-source-check.log`.
+- The host sandbox, public-web, architecture, and release-unit suite passed all 144 selected tests. The full Lean build passed 160 jobs, including the updated browser IPC model. The real macOS Chromium smoke failed again with `BrowserError::Failed`; native macOS renderer and lifecycle support remains open. Evidence: `current-linux-browser-host-gates.log`, `phase6-linux-browser-lean.log`, and `current-darwin-chromium.log` under the Phase 6 audit directory.
+
+- The independent test-integrity review accepted the native render evidence and requested a stronger cancellation witness. The first version could treat unreadable process or namespace metadata as absence. Its result establishes observed teardown, while an unambiguous whole-namespace assertion remains under review.
+
+### 2026-12-01 — Darwin Seatbelt composition control
+
+- On the macOS host, a single network-denying Seatbelt profile worked. Applying a second distinct profile inside an outer profile failed at `sandbox_apply` with `Operation not permitted`, including with an outer file restriction. This is consistent with the native Chromium helper's previously observed `forbidden-sandbox-reinit` denial. Native macOS Chromium remains unverified. The current verified OCI mount path also requires a native Linux runtime, so a separately authenticated macOS-hosted guest backend would need its own contract and tests. Evidence: `target/IMPL-06/phase6-regression-audit/darwin-seatbelt-composition.log`.
+
+- Riela accepted the strengthened Linux cancellation test at test-integrity and adversarial review. The independent ARM64 rerun passed mediated rendering and cancellation from the same rebuilt binary, preserving source identity across the run. Combined-tree integration review remains open. Evidence: `target/IMPL-06/phase6-regression-audit/linux-browser-current/browser-reviewed-independent.log` and `target/IMPL-06/publicweb-chromium-local-ipc/events.jsonl`.

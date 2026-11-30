@@ -22,7 +22,6 @@ noko-redact = { path = "../../crates/foundation/noko-redact" }
 noko-retry = { path = "../../crates/foundation/noko-retry" }
 noko-sqlitex = { path = "../../crates/foundation/noko-sqlitex" }
 noko-tool-kit = { path = "../../crates/sdk/noko-tool-kit" }
-anyhow = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-util = { workspace = true }
@@ -33,6 +32,4 @@ noko-plugin-webhooky-cli = { path = "../../crates/plugins/webhooky/cli" }
 noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
-tempfile = { workspace = true }
-wiremock = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

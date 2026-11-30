@@ -56,12 +56,23 @@ pub async fn command(
 
 /// Send JSON to an HTTP LLM endpoint using the public-web transport.
 pub async fn http(endpoint: &Url, body: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
+    http_with(endpoint, body, noko_plugin_web_core::transport::send_public).await
+}
+
+async fn http_with<'a, F, Fut>(
+    endpoint: &'a Url,
+    body: &Value,
+    send: F,
+) -> Result<Value, Box<dyn Error + Send + Sync>>
+where
+    F: FnOnce(&'a Url, http::Request<Bytes>, usize) -> Fut,
+    Fut: Future<Output = Result<http::Response<Vec<u8>>, Box<dyn Error + Send + Sync>>>,
+{
     let request = http::Request::builder()
-        .method("POST")
+        .method(http::Method::POST)
         .header(http::header::CONTENT_TYPE, "application/json")
         .body(Bytes::from(serde_json::to_vec(body)?))?;
-    let response =
-        noko_plugin_web_core::transport::send_public(endpoint, request, 8 * 1024 * 1024).await?;
+    let response = send(endpoint, request, 8 * 1024 * 1024).await?;
     if !response.status().is_success() {
         return Err(std::io::Error::other("LLM HTTP request failed").into());
     }
@@ -134,3 +145,6 @@ printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'
         assert_eq!(result["answer"], 42);
     }
 }
+
+#[cfg(test)]
+mod http_tests;

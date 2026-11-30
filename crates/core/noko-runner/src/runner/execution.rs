@@ -4,17 +4,18 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use noko_clock::Clock;
 use noko_session::{
-    ExecutionId, ExecutionStatus, FailureKind, RunEndObserver, RunEvent, SessionId,
-    SessionSnapshot, SessionStatus, SessionStore, StepExecution, StoreError,
+    CommunicationId, ExecutionId, ExecutionStatus, FailureKind, MessageDeliveryKind,
+    MessageLifecycleStatus, RunEndObserver, RunEvent, SessionId, SessionSnapshot, SessionStatus,
+    SessionStore, StepExecution, StoreError, WorkflowMessage,
 };
 use noko_workflow::{
-    model::StepId,
+    model::{StepId, TransitionLabel},
     validate::{ValidatedStep, ValidationContext},
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::{RunnerPreparationError, WorkflowRunner};
+use super::{RunnerPreparationError, WorkflowRunner, dispatch::MonitoredOutput};
 use crate::preflight::PreflightRequest;
 
 /// Accepted output and durable publication marker provided by a validating driver.
@@ -43,9 +44,29 @@ impl From<String> for StepFailure {
     }
 }
 
+/// Selected route reported by the trusted output publisher.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PublishedStepRoute {
+    pub next_step_id: Option<StepId>,
+    pub transition_label: Option<TransitionLabel>,
+}
+
+/// A committed route and the runner-owned local delivery it authorizes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StepPublication {
+    pub route: PublishedStepRoute,
+    pub deliver_accepted_output: bool,
+    /// Present only when a trusted publisher accepted a declared review gate.
+    pub accepted_review: Option<noko_session::AcceptedReviewReceipt>,
+}
+
 /// Host-owned dispatch, validation and publication seam. Implementations must validate
-/// output before returning it from `execute_and_validate` and make `publish` idempotent.
+/// output before returning it from `execute_and_validate` and make publication idempotent.
 pub trait StepExecutionDriver: Send + Sync {
+    /// Exact input consumed by this driver, including its ordered inbox; absent when unknown.
+    fn history_input(&self, _step: &ValidatedStep, _snapshot: &SessionSnapshot) -> Option<Value> {
+        None
+    }
     fn execute_and_validate<'a>(
         &'a self,
         step: &'a ValidatedStep,
@@ -53,12 +74,61 @@ pub trait StepExecutionDriver: Send + Sync {
         execution_id: &'a ExecutionId,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>>;
+    /// Execute with a caller's publication policy when the driver can preserve raw output.
+    fn execute_with_publication<'a>(
+        &'a self,
+        _step: &'a ValidatedStep,
+        _snapshot: &'a SessionSnapshot,
+        _execution_id: &'a ExecutionId,
+        _cancel: CancellationToken,
+        _output: &'a dyn MonitoredOutput,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        Box::pin(async {
+            Err(StepFailure {
+                kind: FailureKind::PolicyBlocked,
+                message: "monitored driver cannot bind local publication".into(),
+                rerun_restart: None,
+            })
+        })
+    }
+
     fn publish(
         &self,
         step: &ValidatedStep,
         snapshot: &SessionSnapshot,
         execution: &StepExecution,
     ) -> Result<Option<StepId>, String>;
+
+    /// Publish the staged output and return its actual selected route. On replay,
+    /// return the same choice from the idempotent publication receipt. The
+    /// compatibility path preserves the legacy destination without a label.
+    fn publish_route(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution: &StepExecution,
+    ) -> Result<PublishedStepRoute, String> {
+        self.publish(step, snapshot, execution)
+            .map(|next_step_id| PublishedStepRoute {
+                next_step_id,
+                transition_label: None,
+            })
+    }
+
+    /// Publish and describe any local delivery to be saved with the step completion.
+    fn publish_step(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution: &StepExecution,
+    ) -> Result<StepPublication, String> {
+        self.publish_route(step, snapshot, execution)
+            .map(|route| StepPublication {
+                route,
+                deliver_accepted_output: false,
+                accepted_review: None,
+            })
+    }
 }
 
 /// Dependencies for sequential orchestration; concrete execution remains injected.
@@ -101,14 +171,106 @@ impl WorkflowRunner {
         session_id: SessionId,
         runtime: &SequentialRun<'_>,
     ) -> Result<SessionSnapshot, SequentialRunError> {
+        self.run_sequential_with_initial_state(
+            request,
+            validation,
+            session_id,
+            runtime,
+            Value::Object(Default::default()),
+            Value::Object(Default::default()),
+        )
+        .await
+    }
+
+    /// Execute with initial variables and host metadata persisted before dispatch.
+    /// Existing persisted values are used on resume.
+    pub async fn run_sequential_with_initial_state(
+        &self,
+        request: PreflightRequest<'_>,
+        validation: &ValidationContext<'_>,
+        session_id: SessionId,
+        runtime: &SequentialRun<'_>,
+        variables: Value,
+        metadata: Value,
+    ) -> Result<SessionSnapshot, SequentialRunError> {
+        self.run_with_initial_state_inner(
+            request,
+            validation,
+            session_id,
+            runtime,
+            (variables, metadata),
+            None,
+        )
+        .await
+    }
+
+    /// Execute with an explicit trusted review-publication capability.
+    pub async fn run_sequential_published(
+        &self,
+        request: PreflightRequest<'_>,
+        validation: &ValidationContext<'_>,
+        session_id: SessionId,
+        runtime: &SequentialRun<'_>,
+        publisher: &dyn noko_session::ReviewPublisher,
+    ) -> Result<SessionSnapshot, SequentialRunError> {
+        self.run_with_initial_state_inner(
+            request,
+            validation,
+            session_id,
+            runtime,
+            (
+                Value::Object(Default::default()),
+                Value::Object(Default::default()),
+            ),
+            Some(publisher),
+        )
+        .await
+    }
+
+    /// Execute with initial state and an explicit trusted review-publication capability.
+    pub async fn run_sequential_with_initial_state_published(
+        &self,
+        request: PreflightRequest<'_>,
+        validation: &ValidationContext<'_>,
+        session_id: SessionId,
+        runtime: &SequentialRun<'_>,
+        initial: (Value, Value),
+        publisher: &dyn noko_session::ReviewPublisher,
+    ) -> Result<SessionSnapshot, SequentialRunError> {
+        self.run_with_initial_state_inner(
+            request,
+            validation,
+            session_id,
+            runtime,
+            initial,
+            Some(publisher),
+        )
+        .await
+    }
+
+    async fn run_with_initial_state_inner(
+        &self,
+        request: PreflightRequest<'_>,
+        validation: &ValidationContext<'_>,
+        session_id: SessionId,
+        runtime: &SequentialRun<'_>,
+        initial: (Value, Value),
+        publisher: Option<&dyn noko_session::ReviewPublisher>,
+    ) -> Result<SessionSnapshot, SequentialRunError> {
+        let (variables, metadata) = initial;
+        if !variables.is_object() || !metadata.is_object() {
+            return Err(SequentialRunError::InvalidSession);
+        }
         let resume = request.resume;
         if request.rerun {
             return Err(SequentialRunError::InvalidSession);
         }
+        let workflow = serde_json::to_value(request.definition.authored()).ok();
+        let payloads = serde_json::to_value(request.payloads).ok();
         let validated = self.prepare(request, validation)?;
         let workflow_id = validated.workflow.definition.authored().id.clone();
         let now = runtime.clock.now();
-        let mut snapshot = if resume {
+        let snapshot = if resume {
             let snapshot = runtime.store.load(&session_id)?;
             if snapshot.workflow_id != workflow_id
                 || !matches!(
@@ -137,13 +299,92 @@ impl WorkflowRunner {
                 updated_at: now,
                 executions: Vec::new(),
                 messages: Vec::new(),
-                variables: Value::Object(Default::default()),
+                variables,
                 recovery_lineage: None,
-                metadata: Value::Object(Default::default()),
+                metadata,
             };
             runtime.store.save(&snapshot)?;
             snapshot
         };
+        self.run_validated_snapshot(
+            validated,
+            snapshot,
+            runtime,
+            workflow.zip(payloads),
+            publisher,
+        )
+        .await
+    }
+
+    /// Run an atomically admitted rerun destination through the validated loop.
+    pub async fn run_sequential_rerun(
+        &self,
+        request: PreflightRequest<'_>,
+        validation: &ValidationContext<'_>,
+        snapshot: SessionSnapshot,
+        runtime: &SequentialRun<'_>,
+    ) -> Result<SessionSnapshot, SequentialRunError> {
+        self.run_rerun_inner(request, validation, snapshot, runtime, None)
+            .await
+    }
+    /// Run an admitted rerun with an explicit trusted review-publication capability.
+    pub async fn run_sequential_rerun_published(
+        &self,
+        request: PreflightRequest<'_>,
+        validation: &ValidationContext<'_>,
+        snapshot: SessionSnapshot,
+        runtime: &SequentialRun<'_>,
+        publisher: &dyn noko_session::ReviewPublisher,
+    ) -> Result<SessionSnapshot, SequentialRunError> {
+        self.run_rerun_inner(request, validation, snapshot, runtime, Some(publisher))
+            .await
+    }
+    async fn run_rerun_inner(
+        &self,
+        request: PreflightRequest<'_>,
+        validation: &ValidationContext<'_>,
+        snapshot: SessionSnapshot,
+        runtime: &SequentialRun<'_>,
+        publisher: Option<&dyn noko_session::ReviewPublisher>,
+    ) -> Result<SessionSnapshot, SequentialRunError> {
+        if !request.rerun
+            || request.fresh
+            || request.resume
+            || snapshot.status != SessionStatus::Created
+            || runtime.store.load(&snapshot.session_id)? != snapshot
+        {
+            return Err(SequentialRunError::InvalidSession);
+        }
+        let workflow = serde_json::to_value(request.definition.authored()).ok();
+        let payloads = serde_json::to_value(request.payloads).ok();
+        let validated = self.prepare(request, validation)?;
+        if snapshot.workflow_id != validated.workflow.definition.authored().id
+            || !validated
+                .workflow
+                .steps
+                .iter()
+                .any(|step| Some(&step.step.id) == snapshot.current_step_id.as_ref())
+        {
+            return Err(SequentialRunError::InvalidSession);
+        }
+        self.run_validated_snapshot(
+            validated,
+            snapshot,
+            runtime,
+            workflow.zip(payloads),
+            publisher,
+        )
+        .await
+    }
+
+    pub(super) async fn run_validated_snapshot(
+        &self,
+        validated: crate::preflight::ValidatedRun,
+        mut snapshot: SessionSnapshot,
+        runtime: &SequentialRun<'_>,
+        history_context: Option<(Value, Value)>,
+        publisher: Option<&dyn noko_session::ReviewPublisher>,
+    ) -> Result<SessionSnapshot, SequentialRunError> {
         snapshot.status = SessionStatus::Running;
         snapshot.updated_at = runtime.clock.now();
         runtime.store.save(&snapshot)?;
@@ -173,6 +414,14 @@ impl WorkflowRunner {
             let running = snapshot.executions.iter().rposition(|execution| {
                 execution.step_id == step_id && execution.status == ExecutionStatus::Running
             });
+            let is_review = validated
+                .workflow
+                .definition
+                .authored()
+                .loop_metadata
+                .iter()
+                .flat_map(|metadata| &metadata.gates)
+                .any(|gate| gate.step_id == step_id.as_str());
             let pending_rerun =
                 match crate::stall::resume::select_resume_action(&snapshot.executions, &step_id) {
                     crate::stall::resume::ResumeAction::PendingReplacement {
@@ -193,6 +442,17 @@ impl WorkflowRunner {
                 {
                     return Err(SequentialRunError::AmbiguousAttempt);
                 }
+                if is_review
+                    && !publisher
+                        .ok_or_else(|| {
+                            SequentialRunError::Publication("review publisher unavailable".into())
+                        })?
+                        .check_review_stage(&snapshot, &snapshot.executions[index].execution_id)?
+                {
+                    return Err(SequentialRunError::Publication(
+                        "review stage is not publisher-owned".into(),
+                    ));
+                }
                 index
             } else {
                 if pending_rerun.is_none() && charged >= validated.budget.maximum {
@@ -205,7 +465,7 @@ impl WorkflowRunner {
                 }
                 let execution_id = ExecutionId::new(uuid::Uuid::new_v4().to_string())
                     .map_err(|_| SequentialRunError::InvalidSession)?;
-                let execution = StepExecution {
+                let mut execution = StepExecution {
                     execution_id: execution_id.clone(),
                     step_id: step.step.id.clone(),
                     node_id: step.step.node_id.clone(),
@@ -226,6 +486,18 @@ impl WorkflowRunner {
                     backend: None,
                     metadata: Value::Object(Default::default()),
                 };
+                if let (Some((workflow, payloads)), Some(input)) = (
+                    history_context.as_ref(),
+                    runtime.driver.history_input(step, &snapshot),
+                ) {
+                    super::rerun::history::attach(
+                        &mut execution.input_snapshot,
+                        workflow,
+                        payloads,
+                        &input,
+                        &snapshot.variables,
+                    );
+                }
                 snapshot.executions.push(execution);
                 runtime.store.save(&snapshot)?;
                 let result = runtime
@@ -287,14 +559,26 @@ impl WorkflowRunner {
                 snapshot.executions[index].accepted_output = Some(staged.accepted_output);
                 snapshot.executions[index]
                     .set_pending_route_publication(staged.pending_route_publication);
-                runtime.store.save(&snapshot)?;
+                if is_review {
+                    if let Some(publisher) = publisher {
+                        publisher.save_review_stage(&snapshot, &execution_id)?;
+                    } else {
+                        runtime.store.save(&snapshot)?;
+                        return Err(SequentialRunError::Publication(
+                            "review publisher unavailable".into(),
+                        ));
+                    }
+                } else {
+                    runtime.store.save(&snapshot)?;
+                }
                 index
             };
-            let next = runtime
+            let publication = runtime
                 .driver
-                .publish(step, &snapshot, &snapshot.executions[execution_index])
+                .publish_step(step, &snapshot, &snapshot.executions[execution_index])
                 .map_err(SequentialRunError::Publication)?;
-            if next.as_ref().is_some_and(|id| {
+            let route = publication.route;
+            if route.next_step_id.as_ref().is_some_and(|id| {
                 !validated
                     .workflow
                     .steps
@@ -303,15 +587,46 @@ impl WorkflowRunner {
             }) {
                 return Err(SequentialRunError::MissingStep);
             }
+            if publication.deliver_accepted_output {
+                append_local_delivery(
+                    &mut snapshot,
+                    execution_index,
+                    route.next_step_id.as_ref(),
+                    runtime.clock.now(),
+                )?;
+            }
             let execution = &mut snapshot.executions[execution_index];
             execution.status = ExecutionStatus::Completed;
             execution.completed_at = Some(runtime.clock.now());
             if let Some(metadata) = execution.metadata.as_object_mut() {
                 metadata.remove("pendingRoutePublication");
             }
-            snapshot.current_step_id = next;
+            execution.set_selected_transition_label(route.transition_label.as_ref());
+            snapshot.current_step_id = route.next_step_id;
             snapshot.updated_at = runtime.clock.now();
-            runtime.store.save(&snapshot)?;
+            if let Some(receipt) = publication.accepted_review.as_ref() {
+                if snapshot.current_step_id.is_none() {
+                    snapshot.status = SessionStatus::Completed;
+                }
+                publisher
+                    .ok_or_else(|| {
+                        SequentialRunError::Publication("review publisher unavailable".into())
+                    })?
+                    .save_published_review(
+                        &snapshot,
+                        &snapshot.executions[execution_index].execution_id,
+                        receipt,
+                    )?;
+                if snapshot.status == SessionStatus::Completed {
+                    snapshot = runtime.store.load(&snapshot.session_id)?;
+                    for observer in runtime.observers {
+                        observer.on_end(&RunEvent::SessionCompleted);
+                    }
+                    return Ok(snapshot);
+                }
+            } else {
+                runtime.store.save(&snapshot)?;
+            }
         }
         snapshot.updated_at = runtime.clock.now();
         runtime.store.save(&snapshot)?;
@@ -322,368 +637,55 @@ impl WorkflowRunner {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use noko_clock::FakeClock;
-    use noko_session::MemStore;
-    use noko_workflow::{
-        model::WorkflowDefinition,
-        validate::{NodePayloads, PluginCatalog},
+fn append_local_delivery(
+    snapshot: &mut SessionSnapshot,
+    execution_index: usize,
+    next: Option<&StepId>,
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> Result<(), SequentialRunError> {
+    let invalid = || SequentialRunError::Publication("invalid local message delivery".into());
+    let execution = &snapshot.executions[execution_index];
+    let (Some(next), Some(payload)) = (next, execution.accepted_output.as_ref()) else {
+        return Err(invalid());
     };
-    use serde_json::json;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    struct Driver {
-        dispatches: AtomicUsize,
-        fail_publish: AtomicBool,
-    }
-    impl StepExecutionDriver for Driver {
-        fn execute_and_validate<'a>(
-            &'a self,
-            _: &'a ValidatedStep,
-            _: &'a SessionSnapshot,
-            _: &'a ExecutionId,
-            _: CancellationToken,
-        ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>>
+    let communication_id = CommunicationId::new(format!("local-route-{}", execution.execution_id))
+        .map_err(|_| invalid())?;
+    if let Some(existing) = snapshot
+        .messages
+        .iter()
+        .find(|message| message.communication_id == communication_id)
+    {
+        if existing.from_step_id == execution.step_id
+            && &existing.to_step_id == next
+            && existing.source_step_execution_id == execution.execution_id
+            && existing.delivery_kind == MessageDeliveryKind::Direct
+            && &existing.payload == payload
         {
-            self.dispatches.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async {
-                Ok(StagedStepOutput {
-                    accepted_output: json!({"ok": true}),
-                    pending_route_publication: json!({"next": null}),
-                })
-            })
+            return Ok(());
         }
-        fn publish(
-            &self,
-            _: &ValidatedStep,
-            _: &SessionSnapshot,
-            _: &StepExecution,
-        ) -> Result<Option<StepId>, String> {
-            if self.fail_publish.load(Ordering::SeqCst) {
-                Err("publication interrupted".into())
-            } else {
-                Ok(None)
-            }
-        }
+        return Err(invalid());
     }
-    fn definition() -> WorkflowDefinition {
-        WorkflowDefinition::materialize(
-            serde_json::from_value(json!({"id":"demo", "nodes":[{"id":"n", "kind":"agent"}]}))
-                .unwrap(),
-        )
-        .unwrap()
-    }
-    fn request<'a>(
-        payloads: &'a NodePayloads,
-        resume: bool,
-        max_steps: Option<u64>,
-    ) -> PreflightRequest<'a> {
-        PreflightRequest {
-            definition: definition(),
-            payloads,
-            fresh: !resume,
-            resume,
-            rerun: false,
-            max_steps,
-            max_loop_iterations: 0,
-            stall_recovery: None,
-            supports_live_cross_workflow: false,
-        }
-    }
-    #[tokio::test]
-    async fn staged_output_replays_without_dispatch_or_budget_charge() {
-        let store = MemStore::new();
-        let driver = Driver {
-            dispatches: AtomicUsize::new(0),
-            fail_publish: AtomicBool::new(true),
-        };
-        let clock = Arc::new(FakeClock::new(chrono::Utc::now()));
-        let runtime = SequentialRun {
-            store: &store,
-            clock,
-            driver: &driver,
-            observers: &[],
-            cancel: CancellationToken::new(),
-        };
-        let runner = WorkflowRunner::default();
-        let payloads = NodePayloads::new();
-        let catalog = PluginCatalog::default();
-        let context = ValidationContext {
-            catalog: &catalog,
-            actions: &[],
-        };
-        let session = SessionId::new("replay").unwrap();
-        assert!(matches!(
-            runner
-                .run_sequential(
-                    request(&payloads, false, Some(1)),
-                    &context,
-                    session.clone(),
-                    &runtime
-                )
-                .await,
-            Err(SequentialRunError::Publication(_))
-        ));
-        let interrupted = store.load(&session).unwrap();
-        assert_eq!(interrupted.executions.len(), 1);
-        assert!(
-            interrupted.executions[0]
-                .pending_route_publication()
-                .is_some()
-        );
-        driver.fail_publish.store(false, Ordering::SeqCst);
-        let done = runner
-            .run_sequential(
-                request(&payloads, true, Some(1)),
-                &context,
-                session,
-                &runtime,
-            )
-            .await
-            .unwrap();
-        assert_eq!(done.status, SessionStatus::Completed);
-        assert_eq!(driver.dispatches.load(Ordering::SeqCst), 1);
-        assert_eq!(done.executions.len(), 1);
-        assert_eq!(done.executions[0].status, ExecutionStatus::Completed);
-    }
-    #[tokio::test]
-    async fn pending_handover_is_not_dispatched_as_an_ordinary_attempt() {
-        let store = MemStore::new();
-        let driver = Driver {
-            dispatches: AtomicUsize::new(0),
-            fail_publish: AtomicBool::new(true),
-        };
-        let runtime = SequentialRun {
-            store: &store,
-            clock: Arc::new(FakeClock::new(chrono::Utc::now())),
-            driver: &driver,
-            observers: &[],
-            cancel: CancellationToken::new(),
-        };
-        let runner = WorkflowRunner::default();
-        let payloads = NodePayloads::new();
-        let catalog = PluginCatalog::default();
-        let context = ValidationContext {
-            catalog: &catalog,
-            actions: &[],
-        };
-        let session = SessionId::new("handover-fence").unwrap();
-        assert!(matches!(
-            runner
-                .run_sequential(
-                    request(&payloads, false, Some(2)),
-                    &context,
-                    session.clone(),
-                    &runtime
-                )
-                .await,
-            Err(SequentialRunError::Publication(_))
-        ));
-        let mut snapshot = store.load(&session).unwrap();
-        snapshot.executions[0].status = ExecutionStatus::Failed;
-        snapshot.executions[0].failure_kind = Some(FailureKind::Stalled);
-        snapshot.executions[0].failure_reason =
-            Some("stall_recovery:handover:restart=1:nudges=2".into());
-        snapshot.executions[0].accepted_output = None;
-        store.save(&snapshot).unwrap();
-        assert!(matches!(
-            runner
-                .run_sequential(
-                    request(&payloads, true, Some(2)),
-                    &context,
-                    session.clone(),
-                    &runtime
-                )
-                .await,
-            Err(SequentialRunError::AmbiguousAttempt)
-        ));
-        assert_eq!(driver.dispatches.load(Ordering::SeqCst), 1);
-        assert_eq!(store.load(&session).unwrap().executions.len(), 1);
-    }
-    #[tokio::test]
-    async fn budget_zero_settles_without_dispatch() {
-        let store = MemStore::new();
-        let driver = Driver {
-            dispatches: AtomicUsize::new(0),
-            fail_publish: AtomicBool::new(false),
-        };
-        let runtime = SequentialRun {
-            store: &store,
-            clock: Arc::new(FakeClock::new(chrono::Utc::now())),
-            driver: &driver,
-            observers: &[],
-            cancel: CancellationToken::new(),
-        };
-        let payloads = NodePayloads::new();
-        let catalog = PluginCatalog::default();
-        let context = ValidationContext {
-            catalog: &catalog,
-            actions: &[],
-        };
-        let result = WorkflowRunner::default()
-            .run_sequential(
-                request(&payloads, false, Some(0)),
-                &context,
-                SessionId::new("budget").unwrap(),
-                &runtime,
-            )
-            .await
-            .unwrap();
-        assert_eq!(result.status, SessionStatus::Failed);
-        assert_eq!(result.failure_kind, Some(FailureKind::MaxStepsExceeded));
-        assert_eq!(driver.dispatches.load(Ordering::SeqCst), 0);
-    }
-    struct FailureDriver(FailureKind);
-
-    struct EndCounter(AtomicUsize);
-    impl RunEndObserver for EndCounter {
-        fn on_end(&self, event: &RunEvent) {
-            if *event == RunEvent::SessionCompleted {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-    }
-
-    struct RerunDriver(AtomicUsize);
-    impl StepExecutionDriver for RerunDriver {
-        fn execute_and_validate<'a>(
-            &'a self,
-            _: &'a ValidatedStep,
-            _: &'a SessionSnapshot,
-            _: &'a ExecutionId,
-            _: CancellationToken,
-        ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>>
-        {
-            let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
-            Box::pin(async move {
-                if first {
-                    Err(StepFailure {
-                        kind: FailureKind::Stalled,
-                        message: "attempt stalled".into(),
-                        rerun_restart: Some(1),
-                    })
-                } else {
-                    Ok(StagedStepOutput {
-                        accepted_output: json!({"ok": true}),
-                        pending_route_publication: json!({}),
-                    })
-                }
-            })
-        }
-        fn publish(
-            &self,
-            _: &ValidatedStep,
-            _: &SessionSnapshot,
-            _: &StepExecution,
-        ) -> Result<Option<StepId>, String> {
-            Ok(None)
-        }
-    }
-
-    #[tokio::test]
-    async fn verified_rerun_settles_and_links_replacement_without_step_charge() {
-        let store = MemStore::new();
-        let driver = RerunDriver(AtomicUsize::new(0));
-        let runtime = SequentialRun {
-            store: &store,
-            clock: Arc::new(FakeClock::new(chrono::Utc::now())),
-            driver: &driver,
-            observers: &[],
-            cancel: CancellationToken::new(),
-        };
-        let payloads = NodePayloads::new();
-        let catalog = PluginCatalog::default();
-        let context = ValidationContext {
-            catalog: &catalog,
-            actions: &[],
-        };
-        let snapshot = WorkflowRunner::default()
-            .run_sequential(
-                request(&payloads, false, Some(1)),
-                &context,
-                SessionId::new("rerun").unwrap(),
-                &runtime,
-            )
-            .await
-            .unwrap();
-        assert_eq!(snapshot.status, SessionStatus::Completed);
-        assert_eq!(snapshot.executions.len(), 2);
-        assert!(matches!(
-            crate::stall::resume::settlement(&snapshot.executions[0]),
-            Some(crate::stall::resume::Settlement::Rerun { restart_index: 1 })
-        ));
-        assert_eq!(
-            snapshot.executions[1].input_snapshot["stallRecovery"]["previousExecutionId"],
-            snapshot.executions[0].execution_id.as_str()
-        );
-        assert_eq!(driver.0.load(Ordering::SeqCst), 2);
-    }
-    impl StepExecutionDriver for FailureDriver {
-        fn execute_and_validate<'a>(
-            &'a self,
-            _: &'a ValidatedStep,
-            _: &'a SessionSnapshot,
-            _: &'a ExecutionId,
-            _: CancellationToken,
-        ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>>
-        {
-            Box::pin(async {
-                Err(StepFailure {
-                    kind: self.0.clone(),
-                    message: "stopped".into(),
-                    rerun_restart: None,
-                })
-            })
-        }
-        fn publish(
-            &self,
-            _: &ValidatedStep,
-            _: &SessionSnapshot,
-            _: &StepExecution,
-        ) -> Result<Option<StepId>, String> {
-            panic!("failed output must not be published")
-        }
-    }
-    #[tokio::test]
-    async fn timeout_and_stall_failure_kinds_are_durable() {
-        for kind in [FailureKind::NodeTimeout, FailureKind::Stalled] {
-            let store = MemStore::new();
-            let driver = FailureDriver(kind.clone());
-            let observer = Arc::new(EndCounter(AtomicUsize::new(0)));
-            let observers: Vec<Arc<dyn RunEndObserver>> = vec![observer.clone()];
-            let runtime = SequentialRun {
-                store: &store,
-                clock: Arc::new(FakeClock::new(chrono::Utc::now())),
-                driver: &driver,
-                observers: &observers,
-                cancel: CancellationToken::new(),
-            };
-            let payloads = NodePayloads::new();
-            let catalog = PluginCatalog::default();
-            let context = ValidationContext {
-                catalog: &catalog,
-                actions: &[],
-            };
-            let session = SessionId::new("typed-failure").unwrap();
-            assert!(matches!(
-                WorkflowRunner::default()
-                    .run_sequential(
-                        request(&payloads, false, Some(1)),
-                        &context,
-                        session.clone(),
-                        &runtime
-                    )
-                    .await,
-                Err(SequentialRunError::Step(_))
-            ));
-            let snapshot = store.load(&session).unwrap();
-            assert_eq!(snapshot.status, SessionStatus::Failed);
-            assert_eq!(snapshot.failure_kind, Some(kind.clone()));
-            assert_eq!(snapshot.executions[0].status, ExecutionStatus::Failed);
-            assert_eq!(snapshot.executions[0].failure_kind, Some(kind));
-            assert_eq!(observer.0.load(Ordering::SeqCst), 1);
-        }
-    }
+    let created_order = snapshot
+        .messages
+        .iter()
+        .map(|message| message.created_order)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(invalid)?;
+    snapshot.messages.push(WorkflowMessage {
+        communication_id,
+        from_step_id: execution.step_id.clone(),
+        to_step_id: next.clone(),
+        source_step_execution_id: execution.execution_id.clone(),
+        lifecycle_status: MessageLifecycleStatus::Delivered,
+        delivery_kind: MessageDeliveryKind::Direct,
+        payload: payload.clone(),
+        created_order,
+        created_at,
+    });
+    Ok(())
 }
+
+#[cfg(test)]
+mod tests;

@@ -47,6 +47,44 @@ pub async fn execute(
     cancel: &CancellationToken,
     max_body: u64,
 ) -> Result<Response, ExecuteError> {
+    let retry = crate::retry::allows_retry(
+        request.method(),
+        request.headers().contains_key("idempotency-key"),
+    );
+    let attempts = if retry { crate::retry::MAX_ATTEMPTS } else { 1 };
+    let redirect = redirect_policy(request.method());
+    dispatch(request, cancel, max_body, attempts, redirect).await
+}
+
+/// Execute a bodyless GET exactly once, refusing redirects.
+///
+/// Use this for bounded readiness checks that must not dispatch again after a
+/// provider error. The caller supplies the trusted endpoint and cancellation.
+pub async fn execute_read_once(
+    request: Request<Bytes>,
+    cancel: &CancellationToken,
+    max_body: u64,
+) -> Result<Response, ExecuteError> {
+    if request.method() != Method::GET || !request.body().is_empty() {
+        return Err(ExecuteError::InvalidRequest);
+    }
+    dispatch(
+        request,
+        cancel,
+        max_body,
+        1,
+        RedirectPolicy::RefuseRedirects,
+    )
+    .await
+}
+
+async fn dispatch(
+    request: Request<Bytes>,
+    cancel: &CancellationToken,
+    max_body: u64,
+    attempts: usize,
+    redirect: RedirectPolicy,
+) -> Result<Response, ExecuteError> {
     // Check the raw authority before URL normalization can remove empty userinfo.
     let uri = request.uri().to_string();
     if uri
@@ -57,11 +95,8 @@ pub async fn execute(
         return Err(ExecuteError::InvalidRequest);
     }
     let (parts, body) = request.into_parts();
-    let retry =
-        crate::retry::allows_retry(&parts.method, parts.headers.contains_key("idempotency-key"));
-    let attempts = if retry { crate::retry::MAX_ATTEMPTS } else { 1 };
     let client = HttpxClient::new(ClientOptions {
-        redirect: redirect_policy(&parts.method),
+        redirect,
         ..ClientOptions::default()
     });
     for attempt in 0..attempts {

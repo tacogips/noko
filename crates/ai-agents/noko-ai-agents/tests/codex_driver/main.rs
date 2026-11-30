@@ -5,6 +5,8 @@ mod home;
 mod homeauth;
 #[cfg(unix)]
 mod homeauth_extra;
+#[cfg(unix)]
+mod live_follow_up;
 mod rate_limits;
 #[cfg(unix)]
 mod session;

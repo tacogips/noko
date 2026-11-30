@@ -9,6 +9,46 @@ use serde_json::json;
 use std::sync::Arc;
 
 #[tokio::test]
+async fn projected_claim_skips_rejected_jobs_and_old_claim_remains_unfiltered() {
+    let dir = tempfile::tempdir().unwrap();
+    let controller = FileJobController::open(
+        dir.path().canonicalize().unwrap().join("jobs"),
+        Arc::new(SystemClock),
+        LockRegistry::new(),
+    );
+    let incarnation = controller.register("worker", 2).await.unwrap();
+    controller
+        .enqueue("a-rejected", JobRequest::Raw(json!({})))
+        .await
+        .unwrap();
+    controller
+        .enqueue("b-accepted", JobRequest::Raw(json!({})))
+        .await
+        .unwrap();
+    let (claimed, projected_token) = controller
+        .claim_projected("worker", &incarnation, Duration::seconds(60), |job| {
+            (job.id == "b-accepted").then(|| job.lease.as_ref().unwrap().token.clone())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, "b-accepted");
+    assert_eq!(claimed.lease.unwrap().token, projected_token);
+    let jobs = controller.list_jobs().await.unwrap();
+    assert_eq!(jobs[0].status, JobStatus::Queued);
+    assert!(jobs[0].lease.is_none());
+    assert_eq!(
+        controller
+            .claim("worker", &incarnation, Duration::seconds(60))
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        "a-rejected"
+    );
+}
+
+#[tokio::test]
 async fn durable_claim_complete_replay_and_cancel_acknowledgement() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("jobs.json");

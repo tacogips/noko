@@ -64,16 +64,40 @@ pub struct ConditionalEdit {
 }
 
 impl ConditionalEdit {
+    /// Operation recorded by a durable store for this edit.
+    pub fn operation(&self) -> &'static str {
+        match &self.history {
+            HistoryEdit::Append => "edit",
+            HistoryEdit::Restore(_) => "restore",
+            HistoryEdit::Navigate(movement) if movement.to_index < movement.from_index => "undo",
+            HistoryEdit::Navigate(_) => "redo",
+        }
+    }
     /// Verify any referenced history rows against the store's current snapshot
     /// in the transaction that compares and writes the head. None appends a revision.
     pub fn checked_cursor(&self, current: &DefinitionSnapshot) -> Result<Option<usize>, EditError> {
+        self.checked_cursor_with(current, |_| Ok(None))
+    }
+
+    /// Like `checked_cursor`, additionally resolving owned off-branch revisions
+    /// in the same transaction that will commit the edit.
+    pub fn checked_cursor_with(
+        &self,
+        current: &DefinitionSnapshot,
+        lookup: impl FnOnce(&str) -> Result<Option<Revision>, EditError>,
+    ) -> Result<Option<usize>, EditError> {
         let movement = match &self.history {
             HistoryEdit::Append => return Ok(None),
             HistoryEdit::Restore(source_id) => {
                 let source = current
                     .history
                     .iter()
-                    .find(|revision| &revision.id == source_id);
+                    .find(|revision| &revision.id == source_id)
+                    .cloned();
+                let source = match source {
+                    Some(source) => Some(source),
+                    None => lookup(source_id)?,
+                };
                 if source.is_some_and(|revision| revision.document == self.document) {
                     return Ok(None);
                 }
@@ -108,6 +132,14 @@ pub enum EditError {
 /// snapshot, and commit the document, new version and history or cursor change.
 pub trait DefinitionStore {
     fn load(&self) -> Result<DefinitionSnapshot, EditError>;
+    /// Resolve a revision owned by this definition, including abandoned branches.
+    fn find_revision(&self, id: &str) -> Result<Option<Revision>, EditError> {
+        Ok(self
+            .load()?
+            .history
+            .into_iter()
+            .find(|revision| revision.id == id))
+    }
     fn compare_and_write(
         &self,
         expected_version_id: &str,
@@ -272,17 +304,10 @@ impl<S: DefinitionStore> DefinitionService<S> {
         reason: &str,
         revision_id: &str,
     ) -> Result<DefinitionSnapshot, EditError> {
-        self.edit(expected, reason, |snapshot| {
-            snapshot
-                .history
-                .iter()
-                .find(|revision| revision.id == revision_id)
-                .map(|revision| {
-                    (
-                        revision.document.clone(),
-                        HistoryEdit::Restore(revision.id.clone()),
-                    )
-                })
+        self.edit(expected, reason, |_| {
+            self.store
+                .find_revision(revision_id)?
+                .map(|revision| (revision.document, HistoryEdit::Restore(revision.id)))
                 .ok_or(EditError::NotFound)
         })
     }

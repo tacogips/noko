@@ -4,7 +4,7 @@ use crate::{
 };
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use std::{
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     os::fd::OwnedFd,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -106,6 +106,75 @@ impl Root {
     }
     /// Read a bounded regular file without following a link or blocking on a FIFO.
     pub fn read_file(&self, rel: &str, max_bytes: u64) -> Result<Vec<u8>, FsafeError> {
+        let (file, _) = self.open_bounded_regular_file(rel, max_bytes)?;
+        let mut bytes = Vec::new();
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|source| FsafeError::Io {
+                op: "read",
+                path: rel.into(),
+                source,
+            })?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(FsafeError::TooLarge);
+        }
+        Ok(bytes)
+    }
+
+    /// Read at most `max_bytes` from the end of a no-follow regular file.
+    /// The boolean indicates that the first returned line is incomplete.
+    pub fn read_file_tail(&self, rel: &str, max_bytes: u64) -> Result<(Vec<u8>, bool), FsafeError> {
+        let (mut file, size) = self.open_bounded_regular_file(rel, u64::MAX)?;
+        let start = size.saturating_sub(max_bytes);
+        let seek_to = start.saturating_sub(1);
+        file.seek(SeekFrom::Start(seek_to))
+            .map_err(|source| FsafeError::Io {
+                op: "seek",
+                path: rel.into(),
+                source,
+            })?;
+        let mut bytes = Vec::new();
+        file.take(size - seek_to)
+            .read_to_end(&mut bytes)
+            .map_err(|source| FsafeError::Io {
+                op: "read",
+                path: rel.into(),
+                source,
+            })?;
+        let partial = if start > 0 && !bytes.is_empty() {
+            bytes.remove(0) != b'\n'
+        } else {
+            false
+        };
+        Ok((bytes, partial))
+    }
+
+    /// Return the size of a bounded regular file from its opened, no-follow descriptor.
+    pub fn regular_file_len(&self, rel: &str, max_bytes: u64) -> Result<u64, FsafeError> {
+        self.open_bounded_regular_file(rel, max_bytes)
+            .map(|(_, size)| size)
+    }
+
+    /// Open a pinned, no-follow regular file with reads limited to its opened size.
+    ///
+    /// The identity and size are taken from the opened descriptor. Subsequent
+    /// path replacement does not change the reader, and file growth cannot
+    /// increase the number of bytes it yields.
+    pub fn open_bounded_reader(
+        &self,
+        rel: &str,
+        max_bytes: u64,
+    ) -> Result<(Box<dyn Read + Send>, Identity, u64), FsafeError> {
+        let (file, size) = self.open_bounded_regular_file(rel, max_bytes)?;
+        let identity = sys_unix::info(&file)?.identity;
+        Ok((Box::new(file.take(size)), identity, size))
+    }
+
+    fn open_bounded_regular_file(
+        &self,
+        rel: &str,
+        max_bytes: u64,
+    ) -> Result<(std::fs::File, u64), FsafeError> {
         let (parent, leaf) = split_leaf(rel)?;
         let parent = self.open_dir(&parent)?;
         self.hook(FaultPoint::BeforeLeafOpen, rel)?;
@@ -128,19 +197,7 @@ impl Root {
         if info.size > max_bytes {
             return Err(FsafeError::TooLarge);
         }
-        let mut bytes = Vec::new();
-        std::fs::File::from(fd)
-            .take(max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|source| FsafeError::Io {
-                op: "read",
-                path: rel.into(),
-                source,
-            })?;
-        if bytes.len() as u64 > max_bytes {
-            return Err(FsafeError::TooLarge);
-        }
-        Ok(bytes)
+        Ok((fd.into(), info.size))
     }
     /// Read a bounded file after checking ownership, permissions, and link count on its descriptor.
     pub fn read_file_checked(
@@ -148,6 +205,25 @@ impl Root {
         rel: &str,
         max_bytes: u64,
         check: &OwnerCheck,
+    ) -> Result<Vec<u8>, FsafeError> {
+        self.read_pinned_file(rel, max_bytes, Some(check), None)
+    }
+    /// Read a bounded, single-link regular file only if its open descriptor
+    /// matches an independently admitted identity.
+    pub fn read_file_at_identity(
+        &self,
+        rel: &str,
+        max_bytes: u64,
+        expected: Identity,
+    ) -> Result<Vec<u8>, FsafeError> {
+        self.read_pinned_file(rel, max_bytes, None, Some(expected))
+    }
+    fn read_pinned_file(
+        &self,
+        rel: &str,
+        max_bytes: u64,
+        check: Option<&OwnerCheck>,
+        expected: Option<Identity>,
     ) -> Result<Vec<u8>, FsafeError> {
         let (parent, leaf) = split_leaf(rel)?;
         let parent = self.open_dir(&parent)?;
@@ -162,7 +238,21 @@ impl Root {
         })
         .map_err(|e| sys_unix::error("open file", rel, e))?;
         let info = sys_unix::info(&fd)?;
-        crate::check_owner_policy(&info, check, rustix::process::geteuid().as_raw())?;
+        if let Some(check) = check {
+            crate::check_owner_policy(&info, check, rustix::process::geteuid().as_raw())?;
+        }
+        if let Some(expected) = expected {
+            if info.identity != expected {
+                return Err(FsafeError::IdentityChanged);
+            }
+            match info.kind {
+                FileKind::Regular if info.nlink == 1 => {}
+                FileKind::Regular => return Err(FsafeError::HardLinked),
+                FileKind::Directory => return Err(FsafeError::NotRegular),
+                FileKind::Symlink => return Err(FsafeError::Symlink),
+                FileKind::Special => return Err(FsafeError::SpecialFile),
+            }
+        }
         if info.size > max_bytes {
             return Err(FsafeError::TooLarge);
         }
@@ -190,6 +280,25 @@ impl Root {
     }
     /// Atomically replace a regular destination using a same-directory temporary file.
     pub fn write_atomic(&self, rel: &str, data: &[u8], mode: u32) -> Result<(), FsafeError> {
+        self.write_atomic_impl(rel, data, mode, false)
+    }
+    /// Write atomically only if the newly created file has no extended ACL.
+    /// The ACL is checked on the descriptor before the first write.
+    pub fn write_atomic_without_acl(
+        &self,
+        rel: &str,
+        data: &[u8],
+        mode: u32,
+    ) -> Result<(), FsafeError> {
+        self.write_atomic_impl(rel, data, mode, true)
+    }
+    fn write_atomic_impl(
+        &self,
+        rel: &str,
+        data: &[u8],
+        mode: u32,
+        require_no_acl: bool,
+    ) -> Result<(), FsafeError> {
         let (parent, leaf) = split_leaf(rel)?;
         let parent = self.open_dir(&parent)?;
         self.hook(FaultPoint::BeforeLeafOpen, rel)?;
@@ -215,6 +324,9 @@ impl Root {
         .map_err(|e| sys_unix::error("create temp", rel, e))?;
         let mut file = std::fs::File::from(fd);
         let result = (|| {
+            if require_no_acl && sys_unix::has_extended_acl(&file)? {
+                return Err(FsafeError::PermissiveMode);
+            }
             file.write_all(data).map_err(|source| FsafeError::Io {
                 op: "write",
                 path: rel.into(),
@@ -250,6 +362,59 @@ impl Root {
 mod tests {
     use super::Root;
     use rustix::io::{FdFlags, fcntl_getfd};
+
+    #[test]
+    fn bounded_reader_pins_identity_and_original_length() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file");
+        std::fs::write(&path, b"abc").unwrap();
+        std::fs::hard_link(&path, temp.path().join("alias")).unwrap();
+        symlink("file", temp.path().join("link")).unwrap();
+        let root = Root::open(temp.path(), false, None).unwrap();
+        let (mut reader, identity, size) = root.open_bounded_reader("file", 3).unwrap();
+        let (_, alias_identity, _) = root.open_bounded_reader("alias", 3).unwrap();
+        assert_eq!(identity, alias_identity);
+        assert_eq!(size, 3);
+        assert!(root.open_bounded_reader("file", 2).is_err());
+        assert!(root.open_bounded_reader("link", 3).is_err());
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"def")
+            .unwrap();
+        std::fs::rename(&path, temp.path().join("old")).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"abc");
+    }
+
+    #[test]
+    fn tail_is_bounded_and_identifies_only_partial_leading_lines() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("log"), b"abc\ndef\nghi\n").unwrap();
+        symlink("log", temp.path().join("link")).unwrap();
+        let root = Root::open(temp.path(), false, None).unwrap();
+        assert_eq!(
+            root.read_file_tail("log", 8).unwrap(),
+            (b"def\nghi\n".to_vec(), false)
+        );
+        assert_eq!(
+            root.read_file_tail("log", 7).unwrap(),
+            (b"ef\nghi\n".to_vec(), true)
+        );
+        assert_eq!(
+            root.read_file_tail("log", 100).unwrap(),
+            (b"abc\ndef\nghi\n".to_vec(), false)
+        );
+        assert!(root.read_file_tail("link", 8).is_err());
+    }
 
     #[test]
     fn checked_read_enforces_file_policy_and_size() {
@@ -289,6 +454,29 @@ mod tests {
         assert!(matches!(
             root.read_file_checked("link", 6, &check),
             Err(FsafeError::Symlink)
+        ));
+    }
+
+    #[test]
+    fn an_identity_bound_read_refuses_a_replacement_before_reading() {
+        use crate::FsafeError;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = Root::open(temp.path(), false, None).unwrap();
+        root.write_atomic("credential", b"fixture", 0o400).unwrap();
+        let identity = root.stat_at("credential").unwrap().info.identity;
+        assert_eq!(
+            root.read_file_at_identity("credential", 7, identity)
+                .unwrap(),
+            b"fixture"
+        );
+        root.rename_at("credential", "original").unwrap();
+        root.write_atomic("credential", b"replacement", 0o400)
+            .unwrap();
+        // Identity rejection takes precedence over inspecting the replacement's bytes or size.
+        assert!(matches!(
+            root.read_file_at_identity("credential", 0, identity),
+            Err(FsafeError::IdentityChanged)
         ));
     }
 

@@ -35,8 +35,51 @@ pub trait ClientHandle: Send + Sync {
     ) -> BoxFuture<'_, PermissionDecision>;
 }
 
+/// Identifies one active backend thread and turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTurnIdentity {
+    thread_id: String,
+    turn_id: String,
+}
+
+impl LiveTurnIdentity {
+    /// Rejects identities that cannot identify both parts of a live turn.
+    pub fn new(thread_id: String, turn_id: String) -> Option<Self> {
+        if [&thread_id, &turn_id]
+            .iter()
+            .any(|id| id.trim().is_empty() || id.chars().any(char::is_control))
+        {
+            return None;
+        }
+        Some(Self { thread_id, turn_id })
+    }
+
+    pub fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    pub fn turn_id(&self) -> &str {
+        &self.turn_id
+    }
+}
+
+/// Concurrent access to a provider's currently active turn.
+pub trait LiveFollowUp: Send + Sync {
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<Option<LiveTurnIdentity>>;
+    fn send<'a>(
+        &'a self,
+        identity: &'a LiveTurnIdentity,
+        message: &'a str,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), AgentError>>;
+}
+
 /// An open agent session.
 pub trait Session: Send {
+    /// Providers without same-turn delivery leave this unsupported.
+    fn live_follow_up(&self) -> Option<Arc<dyn LiveFollowUp>> {
+        None
+    }
     fn prompt<'a>(
         &'a mut self,
         cancel: CancellationToken,
@@ -342,5 +385,37 @@ impl Executor for ScriptedExecutor {
             session.client = Some(client);
             Ok(Box::new(session) as Box<dyn Session>)
         })
+    }
+}
+
+#[cfg(test)]
+mod live_follow_up_tests {
+    use super::*;
+
+    #[test]
+    fn identity_requires_both_exact_components() {
+        assert!(LiveTurnIdentity::new(String::new(), "turn".into()).is_none());
+        assert!(LiveTurnIdentity::new("thread".into(), String::new()).is_none());
+        let identity = LiveTurnIdentity::new("thread".into(), "turn".into()).unwrap();
+        assert_eq!(identity.thread_id(), "thread");
+        assert_eq!(identity.turn_id(), "turn");
+        assert_ne!(
+            identity,
+            LiveTurnIdentity::new("thread".into(), "other".into()).unwrap()
+        );
+    }
+
+    #[test]
+    fn scripted_session_does_not_offer_live_follow_up() {
+        let session = ScriptedSession::new(
+            vec![],
+            TurnResult {
+                result_text: String::new(),
+                vendor_session_id: None,
+                usage: None,
+                stop_reason: "end_turn".into(),
+            },
+        );
+        assert!(session.live_follow_up().is_none());
     }
 }

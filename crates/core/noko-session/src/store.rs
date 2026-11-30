@@ -1,7 +1,7 @@
 //! Storage interfaces independent of any persistence backend.
 use crate::model::{
-    InvocationKey, NestedInvocation, NestedInvocationPhase, NestedReservation, SessionId,
-    SessionSnapshot, WorkflowMessage,
+    AcceptedReviewReceipt, ExecutionId, InvocationKey, NestedInvocation, NestedInvocationPhase,
+    NestedReservation, SessionId, SessionSnapshot, WorkflowMessage,
 };
 use std::{collections::BTreeMap, path::PathBuf, sync::RwLock};
 
@@ -55,6 +55,73 @@ pub enum StoreError {
 pub trait SessionStore: Send + Sync {
     fn load(&self, id: &SessionId) -> Result<SessionSnapshot, StoreError>;
     fn save(&self, snapshot: &SessionSnapshot) -> Result<(), StoreError>;
+    /// Read acceptance from publisher-owned durable state, never execution metadata.
+    fn review_receipt(
+        &self,
+        _session: &SessionId,
+        _execution: &ExecutionId,
+    ) -> Result<Option<AcceptedReviewReceipt>, StoreError> {
+        Ok(None)
+    }
+}
+/// A distinct trusted capability to publish a checked review atomically.
+pub trait ReviewPublisher: Send + Sync {
+    /// Atomically save a validated stage and its publisher-owned identity witness.
+    fn save_review_stage(
+        &self,
+        _snapshot: &SessionSnapshot,
+        _execution: &ExecutionId,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Backend("review staging unsupported".into()))
+    }
+    /// Verify the exact staged execution was saved by the trusted publisher.
+    fn check_review_stage(
+        &self,
+        _snapshot: &SessionSnapshot,
+        _execution: &ExecutionId,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+    /// Atomically publish a checked review receipt with its completed snapshot.
+    fn save_published_review(
+        &self,
+        snapshot: &SessionSnapshot,
+        execution: &ExecutionId,
+        receipt: &AcceptedReviewReceipt,
+    ) -> Result<(), StoreError>;
+}
+/// An exact publisher-owned receipt read while preparing a rerun.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewReceiptBinding {
+    pub session_id: SessionId,
+    pub execution_id: ExecutionId,
+    pub receipt: Option<AcceptedReviewReceipt>,
+}
+/// A caller-validated rerun and the exact source state used to prepare it.
+///
+/// The caller must validate history selection and all four SHA-256 history
+/// commitments before constructing this request. The store atomically revalidates
+/// the owner-bound source and complete transitive provenance read set before saving.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RerunCommit {
+    pub expected_source: SessionSnapshot,
+    /// Exact snapshots of every transitive provenance ancestor, without extras.
+    pub expected_ancestors: Vec<SessionSnapshot>,
+    /// Source execution IDs whose provenance closure must be fenced.
+    pub selected_execution_ids: Vec<ExecutionId>,
+    /// Source executions read for review replay, independent of the preserved prefix.
+    pub review_execution_ids: Vec<ExecutionId>,
+    /// Original publisher-owned review receipts read during replay.
+    pub expected_review_receipts: Vec<ReviewReceiptBinding>,
+    /// Whether history preservation was requested, even for an empty prefix.
+    pub preserve_history: bool,
+    pub destination: SessionSnapshot,
+    pub owner: String,
+    pub workflow_name: String,
+}
+/// Atomically revalidate the source and create an owner-bound rerun snapshot.
+pub trait RerunStore: Send + Sync {
+    fn commit_rerun(&self, commit: &RerunCommit) -> Result<(), StoreError>;
 }
 /// Operations within a caller-owned transaction.
 pub trait RuntimeTx {
@@ -139,6 +206,8 @@ pub trait SnapshotLoader {
 #[derive(Debug, Default)]
 struct MemState {
     snapshots: BTreeMap<SessionId, SessionSnapshot>,
+    review_receipts: BTreeMap<(SessionId, ExecutionId), AcceptedReviewReceipt>,
+    review_stages: BTreeMap<(SessionId, ExecutionId), crate::model::StepExecution>,
     invocations: BTreeMap<InvocationKey, NestedInvocation>,
     payloads: BTreeMap<(InvocationKey, String), (SessionId, String, Vec<u8>)>,
 }
@@ -207,6 +276,108 @@ impl SessionStore for MemStore {
         self.state
             .write()
             .map_err(lock_error)?
+            .snapshots
+            .insert(snapshot.session_id.clone(), snapshot.clone());
+        Ok(())
+    }
+    fn review_receipt(
+        &self,
+        session: &SessionId,
+        execution: &ExecutionId,
+    ) -> Result<Option<AcceptedReviewReceipt>, StoreError> {
+        Ok(self
+            .state
+            .read()
+            .map_err(lock_error)?
+            .review_receipts
+            .get(&(session.clone(), execution.clone()))
+            .cloned())
+    }
+}
+impl ReviewPublisher for MemStore {
+    fn save_review_stage(
+        &self,
+        snapshot: &SessionSnapshot,
+        execution: &ExecutionId,
+    ) -> Result<(), StoreError> {
+        let stage = snapshot
+            .executions
+            .iter()
+            .filter(|e| {
+                &e.execution_id == execution
+                    && e.status == crate::model::ExecutionStatus::Running
+                    && e.accepted_output.is_some()
+                    && e.pending_route_publication().is_some()
+            })
+            .collect::<Vec<_>>();
+        if stage.len() != 1 {
+            return Err(StoreError::InvocationConflict);
+        }
+        let mut state = self.state.write().map_err(lock_error)?;
+        let key = (snapshot.session_id.clone(), execution.clone());
+        if state
+            .review_stages
+            .get(&key)
+            .is_some_and(|old| old != stage[0])
+        {
+            return Err(StoreError::InvocationConflict);
+        }
+        state.review_stages.insert(key, stage[0].clone());
+        state
+            .snapshots
+            .insert(snapshot.session_id.clone(), snapshot.clone());
+        Ok(())
+    }
+    fn check_review_stage(
+        &self,
+        snapshot: &SessionSnapshot,
+        execution: &ExecutionId,
+    ) -> Result<bool, StoreError> {
+        let state = self.state.read().map_err(lock_error)?;
+        let Some(stored) = state
+            .review_stages
+            .get(&(snapshot.session_id.clone(), execution.clone()))
+        else {
+            return Ok(false);
+        };
+        let mut matches = snapshot
+            .executions
+            .iter()
+            .filter(|item| &item.execution_id == execution);
+        Ok(matches.next() == Some(stored) && matches.next().is_none())
+    }
+    fn save_published_review(
+        &self,
+        snapshot: &SessionSnapshot,
+        execution: &ExecutionId,
+        receipt: &AcceptedReviewReceipt,
+    ) -> Result<(), StoreError> {
+        if snapshot.status == crate::model::SessionStatus::Cancelled
+            || snapshot
+                .executions
+                .iter()
+                .filter(|item| {
+                    &item.execution_id == execution
+                        && item.status == crate::model::ExecutionStatus::Completed
+                })
+                .count()
+                != 1
+        {
+            return Err(StoreError::InvalidHistory(
+                "invalid published review execution".into(),
+            ));
+        }
+        let mut state = self.state.write().map_err(lock_error)?;
+        let key = (snapshot.session_id.clone(), execution.clone());
+        if state
+            .review_receipts
+            .get(&key)
+            .is_some_and(|old| old != receipt)
+        {
+            return Err(StoreError::InvocationConflict);
+        }
+        state.review_receipts.insert(key, receipt.clone());
+        state
             .snapshots
             .insert(snapshot.session_id.clone(), snapshot.clone());
         Ok(())

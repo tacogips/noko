@@ -39,10 +39,14 @@ where
 {
     let mut attempt = 0u32;
     let mut count = 0usize;
+    let mut keep_streaming = || {
+        on_ready();
+        false
+    };
     loop {
         let result = tokio::select! {
             _ = cancellation.cancelled() => return Ok(()),
-            result = session(config, fetch_uuid, options, tls.clone(), &mut on_record, &mut on_ready, &mut count) => result,
+            result = session(config, fetch_uuid, options, tls.clone(), &mut on_record, &mut keep_streaming, &mut count) => result,
         };
         match result {
             Err(e) if e.is_terminal() || matches!(e, WebhookyError::InvalidConfig(_)) => {
@@ -64,6 +68,44 @@ where
     }
 }
 
+/// Open one header-authenticated session and stop when the relay sends its ready marker.
+///
+/// Discards any records, does not reconnect, and bounds the entire startup by the
+/// configured timeout.
+pub async fn wait_until_ready(config: &Config, fetch_uuid: &str) -> Result<(), WebhookyError> {
+    let options = StreamOptions {
+        reconnect: false,
+        query_credentials: false,
+        ..StreamOptions::default()
+    };
+    let mut ready = false;
+    let mut discarded_records = 0;
+    tokio::time::timeout(
+        config.timeout,
+        session(
+            config,
+            fetch_uuid,
+            &options,
+            None,
+            &mut |_| {},
+            &mut || {
+                ready = true;
+                true
+            },
+            &mut discarded_records,
+        ),
+    )
+    .await
+    .map_err(|_| WebhookyError::Transport("websocket readiness timed out".into()))??;
+    if ready {
+        Ok(())
+    } else {
+        Err(WebhookyError::Transport(
+            "websocket closed before readiness".into(),
+        ))
+    }
+}
+
 async fn session<F, R>(
     config: &Config,
     fetch_uuid: &str,
@@ -75,7 +117,7 @@ async fn session<F, R>(
 ) -> Result<(), WebhookyError>
 where
     F: FnMut(Record),
-    R: FnMut(),
+    R: FnMut() -> bool,
 {
     if fetch_uuid.is_empty()
         || !fetch_uuid
@@ -271,7 +313,9 @@ where
         if matches!(opcode, 0..=2) && !fragmented {
             if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&fragments) {
                 if value.get("type").and_then(|v| v.as_str()) == Some("ready") {
-                    on_ready();
+                    if on_ready() {
+                        return Ok(());
+                    }
                 } else if let Ok(record) = serde_json::from_slice::<Record>(&fragments) {
                     on_record(record);
                     *count += 1;

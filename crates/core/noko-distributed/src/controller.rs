@@ -425,6 +425,21 @@ impl FileJobController {
         incarnation: &str,
         lease_duration: Duration,
     ) -> Result<Option<Job>, ControllerError> {
+        Ok(self
+            .claim_projected(worker_id, incarnation, lease_duration, |_| Some(()))
+            .await?
+            .map(|(job, ())| job))
+    }
+
+    /// Select and project a deliverable job while holding the controller transaction.
+    /// Returning None skips a job without leasing it.
+    pub async fn claim_projected<T>(
+        &self,
+        worker_id: &str,
+        incarnation: &str,
+        lease_duration: Duration,
+        mut project: impl FnMut(&Job) -> Option<T>,
+    ) -> Result<Option<(Job, T)>, ControllerError> {
         if lease_duration <= Duration::zero() {
             return Err(ControllerError::InvalidJob);
         }
@@ -450,28 +465,40 @@ impl FileJobController {
             {
                 return Ok(None);
             }
-            let Some(job) = s.jobs.values_mut().find(|j| {
-                j.status == JobStatus::Queued
+            let mut invalid_expiry = false;
+            let Some((job, candidate, projection)) = s.jobs.values_mut().find_map(|j| {
+                let eligible = j.status == JobStatus::Queued
                     && match &j.request {
                         JobRequest::Typed(node) => {
                             node.placement.target.matches(worker_id, &reg.groups)
                         }
                         JobRequest::Raw(_) => true,
-                    }
+                    };
+                if !eligible {
+                    return None;
+                }
+                let Some(expires_at) = now.checked_add_signed(lease_duration) else {
+                    invalid_expiry = true;
+                    return None;
+                };
+                let mut candidate = j.clone();
+                candidate.status = JobStatus::Leased;
+                candidate.lease = Some(Lease {
+                    worker_id: worker_id.into(),
+                    incarnation: incarnation.into(),
+                    token: Uuid::new_v4().to_string(),
+                    expires_at,
+                });
+                project(&candidate).map(|projection| (j, candidate, projection))
             }) else {
-                return Ok(None);
+                return if invalid_expiry {
+                    Err(ControllerError::InvalidJob)
+                } else {
+                    Ok(None)
+                };
             };
-            let expires_at = now
-                .checked_add_signed(lease_duration)
-                .ok_or(ControllerError::InvalidJob)?;
-            job.status = JobStatus::Leased;
-            job.lease = Some(Lease {
-                worker_id: worker_id.into(),
-                incarnation: incarnation.into(),
-                token: Uuid::new_v4().to_string(),
-                expires_at,
-            });
-            Ok(Some(job.clone()))
+            *job = candidate.clone();
+            Ok(Some((candidate, projection)))
         })
         .await
     }

@@ -1,0 +1,322 @@
+use super::*;
+use crate::validate_sandbox_policy;
+use std::{
+    collections::HashMap,
+    fs,
+    future::Future,
+    pin::Pin,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    base: PathBuf,
+    host: HostPaths,
+    policy: SandboxPolicy,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        let host = HostPaths {
+            app_root: base.join("app"),
+            owner_home: base.join("owner"),
+            state_dir: base.join("state"),
+        };
+        let work = base.join("work");
+        for path in [&host.app_root, &host.owner_home, &host.state_dir, &work] {
+            fs::create_dir(path).unwrap();
+        }
+        let policy = SandboxPolicy {
+            backend: SandboxBackend::Seatbelt,
+            ipc: SandboxIpcProfile::GeneralCommand,
+            network: NetworkPolicy::Denied,
+            working_dir: work,
+            read_paths: vec![],
+            write_paths: vec![],
+            credential_paths: vec![],
+            environment: HashMap::new(),
+        };
+        Self {
+            _directory: directory,
+            base,
+            host,
+            policy,
+        }
+    }
+
+    #[cfg(unix)]
+    fn plugin_socket(&mut self) -> (PathBuf, std::os::unix::net::UnixListener) {
+        let path = self.host.app_root.join("plugin/plugin-api.sock");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        self.policy.ipc = SandboxIpcProfile::PluginIpc;
+        (path, listener)
+    }
+
+    fn profile(&self) -> String {
+        render_seatbelt_profile(&validate_sandbox_policy(&self.policy, &self.host).unwrap())
+            .unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn run(&self, executable: &str, args: &[&str]) -> RunResult {
+        let mut command = CommandSpec::new(executable);
+        command.args = args.iter().map(|arg| (*arg).to_owned()).collect();
+        // The raw command environment is intentionally outside policy authority.
+        command
+            .env
+            .push(("UNAPPROVED_TEST_DATA".to_owned(), "invented".to_owned()));
+        let runner = noko_procrun::SystemProcessRunner;
+        run_seatbelt(
+            &self.policy,
+            &self.host,
+            command,
+            &runner,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    }
+}
+
+#[test]
+fn routes_rules_to_exact_roots_and_safe_literals() {
+    let mut fixture = Fixture::new();
+    let read = fixture.base.join("read\"quote\\slash");
+    let credential = fixture.base.join("fixture-credential");
+    fs::create_dir(&read).unwrap();
+    fs::write(&credential, b"invented fixture").unwrap();
+    fixture.policy.read_paths.push(read.clone());
+    fixture.policy.credential_paths.push(credential.clone());
+    let profile = fixture.profile();
+    assert!(profile.starts_with("(version 1)\n(deny default)\n"));
+    assert!(profile.contains("(allow file-read-data (literal \"/\"))"));
+    assert!(profile.contains("(allow signal (target same-sandbox))"));
+    assert!(profile.contains(&format!(
+        "(allow file-read* (subpath {}))",
+        literal(&read).unwrap()
+    )));
+    assert!(profile.contains("read\\\"quote\\\\slash"));
+    assert!(profile.contains(&format!(
+        "(deny file-write* (subpath {}))",
+        literal(&credential).unwrap()
+    )));
+    assert!(profile.contains(&format!(
+        "(deny file* (subpath {}))",
+        literal(&fixture.host.app_root.join("operator")).unwrap()
+    )));
+    assert!(profile.contains(&format!(
+        "(deny network-outbound (local unix-socket (literal {})))",
+        literal(&fixture.host.app_root.join("control.sock")).unwrap()
+    )));
+    assert!(!profile.contains("(allow file-read*)"));
+    assert!(!profile.contains("(allow file-write*)"));
+    assert!(!profile.contains("(allow network-"));
+    assert!(!profile.contains("mach-lookup"));
+    assert!(literal(Path::new("/invalid\nfixture")).is_err());
+    assert!(literal(Path::new("not-absolute")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn egress_and_plugin_socket_are_independently_granted() {
+    let mut fixture = Fixture::new();
+    let (socket, _listener) = fixture.plugin_socket();
+    let plugin_rule = format!(
+        "(allow network-outbound (local unix-socket (literal {})))",
+        literal(&socket).unwrap()
+    );
+    let plugin = fixture.profile();
+    assert!(plugin.contains(&plugin_rule));
+    assert!(!plugin.contains("(remote ip)"));
+    fixture.policy.ipc = SandboxIpcProfile::GeneralCommand;
+    fixture.policy.network = NetworkPolicy::EgressAllowed;
+    let egress = fixture.profile();
+    assert!(!egress.contains(&plugin_rule));
+    assert!(egress.contains("(allow network-outbound (remote ip))"));
+    assert!(egress.contains("mDNSResponder"));
+    assert!(egress.contains("com.apple.trustd.agent"));
+    assert!(!egress.contains("(allow network-outbound)"));
+    assert!(!egress.contains("(allow mach-lookup)"));
+}
+
+struct NoSpawn(AtomicUsize);
+
+impl ProcessRunner for NoSpawn {
+    fn run<'a>(
+        &'a self,
+        _spec: CommandSpec,
+        _: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<RunResult, ProcrunError>> + Send + 'a>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(ProcrunError::Unsupported) })
+    }
+}
+
+#[tokio::test]
+async fn invalid_mount_and_wrong_backend_never_dispatch() {
+    let mut fixture = Fixture::new();
+    let runner = NoSpawn(AtomicUsize::new(0));
+    fixture.policy.backend = SandboxBackend::Container;
+    let wrong = run_seatbelt(
+        &fixture.policy,
+        &fixture.host,
+        CommandSpec::new("/usr/bin/true"),
+        &runner,
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(
+        wrong,
+        Err(SeatbeltError::Policy(SandboxError::PolicyBlocked(_)))
+    ));
+    fixture.policy.backend = SandboxBackend::Seatbelt;
+    fixture
+        .policy
+        .read_paths
+        .push(fixture.base.join("unavailable"));
+    let missing = run_seatbelt(
+        &fixture.policy,
+        &fixture.host,
+        CommandSpec::new("/usr/bin/true"),
+        &runner,
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(
+        missing,
+        Err(SeatbeltError::Policy(SandboxError::PolicyBlocked(_)))
+    ));
+    assert_eq!(runner.0.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn real_seatbelt_admits_fixture_reads_but_denies_credential_writes_and_owner_reads() {
+    let mut fixture = Fixture::new();
+    fixture.policy.backend = SandboxBackend::Auto;
+    let credential = fixture.base.join("fixture-credential");
+    fs::write(&credential, b"invented credential").unwrap();
+    fixture.policy.credential_paths.push(credential.clone());
+    let owner = fixture.host.app_root.join("api-auth");
+    fs::create_dir(&owner).unwrap();
+    let private = owner.join("owner.txt");
+    fs::write(&private, b"invented owner data").unwrap();
+    let read = fixture
+        .run("/bin/cat", &[credential.to_str().unwrap()])
+        .await;
+    assert_eq!(
+        read.exit_code,
+        0,
+        "{}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    assert_eq!(read.stdout, b"invented credential");
+    let write = fixture
+        .run("/usr/bin/touch", &[credential.to_str().unwrap()])
+        .await;
+    assert_ne!(write.exit_code, 0);
+    assert_eq!(fs::read(&credential).unwrap(), b"invented credential");
+    let denied = fixture.run("/bin/cat", &[private.to_str().unwrap()]).await;
+    assert_ne!(denied.exit_code, 0);
+    assert!(denied.stdout.is_empty());
+
+    let home = fixture.run("/usr/bin/printenv", &["HOME"]).await;
+    assert_eq!(home.exit_code, 0);
+    assert_eq!(
+        String::from_utf8(home.stdout).unwrap().trim(),
+        fixture.host.state_dir.join("home").to_str().unwrap()
+    );
+    let env = fixture
+        .run("/usr/bin/printenv", &["UNAPPROVED_TEST_DATA"])
+        .await;
+    assert_ne!(env.exit_code, 0);
+    assert!(env.stdout.is_empty());
+    let output = fixture.policy.working_dir.join("staged");
+    let create = fixture
+        .run("/usr/bin/touch", &[output.to_str().unwrap()])
+        .await;
+    assert_eq!(create.exit_code, 0);
+    assert!(output.is_file());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn real_seatbelt_only_plugin_profile_reaches_the_dedicated_local_socket() {
+    use std::{
+        io::{ErrorKind, Write},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let mut fixture = Fixture::new();
+    let (plugin, plugin_listener) = fixture.plugin_socket();
+    let owner = fixture.host.app_root.join("control.sock");
+    let owner_listener = std::os::unix::net::UnixListener::bind(&owner).unwrap();
+    let other = fixture.policy.working_dir.join("other.sock");
+    let other_listener = std::os::unix::net::UnixListener::bind(&other).unwrap();
+    for listener in [&plugin_listener, &owner_listener, &other_listener] {
+        listener.set_nonblocking(true).unwrap();
+    }
+    let peer = plugin_listener.try_clone().unwrap();
+    let reply = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match peer.accept() {
+                Ok((mut stream, _)) => {
+                    stream.write_all(b"invented plugin reply\n").unwrap();
+                    return;
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "fixture connect timed out");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("fixture listener failed: {error}"),
+            }
+        }
+    });
+    let ipc = fixture
+        .run("/usr/bin/nc", &["-U", "-w", "1", plugin.to_str().unwrap()])
+        .await;
+    assert_eq!(ipc.exit_code, 0, "{}", String::from_utf8_lossy(&ipc.stderr));
+    assert_eq!(ipc.stdout, b"invented plugin reply\n");
+    reply.join().unwrap();
+    for (path, listener) in [(&owner, &owner_listener), (&other, &other_listener)] {
+        let rejected = fixture
+            .run("/usr/bin/nc", &["-U", "-w", "1", path.to_str().unwrap()])
+            .await;
+        assert_ne!(rejected.exit_code, 0);
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+    fixture.policy.ipc = SandboxIpcProfile::GeneralCommand;
+    let rejected = fixture
+        .run("/usr/bin/nc", &["-U", "-w", "1", plugin.to_str().unwrap()])
+        .await;
+    assert_ne!(rejected.exit_code, 0);
+    assert_eq!(
+        plugin_listener.accept().unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn real_seatbelt_loopback_requires_network_egress() {
+    use std::{io::ErrorKind, net::TcpListener};
+
+    let mut fixture = Fixture::new();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let args = ["-z", "-w", "1", "127.0.0.1", &port];
+    let blocked = fixture.run("/usr/bin/nc", &args).await;
+    assert_ne!(blocked.exit_code, 0);
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+    fixture.policy.network = NetworkPolicy::EgressAllowed;
+    let allowed = fixture.run("/usr/bin/nc", &args).await;
+    assert_eq!(allowed.exit_code, 0);
+    assert!(listener.accept().is_ok());
+}

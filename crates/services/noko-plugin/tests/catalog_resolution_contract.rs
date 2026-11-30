@@ -1,0 +1,598 @@
+#![cfg(unix)]
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
+
+use chrono::{DateTime, Utc};
+use noko_plugin::{
+    catalog::{BUILTIN_WORKFLOW_IDS, official_binding, retained_external_descriptors},
+    lifecycle::{PluginAdmission, PluginLifecycle},
+    manifest::{MANIFEST_FILE, Platform, PluginId, PluginManifest, SandboxMode},
+    registry::PluginStore,
+    resolution::{PluginResolutionError, PluginResolver, ResolvedAction, ResolvedWorkflowAction},
+};
+use semver::Version;
+
+// Expected identifiers from the Phase 6 catalog contract.
+const EXPECTED_BUILTINS: [&str; 66] = [
+    "noko/private-workflow",
+    "noko/workflow-create-register-run",
+    "noko/chat-reply-worker",
+    "noko/improve-workflow-context",
+    "noko/improve-workflow-apply",
+    "noko/handover-request",
+    "noko/chat-persona-router",
+    "noko/chat-persona-memory-read",
+    "noko/chat-persona-memory-write",
+    "noko/memory-save",
+    "noko/memory-load",
+    "noko/memory-update",
+    "noko/memory-search",
+    "noko/gemini-sdk-worker",
+    "noko/codex-sdk-worker",
+    "noko/claude-sdk-worker",
+    "noko/cursor-sdk-worker",
+    "noko/time-signal",
+    "noko/utterance-match",
+    "noko/home-assistant-read",
+    "noko/home-assistant-write",
+    "noko/audio-segments",
+    "noko/video-frames",
+    "noko/speech-to-text",
+    "noko/text-to-speech",
+    "noko/json-route",
+    "noko/page-state",
+    "noko/collection-checkpoint",
+    "noko/snapshot-store",
+    "noko/write-intent-store",
+    "noko/snapshot-scan",
+    "noko/array-select",
+    "noko/progress-tracker",
+    "noko/command-result",
+    "noko/durable-queue",
+    "noko/snapshot-rotate",
+    "noko/cache-exchange",
+    "noko/record-manifest",
+    "noko/public-web",
+    "noko/public-discovery",
+    "noko/web-collect",
+    "noko/json-transform",
+    "noko/json-compose",
+    "noko/array-batch",
+    "noko/array-gather",
+    "noko/kv-set",
+    "noko/kv-get",
+    "noko/kv-delete",
+    "noko/kv-list",
+    "noko/cache-configure",
+    "noko/cache-put",
+    "noko/cache-get",
+    "noko/cache-delete",
+    "noko/cache-prune",
+    "noko/cache-protect",
+    "noko/cache-reconcile",
+    "noko/cache-maintain",
+    "noko/git-commit",
+    "noko/git-push",
+    "noko/git-publish-branch",
+    "noko/routine-create",
+    "noko/routine-complete",
+    "noko/routine-get",
+    "noko/routine-list",
+    "noko/routine-update-status",
+    "noko/routine-delete",
+];
+
+const EXPECTED_ALIASES: [(&str, &str); 29] = [
+    ("riela/gmail-gateway-read", "noko/gmail-read"),
+    ("riela/gmail-gateway-reader", "noko/gmail-read"),
+    ("riela/gmail-gateway-draft", "noko/gmail-draft"),
+    ("riela/gmail-gateway-sender", "noko/gmail-send"),
+    ("riela/gmail-collect", "noko/gmail-collect"),
+    ("riela/gmail-digest", "noko/gmail-digest"),
+    ("riela/x-gateway-read", "noko/x-read"),
+    ("riela/x-gateway-reader", "noko/x-read"),
+    ("riela/x-collect", "noko/x-collect"),
+    ("riela/x-digest", "noko/x-digest"),
+    ("riela/youtube-gateway-read", "noko/youtube-read"),
+    ("riela/youtube-collect", "noko/youtube-collect"),
+    ("riela/wrike-gateway-read", "noko/wrike-read"),
+    ("riela/wrike-gateway-write", "noko/wrike-write"),
+    ("riela/wrike-gateway-admin", "noko/wrike-admin"),
+    (
+        "riela/google-service-gateway-read",
+        "noko/google-service-read",
+    ),
+    (
+        "riela/google-service-gateway-write",
+        "noko/google-service-write",
+    ),
+    (
+        "riela/google-analytics-gateway-read",
+        "noko/google-analytics-read",
+    ),
+    (
+        "riela/google-analytics-gateway-write",
+        "noko/google-analytics-write",
+    ),
+    (
+        "riela/google-analytics-gateway-admin",
+        "noko/google-analytics-admin",
+    ),
+    ("riela/google-docs-gateway-read", "noko/google-docs-read"),
+    ("riela/google-docs-gateway-write", "noko/google-docs-write"),
+    ("riela/google-sheet-gateway-read", "noko/google-sheet-read"),
+    (
+        "riela/google-sheet-gateway-write",
+        "noko/google-sheet-write",
+    ),
+    ("riela/google-drive-gateway-read", "noko/google-drive-read"),
+    (
+        "riela/google-drive-gateway-write",
+        "noko/google-drive-write",
+    ),
+    ("riela/notion-gateway-read", "noko/notion-read"),
+    ("riela/notion-gateway-write", "noko/notion-write"),
+    ("riela/file-markdown-convert", "noko/file-markdown-convert"),
+];
+
+macro_rules! manifests {
+    ($($name:literal),+ $(,)?) => {
+        &[$(include_str!(concat!("../../../plugins/", $name, "/noko-plugin.toml"))),+]
+    };
+}
+
+const SHIPPED: &[&str] = manifests!(
+    "anydoc",
+    "gmail",
+    "google-analytics",
+    "google-calendar",
+    "google-document-ocr",
+    "google-documents",
+    "google-marketing",
+    "google-service",
+    "instagram",
+    "meta-marketing",
+    "notion",
+    "resend",
+    "s3",
+    "thread",
+    "tiktok-business",
+    "web",
+    "webhooky",
+    "wrike",
+    "x",
+    "youtube",
+);
+
+fn now() -> DateTime<Utc> {
+    "2025-01-02T03:04:05Z".parse().unwrap()
+}
+
+fn id(name: &str) -> PluginId {
+    PluginId::parse(name).unwrap()
+}
+
+fn write_executable(path: &Path) {
+    fs::write(path, b"unexecuted test bytes").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    base: PathBuf,
+    approved: PathBuf,
+    user: PluginStore,
+    project: PluginStore,
+    admission: PluginAdmission,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let approved = base.join("approved");
+        fs::create_dir(&approved).unwrap();
+        let admission = PluginAdmission::new(
+            Platform::LinuxX64,
+            Version::parse("1.0.0").unwrap(),
+            Some(&approved),
+        )
+        .unwrap();
+        let user = PluginStore::create(&base.join("user")).unwrap();
+        let project = PluginStore::create(&base.join("project")).unwrap();
+        Self {
+            _temp: temp,
+            base,
+            approved,
+            user,
+            project,
+            admission,
+        }
+    }
+
+    fn link(&self, store: &PluginStore, name: &str, manifest: &str) -> PathBuf {
+        let source = self.base.join(name);
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join(MANIFEST_FILE), manifest).unwrap();
+        let typed = PluginManifest::parse(manifest).unwrap();
+        for executable in typed
+            .actions()
+            .iter()
+            .map(|hook| &hook.executable)
+            .chain(typed.events().iter().map(|hook| &hook.executable))
+            .chain(typed.startup().iter().map(|hook| &hook.executable))
+        {
+            let path = if let Some(name) = executable.shipped_binary_name() {
+                self.approved.join(name)
+            } else {
+                source.join(executable.as_path())
+            };
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if !path.exists() {
+                write_executable(&path);
+            }
+        }
+        PluginLifecycle::new(store, &self.admission)
+            .link(&source, now())
+            .unwrap();
+        source
+    }
+
+    fn stores(&self) -> [&PluginStore; 2] {
+        [&self.user, &self.project]
+    }
+
+    fn disable(&self, store: &PluginStore, name: &str) {
+        PluginLifecycle::new(store, &self.admission)
+            .disable(&id(name), now())
+            .unwrap();
+    }
+}
+
+fn manifest(name: &str, workflow: &str) -> String {
+    format!(
+        "id = '{name}'\nname = 'Fictional fixture'\nversion = '1.0.0'\n\
+         [[actions]]\nname = 'read'\nexecutable = 'bin/inspect'\n\
+         workflow_ids = ['noko/{workflow}', 'riela/{workflow}']\n\
+         args = ['fixed']\nhost_scopes = ['kv:read']\nsandbox = 'bubblewrap'\ntimeout_seconds = 11\n"
+    )
+}
+
+fn resolved(result: Result<ResolvedWorkflowAction, PluginResolutionError>) -> Box<ResolvedAction> {
+    match result {
+        Ok(ResolvedWorkflowAction::External(action)) => action,
+        Ok(ResolvedWorkflowAction::Builtin(id)) => panic!("unexpected built-in {id}"),
+        Err(error) => panic!("failed to resolve external fixture: {error}"),
+    }
+}
+
+#[test]
+fn exact_plan_builtins_are_sorted_and_available_without_a_registry() {
+    let mut expected = EXPECTED_BUILTINS;
+    expected.sort_unstable();
+    assert_eq!(expected, BUILTIN_WORKFLOW_IDS);
+    let fixture = Fixture::new();
+    let resolver = PluginResolver::new(&[], &fixture.admission);
+    for expected in BUILTIN_WORKFLOW_IDS {
+        assert!(
+            matches!(resolver.resolve(expected), Ok(ResolvedWorkflowAction::Builtin(id)) if id == expected)
+        );
+        let older_namespace = expected.replacen("noko/", "vemna/", 1);
+        assert_eq!(
+            resolver
+                .resolve(&older_namespace)
+                .ok()
+                .unwrap()
+                .workflow_id(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn official_metadata_matches_all_shipped_manifests_and_all_retained_aliases_pin() {
+    let fixture = Fixture::new();
+    let stores = fixture.stores();
+    let resolver = PluginResolver::new(&stores, &fixture.admission);
+    let mut inventoried = BTreeSet::new();
+    for source in SHIPPED {
+        let manifest = PluginManifest::parse(source).unwrap();
+        fixture.link(&fixture.user, manifest.id().as_str(), source);
+        for action in manifest.actions() {
+            for workflow in action
+                .workflow_ids
+                .iter()
+                .filter(|id| id.starts_with("noko/"))
+            {
+                assert!(inventoried.insert(workflow.clone()));
+                let official = official_binding(workflow).unwrap();
+                assert_eq!(official.plugin_id, manifest.id().as_str());
+                assert_eq!(official.action, action.name);
+                assert_eq!(official.executable, action.executable.as_str());
+                assert_eq!(official.declared_host_scopes, action.host_scopes);
+            }
+        }
+    }
+    assert_eq!(inventoried.len(), 62);
+
+    let official_rows = retained_external_descriptors();
+    assert_eq!(official_rows.len(), EXPECTED_ALIASES.len());
+    for (published, (older, canonical)) in official_rows.zip(EXPECTED_ALIASES) {
+        assert_eq!(published.workflow_id, canonical);
+        let selected = resolved(resolver.resolve(older));
+        assert_eq!(selected.workflow_id(), canonical);
+        assert_eq!(selected.plugin_id().as_str(), published.plugin_id);
+        assert_eq!(selected.action_name(), published.action);
+        assert_eq!(
+            selected.pinned_executable(),
+            fixture.approved.join(published.executable)
+        );
+        assert_eq!(
+            selected.declared_host_scopes(),
+            published.declared_host_scopes
+        );
+    }
+
+    for renamed in [
+        "mail-gateway",
+        "mail-gateway-read",
+        "noko/mail-gateway",
+        "vemna/mail-gateway-read",
+        "vemna/gmail-gateway-reader",
+    ] {
+        let selected = resolved(resolver.resolve(renamed));
+        assert_eq!(selected.workflow_id(), "noko/gmail-read");
+        assert_eq!(
+            selected.pinned_executable(),
+            fixture.approved.join("noko-gmail-reader")
+        );
+    }
+    assert_eq!(
+        resolved(resolver.resolve("vemna/x-gateway-write")).workflow_id(),
+        "noko/x-write"
+    );
+}
+
+#[test]
+fn disabled_unique_and_ambiguous_bindings_do_not_depend_on_scope_order() {
+    let fixture = Fixture::new();
+    let user = fixture.link(
+        &fixture.user,
+        "from-user",
+        &manifest("from-user", "example-read"),
+    );
+    fixture.link(
+        &fixture.project,
+        "from-project",
+        &manifest("from-project", "example-read"),
+    );
+    let first = fixture.stores();
+    let reversed = [&fixture.project, &fixture.user];
+    for stores in [&first, &reversed] {
+        let resolver = PluginResolver::new(stores, &fixture.admission);
+        assert!(matches!(
+            resolver.resolve("riela/example-read"),
+            Err(PluginResolutionError::AmbiguousBinding)
+        ));
+    }
+    fixture.disable(&fixture.project, "from-project");
+
+    let resolver = PluginResolver::new(&reversed, &fixture.admission);
+    let action = resolved(resolver.resolve("vemna/example-read"));
+    assert_eq!(action.plugin_id(), &id("from-user"));
+    assert_eq!(action.workflow_id(), "noko/example-read");
+    assert_eq!(action.plugin_root(), user);
+    assert_eq!(action.pinned_executable(), user.join("bin/inspect"));
+    assert_eq!(action.fixed_args(), ["fixed"]);
+    assert_eq!(action.declared_host_scopes(), ["kv:read"]);
+    assert_eq!(action.sandbox_mode(), SandboxMode::Bubblewrap);
+    assert_eq!(action.timeout_seconds(), Some(11));
+    action.require_current().unwrap();
+
+    let binary = user.join("bin/inspect");
+    fs::rename(&binary, user.join("bin/previous")).unwrap();
+    write_executable(&binary);
+    assert_eq!(
+        action.require_current(),
+        Err(PluginResolutionError::RegistrationUnavailable)
+    );
+    fs::remove_file(binary).unwrap();
+    assert!(matches!(
+        resolver.resolve("noko/example-read"),
+        Err(PluginResolutionError::RegistrationUnavailable)
+    ));
+    fixture.disable(&fixture.user, "from-user");
+    assert!(matches!(
+        resolver.resolve("noko/example-read"),
+        Err(PluginResolutionError::Disabled)
+    ));
+    assert!(matches!(
+        resolver.resolve("noko/unknown-fixture"),
+        Err(PluginResolutionError::NotFound)
+    ));
+}
+
+#[test]
+fn gates_reject_excluded_and_malformed_inputs_before_opening_registrations() {
+    let fixture = Fixture::new();
+    let stores = fixture.stores();
+    let resolver = PluginResolver::new(&stores, &fixture.admission);
+    let broken = fixture.user.path().join("registry.json");
+    fs::write(&broken, b"broken registry fixture").unwrap();
+    fs::set_permissions(&broken, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // All standalone Apple descriptors in the upstream workflow catalog.
+    let apple = [
+        "apple-notes-list",
+        "apple-mail-list",
+        "apple-mail-message",
+        "apple-note-get",
+        "apple-note-create",
+        "apple-note-update-body",
+        "apple-note-delete",
+        "apple-note-move",
+        "apple-notifications-list",
+        "apple-notification-post",
+        "apple-notifications-dismiss",
+        "calendar-list",
+        "event-search",
+        "event-get",
+        "event-create",
+        "event-update",
+        "event-delete",
+        "event-alarms-set",
+        "apple-clock-alarms-list",
+        "apple-clock-alarm-create",
+        "apple-clock-alarm-toggle",
+        "apple-clock-alarm-update",
+        "apple-clock-alarm-delete",
+        "apple-reminder-lists",
+        "apple-reminders-list",
+        "apple-reminder-get",
+        "apple-reminder-list-create",
+        "apple-reminder-create",
+        "apple-reminder-update",
+        "apple-reminder-delete",
+        "apple-reminder-complete",
+        "apple-reminder-alarms-set",
+        "apple-gateway-graphql",
+        "apple-gateway-schema",
+        "apple-gateway-permissions-status",
+        "apple-gateway-permissions-request",
+        "apple-gateway-config-validate",
+        "apple-gateway-file-download",
+        "apple-gateway-cache-prune",
+    ];
+    for slug in apple {
+        for namespace in ["noko", "riela", "vemna"] {
+            assert!(matches!(
+                resolver.resolve(&format!("{namespace}/{slug}")),
+                Err(PluginResolutionError::ExcludedIdentifier)
+            ));
+        }
+    }
+
+    for input in [
+        "kaiba/note-create",
+        "kaiba/unlisted",
+        "noko/apple-gateway-graphql",
+        "noko/calendar-list",
+        "noko/event-create",
+        "riela/event-alarms-set",
+        "riela/calendar-write",
+        "vemna/event-create",
+        "vemna/apple-note-get",
+        "riela/apple",
+    ] {
+        let Err(error) = resolver.resolve(input) else {
+            panic!("excluded fixture admitted")
+        };
+        assert_eq!(error, PluginResolutionError::ExcludedIdentifier);
+        assert!(!error.to_string().contains(input));
+    }
+    for input in [
+        "noko/",
+        "noko/-flag",
+        "noko/one/two",
+        "other/valid",
+        "noko/Invalid",
+        "noko/foo\n",
+    ] {
+        assert!(matches!(
+            resolver.resolve(input),
+            Err(PluginResolutionError::InvalidIdentifier)
+        ));
+    }
+    assert!(matches!(
+        resolver.resolve("riela/web-collect"),
+        Ok(ResolvedWorkflowAction::Builtin("noko/web-collect"))
+    ));
+    assert!(matches!(
+        resolver.resolve("noko/unlisted"),
+        Err(PluginResolutionError::RegistryUnavailable)
+    ));
+}
+
+#[test]
+fn official_reader_cannot_bind_to_another_package_tier_or_extra_scopes() {
+    let fixtures = [
+        ("imposter", "noko-gmail-reader", ""),
+        ("gmail", "noko-gmail-sender", ""),
+        ("gmail", "noko-gmail-reader", "host_scopes = ['kv:write']\n"),
+    ];
+    for (package, executable, extra) in fixtures {
+        let fixture = Fixture::new();
+        let data = format!(
+            "id = '{package}'\nname = 'Fake fixture'\nversion = '1.0.0'\n[[actions]]\nname = 'read'\nexecutable = '{executable}'\nworkflow_ids = ['noko/gmail-read']\n{extra}"
+        );
+        fixture.link(&fixture.user, "candidate", &data);
+        let stores = fixture.stores();
+        let resolver = PluginResolver::new(&stores, &fixture.admission);
+        assert!(matches!(
+            resolver.resolve("riela/gmail-gateway-reader"),
+            Err(PluginResolutionError::OfficialBindingMismatch)
+        ));
+    }
+}
+
+#[test]
+fn stale_enabled_manifest_cannot_be_silently_ignored() {
+    let fixture = Fixture::new();
+    let source = fixture.link(&fixture.user, "stale", &manifest("stale", "stale-read"));
+    fixture.link(
+        &fixture.project,
+        "valid",
+        &manifest("valid", "fixture-read"),
+    );
+    fs::write(
+        source.join(MANIFEST_FILE),
+        manifest("stale", "changed-read"),
+    )
+    .unwrap();
+    let stores = fixture.stores();
+    let resolver = PluginResolver::new(&stores, &fixture.admission);
+    assert!(matches!(
+        resolver.resolve("noko/fixture-read"),
+        Err(PluginResolutionError::RegistrationUnavailable)
+    ));
+    fixture.disable(&fixture.user, "stale");
+    assert_eq!(
+        resolved(resolver.resolve("noko/fixture-read")).plugin_id(),
+        &id("valid")
+    );
+}
+
+#[test]
+fn two_distinct_actions_in_one_manifest_cannot_share_a_canonical_alias() {
+    let fixture = Fixture::new();
+    fixture.link(
+        &fixture.user,
+        "two-actions",
+        r#"
+id = "gmail"
+name = "Synthetic duplicate actions fixture"
+version = "1.0.0"
+
+[[actions]]
+name = "read"
+executable = "noko-gmail-reader"
+workflow_ids = ["noko/gmail-read"]
+
+[[actions]]
+name = "another-action"
+executable = "noko-gmail-reader"
+workflow_ids = ["riela/gmail-gateway-reader"]
+"#,
+    );
+    let stores = fixture.stores();
+    let resolver = PluginResolver::new(&stores, &fixture.admission);
+    assert!(matches!(
+        resolver.resolve("noko/gmail-read"),
+        Err(PluginResolutionError::AmbiguousBinding)
+    ));
+}

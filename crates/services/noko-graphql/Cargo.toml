@@ -1,0 +1,41 @@
+[package]
+name = "noko-graphql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+noko-routine = { path = "../../foundation/noko-routine" }
+noko-clock = { path = "../../foundation/noko-clock" }
+noko-cron = { path = "../../foundation/noko-cron" }
+uuid.workspace = true
+zeroize.workspace = true
+noko-redact = { path = "../../foundation/noko-redact" }
+noko-fsafe = { path = "../../foundation/noko-fsafe" }
+noko-registry = { path = "../../core/noko-registry" }
+noko-work = { path = "../../core/noko-work" }
+noko-session = { path = "../../core/noko-session" }
+noko-retention = { path = "../../core/noko-retention" }
+noko-runner = { path = "../../core/noko-runner" }
+noko-workflow = { path = "../../core/noko-workflow" }
+base64.workspace = true
+ring.workspace = true
+noko-store-sqlite = { path = "../../core/noko-store-sqlite" }
+noko-plugin = { path = "../noko-plugin" }
+async-graphql.workspace = true
+async-graphql-parser.workspace = true
+async-graphql-value.workspace = true
+noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
+thiserror = { workspace = true }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
+tokio-util = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+noko-surface = { path = "../../core/noko-surface" }

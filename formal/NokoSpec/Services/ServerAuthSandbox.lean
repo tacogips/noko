@@ -183,7 +183,7 @@ def selectBackend (backend : SandboxBackend) (os : HostOs) (available : Bool) : 
   | .bubblewrap, .linux => some .bubblewrap | .container, _ => some .container
   | _, _ => none
 
-inductive SandboxIpcProfile where | generalCommand | pluginIpc deriving DecidableEq
+inductive SandboxIpcProfile where | generalCommand | pluginIpc | browser deriving DecidableEq
 structure SandboxPolicy where
   readPaths : List (List String)
   writePaths : List (List String)
@@ -212,7 +212,8 @@ def seccompAllowSyscall (profile : SandboxIpcProfile) (number domain socketType 
   else if number == 41 then
     if domain == 1 then profile == .pluginIpc && socketType == 1
     else domain == 2 || domain == 10
-  else if number == 53 then domain == 1 && socketType == 1
+  else if number == 53 then
+    domain == 1 && (socketType == 1 || (profile == .browser && socketType == 5))
   else true
 
 theorem seccomp_io_uring (p : SandboxIpcProfile) (d t : Nat) :
@@ -221,6 +222,14 @@ theorem seccomp_io_uring (p : SandboxIpcProfile) (d t : Nat) :
 theorem seccomp_unix_profiles :
     seccompAllowSyscall .generalCommand 41 1 1 = false ∧
     seccompAllowSyscall .pluginIpc 41 1 1 = true := by decide
+theorem seccomp_browser_local_ipc :
+    seccompAllowSyscall .browser 53 1 5 = true ∧
+    seccompAllowSyscall .browser 53 1 1 = true ∧
+    seccompAllowSyscall .browser 53 2 5 = false ∧
+    seccompAllowSyscall .browser 53 1 2 = false ∧
+    seccompAllowSyscall .browser 41 1 5 = false ∧
+    seccompAllowSyscall .generalCommand 53 1 5 = false ∧
+    seccompAllowSyscall .pluginIpc 53 1 5 = false := by decide
 
 def beginSession (s : PasskeyState) (session : Session) : Option PasskeyState :=
   if s.sessions.length < 1024 then some {s with sessions := session :: s.sessions} else none

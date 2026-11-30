@@ -157,6 +157,8 @@ fn record_and_filter() {
         overlap: None,
         instruction: None,
         status: RoutineStatus::Active,
+        completed_at: None,
+        completion_note: None,
         last_run_at: None,
         run_count: 0,
         created_at: t0,
@@ -178,6 +180,7 @@ fn record_and_filter() {
         assert_eq!(
             RoutineFilter {
                 status: None,
+                workflow: None,
                 limit: Some(limit)
             }
             .validate(),
@@ -188,6 +191,7 @@ fn record_and_filter() {
         assert!(
             RoutineFilter {
                 status: None,
+                workflow: None,
                 limit: Some(limit)
             }
             .validate()

@@ -1,0 +1,91 @@
+use crate::{REDACTED_MARKER, Redactor};
+
+/// Incrementally redacts one logical UTF-8 stream.
+///
+/// Unlike whole-value redaction, overlapping matches are merged, even when a
+/// shorter match starts first. This may redact extra text but never reveals an
+/// overlap. Pending text is bounded by the longest registered secret.
+pub struct StreamingRedactor {
+    redactor: Redactor,
+    pending: String,
+    masked: Vec<bool>,
+    in_mask: bool,
+    max_len: usize,
+}
+
+impl StreamingRedactor {
+    pub(crate) fn new(redactor: Redactor) -> Self {
+        let max_len = redactor.secrets.iter().map(String::len).max().unwrap_or(0);
+        Self {
+            redactor,
+            pending: String::new(),
+            masked: Vec::new(),
+            in_mask: false,
+            max_len,
+        }
+    }
+
+    /// Redacts a chunk, retaining any suffix that could start a later match.
+    #[must_use]
+    pub fn push(&mut self, chunk: &str) -> String {
+        self.pending.push_str(chunk);
+        self.masked.resize(self.pending.len(), false);
+        self.mark_matches();
+        let mut end = self
+            .pending
+            .len()
+            .saturating_sub(self.max_len.saturating_sub(1));
+        while !self.pending.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.emit(end)
+    }
+
+    /// Finishes a stream, masking a final suffix that could be a secret prefix.
+    #[must_use]
+    pub fn finish(mut self) -> String {
+        for secret in &self.redactor.secrets {
+            let max = self.pending.len().min(secret.len().saturating_sub(1));
+            for len in 1..=max {
+                let start = self.pending.len() - len;
+                if self.pending.as_bytes()[start..] == secret.as_bytes()[..len] {
+                    self.masked[start..].fill(true);
+                }
+            }
+        }
+        self.emit(self.pending.len())
+    }
+
+    /// Discards the uncommitted suffix when delivery is cancelled.
+    pub fn cancel(self) {}
+
+    fn mark_matches(&mut self) {
+        for secret in &self.redactor.secrets {
+            let bytes = secret.as_bytes();
+            for (start, window) in self.pending.as_bytes().windows(bytes.len()).enumerate() {
+                if window == bytes {
+                    self.masked[start..start + bytes.len()].fill(true);
+                }
+            }
+        }
+    }
+
+    fn emit(&mut self, end: usize) -> String {
+        let mut output = Vec::new();
+        for (index, byte) in self.pending.as_bytes()[..end].iter().enumerate() {
+            if self.masked[index] {
+                if !self.in_mask {
+                    output.extend_from_slice(REDACTED_MARKER.as_bytes());
+                    self.in_mask = true;
+                }
+            } else {
+                output.push(*byte);
+                self.in_mask = false;
+            }
+        }
+        self.pending.drain(..end);
+        self.masked.drain(..end);
+        // Valid UTF-8 input and matches ensure emitted boundaries stay valid.
+        String::from_utf8_lossy(&output).into_owned()
+    }
+}

@@ -153,6 +153,10 @@ impl CalendarReader {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/api_contract.rs"]
+mod api_contract;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
