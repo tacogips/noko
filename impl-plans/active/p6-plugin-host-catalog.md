@@ -579,3 +579,7 @@ Plan authored; Rust implementation and verification are future work.
 
 - Fresh SQLite cache creation now rejects orphan WAL, SHM, and rollback journal entries before seed publication. The APFS tests also exercise byte drift after synchronization and inode substitution during normal admission. The combined host run passed 132 tests across 15 binaries without skips. Riela accepted the repaired tests and adversarial review. Evidence: `target/IMPL-06/cache-apfs-checked-sync/evidence/P6-P6-4-CACHE-APFS-SYNC/host-nextest-ar01.log` and the corresponding workflow events.
 - The shared cache leaf opens are nonblocking and reject special files. Riela accepted the scoped test and adversarial review, including tests that exercised a regular leaf changing type during admission. Combined-tree review remains open. Evidence: `target/IMPL-06/cache-nonblocking-leaf-admission/events.jsonl`.
+
+### 2026-12-01 — Canonical time signal
+
+- Implemented the bound `noko/time-signal` adapter with explicit scheduled time, IANA timezone, authored interval and version validation; unrelated built-ins retain injected dispatch. The focused authorized-adapter test covers DST, default and explicit intervals, invalid inputs, and cancellation.

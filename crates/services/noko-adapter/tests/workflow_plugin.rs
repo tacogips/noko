@@ -516,3 +516,6 @@ async fn cancellation_revokes_running_action_and_reaps_child() {
 
 #[path = "workflow_plugin/trusted_launch.rs"]
 mod trusted_launch;
+
+#[path = "workflow_plugin/time_signal.rs"]
+mod time_signal;

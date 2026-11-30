@@ -246,6 +246,9 @@ impl noko_session::PluginExecutor for WorkflowPluginAdapter<'_> {
             if let AuthorizedPluginTarget::BuiltIn { canonical_id } = target {
                 self.bind(target)
                     .map_err(|_| AdapterError("plugin unavailable".into()))?;
+                if canonical_id.as_str() == "noko/time-signal" {
+                    return time_signal::execute(request, authored);
+                }
                 return self
                     .builtins
                     .execute_for_workflow(canonical_id.as_str(), request, authored, workflow_id)
@@ -310,6 +313,9 @@ impl WorkflowPluginAdapter<'_> {
                 let AuthorizedPluginTarget::BuiltIn { canonical_id } = target else {
                     return Err(AdapterError("plugin unavailable".into()));
                 };
+                if canonical_id.as_str() == "noko/time-signal" {
+                    return time_signal::execute(request, authored);
+                }
                 return self
                     .builtins
                     .execute_authored(canonical_id.as_str(), request, authored)
@@ -455,3 +461,5 @@ pub mod routine;
 pub mod cache;
 /// Owner-bound workflow memory operations.
 pub mod memory;
+
+mod time_signal;

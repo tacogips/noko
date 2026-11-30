@@ -2465,6 +2465,7 @@ name = "noko-adapter"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "chrono-tz",
  "icu_normalizer",
  "noko-acp",
  "noko-ai-agents",

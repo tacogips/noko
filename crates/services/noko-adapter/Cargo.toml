@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 icu_normalizer = "=2.3.0"
 chrono.workspace = true
+chrono-tz.workspace = true
 noko-clock = { path = "../../foundation/noko-clock" }
 noko-cron = { path = "../../foundation/noko-cron" }
 noko-routine = { path = "../../foundation/noko-routine" }
