@@ -129,7 +129,7 @@ impl BrowserStage {
         self.require_identity()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(super) fn write_fixture(&self, script: &[u8]) -> io::Result<()> {
         self.write_script(script)
     }

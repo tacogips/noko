@@ -138,96 +138,6 @@ fn pin_mount(mount: &Mount) -> Result<OwnedFd, SandboxError> {
     Ok(fd)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::validate_sandbox_policy;
-
-    #[test]
-    fn pin_accepts_only_the_admitted_mount_identity_and_rejects_links() {
-        let base = tempfile::tempdir().unwrap();
-        let source = base.path().join("credential");
-        fs::write(&source, b"invented fixture").unwrap();
-        let metadata = fs::symlink_metadata(&source).unwrap();
-        let mount = Mount {
-            source: source.clone(),
-            destination: source.clone(),
-            access: Access::ReadOnly,
-            identity: Identity {
-                dev: metadata.dev(),
-                ino: metadata.ino(),
-            },
-        };
-        let original = pin_mount(&mount).unwrap();
-        let moved = base.path().join("moved");
-        fs::rename(&source, &moved).unwrap();
-        fs::write(&source, b"invented fixture").unwrap();
-        assert!(pin_mount(&mount).is_err());
-        fs::remove_file(&source).unwrap();
-        std::os::unix::fs::symlink(&moved, &source).unwrap();
-        assert!(pin_mount(&mount).is_err());
-        assert_eq!(fstat(original).unwrap().st_ino, metadata.ino());
-    }
-
-    #[test]
-    fn browser_fonts_are_read_only_and_excluded_from_generic_mounts() {
-        let generic = system_mounts(false).unwrap();
-        let browser = system_mounts(true).unwrap();
-        for path in BROWSER_FONT_ENTRIES {
-            assert!(
-                !generic
-                    .iter()
-                    .any(|mount| mount.destination == Path::new(path))
-            );
-            if Path::new(path).exists() {
-                let mount = browser
-                    .iter()
-                    .find(|mount| mount.destination == Path::new(path))
-                    .unwrap();
-                assert!(mount.access == Access::ReadOnly);
-                assert!(pin_mount(mount).is_ok());
-            }
-        }
-    }
-
-    #[test]
-    fn existing_private_runtime_directories_are_revalidated_on_reuse() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let base = tempfile::tempdir().unwrap();
-        let host = HostPaths {
-            app_root: base.path().join("app"),
-            owner_home: base.path().join("owner"),
-            state_dir: base.path().join("state"),
-        };
-        let working_dir = base.path().join("work");
-        for path in [
-            &host.app_root,
-            &host.owner_home,
-            &host.state_dir,
-            &working_dir,
-        ] {
-            fs::create_dir(path).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let request = SandboxPolicy {
-            backend: crate::SandboxBackend::Bubblewrap,
-            ipc: crate::SandboxIpcProfile::GeneralCommand,
-            network: crate::NetworkPolicy::Denied,
-            working_dir,
-            read_paths: Vec::new(),
-            write_paths: Vec::new(),
-            credential_paths: Vec::new(),
-            environment: Default::default(),
-        };
-        private_dirs(&validate_sandbox_policy(&request, &host).unwrap()).unwrap();
-        let admitted = validate_sandbox_policy(&request, &host).unwrap();
-        private_dirs(&admitted).unwrap();
-        fs::set_permissions(admitted.home_dir(), fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(private_dirs(&admitted).is_err());
-    }
-}
-
 fn trusted_metadata(path: &Path) -> Option<fs::Metadata> {
     let metadata = fs::symlink_metadata(path).ok()?;
     if metadata.is_symlink() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
@@ -325,4 +235,94 @@ fn private_dirs(policy: &ValidatedPolicy) -> Result<(), SandboxError> {
             .map_err(|_| denied("sandbox home and temporary directories must be private"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::validate_sandbox_policy;
+
+    #[test]
+    fn pin_accepts_only_the_admitted_mount_identity_and_rejects_links() {
+        let base = tempfile::tempdir().unwrap();
+        let source = base.path().join("credential");
+        fs::write(&source, b"invented fixture").unwrap();
+        let metadata = fs::symlink_metadata(&source).unwrap();
+        let mount = Mount {
+            source: source.clone(),
+            destination: source.clone(),
+            access: Access::ReadOnly,
+            identity: Identity {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            },
+        };
+        let original = pin_mount(&mount).unwrap();
+        let moved = base.path().join("moved");
+        fs::rename(&source, &moved).unwrap();
+        fs::write(&source, b"invented fixture").unwrap();
+        assert!(pin_mount(&mount).is_err());
+        fs::remove_file(&source).unwrap();
+        std::os::unix::fs::symlink(&moved, &source).unwrap();
+        assert!(pin_mount(&mount).is_err());
+        assert_eq!(fstat(original).unwrap().st_ino, metadata.ino());
+    }
+
+    #[test]
+    fn browser_fonts_are_read_only_and_excluded_from_generic_mounts() {
+        let generic = system_mounts(false).unwrap();
+        let browser = system_mounts(true).unwrap();
+        for path in BROWSER_FONT_ENTRIES {
+            assert!(
+                !generic
+                    .iter()
+                    .any(|mount| mount.destination == Path::new(path))
+            );
+            if Path::new(path).exists() {
+                let mount = browser
+                    .iter()
+                    .find(|mount| mount.destination == Path::new(path))
+                    .unwrap();
+                assert!(mount.access == Access::ReadOnly);
+                assert!(pin_mount(mount).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn existing_private_runtime_directories_are_revalidated_on_reuse() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::tempdir().unwrap();
+        let host = HostPaths {
+            app_root: base.path().join("app"),
+            owner_home: base.path().join("owner"),
+            state_dir: base.path().join("state"),
+        };
+        let working_dir = base.path().join("work");
+        for path in [
+            &host.app_root,
+            &host.owner_home,
+            &host.state_dir,
+            &working_dir,
+        ] {
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let request = SandboxPolicy {
+            backend: crate::SandboxBackend::Bubblewrap,
+            ipc: crate::SandboxIpcProfile::GeneralCommand,
+            network: crate::NetworkPolicy::Denied,
+            working_dir,
+            read_paths: Vec::new(),
+            write_paths: Vec::new(),
+            credential_paths: Vec::new(),
+            environment: Default::default(),
+        };
+        private_dirs(&validate_sandbox_policy(&request, &host).unwrap()).unwrap();
+        let admitted = validate_sandbox_policy(&request, &host).unwrap();
+        private_dirs(&admitted).unwrap();
+        fs::set_permissions(admitted.home_dir(), fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(private_dirs(&admitted).is_err());
+    }
 }
