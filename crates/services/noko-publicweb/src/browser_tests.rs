@@ -219,3 +219,149 @@ fn staging_has_private_modes_and_cleanup() {
     drop(stage);
     assert!(!dir.exists());
 }
+
+struct TimedFetch {
+    calls: AtomicUsize,
+    remaining_ms: AtomicUsize,
+    delay: Duration,
+}
+impl GuardedFetch for TimedFetch {
+    fn fetch<'a>(
+        &'a self,
+        _url: &'a str,
+        opts: &'a FetchOptions<'a>,
+        cancel: &'a CancellationToken,
+        _budget: &'a mut FetchBudget,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchResponse, FetchError>> + Send + 'a>> {
+        Box::pin(async move {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                tokio::time::sleep(self.delay).await;
+                Ok(FetchResponse {
+                    status: 200,
+                    url: "https://safe.example/".into(),
+                    headers: hyper::HeaderMap::new(),
+                    body: b"<html><body>short</body></html>".to_vec(),
+                })
+            } else {
+                self.remaining_ms
+                    .store(opts.timeout.as_millis() as usize, Ordering::SeqCst);
+                cancel.cancelled().await;
+                Err(FetchError::Cancelled)
+            }
+        })
+    }
+}
+
+struct InterruptBridge {
+    started: tokio::sync::Notify,
+    finished: AtomicUsize,
+    pending_after_cancel: bool,
+}
+impl BrowserBridge for InterruptBridge {
+    fn render<'a, F: GuardedFetch + Sync>(
+        &'a self,
+        url: &'a str,
+        _wait: Duration,
+        _max: usize,
+        mediator: &'a mut Mediator<'_, F>,
+    ) -> Pin<Box<dyn Future<Output = Result<String, BrowserError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.started.notify_one();
+            let _ = mediator
+                .route(RouteRequest {
+                    url,
+                    method: "GET",
+                    resource_type: "document",
+                })
+                .await;
+            self.finished.fetch_add(1, Ordering::SeqCst);
+            if self.pending_after_cancel {
+                std::future::pending::<()>().await;
+            }
+            Ok("late result".into())
+        })
+    }
+}
+
+#[tokio::test]
+async fn reader_interruptions_poll_same_bridge_and_preserve_outcome() {
+    for case in 0..3 {
+        let fetch = TimedFetch {
+            calls: AtomicUsize::new(1),
+            remaining_ms: AtomicUsize::new(0),
+            delay: Duration::ZERO,
+        };
+        let bridge = InterruptBridge {
+            started: tokio::sync::Notify::new(),
+            finished: AtomicUsize::new(0),
+            pending_after_cancel: false,
+        };
+        let mut req = request();
+        req.mode = ReaderMode::Browser;
+        req.timeout = Duration::from_millis(50);
+        let cancel = CancellationToken::new();
+        let interrupt = async {
+            bridge.started.notified().await;
+            if case == 2 {
+                // Make both interruption branches ready before read is polled again.
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            if case != 1 {
+                cancel.cancel();
+            }
+        };
+        let (result, ()) = tokio::join!(reader::read(&fetch, &bridge, &req, &cancel), interrupt);
+        assert_eq!(
+            result,
+            if case == 1 {
+                Err(ReaderError::Deadline)
+            } else {
+                Err(ReaderError::Fetch(FetchError::Cancelled))
+            }
+        );
+        assert_eq!(bridge.finished.load(Ordering::SeqCst), 1);
+        assert_eq!(fetch.calls.load(Ordering::SeqCst), 2);
+    }
+    let fetch = TimedFetch {
+        calls: AtomicUsize::new(1),
+        remaining_ms: AtomicUsize::new(0),
+        delay: Duration::ZERO,
+    };
+    let bridge = InterruptBridge {
+        started: tokio::sync::Notify::new(),
+        finished: AtomicUsize::new(0),
+        pending_after_cancel: false,
+    };
+    let mut req = request();
+    req.mode = ReaderMode::Browser;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    assert_eq!(
+        reader::read(&fetch, &bridge, &req, &cancel).await,
+        Err(ReaderError::Fetch(FetchError::Cancelled))
+    );
+}
+
+#[tokio::test]
+async fn auto_shares_deadline_and_bounds_unresponsive_bridge() {
+    let fetch = TimedFetch {
+        calls: AtomicUsize::new(0),
+        remaining_ms: AtomicUsize::new(0),
+        delay: Duration::from_millis(80),
+    };
+    let bridge = InterruptBridge {
+        started: tokio::sync::Notify::new(),
+        finished: AtomicUsize::new(0),
+        pending_after_cancel: true,
+    };
+    let mut req = request();
+    req.timeout = Duration::from_millis(200);
+    let start = tokio::time::Instant::now();
+    let result = reader::read(&fetch, &bridge, &req, &CancellationToken::new()).await;
+    let elapsed = start.elapsed();
+    assert_eq!(result, Err(ReaderError::Deadline));
+    assert!(fetch.remaining_ms.load(Ordering::SeqCst) < 160);
+    assert_eq!(bridge.finished.load(Ordering::SeqCst), 1);
+    assert!(elapsed >= Duration::from_millis(1100) && elapsed < Duration::from_secs(3));
+}

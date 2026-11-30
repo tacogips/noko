@@ -74,11 +74,28 @@ impl<'a, F: GuardedFetch> Mediator<'a, F> {
         timeout: Duration,
         cancel: &'a CancellationToken,
     ) -> Self {
+        Self::with_deadline(
+            fetcher,
+            blocked_hosts,
+            allowed_url_pattern,
+            tokio::time::Instant::now() + timeout,
+            cancel,
+        )
+    }
+
+    /// Construct a mediator sharing the caller's absolute execution deadline.
+    pub fn with_deadline(
+        fetcher: &'a F,
+        blocked_hosts: &'a [&'a str],
+        allowed_url_pattern: Option<&'a str>,
+        deadline: tokio::time::Instant,
+        cancel: &'a CancellationToken,
+    ) -> Self {
         Self {
             fetcher,
             blocked_hosts,
             allowed_url_pattern,
-            deadline: tokio::time::Instant::now() + timeout,
+            deadline,
             cancel,
             budget: FetchBudget {
                 requests_remaining: MAX_REQUESTS,
