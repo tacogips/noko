@@ -23,7 +23,9 @@ use crate::{
     validate_sandbox_policy,
 };
 
-const IMAGE_DOCKER: &str = "{{.Id}} {{.Os}} {{len .Config.Volumes}}";
+// Docker may omit Config.Volumes entirely when the image declares none.
+const IMAGE_DOCKER: &str =
+    r#"{{.Id}} {{.Os}} {{with (index .Config "Volumes")}}{{len .}}{{else}}0{{end}}"#;
 const IMAGE_PODMAN: &str = "{{.ID}} {{.Os}}";
 const HOST_DOCKER: &str = "{{.OSType}} {{.MemoryLimit}} {{.SwapLimit}} {{.CPUCfsQuota}} {{.PidsLimit}}\n{{.DockerRootDir}}";
 const HOST_PODMAN: &str = "{{.Host.OS}} {{.Host.CgroupsVersion}} {{range .Host.CgroupControllers}}{{.}} {{end}}\n{{.Store.GraphRoot}}";
