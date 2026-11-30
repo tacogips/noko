@@ -594,3 +594,9 @@ Plan authored; Rust implementation and verification are future work.
 
 - The authorized `noko/utterance-match` adapter matches normalized wake phrases and ordered intents without a network or model. It keeps original extended grapheme boundaries in the command remainder and returns explicit workflow branch labels.
 - Ordinary regexes retain their fast engine. Advanced lookbehind and backreferences use checked program, repetition, delegate, and backtracking limits. Authored syntax outside the supported Regexpx dialect remains invalid. The matcher checks cancellation between individual patterns.
+
+### 2026-12-01 — Trusted built-in host composition
+
+- Added a per-validated-workflow adapter composition with explicit host-supplied state grants, clock, PublicWeb and discovery ports, credentials, and an unavailable terminus. The authorized runner fixture exercises data, KV and cache, authored configuration, identity and scope rejection, cancellation, local PublicWeb parsing and discovery provider denial without network access.
+- Locked offline Rust 1.100 adapter check, strict all-targets Clippy, focused runner fixture and scoped formatting passed. Complete logs and exit statuses: `target/IMPL-06/builtin-composition-verification/final-{check,clippy,test,format}.{log,exit}`.
+- Application factory wiring and remaining unimplemented built-ins remain open; this composition is constructible by a host through `WorkflowPluginAdapter`.

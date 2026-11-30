@@ -476,3 +476,6 @@ pub mod public_web;
 
 /// Host-bound public discovery workflow.
 pub mod discovery;
+
+/// Trusted per-workflow built-in composition.
+pub mod composition;
