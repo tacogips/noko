@@ -78,6 +78,34 @@ impl MountRollback {
     }
 }
 
+/// An unpredictable, preallocated stage name to persist before any mount mutation.
+///
+/// The identifier is consumed by staging and must never be reused, including
+/// after failures or restart. Recovery must quarantine uncertain stages.
+#[derive(Debug)]
+pub struct MountStageId(String);
+
+impl MountStageId {
+    /// Allocate a fresh name without creating a directory or mount.
+    pub fn new() -> io::Result<Self> {
+        let mut random = [0; 16];
+        let received = getrandom(&mut random[..], GetRandomFlags::empty())?;
+        if received != random.len() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(Self(format!(
+            "noko-oci-{:032x}",
+            u128::from_be_bytes(random)
+        )))
+    }
+
+    /// The helper-generated identifier to persist in the lease journal.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+}
+
 /// A root-owned private mount dedicated to stage directories.
 #[derive(Clone)]
 pub struct MountStageRoot(Arc<Root>);
@@ -133,7 +161,7 @@ impl MountStageRoot {
         source: impl AsFd,
         expected: Identity,
     ) -> Result<MountStage, MountStageError> {
-        self.stage(source, expected, true)
+        self.stage(source, expected, true, MountStageId::new()?)
     }
 
     /// Clone an admitted writable directory into a private, nonrecursive mount.
@@ -144,7 +172,27 @@ impl MountStageRoot {
         source: impl AsFd,
         expected: Identity,
     ) -> Result<MountStage, MountStageError> {
-        self.stage(source, expected, false)
+        self.stage(source, expected, false, MountStageId::new()?)
+    }
+
+    /// Stage using an identifier already recorded durably by the broker.
+    pub fn stage_read_only_with_id(
+        &self,
+        source: impl AsFd,
+        expected: Identity,
+        id: MountStageId,
+    ) -> Result<MountStage, MountStageError> {
+        self.stage(source, expected, true, id)
+    }
+
+    /// Stage writable using an identifier already recorded durably by the broker.
+    pub fn stage_writable_with_id(
+        &self,
+        source: impl AsFd,
+        expected: Identity,
+        id: MountStageId,
+    ) -> Result<MountStage, MountStageError> {
+        self.stage(source, expected, false, id)
     }
 
     fn stage(
@@ -152,6 +200,7 @@ impl MountStageRoot {
         source: impl AsFd,
         expected: Identity,
         read_only: bool,
+        id: MountStageId,
     ) -> Result<MountStage, MountStageError> {
         self.0.verify()?;
         let source = source.as_fd();
@@ -189,14 +238,7 @@ impl MountStageRoot {
             return Err(io::Error::from(rustix::io::Errno::ROFS).into());
         }
 
-        let mut random = [0; 16];
-        let received =
-            getrandom(&mut random[..], GetRandomFlags::empty()).map_err(io::Error::from)?;
-        if received != random.len() {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
-        }
-        let name = format!("noko-oci-{:032x}", u128::from_be_bytes(random));
-        let mut slot = Slot::create(self.0.clone(), name)?;
+        let mut slot = Slot::create(self.0.clone(), id.0)?;
         match slot.attach(&tree, attached, required_options) {
             Ok(()) => Ok(MountStage {
                 slot,

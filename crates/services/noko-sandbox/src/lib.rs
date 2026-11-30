@@ -9,6 +9,8 @@ mod container;
 mod container_run;
 mod credentials;
 #[cfg(target_os = "linux")]
+pub mod mount_broker;
+#[cfg(target_os = "linux")]
 pub mod mount_stage;
 mod plugin_launch;
 mod policy;
