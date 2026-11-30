@@ -4,11 +4,37 @@ use noko_workflow::loop_evidence::{EntryMode, RecoveryLineage};
 
 struct RecoveryStore<'a> {
     store: &'a SqliteStore,
+    id: &'a SessionId,
+    owner: &'a str,
+    name: &'a str,
+    metadata: &'a serde_json::Value,
+    admission: Option<&'a serde_json::Value>,
     lineage: RecoveryLineage,
 }
 impl SessionStore for RecoveryStore<'_> {
     fn load(&self, id: &SessionId) -> Result<SessionSnapshot, StoreError> {
-        let mut snapshot = self.store.load(id)?;
+        if id != self.id {
+            return Err(StoreError::InvalidId);
+        }
+        let loaded = self
+            .store
+            .load_owned_snapshot_with_admission(id, self.owner)?
+            .ok_or_else(|| StoreError::InvalidHistory("recovery ownership changed".into()))?;
+        let mut snapshot = loaded.snapshot;
+        if loaded.workflow_name != self.name
+            || loaded.admission.as_ref() != self.admission
+            || [
+                "_nokoRecoveryWitness",
+                "_nokoLoopOverrideVersion",
+                "_nokoStallOverrideVersion",
+            ]
+            .into_iter()
+            .any(|key| snapshot.metadata.get(key) != self.metadata.get(key))
+        {
+            return Err(StoreError::InvalidHistory(
+                "execution admission changed before recovery".into(),
+            ));
+        }
         if snapshot.recovery_lineage.is_none() {
             snapshot.recovery_lineage = Some(self.lineage.clone());
         }
@@ -89,11 +115,14 @@ impl SqliteExecutionProvider {
         }
         let id = SessionId::new(&input.session_id).map_err(|_| unavailable())?;
         let lock = self.acquire_lock(id.as_str()).await?;
-        let (name, snapshot) = self
+        let loaded = self
             .store
-            .load_owned_snapshot(&id, &principal.id)
+            .load_owned_snapshot_with_admission(&id, &principal.id)
             .map_err(|_| unavailable())?
             .ok_or_else(unavailable)?;
+        let name = loaded.workflow_name;
+        let snapshot = loaded.snapshot;
+        let admission = loaded.admission;
         if snapshot.workflow_id.as_str() != input.workflow_id
             || !matches!(
                 snapshot.status,
@@ -160,13 +189,23 @@ impl SqliteExecutionProvider {
             .factory
             .resolve(&name, instance)
             .map_err(|_| unavailable())?;
+        let (effective_loop_iterations, loop_config) = recover_loop_iterations(
+            &snapshot.metadata,
+            witness,
+            trusted.max_loop_iterations,
+            max_steps,
+            admission.as_ref(),
+        )?;
         let mut expected = json!({
             "definition": trusted.definition.authored(),
             "payloads": trusted.payloads,
             "instance": instance,
             "maxSteps": max_steps,
-            "maxLoopIterations": trusted.max_loop_iterations,
+            "maxLoopIterations": effective_loop_iterations,
         });
+        if let Some(config) = loop_config {
+            expected["loopOverride"] = config;
+        }
         if self.local_routes {
             expected["localRoutes"] = json!(true);
         }
@@ -181,7 +220,7 @@ impl SqliteExecutionProvider {
             resume: true,
             rerun: false,
             max_steps,
-            max_loop_iterations: trusted.max_loop_iterations,
+            max_loop_iterations: effective_loop_iterations,
             stall_recovery: stall_recovery.as_ref(),
             supports_live_cross_workflow: false,
         };
@@ -231,6 +270,7 @@ impl SqliteExecutionProvider {
         };
         let store = self.store.clone();
         let clock = self.clock.clone();
+        let owner = principal.id.clone();
         let task = tokio::spawn(async move {
             let _lock = lock;
             let _guard = guard;
@@ -245,12 +285,17 @@ impl SqliteExecutionProvider {
                 resume: true,
                 rerun: false,
                 max_steps,
-                max_loop_iterations: trusted.max_loop_iterations,
+                max_loop_iterations: effective_loop_iterations,
                 stall_recovery: stall_recovery.as_ref(),
                 supports_live_cross_workflow: false,
             };
             let recovery_store = RecoveryStore {
                 store: &store,
+                id: &id,
+                owner: &owner,
+                name: &name,
+                metadata: &snapshot.metadata,
+                admission: admission.as_ref(),
                 lineage,
             };
             let runtime = SequentialRun {
@@ -261,7 +306,7 @@ impl SqliteExecutionProvider {
                 cancel,
             };
             let result = runner
-                .run_sequential_published(request, &context, id, &runtime, &recovery_store)
+                .run_sequential_published(request, &context, id.clone(), &runtime, &recovery_store)
                 .await;
             let _ = completion_tx.send(true);
             result

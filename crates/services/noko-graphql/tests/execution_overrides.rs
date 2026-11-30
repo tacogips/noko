@@ -390,7 +390,12 @@ async fn repeated_node_step_policies_are_restored_on_owner_resume() {
         "EXECUTION_FAILED"
     );
     let id = SessionId::new(session.lock().unwrap().clone().unwrap()).unwrap();
-    let (_, snapshot) = store.load_owned_snapshot(&id, "owner").unwrap().unwrap();
+    let loaded = store
+        .load_owned_snapshot_with_admission(&id, "owner")
+        .unwrap()
+        .unwrap();
+    let admission = loaded.admission.unwrap();
+    let snapshot = loaded.snapshot;
     assert_eq!(
         snapshot.executions.last().unwrap().failure_kind,
         Some(FailureKind::Stalled)
@@ -409,7 +414,7 @@ async fn repeated_node_step_policies_are_restored_on_owner_resume() {
     suspended.current_step_id = Some(StepId::new("second").unwrap());
     suspended.executions.clear();
     store
-        .create_owned_snapshot(&suspended, "owner", "trusted")
+        .create_owned_snapshot_with_admission(&suspended, "owner", "trusted", &admission)
         .unwrap();
     let mut tampered = suspended.clone();
     let tampered_id = SessionId::new(uuid::Uuid::new_v4().to_string()).unwrap();
@@ -418,7 +423,7 @@ async fn repeated_node_step_policies_are_restored_on_owner_resume() {
     tampered.metadata["_nokoRecoveryWitness"]["stallRecovery"]["effective"]["second"]["stallThresholdSeconds"] =
         json!(5);
     store
-        .create_owned_snapshot(&tampered, "owner", "trusted")
+        .create_owned_snapshot_with_admission(&tampered, "owner", "trusted", &admission)
         .unwrap();
     let mut deleted = suspended.clone();
     let deleted_id = SessionId::new(uuid::Uuid::new_v4().to_string()).unwrap();
@@ -429,7 +434,7 @@ async fn repeated_node_step_policies_are_restored_on_owner_resume() {
         .unwrap()
         .remove("stallRecovery");
     store
-        .create_owned_snapshot(&deleted, "owner", "trusted")
+        .create_owned_snapshot_with_admission(&deleted, "owner", "trusted", &admission)
         .unwrap();
     let resume = |id: &SessionId| ResumeSessionInput {
         workflow_id: "fixture".into(),

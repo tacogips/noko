@@ -65,10 +65,20 @@ impl ExecutionFactory for Factory {
         name: &str,
         instance: Option<&str>,
     ) -> Result<TrustedWorkflow, ExecutionRejection> {
-        if name != "trusted" || instance.is_some() {
+        if !["trusted", "cyclic"].contains(&name) || instance.is_some() {
             return Err(ExecutionRejection {
                 code: "NOT_FOUND".into(),
                 message: "Unknown workflow".into(),
+            });
+        }
+        if name == "cyclic" {
+            return Ok(TrustedWorkflow {
+                name: name.into(),
+                definition: WorkflowDefinition::materialize(serde_json::from_value(json!({
+                    "id":"cycle", "nodes":[{"id":"start","kind":"projection"}],
+                    "transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"start"}}]
+                })).unwrap()).unwrap(),
+                payloads: NodePayloads::new(), catalog: PluginCatalog::default(), actions: vec![], max_loop_iterations: 3,
             });
         }
         Ok(TrustedWorkflow {
@@ -99,7 +109,17 @@ impl ExecutionFactory for Factory {
                         deadline: self.0.now(),
                     },
                 ),
-            ]),
+            ])
+            .into_iter()
+            .filter(|(id, _)| {
+                workflow
+                    .definition
+                    .authored()
+                    .nodes
+                    .iter()
+                    .any(|n| &n.id == id)
+            })
+            .collect(),
             monitored: Arc::new(MonitoredDriver {
                 nodes: BTreeMap::new(),
                 clock: self.0.clone(),
@@ -237,6 +257,39 @@ async fn full_application_routes_local_execution_and_enforces_owner() {
         message.payload,
         json!({"primary":true,"secondary":false,"answer":42,"_rielaInput":{"communicationIds":[],"messages":[],"sourceStepIds":[],"stepId":"start","workflowExecutionId":id.as_str()}})
     );
+    for (arguments, count) in [
+        ("", 4),
+        (", maxLoopIterations: 1", 2),
+        (", maxLoopIterations: 1, maxSteps: 5", 5),
+        (", maxSteps: 1", 1),
+    ] {
+        let mutation = format!(
+            "mutation {{ executeWorkflow(input: {{workflowName: \"cyclic\"{arguments}}}) {{ sessionId status exitCode }} }}"
+        );
+        let (_, response) = post(address, "Authorization: Bearer operate\r\n", &mutation).await;
+        assert!(response.get("errors").is_none(), "{response}");
+        let result = &response["data"]["executeWorkflow"];
+        assert_eq!(result["status"], "failed");
+        assert_ne!(result["exitCode"], 0);
+        let id = SessionId::new(result["sessionId"].as_str().unwrap()).unwrap();
+        let (_, snapshot) = reopened
+            .load_owned_snapshot(&id, "fixture")
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.executions.len(), count);
+        assert_eq!(snapshot.messages.len(), count);
+        assert!(format!("{:?}", snapshot.failure_kind).contains("MaxStepsExceeded"));
+        assert_eq!(
+            snapshot.metadata["_nokoRecoveryWitness"]["maxLoopIterations"],
+            if arguments.contains("maxLoopIterations") {
+                1
+            } else {
+                3
+            }
+        );
+    }
+    let (_, invalid) = post(address, "Authorization: Bearer operate\r\n", "mutation { executeWorkflow(input: {workflowName: \"cyclic\", maxLoopIterations: 0}) { sessionId } }").await;
+    assert!(invalid.get("errors").is_some(), "{invalid}");
     stop.cancel();
     server.await.unwrap().unwrap();
 }

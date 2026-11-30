@@ -34,6 +34,9 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+#[path = "execution_rerun/admission.rs"]
+mod admission;
+
 struct Output(Mutex<Option<oneshot::Sender<String>>>);
 impl MonitoredOutput for Output {
     fn validate_and_stage(
@@ -190,13 +193,18 @@ async fn graphql_rerun_runs_with_source_inbox_and_owner_bound_lineage() {
         EmptySubscription,
     )
     .finish();
-    let execute = schema.execute(Request::new("mutation { executeWorkflow(input: {workflowName: \"trusted\", runtimeVariables: {primary: true, priorReviewFeedback: \"stale\", findings: [{severity: \"high\", message: \"fix it\", targetStepId: \"wait\"}, {severity: \"low\", message: \"ignore\"}]}, maxSteps: 2}) { sessionId status } }").data(principal("owner"))).await;
+    let execute = schema.execute(Request::new("mutation { executeWorkflow(input: {workflowName: \"trusted\", runtimeVariables: {primary: true, priorReviewFeedback: \"stale\", findings: [{severity: \"high\", message: \"fix it\", targetStepId: \"wait\"}, {severity: \"low\", message: \"ignore\"}]}, maxSteps: 2, maxLoopIterations: 1}) { sessionId status } }").data(principal("owner"))).await;
     assert!(execute.errors.is_empty(), "{:?}", execute.errors);
     let result = execute.data.into_json().unwrap();
     assert_eq!(result["executeWorkflow"]["status"], "completed");
     let source_id =
         SessionId::new(result["executeWorkflow"]["sessionId"].as_str().unwrap()).unwrap();
-    let before = store.load(&source_id).unwrap();
+    let loaded = store
+        .load_owned_snapshot_with_admission(&source_id, "owner")
+        .unwrap()
+        .unwrap();
+    let commitment = loaded.admission.unwrap();
+    let before = loaded.snapshot;
     // Preserve the real reviewed prefix, execute the selected target, reopen SQLite,
     // then invoke the ordinary GraphQL path for a different target.
     {
@@ -214,31 +222,6 @@ async fn graphql_rerun_runs_with_source_inbox_and_owner_bound_lineage() {
             .validate_with_payloads(trusted.definition.clone(), &trusted.payloads, &validation)
             .unwrap();
         let target = StepId::new("wait").unwrap();
-        struct OwnedFirst<'a> {
-            store: &'a SqliteStore,
-            created: std::sync::atomic::AtomicBool,
-        }
-        impl SessionStore for OwnedFirst<'_> {
-            fn load(&self, id: &SessionId) -> Result<SessionSnapshot, noko_session::StoreError> {
-                self.store.load(id)
-            }
-            fn save(&self, snapshot: &SessionSnapshot) -> Result<(), noko_session::StoreError> {
-                if !self.created.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    self.store
-                        .create_owned_snapshot(snapshot, "owner", "trusted")
-                } else {
-                    self.store.save(snapshot)
-                }
-            }
-            fn review_receipt(
-                &self,
-                session: &SessionId,
-                execution: &noko_session::ExecutionId,
-            ) -> Result<Option<noko_session::AcceptedReviewReceipt>, noko_session::StoreError>
-            {
-                self.store.review_receipt(session, execution)
-            }
-        }
         struct FailWait(DispatchDriver);
         impl noko_runner::runner::execution::StepExecutionDriver for FailWait {
             fn history_input(
@@ -293,10 +276,7 @@ async fn graphql_rerun_runs_with_source_inbox_and_owner_bound_lineage() {
                 self.0.publish_step(step, snapshot, execution)
             }
         }
-        let owned = OwnedFirst {
-            store: store.as_ref(),
-            created: std::sync::atomic::AtomicBool::new(false),
-        };
+        let owned = admission::OwnedFirst::new(&store, &commitment);
         let failed_id = SessionId::new("failed-mixed-source").unwrap();
         let failing_driver = FailWait(
             factory
@@ -443,6 +423,16 @@ async fn graphql_rerun_runs_with_source_inbox_and_owner_bound_lineage() {
         (snapshots, owners)
     };
     let initial_counts = counts();
+    for tampered in admission::tampered_loop_admissions(&before) {
+        store.save(&tampered).unwrap();
+        let rejected = schema
+            .execute(Request::new(mutation("wait")).data(principal("owner")))
+            .await;
+        assert!(!rejected.errors.is_empty());
+        assert_eq!(store.load(&source_id).unwrap(), tampered);
+        assert_eq!(counts(), initial_counts);
+    }
+    store.save(&before).unwrap();
     for (owner, step) in [("other", "wait"), ("owner", "absent")] {
         let rejected = schema
             .execute(Request::new(mutation(step)).data(principal(owner)))
@@ -463,10 +453,16 @@ async fn graphql_rerun_runs_with_source_inbox_and_owner_bound_lineage() {
     assert_eq!(result["lineage"]["sourceStepId"], "wait");
     let new_id = SessionId::new(result["sessionId"].as_str().unwrap()).unwrap();
     assert_ne!(new_id, source_id);
-    let (_, destination) = store
-        .load_owned_snapshot(&new_id, "owner")
+    let loaded = store
+        .load_owned_snapshot_with_admission(&new_id, "owner")
         .unwrap()
         .unwrap();
+    assert_eq!(loaded.admission.unwrap(), commitment);
+    let destination = loaded.snapshot;
+    assert_eq!(
+        destination.metadata["_nokoRecoveryWitness"]["loopOverride"]["input"],
+        1
+    );
     assert_eq!(destination.status, SessionStatus::Completed);
     assert_eq!(destination.executions.len(), 1);
     assert_eq!(destination.executions[0].step_id.as_str(), "wait");

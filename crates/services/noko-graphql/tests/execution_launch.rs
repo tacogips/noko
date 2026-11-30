@@ -401,16 +401,28 @@ async fn real_resume_reopens_sqlite_and_rejects_contended_or_wrong_owner() {
         .execute_workflow(&principal("owner"), input())
         .await
         .unwrap();
-    let (_, mut snapshot) = store
-        .load_owned_snapshot(&SessionId::new(completed.session_id).unwrap(), "owner")
+    let loaded = store
+        .load_owned_snapshot_with_admission(&SessionId::new(completed.session_id).unwrap(), "owner")
         .unwrap()
         .unwrap();
+    let admission = loaded.admission.unwrap();
+    let mut snapshot = loaded.snapshot;
     let id = SessionId::new(uuid::Uuid::new_v4().to_string()).unwrap();
     snapshot.session_id = id.clone();
     snapshot.root_session_id = id.clone();
     snapshot.status = SessionStatus::Suspended;
     snapshot.current_step_id = Some(StepId::new("start").unwrap());
     snapshot.executions.clear();
+    let modern = snapshot.clone();
+    snapshot
+        .metadata
+        .as_object_mut()
+        .unwrap()
+        .remove("_nokoLoopOverrideVersion");
+    snapshot.metadata["_nokoRecoveryWitness"]
+        .as_object_mut()
+        .unwrap()
+        .remove("loopOverride");
     store
         .create_owned_snapshot(&snapshot, "owner", "trusted")
         .unwrap();
@@ -457,22 +469,30 @@ async fn real_resume_reopens_sqlite_and_rejects_contended_or_wrong_owner() {
         snapshot
     );
     drop(lock);
-    for missing in [true, false] {
-        let mut incompatible = snapshot.clone();
+    for alteration in 0..5 {
+        let mut incompatible = modern.clone();
         let other_id = SessionId::new(uuid::Uuid::new_v4().to_string()).unwrap();
         incompatible.session_id = other_id.clone();
         incompatible.root_session_id = other_id.clone();
-        if missing {
-            incompatible
-                .metadata
-                .as_object_mut()
-                .unwrap()
-                .remove("_nokoRecoveryWitness");
-        } else {
-            incompatible.metadata["_nokoRecoveryWitness"]["definition"]["id"] = json!("drift");
+        match alteration {
+            0 => {
+                incompatible
+                    .metadata
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("_nokoRecoveryWitness");
+            }
+            1 => incompatible.metadata["_nokoRecoveryWitness"]["definition"]["id"] = json!("drift"),
+            2 => incompatible.metadata = snapshot.metadata.clone(),
+            3 => {
+                incompatible.metadata["_nokoLoopOverrideVersion"]["input"] = json!(1);
+                incompatible.metadata["_nokoRecoveryWitness"]["loopOverride"]["input"] = json!(1);
+                incompatible.metadata["_nokoRecoveryWitness"]["maxLoopIterations"] = json!(1);
+            }
+            _ => incompatible.metadata["_nokoRecoveryWitness"]["maxSteps"] = json!(1),
         }
         store
-            .create_owned_snapshot(&incompatible, "owner", "trusted")
+            .create_owned_snapshot_with_admission(&incompatible, "owner", "trusted", &admission)
             .unwrap();
         let bad = ResumeSessionInput {
             workflow_id: "fixture".into(),
@@ -579,10 +599,11 @@ async fn resumed_runner_survives_waiter_abort_and_can_be_stopped() {
         .execute_workflow(&principal("owner"), input())
         .await
         .unwrap();
-    let (_, mut snapshot) = store
-        .load_owned_snapshot(&SessionId::new(finished.session_id).unwrap(), "owner")
+    let loaded = store
+        .load_owned_snapshot_with_admission(&SessionId::new(finished.session_id).unwrap(), "owner")
         .unwrap()
         .unwrap();
+    let mut snapshot = loaded.snapshot;
     let id = SessionId::new(uuid::Uuid::new_v4().to_string()).unwrap();
     snapshot.session_id = id.clone();
     snapshot.root_session_id = id.clone();
@@ -590,7 +611,12 @@ async fn resumed_runner_survives_waiter_abort_and_can_be_stopped() {
     snapshot.current_step_id = Some(StepId::new("start").unwrap());
     snapshot.executions.clear();
     store
-        .create_owned_snapshot(&snapshot, "owner", "trusted")
+        .create_owned_snapshot_with_admission(
+            &snapshot,
+            "owner",
+            "trusted",
+            &loaded.admission.unwrap(),
+        )
         .unwrap();
     let (tx, rx) = oneshot::channel();
     let slow = Arc::new(Factory {
@@ -738,7 +764,11 @@ async fn local_routes_graphql_owner_snapshot_and_resume() {
             .unwrap()
             .is_none()
     );
-    let (_, snapshot) = reopened.load_owned_snapshot(&id, "owner").unwrap().unwrap();
+    let loaded = reopened
+        .load_owned_snapshot_with_admission(&id, "owner")
+        .unwrap()
+        .unwrap();
+    let snapshot = loaded.snapshot;
     assert!(
         reopened
             .review_receipt(&id, &snapshot.executions[0].execution_id)
@@ -767,7 +797,12 @@ async fn local_routes_graphql_owner_snapshot_and_resume() {
     suspended.messages.clear();
     suspended.variables = json!({"primary":false,"secondary":true,"answer":42});
     store
-        .create_owned_snapshot(&suspended, "owner", "trusted")
+        .create_owned_snapshot_with_admission(
+            &suspended,
+            "owner",
+            "trusted",
+            &loaded.admission.unwrap(),
+        )
         .unwrap();
     let request = || ResumeSessionInput {
         workflow_id: "fixture".into(),

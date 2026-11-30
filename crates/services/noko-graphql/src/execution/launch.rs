@@ -75,6 +75,7 @@ struct OwnedStore<'a> {
     id: SessionId,
     owner: &'a str,
     name: &'a str,
+    admission: &'a serde_json::Value,
     created: Mutex<bool>,
 }
 impl SessionStore for OwnedStore<'_> {
@@ -102,8 +103,12 @@ impl SessionStore for OwnedStore<'_> {
                     "first snapshot must be created".into(),
                 ));
             }
-            self.store
-                .create_owned_snapshot(snapshot, self.owner, self.name)?;
+            self.store.create_owned_snapshot_with_admission(
+                snapshot,
+                self.owner,
+                self.name,
+                self.admission,
+            )?;
             *created = true;
             Ok(())
         } else {
@@ -310,6 +315,55 @@ fn unavailable() -> ExecutionRejection {
     )
 }
 
+fn loop_admission(input: Option<u64>, trusted: u64, max_steps: Option<u64>) -> serde_json::Value {
+    json!({
+        "version": 1,
+        "input": input,
+        "trusted": trusted,
+        "effective": input.unwrap_or(trusted),
+        "maxSteps": max_steps,
+    })
+}
+
+fn recover_loop_iterations(
+    metadata: &serde_json::Value,
+    witness: &serde_json::Value,
+    trusted: u64,
+    max_steps: Option<u64>,
+    admission: Option<&serde_json::Value>,
+) -> Result<(u64, Option<serde_json::Value>), ExecutionRejection> {
+    match (
+        metadata.get("_nokoLoopOverrideVersion"),
+        witness.get("loopOverride"),
+        admission,
+    ) {
+        (None, None, None) => Ok((trusted, None)),
+        (Some(marker), Some(config), Some(admission)) => {
+            let input = match config.get("input") {
+                Some(serde_json::Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .filter(|n| *n > 0 && *n <= i32::MAX as u64)
+                        .ok_or_else(unavailable)?,
+                ),
+                None => return Err(unavailable()),
+            };
+            let expected = json!({"version": 1, "input": input, "trusted": trusted});
+            let effective = input.unwrap_or(trusted);
+            if *config != expected
+                || *marker != expected
+                || *admission != loop_admission(input, trusted, max_steps)
+                || witness["maxLoopIterations"].as_u64() != Some(effective)
+            {
+                return Err(unavailable());
+            }
+            Ok((effective, Some(expected)))
+        }
+        _ => Err(unavailable()),
+    }
+}
+
 #[async_trait]
 impl ExecutionProvider for SqliteExecutionProvider {
     async fn workflow_execution(
@@ -329,7 +383,6 @@ impl ExecutionProvider for SqliteExecutionProvider {
         }
         if input.node_patch.is_some()
             || input.max_concurrency.is_some()
-            || input.max_loop_iterations.is_some()
             || input.disable_default_loop_guard.is_some()
             || input.default_timeout_ms.is_some()
             || input.bot_id.is_some()
@@ -349,6 +402,14 @@ impl ExecutionProvider for SqliteExecutionProvider {
                     .ok_or_else(|| reject("INVALID_EXECUTION", "maxSteps must be positive"))
             })
             .transpose()?;
+        let loop_override = input
+            .max_loop_iterations
+            .map(|n| {
+                u64::try_from(n).ok().filter(|n| *n > 0).ok_or_else(|| {
+                    reject("INVALID_EXECUTION", "maxLoopIterations must be positive")
+                })
+            })
+            .transpose()?;
         let variables = input
             .runtime_variables
             .map(|v| v.to_value().into_json())
@@ -358,6 +419,8 @@ impl ExecutionProvider for SqliteExecutionProvider {
         let trusted = self
             .factory
             .resolve(&input.workflow_name, input.instance_identity.as_deref())?;
+        let effective_loop_iterations = loop_override.unwrap_or(trusted.max_loop_iterations);
+        let admission = loop_admission(loop_override, trusted.max_loop_iterations, max_steps);
         let context = ValidationContext {
             catalog: &trusted.catalog,
             actions: &trusted.actions,
@@ -369,7 +432,7 @@ impl ExecutionProvider for SqliteExecutionProvider {
             resume: false,
             rerun: false,
             max_steps,
-            max_loop_iterations: trusted.max_loop_iterations,
+            max_loop_iterations: effective_loop_iterations,
             stall_recovery: stall_recovery.as_ref(),
             supports_live_cross_workflow: false,
         };
@@ -399,12 +462,15 @@ impl ExecutionProvider for SqliteExecutionProvider {
         } else {
             None
         };
+        let loop_config =
+            json!({"version": 1, "input": loop_override, "trusted": trusted.max_loop_iterations});
         let mut witness = json!({
             "definition": trusted.definition.authored(),
             "payloads": trusted.payloads,
             "instance": input.instance_identity,
             "maxSteps": max_steps,
-            "maxLoopIterations": trusted.max_loop_iterations,
+            "maxLoopIterations": effective_loop_iterations,
+            "loopOverride": loop_config,
         });
         if let Some(policy) = &stall_recovery {
             witness["stallRecovery"] = json!({"input": policy, "effective": effective_stall});
@@ -412,7 +478,8 @@ impl ExecutionProvider for SqliteExecutionProvider {
         if self.local_routes {
             witness["localRoutes"] = json!(true);
         }
-        let mut metadata = json!({"_nokoRecoveryWitness": witness});
+        let mut metadata =
+            json!({"_nokoRecoveryWitness": witness, "_nokoLoopOverrideVersion": loop_config});
         if stall_recovery.is_some() {
             metadata["_nokoStallOverrideVersion"] = json!(1);
         }
@@ -445,6 +512,7 @@ impl ExecutionProvider for SqliteExecutionProvider {
                 id: id.clone(),
                 owner: &owner,
                 name: &trusted.name,
+                admission: &admission,
                 created: Mutex::new(false),
             };
             let context = ValidationContext {
@@ -458,7 +526,7 @@ impl ExecutionProvider for SqliteExecutionProvider {
                 resume: false,
                 rerun: false,
                 max_steps,
-                max_loop_iterations: trusted.max_loop_iterations,
+                max_loop_iterations: effective_loop_iterations,
                 stall_recovery: stall_recovery.as_ref(),
                 supports_live_cross_workflow: false,
             };
@@ -621,3 +689,36 @@ impl ExecutionProvider for SqliteExecutionProvider {
 #[cfg(all(test, unix))]
 #[path = "launch_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod loop_override_tests {
+    use super::*;
+
+    #[test]
+    fn durable_loop_config_checks_both_markers_and_trusted_default() {
+        let config = json!({"version": 1, "input": 2, "trusted": 3});
+        let metadata = json!({"_nokoLoopOverrideVersion": config});
+        let witness = json!({"loopOverride": config, "maxLoopIterations": 2});
+        let admission = loop_admission(Some(2), 3, Some(5));
+        let check = |metadata: &_, witness: &_, trusted, steps, admission| {
+            recover_loop_iterations(metadata, witness, trusted, steps, admission)
+        };
+        assert_eq!(
+            check(&metadata, &witness, 3, Some(5), Some(&admission))
+                .unwrap()
+                .0,
+            2
+        );
+        assert!(check(&json!({}), &witness, 3, Some(5), Some(&admission)).is_err());
+        assert!(check(&metadata, &json!({}), 3, Some(5), Some(&admission)).is_err());
+        assert!(check(&metadata, &witness, 4, Some(5), Some(&admission)).is_err());
+        assert!(check(&metadata, &witness, 3, Some(6), Some(&admission)).is_err());
+        assert!(check(&metadata, &witness, 3, Some(5), None).is_err());
+        assert_eq!(check(&json!({}), &json!({}), 0, None, None).unwrap().0, 0);
+        assert!(check(&json!({}), &json!({}), 3, Some(5), Some(&admission)).is_err());
+        let edited = json!({"version": 1, "input": 1, "trusted": 3});
+        let metadata = json!({"_nokoLoopOverrideVersion": edited});
+        let witness = json!({"loopOverride": edited, "maxLoopIterations": 1});
+        assert!(check(&metadata, &witness, 3, Some(5), Some(&admission)).is_err());
+    }
+}

@@ -1,7 +1,7 @@
 //! Owner-bound ordinary rerun admission and execution.
 use super::*;
 use noko_runner::runner::rerun::{history, reachable_steps};
-use noko_session::{ExecutionStatus, MessageLifecycleStatus, RerunCommit, RerunStore};
+use noko_session::{ExecutionStatus, MessageLifecycleStatus, RerunCommit};
 use noko_workflow::{
     loop_evidence::{EntryMode, RecoveryLineage},
     model::{StepId, TransitionTarget},
@@ -15,11 +15,14 @@ impl SqliteExecutionProvider {
     ) -> Result<SessionMutationPayload, ExecutionRejection> {
         let source_id = SessionId::new(&input.session_id).map_err(|_| unavailable())?;
         let source_lock = self.acquire_lock(source_id.as_str()).await?;
-        let (name, source) = self
+        let loaded = self
             .store
-            .load_owned_snapshot(&source_id, &principal.id)
+            .load_owned_snapshot_with_admission(&source_id, &principal.id)
             .map_err(|_| unavailable())?
             .ok_or_else(unavailable)?;
+        let name = loaded.workflow_name;
+        let source = loaded.snapshot;
+        let admission = loaded.admission;
         if source.workflow_id.as_str() != input.workflow_id {
             return Err(unavailable());
         }
@@ -59,8 +62,18 @@ impl SqliteExecutionProvider {
             .factory
             .resolve(&name, instance)
             .map_err(|_| unavailable())?;
+        let (effective_loop_iterations, loop_config) = recover_loop_iterations(
+            &source.metadata,
+            witness,
+            trusted.max_loop_iterations,
+            max_steps,
+            admission.as_ref(),
+        )?;
         let mut expected = json!({"definition":trusted.definition.authored(), "payloads":trusted.payloads,
-            "instance":instance, "maxSteps":max_steps, "maxLoopIterations":trusted.max_loop_iterations});
+            "instance":instance, "maxSteps":max_steps, "maxLoopIterations":effective_loop_iterations});
+        if let Some(config) = loop_config {
+            expected["loopOverride"] = config;
+        }
         if self.local_routes {
             expected["localRoutes"] = json!(true);
         }
@@ -75,7 +88,7 @@ impl SqliteExecutionProvider {
             resume: false,
             rerun: true,
             max_steps,
-            max_loop_iterations: trusted.max_loop_iterations,
+            max_loop_iterations: effective_loop_iterations,
             stall_recovery: stall.as_ref(),
             supports_live_cross_workflow: false,
         };
@@ -218,17 +231,20 @@ impl SqliteExecutionProvider {
             }
             let mut destinations = self.rerun_destinations.lock().map_err(|_| unavailable())?;
             self.store
-                .commit_rerun(&RerunCommit {
-                    expected_source: source,
-                    expected_ancestors: review.ancestors,
-                    selected_execution_ids: vec![],
-                    review_execution_ids: review.execution_ids,
-                    expected_review_receipts: review.receipt_bindings,
-                    preserve_history: false,
-                    destination: destination.clone(),
-                    owner: principal.id.clone(),
-                    workflow_name: name,
-                })
+                .commit_rerun_with_admission(
+                    &RerunCommit {
+                        expected_source: source,
+                        expected_ancestors: review.ancestors,
+                        selected_execution_ids: vec![],
+                        review_execution_ids: review.execution_ids,
+                        expected_review_receipts: review.receipt_bindings,
+                        preserve_history: false,
+                        destination: destination.clone(),
+                        owner: principal.id.clone(),
+                        workflow_name: name,
+                    },
+                    admission.as_ref(),
+                )
                 .map_err(|_| unavailable())?;
             destinations.insert(input.session_id.clone(), destination_id.as_str().into());
             runs.insert(
@@ -264,7 +280,7 @@ impl SqliteExecutionProvider {
                 resume: false,
                 rerun: true,
                 max_steps,
-                max_loop_iterations: trusted.max_loop_iterations,
+                max_loop_iterations: effective_loop_iterations,
                 stall_recovery: stall.as_ref(),
                 supports_live_cross_workflow: false,
             };

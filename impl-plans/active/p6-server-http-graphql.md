@@ -726,3 +726,15 @@ S1 watchdog override draft verification update: the fixture was repaired; final 
 ### 2026-12-01 — Combined Server and GraphQL regression suite
 
 - The locked offline Server and GraphQL suites passed all 208 tests with four test threads, including live-workspace composition fixtures, rerun admission, handover, and transport paths. Evidence: `target/IMPL-06/phase6-regression-audit/latest-server-graphql-nextest.log`.
+
+### 2026-12-01 — S1 GraphQL loop allowance partial
+
+- Implemented positive `maxLoopIterations` admission and reused the sequential runner's total budget for launch, recovery, and rerun. `maxSteps` retains precedence; trusted zero remains valid. The four other execution settings remain unsupported.
+- Authenticated cyclic HTTP and GraphQL rerun regressions passed with locked offline selected targets. Evidence: `target/IMPL-06/graphql-loop-override-implementation/`.
+- The initial two-copy implementation could not detect coordinated removal or editing. The durable admission follow-up below closes that gap.
+
+### 2026-12-01 — S1 durable loop admission
+
+- [x] Launch creates the immutable SQLite commitment atomically with owner and snapshot. Resume validates it at admission and again at the runner's load. Rerun rechecks and copies the exact commitment in the transaction that creates its destination. Genuine legacy rows still use the trusted default. Coordinated deletion or editing of the mutable markers, and changes to explicit step limits, fail recovery and rerun.
+- [x] The locked offline SQLite history suite passed 28 tests. The scoped GraphQL suite passed 35 tests and strict Clippy. Independent verification passed 13 GraphQL tests covering launch, rerun, overrides, and the acceptance helper. The authenticated HTTP fixture verified the cyclic default, override, explicit `maxSteps` precedence, and invalid-input handling.
+- [x] `mise run formal:verify` built all 162 Lean jobs. `NokoSpec.Services.ExecutionAdmission` models the typed acceptance rule, legacy default, marker removal, and explicit step limit precedence. The proof assumes the owner-bound store record supplied to the model. Evidence: `target/IMPL-06/phase6-regression-audit/graphql-loop-admission-0c8865d/`.

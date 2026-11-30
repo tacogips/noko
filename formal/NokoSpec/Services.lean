@@ -1,6 +1,7 @@
 import NokoSpec.Services.ApiKeyAdmission
 import NokoSpec.Services.BotPairingAuth
 import NokoSpec.Services.ContainerSelection
+import NokoSpec.Services.ExecutionAdmission
 import NokoSpec.Services.HttpAdmission
 import NokoSpec.Services.PluginGraphqlAdmission
 import NokoSpec.Services.PluginSystem
