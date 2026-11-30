@@ -1,0 +1,184 @@
+{
+  "taskId": "impl-05-cont-pkg-registry",
+  "workflowMode": "issue-resolution",
+  "issueReference": "IMPL-05-CONT",
+  "implementationBranch": "impl/p5-work-dirtxn-retention-pkg-registry",
+  "baseBranch": "main",
+  "gitPush": false,
+  "originalHead": "3fde0903d91cec73c5cb25d960adc0d2e1cdfc0d",
+  "sourceManifest": "impl-plans/active/impl-05-p5-work-dirtxn-retention-pkg-registry-dispatch.json",
+  "designDocPaths": [
+    "design-docs/specs/design-work-pkg-registry.md",
+    "design-docs/specs/decisions.md"
+  ],
+  "codexAgentReferences": [],
+  "repositoryAgentReferences": {
+    "rustImplementation": ".claude/agents/rust-coding.md",
+    "independentVerification": ".claude/agents/check-and-test-after-modify.md",
+    "rustStandards": ".codex/skills/rust-coding-standards/SKILL.md"
+  },
+  "evidenceRoot": "tmp/impl-05-cont-pkg-registry",
+  "commandEnvironment": {
+    "CARGO_TERM_QUIET": "true",
+    "CARGO_HOME": "/Users/taco/gits/tacogips/noko/.mise/cache/cargo",
+    "SCCACHE_DIR": "/Users/taco/gits/tacogips/noko/.mise/cache/sccache",
+    "RUSTC_WRAPPER": "sccache",
+    "CARGO_TARGET_DIR": "/Users/taco/gits/tacogips/noko-impl-05/target",
+    "NEXTEST_STATUS_LEVEL": "fail",
+    "NEXTEST_FAILURE_OUTPUT": "immediate-final",
+    "NEXTEST_HIDE_PROGRESS_BAR": "1"
+  },
+  "reviewContext": {
+    "issueReference": "IMPL-05-CONT",
+    "userProblem": "Complete the two remaining Phase 5 crates from the integrated checkpoint.",
+    "requiredOutcomes": [
+      "Complete the original registry T3–T5 and package T1–T2 contracts and their complete checklists.",
+      "The registry wave publishes its tested view contract before the package wave implements the producer.",
+      "Run the required verification and independent review before recording Phase 5 completion."
+    ],
+    "constraints": [
+      "Preserve Option A, D12, D16, D20 and D22 and all integrated predecessor files.",
+      "Use the same working directory for both waves. Before each edit, read current contents, compare the pre-edit SHA-256 (or absence) to the expected state, and retain an immutable task-local intent snapshot. Record the post-edit hash. Reconcile drift serially after joining, preserving unrelated changes and repeating affected checks.",
+      "Only the runner commits the accepted design and plans before fanout. For every authorized local commit, keep inherited identity and hooks, apply AGENTS.md Git Email Privacy Gate to effective identities, staged snapshots and final messages, and verify raw commit objects. Exclude attribution, co-authorship, logs, caches, secrets and runtime artifacts.",
+      "Use foreground commands in the declared environment. Store complete per-command logs and exit statuses in distinct task-local evidence directories under target/. Keep an executed test count for each scoped crate."
+    ],
+    "nonGoals": [
+      "Additional worktrees, Git configuration changes, hook bypasses, tags, pushes and merges.",
+      "Changes to foundation crates, integrated predecessor plans, root Cargo.toml or the original dispatch manifest."
+    ],
+    "designDecisionsAndRationale": [
+      {
+        "decision": "IMPL-05-CONT-DES-01 and DES-03",
+        "rationale": "The safe Unix opener verifies the packages directory and opens the existing regular lock read-only. The foundation owns flock operations."
+      },
+      {
+        "decision": "IMPL-05-CONT-DES-02",
+        "rationale": "The publication record provides an independent expected digest for a plugin-only tree."
+      },
+      {
+        "decision": "Amendment 2026-11-29 round 1: Pin sha256-chunks-v1 to the Riela workflow history writer.",
+        "rationale": "p5-06-noko-registry can resume using the Gear table and chunk boundaries from WorkflowSnapshotChunks.swift at 1ef4e014f076884356fb6bab608ac72bef31b64c. The history_chunks_reference regression checks the six persisted chunks, reconstruction and corrupt-chunk preservation."
+      }
+    ],
+    "sourcePaths": [
+      "design-docs/specs/design-work-pkg-registry.md",
+      "design-docs/specs/decisions.md",
+      "formal/NokoSpec/Runtime/PkgRegistryResolve.lean",
+      "formal/NokoSpec/Runtime/DirTxnAtomicity.lean",
+      "impl-plans/active/p5-06-noko-registry.md",
+      "impl-plans/active/p5-07-noko-pkg.md",
+      "impl-plans/active/impl-05-p5-work-dirtxn-retention-pkg-registry-dispatch.json",
+      "impl-plans/HANDOVER.md"
+    ],
+    "intentionalTradeoffs": [
+      "Hold Shared through installed tree verification so a writer waits until the reader has a consistent result.",
+      "Reuse the publication record checksum to verify plugin-only trees without adding a workflow manifest."
+    ],
+    "supportedEdgeCases": [
+      "Stale version and blank reason preserve the definition document, version and ordered history.",
+      "Winning installed digest mismatch fails without fallback. Locked replay mismatch preserves installed state and lockfile.",
+      "Read-only lock acquisition, pending journals and plugin-only publication checksum validation follow design section 5.3."
+    ],
+    "outOfScopeEdgeCases": [
+      "Loading legacy native-bundle packages via dlopen (intentionally inspected read-only and rejected fail-closed before execution).",
+      "Auto-repairing corrupt workflow history chunks or mutating disk on ambiguous dirtxn/pkgtxn recovery states (intentionally fails closed).",
+      "External subprocess archive tools (ditto, zip, unzip, zipinfo) and shell execution via sh -c (intentionally forbidden).",
+      "Phase 6+ CLI/GraphQL/server/bot/GPUI integration layers."
+    ]
+  },
+  "plans": [
+    {
+      "planId": "p5-06-noko-registry",
+      "planPath": "impl-plans/active/p5-06-noko-registry.md",
+      "dependsOn": [],
+      "writePaths": [
+        "crates/core/noko-registry/src",
+        "crates/core/noko-registry/tests",
+        "impl-plans/active/p5-06-noko-registry.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All noko-registry modules (package_view, reglock, activation, wfhistory, bundle, mutable with PinnedExecutionRoot, workflow/plugin catalog, coordinator/consolidation, service, editor_settings, compact, zero-SQL definition/routine/gqlprovider) are implemented under unsafe_code = \"forbid\" with zero SQL and every .rs file < 1000 lines.",
+        "All PkgRegistryResolve.lean, DirTxnAtomicity.lean, D20, D16, and D21-W6-09 regressions pass.",
+        "All verification commands exit 0 and Progress Log is updated.",
+        "Registry owns PackageManifestView and the deterministic workflow/plugin catalog. The package manager materializes the registry view while its installed read holds Shared.",
+        "Audit all deliverables and regression requirements of impl-plans/active/p5-06-noko-registry.md against production entry points, named tests and applicable Lean definitions. Record a positive executed nextest count for noko-registry and the complete log path and final exit status of every verification command.",
+        "Use independent post-modification verification and defensive source review of benign local fixtures. Remediate findings and repeat affected verification before accepting this wave.",
+        "Closed at plan review. All five definition mutations require a nonblank reason and an atomic version check. Five named public tests verify that stale and blank-reason rejections preserve the document, version ID and ordered history.",
+        "Round 1: verify sha256-chunks-v1 against the pinned Riela Gear table and public schema-2 write/read golden fixture in the registry plan amendment. Record the positive executed count and complete log for history_chunks_reference."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-registry -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-registry --all-targets --locked --offline -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-registry --locked --offline",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest --locked --offline",
+        "cargo nextest run -p noko-registry --locked --offline -E 'test(/^definition_edit_/)'",
+        "cargo nextest run -p noko-registry --locked --offline -E 'test(=history_chunks_reference)'"
+      ],
+      "wave": 1
+    },
+    {
+      "planId": "p5-07-noko-pkg",
+      "planPath": "impl-plans/active/p5-07-noko-pkg.md",
+      "dependsOn": [
+        "p5-06-noko-registry"
+      ],
+      "writePaths": [
+        "crates/core/noko-pkg/Cargo.toml",
+        "Cargo.lock",
+        "crates/core/noko-pkg/src",
+        "crates/core/noko-pkg/tests",
+        "impl-plans/active/p5-07-noko-pkg.md",
+        "target",
+        ".mise/cache"
+      ],
+      "sharedPaths": [],
+      "artifactRoots": [
+        "target",
+        ".mise/cache"
+      ],
+      "acceptanceCriteria": [
+        "All noko-pkg modules (manifests, noko-pkg-sha256-v1 integrity, legacy_md5, bounded streaming ZIP/ZIP64 reader/writer, lockfiles, registries, search, index, runner, github, publish, scanner, pluginverify, loop_readiness, skills, single-file recoverable pkgtxn) are implemented under unsafe_code = \"forbid\" with every .rs file < 1000 lines.",
+        "All PkgRegistryResolve.lean, D21-W6-05..D21-W6-07, D21-W6-09, and IMPL-05-DR-03 (including 32-bit/ZIP64 descriptors and streaming output bounds) regressions pass.",
+        "All verification commands exit 0 and Progress Log is updated.",
+        "IMPL-05-CONT-DES-01/03: Public installed reads use the verified package-local Unix read-only opener and noko-flock. A concurrent writer waits through the reader's final verified result. Inaccessible, unsafe and missing locks fail closed; pending journals follow the read-only/writable recovery rules.",
+        "IMPL-05-CONT-DES-02: Plugin-only publish records the expected framed tree checksum outside the tree. Index generation and --check reject missing, misbound or changed content while preserving the last good index, including with a valid archive digest.",
+        "In the serial package wave, reconcile the Unix Rustix fs dependency and the noko-pkg dependency entry in Cargo.lock before --locked verification. Check the exact diff against the checkpoint; preserve all other dependency versions and entries.",
+        "Audit all deliverables and regression requirements of impl-plans/active/p5-07-noko-pkg.md against production entry points, named tests and applicable Lean definitions. Record a positive executed nextest count for noko-pkg and the complete log path and final exit status of every verification command.",
+        "Use independent post-modification verification and defensive source review of benign local fixtures. Remediate findings and repeat affected verification before accepting this wave.",
+        "Closed at plan review. Installed workflow and plugin resolution compare the tree digest with the trusted lock entry while holding Shared. Three named public tests cover mismatch without fallback, locked replay without mutation, and matching-lock success."
+      ],
+      "verification": [
+        "CARGO_TERM_QUIET=true cargo fmt -p noko-pkg -- --check",
+        "CARGO_TERM_QUIET=true cargo clippy -p noko-pkg --all-targets --locked --offline -- -D warnings",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-pkg --locked --offline",
+        "CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-archtest --locked --offline",
+        "cargo nextest run -p noko-pkg --locked --offline -E 'test(/^installed_integrity_/)'"
+      ],
+      "wave": 2
+    }
+  ],
+  "finalization": {
+    "verification": [
+      "cargo fmt -- --check",
+      "cargo clippy --all-targets --locked -- -D warnings",
+      "cargo nextest run -p noko-registry --locked --offline",
+      "cargo nextest run -p noko-pkg --locked --offline",
+      "cargo nextest run -p noko-archtest --locked --offline",
+      "cargo nextest run --locked"
+    ],
+    "rustFileLengthCheck": "python3 -c 'import os, pathlib, subprocess; paths = subprocess.check_output([\"git\", \"ls-files\", \"--cached\", \"--others\", \"--exclude-standard\", \"-z\", \"--\", \"*.rs\"]).split(b\"\\0\"); files = (pathlib.Path(os.fsdecode(p)) for p in paths if p); bad = [str(f) for f in files if f.is_file() and len(f.read_bytes().splitlines()) >= 1000]; print(bad); raise SystemExit(bool(bad))'",
+    "completionCriteria": [
+      "After both waves join, compare recorded intent snapshots and post-edit hashes to the actual diff. Repair drift serially before final gates.",
+      "All scoped and integration commands exit zero, both scoped nextest runs execute tests, all Rust source files have fewer than 1000 lines and independent review findings are resolved and reverified.",
+      "Record Phase 5 progress in impl-plans/active/p5-pkg-registry.md and impl-plans/HANDOVER.md. Workers update only their own progress logs. The serial plan-archive node moves the two completed child plans to impl-plans/completed/ and reconciles their index references."
+    ]
+  },
+  "remote": "origin"
+}

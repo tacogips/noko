@@ -23,6 +23,7 @@ bytes = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 form_urlencoded = { workspace = true }
 http = { workspace = true }
+http-body-util = { workspace = true }
 icu_normalizer = { workspace = true }
 miniz_oxide = { workspace = true }
 regex = { workspace = true }
@@ -36,6 +37,9 @@ toml = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
