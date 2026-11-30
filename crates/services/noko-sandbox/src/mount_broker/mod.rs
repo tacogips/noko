@@ -5,5 +5,5 @@
 mod custody;
 mod transport;
 
-pub use custody::{Custody, Lease};
+pub use custody::{Custody, Grant, Lease, StageFailure};
 pub use transport::{DirectorySlot, ReceivedRequest, Rights, receive};

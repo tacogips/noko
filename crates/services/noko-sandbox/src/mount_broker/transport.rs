@@ -25,7 +25,7 @@ pub enum Rights {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Stamp {
+pub(crate) struct Stamp {
     dev: u64,
     ino: u64,
     mount: u64,
@@ -33,7 +33,7 @@ struct Stamp {
     gid: u32,
     mode: u32,
 }
-fn stamp(fd: impl AsFd) -> io::Result<Stamp> {
+pub(crate) fn stamp(fd: impl AsFd) -> io::Result<Stamp> {
     let fd = fd.as_fd();
     if !fcntl_getfl(fd)?.contains(OFlags::PATH) {
         return Err(denied());
@@ -65,7 +65,8 @@ pub struct DirectorySlot {
     stamp: Stamp,
 }
 impl DirectorySlot {
-    pub fn new(id: u8, rights: Rights, fd: OwnedFd) -> io::Result<Self> {
+    #[allow(dead_code)] // Reserved for trusted in-crate administrative registration.
+    pub(crate) fn new(id: u8, rights: Rights, fd: OwnedFd) -> io::Result<Self> {
         let stamp = stamp(&fd)?;
         Ok(Self {
             id,
@@ -78,7 +79,9 @@ impl DirectorySlot {
 
 /// A validated transfer. It grants no authority to mutate mounts.
 pub struct ReceivedRequest {
-    pub(crate) entries: Vec<(u8, Rights, OwnedFd)>,
+    pub(crate) entries: Vec<(u8, Rights, OwnedFd, Stamp)>,
+    pub(crate) peer_uid: u32,
+    pub(crate) peer_pid: i32,
 }
 impl ReceivedRequest {
     pub fn len(&self) -> usize {
@@ -97,9 +100,10 @@ pub fn receive(
     slots: &[DirectorySlot],
 ) -> io::Result<ReceivedRequest> {
     let socket = socket.as_fd();
+    let peer = socket_peercred(socket)?;
     if service_uid == 0
         || socket_type(socket)? != SocketType::SEQPACKET
-        || socket_peercred(socket)?.uid.as_raw() != service_uid
+        || peer.uid.as_raw() != service_uid
     {
         return Err(denied());
     }
@@ -111,7 +115,7 @@ pub fn receive(
         socket,
         &mut [IoSliceMut::new(&mut bytes)],
         &mut ancillary,
-        RecvFlags::CMSG_CLOEXEC,
+        RecvFlags::CMSG_CLOEXEC | RecvFlags::DONTWAIT,
     )?;
     let mut fds = Vec::new();
     let mut unknown = false;
@@ -142,7 +146,7 @@ pub fn receive(
             1 => Rights::Writable,
             _ => return Err(denied()),
         };
-        if entries.iter().any(|(seen, _, _)| *seen == id) {
+        if entries.iter().any(|(seen, _, _, _)| *seen == id) {
             return Err(denied());
         }
         let mut matching = slots.iter().filter(|slot| slot.id == id);
@@ -154,9 +158,13 @@ pub fn receive(
         {
             return Err(denied());
         }
-        entries.push((id, rights, fd));
+        entries.push((id, rights, fd, slot.stamp));
     }
-    Ok(ReceivedRequest { entries })
+    Ok(ReceivedRequest {
+        entries,
+        peer_uid: peer.uid.as_raw(),
+        peer_pid: peer.pid.as_raw_pid(),
+    })
 }
 
 #[cfg(test)]

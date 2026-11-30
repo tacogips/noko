@@ -87,7 +87,7 @@ pub struct MountStageId(String);
 
 impl MountStageId {
     /// Allocate a fresh name without creating a directory or mount.
-    pub fn new() -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         let mut random = [0; 16];
         let received = getrandom(&mut random[..], GetRandomFlags::empty())?;
         if received != random.len() {
@@ -152,6 +152,47 @@ impl MountStageRoot {
         })))
     }
 
+    pub(crate) fn authority(&self) -> io::Result<(u64, u64, u64)> {
+        self.0.verify()?;
+        let stamp = self.0.stamp;
+        Ok((stamp.identity.dev, stamp.identity.ino, stamp.mount_id))
+    }
+
+    pub(crate) fn root_path(&self) -> &Path {
+        &self.0.path
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pin(path: &Path) -> Self {
+        let fd = open_directory(CWD, path).unwrap();
+        let stamp = Stamp::read(&fd).unwrap();
+        Self(Arc::new(Root {
+            path: path.to_owned(),
+            fd,
+            stamp,
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_placeholder(&self, name: &str) -> MountStage {
+        let fd = open_directory(&self.0.fd, Path::new(name)).unwrap();
+        let placeholder = Stamp::read(&fd).unwrap();
+        MountStage {
+            slot: Slot {
+                root: self.0.clone(),
+                name: name.to_owned(),
+                path: self.0.path.join(name),
+                placeholder,
+                _placeholder_fd: fd,
+                attached: None,
+                removal_id: None,
+                unlinked: false,
+            },
+            exposed: true,
+            options: PROTECTED,
+        }
+    }
+
     /// Clone an admitted directory into a private, nonrecursive read-only mount.
     ///
     /// The supplied descriptor must be an already admitted `O_PATH` directory.
@@ -161,7 +202,7 @@ impl MountStageRoot {
         source: impl AsFd,
         expected: Identity,
     ) -> Result<MountStage, MountStageError> {
-        self.stage(source, expected, true, MountStageId::new()?)
+        self.stage_with_id(source, expected, true, MountStageId::new()?, &|| Ok(()))
     }
 
     /// Clone an admitted writable directory into a private, nonrecursive mount.
@@ -172,35 +213,17 @@ impl MountStageRoot {
         source: impl AsFd,
         expected: Identity,
     ) -> Result<MountStage, MountStageError> {
-        self.stage(source, expected, false, MountStageId::new()?)
+        self.stage_with_id(source, expected, false, MountStageId::new()?, &|| Ok(()))
     }
 
-    /// Stage using an identifier already recorded durably by the broker.
-    pub fn stage_read_only_with_id(
-        &self,
-        source: impl AsFd,
-        expected: Identity,
-        id: MountStageId,
-    ) -> Result<MountStage, MountStageError> {
-        self.stage(source, expected, true, id)
-    }
-
-    /// Stage writable using an identifier already recorded durably by the broker.
-    pub fn stage_writable_with_id(
-        &self,
-        source: impl AsFd,
-        expected: Identity,
-        id: MountStageId,
-    ) -> Result<MountStage, MountStageError> {
-        self.stage(source, expected, false, id)
-    }
-
-    fn stage(
+    /// Stage a durable broker reservation and recheck its authority before mutations.
+    pub(crate) fn stage_with_id(
         &self,
         source: impl AsFd,
         expected: Identity,
         read_only: bool,
         id: MountStageId,
+        check: &impl Fn() -> io::Result<()>,
     ) -> Result<MountStage, MountStageError> {
         self.0.verify()?;
         let source = source.as_fd();
@@ -222,6 +245,7 @@ impl MountStageRoot {
         }
         let mut required_options = PROTECTED | source_options;
         required_options.set(MountFlags::RDONLY, read_only);
+        check()?;
         let tree = open_tree(
             source,
             "",
@@ -238,11 +262,12 @@ impl MountStageRoot {
             return Err(io::Error::from(rustix::io::Errno::ROFS).into());
         }
 
-        let mut slot = Slot::create(self.0.clone(), id.0)?;
-        match slot.attach(&tree, attached, required_options) {
-            Ok(()) => Ok(MountStage {
+        let mut slot = Slot::create(self.0.clone(), id.0, check)?;
+        match slot.attach(&tree, attached, required_options, check) {
+            Ok(options) => Ok(MountStage {
                 slot,
                 exposed: true,
+                options,
             }),
             Err(preparation) => match slot.retire() {
                 Ok(()) => Err(preparation.into()),
@@ -263,6 +288,7 @@ impl MountStageRoot {
 pub struct MountStage {
     slot: Slot,
     exposed: bool,
+    options: MountFlags,
 }
 
 impl MountStage {
@@ -270,6 +296,17 @@ impl MountStage {
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
         self.exposed.then_some(&self.slot.path)
+    }
+
+    pub(crate) fn verified_path(&self) -> io::Result<&Path> {
+        let path = self.path().ok_or_else(invalid)?;
+        self.slot
+            .verify_options(self.slot.attached.ok_or_else(invalid)?, self.options)?;
+        Ok(path)
+    }
+
+    pub(crate) fn into_rollback(self) -> MountRollback {
+        MountRollback(RollbackSlot::Identified(Box::new(self.slot)))
     }
 
     /// Verify and nonrecursively unmount the exact stage, then remove its empty slot.
@@ -306,8 +343,13 @@ struct Slot {
 }
 
 impl Slot {
-    fn create(root: Arc<Root>, name: String) -> Result<Self, MountStageError> {
+    fn create(
+        root: Arc<Root>,
+        name: String,
+        check: &impl Fn() -> io::Result<()>,
+    ) -> Result<Self, MountStageError> {
         root.verify()?;
+        check()?;
         mkdirat(&root.fd, name.as_str(), Mode::RWXU).map_err(io::Error::from)?;
         let identify = || {
             let fd = open_directory(&root.fd, Path::new(&name))?;
@@ -341,11 +383,18 @@ impl Slot {
         })
     }
 
-    fn attach(&mut self, tree: &OwnedFd, expected: Stamp, options: MountFlags) -> io::Result<()> {
+    fn attach(
+        &mut self,
+        tree: &OwnedFd,
+        expected: Stamp,
+        options: MountFlags,
+        check: &impl Fn() -> io::Result<()>,
+    ) -> io::Result<MountFlags> {
         self.root.verify()?;
         if self.visible_stamp()? != self.placeholder {
             return Err(invalid());
         }
+        check()?;
         move_mount(
             tree,
             "",
@@ -362,11 +411,20 @@ impl Slot {
         }
         // A source remount may have added restrictions before the clone.
         let options = options | inherited;
+        check()?;
         mount_change(&self.path, MountPropagationFlags::PRIVATE)?;
+        self.verify_attachment(expected)?;
+        check()?;
         mount_remount(&self.path, MountFlags::BIND | options, "")?;
+        self.verify_options(expected, options)?;
+        Ok(options)
+    }
+
+    fn verify_options(&self, expected: Stamp, options: MountFlags) -> io::Result<()> {
         let table = self.verify_attachment(expected)?;
         let entry = table.entry(expected.mount_id)?;
         let staged = open_directory(&self.root.fd, Path::new(&self.name))?;
+        let read_only = options.contains(MountFlags::RDONLY);
         if !entry.private
             || !entry.options.contains(options)
             || entry.options.contains(MountFlags::RDONLY) != read_only
