@@ -24,7 +24,7 @@ toml = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["fs", "process", "event"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

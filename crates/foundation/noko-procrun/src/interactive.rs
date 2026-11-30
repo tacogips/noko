@@ -30,6 +30,12 @@ impl InteractiveChild {
     pub(crate) fn spawn(_spec: CommandSpec) -> Result<Self, ProcrunError> {
         Err(ProcrunError::Unsupported)
     }
+    /// Return the directly owned child PID while the child has not been reaped.
+    /// A PID alone is not a persistent process identity.
+    #[cfg(target_os = "linux")]
+    pub fn live_child_id(&self) -> Option<u32> {
+        self.child.id()
+    }
     pub async fn write_stdin(&mut self, data: &[u8]) -> Result<(), ProcrunError> {
         self.child
             .stdin

@@ -63,6 +63,8 @@ struct Reply {
 struct Running {
     child: InteractiveChild,
     stage: StagedBridge,
+    #[cfg(target_os = "linux")]
+    _witness: Option<noko_sandbox::browser_witness::BrowserNamespaceWitness>,
 }
 
 impl BrowserBridge for ConfinedBrowserBridge {
@@ -120,8 +122,8 @@ impl BrowserBridge for ConfinedBrowserBridge {
             // Dropping a future can kill the original process group, but cannot attest to
             // detached descendants. Keep the private stage until normal shutdown is verified.
             stage.cleanup_on_drop = false;
-            let child = if let Some(child) = fixture_child {
-                child
+            let (child, needs_witness) = if let Some(child) = fixture_child {
+                (child, false)
             } else {
                 let host = HostPaths {
                     app_root: self.app_root.clone(),
@@ -141,7 +143,7 @@ impl BrowserBridge for ConfinedBrowserBridge {
                 );
                 let outcome = tokio::select! { result = launch => result, () = mediator.cancel.cancelled() => return Err(BrowserError::Failed), () = tokio::time::sleep_until(mediator.deadline) => return Err(BrowserError::Failed) };
                 match outcome {
-                    Ok(child) => child,
+                    Ok(child) => (child, true),
                     Err(error) => {
                         if matches!(error, BrowserLaunchError::Unavailable) {
                             stage.cleanup_on_drop = true;
@@ -150,13 +152,43 @@ impl BrowserBridge for ConfinedBrowserBridge {
                     }
                 }
             };
-            let mut running = Running { child, stage };
+            // The child moves into the blocking operation, so a cancelled or dropped
+            // consumer cannot orphan it during synchronous /proc inspection. The
+            // stage remains fail-closed if the handoff does not complete.
+            #[cfg(target_os = "linux")]
+            let (child, witness) = if needs_witness {
+                let deadline = mediator.deadline.into_std();
+                let acquisition = tokio::task::spawn_blocking(move || {
+                    let witness = noko_sandbox::browser_witness::acquire(&child, deadline);
+                    (child, witness)
+                });
+                let (child, witness) = tokio::select! {
+                    biased;
+                    () = mediator.cancel.cancelled() => return Err(BrowserError::Failed),
+                    () = sleep_until(mediator.deadline) => return Err(BrowserError::Failed),
+                    result = acquisition => result.map_err(|_| BrowserError::Failed)?,
+                };
+                (child, Some(witness.map_err(|_| BrowserError::Unavailable)?))
+            } else {
+                (child, None)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let _ = needs_witness;
+            let mut running = Running {
+                child,
+                stage,
+                #[cfg(target_os = "linux")]
+                _witness: witness,
+            };
             let mut stdout = running.child.take_stdout().ok_or(BrowserError::Failed)?;
             let mut stderr = running.child.take_stderr().ok_or(BrowserError::Failed)?;
             let mut drain = AbortOnDropHandle::new(tokio::spawn(async move {
                 copy(&mut stderr, &mut sink()).await
             }));
             let remaining = mediator.deadline.saturating_duration_since(Instant::now());
+            if remaining < Duration::from_millis(1) {
+                return Err(BrowserError::Failed);
+            }
             let cfg = Config {
                 url: final_url.as_str(),
                 timeout_ms: remaining.as_millis().min(u64::MAX as u128) as u64,

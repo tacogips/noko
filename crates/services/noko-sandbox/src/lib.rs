@@ -2,6 +2,8 @@
 
 mod admission;
 mod browser;
+#[cfg(target_os = "linux")]
+pub mod browser_witness;
 mod bubblewrap;
 mod container;
 mod container_run;
