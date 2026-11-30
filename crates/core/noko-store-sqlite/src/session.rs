@@ -1,4 +1,5 @@
 //! SQLite-backed snapshots and transaction facade.
+mod admission;
 mod rerun;
 use crate::{
     journal,
@@ -17,6 +18,7 @@ use noko_session::{
     },
 };
 use rusqlite::{OptionalExtension, params};
+use serde_json::Value;
 use std::sync::Mutex;
 
 pub(crate) const SCHEMA: &str = "
@@ -25,6 +27,12 @@ CREATE TABLE IF NOT EXISTS workflow_runtime_executions (session_id TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS workflow_runtime_payloads (root_session_id TEXT NOT NULL, sha256 TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(root_session_id,sha256));
 CREATE TABLE IF NOT EXISTS workflow_runtime_payload_refs (root_session_id TEXT NOT NULL, parent_sha256 TEXT NOT NULL, child_sha256 TEXT NOT NULL, PRIMARY KEY(root_session_id,parent_sha256,child_sha256));
 CREATE TABLE IF NOT EXISTS workflow_execution_owners (session_id TEXT PRIMARY KEY, owner TEXT NOT NULL, workflow_name TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS workflow_execution_admissions (
+    session_id TEXT PRIMARY KEY NOT NULL REFERENCES workflow_execution_owners(session_id) ON DELETE CASCADE,
+    version INTEGER NOT NULL CHECK(version = 1),
+    admission_json BLOB NOT NULL CHECK(typeof(admission_json) = 'blob' AND length(admission_json) BETWEEN 2 AND 8388608)
+);
+CREATE TRIGGER IF NOT EXISTS workflow_execution_admission_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_execution_admissions WHERE session_id=OLD.session_id; END;
 CREATE TABLE IF NOT EXISTS workflow_review_receipts (session_id TEXT NOT NULL, execution_id TEXT NOT NULL, receipt_json TEXT NOT NULL, PRIMARY KEY(session_id, execution_id));
 CREATE TABLE IF NOT EXISTS workflow_review_stages (session_id TEXT NOT NULL, execution_id TEXT NOT NULL, execution_json TEXT NOT NULL, PRIMARY KEY(session_id, execution_id));
 CREATE TRIGGER IF NOT EXISTS workflow_execution_owner_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_execution_owners WHERE session_id=OLD.session_id; END;
@@ -70,6 +78,14 @@ impl<'a> ReviewPublication<'a> {
 }
 fn backend(error: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(error.to_string())
+}
+
+/// An owner-authorized session and the immutable record written at admission.
+pub struct OwnedSnapshotWithAdmission {
+    pub workflow_name: String,
+    pub snapshot: SessionSnapshot,
+    /// Older sessions have no separate admission record.
+    pub admission: Option<Value>,
 }
 
 /// A store holding a single serialized SQLite connection.
@@ -134,21 +150,43 @@ impl SqliteStore {
         owner: &str,
         workflow_name: &str,
     ) -> Result<(), StoreError> {
-        if owner.is_empty() || workflow_name.is_empty() {
-            return Err(StoreError::InvalidId);
-        }
+        self.immediate_transaction(|tx| create_owned(tx, snapshot, owner, workflow_name))
+    }
+
+    /// Atomically create an owned snapshot and its immutable admission record.
+    ///
+    /// The caller supplies admission data from host validation, outside mutable
+    /// snapshot metadata. Sessions created with the legacy method have no record.
+    pub fn create_owned_snapshot_with_admission(
+        &self,
+        snapshot: &SessionSnapshot,
+        owner: &str,
+        workflow_name: &str,
+        admission: &Value,
+    ) -> Result<(), StoreError> {
+        let bytes = admission::encode(admission)?;
         self.immediate_transaction(|tx| {
-            let exists: bool = tx.connection().query_row(
-                "SELECT EXISTS(SELECT 1 FROM workflow_runtime_snapshots WHERE session_id=?1) OR EXISTS(SELECT 1 FROM workflow_execution_owners WHERE session_id=?1)",
-                [snapshot.session_id.as_str()], |row| row.get(0),
-            ).map_err(backend)?;
-            if exists { return Err(StoreError::InvocationConflict); }
-            save(tx, snapshot)?;
-            tx.connection().execute(
-                "INSERT INTO workflow_execution_owners(session_id,owner,workflow_name) VALUES(?1,?2,?3)",
-                params![snapshot.session_id.as_str(), owner, workflow_name],
-            ).map_err(backend)?;
-            Ok(())
+            create_owned(tx, snapshot, owner, workflow_name)?;
+            admission::insert(tx, &snapshot.session_id, &bytes)
+        })
+    }
+
+    /// Load ownership, snapshot, and admission data in the same read transaction.
+    pub fn load_owned_snapshot_with_admission(
+        &self,
+        id: &SessionId,
+        owner: &str,
+    ) -> Result<Option<OwnedSnapshotWithAdmission>, StoreError> {
+        self.transaction(|tx| {
+            load_owned(tx, id, owner)?
+                .map(|(workflow_name, snapshot)| {
+                    Ok(OwnedSnapshotWithAdmission {
+                        workflow_name,
+                        snapshot,
+                        admission: admission::read(tx, id)?,
+                    })
+                })
+                .transpose()
         })
     }
 
@@ -176,6 +214,38 @@ impl SqliteStore {
         transaction.commit().map_err(backend)?;
         Ok(result)
     }
+}
+
+fn create_owned(
+    tx: &Tx<'_>,
+    snapshot: &SessionSnapshot,
+    owner: &str,
+    workflow_name: &str,
+) -> Result<(), StoreError> {
+    if owner.is_empty() || workflow_name.is_empty() {
+        return Err(StoreError::InvalidId);
+    }
+    let exists: bool = tx
+        .connection()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM workflow_runtime_snapshots WHERE session_id=?1)
+                 OR EXISTS(SELECT 1 FROM workflow_execution_owners WHERE session_id=?1)
+                 OR EXISTS(SELECT 1 FROM workflow_execution_admissions WHERE session_id=?1)",
+            [snapshot.session_id.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(backend)?;
+    if exists {
+        return Err(StoreError::InvocationConflict);
+    }
+    save(tx, snapshot)?;
+    tx.connection()
+        .execute(
+            "INSERT INTO workflow_execution_owners(session_id,owner,workflow_name) VALUES(?1,?2,?3)",
+            params![snapshot.session_id.as_str(), owner, workflow_name],
+        )
+        .map_err(backend)?;
+    Ok(())
 }
 
 fn load_owned(
@@ -278,6 +348,30 @@ fn read_review_receipt(
 }
 impl RerunStore for SqliteStore {
     fn commit_rerun(&self, commit: &RerunCommit) -> Result<(), StoreError> {
+        self.commit_owned_rerun(commit, ExpectedAdmission::Unchecked)
+    }
+}
+
+enum ExpectedAdmission<'a> {
+    Unchecked,
+    Exact(Option<&'a Value>),
+}
+
+impl SqliteStore {
+    /// Recheck the admission observed by the caller before copying it to the rerun.
+    pub fn commit_rerun_with_admission(
+        &self,
+        commit: &RerunCommit,
+        expected_admission: Option<&Value>,
+    ) -> Result<(), StoreError> {
+        self.commit_owned_rerun(commit, ExpectedAdmission::Exact(expected_admission))
+    }
+
+    fn commit_owned_rerun(
+        &self,
+        commit: &RerunCommit,
+        expected_admission: ExpectedAdmission<'_>,
+    ) -> Result<(), StoreError> {
         if commit.owner.is_empty() || commit.workflow_name.is_empty() {
             return Err(StoreError::InvalidId);
         }
@@ -287,29 +381,26 @@ impl RerunStore for SqliteStore {
             return Err(StoreError::InvocationConflict);
         }
         self.immediate_transaction(|tx| {
-            let (workflow_name, source) = load_owned(
-                tx,
-                &commit.expected_source.session_id,
-                &commit.owner,
-            )?
-            .ok_or(StoreError::NotFound)?;
+            let (workflow_name, source) =
+                load_owned(tx, &commit.expected_source.session_id, &commit.owner)?
+                    .ok_or(StoreError::NotFound)?;
             if workflow_name != commit.workflow_name || source != commit.expected_source {
                 return Err(StoreError::InvocationConflict);
             }
-            rerun::validate_read_set(tx, commit, &source)?;
-            let exists: bool = tx.connection().query_row(
-                "SELECT EXISTS(SELECT 1 FROM workflow_runtime_snapshots WHERE session_id=?1) OR EXISTS(SELECT 1 FROM workflow_execution_owners WHERE session_id=?1)",
-                [commit.destination.session_id.as_str()], |row| row.get(0),
-            ).map_err(backend)?;
-            if exists {
+            let source_admission = admission::read(tx, &source.session_id)?;
+            if let ExpectedAdmission::Exact(expected) = expected_admission
+                && source_admission.as_ref() != expected
+            {
                 return Err(StoreError::InvocationConflict);
             }
-            save(tx, &commit.destination)?;
-            tx.connection().execute(
-                "INSERT INTO workflow_execution_owners(session_id,owner,workflow_name) VALUES(?1,?2,?3)",
-                params![commit.destination.session_id.as_str(), commit.owner, commit.workflow_name],
-            ).map_err(backend)?;
-            Ok(())
+            rerun::validate_read_set(tx, commit, &source)?;
+            create_owned(
+                tx,
+                &commit.destination,
+                &commit.owner,
+                &commit.workflow_name,
+            )?;
+            admission::copy(tx, &source.session_id, &commit.destination.session_id)
         })
     }
 }

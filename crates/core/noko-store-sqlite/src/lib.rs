@@ -11,7 +11,7 @@ pub mod schema;
 pub mod session;
 pub mod tx;
 
-pub use session::SqliteStore;
+pub use session::{OwnedSnapshotWithAdmission, SqliteStore};
 pub use tx::Tx;
 
 #[cfg(test)]

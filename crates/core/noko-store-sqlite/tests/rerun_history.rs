@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "rerun_history/admission.rs"]
+mod admission;
+
 use chrono::{TimeZone, Utc};
 use noko_session::{
     CommunicationId, ExecutionId, ExecutionStatus, MessageDeliveryKind, MessageLifecycleStatus,
