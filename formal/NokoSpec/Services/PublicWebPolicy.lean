@@ -81,6 +81,57 @@ def stepRedirect (st : RedirectState) (scheme : String) (port : Nat)
     pure (⟨st.hops + 1⟩, pinned)
   else .error "invalid redirect"
 
+/-- A single reservation after URL and peer admission. The mediator's
+    outstanding map is indexed by the browser target and predecessor ID. -/
+structure RedirectContinuation where
+  target : String
+  frame : String
+  predecessor : String
+  networkUrl : String
+  verb : String
+  resource : String
+  peer : IpAddr
+
+structure SuccessorPause where
+  target : String
+  frame : String
+  predecessor : String
+  request : String
+  networkUrl : String
+  verb : String
+  resource : String
+
+/-- Consumption removes the reservation and returns only its pinned peer.
+    The request charge was taken when the reservation was created. -/
+def consumeContinuation (pending : Option RedirectContinuation) (pause : SuccessorPause) :
+    Option (IpAddr × Option RedirectContinuation) :=
+  pending.bind fun reserved =>
+    if reserved.target = pause.target ∧ reserved.frame = pause.frame ∧
+        reserved.predecessor = pause.predecessor ∧ pause.request ≠ pause.predecessor ∧
+        reserved.networkUrl = pause.networkUrl ∧ reserved.verb = pause.verb ∧
+        reserved.resource = pause.resource
+    then some (reserved.peer, none)
+    else none
+
+theorem consumeContinuation_has_exact_owner (pending : RedirectContinuation)
+    (pause : SuccessorPause) (peer : IpAddr) (left : Option RedirectContinuation)
+    (h : consumeContinuation (some pending) pause = some (peer, left)) :
+    pending.target = pause.target ∧ pending.predecessor = pause.predecessor ∧
+      pending.networkUrl = pause.networkUrl ∧ peer = pending.peer ∧ left = none := by
+  simp only [consumeContinuation, Option.bind_some] at h
+  split at h
+  · rename_i bound
+    cases h
+    exact ⟨bound.1, bound.2.2.1, bound.2.2.2.2.1, rfl, rfl⟩
+  · simp at h
+
+theorem consumed_continuation_cannot_replay (pending : RedirectContinuation)
+    (pause next : SuccessorPause) (peer : IpAddr) (left : Option RedirectContinuation)
+    (h : consumeContinuation (some pending) pause = some (peer, left)) :
+    consumeContinuation left next = none := by
+  rw [(consumeContinuation_has_exact_owner pending pause peer left h).2.2.2.2]
+  rfl
+
 inductive BrowserChannel where
   | guardedRoute | directSocket | webSocket | webRtc | webTransport | serviceWorker
   deriving DecidableEq, Repr
