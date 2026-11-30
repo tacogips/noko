@@ -1,4 +1,4 @@
-//! Unicode extended grapheme boundary counting.
+//! Unicode extended grapheme boundaries.
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -39,71 +39,83 @@ fn properties() -> &'static Properties {
 fn has(regex: &Regex, ch: char) -> bool {
     regex.is_match(ch.encode_utf8(&mut [0; 4]))
 }
+/// Enumerate extended grapheme clusters with their starting UTF-8 byte offsets.
+///
+/// The iterator shares its segmentation rules with `count` and holds only
+/// the preceding scalar and the short context required by the boundary rules.
+pub fn cluster_indices(value: &str) -> impl Iterator<Item = (usize, &str)> {
+    let p = properties();
+    let mut input = value.char_indices();
+    let mut previous = input.next().map(|(_, scalar)| scalar);
+    let mut start = 0;
+    let mut context = Context::default();
+    if let Some(scalar) = previous {
+        context.advance(scalar, p);
+    }
+    std::iter::from_fn(move || {
+        let mut last = previous?;
+        for (offset, scalar) in input.by_ref() {
+            let joined = context.joins(last, scalar, p);
+            context.advance(scalar, p);
+            last = scalar;
+            if !joined {
+                previous = Some(last);
+                let old_start = std::mem::replace(&mut start, offset);
+                return Some((old_start, &value[old_start..offset]));
+            }
+        }
+        previous = None;
+        Some((start, &value[start..]))
+    })
+}
+
 /// Count extended grapheme clusters.
 #[must_use]
 pub fn count(value: &str) -> usize {
-    let chars: Vec<char> = value.chars().collect();
-    if chars.is_empty() {
-        return 0;
+    cluster_indices(value).count()
+}
+
+#[derive(Default)]
+struct Context {
+    regional_odd: bool,
+    pictographic_before_extends: bool,
+    pictographic_zwj: bool,
+    indic_consonant: bool,
+    indic_linker_seen: bool,
+}
+
+impl Context {
+    fn advance(&mut self, scalar: char, p: &Properties) {
+        self.regional_odd = has(&p.regional, scalar) && !self.regional_odd;
+        self.pictographic_zwj = scalar == '\u{200d}' && self.pictographic_before_extends;
+        if !has(&p.extend, scalar) {
+            self.pictographic_before_extends = has(&p.pictographic, scalar);
+        }
+        if super::indic::linker(scalar) {
+            self.indic_linker_seen = true;
+        } else if !super::indic::extend(scalar) {
+            self.indic_consonant = super::indic::consonant(scalar);
+            self.indic_linker_seen = false;
+        }
     }
-    let p = properties();
-    let mut total = 1;
-    let mut regional_run = usize::from(has(&p.regional, chars[0]));
-    for i in 1..chars.len() {
-        let a = chars[i - 1];
-        let b = chars[i];
+
+    fn joins(&self, a: char, b: char, p: &Properties) -> bool {
         let control = |ch| ch == '\r' || ch == '\n' || has(&p.control, ch);
-        let emoji_join = if a == '\u{200d}' && has(&p.pictographic, b) {
-            let mut j = i - 1;
-            while j > 0 && has(&p.extend, chars[j - 1]) {
-                j -= 1;
-            }
-            j > 0 && has(&p.pictographic, chars[j - 1])
-        } else {
-            false
-        };
-        let indic_join = if super::indic::consonant(b) {
-            let mut j = i;
-            let mut linker_seen = false;
-            while j > 0 {
-                let previous = chars[j - 1];
-                if super::indic::linker(previous) {
-                    linker_seen = true;
-                    j -= 1;
-                } else if super::indic::extend(previous) {
-                    j -= 1;
-                } else {
-                    break;
-                }
-            }
-            linker_seen && j > 0 && super::indic::consonant(chars[j - 1])
-        } else {
-            false
-        };
-        let no_break = if a == '\r' && b == '\n' {
-            true
-        } else if control(a) || control(b) {
-            false
-        } else {
-            (has(&p.l, a) && (has(&p.l, b) || has(&p.v, b) || has(&p.lv, b) || has(&p.lvt, b)))
-                || ((has(&p.lv, a) || has(&p.v, a)) && (has(&p.v, b) || has(&p.t, b)))
-                || ((has(&p.lvt, a) || has(&p.t, a)) && has(&p.t, b))
-                || has(&p.extend, b)
-                || b == '\u{200d}'
-                || has(&p.spacing, b)
-                || has(&p.prepend, a)
-                || emoji_join
-                || indic_join
-                || (has(&p.regional, a) && has(&p.regional, b) && regional_run % 2 == 1)
-        };
-        if !no_break {
-            total += 1;
+        if a == '\r' && b == '\n' {
+            return true;
         }
-        if has(&p.regional, b) {
-            regional_run += 1;
-        } else {
-            regional_run = 0;
+        if control(a) || control(b) {
+            return false;
         }
+        (has(&p.l, a) && (has(&p.l, b) || has(&p.v, b) || has(&p.lv, b) || has(&p.lvt, b)))
+            || ((has(&p.lv, a) || has(&p.v, a)) && (has(&p.v, b) || has(&p.t, b)))
+            || ((has(&p.lvt, a) || has(&p.t, a)) && has(&p.t, b))
+            || has(&p.extend, b)
+            || b == '\u{200d}'
+            || has(&p.spacing, b)
+            || has(&p.prepend, a)
+            || (self.pictographic_zwj && has(&p.pictographic, b))
+            || (self.indic_linker_seen && self.indic_consonant && super::indic::consonant(b))
+            || (self.regional_odd && has(&p.regional, b))
     }
-    total
 }

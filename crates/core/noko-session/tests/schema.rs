@@ -6,9 +6,31 @@ use std::time::Duration;
 
 #[test]
 fn grapheme_boundaries_cover_combining_flags_and_emoji() {
-    for text in ["e\u{301}", "🇯🇵", "👩\u{200d}💻", "\r\n", "각"] {
+    for text in ["e\u{301}", "🇯🇵", "👩\u{200d}💻", "👍🏽", "\r\n", "각", "क्ष"]
+    {
         assert_eq!(grapheme::count(text), 1, "{text:?}");
+        assert_eq!(
+            grapheme::cluster_indices(text).collect::<Vec<_>>(),
+            [(0, text)]
+        );
     }
+    let mixed = "a🇯🇵🇺👍🏽👩\u{200d}💻";
+    let clusters = ["a", "🇯🇵", "🇺", "👍🏽", "👩\u{200d}💻"];
+    let mut offset = 0;
+    let expected: Vec<_> = clusters
+        .into_iter()
+        .map(|cluster| {
+            let boundary = (offset, cluster);
+            offset += cluster.len();
+            boundary
+        })
+        .collect();
+    assert_eq!(
+        grapheme::cluster_indices(mixed).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(grapheme::count(mixed), expected.len());
+    assert_eq!(grapheme::count(""), 0);
 }
 #[test]
 fn schema_checks_nested_values_and_composition() {

@@ -246,6 +246,9 @@ impl noko_session::PluginExecutor for WorkflowPluginAdapter<'_> {
             if let AuthorizedPluginTarget::BuiltIn { canonical_id } = target {
                 self.bind(target)
                     .map_err(|_| AdapterError("plugin unavailable".into()))?;
+                if canonical_id.as_str() == "noko/utterance-match" {
+                    return utterance_match::execute(request, authored);
+                }
                 if canonical_id.as_str() == "noko/time-signal" {
                     return time_signal::execute(request, authored);
                 }
@@ -313,6 +316,9 @@ impl WorkflowPluginAdapter<'_> {
                 let AuthorizedPluginTarget::BuiltIn { canonical_id } = target else {
                     return Err(AdapterError("plugin unavailable".into()));
                 };
+                if canonical_id.as_str() == "noko/utterance-match" {
+                    return utterance_match::execute(request, authored);
+                }
                 if canonical_id.as_str() == "noko/time-signal" {
                     return time_signal::execute(request, authored);
                 }
@@ -463,6 +469,7 @@ pub mod cache;
 pub mod memory;
 
 mod time_signal;
+mod utterance_match;
 
 /// Guarded public-web built-in family.
 pub mod public_web;

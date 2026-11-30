@@ -25,6 +25,19 @@ impl Default for RegexOptions {
     }
 }
 
+/// Compilation limits for one expression with optional backtracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegexProgramLimits {
+    /// Maximum number of instructions in the backtracking program.
+    pub vm_instructions: usize,
+    /// Maximum expanded expression weight after charging finite repetitions.
+    pub repetition_work: usize,
+    /// Approximate compiled size in bytes of each delegated regular expression.
+    pub delegate_bytes: usize,
+    /// Lazy DFA cache capacity in bytes for each delegated regular expression.
+    pub delegate_dfa_bytes: usize,
+}
+
 /// UTF-8 byte offsets into the searched string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatchRange {
@@ -68,17 +81,57 @@ pub struct Regexpx {
 impl Regexpx {
     /// Compile a pattern with the requested options.
     pub fn compile(pattern: &str, opts: RegexOptions) -> Result<Self, RegexError> {
+        Self::compile_with_limits(pattern, opts, None)
+    }
+
+    /// Compile with explicit VM, repetition and delegate limits.
+    /// Bounded patterns cannot use subroutines or nest unbounded quantifiers.
+    pub fn compile_bounded(
+        pattern: &str,
+        opts: RegexOptions,
+        limits: RegexProgramLimits,
+    ) -> Result<Self, RegexError> {
+        Self::compile_with_limits(pattern, opts, Some(limits))
+    }
+
+    fn compile_with_limits(
+        pattern: &str,
+        opts: RegexOptions,
+        limits: Option<RegexProgramLimits>,
+    ) -> Result<Self, RegexError> {
         let translated = scan::validate_supported_dialect(pattern)?;
-        let inner = fancy_regex::RegexBuilder::new(&translated)
+        let mut builder = fancy_regex::RegexBuilder::new(&translated);
+        builder
             .case_insensitive(opts.case_insensitive)
             .multi_line(opts.multiline)
             .dot_matches_new_line(opts.dot_all)
-            .backtrack_limit(opts.backtrack_limit)
-            .build()
-            .map_err(|err| RegexError::Syntax {
-                pattern: pattern.to_owned(),
-                message: err.to_string(),
-            })?;
+            .backtrack_limit(opts.backtrack_limit);
+        if let Some(limits) = limits {
+            let tree =
+                fancy_regex::Expr::parse_tree(&translated).map_err(|err| RegexError::Syntax {
+                    pattern: pattern.to_owned(),
+                    message: err.to_string(),
+                })?;
+            let mut remaining = limits.repetition_work;
+            if tree.contains_subroutines
+                || charge_repetition_work(&tree.expr, 1, false, &mut remaining).is_none()
+            {
+                return Err(RegexError::Syntax {
+                    pattern: pattern.to_owned(),
+                    message: "advanced regex repetition budget exceeded".into(),
+                });
+            }
+            builder
+                .optimize(false)
+                .max_prog_size(limits.vm_instructions)
+                .delegate_size_limit(limits.delegate_bytes)
+                .delegate_dfa_size_limit(limits.delegate_dfa_bytes)
+                .delegate_dfa_skip_cache_capacity_check(false);
+        }
+        let inner = builder.build().map_err(|err| RegexError::Syntax {
+            pattern: pattern.to_owned(),
+            message: err.to_string(),
+        })?;
         Ok(Self {
             inner,
             pattern: pattern.to_owned(),
@@ -136,6 +189,41 @@ impl Regexpx {
             },
         }
     }
+}
+
+fn charge_repetition_work(
+    expr: &fancy_regex::Expr,
+    copies: usize,
+    inside_unbounded: bool,
+    remaining: &mut usize,
+) -> Option<()> {
+    *remaining = remaining.checked_sub(copies)?;
+    if let fancy_regex::Expr::Repeat { child, lo, hi, .. } = expr {
+        let unbounded = *hi == usize::MAX;
+        // The upper bound charges optional finite iterations as well. For an open
+        // interval, charge its minimum and one further attempt even for empty matches.
+        let iterations = if unbounded {
+            if inside_unbounded {
+                return None;
+            }
+            lo.checked_add(1)?
+        } else {
+            *hi
+        };
+        if iterations == 0 {
+            return Some(());
+        }
+        return charge_repetition_work(
+            child,
+            copies.checked_mul(iterations)?,
+            inside_unbounded || unbounded,
+            remaining,
+        );
+    }
+    for child in expr.children_iter() {
+        charge_repetition_work(child, copies, inside_unbounded, remaining)?;
+    }
+    Some(())
 }
 
 /// Escape a literal for use as a regular expression.

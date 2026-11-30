@@ -1,4 +1,4 @@
-use noko_regexpx::{MatchRange, RegexError, RegexOptions, Regexpx, quote_meta};
+use noko_regexpx::{MatchRange, RegexError, RegexOptions, RegexProgramLimits, Regexpx, quote_meta};
 use proptest::prelude::*;
 
 fn compile(pattern: &str) -> Regexpx {
@@ -56,6 +56,64 @@ fn bounded_backtracking() {
         re.is_match(&"a".repeat(30)),
         Err(RegexError::BacktrackLimitExceeded)
     );
+}
+
+#[test]
+fn bounded_compile_rejects_excess_vm_instructions() {
+    let pattern = r"(?<=a)(b)\1";
+    let options = RegexOptions::default();
+    let limits = RegexProgramLimits {
+        vm_instructions: 512,
+        repetition_work: 1024,
+        delegate_bytes: 128 * 1024,
+        delegate_dfa_bytes: 128 * 1024,
+    };
+    let regex = Regexpx::compile_bounded(pattern, options, limits).unwrap();
+    assert!(regex.is_match("abb").unwrap());
+    assert!(matches!(
+        Regexpx::compile_bounded(
+            pattern,
+            options,
+            RegexProgramLimits {
+                vm_instructions: 1,
+                ..limits
+            },
+        ),
+        Err(RegexError::Syntax { .. }),
+    ));
+}
+
+#[test]
+fn bounded_compile_checks_expanded_repetition_work() {
+    let limits = RegexProgramLimits {
+        vm_instructions: 512,
+        repetition_work: 1024,
+        delegate_bytes: 128 * 1024,
+        delegate_dfa_bytes: 128 * 1024,
+    };
+    let options = RegexOptions::default();
+    let tighter = RegexProgramLimits {
+        repetition_work: 48,
+        ..limits
+    };
+    for pattern in [
+        r"(?<=x)((a?){8}){8}a",
+        r"(?<=x)((?=a)){32}a",
+        r"(?<=x)((?=a)){32,}a",
+    ] {
+        assert!(Regexpx::compile_bounded(pattern, options, limits).is_ok());
+        assert!(matches!(
+            Regexpx::compile_bounded(pattern, options, tighter),
+            Err(RegexError::Syntax { message, .. })
+                if message == "advanced regex repetition budget exceeded"
+        ));
+    }
+    assert!(Regexpx::compile_bounded(r"(?<=x)\{32\}", options, tighter).is_ok());
+    assert!(matches!(
+        Regexpx::compile_bounded(r"(?<=x)(a+)+", options, limits),
+        Err(RegexError::Syntax { message, .. })
+            if message == "advanced regex repetition budget exceeded"
+    ));
 }
 
 #[test]
