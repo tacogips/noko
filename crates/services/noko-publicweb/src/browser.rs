@@ -1,10 +1,12 @@
 //! Offline browser mediation.
 mod confined;
+mod hops;
 use crate::{
     dns::Resolver,
     transport::{FetchBudget, FetchError, FetchOptions, FetchResponse, Fetcher, Method},
 };
 pub use confined::ConfinedBrowserBridge;
+pub use hops::BrowserHopSession;
 use std::{
     future::Future,
     io,
@@ -36,6 +38,21 @@ pub enum BrowserError {
 
 /// Injectable boundary used by deterministic tests; real implementations must use guarded fetching.
 pub trait GuardedFetch {
+    /// Allow the browser boundary to use a terminal-only synthetic fetch fixture.
+    /// Real network fetchers must use guarded hop sessions instead.
+    fn terminal_fixture_only(&self) -> bool {
+        false
+    }
+
+    /// Construct a guarded one-hop chain. Terminal-only fixtures fail closed.
+    fn hop_session<'a>(
+        &'a self,
+        _options: FetchOptions<'a>,
+        _cancel: &'a CancellationToken,
+    ) -> Result<Box<dyn BrowserHopSession + Send + 'a>, FetchError> {
+        Err(FetchError::InvalidOptions)
+    }
+
     fn fetch<'a>(
         &'a self,
         url: &'a str,
@@ -45,6 +62,16 @@ pub trait GuardedFetch {
     ) -> Pin<Box<dyn Future<Output = Result<FetchResponse, FetchError>> + Send + 'a>>;
 }
 impl<R: Resolver> GuardedFetch for Fetcher<R> {
+    fn hop_session<'a>(
+        &'a self,
+        options: FetchOptions<'a>,
+        cancel: &'a CancellationToken,
+    ) -> Result<Box<dyn BrowserHopSession + Send + 'a>, FetchError> {
+        Ok(Box::new(crate::transport::HopSession::new(
+            self, &options, cancel,
+        )?))
+    }
+
     fn fetch<'a>(
         &'a self,
         url: &'a str,
@@ -65,6 +92,7 @@ pub struct Mediator<'a, F> {
     cancel: &'a CancellationToken,
     budget: FetchBudget,
     failed: bool,
+    hops: hops::PendingHops<'a>,
 }
 impl<'a, F: GuardedFetch> Mediator<'a, F> {
     pub fn new(
@@ -102,6 +130,7 @@ impl<'a, F: GuardedFetch> Mediator<'a, F> {
                 bytes_remaining: MAX_TOTAL_BYTES,
             },
             failed: false,
+            hops: hops::PendingHops::default(),
         }
     }
     pub async fn route(

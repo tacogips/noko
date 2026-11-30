@@ -270,3 +270,17 @@ fn redirect_url(
     }
     Ok(next.to_string())
 }
+
+#[cfg(test)]
+impl HopContinuation {
+    pub(crate) fn synthetic(url: &str) -> Self {
+        Self {
+            destination: AdmittedDestination {
+                url: ::url::Url::parse(url).unwrap(),
+                address: "8.8.8.8:443".parse().unwrap(),
+            },
+            redirects: 1,
+            owner: Arc::new(()),
+        }
+    }
+}

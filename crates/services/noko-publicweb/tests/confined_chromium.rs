@@ -22,6 +22,10 @@ const SCRIPT: &str = "https://redirected-fixture.invalid/directory/application.j
 struct SyntheticFetch(Mutex<Vec<String>>);
 
 impl GuardedFetch for SyntheticFetch {
+    fn terminal_fixture_only(&self) -> bool {
+        true
+    }
+
     fn fetch<'a>(
         &'a self,
         url: &'a str,
@@ -137,6 +141,10 @@ struct BlockingFetch {
 
 #[cfg(target_os = "linux")]
 impl GuardedFetch for BlockingFetch {
+    fn terminal_fixture_only(&self) -> bool {
+        true
+    }
+
     fn fetch<'a>(
         &'a self,
         url: &'a str,

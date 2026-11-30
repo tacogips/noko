@@ -10,7 +10,7 @@ use noko_sandbox::{
     BrowserStageParent, HostPaths, spawn_browser_bridge,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin, time::Duration};
+use std::{future::Future, path::PathBuf, pin::Pin, time::Duration};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, copy, sink},
     time::{Instant, sleep_until, timeout_at},
@@ -54,6 +54,10 @@ enum Frame {
         method: String,
         resource_type: String,
         main_navigation: bool,
+        target_id: String,
+        request_id: String,
+        redirected_request_id: Option<String>,
+        frame_id: String,
     },
     Result {
         result: String,
@@ -63,8 +67,10 @@ enum Frame {
 struct Reply {
     ok: bool,
     status: u16,
-    headers: BTreeMap<String, String>,
+    headers: Vec<(String, String)>,
     body: String,
+    target_id: String,
+    request_id: String,
 }
 
 struct Running {
@@ -373,7 +379,10 @@ impl BrowserBridge for ConfinedBrowserBridge {
                         serde_json::from_slice(&bytes).map_err(|_| BrowserError::Failed)?;
                     match frame {
                         Frame::Result { result } => {
-                            if result.chars().count() > max_text_chars {
+                            if initial.is_some()
+                                || mediator.failed
+                                || result.chars().count() > max_text_chars
+                            {
                                 return Err(BrowserError::Failed);
                             }
                             return Ok(result);
@@ -383,24 +392,42 @@ impl BrowserBridge for ConfinedBrowserBridge {
                             method,
                             resource_type,
                             main_navigation,
+                            target_id,
+                            request_id,
+                            redirected_request_id,
+                            frame_id,
                         } => {
                             if url.len() > 4096 || method.len() > 16 || resource_type.len() > 64 {
                                 return Err(BrowserError::Failed);
                             }
                             let response = if main_navigation && initial.is_some() {
-                                if method != "GET"
+                                if target_id.is_empty()
+                                    || target_id.len() > 512
+                                    || request_id.is_empty()
+                                    || request_id.len() > 512
+                                    || frame_id.is_empty()
+                                    || frame_id.len() > 512
+                                    || redirected_request_id.is_some()
+                                    || method != "GET"
                                     || resource_type != "document"
                                     || url != request_url.as_str()
                                 {
                                     return Err(BrowserError::Failed);
                                 }
+                                mediator.hops.register_initial(&target_id, &request_id)?;
                                 initial.take().ok_or(BrowserError::Failed)
                             } else {
                                 mediator
-                                    .route(RouteRequest {
-                                        url: &url,
-                                        method: &method,
-                                        resource_type: &resource_type,
+                                    .route_hop(super::hops::HopRequest {
+                                        route: RouteRequest {
+                                            url: &url,
+                                            method: &method,
+                                            resource_type: &resource_type,
+                                        },
+                                        target: &target_id,
+                                        id: &request_id,
+                                        predecessor: redirected_request_id.as_deref(),
+                                        frame: &frame_id,
                                     })
                                     .await
                             };
@@ -409,10 +436,30 @@ impl BrowserBridge for ConfinedBrowserBridge {
                                     if response.body.len() > MAX_RESPONSE_BYTES {
                                         return Err(BrowserError::Failed);
                                     }
-                                    let mut headers = BTreeMap::new();
+                                    if response.headers.contains_key(hyper::header::CONNECTION)
+                                        || response
+                                            .headers
+                                            .contains_key(hyper::header::CONTENT_ENCODING)
+                                    {
+                                        return Err(BrowserError::Failed);
+                                    }
+                                    let mut headers = Vec::new();
                                     let mut header_bytes = 0usize;
                                     for (name, value) in &response.headers {
-                                        if name == hyper::header::SET_COOKIE {
+                                        if matches!(
+                                            name.as_str(),
+                                            "set-cookie"
+                                                | "connection"
+                                                | "keep-alive"
+                                                | "proxy-authenticate"
+                                                | "proxy-authorization"
+                                                | "te"
+                                                | "trailer"
+                                                | "transfer-encoding"
+                                                | "upgrade"
+                                                | "content-length"
+                                                | "content-encoding"
+                                        ) {
                                             continue;
                                         }
                                         let value =
@@ -422,20 +469,24 @@ impl BrowserBridge for ConfinedBrowserBridge {
                                         if header_bytes > 65_536 {
                                             return Err(BrowserError::Failed);
                                         }
-                                        headers.insert(name.as_str().to_owned(), value.to_owned());
+                                        headers.push((name.as_str().to_owned(), value.to_owned()));
                                     }
                                     Reply {
                                         ok: true,
                                         status: response.status,
                                         headers,
                                         body: STANDARD.encode(response.body),
+                                        target_id,
+                                        request_id,
                                     }
                                 }
                                 Err(BrowserError::Blocked) => Reply {
                                     ok: false,
                                     status: 0,
-                                    headers: BTreeMap::new(),
+                                    headers: Vec::new(),
                                     body: String::new(),
+                                    target_id,
+                                    request_id,
                                 },
                                 Err(error) => return Err(error),
                             };
@@ -578,351 +629,5 @@ async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Vec<u8>,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn durable_stage_admission_reuses_only_verified_retirement() {
-        let (bridge, root) = fixture_bridge("");
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let deadline = || Instant::now() + Duration::from_secs(3);
-        let first = StageLifecycle::reserve(&bridge, &cancel, deadline())
-            .await
-            .unwrap();
-        let second = StageLifecycle::reserve(&bridge, &cancel, deadline())
-            .await
-            .unwrap();
-        assert_eq!(std::fs::read_dir(&bridge.stage_parent).unwrap().count(), 2);
-        retire_stage(first, deadline()).await.unwrap();
-        retire_stage(second, deadline()).await.unwrap();
-        let mut abandoned = StageLifecycle::reserve(&bridge, &cancel, deadline())
-            .await
-            .unwrap();
-        abandoned.unlaunched = false;
-        drop(abandoned);
-        for _ in 0..3 {
-            let healthy = StageLifecycle::reserve(&bridge, &cancel, deadline())
-                .await
-                .unwrap();
-            retire_stage(healthy, deadline()).await.unwrap();
-            assert_eq!(std::fs::read_dir(&bridge.stage_parent).unwrap().count(), 1);
-        }
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn expired_cancelled_and_invalid_parent_do_not_fence() {
-        use std::os::unix::fs::PermissionsExt;
-        let (bridge, root) = fixture_bridge("");
-        let cancel = tokio_util::sync::CancellationToken::new();
-        assert!(
-            StageLifecycle::reserve(&bridge, &cancel, Instant::now())
-                .await
-                .is_err()
-        );
-        cancel.cancel();
-        assert!(
-            StageLifecycle::reserve(&bridge, &cancel, Instant::now() + Duration::from_secs(2))
-                .await
-                .is_err()
-        );
-        let cancel = tokio_util::sync::CancellationToken::new();
-        std::fs::set_permissions(&bridge.stage_parent, std::fs::Permissions::from_mode(0o777))
-            .unwrap();
-        assert!(
-            StageLifecycle::reserve(&bridge, &cancel, Instant::now() + Duration::from_secs(2))
-                .await
-                .is_err()
-        );
-        std::fs::set_permissions(&bridge.stage_parent, std::fs::Permissions::from_mode(0o700))
-            .unwrap();
-        let lifecycle =
-            StageLifecycle::reserve(&bridge, &cancel, Instant::now() + Duration::from_secs(2))
-                .await
-                .unwrap();
-        drop(lifecycle);
-        assert_eq!(std::fs::read_dir(&bridge.stage_parent).unwrap().count(), 0);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn classified_failures_preserve_exact_capacity() {
-        let (mut bridge, root) = fixture_bridge("");
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let deadline = || Instant::now() + Duration::from_secs(3);
-        bridge.stage_failure = Some(false);
-        assert!(
-            StageLifecycle::reserve(&bridge, &cancel, deadline())
-                .await
-                .is_err()
-        );
-        assert!(
-            StageLifecycle::reserve(&bridge, &cancel, Instant::now())
-                .await
-                .is_err()
-        );
-        cancel.cancel();
-        assert!(
-            StageLifecycle::reserve(&bridge, &cancel, deadline())
-                .await
-                .is_err()
-        );
-        let cancel = tokio_util::sync::CancellationToken::new();
-        bridge.stage_failure = None;
-        let mut expired = StageLifecycle::reserve(&bridge, &cancel, deadline())
-            .await
-            .unwrap();
-        assert!(expired.mark_launching(&cancel, Instant::now()).is_err());
-        drop(expired);
-        let mut cancelled = StageLifecycle::reserve(&bridge, &cancel, deadline())
-            .await
-            .unwrap();
-        let ready_cancel = tokio_util::sync::CancellationToken::new();
-        ready_cancel.cancel();
-        assert!(cancelled.mark_launching(&ready_cancel, deadline()).is_err());
-        drop(cancelled);
-        let mut leases = Vec::new();
-        for _ in 0..8 {
-            leases.push(
-                StageLifecycle::reserve(&bridge, &cancel, deadline())
-                    .await
-                    .unwrap(),
-            );
-        }
-        for lease in leases {
-            retire_stage(lease, deadline()).await.unwrap();
-        }
-        bridge.stage_failure = Some(true);
-        assert!(
-            StageLifecycle::reserve(&bridge, &cancel, deadline())
-                .await
-                .is_err()
-        );
-        bridge.stage_failure = None;
-        let mut leases = Vec::new();
-        for _ in 0..7 {
-            leases.push(
-                StageLifecycle::reserve(&bridge, &cancel, deadline())
-                    .await
-                    .unwrap(),
-            );
-        }
-        assert!(
-            StageLifecycle::reserve(
-                &bridge,
-                &cancel,
-                Instant::now() + Duration::from_millis(100)
-            )
-            .await
-            .is_err()
-        );
-        for lease in leases {
-            retire_stage(lease, deadline()).await.unwrap();
-        }
-        let again = StageLifecycle::reserve(&bridge, &cancel, deadline())
-            .await
-            .unwrap();
-        retire_stage(again, deadline()).await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn dropped_render_keeps_durable_stage_charge() {
-        let (bridge, root) =
-            fixture_bridge("import sys,time\nsys.stdin.readline()\ntime.sleep(10)\n");
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let mut mediator = Mediator::new(&FakeFetch, &[], None, Duration::from_secs(5), &cancel);
-        let mut render = bridge.render("https://example.test/", Duration::ZERO, 100, &mut mediator);
-        tokio::select! {
-            _ = &mut render => panic!("render finished before drop"),
-            () = tokio::time::sleep(Duration::from_millis(200)) => {}
-        }
-        drop(render);
-        assert_eq!(std::fs::read_dir(&bridge.stage_parent).unwrap().count(), 1);
-        let healthy =
-            StageLifecycle::reserve(&bridge, &cancel, Instant::now() + Duration::from_secs(2))
-                .await
-                .unwrap();
-        retire_stage(healthy, Instant::now() + Duration::from_secs(2))
-            .await
-            .unwrap();
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn framed_output_is_bounded_and_requires_newline() {
-        let mut valid = tokio::io::BufReader::new(&b"{\"result\":\"ok\"}\n"[..]);
-        let bytes = read_frame(&mut valid).await.unwrap();
-        assert!(
-            matches!(serde_json::from_slice::<Frame>(&bytes), Ok(Frame::Result { result }) if result == "ok")
-        );
-        let large = vec![b'x'; MAX_FRAME + 1];
-        let mut oversized = tokio::io::BufReader::new(large.as_slice());
-        assert!(read_frame(&mut oversized).await.is_err());
-        let mut truncated = tokio::io::BufReader::new(&b"{\"result\":\"ok\"}"[..]);
-        assert!(read_frame(&mut truncated).await.is_err());
-    }
-    #[cfg(unix)]
-    struct FakeFetch;
-    #[cfg(unix)]
-    impl GuardedFetch for FakeFetch {
-        fn fetch<'a>(
-            &'a self,
-            _: &'a str,
-            _: &'a crate::transport::FetchOptions<'a>,
-            _: &'a tokio_util::sync::CancellationToken,
-            budget: &'a mut crate::transport::FetchBudget,
-        ) -> Pin<
-            Box<
-                dyn Future<
-                        Output = Result<
-                            crate::transport::FetchResponse,
-                            crate::transport::FetchError,
-                        >,
-                    > + Send
-                    + 'a,
-            >,
-        > {
-            Box::pin(async move {
-                budget.requests_remaining -= 1;
-                budget.bytes_remaining -= 4;
-                let mut headers = hyper::HeaderMap::new();
-                headers.insert(hyper::header::SET_COOKIE, "private=value".parse().unwrap());
-                Ok(crate::transport::FetchResponse {
-                    status: 200,
-                    url: "https://example.test/#section".into(),
-                    headers,
-                    body: b"safe".to_vec(),
-                })
-            })
-        }
-    }
-    #[cfg(unix)]
-    fn fixture_bridge(script: &'static str) -> (ConfinedBrowserBridge, PathBuf) {
-        use std::{
-            os::unix::fs::DirBuilderExt,
-            sync::atomic::{AtomicU64, Ordering},
-        };
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "noko-bridge-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .unwrap();
-        std::fs::create_dir(root.join("stages")).unwrap();
-        std::fs::create_dir(root.join("app")).unwrap();
-        let bridge = ConfinedBrowserBridge {
-            python: PathBuf::from("/usr/bin/python3"),
-            dependency_roots: vec![],
-            chromium_cache: root.clone(),
-            stage_parent: root.join("stages"),
-            app_root: root.join("app"),
-            owner_home: root.clone(),
-            fixture: Some(script),
-            stage_failure: None,
-        };
-        (bridge, root)
-    }
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn concrete_bridge_mediates_fixture_and_cleans_stage() {
-        let script = "import json,sys,base64\nconfig=json.loads(sys.stdin.readline())\nprint(json.dumps({'url':config['url'].split('#')[0],'method':'GET','resource_type':'document','main_navigation':True}),flush=True)\nr=json.loads(sys.stdin.readline())\nassert r['ok'] and 'set-cookie' not in r['headers']\nprint(json.dumps({'result':base64.b64decode(r['body']).decode()}),flush=True)\n";
-        let (bridge, root) = fixture_bridge(script);
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let fetch = FakeFetch;
-        let mut mediator = Mediator::new(&fetch, &[], None, Duration::from_secs(5), &cancel);
-        let result = bridge
-            .render("https://example.test/", Duration::ZERO, 100, &mut mediator)
-            .await
-            .unwrap();
-        assert_eq!(result, "safe");
-        assert_eq!(std::fs::read_dir(&bridge.stage_parent).unwrap().count(), 0);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn initial_response_is_reserved_for_exact_main_frame_without_fragment() {
-        let script = "import json,sys\nc=json.loads(sys.stdin.readline())\nu=c['url'].split('#')[0]\nassert c['url'].endswith('#section')\nfor main in (False, True, True):\n print(json.dumps({'url':u,'method':'GET','resource_type':'document','main_navigation':main}),flush=True)\n assert json.loads(sys.stdin.readline())['ok']\nprint(json.dumps({'result':'ok'}),flush=True)\n";
-        let (bridge, root) = fixture_bridge(script);
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let mut mediator = Mediator::new(&FakeFetch, &[], None, Duration::from_secs(5), &cancel);
-        assert_eq!(
-            bridge
-                .render("https://example.test/", Duration::ZERO, 100, &mut mediator)
-                .await
-                .unwrap(),
-            "ok"
-        );
-        assert_eq!(
-            mediator.budget.requests_remaining,
-            super::super::MAX_REQUESTS - 3
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn cancellation_retains_stage_without_verified_browser_close() {
-        let (bridge, root) =
-            fixture_bridge("import sys,time\nsys.stdin.readline()\ntime.sleep(10)\n");
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let fetch = FakeFetch;
-        let mut mediator = Mediator::new(&fetch, &[], None, Duration::from_secs(5), &cancel);
-        let cancellation = async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            cancel.cancel();
-        };
-        let (result, ()) = tokio::join!(
-            bridge.render("https://example.test/", Duration::ZERO, 100, &mut mediator),
-            cancellation
-        );
-        assert!(result.is_err());
-        assert_eq!(std::fs::read_dir(&bridge.stage_parent).unwrap().count(), 1);
-        // This test fixture starts only one Python process, without Chromium descendants.
-        std::fs::remove_dir_all(root).unwrap();
-    }
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn terminal_frame_requires_natural_success_and_eof() {
-        for script in [
-            "import sys\nsys.stdin.readline()\nprint('{\"result\":\"premature\"}')\nsys.exit(1)\n",
-            "import sys\nsys.stdin.readline()\nprint('{\"result\":\"premature\"}')\nprint('trailing output')\n",
-            "import sys,time\nsys.stdin.readline()\nprint('{\"result\":\"premature\"}')\ntime.sleep(10)\n",
-        ] {
-            let (bridge, root) = fixture_bridge(script);
-            let cancel = tokio_util::sync::CancellationToken::new();
-            let mut mediator =
-                Mediator::new(&FakeFetch, &[], None, Duration::from_secs(5), &cancel);
-            let result = bridge
-                .render("https://example.test/", Duration::ZERO, 100, &mut mediator)
-                .await;
-            assert_eq!(result, Err(BrowserError::Failed));
-            assert_eq!(std::fs::read_dir(&bridge.stage_parent).unwrap().count(), 1);
-            std::fs::remove_dir_all(root).unwrap();
-        }
-    }
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn failed_launch_cleans_stage_and_fails_closed() {
-        let (mut bridge, root) = fixture_bridge("");
-        bridge.fixture = None;
-        bridge.python = root.join("missing-python");
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let fetch = FakeFetch;
-        let mut mediator = Mediator::new(&fetch, &[], None, Duration::from_secs(5), &cancel);
-        assert!(
-            bridge
-                .render("https://example.test/", Duration::ZERO, 100, &mut mediator)
-                .await
-                .is_err()
-        );
-        assert_eq!(std::fs::read_dir(&bridge.stage_parent).unwrap().count(), 0);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}
+#[path = "confined_tests.rs"]
+mod tests;
