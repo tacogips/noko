@@ -478,6 +478,8 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
+    mod binding_tests;
+
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     struct Fixture(PathBuf);
     impl Fixture {

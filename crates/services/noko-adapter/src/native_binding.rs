@@ -1,0 +1,266 @@
+//! Host-owned D22 binding. Service dispatch must still select the matching node
+//! and supply an admitted command, lifecycle and approved inventory for each run.
+
+use std::{path::Path, sync::Arc};
+
+use noko_procrun::CommandSpec;
+use noko_sandbox::{
+    ContainerInventory, ContainerRegistry, EnvMap, NetworkPolicy, SandboxBackend,
+    WorkflowContainer, validate_sandbox_policy,
+};
+use noko_workflow::{
+    instance::sandbox::{Backend, Network, Sandbox},
+    model::execution::{decode_command, decode_container},
+};
+use serde_json::Value;
+
+use crate::{NativeAdapter, NativeHostConfig};
+
+/// Bind an effective, previously validated node payload to trusted host inputs.
+/// The host supplies a per-node effective policy, including any runtime-owned
+/// paths and environment. Its network setting is the maximum permitted by the
+/// host. Author-declared paths must already be admitted with the declared access.
+/// The effective payload must preserve authored nested network field presence.
+/// The host admits literal command and arguments in `config.command`; template
+/// expansion and dispatch composition remain the caller's responsibility.
+pub fn bind_native_node(
+    payload: &Value,
+    mut config: NativeHostConfig,
+    env: &EnvMap,
+    inventory: &ContainerInventory,
+) -> Result<NativeAdapter, String> {
+    let node = payload
+        .as_object()
+        .ok_or("node payload must be an object")?;
+    if let Some(value) = node.get("timeoutMs") {
+        let milliseconds = value
+            .as_u64()
+            .filter(|value| *value > 0)
+            .ok_or("invalid node timeout")?;
+        config.timeout = config
+            .timeout
+            .min(std::time::Duration::from_millis(milliseconds));
+    }
+    let sandbox_wire = node.get("sandbox");
+    let sandbox: Option<Sandbox> = sandbox_wire
+        .map(|v| serde_json::from_value(v.clone()).map_err(|_| "invalid sandbox".to_owned()))
+        .transpose()?;
+    if let Some(s) = &sandbox {
+        s.validate().map_err(str::to_owned)?;
+        let nested_network = sandbox_wire
+            .and_then(|wire| wire.get("container"))
+            .and_then(|wire| wire.get("networkPolicy"))
+            .and_then(|_| {
+                s.container
+                    .as_ref()
+                    .map(|container| &container.network_policy)
+            });
+        check_policy(s, nested_network, &mut config)?;
+    }
+    let kind = node
+        .get("nodeType")
+        .and_then(Value::as_str)
+        .ok_or("node type required")?;
+    let registry = || ContainerRegistry::load(&config.host.app_root).map_err(|e| e.to_string());
+    let (target, path, args, environment, dir) = match kind {
+        "container" => {
+            if config.policy.backend != SandboxBackend::Container
+                || sandbox
+                    .as_ref()
+                    .is_some_and(|s| s.backend != Backend::Container)
+            {
+                return Err("container execution requires container policy".into());
+            }
+            if node
+                .get("container")
+                .and_then(Value::as_object)
+                .is_some_and(|value| value.contains_key("build"))
+            {
+                return Err("legacy container builds are unsupported".into());
+            }
+            let execution = decode_container(
+                node.get("container")
+                    .cloned()
+                    .ok_or("container execution required")?,
+            )?;
+            let registry = registry()?;
+            let target = resolved(
+                registry
+                    .resolve_workflow_execution(&execution, env, inventory)
+                    .map_err(|e| e.to_string())?,
+            )?;
+            if sandbox.as_ref().is_some_and(|s| s.container.is_some()) {
+                return Err("multiple container selectors are unsupported".into());
+            }
+            let (path, args) = execution
+                .command
+                .split_first()
+                .ok_or("container command required")?;
+            (
+                Some(target),
+                path.clone(),
+                args.to_vec(),
+                execution.environment,
+                execution.working_directory,
+            )
+        }
+        "command" => {
+            let execution = decode_command(
+                node.get("command")
+                    .cloned()
+                    .ok_or("command execution required")?,
+            )?;
+            if execution.execution_locks.is_some()
+                || execution.failure_diagnostics.is_some()
+                || execution.cancellation_policy.is_some()
+            {
+                return Err("command policy requires additional composition".into());
+            }
+            let target = if let Some(s) = &sandbox {
+                if s.backend == Backend::Container {
+                    let registry = registry()?;
+                    Some(resolved(
+                        registry
+                            .resolve_workflow_sandbox(s, env, inventory)
+                            .map_err(|e| e.to_string())?
+                            .ok_or("container selection required")?,
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if (config.policy.backend == SandboxBackend::Container) != target.is_some() {
+                return Err("container policy and declaration disagree".into());
+            }
+            (
+                target,
+                execution.executable,
+                execution.arguments,
+                execution.environment,
+                execution.working_directory,
+            )
+        }
+        _ => return Err("unsupported native node type".into()),
+    };
+    if environment
+        .iter()
+        .any(|(key, value)| config.policy.environment.get(key) != Some(value))
+    {
+        return Err("node environment was not admitted by host policy".into());
+    }
+    if dir
+        .as_deref()
+        .is_some_and(|dir| Path::new(dir) != config.policy.working_dir)
+    {
+        return Err("working directory conflicts with host policy".into());
+    }
+    let policy =
+        validate_sandbox_policy(&config.policy, &config.host).map_err(|e| e.to_string())?;
+    // Include the implicit writable working and state roots and compare the
+    // sandbox-admitted physical paths, including system aliases.
+    if policy.read_paths().iter().any(|read| {
+        policy
+            .write_paths()
+            .iter()
+            .any(|write| read.starts_with(write) || write.starts_with(read))
+    }) {
+        return Err("sandbox read-only and writable paths overlap".into());
+    }
+    let admitted = (config.command)();
+    if admitted.path != Path::new(&path)
+        || admitted.args != args
+        || admitted
+            .dir
+            .as_ref()
+            .is_some_and(|dir| dir != &config.policy.working_dir)
+    {
+        return Err("guest command differs from host admission".into());
+    }
+    admitted.validate().map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    if !admitted.extra_files.is_empty() {
+        return Err("native guest descriptors are owned by the launcher".into());
+    }
+    if !admitted.env.is_empty()
+        || !admitted.unset_env.is_empty()
+        || admitted.stdin.is_some()
+        || admitted.deadline.is_some()
+        || admitted.stdout_limit.is_some()
+        || admitted.stderr_limit.is_some()
+        || admitted.output_limit.is_some()
+        || admitted.on_line.is_some()
+        || admitted.on_chunk.is_some()
+    {
+        return Err("native guest environment, IO and deadline are owned by the launcher".into());
+    }
+    // Native execution owns the environment, stdio and deadline. Retain the
+    // admitted immutable argv and the trusted caller's termination profile.
+    let termination = admitted.termination;
+    config.command = Arc::new(move || {
+        let mut spec = CommandSpec::new(&path);
+        spec.args.clone_from(&args);
+        spec.inherit_env = false;
+        spec.termination = termination;
+        spec
+    });
+    config.container = target;
+    Ok(NativeAdapter::new(config))
+}
+
+fn resolved(decision: WorkflowContainer<'_>) -> Result<noko_sandbox::ResolvedContainer, String> {
+    match decision {
+        WorkflowContainer::Resolved(target) => Ok(target),
+        _ => Err("legacy container declarations are unsupported".into()),
+    }
+}
+
+fn check_policy(
+    s: &Sandbox,
+    nested_network: Option<&Network>,
+    config: &mut NativeHostConfig,
+) -> Result<(), String> {
+    let backend = match s.backend {
+        Backend::Auto => SandboxBackend::Auto,
+        Backend::Container => SandboxBackend::Container,
+        Backend::Seatbelt => SandboxBackend::Seatbelt,
+        Backend::Bubblewrap => SandboxBackend::Bubblewrap,
+    };
+    if backend != config.policy.backend {
+        return Err("sandbox backend conflicts with host policy".into());
+    }
+    let network = |n: &Network| match n {
+        Network::Denied => NetworkPolicy::Denied,
+        Network::EgressAllowed => NetworkPolicy::EgressAllowed,
+    };
+    let outer_network = network(&s.network_policy);
+    if outer_network == NetworkPolicy::EgressAllowed
+        && config.policy.network == NetworkPolicy::Denied
+        || outer_network == NetworkPolicy::Denied && nested_network == Some(&Network::EgressAllowed)
+    {
+        return Err("sandbox network conflicts with an enclosing policy".into());
+    }
+    config.policy.network = nested_network.map_or(outer_network, network);
+    let contains = |paths: &[String], approved: &[std::path::PathBuf]| {
+        paths
+            .iter()
+            .all(|p| approved.iter().any(|a| a == Path::new(p)))
+    };
+    if !contains(&s.read_paths, &config.policy.read_paths)
+        || !contains(&s.write_paths, &config.policy.write_paths)
+        || !contains(&s.credential_paths, &config.policy.credential_paths)
+    {
+        return Err("sandbox paths exceed host authority".into());
+    }
+    if !s.credentials.is_empty()
+        || !s.credential_environment.is_empty()
+        || s.ephemeral_home
+        || s.admission.is_some()
+        || !s.environment.is_empty()
+        || s.container.as_ref().is_some_and(|c| !c.mounts.is_empty())
+    {
+        return Err("sandbox declaration requires additional composition".into());
+    }
+    Ok(())
+}

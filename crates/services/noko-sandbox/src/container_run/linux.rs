@@ -54,15 +54,22 @@ pub(super) async fn run(
     command::validate_guest(&spec, &admitted)?;
     let runtime = resolved.runtime();
     let runtime_binary = trusted_executable(resolved.runner_path())?;
-    private_directories(&admitted)?;
-    let admitted = validate_sandbox_policy(policy, host)?;
+    let state_identity = admitted
+        .mount_identity(admitted.state_dir())
+        .ok_or_else(|| blocked("OCI state directory was not admitted"))?;
+    let state_pin = pin_mount(admitted.state_dir(), state_identity)?;
+    let state_source = fd_source(&state_pin);
+    let private = private_directories(&admitted, Path::new(&state_source))?;
+    let renewed = validate_sandbox_policy(policy, host)?;
+    require_same_mount_authority(&admitted, &renewed, &private)?;
+    let admitted = renewed;
     let environment = command::guest_environment(&admitted)?;
     let mounts = command::mounts(&admitted)?;
     let mut pins = Vec::with_capacity(mounts.len());
     let mut mount_args = Vec::with_capacity(mounts.len());
     for mount in mounts {
-        let pin = pin_mount(&mount)?;
-        let source = format!("/proc/{}/fd/{}", std::process::id(), pin.as_raw_fd());
+        let pin = pin_mount(&mount.path, mount.identity)?;
+        let source = fd_source(&pin);
         pins.push(pin);
         mount_args.push((mount, source));
     }
@@ -95,7 +102,7 @@ pub(super) async fn run(
     let image_id = command::local_image_id(&image.stdout, runtime)
         .ok_or_else(|| blocked("local OCI image is absent or declares unsupported mounts"))?;
 
-    let id = temporary_name(admitted.state_dir())?;
+    let id = temporary_name(Path::new(&state_source))?;
     let env_fd = environment_fd(&environment)?;
     let mut command = command::command(
         spec,
@@ -247,10 +254,14 @@ fn trusted_executable(path: &Path) -> Result<PathBuf, SandboxError> {
     Ok(path.to_owned())
 }
 
-fn pin_mount(mount: &command::Mount) -> Result<OwnedFd, SandboxError> {
+fn fd_source(pin: &OwnedFd) -> String {
+    format!("/proc/{}/fd/{}", std::process::id(), pin.as_raw_fd())
+}
+
+fn pin_mount(path: &Path, identity: Identity) -> Result<OwnedFd, SandboxError> {
     let fd = openat2(
         CWD,
-        &mount.path,
+        path,
         OFlags::PATH | OFlags::CLOEXEC,
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS,
@@ -260,7 +271,7 @@ fn pin_mount(mount: &command::Mount) -> Result<OwnedFd, SandboxError> {
     if (Identity {
         dev: info.st_dev,
         ino: info.st_ino,
-    }) != mount.identity
+    }) != identity
         || !matches!(
             FileType::from_raw_mode(info.st_mode),
             FileType::Directory | FileType::RegularFile | FileType::Socket
@@ -311,9 +322,17 @@ fn environment_fd(bytes: &[u8]) -> Result<OwnedFd, SandboxError> {
     Ok(file.into())
 }
 
-fn private_directories(policy: &ValidatedPolicy) -> Result<(), SandboxError> {
-    let root = Root::open(policy.state_dir(), true, None)
+fn private_directories(
+    policy: &ValidatedPolicy,
+    state_source: &Path,
+) -> Result<[Root; 2], SandboxError> {
+    // The proc descriptor path names the already pinned state, even if its
+    // original pathname changes during preparation.
+    let root = Root::open(state_source, false, None)
         .map_err(|_| blocked("cannot pin OCI state directory"))?;
+    if Some(root.identity()) != policy.mount_identity(policy.state_dir()) {
+        return Err(blocked("OCI state directory changed after admission"));
+    }
     let info = root
         .stat_at("")
         .map_err(|_| blocked("cannot inspect OCI state directory"))?
@@ -327,20 +346,121 @@ fn private_directories(policy: &ValidatedPolicy) -> Result<(), SandboxError> {
         require_single_link: false,
         allowed_perm: Some(0o700),
     };
-    for leaf in ["home", "tmp"] {
-        match root.mkdir_at(leaf, 0o700) {
-            Ok(()) | Err(FsafeError::AlreadyExists) => {}
-            Err(_) => return Err(blocked("cannot prepare private OCI runtime directories")),
+    let prepare = |leaf, path| {
+        let expected = policy.mount_identity(path);
+        if expected.is_none() {
+            match root.mkdir_at(leaf, 0o700) {
+                Ok(()) | Err(FsafeError::AlreadyExists) => {}
+                Err(_) => return Err(blocked("cannot prepare private OCI runtime directories")),
+            }
         }
         let directory = root
             .open_dir(leaf)
             .map_err(|_| blocked("cannot pin private OCI runtime directory"))?;
+        if expected.is_some_and(|identity| directory.identity() != identity) {
+            return Err(blocked("OCI runtime directory changed after admission"));
+        }
         let info = directory
             .stat_at("")
             .map_err(|_| blocked("cannot inspect private OCI runtime directory"))?
             .info;
         noko_fsafe::check_owner_policy(&info, &check, uid)
             .map_err(|_| blocked("OCI runtime directories must be private"))?;
+        Ok(directory)
+    };
+    Ok([
+        prepare("home", policy.home_dir())?,
+        prepare("tmp", policy.temp_dir())?,
+    ])
+}
+
+fn require_same_mount_authority(
+    admitted: &ValidatedPolicy,
+    renewed: &ValidatedPolicy,
+    private: &[Root; 2],
+) -> Result<(), SandboxError> {
+    let unchanged_paths = admitted.working_dir() == renewed.working_dir()
+        && admitted.state_dir() == renewed.state_dir()
+        && admitted.home_dir() == renewed.home_dir()
+        && admitted.temp_dir() == renewed.temp_dir()
+        && admitted.read_paths() == renewed.read_paths()
+        && admitted.write_paths() == renewed.write_paths()
+        && admitted.credential_paths() == renewed.credential_paths()
+        && admitted.reserved_owner_paths() == renewed.reserved_owner_paths()
+        && admitted.plugin_socket() == renewed.plugin_socket();
+    let unchanged_identities = admitted
+        .read_paths()
+        .iter()
+        .chain(admitted.write_paths())
+        .chain(admitted.credential_paths())
+        .map(PathBuf::as_path)
+        .chain(admitted.plugin_socket())
+        .all(|path| {
+            let expected = if path == admitted.home_dir() {
+                Some(private[0].identity())
+            } else if path == admitted.temp_dir() {
+                Some(private[1].identity())
+            } else {
+                admitted.mount_identity(path)
+            };
+            renewed.mount_identity(path) == expected
+        });
+    if !unchanged_paths || !unchanged_identities {
+        return Err(blocked("OCI mount authority changed during preparation"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::DirBuilderExt;
+
+    use super::*;
+    use crate::{NetworkPolicy, SandboxBackend, SandboxIpcProfile};
+
+    #[test]
+    fn private_directories_extend_only_the_admitted_state() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let host = HostPaths {
+            app_root: base.join("app"),
+            owner_home: base.join("owner"),
+            state_dir: base.join("state"),
+        };
+        let policy = SandboxPolicy {
+            backend: SandboxBackend::Container,
+            ipc: SandboxIpcProfile::GeneralCommand,
+            network: NetworkPolicy::Denied,
+            working_dir: base.join("work"),
+            read_paths: vec![],
+            write_paths: vec![],
+            credential_paths: vec![],
+            environment: Default::default(),
+        };
+        for directory in [
+            &host.app_root,
+            &host.owner_home,
+            &host.state_dir,
+            &policy.working_dir,
+        ] {
+            fs::DirBuilder::new().mode(0o700).create(directory).unwrap();
+        }
+        let admitted = validate_sandbox_policy(&policy, &host).unwrap();
+        assert!(admitted.mount_identity(admitted.home_dir()).is_none());
+        assert!(admitted.mount_identity(admitted.temp_dir()).is_none());
+        assert!(private_directories(&admitted, &host.owner_home).is_err());
+        assert!(!host.owner_home.join("home").exists());
+        assert!(!host.owner_home.join("tmp").exists());
+
+        let state = pin_mount(
+            admitted.state_dir(),
+            admitted.mount_identity(admitted.state_dir()).unwrap(),
+        )
+        .unwrap();
+        let state_source = fd_source(&state);
+        let private = private_directories(&admitted, Path::new(&state_source)).unwrap();
+        let renewed = validate_sandbox_policy(&policy, &host).unwrap();
+        require_same_mount_authority(&admitted, &renewed, &private).unwrap();
+        assert!(require_same_mount_authority(&admitted, &admitted, &private).is_err());
+    }
 }

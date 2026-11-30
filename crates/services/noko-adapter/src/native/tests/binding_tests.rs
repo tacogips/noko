@@ -1,0 +1,273 @@
+use super::*;
+use crate::bind_native_node;
+use noko_sandbox::{ContainerInventory, ContainerRuntime, EnvMap};
+use std::os::unix::fs::PermissionsExt;
+
+fn setup(f: &Fixture) -> (NativeHostConfig, ContainerInventory) {
+    let mut config = adapter(
+        f,
+        Arc::new(Mock {
+            proof: ShutdownProof::NeverStarted,
+        }),
+    )
+    .config;
+    config.policy.backend = SandboxBackend::Container;
+    fs::set_permissions(&config.host.app_root, fs::Permissions::from_mode(0o700)).unwrap();
+    let registry = config.host.app_root.join("containers.toml");
+    fs::write(&registry, "default='one'\n[profiles.one]\nruntime='docker'\nimage='fixture:one'\nrunnerPath='/opt/fixture/docker'\n[profiles.two]\nruntime='docker'\nimage='fixture:two'\nrunnerPath='/opt/fixture/docker'\n").unwrap();
+    fs::set_permissions(registry, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut inventory = ContainerInventory::default();
+    inventory
+        .register(
+            ContainerRuntime::Docker,
+            "/opt/fixture/docker".into(),
+            ["fixture:one".into(), "fixture:two".into()],
+        )
+        .unwrap();
+    (config, inventory)
+}
+
+#[test]
+fn binds_default_concrete_and_trusted_override_per_node() {
+    for (declaration, expected, override_default) in [
+        (json!({"command":["/bin/cat"]}), "fixture:one", false),
+        (
+            json!({"runtime":"default","command":["/bin/cat"]}),
+            "fixture:two",
+            true,
+        ),
+        (
+            json!({"profile":"one","command":["/bin/cat"]}),
+            "fixture:one",
+            true,
+        ),
+    ] {
+        let f = Fixture::new();
+        let (config, inventory) = setup(&f);
+        let mut env = EnvMap::new();
+        if override_default {
+            env.insert("NOKO_DEFAULT_CONTAINER_PROFILE".into(), "two".into());
+        }
+        let result = bind_native_node(
+            &json!({"nodeType":"container", "container":declaration}),
+            config,
+            &env,
+            &inventory,
+        )
+        .unwrap();
+        assert_eq!(result.config.container.as_ref().unwrap().image(), expected);
+        assert_eq!((result.config.command)().path, PathBuf::from("/bin/cat"));
+    }
+}
+
+#[test]
+fn command_sandbox_and_failures_are_closed_before_command_factory() {
+    let f = Fixture::new();
+    let (mut config, inventory) = setup(&f);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    config.command = Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        CommandSpec::new("/bin/cat")
+    });
+    let result = bind_native_node(&json!({"nodeType":"command", "command":{"executable":"/bin/cat"}, "sandbox":{"backend":"container"}}), config, &EnvMap::new(), &inventory).unwrap();
+    assert_eq!(
+        result.config.container.as_ref().unwrap().image(),
+        "fixture:one"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    for payload in [
+        json!({"nodeType":"container","container":{"profile":"missing","command":["/bin/cat"]}}),
+        json!({"nodeType":"container","container":{"image":"fixture:one","command":["/bin/cat"]}}),
+        json!({"nodeType":"container","container":{"runtime":"docker","build":{"contextPath":"fixture"},"command":["/bin/cat"]}}),
+        json!({"nodeType":"command","command":{"executable":"/bin/cat"},"sandbox":{"backend":"container","networkPolicy":"egress-allowed"}}),
+    ] {
+        let f = Fixture::new();
+        let (mut config, inventory) = setup(&f);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        config.command = Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            CommandSpec::new("/bin/cat")
+        });
+        assert!(bind_native_node(&payload, config, &EnvMap::new(), &inventory).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn noncontainer_policy_and_missing_default_fail_closed() {
+    let f = Fixture::new();
+    let (mut config, inventory) = setup(&f);
+    config.policy.backend = SandboxBackend::Seatbelt;
+    config
+        .policy
+        .environment
+        .insert("MODE".into(), "trusted".into());
+    let node = json!({"nodeType":"command", "timeoutMs":1000, "command":{"executable":"/bin/cat","environment":{"MODE":"trusted"}}, "sandbox":{"backend":"seatbelt"}});
+    let bound = bind_native_node(&node, config, &EnvMap::new(), &inventory).unwrap();
+    assert!(bound.config.container.is_none());
+    assert_eq!(bound.config.timeout, Duration::from_secs(1));
+
+    let f = Fixture::new();
+    let (config, inventory) = setup(&f);
+    fs::remove_file(config.host.app_root.join("containers.toml")).unwrap();
+    assert!(
+        bind_native_node(
+            &json!({"nodeType":"container","container":{"command":["/bin/cat"]}}),
+            config,
+            &EnvMap::new(),
+            &inventory
+        )
+        .is_err()
+    );
+
+    let f = Fixture::new();
+    let (mut config, inventory) = setup(&f);
+    config
+        .policy
+        .environment
+        .insert("MODE".into(), "trusted".into());
+    assert!(bind_native_node(&json!({"nodeType":"container","container":{"command":["/bin/cat"],"environment":{"MODE":"different"}}}), config, &EnvMap::new(), &inventory).is_err());
+}
+
+#[test]
+fn explicit_container_defaults_inherit_the_outer_network_ceiling() {
+    for (container, requested, allowed, expected) in [
+        (
+            json!("default"),
+            None,
+            NetworkPolicy::Denied,
+            Some(NetworkPolicy::Denied),
+        ),
+        (
+            json!({"runtime":"default"}),
+            None,
+            NetworkPolicy::EgressAllowed,
+            Some(NetworkPolicy::Denied),
+        ),
+        (
+            json!({"runtime":"default"}),
+            Some("egress-allowed"),
+            NetworkPolicy::EgressAllowed,
+            Some(NetworkPolicy::EgressAllowed),
+        ),
+        (
+            json!({"runtime":"default","networkPolicy":"denied"}),
+            Some("egress-allowed"),
+            NetworkPolicy::EgressAllowed,
+            Some(NetworkPolicy::Denied),
+        ),
+        (
+            json!({"runtime":"default","networkPolicy":"egress-allowed"}),
+            Some("denied"),
+            NetworkPolicy::EgressAllowed,
+            None,
+        ),
+        (
+            json!({"runtime":"default"}),
+            Some("egress-allowed"),
+            NetworkPolicy::Denied,
+            None,
+        ),
+    ] {
+        let f = Fixture::new();
+        let (mut config, inventory) = setup(&f);
+        config.policy.network = allowed;
+        let mut payload = json!({
+            "nodeType": "command",
+            "command": {"executable": "/bin/cat"},
+            "sandbox": {"backend": "container", "container": container},
+        });
+        if let Some(requested) = requested {
+            payload["sandbox"]["networkPolicy"] = json!(requested);
+        }
+        let bound = bind_native_node(&payload, config, &EnvMap::new(), &inventory);
+        if let Some(expected) = expected {
+            let bound = bound.unwrap();
+            assert_eq!(bound.config.policy.network, expected);
+            assert_eq!(
+                bound.config.container.as_ref().unwrap().image(),
+                "fixture:one"
+            );
+        } else {
+            assert!(bound.is_err());
+        }
+    }
+}
+
+#[test]
+fn host_termination_is_retained_and_unsupported_controls_are_rejected() {
+    use noko_procrun::TerminationProfile;
+
+    let node = json!({"nodeType":"container","container":{"command":["/bin/cat"]}});
+    let f = Fixture::new();
+    let (mut config, inventory) = setup(&f);
+    config.command = Arc::new(|| {
+        let mut spec = CommandSpec::new("/bin/cat");
+        spec.termination = TerminationProfile::KillGroupAlways;
+        spec
+    });
+    let bound = bind_native_node(&node, config, &EnvMap::new(), &inventory).unwrap();
+    for _ in 0..2 {
+        let command = (bound.config.command)();
+        assert_eq!(command.termination, TerminationProfile::KillGroupAlways);
+        assert!(!command.inherit_env);
+    }
+
+    let unsupported: [fn(&mut CommandSpec); 5] = [
+        |spec| spec.output_limit = Some(123),
+        |spec| spec.deadline = Some(SystemTime::now().into()),
+        |spec| spec.stdin = Some(Vec::new()),
+        |spec| spec.env.push(("UNADMITTED".into(), "fixture".into())),
+        |spec| {
+            spec.extra_files
+                .push(fs::File::open("/dev/null").unwrap().into())
+        },
+    ];
+    for set_option in unsupported {
+        let f = Fixture::new();
+        let (mut config, inventory) = setup(&f);
+        config.command = Arc::new(move || {
+            let mut spec = CommandSpec::new("/bin/cat");
+            set_option(&mut spec);
+            spec
+        });
+        assert!(bind_native_node(&node, config, &EnvMap::new(), &inventory).is_err());
+    }
+}
+
+#[test]
+fn read_only_paths_must_be_disjoint_from_explicit_and_implicit_writes() {
+    for (read_relative, write_relative, accepted) in [
+        ("data/readonly", "data", false),
+        ("data", "data/writable", false),
+        ("data", "data", false),
+        ("work/readonly", "data", false),
+        ("state/readonly", "data", false),
+        ("readonly", "data", true),
+    ] {
+        let f = Fixture::new();
+        let (mut config, inventory) = setup(&f);
+        let read_path = f.0.join(read_relative);
+        let write_path = f.0.join(write_relative);
+        fs::create_dir_all(&read_path).unwrap();
+        fs::create_dir_all(&write_path).unwrap();
+        config.policy.read_paths.push(read_path.clone());
+        config.policy.write_paths.push(write_path);
+        let node = json!({
+            "nodeType": "command",
+            "command": {"executable": "/bin/cat"},
+            "sandbox": {"backend":"container","readPaths":[read_path]},
+        });
+        let bound = bind_native_node(&node, config, &EnvMap::new(), &inventory);
+        if accepted {
+            assert!(bound.is_ok());
+        } else {
+            assert_eq!(
+                bound.err().as_deref(),
+                Some("sandbox read-only and writable paths overlap")
+            );
+        }
+    }
+}
