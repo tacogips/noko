@@ -1,6 +1,6 @@
 # Noko implementation schedule
 
-Status: planning closure pending. Design authority: [verification and cutover](../design-docs/specs/design-verification-cutover.md) §§2.2, 2.5, 2.7, 7–8; [desktop](../design-docs/specs/design-gpui-desktop.md) §7; [decisions](../design-docs/specs/decisions.md) D1–D21. This is an execution schedule, not authorization to implement before GATE-0.
+Status: planning closure pending. Design authority: [verification and cutover](../design-docs/specs/design-verification-cutover.md) §§2.2, 2.5, 2.7, 7–8; [desktop](../design-docs/specs/design-gpui-desktop.md) §7; [decisions](../design-docs/specs/decisions.md) D1–D25; [bot-drone orchestration](../design-docs/specs/design-bot-drone-orchestration.md); [Tailcat P2P mesh](../design-docs/specs/design-distributed-tailcat-p2p.md). This is an execution schedule, not authorization to implement before GATE-0.
 
 ## Global rules
 
@@ -21,7 +21,7 @@ mise run audit
 ## GATE-0: planning closure before IMPL-00
 
 - [ ] Integrate `plan/wave6-work-pkg-registry` (three Phase 5 plans and four Runtime modules), `plan/wave7-server-cli-bots-ask` (six Phase 6–7 plans and five Services modules), and `plan/wave8-gpui-schedule-cutover` (five Phase 8–10 plans, this schedule, and two Desktop/Audit modules) onto `main`. Verify all 46 plans and all 52 Lean leaf modules and their umbrella imports; sibling files below are awaiting merge, not local copies.
-- [ ] Resolve W8-REC-01 / W3-AMEND-01 with one narrow owner-authorized reconciliation before Phase 0/3/9 `units.toml` activation: 24 units, 55 to 59 binaries, 54 to 58 formulas, and one cask.
+- [ ] Resolve W8-REC-01 / W3-AMEND-01 with one narrow owner-authorized reconciliation before Phase 0/3/9 `units.toml` activation: 24 units, 55 to 59 binaries, 54 to 58 formulas, in the historical inventory. Reconcile active CLI and service units using the Phase 8 exclusion.
 - [ ] Resolve W8-REC-06 under owner scope: three existing `WebPublicIpGuard` `bv_decide` proofs violate the strict axiom audit. Follow the authorized disposition in the design; do not silently widen the `{propext, Classical.choice, Quot.sound}` policy.
 - [ ] Execute the exact fail-fast GATE-0 commands in [cutover §7](../design-docs/specs/design-verification-cutover.md): Check C builds with warnings as errors and scans for `sorry`, non-Routine `admit`, and prohibited attributes, treating scanner errors as failures; Check A and B run the complete `lake env lean --stdin` environment audit. The isolated `NokoSpec.AuditFixture` negative test must fail with the specified implemented-by diagnostic. The existing pure `Foundation.Routine.admit` is distinguished from the tactic. No Phase 9 tooling is needed for this gate.
 
@@ -37,17 +37,35 @@ All paths below are relative to `impl-plans/active/`. Main means the planning ar
 | IMPL-03A: IMPL-01; Google and productivity plugin contracts pass; parallel with 02, 03B, 04A | Main: `p3-plugin-gmail.md`, `p3-plugin-ganalytics-gdocs-gcal.md`, `p3-plugin-gmarketing-gservice.md`, `p3-plugin-ocr-youtube.md`, `p3-plugin-notion-wrike.md` | Plugins.Google, Plugins.Productivity, Common.TomlSubset |
 | IMPL-03B: IMPL-01; social, web, storage and platform contracts pass; parallel with 02, 03A, 04A | Main: `p3-plugin-x-instagram.md`, `p3-plugin-meta-tiktok.md`, `p3-plugin-resend-thread.md`, `p3-plugin-web-webhooky.md`, `p3-plugin-s3-anydoc.md`, `p3-apple-macos.md` | Plugins.SocialWebApple, Common.WriteRetry |
 | IMPL-04A: IMPL-01; workflow, storage and loop contracts pass; parallel with 02, 03A, 03B | Main: `p4-workflow-model-validate.md`, `p4-memory-history.md`, `p4-session-store.md`, `p4-loop-convergence.md` | Core.WorkflowGraph, Core.WorkflowValidate, Core.SessionStore, Core.LoopPolicy, Core.LoopConvergence |
-| IMPL-04B: IMPL-04A; runner, watchdog, nested and distributed integration passes | Main: `p4-runner-core.md`, `p4-node-stall-recovery.md`, `p4-runner-nested-fanout.md`, `p4-distributed-controller-worker.md`, `p4-specialist-surface-observe.md` | Core.RunnerCore, Core.NodeStallWatchdog, Core.NestedFanout, Core.DistributedLeaseFence, Core.SpecialistStore |
+| IMPL-04B: IMPL-04A; runner, watchdog, nested and distributed lease internals pass | Main: `p4-runner-core.md`, `p4-node-stall-recovery.md`, `p4-runner-nested-fanout.md`, `p4-distributed-controller-worker.md`, `p4-specialist-surface-observe.md` | Core.RunnerCore, Core.NodeStallWatchdog, Core.NestedFanout, Core.DistributedLeaseFence, Core.SpecialistStore |
 | IMPL-05: IMPL-04B; work, transaction, retention and registry integration passes | Awaiting `plan/wave6-work-pkg-registry`: `p5-work-runtime.md`, `p5-dirtxn-retention.md`, `p5-pkg-registry.md` | Runtime.WorkRuntime, Runtime.DirTxnAtomicity, Runtime.RetentionPolicy, Runtime.PkgRegistryResolve |
-| IMPL-06: IMPL-02, IMPL-04B, IMPL-05; server security and plugin host pass | Awaiting `plan/wave7-server-cli-bots-ask`: `p6-server-http-graphql.md`, `p6-sandbox-publicweb.md`, `p6-plugin-host-catalog.md` | Services.ServerAuthSandbox, Services.PublicWebPolicy, Services.PluginSystem |
-| IMPL-07: IMPL-03A, IMPL-03B, IMPL-06; CLI, bots and Ask integration pass | Awaiting `plan/wave7-server-cli-bots-ask`: `p7-cli-noko-root.md`, `p7-bots-pairing.md`, `p7-ask-routing.md` | Services.BotPairingAuth, Services.AskRouterPolicy, Services.ServerAuthSandbox |
-| IMPL-08: IMPL-06, IMPL-07; native desktop, host and packaging tests pass | Wave 8: `p8-gpui-shell-navigation.md`, `p8-gpui-workflow-watchdog-views.md`, `p8-gpui-plugins-agents-packaging.md` | Desktop.GpuiStateMachine, Core.NodeStallWatchdog |
-| IMPL-09: IMPL-00–08; full oracle, differential, staleness and interop gates pass; incremental oracle work may start after IMPL-00 | Wave 8: `p9-lean-oracle-differential-tests.md` | All 52 leaf modules; optional Aeneas five-kernel boundary |
-| IMPL-10: IMPL-00–09; audit, documentation, security, platform and live sign-off pass | Wave 8: `p10-cutover-verification.md` | Audit.TraceabilityCompleteness; all 52 modules for coverage |
+| IMPL-06. After IMPL-02, IMPL-04B and IMPL-05. Retained HTTP/GraphQL server, auth, admission, sandbox and plugin hosting. Remove draft legacy HTTP routes and GraphQL roots before merge. | `p6-server-http-graphql.md`, `p6-sandbox-publicweb.md`, `p6-plugin-host-catalog.md` | Services.ServerAuthSandbox, Services.PublicWebPolicy, Services.PluginSystem |
+| IMPL-07. After IMPL-03A, IMPL-03B and IMPL-06. Ship native `monja`/`kaiba` stores, Three-Bot orchestration, Tailcat NodeBot mesh, `noko run`/`send`/`research`/`topic`/`drone`/`mesh` CLI, model catalog and retained `ScopePolicy`. | `p7-tasks-knowledge-stores.md`, `p7-bot-drone-orchestration.md`, `p7-tailcat-mesh-delegation.md`, `p7-cli-noko-root.md`, `p7-bots-pairing.md` (B5 `ScopePolicy` only) | Services.ServerAuthSandbox, Protocol.TailcatBotMesh (+ MeshDelegation), Services.BotDroneLifecycle, Services.TaskKnowledgeModel |
+| IMPL-08. Skipped. Desktop belongs to a separate project. | Historical GPUI plans only | No desktop acceptance gate |
+| IMPL-09. After IMPL-00–07. Run applicable oracle, differential, staleness and interop gates for retained contracts. Incremental work may start after IMPL-00. | `p9-lean-oracle-differential-tests.md` | In-scope leaf modules and optional Aeneas kernels |
+| IMPL-10. After IMPL-00–07 and applicable IMPL-09. Verify in-scope release and cutover. | `p10-cutover-verification.md` | Audit.TraceabilityCompleteness and applicable models |
+| IMPL-11: CLI and plugin closeout and applicable IMPL-09 and IMPL-10 checks. All in-scope features and official plugins pass running-product parity | Main: p11-riela-e2e-parity.md | Update affected Lean models and prove correspondence where a modeled contract changes |
+
+The Noko roadmap skips the Phase 8 desktop application for a separate project. Apply Phases 9–11 to the CLI, services, workflows, and plugins that Noko ships. Desktop-only deliverables and tests are outside this execution path.
+
+### D25 scope and merge gate
+
+[D25](../design-docs/specs/decisions.md) governs execution in both the main checkout and the Phase 6 worktree. Where an older plan, dispatch file, design table or proof checklist disagrees, apply the [Bot/Drone design](../design-docs/specs/design-bot-drone-orchestration.md) and the scope below.
+
+| Superseded surface | Phase disposition | Replacement |
+|---|---|---|
+| `noko-ask`, the public/hidden Ask CLI, Ask GraphQL, and flat multi-bot CRUD | No Phase 7 implementation. Remove legacy GraphQL exposure during Phase 6 closeout. | Main Bot, Topic-scoped Drones and direct `DroneOutputRef` delivery |
+| HTTP polling `POST /distributed/v1/worker`, worker-only bearer wiring and `noko worker` | Retire the draft listener route in Phase 6. Supersede the public Phase 7 worker command. | Tailcat mesh with Yamux and typed JSON-RPC |
+| `rp1.`, `POST /api/v1/pairing/redeem`, paired-remote GraphQL forwarding, `noko serve pairing` and `noko remote` | Remove Phase 6 routes and roots. Supersede Phase 7 tasks B3, B4 and B6. | Tailcat peer identity and Main-to-Sub delegation |
+
+- [ ] IMPL-06 merge gate. Remove draft runtime exposure and test that superseded HTTP routes and GraphQL roots cannot be reached. Recompute the active SDL/scope inventory. Retain local admission, lease fencing, task handover, authentication, sandbox, plugin host and provider catalog.
+- [ ] IMPL-07 merge gate. Check CLI/help/dispatch inventory and reject superseded command shapes. Finish direct `noko run` on the retained runner.
+- Historical proof artifacts may remain buildable. Required differential, cutover and parity evidence covers shipped behavior and explicit D25 differences. No legacy Ask, pairing or polling-worker implementation or proof promotion is an exit criterion.
+- Plan Main Bot/Topic/Drone, `noko send` and mesh delivery once the open design items in §§9–10 are resolved for the relevant slice. The [Tailcat design](../design-docs/specs/design-distributed-tailcat-p2p.md) supplies transport, fencing, bounded streams and durable delivery. For Noko, the orchestration design supplies the one-hop execution authority. Replacement work has its own acceptance criteria and is independent of the retained IMPL-06/07 exit gates.
 
 ## Formal inventory
 
-The 52 leaf modules are `Common/{AssocMap,ListLemmas,Rel,WriteRetry,GoogleTokenSource,TomlSubset}` (6), `Foundation/{Fsafe,Httpx,Retry,Flock,Cron,Routine,CliArgs}` (7), `Protocol/{AcpWire,AcpStateMachine,GatewayKitTier,GatewayKitGqlBudget}` (4), `Agents/{AgentDriverPolicy,CodexIsolatedResume}` (2), `Plugins/Google/{GmailTier,GoogleOAuthScope,DocsCalendarMutate,MarketingServicePolicy}` (4), `Plugins/Productivity/{NotionTier,WrikeTier,OcrYoutubePolicy}` (3), `Plugins/SocialWebApple/{SocialTierPolicy,WebPublicIpGuard,WebhookySecurity,S3AnydocPolicy,ApplePlatformGate}` (5), `Core/{WorkflowGraph,WorkflowValidate,SessionStore,LoopPolicy,LoopConvergence,RunnerCore,NodeStallWatchdog,NestedFanout,DistributedLeaseFence,SpecialistStore}` (10), `Runtime/{WorkRuntime,DirTxnAtomicity,RetentionPolicy,PkgRegistryResolve}` (4), `Services/{PluginSystem,ServerAuthSandbox,PublicWebPolicy,BotPairingAuth,AskRouterPolicy}` (5), `Desktop/GpuiStateMachine` and `Audit/TraceabilityCompleteness` (2). The 41 baseline leaves, nine sibling leaves and two Wave 8 leaves total 52; see cutover §2.7 for umbrella wiring.
+The historical 52-leaf planning inventory is `Common/{AssocMap,ListLemmas,Rel,WriteRetry,GoogleTokenSource,TomlSubset}` (6), `Foundation/{Fsafe,Httpx,Retry,Flock,Cron,Routine,CliArgs}` (7), `Protocol/{AcpWire,AcpStateMachine,GatewayKitTier,GatewayKitGqlBudget}` (4), `Agents/{AgentDriverPolicy,CodexIsolatedResume}` (2), `Plugins/Google/{GmailTier,GoogleOAuthScope,DocsCalendarMutate,MarketingServicePolicy}` (4), `Plugins/Productivity/{NotionTier,WrikeTier,OcrYoutubePolicy}` (3), `Plugins/SocialWebApple/{SocialTierPolicy,WebPublicIpGuard,WebhookySecurity,S3AnydocPolicy,ApplePlatformGate}` (5), `Core/{WorkflowGraph,WorkflowValidate,SessionStore,LoopPolicy,LoopConvergence,RunnerCore,NodeStallWatchdog,NestedFanout,DistributedLeaseFence,SpecialistStore}` (10), `Runtime/{WorkRuntime,DirTxnAtomicity,RetentionPolicy,PkgRegistryResolve}` (4), `Services/{PluginSystem,ServerAuthSandbox,PublicWebPolicy,BotPairingAuth,AskRouterPolicy}` (5), `Desktop/GpuiStateMachine` and `Audit/TraceabilityCompleteness` (2). The 41 baseline leaves, nine sibling leaves and two Wave 8 leaves total 52; see cutover §2.7 for umbrella wiring. This inventory records provenance. Use the D25 scope above for acceptance.
 
 ## Dependency graph
 
@@ -64,8 +82,7 @@ flowchart TD
   J --> K["IMPL-07"]
   D --> K
   E --> K
-  J --> L["IMPL-08"]
-  K --> L --> M["IMPL-09"] --> N["IMPL-10"]
+  K --> M["IMPL-09"] --> N["IMPL-10"] --> O["IMPL-11"]
 ```
 
-The principal critical path is GATE-0 → IMPL-00 → IMPL-01 → IMPL-04A → IMPL-04B → IMPL-05 → IMPL-06 → IMPL-07 → IMPL-08 → IMPL-09 → IMPL-10. Actual duration depends on lane completion; IMPL-02 and both IMPL-03 lanes must join before their indicated consumers.
+The principal critical path is GATE-0 → IMPL-00 → IMPL-01 → IMPL-04A → IMPL-04B → IMPL-05 → IMPL-06 → IMPL-07 → IMPL-09 → IMPL-10. Actual duration depends on lane completion; IMPL-02 and both IMPL-03 lanes must join before their indicated consumers.

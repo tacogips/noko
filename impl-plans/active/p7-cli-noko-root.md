@@ -1,8 +1,10 @@
 # Phase 7 Primary CLI, Host, and Events Implementation Plan
 
-**Status**: Ready  
-**Design Reference**: `design-docs/specs/design-server-cli-bots-ask.md` §5, §9, §11; `command.md` §1–4; `decisions.md` D12, D14, D16, D19–D21  
-**Created / Last Updated**: 2026-11-28
+**Status**: Ready for the retained CLI after Phase 6 closeout.
+**Design Reference**: `design-docs/specs/design-server-cli-bots-ask.md` §5, §9, §11; `command.md` §1–4; `decisions.md` D12, D14, D16, D19–D25; `design-docs/specs/design-bot-drone-orchestration.md`
+**Created / Last Updated**: 2026-12-01
+
+> **D25 scope**. P7-3 delivers direct `noko run` and the retained CLI. Main Bot `send`, `topic`, `drone` and `mesh` depend on approved orchestration plans. The superseded Ask, flat bot management, HTTP worker, remote forwarding and `serve pairing` routes are absent.
 
 ## Scope and dependencies
 
@@ -14,7 +16,7 @@ Implement `noko-app-core`, `noko-events`, and thin `bins/noko` composition root.
 |---|---|---|---|
 | P7-1 | host paths, profile, supervision, editor | fsafe, server, plugin | socket and lifecycle tests |
 | P7-2 | event contracts and sources | runner, cron, plugin | source, cursor, replay tests |
-| P7-3 | CLI routing and composition | P7-1, P7-2, surface | all 35 commands and route parity |
+| P7-3 | CLI routing and composition | P7-1, P7-2, surface | retained command inventory and route parity |
 | P7-4 | platform helpers and integration | P7-3 | help, shutdown, voice and maintenance matrix |
 
 ```text
@@ -35,7 +37,7 @@ pub struct EventReceipt { pub event_id: EventId, pub outcome: DispatchOutcome }
 pub struct EventReplay { pub receipt_id: ReceiptId, pub read_only: bool }
 pub trait EventSource { async fn next(&mut self) -> Result<EventEnvelope, EventError>; }
 pub trait EventDispatcher { async fn dispatch(&self, event: EventEnvelope) -> Result<EventReceipt, EventError>; }
-pub enum NokoCommand { Workflow(WorkflowArgs), Package(PackageArgs), Node(NodeArgs), Rrun(RrunArgs), Session(SessionArgs), Loop(LoopArgs), Task(TaskArgs), Specialist(SpecialistArgs), CallStep(CallStepArgs), WorkflowCall(WorkflowCallArgs), Plugin(PluginArgs), Serve(ServeArgs), Graphql(GraphqlArgs), Gql(GqlArgs), Events(EventsArgs), Routine(RoutineArgs), Hook(HookArgs), Instance(InstanceArgs), Environment(EnvironmentArgs), Bot(BotArgs), Ask(AskArgs), Model(ModelArgs), Provider(ProviderArgs), Remote(RemoteArgs), Memory(MemoryArgs), Cache(CacheArgs), Doctor(DoctorArgs), Storage(StorageArgs), Gc(GcArgs), Setup(SetupArgs), Voice(VoiceArgs), Auth(AuthArgs), Worker(WorkerArgs), Sandbox(SandboxArgs), Version(VersionArgs) }
+pub enum NokoCommand { Run(RunArgs), Workflow(WorkflowArgs), Package(PackageArgs), Node(NodeArgs), Rrun(RrunArgs), Session(SessionArgs), Loop(LoopArgs), Task(TaskArgs), Specialist(SpecialistArgs), CallStep(CallStepArgs), WorkflowCall(WorkflowCallArgs), Plugin(PluginArgs), Serve(ServeArgs), Graphql(GraphqlArgs), Gql(GqlArgs), Events(EventsArgs), Routine(RoutineArgs), Hook(HookArgs), Instance(InstanceArgs), Environment(EnvironmentArgs), Model(ModelArgs), Provider(ProviderArgs), Memory(MemoryArgs), Cache(CacheArgs), Doctor(DoctorArgs), Storage(StorageArgs), Gc(GcArgs), Setup(SetupArgs), Voice(VoiceArgs), Auth(AuthArgs), Sandbox(SandboxArgs), Version(VersionArgs) }
 ```
 
 ## Host and daemon contracts
@@ -52,17 +54,17 @@ pub enum NokoCommand { Workflow(WorkflowArgs), Package(PackageArgs), Node(NodeAr
 
 ## CLI inventory and routing
 
-All 35 top-level commands have typed per-command clap structs, matched to `command.md` §1.1/§4 and `noko-surface` by a route bijection test:
+All in-scope top-level commands have typed per-command clap structs, matched to `command.md` §1.1/§4 as limited by D25 and `noko-surface` by a route bijection test:
 
 | Group | Commands |
 |---|---|
-| Workflow | `workflow`, `package`, `node`, `rrun`, `session`, `loop`, `task`, `specialist`, `call-step`, `workflow-call` |
+| Workflow | `run`, `workflow`, `package`, `node`, `rrun`, `session`, `loop`, `task`, `specialist`, `call-step`, `workflow-call` |
 | Services | `plugin`, `serve`, `graphql`, `gql`, `events`, `routine`, `hook`, `instance`, `environment` |
-| Federation | `bot`, `ask`, `model`, `provider`, `remote` |
+| Catalog | `model`, `provider` |
 | Maintenance | `memory`, `cache`, `doctor`, `storage`, `gc`, `setup`, `voice` |
-| Security and metadata | `auth`, `worker`, `sandbox`, `version` |
+| Security and metadata | `auth`, `sandbox`, `version` |
 
-`noko-cliargs` handles `--`, `--opt=val` with leading-dash values, and mutual exclusion of `--remote`/`--all-remotes`. Exact one-argument hidden modes `__noko-private-workflow-worker`, `__noko-node-worker` accept their legacy `__riela-*` aliases before clap; hidden `noko ask tool-server` remains. No addon worker or Apple phone-audio internal modes. Root SIGINT/SIGTERM cancels with bounded retention hooks. `noko serve --help` and all help use stdout and exit 0 (U-P7-04); no dead GraphQL stubs. Implement `noko serve pairing mint`, `noko serve pairing list`, `noko serve pairing revoke`; plugin install/uninstall/update/link/unlink/enable/disable/list/config-dir/action/log; `noko hook {codex,claude,cursor,gemini}` (U-P7-10).
+`noko-cliargs` handles `--`, `--opt=val` with leading-dash values. Exact one-argument hidden modes `__noko-private-workflow-worker`, `__noko-node-worker` are handled before clap. No addon worker or Apple phone-audio internal modes. Root SIGINT/SIGTERM cancels with bounded retention hooks. `noko serve --help` and all help use stdout and exit 0 (U-P7-04); no dead GraphQL stubs. Implement plugin search/download/install/uninstall/update/link/unlink/enable/disable/list/config-dir/config/action/exec/log (`D23`: unified catalog search/download, `plugin exec <command> [-- args...]` with `--list`/`--offline`, and `plugin config show|deny|allow|set-sandbox|set-auto-install` enforcing monotonic project denials and user-only sandbox toggle); `noko hook {codex,claude,cursor,gemini}` (U-P7-10).
 
 `noko voice listen|devices` supports macOS audio, VAD 16 kHz mono 16-bit PCM with -45 dB threshold, 6 dB hysteresis, pre-roll and configurable timing, atomic WAV inbox and retention; Linux reports unavailable. `noko setup container` supplies dry-run, print-script, yes and open-installer planner; `noko sandbox container {list,register,remove,default,show}` (D22) manages named container profiles and the per-environment registered default container (e.g., `podman`, `apple-container`, `docker` + default image) used when a workflow node requests in-container execution with `default`; `doctor`, `doctor storage`, `storage compact`, `storage container`, `gc` provide safe maintenance. TUI uses ratatui and supports headless runner. Exit codes 0 success, 1 failure, 2 usage, 3 loop gate, 4 no evidence, 5 handover suspended, 125 container guard. Reject removed flags and legacy settings with migration diagnostics without exposing prohibited terminology in user-facing text.
 
@@ -75,7 +77,7 @@ All 35 top-level commands have typed per-command clap structs, matched to `comma
 | Event contracts | source validation, route collisions, receipts, replay, read-only, malformed templates, generation frame bounds |
 | Sources | every native source offset containment with traversal/symlink, Discord self/mention and missing ID, redaction, dispatch-before-offset |
 | Webhooky/hooks | fetched filter, canonical source-scoped dedup, read-only, restart, outbound scoped token and event JSON |
-| CLI | 35-command and `noko-surface` bijection; typed argument checks, `--`, equals form, remote conflict, pairing revoke, plugin lifecycle, four hooks, help stdout exit 0, hidden modes and removed routes |
+| CLI | retained command inventory and `noko-surface` bijection; typed argument checks, `--`, equals form, rejection of superseded commands and flags, plugin lifecycle, `plugin search`/`download --dry-run`/`exec --list`/`config show|deny|allow|set-sandbox|set-auto-install` grammar, `--offline` zero-network invariant, child exit-code passthrough vs pre-launch runner exit codes, four hooks, help stdout exit 0, hidden modes and removed routes |
 | Integration | SIGTERM and bounded shutdown, VAD boundaries/Linux unavailable, setup dry-run, GC symlink safety, TUI/headless |
 
 Pitfalls: treating same-UID permissions as confinement, persisting offsets before dispatch settles, and treating aliases as independent routes can break security or replay correctness.
@@ -88,7 +90,7 @@ After implementation run `CARGO_TERM_QUIET=true cargo test -p noko-app-core -p n
 
 ## Completion criteria
 
-- [ ] Implement P7-1 through P7-4, including all commands and sources.
+- [ ] Implement P7-1 through P7-4, including retained commands and sources.
 - [ ] Execute test matrix and verification; record results and Lean theorem mapping.
 - [ ] Review integration and update progress before completion.
 

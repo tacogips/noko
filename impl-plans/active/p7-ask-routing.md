@@ -1,9 +1,11 @@
 # Phase 7 Ask Routing Implementation Plan
 
-**Status**: Ready  
-**Design Reference**: [Server and CLI design §§7–9, 11–12](../../design-docs/specs/design-server-cli-bots-ask.md), [workflow retention §5.2](../../design-docs/specs/design-workflow-runner.md), [commands §4.11](../../design-docs/specs/command.md)  
+**Status**: Superseded (D25 — DO NOT IMPLEMENT; replaced by Main Bot + Topic + Drone + `DroneOutputRef` in `design-docs/specs/design-bot-drone-orchestration.md`)
+**Design Reference**: [Server and CLI design §§7–9, 11–12](../../design-docs/specs/design-server-cli-bots-ask.md), [workflow retention §5.2](../../design-docs/specs/design-workflow-runner.md), [commands §4.11](../../design-docs/specs/command.md), [decisions D25](../../design-docs/specs/decisions.md)
 **Created**: 2026-11-28  
-**Last Updated**: 2026-11-28
+**Last Updated**: 2026-12-01
+
+> **D25 Supersession Notice**: Under binding ruling **D25** ([decisions.md](../../design-docs/specs/decisions.md)), the legacy `riela`-era `noko-ask` conversational assistant, `noko ask` CLI, `noko ask tool-server`, and Ask GraphQL roots are **pruned from `IMPL-07`** and superseded by the per-machine **Main Bot + Topic + Drone + `DroneOutputRef`** architecture ([design-bot-drone-orchestration.md](../../design-docs/specs/design-bot-drone-orchestration.md)). Retained for historical reference only.
 
 Implement `noko-ask` as a bounded, read-only-by-default assistant with explicit confirmation for state changes. Integrate existing bot, session, workflow, catalog, remote and authenticated server interfaces; their implementation belongs to their respective plans. Preserve retention and D12, D14, D19–D21.
 

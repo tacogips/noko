@@ -68,11 +68,15 @@ Large features are split into multiple related plans with cross-references.
 | [p5-work-runtime.md](active/p5-work-runtime.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-work-pkg-registry.md` (#2, #7.1) | 2026-11-28 |
 | [p5-dirtxn-retention.md](active/p5-dirtxn-retention.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-work-pkg-registry.md` (#3, #4, #7.2, #7.3) | 2026-11-28 |
 | [p5-pkg-registry.md](active/p5-pkg-registry.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-work-pkg-registry.md` (#5, #6, #7.4) | 2026-11-28 |
-| [p8-gpui-shell-navigation.md](active/p8-gpui-shell-navigation.md) | Ready (Gated by GATE-0) | `design-docs/specs/design-gpui-desktop.md` (§2–§4.1, §6–§8), `design-docs/specs/design-verification-cutover.md` (§2.2.2, §2.6) | 2026-11-28 |
-| [p8-gpui-workflow-watchdog-views.md](active/p8-gpui-workflow-watchdog-views.md) | Ready (Gated by GATE-0) | `design-docs/specs/design-gpui-desktop.md` (§4.2–§4.3, §4.6, §6–§8), `design-docs/specs/decisions.md` (D18) | 2026-11-28 |
-| [p8-gpui-plugins-agents-packaging.md](active/p8-gpui-plugins-agents-packaging.md) | Ready (Gated by GATE-0) | `design-docs/specs/design-gpui-desktop.md` (§4.4–§4.5, §4.7–§4.8, §5–§8), `design-docs/specs/decisions.md` (D12, D14, D16, D20) | 2026-11-28 |
+| [p7-tasks-knowledge-stores.md](active/p7-tasks-knowledge-stores.md) | Ready (D25 Redesigned) | `design-docs/specs/design-bot-drone-orchestration.md` (§§1.1, 1.3, 4.4, 6.1) | 2026-12-01 |
+| [p7-bot-drone-orchestration.md](active/p7-bot-drone-orchestration.md) | Ready (D25 Redesigned) | `design-docs/specs/design-bot-drone-orchestration.md` (§§1–6, 8, 10) | 2026-12-01 |
+| [p7-tailcat-mesh-delegation.md](active/p7-tailcat-mesh-delegation.md) | Ready (D25 Redesigned) | `design-docs/specs/design-distributed-tailcat-p2p.md`, `design-docs/specs/design-bot-drone-orchestration.md` (§7–§8) | 2026-12-01 |
+| [p8-gpui-shell-navigation.md](active/p8-gpui-shell-navigation.md) | Deferred (separate desktop project) | `design-docs/specs/design-gpui-desktop.md` (§2–§4.1, §6–§8), `design-docs/specs/design-verification-cutover.md` (§2.2.2, §2.6) | 2026-11-28 |
+| [p8-gpui-workflow-watchdog-views.md](active/p8-gpui-workflow-watchdog-views.md) | Deferred (separate desktop project) | `design-docs/specs/design-gpui-desktop.md` (§4.2–§4.3, §4.6, §6–§8), `design-docs/specs/decisions.md` (D18) | 2026-11-28 |
+| [p8-gpui-plugins-agents-packaging.md](active/p8-gpui-plugins-agents-packaging.md) | Deferred (separate desktop project) | `design-docs/specs/design-gpui-desktop.md` (§4.4–§4.5, §4.7–§4.8, §5–§8), `design-docs/specs/decisions.md` (D12, D14, D16, D20) | 2026-11-28 |
 | [p9-lean-oracle-differential-tests.md](active/p9-lean-oracle-differential-tests.md) | Ready (Gated by GATE-0) | `design-docs/specs/design-verification-cutover.md` (§4, §7), `design-docs/specs/design-lean-verification.md` | 2026-11-28 |
 | [p10-cutover-verification.md](active/p10-cutover-verification.md) | Ready (Gated by GATE-0) | `design-docs/specs/design-verification-cutover.md` (§3–§7), `design-docs/specs/decisions.md` (D12, D14–D21) | 2026-11-28 |
+| [p11-riela-e2e-parity.md](active/p11-riela-e2e-parity.md) | Planning (after CLI/plugin closeout and applicable Phases 9–10) | Verification and cutover (§§2, 4–6), Server and plugin host (§§2, 4–8) | 2026-12-01 |
 
 ## Completed Plans
 
@@ -118,6 +122,8 @@ Large features are split into multiple related plans with cross-references.
 | [p2-10-usage-dispatch-cli-bin.md](completed/p2-10-usage-dispatch-cli-bin.md) | 2026-11-29 | `design-docs/specs/design-aiagents-acp.md` (§§1.1–1.2, 5.5, 6, 7.2, 8.1), `design-docs/specs/command.md` (§5), `formal/NokoSpec/Agents/AgentDriverPolicy.lean` |
 
 ## Phase Dependencies (for impl-exec-auto)
+
+Use the [execution schedule and D25 merge gate](SCHEDULE.md#d25-scope-and-merge-gate) for current Phase 6 onward dispatch. Older Wave 7 inputs and the Phase 8 desktop plans are historical where superseded.
 
 **IMPORTANT**: This section is used by impl-exec-auto to determine which plans to load.
 Only plans from eligible phases should be read to minimize context loading.
