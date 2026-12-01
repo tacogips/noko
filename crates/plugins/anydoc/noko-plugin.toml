@@ -10,3 +10,8 @@ name = "workflow-convert"
 executable = "noko-anydoc"
 workflow_ids = ["noko/file-markdown-convert", "riela/file-markdown-convert"]
 host_scopes = []
+
+[[commands]]
+name = "anydoc"
+executable = "noko-anydoc"
+host_scopes = []

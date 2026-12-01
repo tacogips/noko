@@ -424,4 +424,80 @@ theorem sandbox_owner_paths_nonempty (p : SandboxPolicy) (ok : validateSandboxPo
 
 theorem seccomp_general_socketpair : seccompAllowSyscall .generalCommand 53 1 1 = true := by decide
 
+inductive PluginTier where | read | write | admin deriving DecidableEq, Repr
+
+def tierRank : PluginTier → Nat
+  | .read => 0 | .write => 1 | .admin => 2
+
+structure SandboxPluginBinaryPolicy where
+  allowedExecutables : Option (List String)
+  deniedExecutables : List String
+  maxTier : Option PluginTier
+  deriving DecidableEq, Repr
+
+def policyAllowsPluginBinary (pol : SandboxPluginBinaryPolicy) (exe : String) (tier : PluginTier) : Bool :=
+  !(pol.deniedExecutables.contains exe) &&
+  (match pol.allowedExecutables with | none => true | some allowed => allowed.contains exe) &&
+  (match pol.maxTier with | none => true | some ceiling => tierRank tier ≤ tierRank ceiling)
+
+def mergeSandboxPluginPolicy (envPol nodePol : SandboxPluginBinaryPolicy) (exe : String) (tier : PluginTier) : Bool :=
+  policyAllowsPluginBinary envPol exe tier && policyAllowsPluginBinary nodePol exe tier
+
+/-- Binary-level enforcement in sandboxed execution (D24):
+    - On Bubblewrap / Container: only policy-allowed binaries are bind-mounted read-only (denied binaries absent);
+      writable directories are mounted `noexec`.
+    - On macOS Seatbelt: SBPL denies `process-exec` on plugin roots and non-allowed `noko-*` binaries
+      and allows `process-exec` only for literal policy-allowed canonical paths; writable staging dirs deny exec.
+    - Inside any sandbox, on-demand `autoInstall` is unconditionally disabled (`false`). -/
+structure SandboxBinaryEnforcement where
+  backend : SandboxBackend
+  envPolicy : SandboxPluginBinaryPolicy
+  nodePolicy : SandboxPluginBinaryPolicy
+  writableNoExec : Bool
+  autoInstallEnabled : Bool
+  deriving DecidableEq
+
+def sandboxEnforcementValid (e : SandboxBinaryEnforcement) : Bool :=
+  e.writableNoExec && !e.autoInstallEnabled
+
+def sandboxCanExecPluginBinary
+    (e : SandboxBinaryEnforcement) (exe : String) (tier : PluginTier) (fromWritableDir : Bool) : Bool :=
+  if fromWritableDir && e.writableNoExec then false
+  else mergeSandboxPluginPolicy e.envPolicy e.nodePolicy exe tier
+
+theorem sandbox_plugin_deny_wins
+    (pol : SandboxPluginBinaryPolicy) (exe : String) (tier : PluginTier)
+    (hd : exe ∈ pol.deniedExecutables) :
+    policyAllowsPluginBinary pol exe tier = false := by
+  simp [policyAllowsPluginBinary, hd]
+
+theorem sandbox_plugin_read_only_blocks_writer
+    (pol : SandboxPluginBinaryPolicy) (exe : String)
+    (hr : pol.maxTier = some .read) :
+    policyAllowsPluginBinary pol exe .write = false ∧
+    policyAllowsPluginBinary pol exe .admin = false := by
+  simp [policyAllowsPluginBinary, hr, tierRank]
+
+theorem sandbox_plugin_node_cannot_widen_env
+    (envPol nodePol : SandboxPluginBinaryPolicy) (exe : String) (tier : PluginTier)
+    (h : policyAllowsPluginBinary envPol exe tier = false) :
+    mergeSandboxPluginPolicy envPol nodePol exe tier = false := by
+  simp [mergeSandboxPluginPolicy, h]
+
+theorem sandbox_binary_enforcement_blocks_denied_and_writable_exec
+    (e : SandboxBinaryEnforcement) (exe : String) (tier : PluginTier) (fromWritable : Bool)
+    (hv : sandboxEnforcementValid e = true)
+    (h : mergeSandboxPluginPolicy e.envPolicy e.nodePolicy exe tier = false ∨ fromWritable = true) :
+    sandboxCanExecPluginBinary e exe tier fromWritable = false := by
+  simp only [sandboxEnforcementValid, Bool.and_eq_true] at hv
+  rcases h with hdenied | hw
+  · simp [sandboxCanExecPluginBinary, hdenied]
+  · simp [sandboxCanExecPluginBinary, hw, hv.1]
+
+example :
+    let envPol : SandboxPluginBinaryPolicy := ⟨some ["noko-x-reader"], ["noko-x-writer"], some .read⟩
+    let nodePol : SandboxPluginBinaryPolicy := ⟨none, [], some .admin⟩
+    mergeSandboxPluginPolicy envPol nodePol "noko-x-reader" .read = true ∧
+    mergeSandboxPluginPolicy envPol nodePol "noko-x-writer" .write = false := by decide
+
 end NokoSpec.Services.ServerAuthSandbox

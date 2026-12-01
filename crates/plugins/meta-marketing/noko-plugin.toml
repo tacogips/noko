@@ -22,3 +22,18 @@ name = "delete"
 executable = "noko-meta-marketing-deleter"
 workflow_ids = ["noko/meta-marketing-delete", "riela/meta-marketing-gateway-delete"]
 host_scopes = []
+
+[[commands]]
+name = "meta-marketing-reader"
+executable = "noko-meta-marketing-reader"
+host_scopes = []
+
+[[commands]]
+name = "meta-marketing-writer"
+executable = "noko-meta-marketing-writer"
+host_scopes = []
+
+[[commands]]
+name = "meta-marketing-deleter"
+executable = "noko-meta-marketing-deleter"
+host_scopes = []

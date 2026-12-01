@@ -1,8 +1,8 @@
 # Phase 6 Sandbox and PublicWeb Implementation Plan
 
-**Status**: Ready  
-**Design Reference**: `design-docs/specs/design-server-cli-bots-ask.md` §§3, 9, 11, 12 C1; `design-docs/specs/decisions.md` D1–D21  
-**Created / Last Updated**: 2026-11-28
+**Status**: Ready
+**Design Reference**: `design-docs/specs/design-server-cli-bots-ask.md` §§3, 9, 11, 12 C1; `design-docs/specs/decisions.md` D1–D24
+**Created / Last Updated**: 2026-11-30
 
 Build strict `noko-sandbox` isolation and pure-Rust `noko-publicweb`. Plugin lifecycle is owned by `p6-plugin-host-catalog.md`; this plan owns the confinement and guarded-fetch interfaces it consumes. This is a specification for downstream implementation, not production code.
 
@@ -28,10 +28,17 @@ noko-publicweb/src/{lib,address,dns,transport,reader,parse,browser,discovery}.rs
 pub enum SandboxBackend { Auto, Seatbelt, Bubblewrap, Container }
 pub enum SandboxIpcProfile { GeneralCommand, PluginIpc }
 pub enum NetworkPolicy { Denied, EgressAllowed }
+pub enum PluginTier { Read, Write, Admin }
+pub struct SandboxPluginBinaryPolicy {
+    pub allowed_executables: Option<Vec<String>>,
+    pub denied_executables: Vec<String>,
+    pub max_tier: Option<PluginTier>,
+}
 pub struct SandboxPolicy {
     pub backend: SandboxBackend, pub ipc: SandboxIpcProfile, pub network: NetworkPolicy,
     pub working_dir: PathBuf, pub read_paths: Vec<PathBuf>, pub write_paths: Vec<PathBuf>,
     pub credential_paths: Vec<PathBuf>, pub environment: HashMap<String, String>,
+    pub plugin_binary_policy: SandboxPluginBinaryPolicy,
 }
 pub fn validate_sandbox_policy(policy: &SandboxPolicy, paths: &HostPaths) -> Result<ValidatedPolicy, SandboxError>;
 pub trait Sandbox: Send + Sync { async fn run(&self, policy: ValidatedPolicy, command: CommandSpec) -> Result<ExitStatus, SandboxError>; }
@@ -60,6 +67,8 @@ OCI uses `--rm`, dropped capabilities, read-only root where supported, explicit 
 
 D22 (Node Container Selection & Registered Default Container): support `ContainerSelection::{Default, Concrete(ContainerTarget)}` in `noko-sandbox` (and `Runtime::Default` in `noko-workflow`). A node running in a container may either specify a concrete container (`podman`, `apple-container`, `docker`, or a named profile with explicit runtime/image/runner path) OR specify `default`. When `default` is selected, resolve from `noko`'s per-environment registered container registry (`ContainerRegistry` loaded from `~/.noko/nokoapp/containers.toml` with env overrides `NOKO_DEFAULT_CONTAINER_RUNTIME`, `NOKO_DEFAULT_CONTAINER_IMAGE`, `NOKO_DEFAULT_CONTAINER_PROFILE`) so each host environment selects its registered default (e.g., `apple-container`, `podman`, `docker`). If no default is explicitly registered, allow optional environment-detected default only when explicitly configured or fail closed with an actionable `PolicyBlocked` / `ContainerUnavailable` error (never silently fall back to unsandboxed host execution).
 
+D24 (Binary-Level Plugin Execution Policy Inside Sandboxes): merge host/environment `[sandbox.plugins]` (`~/.noko/config.toml`) with workflow/node `sandbox.plugins` monotonically (`env_policy ∩ node_policy`; `denied_executables` always wins; `max_tier = "read"` forbids all write/admin binaries; node policy can never widen env policy). Enforce physically at the OS/mount boundary: (1) Bubblewrap and OCI containers NEVER mount host plugin directories (`~/.noko/plugins/installed/`, `.noko/plugins/`, host `noko-*` bin dirs); instead mount a synthesized `0555` read-only plugin bin projection containing ONLY `O_NOFOLLOW`-resolved allowed binaries (e.g., `noko-x-reader`), so denied binaries (`noko-x-writer`) do not exist (`ENOENT`), and mount writable directories `noexec` where supported; (2) macOS Seatbelt emits `(deny process-exec (subpath "<plugins_root>"))`, `(deny file-read* (subpath "<plugins_root>"))`, `(deny process-exec (regex #"/noko-[^/]+$"))`, and explicit `(deny process-exec (literal ...))` for forbidden host binaries before `(allow process-exec (literal ...))` ONLY for permitted canonical plugin binaries, plus `(deny process-exec (subpath "<state_dir>"))` so `execve` of `noko-x-writer` fails with `EPERM`; (3) unconditionally disable on-demand `auto_install` inside sandboxes and reject sandbox mounts overlapping forbidden plugin binaries.
+
 Cross-process admission uses `noko-flock` `admission.lock`, capacity 1..=64, weight 1..=capacity, timeout 1..=3600s, 25ms polling and a minimum remaining-deadline check. Independently open slots; never `dup` a lock descriptor. Project allowed credentials through fsafe to ephemeral 0700 `noko-credentials-<uuid>` directories with verified 0400/0600 regular files and deterministic cleanup. Hidden `noko __noko-node-worker` accepts legacy `__riela-node-worker`, request v4 stdin and response v2 JSONL stdout, max 64 MiB per record; private HOME confinement violation returns guest refusal exit 112.
 
 ## P4: single public address and transport policy
@@ -84,6 +93,7 @@ Manually follow at most 3 redirects (301/302/303/307/308), resolving and revalid
 |---|---|
 | Policy | root, control chars, symlink and both-direction credential overlap, physical aliases, reserved owner ancestor/equality/descendant, env rejection |
 | Backends | missing executable fail closed; Seatbelt no blanket grants and exact IPC; bwrap argv/fd 3, ABI/socket/io_uring filters, no shell, shared-network owner denial; OCI isolation failure and single socket mount |
+| Plugin binary confinement (D24) | `env_policy ∩ node_policy` monotonic merge (node cannot widen env); `denied_executables` wins over allowlist; `max_tier = "read"` blocks `noko-x-writer` while allowing `noko-x-reader`; real backend tests proving direct `execve` of `noko-x-writer` fails with `EPERM` (Seatbelt) / `ENOENT` (bwrap/OCI), writable-dir copy+exec blocked (`noexec`/Seatbelt), and `auto_install` disabled inside sandbox |
 | Admission/worker | concurrent process weight/capacity, deadline and independent locks; projection modes/cleanup; v4/v2 framing, 64 MiB boundary, refusal 112 |
 | Address/DNS | every CIDR boundary, .9/.10 exceptions, mapped IPv6, blocked IPv6, numeric spelling rejection; empty/mixed/129 answers, cancellation and rebind/peer mismatch |
 | HTTP/parser | port/SNI/cert, proxy and ambient auth absent, per-hop redirects/pattern, CRLF, timeouts/caps, 200/304, DOCTYPE and external/internal DTD, oversized XML/HTML |

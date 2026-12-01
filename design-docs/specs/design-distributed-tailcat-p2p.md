@@ -1,5 +1,7 @@
 # Distributed Representative-Bot Mesh over Tailcat + Yamux + JSON-RPC 2.0
 
+> Noko uses the [Bot/Drone orchestration design](design-bot-drone-orchestration.md) §§7–8 for execution authority and Node Bot methods. Reuse this document for transport, epoch fencing, stream isolation, deduplication and delivery. The symmetric task catalog below describes an earlier model. Return traffic for the original delegation, such as telemetry, progress, escalation and results, carries no reverse dispatch authority.
+
 This document specifies the greenfield P2P distributed messaging architecture for **noko** agents, where each environment is represented by a single active **Representative Bot** that communicates directly with representative bots in other environments over **Tailcat**, without SSH and without backward-compatibility constraints to legacy `riela` HTTP/polling worker designs.
 
 ## Overview

@@ -32,6 +32,8 @@
 
 ## 2. Next Wave to Launch (`IMPL-06`)
 
+Use the [D25 scope and merge gate](SCHEDULE.md#d25-scope-and-merge-gate) for the active Phase 6 worktree. Remove draft legacy HTTP polling worker and pairing routes and superseded GraphQL roots before merging. Preserve serving admission and core lease fencing.
+
 Create a fresh worktree from `main` on `impl/p6-server-sandbox-publicweb-pluginhost`.
 Follow `p6-server-http-graphql.md`, `p6-sandbox-publicweb.md`, and `p6-plugin-host-catalog.md`.
 Implement D22 `Runtime::Default`, concrete versus registered default container selection,
@@ -43,7 +45,7 @@ Phase 5 evidence is under `target/phase5-completion`.
 ## 3. Waves After Phase 6
 
 1. **`IMPL-07`** (`impl/p7-cli-noko-root`, depends on `IMPL-06`):
-   - Plans: `p7-cli-noko-root.md`, `p7-bots-pairing.md`, `p7-ask-routing.md`.
+   - Plans: `p7-cli-noko-root.md` and the retained Bot, catalog and scope-policy tasks in `p7-bots-pairing.md`. D25 supersedes `p7-ask-routing.md`, legacy pairing and remote forwarding.
    - **Must include D22**: `noko sandbox container {list,register,remove,default,show}` CLI subcommands.
 2. **End-to-End CLI Smoke Tests & Adversarial Review Loop** (after `IMPL-07` merges):
    - Build and smoke-test real `noko` CLI and official `noko-*` plugin binaries.

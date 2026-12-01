@@ -1,5 +1,7 @@
 # Wave 7 Child Plan: Phase 6 Plans for HTTP/GraphQL Server, Sandbox, and PublicWeb
 
+> Historical Wave 7 planning record. The [D25 execution schedule](../SCHEDULE.md#d25-scope-and-merge-gate) controls current work and acceptance. Do not dispatch superseded scope from this record.
+
 **Plan ID**: `wave7-plans-p6-server-sandbox`
 **Status**: Completed
 **Wave**: 1 (parallel, no dependencies)

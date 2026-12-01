@@ -22,3 +22,13 @@ name = "write"
 executable = "noko-youtube"
 workflow_ids = ["noko/youtube-write"]
 host_scopes = []
+
+[[commands]]
+name = "youtube-reader"
+executable = "noko-youtube-reader"
+host_scopes = []
+
+[[commands]]
+name = "youtube"
+executable = "noko-youtube"
+host_scopes = []

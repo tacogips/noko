@@ -1,5 +1,7 @@
 # Server, Sandbox, PublicWeb, Plugin Host (D20), Primary CLI, Bots, Pairing, and Ask Design
 
+> D25 supersedes the legacy Ask, flat multi-bot CRUD, HTTP polling worker, `rp1.` pairing and paired-remote forwarding contracts in this document. Use the [Bot/Drone orchestration design](design-bot-drone-orchestration.md) and the [current execution schedule](../../impl-plans/SCHEDULE.md#d25-scope-and-merge-gate) for implementation. The retained server, sandbox, host and plugin contracts continue to apply.
+
 This document specifies the Phase 6 and Phase 7 Rust architecture for **noko**: the HTTP/GraphQL server (`noko-server`, `noko-graphql`), observability and vendor hooks (`noko-telemetry`, `noko-hook`), OS/container sandbox and SSRF-guarded public web transport (`noko-sandbox`, `noko-publicweb`), the `herdr`-style manifest-and-subprocess plugin runtime and node adapters (`noko-plugin`, `noko-adapter`), event serving and native chat/relay sources (`noko-events`), the host-support layer and primary `noko` CLI (`noko-app-core`, `bins/noko`), domain Bots and model/provider catalog (`noko-bot`, `noko-modelcatalog`), Pairing and Remotes (`noko-pairing`, `noko-remote`), conversational **Ask Noko** (`noko-ask`), and the five corresponding Lean 4 formal specification and proof modules under `formal/NokoSpec/Services/`.
 
 **Binding Baselines**: [decisions.md](decisions.md) (`D1`-`D21`), [architecture.md](architecture.md) (§1-§7), [command.md](command.md) (§1-§7), [dependencies.md](dependencies.md), [design-lean-verification.md](design-lean-verification.md), [design-workflow-runner.md](design-workflow-runner.md), and [design-plugins-google-productivity.md](design-plugins-google-productivity.md).
@@ -225,6 +227,17 @@ Rather than porting Swift's hand-written GraphQL parser/projector and 17 unexecu
    - **Credential Projection**: Stages permitted credential files into an ephemeral `0700` directory (`noko-credentials-<uuid>`) with `0400`/`0600` regular files verified via `noko-fsafe`, cleaned up deterministically on exit.
    - **In-Sandbox Node Worker**: Hidden `noko __noko-node-worker` (accepting legacy `__riela-node-worker` for container image compatibility), framing version-4 requests on stdin and version-2 JSONL records on stdout (`<= 64 MiB` per record), enforcing private `HOME` confinement and returning guest refusal exit code `112` on sandbox invariant violation.
 
+5. **Binary-Level Plugin Execution Enforcement Inside Sandboxes (`D24`)**:
+   - **Policy Specification (`SandboxPluginBinaryPolicy`)**: Configured in owner-controlled `~/.noko/config.toml` (`[sandbox.plugins]`) and optionally narrowed per workflow/node (`sandbox.plugins` or CLI `--sandbox-allow-plugin-bin` / `--sandbox-deny-plugin-bin` / `--sandbox-plugin-max-tier`):
+     - `allowed_executables: Option<Vec<String>>` (when `Some`, default-deny every plugin binary not listed, e.g. `["noko-x-reader"]`).
+     - `denied_executables: Vec<String>` (explicit denylist, e.g. `["noko-x-writer"]`; always wins over `allowed_executables`).
+     - `max_tier: Option<PluginTier>` (`read | write | admin`; e.g. `max_tier = "read"` permits only read-tier plugin executables and forbids all write/sender/draft/deleter/admin binaries).
+     - **Monotonic Merge**: Effective policy is `env_policy ∩ node_policy`. A workflow/node can only further restrict and can NEVER widen or re-allow a plugin binary or tier denied by the host/environment.
+   - **OS & Mount-Level Enforcement (Physically Unexecutable Forbidden Binaries)**:
+     - **Linux Bubblewrap & OCI Container**: Host plugin directories (`~/.noko/plugins/installed/`, `.noko/plugins/`, and host `noko-*` plugin binary directories) are NEVER mounted into the sandbox. `noko-sandbox` synthesizes a read-only (`0555`) plugin bin projection containing ONLY the `O_NOFOLLOW`-resolved canonical executables permitted by the merged policy (e.g., ONLY `noko-x-reader`), mounted read-only into the sandbox; forbidden binaries (`noko-x-writer`) are absent from the mount namespace (`ENOENT` on `execve`). Writable mounts (`workspace`, `TMPDIR`, `state_dir`) are mounted `noexec` where supported to prevent downloading or copying a forbidden binary into a writable path and executing it.
+     - **macOS Seatbelt**: SBPL emits explicit `(deny process-exec (subpath "<plugins_root>"))`, `(deny file-read* (subpath "<plugins_root>"))`, and `(deny process-exec (regex #"/noko-[^/]+$"))` plus explicit `(deny process-exec (literal "<canonical-forbidden-bin>"))` for forbidden host binaries (e.g. `noko-x-writer` in `~/.noko/plugins/installed/`, `.noko/plugins/`, `/opt/homebrew/bin`, `/usr/local/bin`), and emits `(allow process-exec (literal "<canonical-allowed-bin>"))` + `(allow file-read* (literal "<canonical-allowed-bin>"))` ONLY for permitted plugin binaries, plus `(deny process-exec (subpath "<state_dir>"))` / writable staging dirs. Direct `execve` of `noko-x-writer` fails at the kernel boundary with `EPERM`.
+     - **No Download-and-Exec Bypass**: Inside any sandbox, on-demand `plugin exec` auto-install is unconditionally disabled (`auto_install = false`), `validateSandboxPolicy` rejects any read/write mount overlapping forbidden plugin binaries or `~/.noko/plugins/installed/`, and `noko-plugin` enforces the identical merged `SandboxPluginBinaryPolicy` before spawning any action or command.
+
 ### 3.2 `noko-publicweb` (Pure-Rust SSRF-Guarded Public Web Transport & Parser)
 
 Replaces C `CRielaPublicWeb` (`libcurl` + `libxml2`, `U-P6-07`) with a single pure-Rust crate built atop `noko-httpx` (`reqwest`/`hyper`/`rustls`, `quick-xml`, `feed-rs`, `scraper`, `zeroize`). Distinct from Layer 3 `crates/plugins/web` (`noko-web` strategy learning & store).
@@ -278,6 +291,14 @@ host_scopes = []                        # default-deny empty []; explicit minima
 sandbox = "auto"                        # mandatory confinement mode: auto | container | seatbelt | bubblewrap ("none" is rejected)
 timeout_seconds = 120                   # bounded 1..=3600
 
+[[commands]]                            # optional CLI command entries for `noko plugin exec <name> [args...]` (D23)
+name = "gmail-reader"                   # unique within plugin & across enabled plugins: ^[a-z0-9][a-z0-9-]{0,62}$
+executable = "noko-gmail-reader"        # pinned single executable; omitting [[commands]] marks plugin as not supporting `plugin exec`
+args = []                               # optional fixed prefix argv
+description = "Read-only Gmail CLI"     # optional summary for `noko plugin exec --list`
+host_scopes = []                        # default-deny empty []
+timeout_seconds = 120                   # optional bounded 1..=3600
+
 [[events]]                              # optional reactive host-to-plugin event hooks
 name = "on-session-complete"
 on = ["session.completed"]              # subscribed host event kinds
@@ -298,8 +319,9 @@ restart_policy = "on-failure"           # never | on-failure | always
 1. `id` matches `^[a-z0-9][a-z0-9-]{0,62}$`, never collides with reserved built-in namespaces or excluded prefixes (`apple*`, `kaiba*`, `monja*`, `noko`, `all`, `local`).
 2. `platforms` (when present) must be non-empty, contain only valid platform tags, and include the current host platform for activation/execution.
 3. `min_noko_version` (when present) must satisfy `host_version >= min_noko_version`.
-4. All `[[actions]]`, `[[events]]`, and `[[startup]]` names are unique per section; every `executable` is non-empty, contains no control characters, NUL, or `..` traversal, and resolves deterministically within the plugin root or approved binary directory.
+4. All `[[actions]]`, `[[commands]]`, `[[events]]`, and `[[startup]]` names are unique per section (`^[a-z0-9][a-z0-9-]{0,62}$`); every `executable` is non-empty, contains no control characters, NUL, or `..` traversal, and resolves deterministically within the plugin root or approved binary directory.
 5. Every `workflow_ids` entry is a valid single-token identifier (`noko/<slug>` or legacy `riela/<slug>`), **NEVER** an excluded `kaiba/*` or Apple (`noko/apple-*`, `riela/apple-*`, `riela/calendar-*`, `riela/event-*`) identifier (`D16`), and unique across all enabled plugins.
+6. A plugin supports `noko plugin exec` (`cmd` mode) **if and only if** its manifest declares a non-empty `[[commands]]` list (`D23`). Every `[[commands]].name` must be a valid slug (`^[a-z0-9][a-z0-9-]{0,62}$`), unique within the manifest and across enabled/default plugins (duplicates fail closed with `AmbiguousBinding`), and MUST NOT match reserved/excluded prefixes (`apple*`, `kaiba*`, `monja*`) or exact reserved names (`noko`, `all`, `local`). Manifest executable basenames are resolved canonically with `O_NOFOLLOW` strictly within the pinned plugin generation root or approved `noko` binary directory — ambient `PATH` lookup is prohibited. `timeout_seconds` (when present) must be bounded `1..=3600` and caller overrides cannot exceed host limits.
 
 ### 4.2 Plugin Storage, Lifecycle State Machine, and CLI (`noko plugin`)
 
@@ -333,7 +355,25 @@ When a workflow plugin node, `noko node run <id>`, or `noko rrun <id>` executes 
    - The resolved `pinned_executable` is fixed by the manifest `[[actions]]` entry BEFORE reading workflow variables, `--config`, `--env`, or `-- [args...]`.
    - Caller arguments can NEVER alter `executable`, select another action/tier binary (e.g., `noko/gmail-read` always spawns `noko-gmail-reader`, never `noko-gmail-sender`), or override reserved `NOKO_*` host variables.
 
-### 4.4 Mandatory Confinement, Subprocess Environment & Plugin-Scoped Host Authorization (`D20`, `W7-DES-02`)
+#### 4.3.1 Unified Plugin Package Catalog, CLI Execution (`noko plugin exec`), Search/Download & Config Policy (`D23`)
+
+Default official plugins and custom/third-party plugins share **one unified package management model** (`Available { auto_install_suppressed } | Installed { enabled, generation } | Linked { enabled }`) keyed by `InstallId = (scope, registry_id, plugin_id)` and immutable `ReleaseId = (registry_id, plugin_id, version, target, artifact_sha256)`. Official default plugins differ only in being pre-populated in the built-in `default` catalog (with reserved official IDs that custom registries cannot shadow):
+
+1. **Authenticated Catalog, Search & Atomic Verified Download (`plugin search`, `plugin download`, `plugin install <id>`)**:
+   - **Publisher Trust Anchors**: The built-in `default` catalog ships an embedded root trust anchor in `noko` verifying signed catalog metadata that binds `(registry_id, plugin_id, version, target, manifest_digest, artifact_sha256, catalog_serial)` (rejecting rollbacks where `catalog_serial` decreases). Custom plugin registries require explicit user enrollment of a publisher public key or immutable release digest; downloads enforce HTTPS-only with no redirects/downgrades and reuse `noko-pkg` archive extraction limits and `O_NOFOLLOW` containment checks.
+   - **Journaled Atomic Commit & Pinned Generation (`noko-dirtxn` + `noko-flock`)**: `plugin download <id>` / `plugin install <id>` stages privately, verifies archive digest AND materialized tree + `noko-plugin.toml` (`manifest.id == catalog.plugin_id`), reacquires the mutation lock to recheck identity/enablement/policy revision, and commits atomically via `noko-dirtxn` into `installed/<id>/generations/<gen>/` alongside `registry.json`. `config/<id>/` and `state/<id>/` record owning `registry_id` (publisher change requires explicit operator migration).
+   - **Uninstall, Suppression & Running Processes**: `plugin uninstall <id>` stops `[[startup]]`, revokes active `NOKO_PLUGIN_AUTH_TOKEN`s, removes `installed/<id>/`, and for cataloged plugins (default or custom) returns the entry to `Available { auto_install_suppressed: true }` so implicit on-demand `plugin exec` will not silently reinstall a removed plugin until explicit `plugin download`/`install`. `plugin disable <id>` stops `[[startup]]`, revokes tokens, and blocks new launches.
+2. **Manifest Opt-In, Hook-Free On-Demand Install & Deterministic Command Resolution (`noko plugin exec`)**:
+   - Only plugins declaring `[[commands]]` in `noko-plugin.toml` support `noko plugin exec`; plugins without `[[commands]]` fail closed (`CommandNotSupported` / `NotFound`).
+   - Unified resolution checks enabled installed/linked entries (excluding deleted/disabled records) and non-suppressed `Available` catalog entries across `InstallId` (rejecting ambiguous unqualified selectors with `AmbiguousBinding`, and honoring local `Disabled` records so disabled plugins never fall back to catalog).
+   - Implicit on-demand installation on first `noko plugin exec` is **strictly prebuilt and hook-free**: it never executes `[[build]]` hooks and never activates `[[startup]]` or `[[events]]` hooks until explicit `noko plugin enable <id>`. `--offline` forbids all network I/O (both catalog refresh and download).
+   - The `pinned_executable` is fixed by the matched `[[commands]]` entry inside the pinned generation before inspecting caller `args`; caller arguments can never redirect to another tier binary.
+3. **Config Policy (`[plugin.exec]` in owner-controlled `~/.noko/config.toml` and optional `--working-dir` `.noko/config.toml`)**:
+   - **Canonical Operation Authorization (`denied_commands`)**: Rules support whole command names (e.g. `"x-writer"`) and subcommand paths (e.g. `"x-reader digest"`), evaluated BEFORE download, hooks, or spawn on the **exact final child argv** (including manifest `[[commands]].args` prefix, stripping outer `--`). A host-owned canonical subcommand extractor bound to the artifact's declared global-flag arity grammar extracts the canonical operation (handling global flags like `--timeout-ms 5000 digest` without bypass); for opaque plugins lacking a declared CLI grammar, whole-command rules are enforced and unsupported subcommand-path rules fail closed. Invalid config fails closed.
+   - **Monotonic Restriction**: Effective `denied_commands = user.denied_commands ∪ project.denied_commands`. Project `.noko/config.toml` can only add denials and can never relax user denials. Note: `denied_commands` is an `exec`-entry policy (workflow `[[actions]]` are governed by workflow policy, `plugin disable`, and tier pinning).
+   - **Sandbox Default & Scoped User Opt-Out**: `noko plugin exec` runs inside `noko-sandbox` by default (`sandbox = true`). User/operator config (`~/.noko/config.toml`, loaded independently of package `--scope`) may authorize `sandbox = false` **only for explicitly approved immutable `ReleaseId`s** (`unsandboxed_releases`); project-installed, linked, newly downloaded, or updated artifacts remain confined until explicitly authorized by the user. Explicit `--sandbox <backend>` fails closed if unavailable. **Plugin IPC auth tokens (`NOKO_PLUGIN_AUTH_TOKEN`) and `NOKO_SOCKET_PATH` are NEVER injected into unconfined `plugin exec` processes** (`confinement_established = true` is strictly required for token issuance). `[[actions]]`, `[[events]]`, `[[startup]]`, and `[[build]]` remain unconditionally sandboxed under §4.4.
+
+### 4.4 Mandatory Confinement, Subprocess Environment & Plugin-Scoped Host Authorization (`D20`, `D23`, `W7-DES-02`)
 
 Because plugin subprocesses run under the host user's UID, `0600` file permissions and environment filtering alone do **not** prevent an unconfined child process from reading host operator secrets or connecting to `control.sock`. Therefore, **mandatory OS/container confinement (`noko-sandbox`)** is the enforced security boundary for every plugin execution:
 

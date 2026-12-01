@@ -31,7 +31,7 @@ Apply these standards when:
 
 ## Worktree & Build Cache Hygiene
 
-- **Shared build caches**: When using `git worktree` for parallel tasks or branches, share `SCCACHE_DIR` and `CARGO_HOME` from the main repository cache so third-party crates are reused via `sccache` instead of rebuilt per worktree.
+- **Shared build caches**: When using `git worktree` for parallel tasks or branches, share `SCCACHE_DIR` from the main repository cache so third-party crates are reused via `sccache` instead of rebuilt per worktree. Keep the default `~/.cargo` as `CARGO_HOME` (shared registry); do not override it per project, because mise links the installed Rust toolchain machine-wide through `$CARGO_HOME/bin`.
 - **Mandatory post-merge cleanup**: Immediately after merging a worktree branch into the target branch, delete the worktree's `target/` directory and remove the worktree (`rm -rf <worktree>/target && git worktree remove <worktree> && rm -rf <worktree>`). Never leave stale worktrees or per-worktree `target/` directories on disk.
 
 ## Quick Reference

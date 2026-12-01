@@ -22,3 +22,18 @@ name = "admin"
 executable = "noko-google-analytics-admin"
 workflow_ids = ["noko/google-analytics-admin", "riela/google-analytics-gateway-admin"]
 host_scopes = []
+
+[[commands]]
+name = "google-analytics-reader"
+executable = "noko-google-analytics-reader"
+host_scopes = []
+
+[[commands]]
+name = "google-analytics-writer"
+executable = "noko-google-analytics-writer"
+host_scopes = []
+
+[[commands]]
+name = "google-analytics-admin"
+executable = "noko-google-analytics-admin"
+host_scopes = []

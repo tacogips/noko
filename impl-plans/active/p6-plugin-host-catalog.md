@@ -1,8 +1,8 @@
 # Phase 6 Plugin Host and Catalog Implementation Plan
 
-**Status**: Ready  
-**Design Reference**: `design-docs/specs/design-server-cli-bots-ask.md` §4, §9, §11; `decisions.md` D12, D16, D19–D21  
-**Created / Last Updated**: 2026-11-28
+**Status**: Ready
+**Design Reference**: `design-docs/specs/design-server-cli-bots-ask.md` §3.1, §4, §9, §11; `decisions.md` D12, D16, D19–D24
+**Created / Last Updated**: 2026-11-30
 
 ## Scope and dependencies
 
@@ -24,14 +24,16 @@ crates/services/noko-adapter/src/{lib,dispatch,agent,process,follow_up}.rs
 
 Representative public contracts; implementation types use project error and context types:
 ```rust
-pub struct PluginManifest { pub id: String, pub name: String, pub version: Version, pub min_noko_version: Option<Version>, pub description: String, pub platforms: Vec<Platform>, pub build: Vec<BuildHook>, pub actions: Vec<Action>, pub events: Vec<EventHook>, pub startup: Vec<StartupHook> }
+pub struct PluginManifest { pub id: String, pub name: String, pub version: Version, pub min_noko_version: Option<Version>, pub description: String, pub platforms: Vec<Platform>, pub build: Vec<BuildHook>, pub actions: Vec<Action>, pub commands: Vec<CommandSpec>, pub events: Vec<EventHook>, pub startup: Vec<StartupHook> }
+pub struct CommandSpec { pub name: String, pub executable: String, pub args: Vec<String>, pub description: Option<String>, pub host_scopes: ScopeSet, pub timeout_seconds: Option<u64> }
+pub struct PluginExecConfig { pub denied_commands: Vec<Vec<String>>, pub sandbox: bool, pub auto_install: bool }
 pub enum SandboxMode { Auto, Seatbelt, Bubblewrap, Container }
 pub enum PluginSource { Installed, Linked }
 pub struct ResolvedAction { pub plugin_id: PluginId, pub action_name: String, pub pinned_executable: PathBuf, pub declared_host_scopes: ScopeSet }
-pub enum PluginResolutionError { ExcludedIdentifier, NotFound, Disabled, AmbiguousBinding }
-pub enum PluginExecutionError { SandboxUnavailable, PolicyBlocked, InvalidManifest, ProcessFailed }
+pub enum PluginResolutionError { ExcludedIdentifier, NotFound, Disabled, AmbiguousBinding, CommandNotSupported }
+pub enum PluginExecutionError { SandboxUnavailable, PolicyBlocked, InvalidManifest, ProcessFailed, ChecksumMismatch, OfflineInstallBlocked }
 pub struct PluginInvocationContext { pub invocation_id: InvocationId, pub plugin_id: PluginId, pub entry_kind: EntryKind, pub entry_name: String, pub workflow_session_id: Option<SessionId>, pub effective_scopes: ScopeSet, pub confinement_established: bool }
-pub trait PluginRegistry { fn resolve(&self, id: &str) -> Result<ResolvedAction, PluginResolutionError>; }
+pub trait PluginRegistry { fn resolve(&self, id: &str) -> Result<ResolvedAction, PluginResolutionError>; fn resolve_command(&self, cmd_name: &str) -> Result<ResolvedAction, PluginResolutionError>; }
 pub trait PluginLauncher { async fn launch(&self, action: ResolvedAction, caller: CallerPolicy) -> Result<InvocationResult, PluginExecutionError>; }
 pub struct DispatchingNodeAdapter { pub dependencies: AdapterDependencies }
 pub struct BoundFollowUpSender { pub backend_session_id: NonEmptyString, pub session: AcpSession }
@@ -39,9 +41,10 @@ pub struct BoundFollowUpSender { pub backend_session_id: NonEmptyString, pub ses
 
 ## Contracts and invariants
 
-- Strict TOML/serde `noko-plugin.toml` top-level metadata (`id`, `name`, `version`, `min_noko_version`, `description`, `platforms`) and `[[build]]`, `[[actions]]`, `[[events]]`, `[[startup]]`. Reject unknown fields, invalid IDs, semver, platforms, traversal/control characters or paths outside plugin root/approved binary directory, duplicate section names and workflow IDs, excluded namespaces and `sandbox = "none"`. Check platform and minimum host version at activation.
+- Strict TOML/serde `noko-plugin.toml` top-level metadata (`id`, `name`, `version`, `min_noko_version`, `description`, `platforms`) and `[[build]]`, `[[actions]]`, optional `[[commands]]` (`D23`), `[[events]]`, `[[startup]]`. Reject unknown fields, invalid IDs, semver, platforms, traversal/control characters or paths outside plugin root/approved binary directory, duplicate section names and workflow IDs, excluded namespaces/command prefixes (`apple*`, `kaiba*`, `monja*`) and `sandbox = "none"`. A plugin supports `noko plugin exec` (`cmd` mode) if and only if `[[commands]]` is non-empty. Check platform and minimum host version at activation.
 - User `~/.noko/plugins/` and project `.noko/plugins/` roots use `noko-fsafe::Root` and `noko-flock`; directories 0700, metadata/logs 0600. Atomic `registry.json`; `installed/<id>/`, `config/<id>/`, `state/<id>/`, bounded `logs/<id>/plugin.jsonl`. Preserve config/state on update/uninstall except explicit purge.
-- Owner lifecycle: install, uninstall, update, link, unlink, enable, disable, list, config-dir, action, log. Unlink removes registry entry only, never linked source; update rejects Linked; disable stops startup and excludes resolution. Install/update stage, validate, optionally execute build hooks (`--no-build` skips), then atomically publish; failure preserves prior state.
+- Owner lifecycle: search, download, install, uninstall, update, link, unlink, enable, disable, list, config-dir, config (`show|deny|allow|set-sandbox|set-auto-install`), action, exec (`D23`), log. Default official plugins and custom/third-party plugins share ONE unified package model (`Available | Installed { enabled } | Linked { enabled }`); default plugins differ only in being pre-registered in the built-in default catalog so they appear in `list`/`search` out of the box. Unlink removes registry entry only, never linked source; update rejects Linked and Available; disable stops startup and excludes resolution. Download/install/update stage, validate manifest and SHA-256 digest, optionally execute build hooks (`--no-build` skips), then atomically publish; failure preserves prior state; uninstalling a cataloged plugin returns it cleanly to `Available`.
+- `noko plugin exec <command> [args...]` (`D23`): resolves `<command>` deterministically across enabled installed/linked plugins' `[[commands]]` and `Available` entries in the unified catalog (failing closed on `NotFound`/`Disabled`/`AmbiguousBinding`/`CommandNotSupported`). Enforces `[plugin.exec].denied_commands` (matching both whole command names like `"x-writer"` and subcommand paths like `"x-reader digest"`) BEFORE download or spawn; project config may only add denials (union with user config) and can never relax user denials. When a resolved catalog package is `Available` and neither `--offline` nor `auto_install = false` is set, invokes the unified verified download/install pipeline into `~/.noko/plugins/installed/<id>/` (failing closed on checksum mismatch or network failure). Runs under `noko-sandbox` by default (`sandbox = true`) with stdio/exit-code passthrough; only user/operator config may set `[plugin.exec].sandbox = false` (project config can never disable sandboxing; `[[actions]]`/`[[events]]`/`[[startup]]`/`[[build]]` remain unconditionally sandboxed).
 - Normalize legacy `riela/` and `vemna/` aliases silently, including `mail-gateway[-read]` to `gmail-read`; excluded IDs fail first. Built-ins win, then enabled external declarations: zero -> NotFound or Disabled, one -> binding, multiple -> AmbiguousBinding. Alias rows mapping to one canonical action do not create multiple bindings. Pin executable and scopes from manifest before variables, config, env or trailing arguments; none may change tier/executable or reserved `NOKO_*` values.
 - Every action, event, startup and untrusted build hook uses `noko-sandbox` Plugin IPC Profile, including read-only plugin root for runtime hooks. `PluginExecutionError::SandboxUnavailable` maps to PolicyBlocked before spawn. Validate every allowed mount including ancestors against `<app_root>/control.sock`, `<app_root>/operator/`, `<app_root>/api-auth/`, and `~/.noko/web-auth/`; reject overlap. Only validated workflow roots, plugin config/state, root and dedicated plugin socket are mounted.
 - Derive `NOKO_SOCKET_PATH` only from shared `HostPaths::plugin_socket_path()` (`<app_root>/plugin/plugin-api.sock`), never control.sock. Allowlist `NOKO_BIN_PATH`, `NOKO_API_URL`, `NOKO_PLUGIN_ID`, `NOKO_PLUGIN_ROOT`, `NOKO_PLUGIN_CONFIG_DIR`, `NOKO_PLUGIN_STATE_DIR`, `NOKO_PLUGIN_EVENT_JSON`, workflow roots and `NOKO_PLUGIN_AUTH_TOKEN`; inject only appropriate values. Resolve worker executable through override, named running binary, sibling, then PATH; do not trust test executable.
@@ -116,7 +119,8 @@ U-P7-03: X digest must derive the account from configuration and never hardcode 
 |---|---|
 | Manifest | Unknown fields, duplicate names/IDs, invalid versions/platforms/path, excluded identifiers, `none`, invalid executable; valid sections round-trip |
 | Lifecycle | Install/build failure atomicity; `--no-build`; linked update rejection; unlink preserves source; disable stops startup; config/state retention and purge; permissions and concurrent lock |
-| Resolution | All 66 built-ins and 29 upstream rows, aliases, disabled, zero and duplicate enabled bindings, pinned reader/draft/sender despite hostile args/env |
+| Resolution | All 66 built-ins and 29 upstream rows, aliases, disabled, zero and duplicate enabled bindings, pinned reader/draft/sender despite hostile args/env; `[[commands]]` opt-in (`supportsCmd`), `plugin exec` resolution, ambiguous command rejection |
+| `plugin exec` & config (`D23`) | Canonical subcommand extraction over final child argv (global flags before subcommand, `--`, manifest `args` prefix); whole-command and subcommand-path `denied_commands` blocking before download/spawn; publisher trust-anchor & rollback serial checks + `ReleaseId` binding; `noko-dirtxn` journaled atomic generation commit & crash/interleaving recovery; `auto_install_suppressed` after uninstall; hook-free implicit install; user-only `unsandboxed_releases` opt-out (never project/linked/new artifacts, never issuing `NOKO_PLUGIN_AUTH_TOKEN` when unconfined); per-target packaged manifest + dual-tier CLI smoke test gate |
 | Isolation and authorization | Unsupported sandbox no spawn; ancestor mount rejection; all four entry kinds confined; secret/control socket inaccessible; scope intersection; token expiry/revocation, 401 with zero fallthrough, unconditional 403 owner operations on both transports |
 | Adapter | Seven backends and all node kinds; nonempty follow-up, cancellation with pending permission reply before close, deadline and timeout, ACP -32602 no retry, redaction, watchdog |
 | Architecture | No Layer 5 to Layer 3 compile dependency; environment injection at composition root; file size below 1000 lines |

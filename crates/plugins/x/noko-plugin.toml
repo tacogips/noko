@@ -28,3 +28,13 @@ name = "write"
 executable = "noko-x-writer"
 workflow_ids = ["noko/x-write", "riela/x-gateway-write"]
 host_scopes = []
+
+[[commands]]
+name = "x-reader"
+executable = "noko-x-reader"
+host_scopes = []
+
+[[commands]]
+name = "x-writer"
+executable = "noko-x-writer"
+host_scopes = []

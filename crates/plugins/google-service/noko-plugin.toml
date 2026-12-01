@@ -34,3 +34,28 @@ name = "auth"
 executable = "noko-google-service-auth"
 workflow_ids = ["noko/google-service-auth"]
 host_scopes = []
+
+[[commands]]
+name = "google-service-reader"
+executable = "noko-google-service-reader"
+host_scopes = []
+
+[[commands]]
+name = "google-service-writer"
+executable = "noko-google-service-writer"
+host_scopes = []
+
+[[commands]]
+name = "google-service-deleter"
+executable = "noko-google-service-deleter"
+host_scopes = []
+
+[[commands]]
+name = "google-service-admin"
+executable = "noko-google-service-admin"
+host_scopes = []
+
+[[commands]]
+name = "google-service-auth"
+executable = "noko-google-service-auth"
+host_scopes = []

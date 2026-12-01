@@ -22,3 +22,13 @@ name = "publish-blocks"
 executable = "noko-notion-writer"
 workflow_ids = ["noko/notion-publish-blocks"]
 host_scopes = []
+
+[[commands]]
+name = "notion-reader"
+executable = "noko-notion-reader"
+host_scopes = []
+
+[[commands]]
+name = "notion-writer"
+executable = "noko-notion-writer"
+host_scopes = []

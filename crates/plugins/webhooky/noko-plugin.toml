@@ -16,3 +16,8 @@ name = "verify"
 executable = "noko-webhooky"
 workflow_ids = ["noko/webhooky-verify"]
 host_scopes = []
+
+[[commands]]
+name = "webhooky"
+executable = "noko-webhooky"
+host_scopes = []

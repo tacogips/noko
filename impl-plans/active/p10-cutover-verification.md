@@ -6,7 +6,9 @@
 
 ## Scope and dependencies
 
-After GATE-0 and Phases 0–9, establish machine-checked zero-omission traceability, release readiness and owner sign-off. `formal/NokoSpec/Audit/TraceabilityCompleteness.lean` is supplied by the Wave 8 Lean plan; do not substitute this audit for real integration, security or live tests. Upstream references are read-only. Missing inputs or stale tree pins fail closed.
+Trace conflicts superseded by D25 as intentional differences. Exclude Phase 8 and legacy Ask, flat bot CRUD, HTTP polling workers and pairing/forwarding from release acceptance.
+
+After GATE-0, Phases 0–7 and applicable Phase 9 gates, establish machine-checked zero-omission traceability, release readiness and owner sign-off. `formal/NokoSpec/Audit/TraceabilityCompleteness.lean` is supplied by the Wave 8 Lean plan; do not substitute this audit for real integration, security or live tests. Upstream references are read-only. Missing inputs or stale tree pins fail closed.
 
 | Task | Deliverables | Depends on | Status |
 |---|---|---|---|
@@ -67,7 +69,6 @@ Derive `required_defect_ids` directly from these authoritative sources, not cons
 | `design-docs/specs/design-workflow-runner.md` §12 | U-P4-01–U-P4-10 |
 | `design-docs/specs/design-work-pkg-registry.md` §9 | D21-W6-01–D21-W6-10 |
 | `design-docs/specs/design-server-cli-bots-ask.md` §11 | U-P6-01–U-P6-11, U-P7-01–U-P7-13 |
-| `design-docs/specs/design-gpui-desktop.md` §8 | U-P8-01–U-P8-04 |
 
 ## C2: ledgers and negative regressions
 
@@ -79,7 +80,7 @@ In isolated temporary copies of complete passing ledgers, assert `noko-audit` fa
 
 Compare live `noko --help` tree, `async-graphql` SDL, `noko-surface`, `noko-plugin.toml` and `axum` routes against committed contracts; verify the 11 excluded legacy commands in `command.md` §1.2 each exit 2. Check D12 zero gateway terminology in user-facing CLI/SDL/Homebrew/UI/docs, zero kaiba/monja in production/example/doc trees, D16 no Apple workflow plugins, no ambient `std::env` outside `bins/*`, exact five-crate unsafe ceiling, and no Rust source file of 1,000 lines or more. Use `cargo metadata` to check D20 plugin loose coupling and compile-time tier isolation; exercise linked-plugin update disabled, unlink preserving source and pinned executable immutability.
 
-`noko-release-units` enforces a bijection across `packaging/homebrew/units.toml`, `bins/*`, rendered formulas/cask and plugin manifests: 24 units, 59 binaries, 58 formulas and one cask after W3-AMEND-01. GATE-0 owner reconciliation of the earlier 55-binary catalog is prerequisite, not an implicit relaxation.
+`noko-release-units` enforces a bijection across the approved in-scope release units, binaries, rendered formulas and plugin manifests. Record the reconciled counts from the active release catalog. The Phase 8 desktop cask is outside Noko cutover acceptance.
 
 ## C4: examples, containers and px-docs
 

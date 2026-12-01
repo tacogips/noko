@@ -22,3 +22,18 @@ name = "delete"
 executable = "noko-google-document-ocr-deleter"
 workflow_ids = ["noko/google-document-ocr-delete"]
 host_scopes = []
+
+[[commands]]
+name = "google-document-ocr-reader"
+executable = "noko-google-document-ocr-reader"
+host_scopes = []
+
+[[commands]]
+name = "google-document-ocr-writer"
+executable = "noko-google-document-ocr-writer"
+host_scopes = []
+
+[[commands]]
+name = "google-document-ocr-deleter"
+executable = "noko-google-document-ocr-deleter"
+host_scopes = []

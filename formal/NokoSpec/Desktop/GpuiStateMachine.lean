@@ -206,6 +206,61 @@ def validateUiPluginOp (s : UiPluginState) (op : UiPluginOp) (_arg : String) : E
     | .runAction => if s.enabled then .ok ⟨false, some s.pinnedExecutable⟩ else .error .pluginDisabled
     | _ => .ok ⟨false, none⟩
 
+inductive UiDownloadPhase where | available | downloading | verifying | committing | installed | failed deriving DecidableEq, Repr
+structure UiDownloadState where
+  isApple : Bool
+  targetHost : String
+  requestId : Nat
+  phase : UiDownloadPhase
+  stagingActive : Bool
+  deriving DecidableEq, Repr
+def startUiDownload (host : String) (st : UiDownloadState) : Except UiPluginError UiDownloadState :=
+  if st.isApple then .error .appleExcludedD16
+  else if host != st.targetHost then .ok st
+  else match st.phase with
+    | .available | .failed =>
+      .ok { st with requestId := st.requestId + 1, phase := .downloading, stagingActive := true }
+    | _ => .ok st
+def advanceUiDownloadToVerifying (reqId : Nat) (host : String) (st : UiDownloadState) : UiDownloadState :=
+  if st.phase == .downloading && reqId == st.requestId && host == st.targetHost then
+    { st with phase := .verifying }
+  else st
+def advanceUiDownloadToCommitting (reqId : Nat) (host : String) (trustOk digestOk : Bool) (st : UiDownloadState) : UiDownloadState :=
+  if st.phase == .verifying && reqId == st.requestId && host == st.targetHost then
+    if trustOk && digestOk then { st with phase := .committing }
+    else { st with phase := .failed, stagingActive := false }
+  else st
+def finishUiDownload (reqId : Nat) (host : String) (committedReceipt : Bool) (st : UiDownloadState) : UiDownloadState :=
+  if st.phase == .committing && reqId == st.requestId && host == st.targetHost then
+    if committedReceipt then { st with phase := .installed, stagingActive := false }
+    else { st with phase := .failed, stagingActive := false }
+  else st
+def cancelUiDownload (st : UiDownloadState) : UiDownloadState :=
+  match st.phase with
+  | .downloading | .verifying | .committing =>
+    { st with requestId := st.requestId + 1, phase := .available, stagingActive := false }
+  | _ => st
+
+inductive UiPluginExecError where
+  | appleExcludedD16
+  | cmdNotSupported
+  | deniedByConfig
+  | pluginDisabled
+  deriving DecidableEq, Repr
+structure UiPluginExecState where
+  isApple : Bool
+  supportsCmd : Bool
+  enabled : Bool
+  deniedByConfig : Bool
+  pinnedExecutable : String
+  deriving DecidableEq, Repr
+def validateUiPluginExec (s : UiPluginExecState) (_callerArgs : String) : Except UiPluginExecError String :=
+  if s.isApple then .error .appleExcludedD16
+  else if !s.supportsCmd then .error .cmdNotSupported
+  else if s.deniedByConfig then .error .deniedByConfig
+  else if !s.enabled then .error .pluginDisabled
+  else .ok s.pinnedExecutable
+
 structure PasskeyOrigin where
   isHttps : Bool
   isLoopback : Bool
@@ -398,6 +453,39 @@ theorem plugin_ui_enforces_d16_and_d20 (s : UiPluginState) (op : UiPluginOp) (ar
   · intro a; simp [validateUiPluginOp, a]
   · intro a l; simp [validateUiPluginOp, a, l]
   · intro a e; simp [validateUiPluginOp, a, e]
+
+theorem ui_download_enforces_d16_guarded_lifecycle_and_stale_callbacks
+    (st : UiDownloadState) (host : String) (reqId : Nat) :
+    (st.isApple = true → startUiDownload host st = .error .appleExcludedD16) ∧
+    (st.phase = .installed → cancelUiDownload st = st) ∧
+    (st.phase = .available → finishUiDownload reqId host true st = st) ∧
+    (st.phase = .committing →
+      finishUiDownload st.requestId st.targetHost true (cancelUiDownload st) = cancelUiDownload st) ∧
+    (st.phase = .verifying →
+      (advanceUiDownloadToCommitting st.requestId st.targetHost true false st).phase = .failed ∧
+      (advanceUiDownloadToCommitting st.requestId st.targetHost false true st).phase = .failed) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro a; simp [startUiDownload, a]
+  · intro hi; simp [cancelUiDownload, hi]
+  · intro ha; simp [finishUiDownload, ha]
+  · intro hc; simp [cancelUiDownload, finishUiDownload, hc]
+  · intro hv; simp [advanceUiDownloadToCommitting, hv]
+
+theorem ui_plugin_exec_enforces_d16_and_d23 (s : UiPluginExecState) (args : String) :
+    (s.isApple = true → validateUiPluginExec s args = .error .appleExcludedD16) ∧
+    (s.isApple = false → s.supportsCmd = false → validateUiPluginExec s args = .error .cmdNotSupported) ∧
+    (s.isApple = false → s.supportsCmd = true → s.deniedByConfig = true →
+      validateUiPluginExec s args = .error .deniedByConfig) ∧
+    (s.isApple = false → s.supportsCmd = true → s.deniedByConfig = false → s.enabled = false →
+      validateUiPluginExec s args = .error .pluginDisabled) ∧
+    (s.isApple = false → s.supportsCmd = true → s.deniedByConfig = false → s.enabled = true →
+      validateUiPluginExec s args = .ok s.pinnedExecutable) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro a; simp [validateUiPluginExec, a]
+  · intro a c; simp [validateUiPluginExec, a, c]
+  · intro a c d; simp [validateUiPluginExec, a, c, d]
+  · intro a c d e; simp [validateUiPluginExec, a, c, d, e]
+  · intro a c d e; simp [validateUiPluginExec, a, c, d, e]
 
 theorem passkey_launch_requires_safe_origin_and_43_chars (o : PasskeyOrigin) (len : Nat) (charsOk : Bool)
  (h : validatePasskeyLaunch o len charsOk = true) :

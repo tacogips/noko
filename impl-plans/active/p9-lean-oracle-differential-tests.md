@@ -6,7 +6,7 @@
 
 ## Scope and dependencies
 
-Implement the dev/CI oracle and differential harness after GATE-0 and incrementally as models and Rust counterparts become available; complete coverage depends on Phases 0–8 and all 52 modeled leaf modules. Production code, Lean wiring, and GATE-0 owner decisions belong to their respective plans. Do not ship the oracle in release artifacts. Ordinary Rust tests require neither Lean nor Swift nor Go.
+Implement the dev/CI oracle and differential harness after GATE-0 and incrementally as models and Rust counterparts become available; complete coverage depends on Phases 0–7 and their retained runtime contracts. Production code, Lean wiring, and GATE-0 owner decisions belong to their respective plans. Do not ship the oracle in release artifacts. Ordinary Rust tests require neither Lean nor Swift nor Go.
 
 | Task | Deliverable | Depends on | Status |
 |---|---|---|---|
@@ -19,7 +19,7 @@ Implement the dev/CI oracle and differential harness after GATE-0 and incrementa
 
 ## O1: JSONL oracle
 
-Add `[[lean_exe]] name = "noko-oracle"` to `formal/lakefile.toml`. Read one JSON request per line and emit exactly one response on stdout, preserving the request id; diagnostics go to stderr. Unknown module/function, malformed arguments and decoding errors produce structured errors without corrupting subsequent requests. Dispatch every modeled pure decision function across Foundation, Protocol, Agents, Plugins.Google, Plugins.Productivity, Plugins.SocialWebApple, Core, Runtime, Services, Desktop and Audit (52 leaf modules). Use canonical base-10 strings for full-precision signed and unsigned 64-bit values and lexicographically sorted map keys; reject noncanonical or out-of-range encodings.
+Add `[[lean_exe]] name = "noko-oracle"` to `formal/lakefile.toml`. Read one JSON request per line and emit exactly one response on stdout, preserving the request id; diagnostics go to stderr. Unknown module/function, malformed arguments and decoding errors produce structured errors without corrupting subsequent requests. Dispatch the modeled pure functions for the applicable shipped contracts. Desktop and D25-superseded Ask, flat bot CRUD and pairing/forwarding proofs are outside required differential coverage. Use canonical base-10 strings for full-precision signed and unsigned 64-bit values and lexicographically sorted map keys; reject noncanonical or out-of-range encodings.
 
 ```rust
 pub struct OracleRequest { pub id: u64, pub module: String, pub function: String, pub args: serde_json::Value }
@@ -50,7 +50,7 @@ pub fn verify_manifest(path: &std::path::Path) -> Result<(), HarnessError>;
 
 Tier 1: `testdata/formal/<namespace>.jsonl` commits at least 200 boundary and seeded randomized vectors per modeled function; every `cargo nextest run` replays them without Lean. Record generator seed and provenance. Tier 2: with `NOKO_FORMAL_ORACLE=1`, a bounded persistent worker pool runs seeded `proptest` against the live executable, 256 cases locally and 1,000 in CI; report seed, function, and minimal shrunk counterexample. Worker failures, timeouts, malformed responses and id mismatches fail rather than silently falling back.
 
-`storediff` executes deterministic `Op` sequences against real rusqlite SQLite stores `noko-store-sqlite`, `noko-work`, `noko-specialist`, `noko-bot`, `noko-ask`, and `noko-memory`, and Lean `Common.Rel`. Compare error class and sorted canonical table snapshots after each operation, including failed operations; test `migrate_N_to_N1` independently from immutable pre-migration fixtures. `testdata/formal/manifest.sha256.json` hashes all Lean models, oracle codecs and vector generators; `formal:verify` fails on changed, missing or extra tracked inputs until regeneration updates vectors and manifest together. Avoid unstable row ordering and integer precision loss.
+`storediff` executes deterministic `Op` sequences against real rusqlite SQLite stores `noko-store-sqlite`, `noko-work`, `noko-specialist`, retained Bot primitives, and `noko-memory`, and Lean `Common.Rel`. Compare error class and sorted canonical table snapshots after each operation, including failed operations; test `migrate_N_to_N1` independently from immutable pre-migration fixtures. `testdata/formal/manifest.sha256.json` hashes all Lean models, oracle codecs and vector generators; `formal:verify` fails on changed, missing or extra tracked inputs until regeneration updates vectors and manifest together. Avoid unstable row ordering and integer precision loss.
 
 ## O4: optional Aeneas boundary
 
@@ -58,7 +58,7 @@ Tier 1: `testdata/formal/<namespace>.jsonl` commits at least 200 boundary and se
 
 ## O5: p9-conformance-riela-interop
 
-Commit normalized captured transcripts, baseline provenance and immutable reverse fixtures under `testdata/golden/interop/`; never hand-edit capture results. Cover (a) session SQLite status/progress, WAL/SHM, schema and JSON subtype with generations 12/13 reverse fixtures; (b) suspended and killed-mid-step resume both ways; (c) registry recovery at each transaction boundary with tree digest comparison; (d) history snapshot and compressed blob digest verification; (e) `riela-lock.json` single, dependency and archive package installs with byte equality; (f) bidirectional schema, definition, registry, distributed file, session and app-owner lock exclusion, recording mechanism, mode, path and unobservable cases. Capture both directions where applicable and verify deterministic normalization and provenance. Rust replay tests do not invoke Swift or Go; live interop belongs to the live gate.
+Commit normalized captured transcripts, baseline provenance and immutable reverse fixtures under `testdata/golden/interop/`; never hand-edit capture results. Cover (a) session SQLite status/progress, WAL/SHM, schema and JSON subtype with generations 12/13 reverse fixtures; (b) suspended and killed-mid-step resume both ways; (c) registry recovery at each transaction boundary with tree digest comparison; (d) history snapshot and compressed blob digest verification; (e) `riela-lock.json` single, dependency and archive package installs with byte equality; (f) bidirectional schema, definition, registry, distributed file, session lock exclusion for retained surfaces, recording mechanism, mode, path and unobservable cases. Capture both directions where applicable and verify deterministic normalization and provenance. Rust replay tests do not invoke Swift or Go; live interop belongs to the live gate.
 
 ## O6: test matrix and verification
 
@@ -83,7 +83,7 @@ NOKO_FORMAL_AENEAS=1 mise run formal:aeneas
 
 ## Completion criteria
 
-- [ ] O1–O3 cover all modeled functions, audit checks, vector floor and staleness; required differential and migration tests pass.
+- [ ] O1–O3 cover the applicable modeled functions, audit checks, vector floor and staleness; required differential and migration tests pass.
 - [ ] O4 optional boundary and O5 six fixture scenarios satisfy the matrix.
 - [ ] O6 required CI gates pass; optional gate passes when explicitly enabled.
 

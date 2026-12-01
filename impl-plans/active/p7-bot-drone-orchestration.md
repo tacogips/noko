@@ -1,6 +1,6 @@
 # Phase 7 Bot-Drone Orchestration and Knowledge Bot Implementation Plan
 
-**Status**: Planning (Gated by D17/D21 Lean 4 `Services/BotDroneLifecycle.lean` proof & design closure)
+**Status**: Planning (Post-Phase-7 / `IMPL-12` — NOT part of Phase 7 CLI workflow-execution milestone; gated on `IMPL-07` completion & design closure)
 **Design Reference**: [design-bot-drone-orchestration.md](../../design-docs/specs/design-bot-drone-orchestration.md) (§§1–6, 8, 10), [design-node-stall-recovery.md](../../design-docs/specs/design-node-stall-recovery.md), [decisions.md](../../design-docs/specs/decisions.md) (`D17`, `D18`, `D19`, `D21`, `D24`, `D25`)
 **Created**: 2026-12-01
 **Last Updated**: 2026-12-01

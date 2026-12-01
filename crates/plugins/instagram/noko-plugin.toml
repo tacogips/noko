@@ -16,3 +16,13 @@ name = "write"
 executable = "noko-instagram-writer"
 workflow_ids = ["noko/instagram-write", "riela/instagram-gateway-write"]
 host_scopes = []
+
+[[commands]]
+name = "instagram-reader"
+executable = "noko-instagram-reader"
+host_scopes = []
+
+[[commands]]
+name = "instagram-writer"
+executable = "noko-instagram-writer"
+host_scopes = []

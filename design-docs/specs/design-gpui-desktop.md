@@ -286,19 +286,26 @@ Covers `riela` `InstancesView`, `instanceEditorState`, `RielaWork`, `RielaEvents
 - **Routines & Event Sources**: Cron schedule viewer (showing human-readable 6-field schedule, timezone, next/previous fire, `OverlapPolicy` badge `Skip | CancelRunning | Queue | Concurrent`), enable/disable/complete actions, native event source status (`cron`, `file-change`, `telegram`, `discord`, `slack`, `matrix`, supervised `webhooky`), and event receipt/replay viewer.
 - **Daemon Instances**: Run configurations list with live status (`Running`, `Starting`, `Reloading`, `Stopped`, `Failed`, `Stopping`, `Needs Source`), actions (`Start`, `Stop`, `Restart`, `Reload`, `Cancel`, `Enable at Launch`, `Reload Environment`), `.env` & runtime-environment readiness table showing **variable names and `set/unset` status ONLY—never values**.
 
-### 4.7 View 6: `herdr`-Style Plugins Manager (`D20`)
+### 4.7 View 6: `herdr`-Style Plugins Manager, Unified Catalog & Download Screen (`D20`, `D23`)
 
-First-class native management UI for `noko-plugin` (`noko-plugin.toml` manifests):
+First-class native management UI for `noko-plugin` (`noko-plugin.toml` manifests) using one unified package model for both default official plugins (pre-listed from the built-in default catalog) and custom/third-party plugins:
 
-- **Plugin Catalog Table**: Lists all user- and project-scoped plugins (official plugins under `crates/plugins/*` and third-party plugins) with ID, version, `min_noko_version` compatibility badge, source type (`Official` / `Installed` / `Linked`), platform compatibility (`macos` / `linux`), `Enabled` toggle, `[[startup]]` process indicator, and declared action/event counts.
-- **Lifecycle Controls**:
-  - `Install Plugin` modal (local directory picker, archive `.tar.gz`/`.zip`, or git URL; displays parsed `noko-plugin.toml` manifest preview including declared `executable`s and `host_scopes` before confirming; optional `--no-build` checkbox).
+- **Search & Filter Bar**:
+  - Live search input matching plugin ID, description, `[[commands]]` names (e.g. `x-reader`), and `workflow_ids`, backed by the same catalog index as `noko plugin search`.
+  - Filter chips: `All`, `Installed`, `Available` (catalog entries not yet downloaded), `Linked`, and `CLI Commands (cmd)`, plus `Refresh Catalog` and `Plugin Exec Settings` shortcut button.
+- **Unified Plugin Catalog Table**: Lists all default catalog plugins, custom registry plugins, and user/project installed or linked plugins with ID, version, `min_noko_version` compatibility badge, source badge (`Default Catalog` / `Custom Registry` / `Local` / `Linked`), install state (`Available` / `Downloading` / `Verifying SHA-256` / `Installed` / `Linked` / `Failed`), platform compatibility (`macos` / `linux`), `CLI (cmd)` badge listing declared `[[commands]]` names (or `No CLI`), `Enabled` toggle (for installed/linked plugins), `[[startup]]` process indicator, and declared action/command/event counts.
+- **Download & Install Screen (Modal / Drawer)**:
+  - Clicking `Download` on any `Available` plugin (default or custom registry) opens the **Plugin Download & Verify** modal displaying: plugin metadata, platform compatibility, manifest preview (`[[actions]]`, `[[commands]]`, pinned `executable`s, `host_scopes`), expected SHA-256 digest, live progress (`Downloading` -> `Verifying SHA-256` -> `Atomic Install` -> `Installed`), `Cancel` button (aborts transfer and cleans staging temp dir), and fail-closed error/retry banner on checksum mismatch or offline failure.
+  - `Install from Source` tab (local directory picker, archive `.tar.gz`/`.zip`, or git URL; displays parsed `noko-plugin.toml` manifest preview including declared `executable`s and `host_scopes` before confirming; optional `--no-build` checkbox).
   - `Link Local Directory` (for plugin development; zero copy) and `Unlink` (explicitly states source directory is preserved untouched).
-  - `Update` (disabled for `Linked` plugins, matching `PluginSystem.lean`), `Uninstall` (optional `--purge-state` checkbox), and `Enable / Disable` switch.
-- **Action Runner Pane**: Lists every `[[actions]]` entry in the selected plugin's `noko-plugin.toml`, displaying its manifest-pinned tier `executable` (read-only), `workflow_ids`, and `host_scopes`. Provides a typed form for JSON variables/config/sandbox mode/args and executes `noko-plugin` bounded subprocesses with live streaming stdout/stderr and a `Cancel` button (user inputs can never select an alternate executable or escalate `host_scopes`).
+  - `Update` (disabled for `Linked` and `Available` plugins, matching `PluginSystem.lean`), `Uninstall` (optional `--purge-state` checkbox; cataloged plugins return cleanly to `Available`), and `Enable / Disable` switch.
+- **Action & Command Runner Pane**:
+  - Lists every `[[actions]]` entry in the selected plugin's `noko-plugin.toml`, displaying its manifest-pinned tier `executable` (read-only), `workflow_ids`, and `host_scopes`. Provides a typed form for JSON variables/config/sandbox mode/args and executes `noko-plugin` bounded subprocesses with live streaming stdout/stderr and a `Cancel` button (user inputs can never select an alternate executable or escalate `host_scopes`).
+  - Lists every `[[commands]]` entry (`D23`) with its `noko plugin exec <name>` invocation, read-only pinned `executable`, and a live `Denied by config` badge if matched by `[plugin.exec].denied_commands`; allows running the command with arguments (triggering the verified download prompt if `Available` and `auto_install` is enabled, and enforcing `[plugin.exec]` denylist and sandbox policy in the service layer).
 - **Config Directory & Live Logs**:
   - `Open Config Dir` button creates/opens `NOKO_PLUGIN_CONFIG_DIR` (`0700`) in Finder / desktop file manager without displaying secret files inside the UI.
-  - Live structured log viewer (`[[startup]]`, `[[actions]]`, `[[events]]`) with follow toggle, filter by action/severity, and bounded ring buffer (`10_000` lines).
+  - Live structured log viewer (`[[startup]]`, `[[actions]]`, `[[commands]]`, `[[events]]`) with follow toggle, filter by action/command/severity, and bounded ring buffer (`10_000` lines).
+- **LocalHost-Only Host Boundary (`DirectServer` Isolation)**: Plugin lifecycle, catalog download, registry enrollment, `Open Config Dir`, and `[plugin.exec]` settings are **local-host operator operations (`DesktopConnectionMode::LocalHost` only)** and are explicitly disabled/hidden in `DirectServer` mode. Pending downloads and settings saves are bound to `(host, profile, scope, revision, request_id)`; switching host/profile/target invalidates in-flight callbacks and rejects stale saves.
 - **D16 Standalone Apple Boundary Banner**: Notes clearly that standalone macOS Apple utilities (`noko-apple`, `noko-apple-reader`) are CLI-only tools per `D16` and cannot be installed as workflow plugins.
 
 ### 4.8 View 7: Models, Providers, Remotes, Pairing & Settings
@@ -327,6 +334,11 @@ Covers `riela` `ModelsView`, `RemoteSwitcher`, `SettingsView`, `APIKeySettings`,
     - `Mint Pairing Code` panel (available in `LocalHost` mode when local server is active): address validation feedback (HTTPS or private-IP HTTP only), scope selector (`read | operate | admin`), native GPUI QR code canvas + copyable code + 10-minute expiry timer (secret zeroized on dismiss, never written to logs), and active pairing grants table with `Revoke`.
 - **Settings**:
   - Appearance (`Dark | Light | System`), Profile management (`Create | Switch | Remove` strictly validated via `ProfileName::parse_strict` — never silently mutating `"default"` on invalid input), Workflow directories & storage path.
+  - **Plugin Execution & Catalog Settings (`[plugin.exec]`, `D23`)**:
+    - `Denied Commands` editor (`denied_commands`): Add/remove whole command names (e.g. `x-writer`) or subcommand paths (e.g. `x-reader digest`) in user config (`~/.noko/config.toml`), with read-only display of any project `.noko/config.toml` denials (clearly indicating monotonic restriction: project config can only add denials and never relax user denials).
+    - `Sandbox plugin exec` switch (default `On`): Allows user/operator config to disable sandboxing for interactive `noko plugin exec` with a clear warning banner that workflow `[[actions]]`/`[[events]]`/`[[startup]]`/`[[build]]` remain unconditionally sandboxed and project config can never disable sandboxing.
+    - `Auto-install on first exec` switch (default `On`): Controls whether `noko plugin exec` automatically downloads `Available` catalog plugins on demand.
+    - `Plugin Registries`: Lists the built-in `default` catalog (read-only) plus custom plugin registries (`Add` / `Remove` / `Refresh`).
   - Embedded HTTP/GraphQL Server controls (`Enable/Disable`, port `1..=65535`, `Restart Required` badge, `Open in Browser`).
   - Distributed Worker Controller settings (`controller.json` editor, Start/Stop, connected workers table with capacity/leases).
   - Local API Keys (`Create` with scope `read | operate | admin` displaying token once; `Revoke`).
@@ -405,10 +417,12 @@ Wired via `formal/NokoSpec/Desktop.lean` and `formal/NokoSpec.lean`. Compiles cl
    - `decideManualNudge : WatchdogPanelInput -> Except ManualWatchdogReject Nat` (returns incremented `consecutiveNudges + 1` iff `stepRunning ∧ attemptMatchesLive ∧ ¬parentCancelled ∧ ¬deadlineExpired ∧ policyEnabled ∧ strategy = .nudge ∧ supportsFollowUp ∧ consecutiveNudges < maxNudges`, matching `Core.NodeStallWatchdog.nudgeEligible`; unconditionally rejects `maxNudges = 0`, `consecutiveNudges ≥ maxNudges`, `strategy = .rerun`, and `supportsFollowUp = false` with zero budget mutation).
    - `decideManualHandoverRestart : WatchdogPanelInput -> Except ManualWatchdogReject Nat` (returns incremented `handoverRestarts + 1` iff `stepRunning ∧ attemptMatchesLive ∧ ¬parentCancelled ∧ ¬deadlineExpired ∧ policyEnabled ∧ handoverRestarts < maxHandoverRestarts`; unconditionally rejects when `handoverRestarts ≥ maxHandoverRestarts`, with zero override).
    - `projectWatchdogBadge : WatchdogPanelInput -> WatchdogBadge`
-7. **Plugins Manager UI Security Guard (`D16`, `D20`)**:
+7. **Plugins Manager, Download & Exec UI Security Guard (`D16`, `D20`, `D23`)**:
    - `UiPluginOp := install | link | unlink | update | uninstall | enable | disable | runAction`
    - `UiPluginState { isApple : Bool, isLinked : Bool, enabled : Bool, pinnedExecutable : String }`
    - `validateUiPluginOp : UiPluginState -> UiPluginOp -> String -> Except UiPluginError UiPluginOutcome` (rejects Apple `D16`, rejects `update` on `Linked`, ensures `unlink` sets `deleteSourceDir = false`, ensures `runAction` always returns `pinnedExecutable` independent of user arguments).
+   - `UiDownloadState` guarded `Available -> Downloading -> Verifying -> Committing -> Installed` state machine keyed by `(requestId, targetHost)` (`startUiDownload`, `advanceToVerifying`, `advanceToCommitting`, `finishUiDownload`, `cancelUiDownload`) ensuring Apple `D16` rejection, trust+digest+commit-receipt verification, inability to cancel an already `Installed` plugin, and stale-callback rejection after cancel/retry/target switch.
+   - `validateUiPluginExec` ensuring Apple `D16` rejection, `supportsCmd` opt-in, `[plugin.exec]` config denial agreement, `enabled` requirement, and immutable `pinnedExecutable` binding regardless of caller arguments.
 8. **Direct Server Passkey Launch & Device-Exchange Lifecycle Guard**:
    - `PasskeyOrigin { isHttps, isLoopback, hasUserinfo : Bool }`, `validatePasskeyLaunch : PasskeyOrigin -> Nat -> Bool -> Bool` (requires `(isHttps ∨ isLoopback) ∧ ¬hasUserinfo`, exact 43-char length, and valid base64url alphabet).
    - `PendingDeviceLogin { generation : Nat, origin : String, hasDeviceSecret : Bool }`, `PasskeySessionState { targetOrigin : String, generation : Nat, pending : Option PendingDeviceLogin, hasBearerToken : Bool }`
