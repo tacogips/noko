@@ -28,3 +28,8 @@ name = "strategy"
 executable = "noko-web"
 workflow_ids = ["noko/web-strategy"]
 host_scopes = []
+
+[[commands]]
+name = "web"
+executable = "noko-web"
+host_scopes = []

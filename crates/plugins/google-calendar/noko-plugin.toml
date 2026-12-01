@@ -16,3 +16,13 @@ name = "write"
 executable = "noko-google-calendar-writer"
 workflow_ids = ["noko/google-calendar-write"]
 host_scopes = []
+
+[[commands]]
+name = "google-calendar-reader"
+executable = "noko-google-calendar-reader"
+host_scopes = []
+
+[[commands]]
+name = "google-calendar-writer"
+executable = "noko-google-calendar-writer"
+host_scopes = []

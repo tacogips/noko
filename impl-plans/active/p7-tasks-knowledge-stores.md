@@ -1,6 +1,6 @@
 # Phase 7 Native Tasks (`monja`) and Knowledge (`kaiba`) Stores Implementation Plan
 
-**Status**: Planning (Gated by D17/D21 Lean 4 `Services/TaskKnowledgeModel.lean` proof & design closure)
+**Status**: Planning (Phase 7 `IMPL-07` extension waves, after core CLI waves and before `IMPL-09`; gated on design closure)
 **Design Reference**: [design-bot-drone-orchestration.md](../../design-docs/specs/design-bot-drone-orchestration.md) (§§1.1, 1.3, 4.4, 6.1, 10), [decisions.md](../../design-docs/specs/decisions.md) (`D17`, `D19`, `D21`, `D25`)
 **Created**: 2026-12-01
 **Last Updated**: 2026-12-01
@@ -29,7 +29,7 @@ Implement two local-first SQLite domain crates natively in `noko` without legacy
 | TK1 | `noko-tasks` core types, Topic/WorkItem schema, cycle-free tree & multi-location | `noko-sqlitex`, `noko-clock` | Yes | NOT_STARTED |
 | TK2 | `noko-tasks` Kanban/List projection, threaded comments & Drone/Knowledge links | TK1 | No | NOT_STARTED |
 | TK3 | `noko-knowledge` Libraries/Notebooks/Notes schema, ontology tags, provenance & links | `noko-sqlitex`, `noko-fsafe`, `noko-redact` | Yes | NOT_STARTED |
-| TK4 | Embedded pure-Rust search engine (`tantivy` w/ CJK tokenization + SQLite FTS5 + PageRank fusion) indexing both `noko-tasks` and `noko-knowledge` | TK1, TK3 | No | NOT_STARTED |
+| TK4 | Embedded pure-Rust search engine (`tantivy` + `lindera` on-disk `MmapDirectory` + PageRank fusion) indexing both `noko-tasks` and `noko-knowledge` | TK1, TK3 | No | NOT_STARTED |
 | TK5 | `noko-knowledge` `chat-log` archival, deduplicated category distillation & CLI/tool surface (`noko search`, `noko knowledge`, `noko task`) for Bots and Drones | TK2, TK4 | No | NOT_STARTED |
 | TK6 | Cross-store integration tests, index rebuild determinism & Lean 4 differential vectors (`TaskKnowledgeModel`) | TK5 | No | NOT_STARTED |
 
@@ -132,7 +132,7 @@ pub trait KnowledgeStore: Send + Sync {
 - **Atomic Graph Mutation (`BEGIN IMMEDIATE`)**: `move_item` and `add_location` validate ancestor acyclicity over **both** primary and secondary edges and enforce the `<= 20` parent cap inside a single `BEGIN IMMEDIATE` transaction so concurrent writers cannot commit cycles or exceed 20 parents.
 - **Topic Boundary Authorization**: Retrieval (`retrieve`), graph expansion (PageRank hops), and cross-Topic work-item lookups enforce caller `AllowedTopics` authorization at query time so unauthorized Topics never influence results or rankings.
 - **Immutable `chat-log` & Revision-Guarded Distillation**: `archive_chat_log` writes append-only immutable transcript snapshots (`read_only = true`, enforced across all SQLite write paths). `distill_into_category` requires optimistic `expected_revision` and strictly enforces `Provenance` at the store layer, refusing to overwrite `Provenance::Human` or `read_only` notes without explicit human override.
-- Hybrid retrieval sits behind a pluggable `SearchBackend` trait whose default is an **embedded, file-persisted `tantivy` + `lindera` index** (`MmapDirectory` under an owner-only `0700` `noko-fsafe` directory with `lindera` Japanese tokenization, faceted `topic`/`class`/`library` filters, and a persisted SQLite sync watermark so restarts open immediately without full re-indexing and only replay uncommitted deltas; full rebuild runs only on missing/corrupt index or schema version bump), with optional external **Quickwit** / **Meilisearch** HTTP backends and SQLite FTS5 fallback, fused with personalized PageRank graph expansion (`hop_depth <= 2`, bounded result size `1..=50`), indexing **both** `noko-knowledge` notes and `noko-tasks` work items/comments.
+- Hybrid retrieval uses an **embedded, file-persisted `tantivy` + `lindera` index** (`MmapDirectory` under an owner-only `0700` `noko-fsafe` directory with `lindera` Japanese tokenization, faceted `topic`/`class`/`library` filters, and a persisted SQLite sync watermark so restarts open immediately without full re-indexing and only replay uncommitted deltas; full rebuild runs only on missing/corrupt index or schema version bump), fused with personalized PageRank graph expansion (`hop_depth <= 2`, bounded result size `1..=50`), indexing **both** `noko-knowledge` notes and `noko-tasks` work items/comments.
 - **Agentic Search + Optional Jev Relevance Filter**: Supports multi-step agentic retrieval loops (KnowledgeBot / Research Drones iteratively querying, expanding links, and refining) with an optional `RelevanceFilter` stage backed by **TypeSafe AI Jev** (`Noul` / `Score` calibrated relevance filtering & reranking over `noko-httpx`, strictly secret-redacted input snippets, bounded candidates `<= 50`, credentials via `kinko`/`EnvMap`, clean offline degradation to Stage 1 local ranking when disabled).
 - Exposed uniformly via `noko search` (including `--jev-filter` / `--jev-threshold`) / `noko knowledge` / `noko task` CLI commands and structured tool bindings so `MainBot`, `KnowledgeBot`, and each sandboxed **Drone** can query (and, when authorized, mutate) tasks and knowledge.
 
@@ -141,7 +141,7 @@ pub trait KnowledgeStore: Send + Sync {
 ## Completion Criteria
 
 - [ ] `noko-tasks` and `noko-knowledge` crates compile under `unsafe_code = "forbid"` with zero `std::env` usage.
-- [ ] Tree acyclicity, 20-location cap, `chat-log` immutability, provenance preservation, and FTS5 + PageRank retrieval unit/integration tests pass.
+- [ ] Tree acyclicity, 20-location cap, `chat-log` immutability, provenance preservation, and `tantivy` + `lindera` + PageRank retrieval unit/integration tests pass.
 - [ ] `CARGO_TERM_QUIET=true cargo clippy --workspace --all-targets -- -D warnings` and `cargo nextest run` pass.
 
 ## Related Plans

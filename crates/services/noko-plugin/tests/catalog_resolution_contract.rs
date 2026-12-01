@@ -649,3 +649,50 @@ workflow_ids = ["riela/gmail-gateway-reader"]
         Err(PluginResolutionError::AmbiguousBinding)
     ));
 }
+
+#[test]
+fn command_resolution_is_unambiguous_and_pinned() {
+    let fixture = Fixture::new();
+    let command = "[[commands]]\nname='example-cli'\nexecutable='bin/inspect'\nargs=['fixed']\n";
+    let manifest_one = format!("{}{}", manifest("command-one", "one"), command);
+    let manifest_two = format!("{}{}", manifest("command-two", "two"), command);
+    let root = fixture.link(&fixture.user, "command-one", &manifest_one);
+    fixture.link(&fixture.project, "command-two", &manifest_two);
+    let stores = fixture.stores();
+    let resolver = PluginResolver::new(&stores, &fixture.admission);
+    for name in ["apple-reader", "kaiba", "monja-cli", "noko", "all", "local"] {
+        assert!(matches!(
+            resolver.resolve_command(name),
+            Err(PluginResolutionError::ExcludedIdentifier)
+        ));
+    }
+    assert!(matches!(
+        resolver.resolve_command("Bad"),
+        Err(PluginResolutionError::InvalidIdentifier)
+    ));
+    assert!(matches!(
+        resolver.resolve_command("example-cli"),
+        Err(PluginResolutionError::AmbiguousBinding)
+    ));
+    fixture.disable(&fixture.project, "command-two");
+    let result = resolver.resolve_command("example-cli").unwrap();
+    assert_eq!(result.plugin_id(), &id("command-one"));
+    assert_eq!(result.pinned_executable(), root.join("bin/inspect"));
+    assert_eq!(result.command().args, ["fixed"]);
+    result.require_current().unwrap();
+    assert!(matches!(
+        resolver.resolve_command("unknown"),
+        Err(PluginResolutionError::NotFound)
+    ));
+    let no_commands = PluginManifest::parse(&manifest("empty", "empty")).unwrap();
+    assert_eq!(
+        noko_plugin::resolution::require_command_support(&no_commands),
+        Err(PluginResolutionError::CommandNotSupported)
+    );
+    assert_eq!(
+        noko_plugin::resolution::require_command_support(
+            &PluginManifest::parse(&manifest_one).unwrap()
+        ),
+        Ok(())
+    );
+}

@@ -14,3 +14,8 @@ name = "check"
 executable = "noko-s3"
 workflow_ids = ["noko/s3-check"]
 host_scopes = []
+
+[[commands]]
+name = "s3"
+executable = "noko-s3"
+host_scopes = []

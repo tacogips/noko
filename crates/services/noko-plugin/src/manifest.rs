@@ -33,6 +33,8 @@ struct ManifestFields {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     actions: Vec<Action>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    commands: Vec<Command>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     events: Vec<EventHook>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     startup: Vec<StartupHook>,
@@ -92,6 +94,29 @@ pub struct Action {
     pub sandbox: SandboxMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
+}
+
+/// A CLI command with a fixed executable and argument prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Command {
+    pub name: String,
+    pub executable: Executable,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_scopes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+}
+
+impl Command {
+    /// The deadline in seconds, defaulting to the D23 model's 120 seconds.
+    pub fn effective_timeout_seconds(&self) -> u64 {
+        self.timeout_seconds.unwrap_or(120)
+    }
 }
 
 /// A handler for one or more declared host events.
@@ -225,6 +250,16 @@ impl PluginManifest {
     /// Named workflow actions.
     pub fn actions(&self) -> &[Action] {
         &self.0.actions
+    }
+
+    /// Commands declared for plugin execution.
+    pub fn commands(&self) -> &[Command] {
+        &self.0.commands
+    }
+
+    /// Whether this manifest opts into command execution.
+    pub fn supports_commands(&self) -> bool {
+        !self.0.commands.is_empty()
     }
 
     /// Subscribed event handlers.

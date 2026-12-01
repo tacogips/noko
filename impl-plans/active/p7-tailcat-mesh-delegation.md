@@ -1,6 +1,6 @@
 # Phase 7 Tailcat Node-Bot Mesh and Unidirectional Delegation Implementation Plan
 
-**Status**: Planning (Gated by D17/D21 Lean 4 `Protocol/MeshDelegation.lean` proof & design closure)
+**Status**: Planning (Phase 7 `IMPL-07` extension waves, after core CLI waves and before `IMPL-09`; gated on design closure)
 **Design Reference**: [design-distributed-tailcat-p2p.md](../../design-docs/specs/design-distributed-tailcat-p2p.md), [design-bot-drone-orchestration.md](../../design-docs/specs/design-bot-drone-orchestration.md) (§7–§8, §10), [decisions.md](../../design-docs/specs/decisions.md) (`D17`, `D19`, `D21`, `D22`, `D24`, `D25`)
 **Created**: 2026-12-01
 **Last Updated**: 2026-12-01

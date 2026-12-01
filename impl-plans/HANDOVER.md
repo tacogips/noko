@@ -46,6 +46,7 @@ Phase 5 evidence is under `target/phase5-completion`.
 
 1. **`IMPL-07`** (`impl/p7-cli-noko-root`, depends on `IMPL-06`):
    - Reconcile the latest `main` design and Lean modules after the current Phase 6 work and before Phase 7 dispatch. Follow the [current schedule](SCHEDULE.md), including native task and knowledge stores, three-Bot orchestration, and one-hop Tailcat delegation.
+   - Plans: core CLI waves use `p7-cli-noko-root.md` and the retained Bot, catalog and scope-policy tasks in `p7-bots-pairing.md`; the extension waves (formerly IMPL-12) use `p7-tasks-knowledge-stores.md`, `p7-bot-drone-orchestration.md` and `p7-tailcat-mesh-delegation.md`. D25 supersedes `p7-ask-routing.md`, legacy pairing and remote forwarding.
    - **Must include D22**: `noko sandbox container {list,register,remove,default,show}` CLI subcommands.
 2. **End-to-End CLI Smoke Tests & Adversarial Review Loop** (after `IMPL-07` merges):
    - Build and smoke-test real `noko` CLI and official `noko-*` plugin binaries.

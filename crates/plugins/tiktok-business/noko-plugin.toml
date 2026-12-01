@@ -16,3 +16,13 @@ name = "write"
 executable = "noko-tiktok-business-writer"
 workflow_ids = ["noko/tiktok-business-write", "riela/tiktok-business-gateway-write"]
 host_scopes = []
+
+[[commands]]
+name = "tiktok-business-reader"
+executable = "noko-tiktok-business-reader"
+host_scopes = []
+
+[[commands]]
+name = "tiktok-business-writer"
+executable = "noko-tiktok-business-writer"
+host_scopes = []

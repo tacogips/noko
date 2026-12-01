@@ -16,3 +16,13 @@ name = "write"
 executable = "noko-thread-writer"
 workflow_ids = ["noko/thread-write", "riela/thread-gateway-write"]
 host_scopes = []
+
+[[commands]]
+name = "thread-reader"
+executable = "noko-thread-reader"
+host_scopes = []
+
+[[commands]]
+name = "thread-writer"
+executable = "noko-thread-writer"
+host_scopes = []

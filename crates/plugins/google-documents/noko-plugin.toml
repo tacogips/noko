@@ -40,3 +40,33 @@ name = "drive-write"
 executable = "noko-google-drive-writer"
 workflow_ids = ["noko/google-drive-write", "riela/google-drive-gateway-write"]
 host_scopes = []
+
+[[commands]]
+name = "google-docs-reader"
+executable = "noko-google-docs-reader"
+host_scopes = []
+
+[[commands]]
+name = "google-docs-writer"
+executable = "noko-google-docs-writer"
+host_scopes = []
+
+[[commands]]
+name = "google-sheet-reader"
+executable = "noko-google-sheet-reader"
+host_scopes = []
+
+[[commands]]
+name = "google-sheet-writer"
+executable = "noko-google-sheet-writer"
+host_scopes = []
+
+[[commands]]
+name = "google-drive-reader"
+executable = "noko-google-drive-reader"
+host_scopes = []
+
+[[commands]]
+name = "google-drive-writer"
+executable = "noko-google-drive-writer"
+host_scopes = []

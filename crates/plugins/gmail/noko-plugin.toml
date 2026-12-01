@@ -46,3 +46,28 @@ name = "digest"
 executable = "noko-gmail-reader"
 workflow_ids = ["noko/gmail-digest", "riela/gmail-digest"]
 host_scopes = ["kv:read", "kv:write"]
+
+[[commands]]
+name = "gmail-reader"
+executable = "noko-gmail-reader"
+host_scopes = []
+
+[[commands]]
+name = "gmail-draft"
+executable = "noko-gmail-draft"
+host_scopes = []
+
+[[commands]]
+name = "gmail-sender"
+executable = "noko-gmail-sender"
+host_scopes = []
+
+[[commands]]
+name = "gmail-threads"
+executable = "noko-gmail-threads"
+host_scopes = []
+
+[[commands]]
+name = "gmail-message-box"
+executable = "noko-gmail-message-box"
+host_scopes = []

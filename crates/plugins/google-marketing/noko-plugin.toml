@@ -28,3 +28,23 @@ name = "admin"
 executable = "noko-google-marketing-admin"
 workflow_ids = ["noko/google-marketing-admin"]
 host_scopes = []
+
+[[commands]]
+name = "google-marketing-reader"
+executable = "noko-google-marketing-reader"
+host_scopes = []
+
+[[commands]]
+name = "google-marketing-writer"
+executable = "noko-google-marketing-writer"
+host_scopes = []
+
+[[commands]]
+name = "google-marketing-deleter"
+executable = "noko-google-marketing-deleter"
+host_scopes = []
+
+[[commands]]
+name = "google-marketing-admin"
+executable = "noko-google-marketing-admin"
+host_scopes = []

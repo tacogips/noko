@@ -9,8 +9,8 @@ use thiserror::Error;
 
 use crate::{
     catalog::{self, BUILTIN_WORKFLOW_IDS},
-    lifecycle::{AdmittedPlugin, PluginAdmission, PluginLifecycle},
-    manifest::{Action, PluginId, SandboxMode},
+    lifecycle::{AdmittedPlugin, PinnedExecutable, PluginAdmission, PluginLifecycle},
+    manifest::{Action, Command, PluginId, SandboxMode},
     registry::{PluginRecord, PluginStoragePaths, PluginStore, RegistrySnapshot},
 };
 
@@ -34,6 +34,8 @@ pub enum PluginResolutionError {
     RegistrationUnavailable,
     #[error("workflow plugin does not match its official action and executable tier")]
     OfficialBindingMismatch,
+    #[error("plugin does not declare any commands")]
+    CommandNotSupported,
 }
 
 /// A canonical built-in or an admitted external action.
@@ -138,6 +140,49 @@ impl ResolvedAction {
     }
 }
 
+/// Check whether an explicitly selected plugin supports command execution.
+pub fn require_command_support(
+    manifest: &crate::manifest::PluginManifest,
+) -> Result<(), PluginResolutionError> {
+    if manifest.supports_commands() {
+        Ok(())
+    } else {
+        Err(PluginResolutionError::CommandNotSupported)
+    }
+}
+
+/// A command selected from an enabled registration with its executable pinned.
+pub struct ResolvedCommand {
+    admitted: AdmittedPlugin,
+    command_index: usize,
+    executable: PinnedExecutable,
+}
+
+impl ResolvedCommand {
+    /// The selected manifest entry, including its fixed arguments and scopes.
+    pub fn command(&self) -> &Command {
+        &self.admitted.manifest().commands()[self.command_index]
+    }
+
+    /// The registered plugin identifier.
+    pub fn plugin_id(&self) -> &PluginId {
+        self.admitted.manifest().id()
+    }
+
+    /// The executable pinned under the plugin or approved binary root.
+    pub fn pinned_executable(&self) -> &Path {
+        self.executable.path()
+    }
+
+    /// Revalidate the manifest and pinned executable before use.
+    pub fn require_current(&self) -> Result<(), PluginResolutionError> {
+        self.admitted
+            .require_current()
+            .and_then(|()| self.executable.require_current())
+            .map_err(|_| PluginResolutionError::RegistrationUnavailable)
+    }
+}
+
 /// Resolves canonical names over explicitly configured user and project scopes.
 pub struct PluginResolver<'a> {
     stores: &'a [&'a PluginStore],
@@ -170,6 +215,93 @@ impl<'a> PluginResolver<'a> {
         input: &str,
     ) -> Result<ResolvedWorkflowAction, PluginResolutionError> {
         self.resolve_inner(input, true)
+    }
+
+    /// Resolve a command across enabled registered plugins without PATH lookup.
+    pub fn resolve_command(&self, name: &str) -> Result<ResolvedCommand, PluginResolutionError> {
+        if ["apple", "kaiba", "monja"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            || ["noko", "all", "local"].contains(&name)
+        {
+            return Err(PluginResolutionError::ExcludedIdentifier);
+        }
+        if name.len() > 63
+            || !name
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            return Err(PluginResolutionError::InvalidIdentifier);
+        }
+        let mut seen = BTreeSet::new();
+        let snapshots = self
+            .stores
+            .iter()
+            .copied()
+            .filter(|store| seen.insert(store.path()))
+            .map(|store| read_registry(store).map(|snapshot| (store, snapshot)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut selected = None;
+        let mut disabled = false;
+        let mut unavailable = false;
+        for (store, snapshot) in &snapshots {
+            for record in snapshot.records() {
+                let manifest = match self.admission.registered_manifest(record) {
+                    Ok(manifest) => manifest,
+                    Err(_) => {
+                        unavailable |= record.enabled();
+                        continue;
+                    }
+                };
+                for (index, command) in manifest.commands().iter().enumerate() {
+                    if command.name != name {
+                        continue;
+                    }
+                    if !record.enabled() {
+                        disabled = true;
+                        continue;
+                    }
+                    if selected.is_some() {
+                        return Err(PluginResolutionError::AmbiguousBinding);
+                    }
+                    selected = Some((*store, record, index, command.clone()));
+                }
+            }
+        }
+        if unavailable {
+            return Err(PluginResolutionError::RegistrationUnavailable);
+        }
+        let (store, record, index, command) = selected.ok_or(if disabled {
+            PluginResolutionError::Disabled
+        } else {
+            PluginResolutionError::NotFound
+        })?;
+        let admitted = PluginLifecycle::new(store, self.admission)
+            .admit_record(record)
+            .map_err(|_| PluginResolutionError::RegistrationUnavailable)?;
+        if admitted.manifest().commands().get(index) != Some(&command) {
+            return Err(PluginResolutionError::RegistrationUnavailable);
+        }
+        let executable = self
+            .admission
+            .pin_command(&admitted, &command)
+            .map_err(|_| PluginResolutionError::RegistrationUnavailable)?;
+        for (store, snapshot) in &snapshots {
+            if read_registry(store)? != *snapshot {
+                return Err(PluginResolutionError::RegistryUnavailable);
+            }
+        }
+        let result = ResolvedCommand {
+            admitted,
+            command_index: index,
+            executable,
+        };
+        result.require_current()?;
+        Ok(result)
     }
 
     fn resolve_inner(

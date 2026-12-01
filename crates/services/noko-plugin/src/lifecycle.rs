@@ -239,6 +239,19 @@ impl PluginAdmission {
         })
     }
 
+    pub(crate) fn pin_command(
+        &self,
+        admitted: &AdmittedPlugin,
+        command: &crate::manifest::Command,
+    ) -> Result<PinnedExecutable, LifecycleError> {
+        let mut pins = self.pin_entries(
+            &admitted.root,
+            std::iter::once((&command.name, &command.executable)),
+        )?;
+        pins.remove(&command.name)
+            .ok_or(LifecycleError::RegistrationChanged)
+    }
+
     fn pin_entries<'a>(
         &self,
         root: &Arc<PinnedDirectory>,

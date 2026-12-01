@@ -16,3 +16,13 @@ name = "write"
 executable = "noko-resend-writer"
 workflow_ids = ["noko/resend-write", "riela/resend-gateway-write"]
 host_scopes = []
+
+[[commands]]
+name = "resend-reader"
+executable = "noko-resend-reader"
+host_scopes = []
+
+[[commands]]
+name = "resend-writer"
+executable = "noko-resend-writer"
+host_scopes = []

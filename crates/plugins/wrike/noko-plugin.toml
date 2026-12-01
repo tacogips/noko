@@ -22,3 +22,18 @@ name = "admin"
 executable = "noko-wrike-admin"
 workflow_ids = ["noko/wrike-admin", "riela/wrike-gateway-admin"]
 host_scopes = []
+
+[[commands]]
+name = "wrike-reader"
+executable = "noko-wrike-reader"
+host_scopes = []
+
+[[commands]]
+name = "wrike-writer"
+executable = "noko-wrike-writer"
+host_scopes = []
+
+[[commands]]
+name = "wrike-admin"
+executable = "noko-wrike-admin"
+host_scopes = []

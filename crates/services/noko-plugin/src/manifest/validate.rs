@@ -116,6 +116,10 @@ pub(super) fn validate(manifest: &ManifestFields) -> Result<(), ManifestError> {
         "actions.name",
     )?;
     unique_names(
+        manifest.commands.iter().map(|hook| hook.name.as_str()),
+        "commands.name",
+    )?;
+    unique_names(
         manifest.events.iter().map(|hook| hook.name.as_str()),
         "events.name",
     )?;
@@ -141,6 +145,19 @@ pub(super) fn validate(manifest: &ManifestFields) -> Result<(), ManifestError> {
                 return Err(duplicate("actions.workflow_ids"));
             }
         }
+    }
+    for command in &manifest.commands {
+        if ["apple", "kaiba", "monja"]
+            .iter()
+            .any(|prefix| command.name.starts_with(prefix))
+            || ["noko", "all", "local"].contains(&command.name.as_str())
+        {
+            return Err(invalid("commands.name"));
+        }
+        valid_runtime_executable(&command.executable)?;
+        valid_args(&command.args, "commands.args")?;
+        valid_scopes(&command.host_scopes, "commands.host_scopes")?;
+        valid_timeout(command.timeout_seconds, 3600, "commands.timeout_seconds")?;
     }
     for event in &manifest.events {
         valid_runtime_executable(&event.executable)?;

@@ -354,3 +354,85 @@ fn shipped_official_plugin_manifests_are_admitted_without_plugin_crate_dependenc
         "youtube",
     );
 }
+
+#[test]
+fn commands_validate_and_round_trip() {
+    let manifest = parse_fields("[[commands]]\nname = 'reader-1'\nexecutable = 'bin/reader'\nargs = ['fixed']\ndescription = 'Reader'\nhost_scopes = ['kv:read']\ntimeout_seconds = 3600\n").unwrap();
+    assert!(manifest.supports_commands());
+    let command = &manifest.commands()[0];
+    assert_eq!(command.name, "reader-1");
+    assert_eq!(command.executable.as_str(), "bin/reader");
+    assert_eq!(command.args, ["fixed"]);
+    assert_eq!(command.description.as_deref(), Some("Reader"));
+    assert_eq!(command.host_scopes, ["kv:read"]);
+    assert_eq!(command.timeout_seconds, Some(3600));
+    assert_eq!(
+        PluginManifest::parse(&toml::to_string(&manifest).unwrap()).unwrap(),
+        manifest
+    );
+    assert!(!parse_fields("").unwrap().supports_commands());
+    assert!(
+        parse_fields("[[commands]]\nname='a'\nexecutable='noko-a'\ntimeout_seconds=1\n").is_ok()
+    );
+}
+
+#[test]
+fn commands_reject_invalid_names_paths_timeouts_and_duplicates() {
+    for name in [
+        "",
+        "-start",
+        "Upper",
+        "with_underscore",
+        "apple",
+        "applepie",
+        "kaiba-x",
+        "monja",
+        "noko",
+        "all",
+        "local",
+        &"a".repeat(64),
+    ] {
+        assert!(
+            parse_fields(&format!(
+                "[[commands]]\nname='{name}'\nexecutable='bin/run'\n"
+            ))
+            .is_err(),
+            "accepted {name:?}"
+        );
+    }
+    for name in ["a", "x2-valid", "noko-reader", &"a".repeat(63)] {
+        assert!(
+            parse_fields(&format!(
+                "[[commands]]\nname='{name}'\nexecutable='bin/run'\n"
+            ))
+            .is_ok(),
+            "rejected {name:?}"
+        );
+    }
+    for executable in [
+        "",
+        "/bin/run",
+        "../run",
+        "bin/../run",
+        "bin/foo..bar",
+        "bin//run",
+        "bin/./run",
+        "bin/run\nnext",
+        "bin/run\0",
+    ] {
+        let encoded = toml::Value::String(executable.to_owned()).to_string();
+        assert!(
+            parse_fields(&format!("[[commands]]\nname='run'\nexecutable={encoded}\n")).is_err(),
+            "accepted {executable:?}"
+        );
+    }
+    for timeout in [0, 3601] {
+        assert!(
+            parse_fields(&format!(
+                "[[commands]]\nname='run'\nexecutable='bin/run'\ntimeout_seconds={timeout}\n"
+            ))
+            .is_err()
+        );
+    }
+    assert_eq!(parse_fields("[[commands]]\nname='run'\nexecutable='bin/run'\n[[commands]]\nname='run'\nexecutable='bin/other'\n").unwrap_err(), ManifestError::Duplicate { field: "commands.name" });
+}

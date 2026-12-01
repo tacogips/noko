@@ -54,6 +54,7 @@ tarpaulin-report.html
 /.mise/
 mise.local.toml
 
-# Lean 4 Lake build cache
+# Lean 4 Lake build cache & Charon LLBC intermediates
 formal/.lake/
+*.llbc
 .mise/cache/
