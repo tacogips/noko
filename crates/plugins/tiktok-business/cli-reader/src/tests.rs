@@ -230,3 +230,52 @@ async fn reader_filters_and_validates_provider_pages() {
         Err(TikTokError::InvalidResponse(_))
     ));
 }
+
+#[tokio::test]
+async fn reader_sends_requested_page_and_rejects_inconsistent_totals() {
+    use wiremock::matchers::{header, path, query_param};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("profiles.json");
+    write_config(&config, "reader", &["campaigns.list"]);
+    let env = environment(&config, true);
+    let clock = clock();
+    let server = MockServer::start().await;
+    let executor = TikTokExecutor::loopback_for_testing(&server.uri()).unwrap();
+    let request = args(&[
+        "campaigns.list",
+        "--profile",
+        "test",
+        "--advertiser-id",
+        "123",
+        "--page",
+        "2",
+        "--page-size",
+        "2",
+    ]);
+    for (pages, valid) in [(2, true), (3, false)] {
+        server.reset().await;
+        let campaign = json!({"campaign_id":"synthetic-campaign"});
+        let response = json!({"code":0,"request_id":"synthetic-request","data":{
+            "list":[campaign],
+            "page_info":{"page":2,"page_size":2,"total_number":3,"total_page":pages}
+        }});
+        Mock::given(method("GET"))
+            .and(path("/campaign/get/"))
+            .and(query_param("advertiser_id", "123"))
+            .and(query_param("page", "2"))
+            .and(query_param("page_size", "2"))
+            .and(header("Access-Token", "token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&response))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = run_with_deps(&request, &env, &clock, &executor).await;
+        if valid {
+            assert_eq!(result.unwrap()["data"], response["data"]);
+        } else {
+            assert!(matches!(result, Err(TikTokError::InvalidResponse(_))));
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}

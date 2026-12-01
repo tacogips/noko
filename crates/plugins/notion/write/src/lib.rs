@@ -12,3 +12,5 @@ pub mod page_path;
 pub mod publish;
 pub mod publish_uploads;
 pub mod uploads;
+#[cfg(test)]
+mod wire_tests;

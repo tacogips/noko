@@ -8,6 +8,32 @@ use noko_session::{
 use rusqlite::{OptionalExtension, params};
 
 pub(crate) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS workflow_local_fanout_waves (
+  parent_session_id TEXT NOT NULL, execution_id TEXT NOT NULL, group_id TEXT NOT NULL,
+  snapshot_json TEXT NOT NULL, wave_json TEXT NOT NULL,
+  PRIMARY KEY(parent_session_id, execution_id, group_id)
+);
+CREATE TRIGGER IF NOT EXISTS workflow_local_fanout_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_local_fanout_waves WHERE parent_session_id=OLD.session_id; END;
+CREATE TABLE IF NOT EXISTS workflow_local_fanout_children (
+  invocation_key TEXT PRIMARY KEY, parent_session_id TEXT NOT NULL, initial_json TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS workflow_local_fanout_children_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_local_fanout_children WHERE parent_session_id=OLD.session_id; END;
+CREATE TABLE IF NOT EXISTS workflow_local_fanout_child_claims (
+  child_session_id TEXT PRIMARY KEY, parent_session_id TEXT NOT NULL,
+  parent_owner TEXT NOT NULL, parent_generation TEXT NOT NULL, parent_execution TEXT NOT NULL,
+  child_generation TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS workflow_local_fanout_child_claims_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_local_fanout_child_claims WHERE child_session_id=OLD.session_id OR parent_session_id=OLD.session_id; END;
+CREATE TABLE IF NOT EXISTS workflow_local_fanout_branches (
+  invocation_key TEXT PRIMARY KEY, parent_session_id TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS workflow_local_fanout_branch_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_local_fanout_branches WHERE parent_session_id=OLD.session_id; END;
+CREATE TABLE IF NOT EXISTS workflow_fanout_joins (
+  workflow_id TEXT NOT NULL, parent_session_id TEXT NOT NULL, source_execution_id TEXT NOT NULL,
+  group_id TEXT NOT NULL, wave_json TEXT NOT NULL, join_json TEXT,
+  PRIMARY KEY(workflow_id, parent_session_id, source_execution_id, group_id)
+);
+CREATE TRIGGER IF NOT EXISTS workflow_fanout_join_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_fanout_joins WHERE parent_session_id=OLD.session_id; END;
 CREATE TABLE IF NOT EXISTS workflow_nested_invocations (
   invocation_key TEXT PRIMARY KEY, parent_session_id TEXT NOT NULL,
   child_session_id TEXT NOT NULL, entry_json TEXT NOT NULL

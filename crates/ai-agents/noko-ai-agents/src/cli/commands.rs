@@ -69,6 +69,9 @@ pub(super) async fn run(
             ][..],
             "decide" => &[
                 "protocol-version",
+                "provider",
+                "request-stdin",
+                "test-loopback",
                 "model",
                 "prompt",
                 "kind",
@@ -88,6 +91,16 @@ pub(super) async fn run(
             return 2;
         }
         values.insert(key, value);
+    }
+    if command == "decide" && values.contains_key("provider") {
+        return super::typesafe::run(&values, env, io, cancel, transport).await;
+    }
+    if values.contains_key("request-stdin") || values.contains_key("test-loopback") {
+        let _ = io
+            .stderr
+            .write_all(b"UsageError: typed options require --provider typesafe\n")
+            .await;
+        return 2;
     }
     let vendor = match values
         .get("vendor")

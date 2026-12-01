@@ -171,6 +171,56 @@ theorem successful_smoke_has_one_approved_dispatch (requests : List Request)
         [request] trace request (by simp)⟩
     | cons another rest => simp [permitsSmokeResult, permitsDispatchTrace] at allowed
 
+/-- The VoiceVox synthesis smoke is one operation with two ordered requests. -/
+inductive VoiceVoxStep where
+  | audioQuery
+  | synthesis
+  deriving DecidableEq, Repr
+
+structure VoiceVoxDispatch where
+  step : VoiceVoxStep
+  origin : String
+  request : Request
+
+def permitsVoiceVoxStep (approvedOrigin : String) (expected : VoiceVoxStep)
+    (dispatch : VoiceVoxDispatch) : Bool :=
+  decide (dispatch.step = expected) &&
+  decide (dispatch.origin = approvedOrigin) &&
+  decide (dispatch.request.destination = .approvedProvider "voicevox" .publicRead) &&
+  permitsRequest dispatch.request
+
+def permitsVoiceVoxSmoke (approvedOrigin : String) (result : SmokeResult) :
+    List VoiceVoxDispatch → Bool
+  | [] => decide (result = .failed)
+  | [query] => decide (result = .failed) && permitsVoiceVoxStep approvedOrigin .audioQuery query
+  | [query, audio] =>
+      permitsVoiceVoxStep approvedOrigin .audioQuery query &&
+      permitsVoiceVoxStep approvedOrigin .synthesis audio
+  | _ => false
+
+theorem successful_voicevox_smoke_has_ordered_approved_requests
+    (origin : String) (dispatches : List VoiceVoxDispatch)
+    (allowed : permitsVoiceVoxSmoke origin .passed dispatches = true) :
+    ∃ query audio, dispatches = [query, audio] ∧
+      query.step = .audioQuery ∧ audio.step = .synthesis ∧
+      query.origin = origin ∧ audio.origin = origin ∧
+      query.request.credential = .absent ∧ audio.request.credential = .absent := by
+  cases dispatches with
+  | nil => simp [permitsVoiceVoxSmoke] at allowed
+  | cons query remaining =>
+    cases remaining with
+    | nil => simp [permitsVoiceVoxSmoke] at allowed
+    | cons audio rest =>
+      cases rest with
+      | nil =>
+        simp only [permitsVoiceVoxSmoke, permitsVoiceVoxStep,
+          Bool.and_eq_true, decide_eq_true_eq] at allowed
+        exact ⟨query, audio, rfl, allowed.1.1.1.1, allowed.2.1.1.1,
+          allowed.1.1.1.2, allowed.2.1.1.2,
+          public_smoke_sends_no_credential query.request "voicevox" allowed.1.1.2 allowed.1.2,
+          public_smoke_sends_no_credential audio.request "voicevox" allowed.2.1.2 allowed.2.2⟩
+      | cons extra tail => simp [permitsVoiceVoxSmoke] at allowed
+
 inductive FixtureOrigin where
   | invented
   | copiedFromProvider

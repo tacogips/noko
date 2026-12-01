@@ -26,6 +26,31 @@ Phase 2 adds the AI Agents runtime library and standalone CLI binary under `unsa
 | `noko-ai-agents` | `crates/ai-agents/noko-ai-agents` | `unsafe_code = "forbid"` | Dual-stack ACP v1/v2 `Agent`, `StreamBridge`, `PermissionBridge`, and embeddable `inproc::Host`; total injective 9-vendor `MultiVendorExecutor` (`ClaudeCode`, `Codex`, `Cursor`, `Antigravity`, `CursorApi`, `OpenAi`, `Anthropic`, `Gemini`, `OpenRouter`; no OpenCode); Codex app-server driver with isolated `CODEX_HOME`, pinned-FD ACL checks, fail-closed guarded auth write-back, and stdio `appserver::read_rate_limits`; stdio-only subscription usage (`ClaudeCode`, `Codex`); HTTP utilities (`models`, `decisions`, `transcription`); and embeddable `noko-cliargs`/`noko-buildinfo` CLI library (`server`, `client`, `readiness`, `models`, `subscription-usage`, `transcribe`, `decide`) with `--permissions` + `--agent` exit-2 mutual exclusion, raw NDJSON stdout echo, and bounded 10s teardown. |
 | `noko-ai-agents-cli` | `bins/noko-ai-agents` | `unsafe_code = "forbid"` | Thin standalone `noko-ai-agents` binary composition root that snapshots `EnvMap` and CLI arguments once, installs Unix signal cancellation (`SIGINT`/`SIGTERM`/`SIGHUP`), and delegates to `noko_ai_agents::cli::run`. |
 
+The standalone `noko-ai-agents` CLI denies `cursor-acp` unless its trusted host sets both `NOKO_CURSOR_ACP_CONFINED_LAUNCHER` and `NOKO_CURSOR_ACP_WORKING_DIR` to absolute paths. The first must identify a host-provisioned launcher that enforces the required filesystem and network confinement before running the fixed Cursor ACP entry point; these settings do not create a sandbox. The launcher receives only `acp`, runs in the specified directory with an empty environment, and remains under process-group custody. Do not set these values from workflow or other untrusted input. The Phase 6 embedding host can provision the equivalent workflow-bound authority with `SdkWorkerGrant::cursor_acp`; without a grant the route denies execution.
+
+### TypeSafe AI / Jev decisions
+
+Use the standalone decision CLI with a named JSON request on stdin. It returns the model, typed answers, and available usage metadata. Keep the API key in the host credential store under `TYPESAFE_API_KEY`. [TypeSafe key console](https://console.typesafe.ai/keys)
+
+~~~sh
+kinko exec --env TYPESAFE_API_KEY -- noko-ai-agents decide \
+  --provider typesafe --request-stdin true <<'JSON'
+{
+  "model": "jev-latest",
+  "state": "A blue circle and a green square.",
+  "questions": {
+    "blue_shape": {
+      "type": "choice",
+      "instructions": "Which shape is blue?",
+      "criteria": {"circle": "The circle", "square": "The square"}
+    }
+  }
+}
+JSON
+~~~
+
+The example sends the synthetic request to TypeSafe. The default API test task uses local mock servers. Its separate live smoke requires `NOKO_TEST_LIVE_TYPESAFE=1` and the key.
+
 ## Development Setup and Verification
 
 Install the pinned toolchain with `mise`:

@@ -74,6 +74,8 @@ pub struct AttemptExecutionContext {
     pub session_envelope: SessionEnvelope,
     pub step_envelope: StepEnvelope,
     pub cancel: CancellationToken,
+    /// Maximum time allowed for interrupted backend cleanup.
+    pub teardown_timeout: std::time::Duration,
     pub events: Arc<dyn AttemptEventSink>,
 }
 

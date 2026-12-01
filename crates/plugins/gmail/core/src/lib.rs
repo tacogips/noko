@@ -2,6 +2,8 @@
 
 pub mod client;
 pub mod config;
+pub mod message;
+pub mod profile;
 pub mod transport;
 
 use noko_httpx::Stage;
@@ -282,3 +284,17 @@ mod tests {
         assert_eq!(mutation_retry_decision(f, 0, 3), MutationDecision::Stop);
     }
 }
+
+#[cfg(test)]
+extern crate self as noko_plugin_gmail_core;
+
+#[cfg(test)]
+#[path = "../../../../../bins/noko-gmail-reader/src/main.rs"]
+mod reader_entrypoint;
+
+#[cfg(test)]
+#[path = "../tests/support/reader_process.rs"]
+mod reader_process;
+
+#[cfg(test)]
+use reader_process::test_client;

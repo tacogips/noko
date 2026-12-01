@@ -6,7 +6,7 @@
 
 **Phase 5 integration**: `50267f6`. Default-member Nextest passed 1,564 tests with three skipped. All 28 architecture tests, formatting, strict Clippy, and the 132-job Lean build passed. Option A and the zero-dependency `noko-surface` exclusion remain in effect.
 
-**Milestone Boundary**: Complete `noko` CLI + D20 Official Plugins (Phases 0–7) + end-to-end CLI review & iterative improvement loop. **STOP before Phase 8 GPUI Desktop Dashboard (`noko-app`).**
+**Milestone Boundary**: Complete `noko` CLI + D20 Official Plugins (Phases 0–7) + end-to-end CLI review & iterative improvement loop. **Skip Phase 8 GPUI Desktop Dashboard (`noko-app`).** Desktop work will be handled as a separate project outside this milestone.
 
 ---
 
@@ -32,6 +32,8 @@
 
 ## 2. Next Wave to Launch (`IMPL-06`)
 
+Use the [D25 scope and merge gate](SCHEDULE.md#d25-scope-and-merge-gate) for the active Phase 6 worktree. Remove draft legacy HTTP polling worker and pairing routes and superseded GraphQL roots before merging. Preserve serving admission and core lease fencing.
+
 Create a fresh worktree from `main` on `impl/p6-server-sandbox-publicweb-pluginhost`.
 Follow `p6-server-http-graphql.md`, `p6-sandbox-publicweb.md`, and `p6-plugin-host-catalog.md`.
 Implement D22 `Runtime::Default`, concrete versus registered default container selection,
@@ -43,13 +45,13 @@ Phase 5 evidence is under `target/phase5-completion`.
 ## 3. Waves After Phase 6
 
 1. **`IMPL-07`** (`impl/p7-cli-noko-root`, depends on `IMPL-06`):
-   - Plans: `p7-cli-noko-root.md`, `p7-bots-pairing.md`, `p7-ask-routing.md`.
+   - Reconcile the latest `main` design and Lean modules after the current Phase 6 work and before Phase 7 dispatch. Follow the [current schedule](SCHEDULE.md), including native task and knowledge stores, three-Bot orchestration, and one-hop Tailcat delegation.
    - **Must include D22**: `noko sandbox container {list,register,remove,default,show}` CLI subcommands.
 2. **End-to-End CLI Smoke Tests & Adversarial Review Loop** (after `IMPL-07` merges):
    - Build and smoke-test real `noko` CLI and official `noko-*` plugin binaries.
    - Run a final `riela` adversarial review & improvement pass across the entire CLI + plugin workspace (also cleaning up remaining `unused_dependencies` warnings).
    - Verify `cargo fmt -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace --locked`, `noko-archtest`, `cd formal && lake build`, Privacy Gate, and `0` leftover worktrees.
-   - **STOP before Phase 8 GPUI Desktop Dashboard (`noko-app`).**
+   - **End this milestone after the CLI and plugin closeout.**
 
 ---
 

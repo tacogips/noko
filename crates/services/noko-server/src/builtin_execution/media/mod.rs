@@ -1,0 +1,578 @@
+//! Host-granted HTTP speech synthesis and artifact publication.
+#[cfg(unix)]
+mod audio_segments;
+mod custody;
+#[cfg(unix)]
+#[allow(dead_code)]
+mod ffmpeg;
+pub(super) mod local;
+#[allow(dead_code)]
+mod logic;
+#[allow(dead_code)]
+mod silence;
+#[cfg(unix)]
+#[allow(dead_code)]
+mod stage;
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(super) mod tools;
+#[cfg(unix)]
+mod video_frames;
+pub use custody::MediaArtifactReference;
+#[cfg(unix)]
+pub(super) use custody::batch::verify_batch_reference;
+pub(super) use custody::{Cache, verify_reference};
+pub use local::{AppleTtsConfig, CommandTtsConfig};
+pub(super) fn grant_credential_fingerprint(value: &str) -> String {
+    custody::fingerprint(&json!(value))
+}
+use noko_adapter::workflow_plugin::BuiltinWorkflow;
+use noko_ai_agents::{
+    driver::httpturn::HttpxTransport,
+    utilities::synthesis::{Provider, SynthesisRequest, synthesize},
+};
+use noko_clock::Clock;
+use noko_session::{
+    AdapterError, AdapterFuture, NodeOutcome, PluginAuthoredContext, PluginExecutionRequest,
+};
+use noko_workflow::model::WorkflowId;
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+/// A provider endpoint and credential supplied exclusively by the server owner.
+#[derive(Clone)]
+pub struct MediaProviderGrant {
+    pub base_url: String,
+    pub credential: Option<String>,
+    pub default_model: Option<String>,
+    pub models: std::collections::BTreeSet<String>,
+}
+
+/// Fixed executable paths supplied by the host, never workflow configuration.
+#[derive(Clone, Debug)]
+pub struct MediaToolGrant {
+    pub ffmpeg: PathBuf,
+    pub ffprobe: PathBuf,
+}
+
+/// Workflow-scoped authority for HTTP synthesis and output custody.
+#[derive(Clone)]
+pub struct MediaGrant {
+    pub output_root: PathBuf,
+    /// Maximum size of a host-bound source artifact in bytes.
+    pub max_input_bytes: u64,
+    pub artifacts: BTreeMap<noko_workflow::model::NodeId, Vec<MediaArtifactReference>>,
+    pub providers: BTreeMap<Provider, MediaProviderGrant>,
+    pub apple: Option<AppleTtsConfig>,
+    pub command: Option<CommandTtsConfig>,
+    pub tools: Option<MediaToolGrant>,
+    pub default_provider: Option<Provider>,
+    pub timeout: Duration,
+}
+impl MediaGrant {
+    pub(super) fn valid(&self) -> bool {
+        if self.timeout.is_zero()
+            || self.max_input_bytes == 0
+            || self.max_input_bytes > 1_000_000_000
+            || self.output_root == Path::new("/")
+            || self.output_root.canonicalize().ok().as_ref() != Some(&self.output_root)
+            || noko_fsafe::Root::open(&self.output_root, true, None).is_err()
+            || (self.providers.is_empty()
+                && self.apple.is_none()
+                && self.command.is_none()
+                && self.tools.is_none())
+            || self.command.as_ref().is_some_and(|c| !c.valid())
+        {
+            return false;
+        }
+        if cfg!(not(unix)) && self.tools.is_some() {
+            return false;
+        }
+        if self
+            .default_provider
+            .is_some_and(|p| !self.providers.contains_key(&p))
+        {
+            return false;
+        }
+        self.providers.iter().all(|(provider, grant)| {
+            let Ok(url) = url::Url::parse(&grant.base_url) else {
+                return false;
+            };
+            let loopback = url.host_str().is_some_and(|host| {
+                host == "localhost"
+                    || host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            });
+            (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.host_str().is_some()
+                && if *provider == Provider::Voicevox {
+                    grant.credential.is_none()
+                } else {
+                    grant.credential.as_ref().is_some_and(|s| !s.is_empty())
+                }
+                && grant
+                    .default_model
+                    .as_ref()
+                    .is_none_or(|m| grant.models.contains(m))
+        })
+    }
+}
+
+pub(super) struct MediaHost {
+    pub workflow_id: WorkflowId,
+    pub grant: MediaGrant,
+    pub pinned_root: Arc<noko_fsafe::Root>,
+    pub cache: Cache,
+    pub grant_identity: serde_json::Value,
+    pub clock: Arc<dyn Clock>,
+    pub fallback: Arc<dyn BuiltinWorkflow>,
+    pub local: Option<local::Ports>,
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    pub(super) tools: Option<tools::PinnedTools>,
+}
+fn invalid() -> AdapterError {
+    AdapterError("invalid or unauthorized text-to-speech request".into())
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Config {
+    provider: Option<String>,
+    text: String,
+    voice: Option<String>,
+    model: Option<String>,
+    language: Option<String>,
+    instructions: Option<String>,
+    format: Option<String>,
+    speaker: Option<u32>,
+    max_attempts: Option<u8>,
+    timeout_ms: Option<u64>,
+}
+impl BuiltinWorkflow for MediaHost {
+    fn supports_step_timeout(
+        &self,
+        id: &WorkflowId,
+        target: &noko_workflow::plugin::AuthorizedPluginTarget,
+    ) -> bool {
+        #[cfg(unix)]
+        if id == &self.workflow_id
+            && matches!(target, noko_workflow::plugin::AuthorizedPluginTarget::BuiltIn { canonical_id } if canonical_id.as_str() == "noko/video-frames")
+        {
+            return self.tools.is_some() && self.local.is_some();
+        }
+        self.fallback.supports_step_timeout(id, target)
+    }
+    fn step_teardown_verified(
+        &self,
+        id: &WorkflowId,
+        target: &noko_workflow::plugin::AuthorizedPluginTarget,
+    ) -> bool {
+        self.local
+            .as_ref()
+            .is_none_or(|p| p.lifecycle.teardown_verified())
+            && self.fallback.step_teardown_verified(id, target)
+    }
+    fn execute<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a PluginExecutionRequest,
+    ) -> AdapterFuture<'a, NodeOutcome> {
+        Box::pin(async { Err(invalid()) })
+    }
+    fn execute_for_workflow<'a>(
+        &'a self,
+        id: &'a str,
+        request: &'a PluginExecutionRequest,
+        authored: PluginAuthoredContext<'a>,
+        workflow_id: &'a WorkflowId,
+    ) -> AdapterFuture<'a, NodeOutcome> {
+        Box::pin(async move {
+            #[cfg(unix)]
+            if id == "noko/video-frames" {
+                if workflow_id != &self.workflow_id {
+                    return Err(invalid());
+                }
+                return self.execute_video(request, authored).await;
+            }
+            #[cfg(unix)]
+            if id == "noko/audio-segments" {
+                if workflow_id != &self.workflow_id {
+                    return Err(invalid());
+                }
+                return self.execute_audio_segments(request, authored).await;
+            }
+            if id != "noko/text-to-speech" {
+                return self
+                    .fallback
+                    .execute_for_workflow(id, request, authored, workflow_id)
+                    .await;
+            }
+            if workflow_id != &self.workflow_id
+                || request.cancel.is_cancelled()
+                || !request.attachments.is_empty()
+                || authored.version.is_some_and(|v| v != "1")
+            {
+                return Err(invalid());
+            }
+            let rendered = noko_adapter::workflow_plugin::data::render_config(
+                id,
+                authored.config.ok_or_else(invalid)?,
+                &request.input,
+            )
+            .map_err(|_| invalid())?;
+            let mut config: Config = serde_json::from_value(serde_json::Value::Object(rendered))
+                .map_err(|_| invalid())?;
+            if config.provider.is_none()
+                && self.grant.default_provider.is_none()
+                && self.grant.providers.is_empty()
+                && usize::from(self.grant.apple.is_some())
+                    + usize::from(self.grant.command.is_some())
+                    == 1
+            {
+                config.provider = Some(
+                    if self.grant.apple.is_some() {
+                        "apple"
+                    } else {
+                        "command"
+                    }
+                    .into(),
+                );
+            }
+            if matches!(config.provider.as_deref(), Some("apple" | "command")) {
+                return self.execute_local(&config, request, workflow_id).await;
+            }
+            let provider = match config.provider.as_deref() {
+                Some("openai") => Provider::OpenAi,
+                Some("elevenlabs") => Provider::ElevenLabs,
+                Some("voicevox") => Provider::Voicevox,
+                None => self
+                    .grant
+                    .default_provider
+                    .or_else(|| {
+                        (self.grant.providers.len() == 1)
+                            .then(|| *self.grant.providers.keys().next().unwrap())
+                    })
+                    .ok_or_else(invalid)?,
+                _ => return Err(invalid()),
+            };
+            let grant = self.grant.providers.get(&provider).ok_or_else(invalid)?;
+            let provider_name = match provider {
+                Provider::OpenAi => "openai",
+                Provider::ElevenLabs => "elevenlabs",
+                Provider::Voicevox => "voicevox",
+            };
+            if config.text.len() > 10_000
+                || (provider == Provider::OpenAi && config.text.chars().count() > 4096)
+                || (provider == Provider::ElevenLabs && config.text.chars().count() > 5000)
+            {
+                return Err(invalid());
+            }
+            if config.text.trim().is_empty() {
+                return Ok(NodeOutcome {
+                    output: json!({"textToSpeech":{"status":"skipped","provider":provider_name,"artifact":null}}),
+                });
+            }
+            if config.voice.as_ref().is_some_and(|s| {
+                s.is_empty()
+                    || s.len() > 128
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b" _. -".contains(&b))
+            }) || config.instructions.as_ref().is_some_and(|s| s.len() > 4096)
+                || config.language.as_ref().is_some_and(|s| s.len() > 35)
+                || config.speaker.is_some_and(|s| s > 100_000)
+            {
+                return Err(invalid());
+            }
+            if (provider == Provider::Voicevox
+                && (config.voice.is_some()
+                    || config.model.is_some()
+                    || config.language.is_some()
+                    || config.instructions.is_some()))
+                || (provider != Provider::Voicevox && config.speaker.is_some())
+                || (provider != Provider::OpenAi && config.instructions.is_some())
+                || (provider == Provider::OpenAi && config.language.is_some())
+                || (provider == Provider::ElevenLabs && config.voice.is_none())
+            {
+                return Err(invalid());
+            }
+            let model = config.model.or_else(|| grant.default_model.clone());
+            if model.as_ref().is_some_and(|m| !grant.models.contains(m)) {
+                return Err(invalid());
+            }
+            let format = config.format.unwrap_or_else(|| {
+                if provider == Provider::Voicevox {
+                    "wav"
+                } else {
+                    "mp3"
+                }
+                .into()
+            });
+            if !match provider {
+                Provider::OpenAi => {
+                    ["mp3", "opus", "aac", "flac", "wav"].contains(&format.as_str())
+                }
+                Provider::ElevenLabs => format == "mp3",
+                Provider::Voicevox => format == "wav",
+            } {
+                return Err(invalid());
+            }
+            let attempts = config.max_attempts.unwrap_or(3);
+            if !(1..=8).contains(&attempts) || config.timeout_ms == Some(0) {
+                return Err(invalid());
+            }
+            let timeout = config
+                .timeout_ms
+                .map(Duration::from_millis)
+                .unwrap_or(self.grant.timeout)
+                .min(self.grant.timeout);
+            let synthesis = SynthesisRequest {
+                provider,
+                base_url: grant.base_url.clone(),
+                credential: grant.credential.clone(),
+                text: config.text,
+                voice: config.voice,
+                model,
+                language: config.language,
+                instructions: config.instructions,
+                format: format.clone(),
+                speaker: config.speaker.unwrap_or(1),
+                max_attempts: attempts,
+                timeout,
+            };
+            let identity = json!({
+                "grant": self.grant_identity,
+                "workflow": workflow_id.to_string(), "provider": provider_name,
+                "endpoint": synthesis.base_url, "text": synthesis.text,
+                "voice": synthesis.voice, "model": synthesis.model,
+                "language": synthesis.language, "instructions": synthesis.instructions,
+                "format": synthesis.format, "speaker": synthesis.speaker,
+                "maxAttempts": synthesis.max_attempts, "timeoutNanos": synthesis.timeout.as_nanos().to_string(),
+            });
+            if let Some(artifact) = custody::lookup(
+                &self.cache,
+                &self.grant.output_root,
+                &self.pinned_root,
+                &identity,
+            )
+            .map_err(|_| invalid())?
+            {
+                if request.cancel.is_cancelled() {
+                    return Err(invalid());
+                }
+                return Ok(NodeOutcome {
+                    output: json!({"textToSpeech":{
+                        "status":"completed", "provider":provider_name, "bytes":artifact.byte_length,
+                        "artifact":artifact, "played":false, "cached":true
+                    }}),
+                });
+            }
+            let bytes = synthesize(
+                &synthesis,
+                &HttpxTransport::new(),
+                self.clock.as_ref(),
+                &request.cancel,
+            )
+            .await
+            .map_err(|_| AdapterError("text-to-speech failed".into()))?;
+            if request.cancel.is_cancelled()
+                || bytes.is_empty()
+                || bytes.len() > 25_000_000
+                || !valid_magic(&format, &bytes)
+            {
+                return Err(invalid());
+            }
+            let (artifact, cached) = custody::publish(
+                &self.cache,
+                &self.grant.output_root,
+                &self.pinned_root,
+                &identity,
+                &format,
+                &bytes,
+                &request.cancel,
+            )
+            .ok_or_else(invalid)?;
+            Ok(NodeOutcome {
+                output: json!({"textToSpeech":{"status":"completed","provider":provider_name,"bytes":artifact.byte_length,"artifact":artifact,"played":false,"cached":cached}}),
+            })
+        })
+    }
+}
+impl MediaHost {
+    async fn execute_local(
+        &self,
+        config: &Config,
+        request: &PluginExecutionRequest,
+        workflow_id: &WorkflowId,
+    ) -> Result<NodeOutcome, AdapterError> {
+        let name = config.provider.as_deref().ok_or_else(invalid)?;
+        let command = match name {
+            "apple" if self.grant.apple.is_some() => None,
+            "command" => Some(self.grant.command.as_ref().ok_or_else(invalid)?),
+            _ => return Err(invalid()),
+        };
+        let format = command.map_or("wav", |c| c.format.as_str());
+        if config.text.len() > 10_000
+            || config.text.contains('\0')
+            || config.model.is_some()
+            || config.language.is_some()
+            || config.instructions.is_some()
+            || config.speaker.is_some()
+            || config.max_attempts.is_some()
+            || config.timeout_ms == Some(0)
+            || config.format.as_deref().is_some_and(|f| f != format)
+            || (command.is_some() && config.voice.is_some())
+            || config.voice.as_ref().is_some_and(|v| {
+                v.is_empty()
+                    || v.len() > 128
+                    || !v
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b" _. -".contains(&b))
+            })
+        {
+            return Err(invalid());
+        }
+        if config.text.trim().is_empty() {
+            return Ok(NodeOutcome {
+                output: json!({"textToSpeech":{"status":"skipped","provider":name,"artifact":null}}),
+            });
+        }
+        let timeout = config
+            .timeout_ms
+            .map(Duration::from_millis)
+            .unwrap_or(self.grant.timeout)
+            .min(self.grant.timeout);
+        let identity = json!({"grant":self.grant_identity,"workflow":workflow_id.to_string(),"provider":name,"text":config.text,"voice":config.voice,"format":format,"timeoutNanos":timeout.as_nanos().to_string()});
+        if let Some(artifact) = custody::lookup(
+            &self.cache,
+            &self.grant.output_root,
+            &self.pinned_root,
+            &identity,
+        )
+        .map_err(|_| invalid())?
+        {
+            if request.cancel.is_cancelled() {
+                return Err(invalid());
+            }
+            return Ok(NodeOutcome {
+                output: json!({"textToSpeech":{"status":"completed","provider":name,"bytes":artifact.byte_length,"artifact":artifact,"played":false,"cached":true}}),
+            });
+        }
+        let bytes = local::synthesize(
+            command,
+            &config.text,
+            config.voice.as_deref(),
+            self.pinned_root.clone(),
+            self.local.as_ref().ok_or_else(invalid)?,
+            timeout,
+            &request.cancel,
+        )
+        .await?;
+        if request.cancel.is_cancelled()
+            || bytes.is_empty()
+            || bytes.len() > 25_000_000
+            || !valid_magic(format, &bytes)
+        {
+            return Err(invalid());
+        }
+        let (artifact, cached) = custody::publish(
+            &self.cache,
+            &self.grant.output_root,
+            &self.pinned_root,
+            &identity,
+            format,
+            &bytes,
+            &request.cancel,
+        )
+        .ok_or_else(invalid)?;
+        Ok(NodeOutcome {
+            output: json!({"textToSpeech":{"status":"completed","provider":name,"bytes":artifact.byte_length,"artifact":artifact,"played":false,"cached":cached}}),
+        })
+    }
+}
+
+fn valid_magic(format: &str, bytes: &[u8]) -> bool {
+    match format {
+        "wav" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
+        "mp3" => {
+            bytes.starts_with(b"ID3")
+                || (bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] & 0xe0 == 0xe0)
+        }
+        "flac" => bytes.starts_with(b"fLaC"),
+        "opus" => bytes.starts_with(b"OggS"),
+        "aac" => bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] & 0xf6 == 0xf0,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn grant_rejects_remote_plaintext_and_credentials_in_url() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let mut grant = MediaGrant {
+            max_input_bytes: 25_000_000,
+            output_root: root,
+            artifacts: Default::default(),
+            apple: None,
+            command: None,
+            tools: None,
+            providers: [(
+                Provider::OpenAi,
+                MediaProviderGrant {
+                    base_url: "http://example.invalid/v1".into(),
+                    credential: Some("synthetic-key".into()),
+                    default_model: None,
+                    models: Default::default(),
+                },
+            )]
+            .into(),
+            default_provider: Some(Provider::OpenAi),
+            timeout: Duration::from_secs(1),
+        };
+        assert!(!grant.valid());
+        grant.providers.get_mut(&Provider::OpenAi).unwrap().base_url =
+            "https://user:pass@example.invalid/v1".into();
+        assert!(!grant.valid());
+        grant.providers.get_mut(&Provider::OpenAi).unwrap().base_url =
+            "http://127.0.0.1:1234/v1".into();
+        assert!(grant.valid());
+        grant.max_input_bytes = 0;
+        assert!(!grant.valid());
+    }
+    #[test]
+    fn template_renders_synthetic_input() {
+        let config = serde_json::json!({"text":"{{input.message}}"});
+        let rendered = noko_adapter::workflow_plugin::data::render_config(
+            "noko/text-to-speech",
+            config.as_object().unwrap(),
+            &serde_json::json!({"message":"synthetic text"}),
+        )
+        .unwrap();
+        let parsed: Config = serde_json::from_value(serde_json::Value::Object(rendered)).unwrap();
+        assert_eq!(parsed.text, "synthetic text");
+    }
+    #[test]
+    fn rejects_incorrect_audio_magic() {
+        assert!(!valid_magic("wav", b"{\"error\":true}"));
+        assert!(valid_magic("wav", b"RIFF....WAVE"));
+        assert!(valid_magic("mp3", b"ID3synthetic"));
+        assert!(!valid_magic("flac", b"ID3synthetic"));
+    }
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod grant_validation_tests;

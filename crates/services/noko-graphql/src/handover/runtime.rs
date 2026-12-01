@@ -53,7 +53,9 @@ pub struct RuntimeHandoverHost {
     task_gates: BTreeMap<String, Arc<Mutex<()>>>,
     max_evidence_bytes: NonZeroUsize,
     state: Arc<Mutex<State>>,
-    contention_observer: Mutex<Option<ContentionObserver>>,
+    contention_observer: Arc<Mutex<Option<ContentionObserver>>>,
+    #[cfg(feature = "test-hooks")]
+    terminal_observer: Arc<Mutex<Option<ContentionObserver>>>,
     absent_observer: Mutex<Option<TaskObserver>>,
     registration_observer: Mutex<Option<TaskObserver>>,
 }
@@ -63,9 +65,30 @@ pub struct RuntimeAttempt {
     state: Weak<Mutex<State>>,
     key: u64,
     max_evidence_bytes: usize,
+    #[cfg(feature = "test-hooks")]
+    contention_observer: Arc<Mutex<Option<ContentionObserver>>>,
+    #[cfg(feature = "test-hooks")]
+    terminal_observer: Arc<Mutex<Option<ContentionObserver>>>,
+}
+
+/// Host registration bound to the concrete in-process driver used for this run.
+pub struct DirectRuntimeAttempt {
+    pub(super) attempt: RuntimeAttempt,
+    pub(super) driver: Arc<dyn noko_runner::runner::execution::StepExecutionDriver>,
 }
 
 impl RuntimeHandoverHost {
+    /// Register a direct in-process execution and bind its driver at registration.
+    pub fn register_direct(
+        &self,
+        binding: HandoverRuntimeBinding,
+        driver: Arc<dyn noko_runner::runner::execution::StepExecutionDriver>,
+    ) -> Result<DirectRuntimeAttempt, HandoverErrorCode> {
+        Ok(DirectRuntimeAttempt {
+            attempt: self.register(binding)?,
+            driver,
+        })
+    }
     /// Construct from authenticated application configuration and explicit limits.
     pub fn new(
         policies: Vec<HandoverPrincipalPolicy>,
@@ -97,7 +120,9 @@ impl RuntimeHandoverHost {
                 entries: BTreeMap::new(),
                 highest_fence: BTreeMap::new(),
             })),
-            contention_observer: Mutex::new(None),
+            contention_observer: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "test-hooks")]
+            terminal_observer: Arc::new(Mutex::new(None)),
             absent_observer: Mutex::new(None),
             registration_observer: Mutex::new(None),
         })
@@ -116,6 +141,29 @@ impl RuntimeHandoverHost {
         }
         let mut slot = self
             .contention_observer
+            .lock()
+            .map_err(|_| HandoverErrorCode::Internal)?;
+        if slot.is_some() {
+            return Err(HandoverErrorCode::Conflict);
+        }
+        *slot = Some((binding, Box::new(observer)));
+        Ok(())
+    }
+
+    /// Hold the next terminal settlement after it acquires the attempt gate.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn observe_next_terminal_settlement(
+        &self,
+        binding: HandoverRuntimeBinding,
+        observer: impl FnOnce() + Send + 'static,
+    ) -> Result<(), HandoverErrorCode> {
+        let state = self.state.lock().map_err(|_| HandoverErrorCode::Internal)?;
+        if !state.entries.values().any(|entry| entry.binding == binding) {
+            return Err(HandoverErrorCode::Unauthorized);
+        }
+        let mut slot = self
+            .terminal_observer
             .lock()
             .map_err(|_| HandoverErrorCode::Internal)?;
         if slot.is_some() {
@@ -260,6 +308,10 @@ impl RuntimeHandoverHost {
             state: Arc::downgrade(&self.state),
             key,
             max_evidence_bytes: self.max_evidence_bytes.get(),
+            #[cfg(feature = "test-hooks")]
+            contention_observer: self.contention_observer.clone(),
+            #[cfg(feature = "test-hooks")]
+            terminal_observer: self.terminal_observer.clone(),
         })
     }
 
@@ -452,9 +504,58 @@ impl RuntimeAttempt {
         let gate = self
             .gate()
             .map_err(|_| StoreError::Backend("runtime retired".into()))?;
+        #[cfg(feature = "test-hooks")]
+        let _guard = match gate.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(StoreError::Backend("runtime lock poisoned".into()));
+            }
+            Err(TryLockError::WouldBlock) => {
+                let observer = {
+                    let mut slot = self
+                        .contention_observer
+                        .lock()
+                        .map_err(|_| StoreError::Backend("runtime lock poisoned".into()))?;
+                    if slot
+                        .as_ref()
+                        .is_some_and(|(observed, _)| observed == binding)
+                    {
+                        slot.take().map(|(_, callback)| callback)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(observer) = observer {
+                    observer();
+                }
+                gate.lock()
+                    .map_err(|_| StoreError::Backend("runtime lock poisoned".into()))?
+            }
+        };
+        #[cfg(not(feature = "test-hooks"))]
         let _guard = gate
             .lock()
             .map_err(|_| StoreError::Backend("runtime lock poisoned".into()))?;
+        #[cfg(feature = "test-hooks")]
+        if snapshot.status.is_terminal() {
+            let observer = {
+                let mut slot = self
+                    .terminal_observer
+                    .lock()
+                    .map_err(|_| StoreError::Backend("runtime lock poisoned".into()))?;
+                if slot
+                    .as_ref()
+                    .is_some_and(|(observed, _)| observed == binding)
+                {
+                    slot.take().map(|(_, callback)| callback)
+                } else {
+                    None
+                }
+            };
+            if let Some(observer) = observer {
+                observer();
+            }
+        }
         let mut delivered = false;
         self.update_locked(|entry| {
             if entry.binding != *binding || entry.live.is_none() || !Arc::ptr_eq(&entry.gate, &gate)
@@ -503,6 +604,73 @@ impl RuntimeAttempt {
             .map_err(|_| StoreError::Backend("runtime binding retired".into()))?;
         }
         Ok(reconcile)
+    }
+
+    pub(super) fn claimed_fenced<T>(
+        &self,
+        binding: &HandoverRuntimeBinding,
+        cancelling: bool,
+        write: impl FnOnce() -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let gate = self.gate().map_err(|_| StoreError::InvocationConflict)?;
+        let _guard = gate.lock().map_err(|_| StoreError::InvocationConflict)?;
+        let mut cancelled = false;
+        self.update_locked(|entry| {
+            if entry.binding != *binding
+                || entry.retired
+                || entry.live.is_none()
+                || !Arc::ptr_eq(&entry.gate, &gate)
+            {
+                return Err(HandoverErrorCode::Conflict);
+            }
+            cancelled = entry.cancelled.is_some();
+            Ok(())
+        })
+        .map_err(|_| StoreError::InvocationConflict)?;
+        if cancelled && !cancelling {
+            return Err(StoreError::CancellationPending);
+        }
+        write()
+    }
+
+    pub(super) fn stage_fenced<T>(
+        &self,
+        binding: &HandoverRuntimeBinding,
+        settle: bool,
+        stage: impl FnOnce() -> Result<Option<T>, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
+        let gate = self
+            .gate()
+            .map_err(|_| StoreError::Backend("runtime retired".into()))?;
+        let _guard = gate
+            .lock()
+            .map_err(|_| StoreError::Backend("runtime lock poisoned".into()))?;
+        let mut cancelled = false;
+        self.update_locked(|entry| {
+            if entry.binding != *binding
+                || entry.retired
+                || entry.live.is_none()
+                || !Arc::ptr_eq(&entry.gate, &gate)
+            {
+                return Err(HandoverErrorCode::Conflict);
+            }
+            cancelled = entry.cancelled.is_some();
+            Ok(())
+        })
+        .map_err(|_| StoreError::Backend("runtime binding retired".into()))?;
+        if cancelled {
+            return Ok(None);
+        }
+        let result = stage()?;
+        if settle && result.is_some() {
+            self.update_locked(|entry| {
+                entry.settled = true;
+                entry.live = None;
+                Ok(())
+            })
+            .map_err(|_| StoreError::Backend("runtime binding retired".into()))?;
+        }
+        Ok(result)
     }
 
     pub(super) fn stop(&self) {

@@ -39,6 +39,8 @@ pub enum MutableError {
     RecoveryRequired,
     #[error("REGISTRY_CONFLICT")]
     RegistryConflict,
+    #[error("operation identity conflicts with an existing receipt")]
+    OperationConflict,
     #[error("registry lock is held")]
     WouldBlock,
     #[error("workflow changed before launch")]
@@ -68,7 +70,7 @@ const CATALOG_LOCK: &str = "catalog.lock";
 pub(crate) struct CatalogSession<'a> {
     pub(crate) owner: &'a MutableRegistry,
     pub(crate) registry: Root,
-    pub(super) state: Root,
+    pub(crate) state: Root,
     pub(super) catalog_identity: Identity,
     _catalog: LockFile,
 }
@@ -252,34 +254,24 @@ impl MutableRegistry {
                 &format!("locks/{}.lock", hex(origin_id.as_bytes())),
             )?)
         };
-        let capture = PinnedExecutionRoot::new(self.capture(registry)?);
-        let capture_root = capture.root().open_dir("capture")?;
-        let digest = tree_digest(&capture_root)?;
+        let (pinned, digest) = self.snapshot_locked(session)?;
+        let capture_root = pinned.root().open_dir("capture")?;
         let definition_revision =
             hex(&capture_root
                 .read_file(&format!("{workflow_id}/workflow.json"), 16 * 1024 * 1024)?);
-        let second = PinnedExecutionRoot::new(self.capture(registry)?);
-        let second_root = second.root().open_dir("capture")?;
-        let second_digest = tree_digest(&second_root)?;
-        drop(second);
-        if digest != second_digest
-            || Root::open(&self.directory, true, None)?.identity() != registry.identity()
-        {
-            return Err(MutableError::RevisionChangedBeforeLaunch);
-        }
         if expected
             .is_some_and(|(id, d, r)| id != origin_id || d != digest || r != definition_revision)
         {
             return Err(MutableError::RevisionChangedBeforeLaunch);
         }
-        capture.root().seal_execution_readonly("capture")?;
-        let pinned = Arc::new(capture);
         let snapshot = pinned.root().open_dir("capture")?;
         let shared = Shared {
             root: &snapshot,
             active,
         };
-        let source = BundleSource::pinned(&snapshot, workflow_id).map_err(BundleError::from)?;
+        let source = BundleSource::pinned(&snapshot, workflow_id)
+            .map_err(BundleError::from)?
+            .with_definition_capture();
         let expected_id = WorkflowId::new(workflow_id).map_err(|_| MutableError::Invalid)?;
         let mut bundle = load_pinned_bundle(
             source,
@@ -296,6 +288,28 @@ impl MutableRegistry {
             mutable_registry_digest: digest,
             definition_revision,
         })
+    }
+    pub(crate) fn snapshot_locked(
+        &self,
+        session: &CatalogSession<'_>,
+    ) -> Result<(Arc<PinnedExecutionRoot>, String), MutableError> {
+        if !std::ptr::eq(self, session.owner) {
+            return Err(MutableError::Invalid);
+        }
+        let registry = &session.registry;
+        let capture = PinnedExecutionRoot::new(self.capture(registry)?);
+        let capture_root = capture.root().open_dir("capture")?;
+        let digest = tree_digest(&capture_root)?;
+        let second = PinnedExecutionRoot::new(self.capture(registry)?);
+        let second_digest = tree_digest(&second.root().open_dir("capture")?)?;
+        drop(second);
+        if digest != second_digest
+            || Root::open(&self.directory, true, None)?.identity() != registry.identity()
+        {
+            return Err(MutableError::RevisionChangedBeforeLaunch);
+        }
+        capture.root().seal_execution_readonly("capture")?;
+        Ok((Arc::new(capture), digest))
     }
     pub(super) fn capture(&self, root: &Root) -> Result<Detached, MutableError> {
         let detached = Detached::create(&self.temporary)?;

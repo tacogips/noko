@@ -119,7 +119,61 @@ pub async fn download_block(
     image: bool,
     cancel: &CancellationToken,
 ) -> Result<Value, ResolveError> {
+    download_block_with(block, id, image, cancel, &DownloadDestination::default()).await
+}
+
+#[cfg(test)]
+pub(crate) async fn download_block_loopback(
+    block: &Value,
+    id: &str,
+    image: bool,
+    cancel: &CancellationToken,
+    origin: &str,
+) -> Result<Value, ResolveError> {
+    download_block_with(
+        block,
+        id,
+        image,
+        cancel,
+        &DownloadDestination {
+            loopback: Some(origin.to_owned()),
+        },
+    )
+    .await
+}
+
+#[derive(Default)]
+struct DownloadDestination {
+    #[cfg(test)]
+    loopback: Option<String>,
+}
+
+async fn download_block_with(
+    block: &Value,
+    id: &str,
+    image: bool,
+    cancel: &CancellationToken,
+    destination: &DownloadDestination,
+) -> Result<Value, ResolveError> {
     let url = native_download_url(block, id, image)?;
+    #[cfg(test)]
+    let url = if let Some(origin) = &destination.loopback {
+        let target = url::Url::parse(origin).expect("loopback origin");
+        assert_eq!(target.scheme(), "http");
+        assert_eq!(target.host_str(), Some("127.0.0.1"));
+        assert_eq!(target.path(), "/");
+        assert!(target.query().is_none() && target.fragment().is_none());
+        let source = url::Url::parse(url).expect("validated provider URL");
+        let path = match source.query() {
+            Some(query) => format!("{}?{query}", source.path()),
+            None => source.path().to_owned(),
+        };
+        format!("{}{}", origin.trim_end_matches('/'), path)
+    } else {
+        url.to_owned()
+    };
+    #[cfg(not(test))]
+    let _ = destination;
     let request = Request::get(url)
         .body(Bytes::new())
         .map_err(|_| ResolveError::Invalid)?;
@@ -151,6 +205,10 @@ pub async fn download_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
     const ID: &str = "00000000-0000-4000-8000-000000000000";
     #[tokio::test]
     async fn finds_matching_live_page_and_follows_cursor() {
@@ -186,5 +244,74 @@ mod tests {
         let mut bad = block;
         bad["file"]["file"]["url"] = json!("https://evil.test/a");
         assert!(native_download_url(&bad, ID, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn native_download_wire_is_credential_free_and_bounded() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/image"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(b"\x89PNG\r\n\x1a\nsynthetic".to_vec()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let block = json!({"id":ID,"object":"block","type":"image","image":{"type":"file","file":{"url":"https://prod-files-secure.s3.us-west-2.amazonaws.com/image?synthetic=1"}}});
+        let destination = DownloadDestination {
+            loopback: Some(server.uri()),
+        };
+        let result = download_block_loopback(
+            &block,
+            ID,
+            true,
+            &CancellationToken::new(),
+            destination.loopback.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["contentType"], "image/png");
+        assert_eq!(result["byteCount"], 17);
+        assert_eq!(
+            result["dataBase64"],
+            STANDARD.encode(b"\x89PNG\r\n\x1a\nsynthetic")
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].headers.contains_key("authorization"));
+        assert_eq!(requests[0].url.query(), Some("synthetic=1"));
+    }
+
+    #[tokio::test]
+    async fn native_download_rejects_redirect_and_oversize_without_leaking_body() {
+        for response in [
+            ResponseTemplate::new(302).insert_header("Location", "/target"),
+            ResponseTemplate::new(200).set_body_bytes(vec![b'x'; MAX_TRANSFER_BYTES + 1]),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(path("/file"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(path("/target"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&server)
+                .await;
+            let block = json!({"id":ID,"object":"block","type":"file","file":{"type":"file","file":{"url":"https://prod-files-secure.s3.us-west-2.amazonaws.com/file"}}});
+            let result = download_block_with(
+                &block,
+                ID,
+                false,
+                &CancellationToken::new(),
+                &DownloadDestination {
+                    loopback: Some(server.uri()),
+                },
+            )
+            .await;
+            assert!(matches!(result, Err(ResolveError::Download)));
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
     }
 }

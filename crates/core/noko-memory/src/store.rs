@@ -206,3 +206,9 @@ impl<'a> MemoryStore<'a> {
 
 /// Workflow-scoped durable record APIs.
 pub mod records;
+
+/// Atomic snapshot operations.
+pub mod snapshot;
+
+/// Durable scoped FIFO operations.
+pub mod queue;

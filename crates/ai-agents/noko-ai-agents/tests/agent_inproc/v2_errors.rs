@@ -14,6 +14,7 @@ enum Outcome {
     CancelledThenOk,
     CancelledThenError,
     Complete,
+    Limited,
 }
 
 struct TestExecutor(Outcome);
@@ -59,7 +60,7 @@ impl Session for TestSession {
                 }
                 Outcome::Invalid => return Err(AgentError::InvalidParams("invalid input".into())),
                 Outcome::CancelledThenOk | Outcome::CancelledThenError => cancel.cancelled().await,
-                Outcome::CancelledResult | Outcome::Complete => {}
+                Outcome::CancelledResult | Outcome::Complete | Outcome::Limited => {}
             }
             if matches!(self.0, Outcome::CancelledThenError) {
                 return Err(AgentError::Transport {
@@ -74,6 +75,8 @@ impl Session for TestSession {
                 usage: None,
                 stop_reason: if matches!(self.0, Outcome::CancelledResult) {
                     "cancelled"
+                } else if matches!(self.0, Outcome::Limited) {
+                    "max_tokens"
                 } else {
                     "end_turn"
                 }
@@ -188,6 +191,7 @@ async fn v2_outcomes_settle_pending_tools_before_idle() {
         (Outcome::CancelledThenOk, "cancelled", "failed", None),
         (Outcome::CancelledThenError, "cancelled", "failed", None),
         (Outcome::Complete, "end_turn", "completed", None),
+        (Outcome::Limited, "max_tokens", "failed", None),
     ] {
         let (frames, _) = exercise(outcome, 2).await;
         let idle = frames.last().unwrap();
@@ -202,7 +206,10 @@ async fn v2_outcomes_settle_pending_tools_before_idle() {
             assert!(idle.get("_meta").is_none());
         } else {
             assert!(idle.get("error").is_none());
-            assert_eq!(idle.get("_meta").is_some(), stop == "end_turn");
+            assert_eq!(
+                idle.get("_meta").is_some(),
+                stop == "end_turn" || stop == "max_tokens"
+            );
         }
     }
 }

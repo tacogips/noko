@@ -1,7 +1,7 @@
 //! Interactive, confined implementation of the browser bridge.
 use super::{
-    BrowserBridge, BrowserError, GuardedFetch, MAX_RESPONSE_BYTES, Mediator, RouteRequest,
-    StagedBridge,
+    BrowserBridge, BrowserError, BrowserPage, GuardedFetch, MAX_RESPONSE_BYTES, Mediator,
+    RouteRequest, StagedBridge,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use noko_procrun::{InteractiveChild, ShutdownProof};
@@ -37,6 +37,8 @@ pub struct ConfinedBrowserBridge {
     fixture: Option<&'static str>,
     #[cfg(test)]
     stage_failure: Option<bool>,
+    #[cfg(all(test, not(target_os = "linux")))]
+    fixture_needs_witness: bool,
 }
 #[derive(Serialize)]
 struct Config<'a> {
@@ -44,6 +46,7 @@ struct Config<'a> {
     timeout_ms: u64,
     wait_ms: u64,
     max_text_chars: usize,
+    projection: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +64,9 @@ enum Frame {
     },
     Result {
         result: String,
+    },
+    PageResult {
+        page: BrowserPage,
     },
 }
 #[derive(Serialize)]
@@ -249,7 +255,32 @@ impl BrowserBridge for ConfinedBrowserBridge {
         mediator: &'a mut Mediator<'_, F>,
     ) -> Pin<Box<dyn Future<Output = Result<String, BrowserError>> + Send + 'a>> {
         Box::pin(async move {
-            if url.len() > 4096 || max_text_chars == 0 || max_text_chars > 20_000 {
+            self.render_inner(url, wait, max_text_chars, mediator, false)
+                .await
+                .map(|page| page.text)
+        })
+    }
+    fn render_page<'a, F: GuardedFetch + Sync>(
+        &'a self,
+        url: &'a str,
+        wait: Duration,
+        max_text_chars: usize,
+        mediator: &'a mut Mediator<'_, F>,
+    ) -> Pin<Box<dyn Future<Output = Result<BrowserPage, BrowserError>> + Send + 'a>> {
+        self.render_inner(url, wait, max_text_chars, mediator, true)
+    }
+}
+impl ConfinedBrowserBridge {
+    fn render_inner<'a, F: GuardedFetch + Sync>(
+        &'a self,
+        url: &'a str,
+        wait: Duration,
+        max_text_chars: usize,
+        mediator: &'a mut Mediator<'_, F>,
+        projection: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<BrowserPage, BrowserError>> + Send + 'a>> {
+        Box::pin(async move {
+            if url.len() > 4096 || max_text_chars == 0 || max_text_chars > 50_000 {
                 return Err(BrowserError::Blocked);
             }
             let initial = mediator
@@ -297,7 +328,11 @@ impl BrowserBridge for ConfinedBrowserBridge {
             // Dropping a future can kill the original process group, but cannot attest to
             // detached descendants. Keep the private stage until normal shutdown is verified.
             let (child, needs_witness) = if let Some(child) = fixture_child {
-                (child, false)
+                #[cfg(all(test, not(target_os = "linux")))]
+                let needs_witness = self.fixture_needs_witness;
+                #[cfg(any(not(test), target_os = "linux"))]
+                let needs_witness = false;
+                (child, needs_witness)
             } else {
                 let host = HostPaths {
                     app_root: self.app_root.clone(),
@@ -368,9 +403,12 @@ impl BrowserBridge for ConfinedBrowserBridge {
                 timeout_ms: remaining.as_millis().min(u64::MAX as u128) as u64,
                 wait_ms: wait.as_millis().min(u64::MAX as u128) as u64,
                 max_text_chars,
+                projection,
             };
             let cancel = mediator.cancel.clone();
             let deadline = mediator.deadline;
+            let mut admitted_url: Option<String> = None;
+            let mut root_identity: Option<(String, String)> = None;
             let operation = async {
                 write_json(&mut running.child, &cfg).await?;
                 loop {
@@ -385,7 +423,42 @@ impl BrowserBridge for ConfinedBrowserBridge {
                             {
                                 return Err(BrowserError::Failed);
                             }
-                            return Ok(result);
+                            if projection {
+                                return Err(BrowserError::Failed);
+                            }
+                            return Ok(BrowserPage {
+                                url: String::new(),
+                                title: String::new(),
+                                text: result,
+                                links: Vec::new(),
+                                published_at: None,
+                            });
+                        }
+                        Frame::PageResult { page } => {
+                            if !projection || initial.is_some() || mediator.failed {
+                                return Err(BrowserError::Failed);
+                            }
+                            let actual =
+                                crate::url::parse_destination(&page.url, mediator.blocked_hosts)
+                                    .map_err(|_| BrowserError::Failed)?;
+                            let mut network = actual.clone();
+                            network.set_fragment(None);
+                            if admitted_url.as_deref() != Some(network.as_str())
+                                || page.url.len() > 4096
+                                || page.title.chars().count() > 500
+                                || page.text.chars().count() > max_text_chars
+                                || page.links.len() > 200
+                                || page.links.iter().any(|link| link.len() > 4096)
+                                || serde_json::to_vec(&page.links)
+                                    .map_or(true, |links| links.len() > 128 * 1024 + 1)
+                                || page
+                                    .published_at
+                                    .as_ref()
+                                    .is_some_and(|d| d.chars().count() > 80)
+                            {
+                                return Err(BrowserError::Failed);
+                            }
+                            return Ok(page);
                         }
                         Frame::Route {
                             url,
@@ -415,6 +488,7 @@ impl BrowserBridge for ConfinedBrowserBridge {
                                     return Err(BrowserError::Failed);
                                 }
                                 mediator.hops.register_initial(&target_id, &request_id)?;
+                                root_identity = Some((target_id.clone(), frame_id.clone()));
                                 initial.take().ok_or(BrowserError::Failed)
                             } else {
                                 mediator
@@ -433,6 +507,21 @@ impl BrowserBridge for ConfinedBrowserBridge {
                             };
                             let reply = match response {
                                 Ok(response) => {
+                                    if main_navigation {
+                                        if root_identity.as_ref()
+                                            != Some(&(target_id.clone(), frame_id.clone()))
+                                        {
+                                            return Err(BrowserError::Failed);
+                                        }
+                                        let mut admitted = crate::url::parse_destination(
+                                            &response.url,
+                                            mediator.blocked_hosts,
+                                        )
+                                        .map_err(|_| BrowserError::Failed)?;
+                                        admitted.set_fragment(None);
+                                        admitted_url =
+                                            (response.status == 200).then(|| admitted.to_string());
+                                    }
                                     if response.body.len() > MAX_RESPONSE_BYTES {
                                         return Err(BrowserError::Failed);
                                     }
@@ -519,6 +608,12 @@ impl BrowserBridge for ConfinedBrowserBridge {
                         if needs_witness {
                             let witness = running.witness.as_ref().ok_or(BrowserError::Failed)?;
                             wait_for_namespace_exit(witness).await?;
+                        }
+                        // A host process exiting on other platforms does not prove
+                        // that its detached browser descendants have stopped.
+                        #[cfg(not(target_os = "linux"))]
+                        if needs_witness {
+                            return Err(BrowserError::Failed);
                         }
                         Ok(text)
                     };

@@ -290,3 +290,194 @@ async fn canonical_credential_precedes_legacy_credential() {
     );
     assert_eq!(transport.count.load(Ordering::SeqCst), 0);
 }
+
+// These tests use the production HTTP transport against a synthetic loopback token endpoint.
+async fn wire_provider(
+    response: wiremock::ResponseTemplate,
+) -> (wiremock::MockServer, ServiceCredentialProvider) {
+    use wiremock::{
+        Mock, MockServer,
+        matchers::{method, path},
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(response)
+        .mount(&server)
+        .await;
+    let oauth = OAuthClient::new(
+        Arc::new(noko_oauth::HttpxOAuthTransport::new()),
+        format!("{}/token", server.uri()),
+    );
+    let provider = ServiceCredentialProvider::external(
+        stored(),
+        "client + id".into(),
+        SecretString::new("client+secret &"),
+        oauth,
+    )
+    .expect("provider");
+    (server, provider)
+}
+
+async fn wire_form(server: &wiremock::MockServer) -> std::collections::HashMap<String, String> {
+    let requests = server.received_requests().await.expect("request log");
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(
+        request
+            .headers
+            .get("content-type")
+            .expect("content type")
+            .to_str()
+            .expect("header"),
+        "application/x-www-form-urlencoded"
+    );
+    assert_eq!(
+        request
+            .headers
+            .get("accept")
+            .expect("accept")
+            .to_str()
+            .expect("header"),
+        "application/json"
+    );
+    url::form_urlencoded::parse(&request.body)
+        .into_owned()
+        .collect()
+}
+
+#[tokio::test]
+async fn refresh_grant_round_trips_form_and_caches_response() {
+    let (server, provider) = wire_provider(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"access_token":"wire-token", "refresh_token":"rotated-token", "expires_in":3600}))).await;
+    for _ in 0..2 {
+        assert_eq!(
+            provider
+                .token(false, 100, CancellationToken::new())
+                .await
+                .expect("refresh")
+                .expose_secret(),
+            "wire-token"
+        );
+    }
+    let form = wire_form(&server).await;
+    assert_eq!(form.len(), 4);
+    assert_eq!(form["grant_type"], "refresh_token");
+    assert_eq!(form["client_id"], "client + id");
+    assert_eq!(form["client_secret"], "client+secret &");
+    assert_eq!(form["refresh_token"], "refresh-secret");
+}
+
+#[tokio::test]
+async fn refresh_grant_rejects_invalid_rapt_over_wire() {
+    let (server, provider) = wire_provider(wiremock::ResponseTemplate::new(400).set_body_json(serde_json::json!({"error":"invalid_grant", "error_subtype":"invalid_rapt", "error_description":"refresh-secret client+secret &"}))).await;
+    let error = provider
+        .token(false, 100, CancellationToken::new())
+        .await
+        .expect_err("rejected grant");
+    assert_reauth(error);
+    let form = wire_form(&server).await;
+    assert_eq!(form["grant_type"], "refresh_token");
+}
+
+#[tokio::test]
+async fn service_account_grant_sends_signed_assertion_and_handles_response() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"access_token":"wire-signed-token", "expires_in":3600}),
+        ))
+        .mount(&server)
+        .await;
+    let key = include_str!("../../../../sdk/noko-google-auth/tests/fixtures/rs256-test-pkcs8.pem");
+    let data = serde_json::json!({"client_email":"service@example.invalid", "private_key":key, "private_key_id":"key-id"}).to_string();
+    let oauth = OAuthClient::new(
+        Arc::new(noko_oauth::HttpxOAuthTransport::new()),
+        format!("{}/token", server.uri()),
+    );
+    let provider =
+        ServiceCredentialProvider::service_account(data.as_bytes(), "scope-a".into(), oauth)
+            .expect("provider");
+    for _ in 0..2 {
+        assert_eq!(
+            provider
+                .token(false, 100, CancellationToken::new())
+                .await
+                .expect("grant")
+                .expose_secret(),
+            "wire-signed-token"
+        );
+    }
+    let form = wire_form(&server).await;
+    assert_eq!(form.len(), 2);
+    assert_eq!(
+        form["grant_type"],
+        "urn:ietf:params:oauth:grant-type:jwt-bearer"
+    );
+    let parts: Vec<_> = form["assertion"].split('.').collect();
+    assert_eq!(parts.len(), 3);
+    let claims: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).expect("base64")).expect("claims");
+    assert_eq!(claims["iss"], "service@example.invalid");
+    assert_eq!(claims["aud"], "https://oauth2.googleapis.com/token");
+    assert_eq!(claims["scope"], "scope-a");
+    assert_eq!(claims["iat"], 100);
+    assert_eq!(claims["exp"], 3700);
+    assert!(
+        !URL_SAFE_NO_PAD
+            .decode(parts[2])
+            .expect("signature")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn service_account_grant_rejects_provider_error_over_wire() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({"error":"invalid_grant"})),
+        )
+        .mount(&server)
+        .await;
+    let key = include_str!("../../../../sdk/noko-google-auth/tests/fixtures/rs256-test-pkcs8.pem");
+    let data = serde_json::json!({"client_email":"service@example.invalid", "private_key":key})
+        .to_string();
+    let oauth = OAuthClient::new(
+        Arc::new(noko_oauth::HttpxOAuthTransport::new()),
+        format!("{}/token", server.uri()),
+    );
+    let provider =
+        ServiceCredentialProvider::service_account(data.as_bytes(), "scope-a".into(), oauth)
+            .expect("provider");
+    assert!(matches!(
+        provider.token(false, 100, CancellationToken::new()).await,
+        Err(ServiceError::OAuth)
+    ));
+    let form = wire_form(&server).await;
+    assert_eq!(
+        form["grant_type"],
+        "urn:ietf:params:oauth:grant-type:jwt-bearer"
+    );
+}
+
+#[tokio::test]
+async fn refresh_grant_rejects_malformed_success_response() {
+    let (server, provider) =
+        wire_provider(wiremock::ResponseTemplate::new(200).set_body_string("not json")).await;
+    assert!(matches!(
+        provider.token(false, 100, CancellationToken::new()).await,
+        Err(ServiceError::OAuth)
+    ));
+    assert_eq!(wire_form(&server).await["grant_type"], "refresh_token");
+}

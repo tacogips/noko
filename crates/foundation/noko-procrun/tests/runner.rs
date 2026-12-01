@@ -170,6 +170,7 @@ async fn normal_exit_sweeps_pipe_holding_grandchild() {
     .await
     .unwrap()
     .unwrap();
+    assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
     assert_eq!(result.survivors, 0);
     let pid: i32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
     assert_eq!(

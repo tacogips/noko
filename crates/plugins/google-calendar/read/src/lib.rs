@@ -79,9 +79,11 @@ impl CalendarReader {
         if !status.is_success() {
             return Err(ReadError::Status(status.as_u16()));
         }
-        let body = read_body(response, MAX_BODY)
-            .await
-            .map_err(|_| ReadError::Response)?;
+        let body = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ReadError::Transport),
+            body = read_body(response, MAX_BODY) => body.map_err(|_| ReadError::Response)?,
+        };
         serde_json::from_slice(&body).map_err(|_| ReadError::Response)
     }
 

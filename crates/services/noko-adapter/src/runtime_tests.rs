@@ -97,6 +97,23 @@ fn adapter_with_backend(
     cancel: CancellationToken,
     backend: AgentBackend,
 ) -> AgentAdapter {
+    adapter_with_cleanup(
+        executor,
+        handler,
+        deadline,
+        cancel,
+        backend,
+        Duration::from_secs(1),
+    )
+}
+fn adapter_with_cleanup(
+    executor: Arc<dyn Executor>,
+    handler: Arc<dyn ClientHandler>,
+    deadline: Duration,
+    cancel: CancellationToken,
+    backend: AgentBackend,
+    cleanup_timeout: Duration,
+) -> AgentAdapter {
     let env = EnvMap::new();
     let vendor = backend.vendor();
     let config = SessionConfig {
@@ -145,7 +162,7 @@ fn adapter_with_backend(
         },
         cancel,
         deadline,
-        cleanup_timeout: Duration::from_secs(1),
+        cleanup_timeout,
         redactor,
     })
     .unwrap()
@@ -519,9 +536,14 @@ while IFS= read -r ignored; do :; done
         driver: CodexDriver::new(Arc::new(noko_clock::SystemClock)),
         executable: executable.to_string_lossy().into_owned(),
     });
-    let adapter = adapter(
+    // The real Codex driver can spend up to its two-second process-group grace
+    // period stopping this fixture; leave room for the rest of host shutdown.
+    let adapter = adapter_with_cleanup(
         executor,
         Arc::new(Handler::default()),
+        Duration::from_secs(5),
+        CancellationToken::new(),
+        AgentBackend::Codex,
         Duration::from_secs(5),
     );
     let events = Arc::new(Events::default());
@@ -530,6 +552,7 @@ while IFS= read -r ignored; do :; done
         step_envelope: serde_json::from_value(json!({"executionId":"attempt","stepId":"node"}))
             .unwrap(),
         cancel: CancellationToken::new(),
+        teardown_timeout: std::time::Duration::from_secs(1),
         events: events.clone(),
     };
     let result = adapter.execute_monitored(&payload(), &context).await;

@@ -41,6 +41,7 @@ default-members = [
     "crates/core/noko-retention",
     "crates/core/noko-registry",
     "crates/core/noko-pkg",
+    "crates/core/noko-gitexec",
     "crates/services/noko-sandbox",
     "crates/services/noko-plugin",
     "crates/services/noko-publicweb",
@@ -76,7 +77,7 @@ fancy-regex = { version = "=0.20.2" }
 regex = { version = "=1.13.2" }
 regex-syntax = { version = "=0.8.12" }
 ring = { version = "=0.17.14" }
-rusqlite = { version = "=0.43.0", features = ["bundled", "modern_sqlite", "backup", "functions", "vtab"] }
+rusqlite = { version = "=0.43.0", features = ["bundled", "modern_sqlite", "backup", "functions", "vtab", "serialize"] }
 sqlite-plugin = { version = "=0.11.0", default-features = false, features = ["static"] }
 bindgen = { version = "=0.72.1", default-features = false, features = ["runtime"] }
 nix = { version = "=0.28.0", default-features = false, features = ["fs"] }

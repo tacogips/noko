@@ -20,7 +20,9 @@ use crate::dispatch::driver::DispatchDriver;
 
 use super::{
     dispatch::MonitoredOutput,
-    execution::{PublishedStepRoute, StagedStepOutput, StepFailure, StepPublication},
+    execution::{
+        FanoutPublication, PublishedStepRoute, StagedStepOutput, StepFailure, StepPublication,
+    },
 };
 
 const RECEIPT_VERSION: u8 = 1;
@@ -31,6 +33,8 @@ const MAX_DYNAMIC_SCHEMA_BYTES: usize = 1_000_000;
 pub enum LocalRouteError {
     #[error("workflow needs a nonlocal publication driver")]
     NonlocalTransition,
+    #[error("fanout route is unsupported by local publication: {reason}")]
+    UnsupportedFanout { step: String, reason: &'static str },
     #[error("local publication workflow binding is invalid")]
     InvalidWorkflow,
     #[error("output contract is unsupported by local publication")]
@@ -78,13 +82,30 @@ impl LocalRoutePublisher {
         workflow: Arc<ValidatedWorkflow>,
         payloads: &NodePayloads,
     ) -> Result<Self, LocalRouteError> {
-        if workflow
-            .definition
-            .transitions()
-            .iter()
-            .any(|transition| !matches!(transition.target, TransitionTarget::Local { .. }))
-        {
+        if workflow.definition.transitions().iter().any(|transition| {
+            !matches!(
+                transition.target,
+                TransitionTarget::Local { .. } | TransitionTarget::Fanout { .. }
+            )
+        }) {
             return Err(LocalRouteError::NonlocalTransition);
+        }
+        for transition in workflow.definition.transitions() {
+            if let TransitionTarget::Fanout {
+                fanout_decl,
+                external_workflow_id,
+                ..
+            } = &transition.target
+                && let Some(reason) = super::fanout_support::unsupported_local_fanout(
+                    fanout_decl,
+                    external_workflow_id.is_some(),
+                )
+            {
+                return Err(LocalRouteError::UnsupportedFanout {
+                    step: transition.from_step_id.to_string(),
+                    reason,
+                });
+            }
         }
         let source = workflow.definition.authored();
         let mut contracts = BTreeMap::new();
@@ -143,11 +164,14 @@ impl LocalRoutePublisher {
         let mut selected = None;
         let mut predicates = None;
         for (index, transition) in self.outgoing(&step.step.id).enumerate() {
-            let TransitionTarget::Local {
-                condition, label, ..
-            } = &transition.target
-            else {
-                return Err("local publication encountered a nonlocal transition".into());
+            let (condition, label) = match &transition.target {
+                TransitionTarget::Local {
+                    condition, label, ..
+                }
+                | TransitionTarget::Fanout {
+                    condition, label, ..
+                } => (condition, label),
+                _ => return Err("local publication encountered a nonlocal transition".into()),
             };
             if !matches_label(label.as_ref(), &when, &payload) {
                 continue;
@@ -217,11 +241,16 @@ impl LocalRoutePublisher {
             .outgoing(&step.step.id)
             .nth(index)
             .ok_or_else(invalid)?;
-        let TransitionTarget::Local {
-            to_step_id, label, ..
-        } = &edge.target
-        else {
-            return Err(invalid());
+        let (to_step_id, label) = match &edge.target {
+            TransitionTarget::Local {
+                to_step_id, label, ..
+            } => (to_step_id, label),
+            TransitionTarget::Fanout {
+                join_step_id,
+                label,
+                ..
+            } => (join_step_id, label),
+            _ => return Err(invalid()),
         };
         Ok(PublishedStepRoute {
             next_step_id: Some(to_step_id.clone()),
@@ -254,6 +283,7 @@ impl MonitoredOutput for LocalRoutePublisher {
                 kind: FailureKind::InvalidOutput,
                 message,
                 rerun_restart: None,
+                teardown: None,
             })
     }
 
@@ -309,8 +339,31 @@ impl MonitoredOutput for LocalRoutePublisher {
         } else {
             None
         };
+        let receipt: LocalRouteReceipt = serde_json::from_value(
+            execution
+                .pending_route_publication()
+                .ok_or("missing route receipt")?,
+        )
+        .map_err(|_| "invalid route receipt")?;
+        let fanout = receipt
+            .selected
+            .and_then(|index| self.outgoing(&step.step.id).nth(index))
+            .and_then(|edge| match &edge.target {
+                TransitionTarget::Fanout {
+                    fanout_decl,
+                    target_step_id,
+                    external_workflow_id,
+                    ..
+                } => Some(FanoutPublication {
+                    declaration: (**fanout_decl).clone(),
+                    target_step_id: target_step_id.clone(),
+                    external: external_workflow_id.is_some(),
+                }),
+                _ => None,
+            });
         Ok(StepPublication {
-            deliver_accepted_output: route.next_step_id.is_some(),
+            deliver_accepted_output: fanout.is_none() && route.next_step_id.is_some(),
+            fanout,
             accepted_review,
             route,
         })

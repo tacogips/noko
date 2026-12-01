@@ -16,6 +16,15 @@ pub struct AttemptResult<T> {
     pub outcome: RaceOutcome,
     pub completion: Option<Result<T, JoinError>>,
     pub replacement_allowed: bool,
+    pub teardown: TeardownResult,
+}
+
+/// Whether an interrupted attempt was proved stopped within its teardown budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeardownResult {
+    NotRequired,
+    Verified,
+    Unverified,
 }
 
 /// Teardown proof policy and maximum time allowed to obtain proof.
@@ -67,10 +76,15 @@ where
             outcome,
             completion: completed,
             replacement_allowed: false,
+            teardown: TeardownResult::NotRequired,
         };
     }
 
     ctx.cancel.cancel();
+    // Existing routes keep their established cancellation and cleanup ordering.
+    // In particular, monitored work must finish before its external stop hook runs.
+    // A bounded return requires a durable owner fence, which this entry point lacks.
+    let mut proof_verified = false;
     let replacement_allowed = match teardown.policy {
         LegacyTeardownPolicy::Monitored => {
             if completed.is_none() {
@@ -83,11 +97,12 @@ where
                 completed = tasks.join_next().await;
             }
             if completed.as_ref().is_some_and(Result::is_ok) {
-                tokio::select! {
+                proof_verified = tokio::select! {
                     biased;
                     result = hook.stop_and_wait(&ctx) => result.is_ok(),
                     () = clock.sleep(teardown.timeout) => false,
-                }
+                };
+                proof_verified
             } else {
                 false
             }
@@ -109,6 +124,7 @@ where
             if completed.is_none() {
                 completed = tasks.join_next().await;
             }
+            proof_verified = proved;
             proved
         }
     };
@@ -117,6 +133,39 @@ where
         outcome,
         completion: completed,
         replacement_allowed: replacement_allowed && outcome != RaceOutcome::ParentCancel,
+        teardown: if proof_verified {
+            TeardownResult::Verified
+        } else {
+            TeardownResult::Unverified
+        },
+    }
+}
+
+/// Obtain explicit proof after an adapter fails during normal completion.
+pub(crate) async fn verify_failed_completion<T, E>(
+    result: &mut AttemptResult<Result<T, E>>,
+    policy: &LegacyTeardownPolicy,
+    clock: &dyn Clock,
+    ctx: &AttemptExecutionContext,
+    timeout: Duration,
+) {
+    if result.outcome != RaceOutcome::NormalCompletion
+        || matches!(&result.completion, Some(Ok(Ok(_))))
+    {
+        return;
+    }
+    if let LegacyTeardownPolicy::VerifiedBy(hook)
+    | LegacyTeardownPolicy::MonitoredVerifiedBy(hook) = policy
+    {
+        result.teardown = if tokio::select! {
+            biased;
+            proof = hook.stop_and_wait(ctx) => proof.is_ok(),
+            () = clock.sleep(timeout) => false,
+        } {
+            TeardownResult::Verified
+        } else {
+            TeardownResult::Unverified
+        };
     }
 }
 
@@ -144,6 +193,7 @@ mod tests {
                 step_id: StepId::new("step").unwrap(),
             },
             cancel: CancellationToken::new(),
+            teardown_timeout: std::time::Duration::from_secs(1),
             events: Arc::new(Sink),
         }
     }
@@ -168,7 +218,35 @@ mod tests {
         .await;
         assert_eq!(result.outcome, RaceOutcome::SupervisorDeadline);
         assert!(!result.replacement_allowed);
+        assert_eq!(result.teardown, TeardownResult::Unverified);
         assert!(cancel.is_cancelled());
+    }
+    #[tokio::test]
+    async fn monitored_cleanup_is_not_aborted_by_teardown_budget() {
+        let clock = Arc::new(noko_clock::SystemClock);
+        let ctx = context();
+        let cancel = ctx.cancel.clone();
+        let result = supervise_attempt(
+            clock.clone(),
+            CancellationToken::new(),
+            ctx,
+            Some(clock.now()),
+            CancellationToken::new(),
+            TeardownOptions {
+                policy: LegacyTeardownPolicy::Monitored,
+                timeout: Duration::from_millis(1),
+            },
+            async move {
+                cancel.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                17
+            },
+        )
+        .await;
+        assert_eq!(result.outcome, RaceOutcome::SupervisorDeadline);
+        assert_eq!(result.teardown, TeardownResult::Unverified);
+        assert!(result.replacement_allowed);
+        assert_eq!(result.completion.unwrap().unwrap(), 17);
     }
     #[tokio::test]
     async fn completed_work_is_returned() {
@@ -260,6 +338,50 @@ mod tests {
             assert_eq!(result.outcome, RaceOutcome::SupervisorDeadline);
             assert!(hook.called.load(Ordering::SeqCst));
             assert_eq!(result.replacement_allowed, succeeds);
+        }
+    }
+    #[tokio::test]
+    async fn normal_adapter_failure_requires_hook_proof() {
+        use crate::dispatch::LegacyTeardownHook;
+        use noko_session::AdapterError;
+
+        struct Proof(u8);
+        impl LegacyTeardownHook for Proof {
+            fn stop_and_wait<'a>(
+                &'a self,
+                _: &'a AttemptExecutionContext,
+            ) -> AdapterFuture<'a, ()> {
+                Box::pin(async move {
+                    match self.0 {
+                        0 => Ok(()),
+                        1 => Err(AdapterError("unverified".into())),
+                        _ => std::future::pending().await,
+                    }
+                })
+            }
+        }
+        for (mode, expected) in [
+            (0, TeardownResult::Verified),
+            (1, TeardownResult::Unverified),
+            (2, TeardownResult::Unverified),
+        ] {
+            let mut tasks = JoinSet::new();
+            tasks.spawn(async { Err::<(), _>(AdapterError("adapter failed".into())) });
+            let mut result = AttemptResult {
+                outcome: RaceOutcome::NormalCompletion,
+                completion: tasks.join_next().await,
+                replacement_allowed: false,
+                teardown: TeardownResult::NotRequired,
+            };
+            verify_failed_completion(
+                &mut result,
+                &LegacyTeardownPolicy::MonitoredVerifiedBy(Arc::new(Proof(mode))),
+                &noko_clock::SystemClock,
+                &context(),
+                Duration::from_millis(1),
+            )
+            .await;
+            assert_eq!(result.teardown, expected);
         }
     }
     #[tokio::test]

@@ -123,6 +123,7 @@ async fn fail_stop_drop_child() {
         step_envelope: serde_json::from_value(json!({"executionId":"attempt","stepId":"node"}))
             .unwrap(),
         cancel: CancellationToken::new(),
+        teardown_timeout: std::time::Duration::from_secs(1),
         events: Arc::new(Events),
     };
     let payload = NodePayload {
@@ -174,13 +175,22 @@ async fn dropped_fenced_lifecycle_remains_owned() {
     for name in ["app", "owner", "state", "work"] {
         fs::create_dir(root.join(name)).unwrap();
     }
-    let exit = Command::new(env::current_exe().unwrap())
+    let output = Command::new(env::current_exe().unwrap())
         .args(["--exact", "fail_stop_drop_child"])
         .env_clear()
         .env(CHILD_ROOT, &root)
-        .status()
+        .output()
         .unwrap();
-    assert!(exit.success());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "child test did not run: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     assert_eq!(
         make_pool(&root)
             .acquire(1, Instant::now() + WAIT, &CancellationToken::new())

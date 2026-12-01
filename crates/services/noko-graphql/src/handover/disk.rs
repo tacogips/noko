@@ -216,6 +216,66 @@ fn transaction<T>(
     });
     result.map_err(|_| failure.unwrap_or(HandoverErrorCode::Internal))
 }
+
+// Handover cannot yet carry the version-two timeout contract to its successor.
+// Inspect the source in the same write transaction, before reserving a lease.
+fn ensure_takeover_admission(
+    tx: &Tx<'_>,
+    task: &TaskId,
+    handover: &HandoverId,
+) -> Result<(), HandoverErrorCode> {
+    let (owner, admission): (bool, Option<Vec<u8>>) = tx
+        .connection()
+        .query_row(
+            "SELECT o.session_id IS NOT NULL, a.admission_json FROM work_handovers h
+             LEFT JOIN workflow_execution_owners o ON o.session_id=h.session_id
+             LEFT JOIN workflow_execution_admissions a ON a.session_id=h.session_id
+             WHERE h.id=?1 AND h.task_id=?2 AND h.session_id IS NOT NULL",
+            [handover.as_str(), task.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| HandoverErrorCode::Conflict)?;
+    match admission {
+        None if !owner => Ok(()),
+        Some(bytes) => {
+            let value: Value =
+                serde_json::from_slice(&bytes).map_err(|_| HandoverErrorCode::Conflict)?;
+            if value.get("defaultTimeoutMs").is_some() {
+                return Err(HandoverErrorCode::Conflict);
+            }
+            if value.get("version").and_then(Value::as_u64) == Some(1) {
+                return Ok(());
+            }
+            // Work Start has its own admission format. Accept it only when its
+            // immutable identity matches the durable source claim, attempt,
+            // placement and lease, including after the report released the lease.
+            let exact: bool = tx.connection().query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_handovers h
+                 JOIN workflow_execution_owners o ON o.session_id=h.session_id
+                 JOIN workflow_execution_admissions d ON d.session_id=h.session_id
+                 JOIN workflow_session_claims c ON c.session_id=h.session_id AND c.owner=o.owner
+                 JOIN work_attempts a ON a.session_id=h.session_id AND a.task_id=h.task_id
+                 JOIN work_leases l ON l.session_id=a.session_id
+                 JOIN work_evidence e ON e.id='evidence-placement-' || a.attempt_id
+                     AND e.task_id=a.task_id AND e.session_id=a.session_id
+                 WHERE h.id=?1 AND h.task_id=?2 AND c.phase='released'
+                   AND json_extract(d.admission_json,'$.kind')='workStart'
+                   AND json_extract(d.admission_json,'$.taskId')=a.task_id
+                   AND json_extract(d.admission_json,'$.attemptId')=a.attempt_id
+                   AND json_extract(d.admission_json,'$.sessionId')=a.session_id
+                   AND json_extract(d.admission_json,'$.workflowId')=o.workflow_name
+                   AND json_extract(d.admission_json,'$.attemptGeneration')=a.generation
+                   AND json_extract(d.admission_json,'$.claimGeneration')=c.generation
+                   AND json_extract(d.admission_json,'$.fence')=l.fence
+                   AND json_extract(e.payload_json,'$.kind')='placement'
+                   AND json_extract(d.admission_json,'$.hostId')=json_extract(e.payload_json,'$.hostId'))",
+                [handover.as_str(), task.as_str()], |row| row.get(0),
+            ).map_err(|_| HandoverErrorCode::Conflict)?;
+            exact.then_some(()).ok_or(HandoverErrorCode::Conflict)
+        }
+        None => Err(HandoverErrorCode::Conflict),
+    }
+}
 fn transition(error: TransitionError) -> HandoverErrorCode {
     match error {
         TransitionError::NotFound => HandoverErrorCode::NotFound,
@@ -555,6 +615,7 @@ impl TaskHandoverProvider for HostTaskHandoverProvider {
                 DecisionId::new(id("decision")).map_err(|_| HandoverErrorCode::Internal)?;
             let session_id = id("session");
             transaction(&store, |tx| {
+                ensure_takeover_admission(tx, &task_id, &handover_id)?;
                 let now = clock.now();
                 let reservation = takeover::reserve(
                     tx,
@@ -573,6 +634,27 @@ impl TaskHandoverProvider for HostTaskHandoverProvider {
                     },
                 )
                 .map_err(transition)?;
+                tx.connection()
+                    .execute_batch(
+                        "CREATE TABLE IF NOT EXISTS handover_no_timeout_admissions (
+                            session_id TEXT PRIMARY KEY, task_id TEXT NOT NULL,
+                            attempt_id TEXT NOT NULL, fence INTEGER NOT NULL,
+                            host_id TEXT NOT NULL
+                        )",
+                    )
+                    .map_err(|_| HandoverErrorCode::Internal)?;
+                tx.connection()
+                    .execute(
+                        "INSERT INTO handover_no_timeout_admissions VALUES(?1,?2,?3,?4,?5)",
+                        [
+                            session_id.as_str(),
+                            task_id.as_str(),
+                            attempt_id.as_str(),
+                            &reservation.fence.to_string(),
+                            placement.host_id.as_str(),
+                        ],
+                    )
+                    .map_err(|_| HandoverErrorCode::Internal)?;
                 let answer = reservation
                     .answer
                     .map(|answer| {
@@ -707,8 +789,27 @@ impl TaskHandoverProvider for HostTaskHandoverProvider {
                     if let Some(receipt) = report::authorize(tx, &preflight).map_err(transition)? {
                         receipt
                     } else {
-                        host.verify_report(&actor, &binding, &snapshot)?;
-                        let continuation = host.continuation(&actor, &binding, &snapshot)?;
+                        // A staged suspension is durable evidence from the trusted
+                        // runtime. It remains usable after the host registry is lost
+                        // on restart, provided the authenticated placement and exact
+                        // persisted snapshot still match.
+                        let continuation = match host.verify_report(&actor, &binding, &snapshot) {
+                            Ok(()) => host.continuation(&actor, &binding, &snapshot)?,
+                            Err(HandoverErrorCode::Unauthorized) => {
+                                let placement_matches: bool = tx.connection().query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM work_evidence WHERE id=?1 AND task_id=?2 AND session_id=?3 AND json_extract(payload_json, '$.kind')='placement' AND json_extract(payload_json, '$.hostId')=?4)",
+                                    [&format!("evidence-placement-{}", binding.attempt_id), &binding.task_id, &binding.session_id, &binding.host_id],
+                                    |row| row.get(0),
+                                ).map_err(|_| HandoverErrorCode::Internal)?;
+                                let candidate = report::read_suspension_candidate(tx, &attempt_id, fence, now)
+                                    .map_err(transition)?;
+                                match candidate {
+                                    Some((trusted, packet)) if placement_matches && trusted == snapshot => Some(packet),
+                                    _ => return Err(HandoverErrorCode::Unauthorized),
+                                }
+                            }
+                            Err(error) => return Err(error),
+                        };
                         report::reconcile(
                             tx,
                             report::ReportInput {

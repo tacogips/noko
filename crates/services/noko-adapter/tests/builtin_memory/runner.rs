@@ -1,3 +1,4 @@
+use noko_adapter::workflow_plugin::composition::{OwnerMemoryStore, OwnerRoot};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -12,7 +13,6 @@ use noko_adapter::workflow_plugin::{
     BuiltinWorkflow, WorkflowCommand, WorkflowPluginAdapter, memory::MemoryBuiltinWorkflow,
 };
 use noko_clock::SystemClock;
-use noko_memory::store::MemoryStore;
 use noko_plugin::{
     invocation::{PluginInvocationRegistry, ScopeSet},
     launcher::PluginLaunchHost,
@@ -111,7 +111,10 @@ impl StepExecutionDriver for Ports {
 fn adapter(root: &Path, workflow: &str, _grants: &[&str]) -> Arc<WorkflowPluginAdapter<'static>> {
     let ports = Box::leak(Box::new(Ports));
     let builtin = Box::leak(Box::new(MemoryBuiltinWorkflow {
-        store: MemoryStore::new(root, Box::leak(Box::new(SystemClock))),
+        store: OwnerMemoryStore::new(
+            &OwnerRoot::new(root, "test-owner").unwrap(),
+            Box::leak(Box::new(SystemClock)),
+        ),
         workflow_id: WorkflowId::new(workflow).unwrap(),
         allowed_memories: BTreeSet::from(["chat-memory".to_owned()]),
         query_limits: Default::default(),
@@ -331,6 +334,7 @@ async fn linked_workflow_runs_all_actions_and_reopens_sqlite() {
         driver: &driver,
         observers: &[],
         cancel: CancellationToken::new(),
+        default_step_timeout_ms: None,
     };
     let finished = WorkflowRunner::default()
         .run_sequential(

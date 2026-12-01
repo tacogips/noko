@@ -21,7 +21,7 @@ use noko_work::{ids::AttemptId, workstore::report::read_suspension_candidate};
 use noko_workflow::validate::ValidationContext;
 use tokio_util::sync::CancellationToken;
 
-use super::{HandoverErrorCode, HandoverRuntimeBinding, RuntimeAttempt};
+use super::{DirectRuntimeAttempt, HandoverErrorCode, HandoverRuntimeBinding, RuntimeAttempt};
 
 /// A runner or evidence-publication failure. No report is authorized on publication failure.
 #[derive(Debug, thiserror::Error)]
@@ -32,6 +32,8 @@ pub enum RuntimePublisherError {
     Runner(#[from] SequentialRunError),
     #[error("terminal evidence unavailable or rejected: {0:?}")]
     Evidence(HandoverErrorCode),
+    #[error("handover timeout admission cannot be revalidated")]
+    TimeoutAdmissionUnavailable,
     #[error("runner did not produce a terminal callback")]
     MissingCallback,
 }
@@ -41,6 +43,7 @@ pub struct RuntimeEvidencePublisher {
     attempt: RuntimeAttempt,
     binding: HandoverRuntimeBinding,
     store: Arc<SqliteStore>,
+    direct_driver: Option<Arc<dyn StepExecutionDriver>>,
 }
 
 struct Observer {
@@ -51,11 +54,16 @@ struct Observer {
     result: Mutex<Option<Result<(), HandoverErrorCode>>>,
 }
 
-struct RunningAttempt(Arc<RuntimeAttempt>);
+struct RunningAttempt {
+    attempt: Arc<RuntimeAttempt>,
+    completed: bool,
+}
 
 impl Drop for RunningAttempt {
     fn drop(&mut self) {
-        self.0.stop();
+        if self.completed {
+            self.attempt.stop();
+        }
     }
 }
 
@@ -64,9 +72,17 @@ struct FencedStore<'a> {
     attempt: &'a RuntimeAttempt,
     binding: &'a HandoverRuntimeBinding,
     reconciled: &'a AtomicBool,
+    durable: bool,
 }
 
 impl SessionStore for FencedStore<'_> {
+    fn execution_persistence(&self) -> noko_session::ExecutionPersistence {
+        if self.durable {
+            noko_session::ExecutionPersistence::Durable
+        } else {
+            noko_session::ExecutionPersistence::Local
+        }
+    }
     fn load(&self, id: &SessionId) -> Result<SessionSnapshot, StoreError> {
         self.store.load(id)
     }
@@ -169,6 +185,30 @@ impl RunEndObserver for Observer {
     }
 }
 
+// The capability is inserted atomically with a takeover reservation after its
+// source admission is checked. Input and mutable session metadata are not proof.
+fn ensure_timeout_admission(
+    store: &SqliteStore,
+    binding: &HandoverRuntimeBinding,
+) -> Result<(), RuntimePublisherError> {
+    let fence = binding.fence.to_string();
+    let admitted = store.transaction(|tx| {
+        let value: bool = tx.connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM handover_no_timeout_admissions n
+             JOIN work_attempts a ON a.session_id=n.session_id AND a.attempt_id=n.attempt_id AND a.task_id=n.task_id
+             JOIN work_tasks t ON t.id=n.task_id AND t.fence=n.fence
+             WHERE n.session_id=?1 AND n.task_id=?2 AND n.attempt_id=?3
+               AND n.fence=CAST(?4 AS INTEGER) AND n.host_id=?5)",
+            [binding.session_id.as_str(), binding.task_id.as_str(), binding.attempt_id.as_str(), fence.as_str(), binding.host_id.as_str()],
+            |row| row.get(0),
+        ).map_err(|_| StoreError::InvalidHistory("handover admission unavailable".into()))?;
+        Ok(value)
+    }).map_err(|_| RuntimePublisherError::TimeoutAdmissionUnavailable)?;
+    admitted
+        .then_some(())
+        .ok_or(RuntimePublisherError::TimeoutAdmissionUnavailable)
+}
+
 impl RuntimeEvidencePublisher {
     /// Bind the capability to the runner's store and registered runtime identity.
     #[must_use]
@@ -181,6 +221,22 @@ impl RuntimeEvidencePublisher {
             attempt,
             binding,
             store,
+            direct_driver: None,
+        }
+    }
+
+    /// Bind a host-registered direct executor to its exact runtime identity.
+    #[must_use]
+    pub fn new_direct(
+        direct: DirectRuntimeAttempt,
+        binding: HandoverRuntimeBinding,
+        store: Arc<SqliteStore>,
+    ) -> Self {
+        Self {
+            attempt: direct.attempt,
+            binding,
+            store,
+            direct_driver: Some(direct.driver),
         }
     }
 
@@ -214,13 +270,105 @@ impl RuntimeEvidencePublisher {
         driver: &dyn StepExecutionDriver,
         cancel: CancellationToken,
     ) -> Result<SessionSnapshot, RuntimePublisherError> {
+        self.run_inner(
+            runner, request, validation, clock, driver, cancel, None, None,
+        )
+        .await
+    }
+
+    /// Execute with a live lease credential and persist requested continuations at drained boundaries.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_suspendable(
+        self,
+        runner: &WorkflowRunner,
+        request: PreflightRequest<'_>,
+        validation: &ValidationContext<'_>,
+        clock: Arc<dyn Clock>,
+        driver: &dyn StepExecutionDriver,
+        cancel: CancellationToken,
+        credential: zeroize::Zeroizing<Vec<u8>>,
+    ) -> Result<SessionSnapshot, RuntimePublisherError> {
+        self.run_inner(
+            runner,
+            request,
+            validation,
+            clock,
+            driver,
+            cancel,
+            Some(credential),
+            None,
+        )
+        .await
+    }
+
+    /// Run an admitted Work attempt under its durable session generation.
+    /// The owner and generation are host authority, never GraphQL inputs.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_claimed_suspendable(
+        self,
+        runner: &WorkflowRunner,
+        request: PreflightRequest<'_>,
+        validation: &ValidationContext<'_>,
+        clock: Arc<dyn Clock>,
+        driver: &dyn StepExecutionDriver,
+        cancel: CancellationToken,
+        credential: zeroize::Zeroizing<Vec<u8>>,
+        owner: &str,
+        generation: &str,
+    ) -> Result<SessionSnapshot, RuntimePublisherError> {
+        self.run_inner(
+            runner,
+            request,
+            validation,
+            clock,
+            driver,
+            cancel,
+            Some(credential),
+            Some((owner, generation)),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_inner(
+        self,
+        runner: &WorkflowRunner,
+        request: PreflightRequest<'_>,
+        validation: &ValidationContext<'_>,
+        clock: Arc<dyn Clock>,
+        driver: &dyn StepExecutionDriver,
+        cancel: CancellationToken,
+        credential: Option<zeroize::Zeroizing<Vec<u8>>>,
+        claim_authority: Option<(&str, &str)>,
+    ) -> Result<SessionSnapshot, RuntimePublisherError> {
+        if credential.is_none() {
+            let allowed = self.store.transaction(|tx| {
+                tx.connection().query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM work_attempts a WHERE a.attempt_id=?1 AND (json_extract(a.payload_json, '$.entry.kind')='takeover' OR EXISTS(SELECT 1 FROM work_handover_requests r WHERE r.session_id=a.session_id AND r.consumed=0)))",
+                    [&self.binding.attempt_id],
+                    |row| row.get::<_, bool>(0),
+                ).map_err(|_| StoreError::Backend("handover admission unavailable".into()))
+            }).map_err(|_| RuntimePublisherError::Evidence(HandoverErrorCode::Unauthorized))?;
+            if !allowed {
+                return Err(RuntimePublisherError::Evidence(
+                    HandoverErrorCode::Unauthorized,
+                ));
+            }
+        }
+        if self.direct_driver.is_none() && claim_authority.is_none() {
+            ensure_timeout_admission(&self.store, &self.binding)?;
+        }
+        let driver = self.direct_driver.as_deref().unwrap_or(driver);
         let session = SessionId::new(&self.binding.session_id)
             .map_err(|_| RuntimePublisherError::InvalidSession)?;
         self.attempt
             .start(&self.binding, cancel.clone())
             .map_err(RuntimePublisherError::Evidence)?;
         let attempt = Arc::new(self.attempt);
-        let _running = RunningAttempt(attempt.clone());
+        let mut running = RunningAttempt {
+            attempt: attempt.clone(),
+            completed: false,
+        };
         let observer = Arc::new(Observer {
             attempt: attempt.clone(),
             binding: self.binding,
@@ -235,17 +383,157 @@ impl RuntimeEvidencePublisher {
             attempt: &attempt,
             binding: &observer.binding,
             reconciled: &reconciled,
+            durable: claim_authority.is_some(),
+        };
+        let graph = noko_workflow::model::WorkflowGraph {
+            steps: request
+                .definition
+                .steps()
+                .iter()
+                .map(|step| step.id.clone())
+                .collect(),
+            transitions: request.definition.transitions().to_vec(),
         };
         let runtime = SequentialRun {
             store: &fenced_store,
-            clock,
+            clock: clock.clone(),
             driver,
             observers: &observers,
             cancel,
+            default_step_timeout_ms: None,
         };
-        let outcome = runner
-            .run_sequential_published(request, validation, session, &runtime, &fenced_store)
-            .await;
+        let workflow_evidence = serde_json::json!({"workflow": request.definition.authored(), "payloads": request.payloads});
+        let outcome = if let Some(credential) = credential.as_ref() {
+            let boundary = super::suspension::WorkBoundary {
+                attempt: &attempt,
+                binding: &observer.binding,
+                store: &self.store,
+                credential,
+                graph: &graph,
+                clock: clock.as_ref(),
+                claim: claim_authority,
+                workflow_evidence: claim_authority.map(|_| &workflow_evidence),
+            };
+            let continuation = boundary.continuation().map_err(SequentialRunError::Store)?;
+            if let Some((owner, generation)) = claim_authority {
+                let claim = super::claimed::GatedClaim {
+                    store: &self.store,
+                    attempt: &attempt,
+                    binding: &observer.binding,
+                    owner,
+                    generation,
+                };
+                if let Some(initial) = &continuation {
+                    runner
+                        .run_sequential_claimed_continuation(
+                            request,
+                            validation,
+                            session,
+                            &runtime,
+                            &fenced_store,
+                            noko_runner::runner::execution::ContinuationRun {
+                                initial,
+                                boundary: Some(&boundary),
+                            },
+                            &claim,
+                        )
+                        .await
+                } else {
+                    let mut snapshot = self
+                        .store
+                        .load(&session)
+                        .map_err(SequentialRunError::Store)?;
+                    let admitted = self.store.transaction(|tx| {
+                        let credential_digest = noko_work::workstore::lease::credential_digest(credential);
+                        let evidence = workflow_evidence.to_string();
+                        let fence = observer.binding.fence.to_string();
+                        let now = clock.now().to_rfc3339();
+                        let valid: bool = tx.connection().query_row(
+                            "SELECT EXISTS(SELECT 1 FROM workflow_execution_admissions d JOIN workflow_execution_owners o ON o.session_id=d.session_id JOIN workflow_session_claims c ON c.session_id=o.session_id AND c.owner=o.owner JOIN work_attempts a ON a.session_id=o.session_id JOIN work_tasks t ON t.id=a.task_id JOIN work_leases l ON l.session_id=a.session_id JOIN work_evidence e ON e.id='evidence-placement-' || a.attempt_id AND e.task_id=a.task_id AND e.session_id=a.session_id WHERE o.session_id=?1 AND o.owner=?2 AND c.generation=?3 AND c.phase='reserved' AND a.task_id=?4 AND a.attempt_id=?5 AND t.fence=CAST(?6 AS INTEGER) AND l.fence=CAST(?6 AS INTEGER) AND l.state='active' AND l.credential_digest=?7 AND julianday(l.expires_at)>julianday(?8) AND json_extract(e.payload_json,'$.hostId')=?9 AND json_extract(d.admission_json,'$.kind')='workStart' AND json_extract(d.admission_json,'$.taskId')=?4 AND json_extract(d.admission_json,'$.attemptId')=?5 AND json_extract(d.admission_json,'$.hostId')=?9 AND json_extract(d.admission_json,'$.claimGeneration')=?3 AND o.workflow_name=?10 AND json_extract(d.admission_json,'$.workflowEvidence')=json(?11) AND json_extract(d.admission_json,'$.fence')=CAST(?6 AS INTEGER) AND json_extract(d.admission_json,'$.sessionId')=?1 AND json_extract(d.admission_json,'$.leaseCredentialDigest')=?7 AND a.state='running' AND a.launch_phase='nodeStarted')",
+                            [session.as_str(), owner, generation, &observer.binding.task_id, &observer.binding.attempt_id, &fence, &credential_digest, &now, &observer.binding.host_id, request.definition.authored().id.as_str(), &evidence], |row| row.get(0),
+                        ).map_err(|_| StoreError::InvocationConflict)?;
+                        if valid {
+                            let current = noko_store_sqlite::session::load(tx, &session)?;
+                            if current != snapshot || snapshot.metadata != serde_json::json!({}) || snapshot.variables != serde_json::json!({}) {
+                                return Err(StoreError::InvocationConflict);
+                            }
+                            snapshot.metadata = serde_json::json!({"_nokoWorkDefaultTimeout": {"version":1,"mode":"none"}});
+                            noko_store_sqlite::session::save(tx, &snapshot)?;
+                        }
+                        Ok(valid)
+                    }).map_err(SequentialRunError::Store)?;
+                    if !admitted {
+                        return Err(RuntimePublisherError::Evidence(
+                            HandoverErrorCode::Unauthorized,
+                        ));
+                    }
+                    runner
+                        .run_sequential_claimed_fresh_suspendable(
+                            request,
+                            validation,
+                            snapshot,
+                            &runtime,
+                            &fenced_store,
+                            &claim,
+                            &boundary,
+                        )
+                        .await
+                }
+            } else if let Some(initial) = &continuation {
+                runner
+                    .run_sequential_published_continuation(
+                        request,
+                        validation,
+                        session,
+                        &runtime,
+                        &fenced_store,
+                        noko_runner::runner::execution::ContinuationRun {
+                            initial,
+                            boundary: Some(&boundary),
+                        },
+                    )
+                    .await
+            } else {
+                runner
+                    .run_sequential_published_suspendable(
+                        request,
+                        validation,
+                        session,
+                        &runtime,
+                        &fenced_store,
+                        &boundary,
+                    )
+                    .await
+            }
+        } else {
+            runner
+                .run_sequential_published(request, validation, session, &runtime, &fenced_store)
+                .await
+        };
+        if let Ok(snapshot) = &outcome
+            && snapshot.status == SessionStatus::Suspended
+        {
+            let attempt_id = AttemptId::new(&observer.binding.attempt_id)
+                .map_err(|_| RuntimePublisherError::Evidence(HandoverErrorCode::Unauthorized))?;
+            let candidate = self
+                .store
+                .transaction(|tx| {
+                    read_suspension_candidate(tx, &attempt_id, observer.binding.fence, clock.now())
+                        .map_err(|_| StoreError::Backend("suspension candidate unavailable".into()))
+                })
+                .map_err(|_| RuntimePublisherError::Evidence(HandoverErrorCode::Unauthorized))?
+                .ok_or(RuntimePublisherError::Evidence(
+                    HandoverErrorCode::Unauthorized,
+                ))?;
+            attempt
+                .publish_bound(&observer.binding, candidate.0, Some(candidate.1))
+                .map_err(RuntimePublisherError::Evidence)?;
+            running.completed = true;
+            return outcome.map_err(RuntimePublisherError::Runner);
+        }
+        // An error can mean the worker survived an unverified teardown. Retain
+        // the runtime ownership in that case instead of declaring it settled.
+        running.completed = outcome.is_ok();
         let published = observer
             .result
             .lock()
@@ -354,6 +642,7 @@ mod review_tests {
                     target: None,
                     sinks: vec![],
                     requested_at: now,
+                    authored_envelope: None,
                 };
                 self.store.immediate_transaction(|tx| {
                     tx.connection().execute("INSERT INTO work_handover_requests VALUES('cancel','session',0,?1)", [serde_json::to_string(&request).unwrap()]).unwrap();
@@ -456,7 +745,6 @@ mod review_tests {
             fence: 1,
             host_id: "host".into(),
         };
-        let capability = host.register(binding.clone()).unwrap();
         let definition = WorkflowDefinition::materialize(serde_json::from_value(serde_json::json!({"id":"workflow", "nodes":[{"id":"review","kind":"projection"}], "loop":{"gates":[{"id":"gate","stepId":"review"}]}})).unwrap()).unwrap();
         let payloads = NodePayloads::new();
         let catalog = PluginCatalog::default();
@@ -467,13 +755,17 @@ mod review_tests {
         let validated = DefaultValidator
             .validate_with_payloads(definition.clone(), &payloads, &context)
             .unwrap();
-        let driver = CancelAtPublish {
+        let driver = Arc::new(CancelAtPublish {
             route: LocalRoutePublisher::new(Arc::new(validated), &payloads).unwrap(),
             host,
             store: store.clone(),
             root: root.clone(),
             binding: binding.clone(),
-        };
+        });
+        let capability = driver
+            .host
+            .register_direct(binding.clone(), driver.clone())
+            .unwrap();
         let request = PreflightRequest {
             definition,
             payloads: &payloads,
@@ -485,13 +777,13 @@ mod review_tests {
             stall_recovery: None,
             supports_live_cross_workflow: false,
         };
-        let result = RuntimeEvidencePublisher::new(capability, binding, store.clone())
+        let result = RuntimeEvidencePublisher::new_direct(capability, binding, store.clone())
             .run(
                 &WorkflowRunner::default(),
                 request,
                 &context,
                 Arc::new(SystemClock),
-                &driver,
+                driver.as_ref(),
                 CancellationToken::new(),
             )
             .await
@@ -555,6 +847,7 @@ mod review_tests {
             attempt: &attempt,
             binding: &binding,
             reconciled: &reconciled,
+            durable: false,
         };
         let now = SystemClock.now();
         let session = SessionId::new("session").unwrap();
@@ -605,6 +898,7 @@ mod review_tests {
             attempt: &attempt,
             binding: &wrong,
             reconciled: &reconciled,
+            durable: false,
         };
         assert!(
             rejected

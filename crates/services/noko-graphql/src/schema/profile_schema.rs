@@ -10,8 +10,6 @@ use async_graphql::{
 use super::{MutationRoot, QueryRoot, SessionMutation};
 use crate::{
     HostSurfaceProfile,
-    ask::{AskMutation, AskProvider, AskQuery},
-    bots::{BotsMutation, BotsProvider, BotsQuery},
     configuration::{ConfigurationMutation, ConfigurationProvider, ConfigurationQuery},
     console::{ConsoleProvider, ConsoleQuery},
     definition::{DefinitionMutation, DefinitionProvider, DefinitionQuery},
@@ -33,8 +31,6 @@ pub struct GraphqlProviderBundle {
     pub execution: Arc<dyn ExecutionProvider>,
     pub console: Arc<dyn ConsoleProvider>,
     pub configuration: Arc<dyn ConfigurationProvider>,
-    pub ask: Arc<dyn AskProvider>,
-    pub bots: Arc<dyn BotsProvider>,
     pub providers: Arc<dyn ProvidersProvider>,
 }
 
@@ -50,8 +46,6 @@ pub(super) struct CompatibilityProviders {
 }
 
 struct AdditionalProviders {
-    ask: Arc<dyn AskProvider>,
-    bots: Arc<dyn BotsProvider>,
     providers: Arc<dyn ProvidersProvider>,
 }
 
@@ -141,10 +135,10 @@ struct CompatibilityMutation<M: ObjectType>(M);
 
 #[derive(MergedObject)]
 #[graphql(name = "Query")]
-struct FullQuery<Q: ObjectType>(Q, AskQuery, BotsQuery, ProvidersQuery);
+struct FullQuery<Q: ObjectType>(Q, ProvidersQuery);
 #[derive(MergedObject)]
 #[graphql(name = "Mutation")]
-struct FullMutation<M: ObjectType>(M, AskMutation, BotsMutation, ProvidersMutation);
+struct FullMutation<M: ObjectType>(M, ProvidersMutation);
 
 #[async_trait]
 trait ExecutableProfile: Send + Sync {
@@ -185,8 +179,6 @@ impl ProfileSchema {
             execution,
             console,
             configuration,
-            ask,
-            bots,
             providers,
         } = bundle;
         Self::new(
@@ -201,11 +193,7 @@ impl ProfileSchema {
                 console,
                 configuration,
             },
-            Some(AdditionalProviders {
-                ask,
-                bots,
-                providers,
-            }),
+            Some(AdditionalProviders { providers }),
         )
     }
 
@@ -322,24 +310,10 @@ fn build_profile<Q: ObjectType + 'static, M: ObjectType + 'static>(
     additional: Option<AdditionalProviders>,
 ) -> Box<dyn ExecutableProfile> {
     match additional {
-        Some(AdditionalProviders {
-            ask,
-            bots,
-            providers,
-        }) => Box::new(
+        Some(AdditionalProviders { providers }) => Box::new(
             Schema::build(
-                FullQuery(
-                    query,
-                    AskQuery(Arc::clone(&ask)),
-                    BotsQuery(Arc::clone(&bots)),
-                    ProvidersQuery(Arc::clone(&providers)),
-                ),
-                FullMutation(
-                    mutation,
-                    AskMutation(ask),
-                    BotsMutation(bots),
-                    ProvidersMutation(providers),
-                ),
+                FullQuery(query, ProvidersQuery(Arc::clone(&providers))),
+                FullMutation(mutation, ProvidersMutation(providers)),
                 EmptySubscription,
             )
             .finish(),

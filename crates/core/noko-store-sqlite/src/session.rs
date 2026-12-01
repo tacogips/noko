@@ -1,5 +1,5 @@
 //! SQLite-backed snapshots and transaction facade.
-mod admission;
+pub(crate) mod admission;
 mod rerun;
 use crate::{
     journal,
@@ -33,6 +33,20 @@ CREATE TABLE IF NOT EXISTS workflow_execution_admissions (
     admission_json BLOB NOT NULL CHECK(typeof(admission_json) = 'blob' AND length(admission_json) BETWEEN 2 AND 8388608)
 );
 CREATE TRIGGER IF NOT EXISTS workflow_execution_admission_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_execution_admissions WHERE session_id=OLD.session_id; END;
+CREATE TABLE IF NOT EXISTS workflow_attempt_proofs (
+    session_id TEXT NOT NULL REFERENCES workflow_execution_owners(session_id) ON DELETE CASCADE,
+    attempt_id TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    settled INTEGER NOT NULL DEFAULT 0 CHECK(settled IN (0, 1)),
+    PRIMARY KEY(session_id, attempt_id)
+);
+CREATE TABLE IF NOT EXISTS workflow_execution_routes (session_id TEXT NOT NULL, execution_id TEXT NOT NULL, identity TEXT, PRIMARY KEY(session_id, execution_id));
+CREATE TRIGGER IF NOT EXISTS workflow_execution_route_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_execution_routes WHERE session_id=OLD.session_id; END;
+CREATE TABLE IF NOT EXISTS workflow_claim_protocol (session_id TEXT PRIMARY KEY, version INTEGER NOT NULL CHECK(version=1));
+CREATE TABLE IF NOT EXISTS workflow_session_claims (session_id TEXT NOT NULL, generation TEXT NOT NULL, owner TEXT NOT NULL, phase TEXT NOT NULL CHECK(phase IN ('reserved','active','released')), execution_id TEXT, PRIMARY KEY(session_id,generation));
+CREATE UNIQUE INDEX IF NOT EXISTS workflow_one_live_claim ON workflow_session_claims(session_id) WHERE phase != 'released';
+CREATE TRIGGER IF NOT EXISTS workflow_claim_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_session_claims WHERE session_id=OLD.session_id; DELETE FROM workflow_claim_protocol WHERE session_id=OLD.session_id; END;
+CREATE UNIQUE INDEX IF NOT EXISTS workflow_attempt_one_unsettled ON workflow_attempt_proofs(session_id) WHERE settled = 0;
 CREATE TABLE IF NOT EXISTS workflow_review_receipts (session_id TEXT NOT NULL, execution_id TEXT NOT NULL, receipt_json TEXT NOT NULL, PRIMARY KEY(session_id, execution_id));
 CREATE TABLE IF NOT EXISTS workflow_review_stages (session_id TEXT NOT NULL, execution_id TEXT NOT NULL, execution_json TEXT NOT NULL, PRIMARY KEY(session_id, execution_id));
 CREATE TRIGGER IF NOT EXISTS workflow_execution_owner_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_execution_owners WHERE session_id=OLD.session_id; END;
@@ -99,7 +113,10 @@ impl SqliteStore {
         snapshot: &SessionSnapshot,
         publication: &ReviewPublication<'_>,
     ) -> Result<(), StoreError> {
-        self.transaction(|tx| save_with_review_publication(tx, snapshot, false, Some(publication)))
+        self.transaction(|tx| {
+            crate::local_fanout_admission::reject_generic_claim(tx, &snapshot.session_id)?;
+            save_with_review_publication(tx, snapshot, false, Some(publication))
+        })
     }
     /// Wrap a connection that has passed schema admission and migration.
     #[must_use]
@@ -140,6 +157,19 @@ impl SqliteStore {
         Ok(result)
     }
 }
+/// Create a session and admission record in the caller's transaction.
+pub fn create_owned_with_admission_in(
+    tx: &Tx<'_>,
+    snapshot: &SessionSnapshot,
+    owner: &str,
+    workflow_name: &str,
+    admission: &Value,
+) -> Result<(), StoreError> {
+    let bytes = admission::encode(admission)?;
+    create_owned(tx, snapshot, owner, workflow_name)?;
+    admission::insert(tx, &snapshot.session_id, &bytes)
+}
+
 impl SqliteStore {
     /// Atomically create a snapshot and its host-authenticated ownership binding.
     /// The caller must supply identity and workflow name from trusted admission,
@@ -216,7 +246,7 @@ impl SqliteStore {
     }
 }
 
-fn create_owned(
+pub(crate) fn create_owned(
     tx: &Tx<'_>,
     snapshot: &SessionSnapshot,
     owner: &str,
@@ -248,7 +278,7 @@ fn create_owned(
     Ok(())
 }
 
-fn load_owned(
+pub(crate) fn load_owned(
     tx: &Tx<'_>,
     id: &SessionId,
     owner: &str,
@@ -387,7 +417,29 @@ impl SqliteStore {
             if workflow_name != commit.workflow_name || source != commit.expected_source {
                 return Err(StoreError::InvocationConflict);
             }
+            crate::attempt_proof::require_settled(tx, &source.session_id, &commit.owner)?;
+            // A nonterminal source may still own live work, including a run
+            // interrupted before a durable shutdown witness was introduced.
+            // Never infer quiescence from the absence of a newer fence record.
+            if !source.status.is_terminal() {
+                return Err(StoreError::InvocationConflict);
+            }
             let source_admission = admission::read(tx, &source.session_id)?;
+            // Version 2 timeout runs predate a durable shutdown proof. Even a
+            // terminal snapshot cannot establish that their worker stopped.
+            if source_admission
+                .as_ref()
+                .is_some_and(|record| match record.get("version") {
+                    None => true,
+                    Some(version) if version.as_u64() == Some(1) => false,
+                    Some(version) if matches!(version.as_u64(), Some(2 | 3)) => {
+                        record.get("defaultTimeoutMs") != Some(&Value::Null)
+                    }
+                    Some(_) => true,
+                })
+            {
+                return Err(StoreError::InvocationConflict);
+            }
             if let ExpectedAdmission::Exact(expected) = expected_admission
                 && source_admission.as_ref() != expected
             {
@@ -436,7 +488,10 @@ impl SnapshotLoader for SqliteStore {
 }
 impl NestedInvocationStore for SqliteStore {
     fn reserve(&self, request: &NestedReservation) -> Result<NestedInvocation, StoreError> {
-        self.transaction(|tx| journal::reserve(tx, request))
+        self.immediate_transaction(|tx| {
+            crate::local_fanout::reject_generic(tx, &request.key)?;
+            journal::reserve(tx, request)
+        })
     }
     fn load(&self, key: &InvocationKey) -> Result<Option<NestedInvocation>, StoreError> {
         self.transaction(|tx| journal::load(tx, key))
@@ -457,7 +512,10 @@ impl NestedInvocationStore for SqliteStore {
         if !matches!(role, "reservation" | "callee") {
             return Err(StoreError::InvalidId);
         }
-        self.immediate_transaction(|tx| journal::attach(tx, key, root, role, bytes))
+        self.immediate_transaction(|tx| {
+            crate::local_fanout::reject_generic(tx, key)?;
+            journal::attach(tx, key, root, role, bytes)
+        })
     }
     fn hydrate(&self, key: &InvocationKey, role: &str) -> Result<Vec<u8>, StoreError> {
         if !matches!(role, "reservation" | "callee" | "terminal") {
@@ -470,7 +528,10 @@ impl NestedInvocationStore for SqliteStore {
         key: &InvocationKey,
         reason: &str,
     ) -> Result<NestedInvocation, StoreError> {
-        self.immediate_transaction(|tx| journal::require_recovery_with_reason(tx, key, reason))
+        self.immediate_transaction(|tx| {
+            crate::local_fanout::reject_generic(tx, key)?;
+            journal::require_recovery_with_reason(tx, key, reason)
+        })
     }
     fn record_child_terminal(
         &self,
@@ -478,17 +539,28 @@ impl NestedInvocationStore for SqliteStore {
         root: &SessionId,
         bytes: &[u8],
     ) -> Result<NestedInvocation, StoreError> {
-        self.immediate_transaction(|tx| journal::record_child_terminal(tx, key, root, bytes))
+        self.immediate_transaction(|tx| {
+            crate::local_fanout::reject_generic(tx, key)?;
+            journal::record_child_terminal(tx, key, root, bytes)
+        })
     }
     fn commit_nested_publication(
         &self,
         commit: &NestedPublicationCommit,
     ) -> Result<bool, StoreError> {
-        self.immediate_transaction(|tx| journal::commit_nested_publication(tx, commit))
+        self.immediate_transaction(|tx| {
+            let key = match &commit.update {
+                noko_session::NestedJournalUpdate::Reserve(reservation) => &reservation.key,
+                noko_session::NestedJournalUpdate::Deliver { key, .. } => key,
+            };
+            crate::local_fanout::reject_generic(tx, key)?;
+            journal::commit_nested_publication(tx, commit)
+        })
     }
 }
 impl RuntimeTx for Tx<'_> {
     fn save_snapshot_tx(&mut self, snap: &SessionSnapshot) -> Result<(), StoreError> {
+        crate::local_fanout_admission::reject_generic_claim(self, &snap.session_id)?;
         save(self, snap)
     }
     fn load_snapshot_tx(&self, id: &SessionId) -> Result<SessionSnapshot, StoreError> {
@@ -506,6 +578,16 @@ fn meta(snap: &SessionSnapshot) -> SnapshotMeta {
     }
 }
 /// Persist snapshot and execution rows atomically in an existing caller transaction.
+/// Create a snapshot only if its session does not already exist. The caller must
+/// hold an immediate transaction across authorization and this operation.
+pub fn create_new(tx: &Tx<'_>, snap: &SessionSnapshot) -> Result<(), StoreError> {
+    match load(tx, &snap.session_id) {
+        Err(StoreError::NotFound) => save(tx, snap),
+        Ok(_) => Err(StoreError::InvocationConflict),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn save(tx: &Tx<'_>, snap: &SessionSnapshot) -> Result<(), StoreError> {
     save_with_cancellation_settlement(tx, snap, false)
 }
@@ -521,6 +603,16 @@ pub fn save_with_cancellation_settlement(
 
 /// Save with an explicit borrowed review publication in the caller's transaction.
 pub fn save_with_review_publication(
+    tx: &Tx<'_>,
+    snap: &SessionSnapshot,
+    is_cancellation: bool,
+    publication: Option<&ReviewPublication<'_>>,
+) -> Result<(), StoreError> {
+    crate::local_fanout_admission::reject_generic_claim(tx, &snap.session_id)?;
+    save_claimed_authorized(tx, snap, is_cancellation, publication)
+}
+
+pub(crate) fn save_claimed_authorized(
     tx: &Tx<'_>,
     snap: &SessionSnapshot,
     is_cancellation: bool,
@@ -622,6 +714,9 @@ pub fn save_with_review_publication(
     );
     let json = serde_json::to_string(&header).map_err(backend)?;
     conn.execute("INSERT INTO workflow_runtime_snapshots VALUES(?1,?2,?3,?4) ON CONFLICT(session_id) DO UPDATE SET root_session_id=excluded.root_session_id,parent_session_id=excluded.parent_session_id,header_json=excluded.header_json", params![snap.session_id.as_str(), snap.root_session_id.as_str(), snap.parent_session_id.as_ref().map(SessionId::as_str), json]).map_err(backend)?;
+    if snap.status.is_terminal() {
+        conn.execute("UPDATE workflow_inbound_receipt_state SET terminal_at=COALESCE(terminal_at, unixepoch()), outcome=CASE WHEN outcome='pending' THEN 'no_effect' ELSE outcome END WHERE session_id=?1", [snap.session_id.as_str()]).map_err(backend)?;
+    }
     let prefix = stored
         .as_ref()
         .filter(|old| {

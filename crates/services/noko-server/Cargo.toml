@@ -6,6 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+noko-adapter = { path = "../noko-adapter" }
+noko-redact = { path = "../../foundation/noko-redact" }
+noko-ai-agents = { path = "../../ai-agents/noko-ai-agents" }
+noko-sandbox = { path = "../noko-sandbox" }
+noko-procrun = { path = "../../foundation/noko-procrun" }
+noko-memory = { path = "../../core/noko-memory" }
+noko-publicweb = { path = "../noko-publicweb" }
+noko-store-sqlite = { path = "../../core/noko-store-sqlite" }
 serde_cbor_2.workspace = true
 webauthn-rs-core.workspace = true
 noko-clock = { path = "../../foundation/noko-clock" }
@@ -34,6 +42,9 @@ tokio-util = { workspace = true, features = ["rt"] }
 noko-graphql = { path = "../noko-graphql" }
 noko-registry = { path = "../../core/noko-registry" }
 noko-workflow = { path = "../../core/noko-workflow" }
+noko-runner = { path = "../../core/noko-runner" }
+noko-session = { path = "../../core/noko-session" }
+noko-work = { path = "../../core/noko-work" }
 noko-plugin = { path = "../noko-plugin" }
 http.workspace = true
 subtle.workspace = true
@@ -43,9 +54,7 @@ noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
-noko-runner = { path = "../../core/noko-runner" }
-noko-session = { path = "../../core/noko-session" }
-noko-store-sqlite = { path = "../../core/noko-store-sqlite" }
+noko-gitexec = { path = "../../core/noko-gitexec" }
 tempfile.workspace = true
 
 [lints]

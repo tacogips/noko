@@ -513,3 +513,7 @@ mod tests {
         assert!(MediaMutation::new("uploadMedia", args).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "media_wire_tests.rs"]
+mod wire_tests;

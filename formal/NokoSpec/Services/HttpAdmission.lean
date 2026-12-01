@@ -7,7 +7,7 @@ inductive Method where
   deriving DecidableEq, Repr
 
 inductive Route where
-  | pairingRedeem | worker | auth | health | overview | graphql | api
+  | auth | health | overview | graphql | api
   deriving DecidableEq, Repr
 
 inductive Dispatch where
@@ -20,8 +20,8 @@ def reservedRoot (name : String) : Bool :=
 
 -- The components have already passed the path decoder's admission checks.
 def routeRequest (method : Method) : List String → Option Route
-  | ["api", "v1", "pairing", "redeem"] => if method = .post then some .pairingRedeem else none
-  | ["distributed", "v1", "worker"] => if method = .post then some .worker else none
+  | ["api", "v1", "pairing", "redeem"] => none
+  | ["distributed", "v1", "worker"] => none
   | "api" :: "v1" :: "auth" :: _ => some .auth
   | ["healthz"] => if method = .get then some .health else none
   | ["overview"] => if method = .get then some .overview else none
@@ -38,14 +38,13 @@ def dispatch (method : Method) (path : List String) : Option Dispatch :=
     else if method = .get ∨ method = .head then some .staticAsset else none
 
 def bodyLimit : Dispatch → Nat
-  | .routed .pairingRedeem => 4096
   | .routed .auth => 65536
-  | .routed .worker | .routed .api => 2097152
+  | .routed .api => 2097152
   | .routed .graphql => 5242880
   | .routed .health | .routed .overview | .staticAsset => 0
 
 def noStore : Dispatch → Bool
-  | .routed .pairingRedeem | .routed .auth | .routed .worker => true
+  | .routed .auth => true
   | _ => false
 
 theorem reserved_path_cannot_be_static (method : Method) (name : String) (rest : List String)
@@ -60,20 +59,20 @@ theorem static_requires_read_method (method : Method) (path : List String)
   · exact readOnly
   · cases route : routeRequest method path <;> simp [dispatch, route, readOnly] at static
 
-theorem dedicated_routes_precede_general_routing :
-    dispatch .post ["api", "v1", "pairing", "redeem"] = some (.routed .pairingRedeem) ∧
-    dispatch .post ["distributed", "v1", "worker"] = some (.routed .worker) ∧
+-- Both paths are rejected by dispatch, including its static fallback, for every method.
+theorem retired_routes_rejected_before_fallback (method : Method) :
+    dispatch method ["api", "v1", "pairing", "redeem"] = none ∧
+    dispatch method ["distributed", "v1", "worker"] = none := by
+  cases method <;> decide
+
+theorem auth_precedes_general_routing :
     dispatch .get ["api", "v1", "auth", "status"] = some (.routed .auth) ∧
     dispatch .get ["api", "v1", "workflow-editor", "generations"] = none := by decide
 
 theorem wrong_method_cannot_fall_through :
-    dispatch .get ["api", "v1", "pairing", "redeem"] = none ∧
-    dispatch .get ["distributed", "v1", "worker"] = none ∧
     dispatch .get ["graphql"] = none := by decide
 
-theorem early_routes_are_bounded_and_no_store :
-    bodyLimit (.routed .pairingRedeem) = 4096 ∧ noStore (.routed .pairingRedeem) = true ∧
-    bodyLimit (.routed .auth) = 65536 ∧ noStore (.routed .auth) = true ∧
-    bodyLimit (.routed .worker) = 2097152 ∧ noStore (.routed .worker) = true := by decide
+theorem auth_is_bounded_and_no_store :
+    bodyLimit (.routed .auth) = 65536 ∧ noStore (.routed .auth) = true := by decide
 
 end NokoSpec.Services.HttpAdmission

@@ -12,9 +12,7 @@ use async_graphql::{
 
 use crate::{
     Domain, GraphqlError, GraphqlPreflight, HostSurfaceProfile, RootKind, Scope, ScopePolicy,
-    ask::AskPrincipal,
     authorization::introspection,
-    bots::BotPrincipal,
     configuration::{ConfigurationPrincipal, ConfigurationProvider},
     console::{ConsolePrincipal, ConsoleProvider},
     definition::{DefinitionPrincipal, DefinitionProvider},
@@ -28,6 +26,7 @@ use crate::{
     preflight::{
         admit_document_with_authorization, authorize_plugin_document, authorize_routine_document,
     },
+    providers::BotPrincipal,
     registry::{
         ConsolidateWorkflowsInput, DeleteMutableWorkflowInput, RegisterMutableWorkflowInput,
         RegistryPrincipal, SetWorkflowActivationInput, UpdateMutableWorkflowInput,
@@ -369,17 +368,11 @@ impl GraphqlSchema {
             scope,
         };
         if new_domain_identity {
-            request = request
-                .data(AskPrincipal {
-                    id: principal.id.clone(),
-                    scope,
-                    paired: !principal.locally_trusted,
-                })
-                .data(BotPrincipal {
-                    id: principal.id.clone(),
-                    scope,
-                    locally_trusted: principal.locally_trusted,
-                });
+            request = request.data(BotPrincipal {
+                id: principal.id.clone(),
+                scope,
+                locally_trusted: principal.locally_trusted,
+            });
         }
         let request = request
             .data(definition_principal)

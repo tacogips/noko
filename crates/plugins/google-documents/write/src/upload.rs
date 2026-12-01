@@ -89,16 +89,20 @@ impl UploadTransport for HttpUploadTransport {
                 .execute(request, &self.cancel)
                 .await
                 .map_err(|_| TransportError)?;
+            let status = response.status().as_u16();
             let header = |name| {
-                response
-                    .headers()
-                    .get(name)
-                    .map(|v| v.to_str().unwrap_or("invalid header").to_owned())
+                let values = response.headers().get_all(name);
+                let mut entries = values.iter();
+                let first = entries.next();
+                if status == 308 && entries.next().is_some() {
+                    return Err(TransportError);
+                }
+                Ok(first.map(|v| v.to_str().unwrap_or("invalid header").to_owned()))
             };
             Ok(UploadResponse {
-                status: response.status().as_u16(),
-                range: header(RANGE),
-                location: header(LOCATION),
+                status,
+                range: header(RANGE)?,
+                location: header(LOCATION)?,
             })
         })
     }

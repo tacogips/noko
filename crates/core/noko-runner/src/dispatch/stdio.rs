@@ -11,7 +11,7 @@ use noko_session::{AdapterError, NodeOutcome, NodePayload};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    attempt::{AttemptResult, TeardownOptions, supervise_attempt},
+    attempt::{AttemptResult, TeardownOptions, supervise_attempt, verify_failed_completion},
     dispatch::{AttemptExecutionContext, MonitoredStdioExecutor},
 };
 
@@ -40,16 +40,17 @@ pub async fn execute_stdio(
     let teardown = attempt.executor.teardown_policy();
     let executor = attempt.executor;
     let payload = attempt.payload;
-    let context = attempt.context;
+    let mut context = attempt.context;
+    context.teardown_timeout = attempt.teardown_timeout;
     let execution_context = context.clone();
-    Ok(supervise_attempt(
-        attempt.clock,
+    let mut result = supervise_attempt(
+        attempt.clock.clone(),
         attempt.parent_cancel,
-        context,
+        context.clone(),
         attempt.deadline,
         attempt.watchdog_claim,
         TeardownOptions {
-            policy: teardown,
+            policy: teardown.clone(),
             timeout: attempt.teardown_timeout,
         },
         async move {
@@ -58,5 +59,14 @@ pub async fn execute_stdio(
                 .await
         },
     )
-    .await)
+    .await;
+    verify_failed_completion(
+        &mut result,
+        &teardown,
+        attempt.clock.as_ref(),
+        &context,
+        attempt.teardown_timeout,
+    )
+    .await;
+    Ok(result)
 }

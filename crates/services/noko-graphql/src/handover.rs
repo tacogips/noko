@@ -1,11 +1,15 @@
 //! Typed task-handover GraphQL boundary. Storage authority is supplied by the host.
 
+mod claimed;
 mod disk;
 mod producer;
 mod runtime;
+mod suspension;
 pub use disk::{HandoverHost, HandoverPlacement, HandoverRuntimeBinding, HostTaskHandoverProvider};
 pub use producer::{RuntimeEvidencePublisher, RuntimePublisherError};
-pub use runtime::{HandoverPrincipalPolicy, RuntimeAttempt, RuntimeHandoverHost};
+pub use runtime::{
+    DirectRuntimeAttempt, HandoverPrincipalPolicy, RuntimeAttempt, RuntimeHandoverHost,
+};
 
 use std::sync::Arc;
 

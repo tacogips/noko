@@ -1,6 +1,15 @@
 //! GraphQL contract types for provider, pairing and remote operations.
-use crate::ask::BotOrigin;
 use async_graphql::{InputObject, SimpleObject};
+
+#[derive(Clone, SimpleObject)]
+pub struct BotOrigin {
+    pub remote: String,
+    pub server_id: Option<String>,
+    pub server_name: Option<String>,
+    pub verified: bool,
+    pub connection: String,
+    pub observed_at: String,
+}
 
 #[derive(Clone, SimpleObject)]
 pub struct CatalogModel {
@@ -97,18 +106,21 @@ pub struct SaveProviderInstanceInput {
     pub provider_proxy: Option<String>,
     pub api_key_environment: Option<String>,
     pub custom_models: Option<Vec<String>>,
+    #[graphql(skip)]
     pub remote: Option<String>,
 }
 
 #[derive(Clone, InputObject)]
 pub struct RefreshProvidersInput {
     pub instance_id: Option<String>,
+    #[graphql(skip)]
     pub remote: Option<String>,
 }
 
 #[derive(Clone, InputObject)]
 pub struct RemoveProviderInstanceInput {
     pub instance_id: String,
+    #[graphql(skip)]
     pub remote: Option<String>,
 }
 

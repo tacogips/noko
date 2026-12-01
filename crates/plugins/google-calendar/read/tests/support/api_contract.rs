@@ -1,6 +1,12 @@
 use std::time::Duration;
 
 use serde_json::json;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    sync::oneshot,
+    time::timeout,
+};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{header, method, path, query_param},
@@ -87,6 +93,69 @@ async fn read_failure_is_reported_and_redirect_is_never_followed() {
         assert!(
             matches!(read_from_mock(&server).await, Err(ReadError::Status(code)) if code == status)
         );
+    }
+}
+
+#[tokio::test]
+async fn incomplete_response_is_cancellable_and_disconnect_is_redacted() {
+    for cancel_body in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!(
+            "http://{}{LIST_PATH}",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let (prefix_sent, prefix_received) = oneshot::channel();
+        let (release, hold) = oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut headers = Vec::new();
+            loop {
+                let start = headers.len();
+                assert_ne!(stream.read_until(b'\n', &mut headers).await.unwrap(), 0);
+                if &headers[start..] == b"\r\n" {
+                    break;
+                }
+            }
+            assert!(headers.starts_with(format!("GET {LIST_PATH} HTTP/1.1\r\n").as_bytes()));
+            stream
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"fixture\":")
+                .await
+                .unwrap();
+            prefix_sent.send(()).unwrap();
+            hold.await.unwrap();
+        });
+        let reader = CalendarReader::default();
+        let cancel = CancellationToken::new();
+        let request = reader.request(Method::GET, url, MOCK_TOKEN, Bytes::new(), &cancel);
+        tokio::pin!(request);
+        timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                result = &mut request => panic!("request ended before the partial response: {result:?}"),
+                sent = prefix_received => sent.unwrap(),
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), &mut request)
+                .await
+                .is_err()
+        );
+
+        if cancel_body {
+            cancel.cancel();
+            let result = timeout(Duration::from_secs(3), &mut request).await.unwrap();
+            assert!(matches!(result, Err(ReadError::Transport)));
+            release.send(()).unwrap();
+        } else {
+            release.send(()).unwrap();
+            let result = timeout(Duration::from_secs(3), &mut request).await.unwrap();
+            assert_eq!(result.unwrap_err().to_string(), "invalid calendar response");
+        }
+        peer.await.unwrap();
     }
 }
 

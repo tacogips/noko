@@ -1,7 +1,8 @@
 //! Workflow memory operations bound to a host-owned store and workflow.
 use super::BuiltinWorkflow;
+use super::composition::OwnerMemoryStore;
 use noko_memory::store::{
-    MemoryId, MemoryStore,
+    MemoryId,
     records::{RecordInput, RecordQuery, RecordQueryLimits},
 };
 use noko_session::{
@@ -13,7 +14,7 @@ use std::collections::BTreeSet;
 
 /// Host-supplied memory root, workflow and permitted memory identifiers.
 pub struct MemoryBuiltinWorkflow<'a> {
-    pub store: MemoryStore<'a>,
+    pub store: OwnerMemoryStore<'a>,
     pub workflow_id: WorkflowId,
     pub allowed_memories: BTreeSet<String>,
     pub query_limits: RecordQueryLimits,
@@ -27,7 +28,14 @@ fn invalid() -> AdapterError {
 fn is_memory(id: &str) -> bool {
     matches!(
         id,
-        "noko/memory-save" | "noko/memory-update" | "noko/memory-load" | "noko/memory-search"
+        "noko/memory-save"
+            | "noko/memory-update"
+            | "noko/memory-load"
+            | "noko/memory-search"
+            | "noko/durable-queue"
+            | "noko/snapshot-store"
+            | "noko/snapshot-scan"
+            | "noko/snapshot-rotate"
     )
 }
 fn strings(value: Option<&Value>) -> Result<Vec<String>, AdapterError> {
@@ -343,6 +351,18 @@ impl BuiltinWorkflow for MemoryBuiltinWorkflow<'_> {
                 || authored.version.is_some_and(|v| v != "1")
             {
                 return Err(invalid());
+            }
+            if id == "noko/durable-queue" {
+                return super::queue::execute(self, request, authored);
+            }
+            if id == "noko/snapshot-store" {
+                return super::snapshot::execute(self, request, authored);
+            }
+            if id == "noko/snapshot-scan" {
+                return super::snapshot::scan(self, request, authored);
+            }
+            if id == "noko/snapshot-rotate" {
+                return super::snapshot::rotate(self, request, authored);
             }
             let empty = Map::new();
             let config = authored.config.unwrap_or(&empty);

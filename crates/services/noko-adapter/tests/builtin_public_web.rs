@@ -10,7 +10,9 @@ use noko_plugin::{
     manifest::Platform,
 };
 use noko_publicweb::{
-    browser::{GuardedFetch, UnavailableBridge},
+    browser::{
+        BrowserBridge, BrowserError, BrowserPage, GuardedFetch, Mediator, UnavailableBridge,
+    },
     dns::ResolveError,
     transport::{FetchBudget, FetchError, FetchOptions, FetchResponse},
 };
@@ -124,6 +126,15 @@ impl WorkflowCommand for Ports {
 }
 
 async fn execute(fetcher: &Fake, config: Value, ceiling: Duration) -> Result<Value, AdapterError> {
+    execute_with_browser(fetcher, &UnavailableBridge, config, ceiling).await
+}
+
+async fn execute_with_browser<B: BrowserBridge + Sync>(
+    fetcher: &Fake,
+    browser: &B,
+    config: Value,
+    ceiling: Duration,
+) -> Result<Value, AdapterError> {
     let admission =
         PluginAdmission::new(Platform::DarwinArm64, "1.0.0".parse().unwrap(), None).unwrap();
     let registry = PluginInvocationRegistry::new();
@@ -141,7 +152,7 @@ async fn execute(fetcher: &Fake, config: Value, ceiling: Duration) -> Result<Val
     let clock = FakeClock::new(fixed);
     let builtin = PublicWebBuiltinWorkflow {
         fetcher,
-        browser: &UnavailableBridge,
+        browser,
         fallback: &Ports,
         clock: &clock,
         timeout_ceiling: ceiling,
@@ -386,4 +397,89 @@ async fn authored_page_and_response_timing_honor_host_ceiling() {
         .is_err()
     );
     assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
+}
+
+struct SyntheticBrowser(AtomicUsize);
+impl BrowserBridge for SyntheticBrowser {
+    fn render<'a, F: GuardedFetch + Sync>(
+        &'a self,
+        _: &'a str,
+        _: Duration,
+        _: usize,
+        _: &'a mut Mediator<'_, F>,
+    ) -> Pin<Box<dyn Future<Output = Result<String, BrowserError>> + Send + 'a>> {
+        Box::pin(async { Err(BrowserError::Unavailable) })
+    }
+    fn render_page<'a, F: GuardedFetch + Sync>(
+        &'a self,
+        _: &'a str,
+        _: Duration,
+        _: usize,
+        _: &'a mut Mediator<'_, F>,
+    ) -> Pin<Box<dyn Future<Output = Result<BrowserPage, BrowserError>> + Send + 'a>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok(BrowserPage {
+                url: "https://example.test/final".into(),
+                title: "Rendered".into(),
+                text: "Rendered body".into(),
+                links: vec![
+                    "/article/one".into(),
+                    "javascript:alert(1)".into(),
+                    "/article/one".into(),
+                    "https://other.test/article/two".into(),
+                ],
+                published_at: Some("2025-01-01".into()),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn authorized_browser_and_auto_project_synthetic_results() {
+    let fetcher = Fake::default();
+    let browser = SyntheticBrowser(AtomicUsize::new(0));
+    for (url, mode) in [
+        ("https://example.test/", "browser"),
+        ("https://example.test/", "auto"),
+        ("https://example.test/connection", "auto"),
+    ] {
+        let result = execute_with_browser(
+            &fetcher,
+            &browser,
+            json!({"url": url, "options": {"mode": mode}, "linkPattern": "^/article/"}),
+            CEILING,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["method"], "browser");
+        assert_eq!(result["title"], "Rendered");
+        assert_eq!(result["published_at"], "2025-01-01");
+        assert_eq!(result["links"], json!(["https://example.test/article/one"]));
+        assert_eq!(result["fetched_at"], "2025-04-11T12:34:56Z");
+    }
+    assert_eq!(browser.0.load(Ordering::SeqCst), 3);
+    for url in [
+        "https://127.0.0.1/",
+        "https://example.test/blocked-dns",
+        "http://example.test/",
+    ] {
+        assert!(
+            execute_with_browser(&fetcher, &browser, json!({"url":url}), CEILING)
+                .await
+                .is_err()
+        );
+    }
+    let raw = execute_with_browser(
+        &fetcher,
+        &browser,
+        json!({"url":"https://example.test/", "includeRaw": true}),
+        CEILING,
+    )
+    .await
+    .unwrap();
+    assert_eq!(raw["method"], "http");
+    let metadata = execute_with_browser(&fetcher, &browser, json!({"url":"https://example.test/metadata", "metadataOnly": true, "options":{"mode":"browser"}}), CEILING).await.unwrap();
+    assert_eq!(metadata["method"], "http");
+    assert_eq!(browser.0.load(Ordering::SeqCst), 3);
 }

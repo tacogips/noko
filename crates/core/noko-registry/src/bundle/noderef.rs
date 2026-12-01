@@ -14,6 +14,14 @@ pub trait SharedNodeSource {
     fn check_activation(&self, workflow_id: &str) -> Result<(), NodeRefError>;
     /// Read the referenced node object.
     fn load_node(&self, workflow_id: &str, node_id: &str) -> Result<Value, NodeRefError>;
+    /// Read and materialize a node while retaining any source verification guard.
+    fn load_materialized_node(
+        &self,
+        workflow_id: &str,
+        node_id: &str,
+    ) -> Result<Value, NodeRefError> {
+        self.materialize_node(workflow_id, self.load_node(workflow_id, node_id)?)
+    }
     /// Materialize assets against the referenced workflow before overlay merging.
     /// Sources without an origin-aware reader reject external assets.
     fn materialize_node(&self, _workflow_id: &str, node: Value) -> Result<Value, NodeRefError> {
@@ -118,8 +126,7 @@ pub fn resolve_node(source: &impl SharedNodeSource, node: Value) -> Result<Value
             return Err(NodeRefError::Cycle);
         }
         source.check_activation(workflow)?;
-        let target = source.load_node(workflow, node)?;
-        let target = source.materialize_node(workflow, target)?;
+        let target = source.load_materialized_node(workflow, node)?;
         let Value::Object(mut target) = resolve(source, target, seen)? else {
             return Err(NodeRefError::InvalidReference);
         };

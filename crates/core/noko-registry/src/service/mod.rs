@@ -1,5 +1,7 @@
 //! Revision guarded mutable workflow editing.
 mod editor_settings;
+#[cfg(test)]
+mod pin_receipt_tests;
 pub use editor_settings::EditorNodeSettings;
 
 use crate::{
@@ -12,7 +14,7 @@ use std::path::Path;
 /// Public mutation facade backed by the journaled mutable registry.
 pub struct RegistryService {
     registry: MutableRegistry,
-    catalog: Option<crate::catalog::Catalog>,
+    catalog: Option<std::sync::Arc<crate::catalog::Catalog>>,
     catalog_bound: bool,
 }
 impl RegistryService {
@@ -29,9 +31,36 @@ impl RegistryService {
         let catalog_bound = catalog.bind_registry(&registry);
         Self {
             registry,
+            catalog: Some(std::sync::Arc::new(catalog)),
+            catalog_bound,
+        }
+    }
+
+    /// Bind a shared catalog only when it uses the same mutable registry.
+    pub fn with_shared_catalog(
+        registry: MutableRegistry,
+        catalog: std::sync::Arc<Catalog>,
+    ) -> Self {
+        let catalog_bound = catalog.matches_registry(&registry);
+        Self {
+            registry,
             catalog: Some(catalog),
             catalog_bound,
         }
+    }
+
+    /// Check that mutations and execution use the identical catalog and registry.
+    pub fn uses_catalog(
+        &self,
+        registry: &MutableRegistry,
+        catalog: &std::sync::Arc<Catalog>,
+    ) -> bool {
+        self.catalog_bound
+            && self.registry.same_configuration(registry)
+            && self
+                .catalog
+                .as_ref()
+                .is_some_and(|current| std::sync::Arc::ptr_eq(current, catalog))
     }
 
     /// Resolve a configured workflow through the catalog.
@@ -189,7 +218,7 @@ impl RegistryService {
         if !self.catalog_bound {
             return Err(CatalogError::InvalidSource);
         }
-        self.catalog.as_ref().ok_or(CatalogError::InvalidSource)
+        self.catalog.as_deref().ok_or(CatalogError::InvalidSource)
     }
 
     /// List configured sources using normal registry discovery.
@@ -308,6 +337,212 @@ impl RegistryService {
                 &|current, _| transform(current),
             )?)
         })
+    }
+
+    /// Validate and publish a replacement from the exact admitted mutable source.
+    ///
+    /// The check runs while the registry mutation lock is held and must not reenter
+    /// the registry. A successful return only describes this invocation; revision
+    /// equality alone does not attribute a prior publication to an operation.
+    pub fn update_definition_for_pin(
+        &self,
+        pin: &noko_workflow::model::WorkflowSourcePin,
+        query: &WorkflowQuery,
+        active: &impl Fn(&str) -> bool,
+        check: &impl Fn(&crate::definition::document::Document) -> Result<Vec<u8>, MutableError>,
+    ) -> Result<String, CatalogError> {
+        self.with_user_mutable(query, |session, entry| {
+            if entry.candidate.origin_id != pin.origin_id {
+                return Err(MutableError::RevisionChangedBeforeLaunch.into());
+            }
+            let bundle = session.owner.open_locked(
+                session,
+                None,
+                Some((
+                    &pin.origin_id,
+                    &pin.mutable_registry_digest,
+                    &pin.definition_revision,
+                )),
+                active,
+            )?;
+            let document = crate::definition::document::Document::from_bundle(&bundle.bundle)
+                .map_err(|_| CatalogError::InvalidSource)?;
+            let source = document
+                .authored_files
+                .get("workflow.json")
+                .ok_or(CatalogError::InvalidSource)?;
+            Ok(session.owner.update_configured_definition_locked(
+                session,
+                (
+                    &entry.workflow_id,
+                    entry.directory_identity(),
+                    &pin.definition_revision,
+                    !query.include_deactivated,
+                ),
+                active,
+                &|current, _| {
+                    if current != source.as_bytes() {
+                        return Err(MutableError::RevisionChangedBeforeLaunch);
+                    }
+                    check(&document)
+                },
+            )?)
+        })
+    }
+
+    /// Read an operation's durable publication receipt after recovering pending journals.
+    /// `None` means not published only when this call succeeds.
+    pub fn pin_receipt(
+        &self,
+        operation: &crate::mutable::PinOperation,
+    ) -> Result<Option<crate::mutable::PinReceipt>, CatalogError> {
+        self.configured_catalog()?.pin_receipt(operation)
+    }
+
+    /// Retire a receipt after its consumer has durably recorded the outcome.
+    pub fn retire_pin_receipt(
+        &self,
+        operation: &crate::mutable::PinOperation,
+    ) -> Result<(), CatalogError> {
+        let catalog = self.configured_catalog()?;
+        let session = catalog
+            .optional_session()?
+            .ok_or(CatalogError::InvalidSource)?;
+        Ok(crate::mutable::pin_receipt::retire(
+            &session.state,
+            operation,
+        )?)
+    }
+
+    /// Publish a pinned update and return its durable operation-specific receipt.
+    pub fn update_definition_for_pin_with_receipt(
+        &self,
+        pin: &noko_workflow::model::WorkflowSourcePin,
+        operation: &crate::mutable::PinOperation,
+        query: &WorkflowQuery,
+        active: &impl Fn(&str) -> bool,
+        check: &impl Fn(&crate::definition::document::Document) -> Result<Vec<u8>, MutableError>,
+    ) -> Result<crate::mutable::PinReceipt, CatalogError> {
+        self.update_definition_for_pin_with_receipt_fenced(
+            pin,
+            operation,
+            query,
+            active,
+            check,
+            &|_, _| Ok(()),
+        )
+    }
+
+    /// Publish a pinned update after an operation-specific authority fence succeeds.
+    ///
+    /// The fence runs under registry locks immediately before publication; it must not
+    /// reenter the registry. A denial discards the prepared transaction.
+    pub fn update_definition_for_pin_with_receipt_fenced(
+        &self,
+        pin: &noko_workflow::model::WorkflowSourcePin,
+        operation: &crate::mutable::PinOperation,
+        query: &WorkflowQuery,
+        active: &impl Fn(&str) -> bool,
+        check: &impl Fn(&crate::definition::document::Document) -> Result<Vec<u8>, MutableError>,
+        fence: &dyn Fn(&str, &crate::mutable::PinOperation) -> Result<(), MutableError>,
+    ) -> Result<crate::mutable::PinReceipt, CatalogError> {
+        self.update_definition_for_pin_with_receipt_hooks(
+            pin,
+            operation,
+            query,
+            active,
+            check,
+            fence,
+            &|_| Ok(()),
+        )
+    }
+
+    #[cfg(test)]
+    fn update_definition_for_pin_with_receipt_hook(
+        &self,
+        pin: &noko_workflow::model::WorkflowSourcePin,
+        operation: &crate::mutable::PinOperation,
+        query: &WorkflowQuery,
+        active: &impl Fn(&str) -> bool,
+        check: &impl Fn(&crate::definition::document::Document) -> Result<Vec<u8>, MutableError>,
+        hook: &impl Fn(crate::mutable::MutableReplacePhase) -> Result<(), MutableError>,
+    ) -> Result<crate::mutable::PinReceipt, CatalogError> {
+        self.update_definition_for_pin_with_receipt_hooks(
+            pin,
+            operation,
+            query,
+            active,
+            check,
+            &|_, _| Ok(()),
+            hook,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_definition_for_pin_with_receipt_hooks(
+        &self,
+        pin: &noko_workflow::model::WorkflowSourcePin,
+        operation: &crate::mutable::PinOperation,
+        query: &WorkflowQuery,
+        active: &impl Fn(&str) -> bool,
+        check: &impl Fn(&crate::definition::document::Document) -> Result<Vec<u8>, MutableError>,
+        fence: &dyn Fn(&str, &crate::mutable::PinOperation) -> Result<(), MutableError>,
+        hook: &impl Fn(crate::mutable::MutableReplacePhase) -> Result<(), MutableError>,
+    ) -> Result<crate::mutable::PinReceipt, CatalogError> {
+        if operation.origin_id != pin.origin_id
+            || operation.base_revision != pin.definition_revision
+            || operation.base_registry_digest != pin.mutable_registry_digest
+        {
+            return Err(MutableError::OperationConflict.into());
+        }
+        let catalog = self.configured_catalog()?;
+        let session = catalog
+            .optional_session()?
+            .ok_or(CatalogError::InvalidSource)?;
+        if let Some(receipt) = crate::mutable::pin_receipt::read(&session.state, operation)? {
+            return Ok(receipt);
+        }
+        let entry = catalog.resolve_mutable_locked(&session, query)?;
+        if entry.candidate.origin_id != pin.origin_id {
+            return Err(MutableError::RevisionChangedBeforeLaunch.into());
+        }
+        let bundle = session.owner.open_locked(
+            &session,
+            None,
+            Some((
+                &pin.origin_id,
+                &pin.mutable_registry_digest,
+                &pin.definition_revision,
+            )),
+            active,
+        )?;
+        let document = crate::definition::document::Document::from_bundle(&bundle.bundle)
+            .map_err(|_| CatalogError::InvalidSource)?;
+        let source = document
+            .authored_files
+            .get("workflow.json")
+            .ok_or(CatalogError::InvalidSource)?;
+        session.owner.update_pinned_definition_locked(
+            &session,
+            (
+                &entry.workflow_id,
+                entry.directory_identity(),
+                &pin.definition_revision,
+                !query.include_deactivated,
+            ),
+            active,
+            &|current, _| {
+                if current != source.as_bytes() {
+                    return Err(MutableError::RevisionChangedBeforeLaunch);
+                }
+                check(&document)
+            },
+            operation,
+            fence,
+            hook,
+        )?;
+        crate::mutable::pin_receipt::read(&session.state, operation)?
+            .ok_or(MutableError::RecoveryRequired.into())
     }
 
     /// Remove an exact user mutable workflow at its expected raw revision.

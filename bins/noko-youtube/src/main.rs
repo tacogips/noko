@@ -1,16 +1,33 @@
 #![forbid(unsafe_code)]
 
+mod write;
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match noko_plugin_youtube_cli::parse_command(&args) {
         Ok(noko_plugin_youtube_cli::Command::Help) => println!(
-            "Usage: noko-youtube <list|videos|channels|playlist-items|captions|collect|video-upload|video-privacy|caption-upload|insert|delete|auth>"
+            "Usage: noko-youtube <list|videos|channels|playlist-items|captions|collect|video-upload|video-privacy|caption-upload|insert|delete|auth>\n\nWrite commands require a direct access token and an explicit --scope force-ssl declaration:\n  insert --scope force-ssl --expected-channel ID --channel-id ID\n  delete --scope force-ssl --expected-channel ID --subscription-id ID\n  video-privacy --scope force-ssl --expected-channel ID --video-id ID --privacy private|public|unlisted\n  caption-upload --scope force-ssl --expected-channel ID --video-id ID --name NAME --language CODE --media-type TYPE --file PATH\n  video-upload is not implemented."
         ),
         Ok(noko_plugin_youtube_cli::Command::Version) => {
             println!("noko-youtube {}", env!("CARGO_PKG_VERSION"))
         }
         Ok(noko_plugin_youtube_cli::Command::Read) => read(&args).await,
+        Ok(noko_plugin_youtube_cli::Command::Write) => {
+            let token = std::env::var("YOUTUBE_GATEWAY_ACCESS_TOKEN").unwrap_or_default();
+            let result = write::dispatch(
+                &args,
+                &token,
+                &noko_plugin_youtube_core::YouTubeTransport::default(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+            match result {
+                Ok(body) if body.is_empty() => {}
+                Ok(body) => println!("{body}"),
+                Err(message) => fail(message),
+            }
+        }
         Ok(_) => fail("command is not implemented yet"),
         Err(message) => fail(message),
     }

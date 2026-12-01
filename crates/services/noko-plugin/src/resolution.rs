@@ -96,6 +96,16 @@ impl ResolvedAction {
         &self.storage
     }
 
+    /// Version of the admitted manifest.
+    pub fn version(&self) -> String {
+        self.admitted.manifest().version().to_string()
+    }
+
+    /// Digest of the exact admitted manifest bytes.
+    pub fn manifest_digest(&self) -> String {
+        self.admitted.manifest_digest().to_string()
+    }
+
     /// The fixed manifest argument prefix.
     pub fn fixed_args(&self) -> &[String] {
         &self.action().args
@@ -149,9 +159,29 @@ impl<'a> PluginResolver<'a> {
 
     /// Resolve by exclusion, then built-in priority, then an unambiguous enabled binding.
     pub fn resolve(&self, input: &str) -> Result<ResolvedWorkflowAction, PluginResolutionError> {
+        self.resolve_inner(input, false)
+    }
+
+    /// Resolve an explicitly authorized manifest action, including the official
+    /// web collector whose identifier is also reserved as a built-in.
+    /// Other built-in identifiers retain their normal precedence.
+    pub fn resolve_manifest_action(
+        &self,
+        input: &str,
+    ) -> Result<ResolvedWorkflowAction, PluginResolutionError> {
+        self.resolve_inner(input, true)
+    }
+
+    fn resolve_inner(
+        &self,
+        input: &str,
+        manifest_action: bool,
+    ) -> Result<ResolvedWorkflowAction, PluginResolutionError> {
         let slug = canonical_slug(input)?;
         let workflow_id = format!("noko/{slug}");
-        if let Ok(index) = BUILTIN_WORKFLOW_IDS.binary_search(&workflow_id.as_str()) {
+        if !(manifest_action && workflow_id == "noko/web-collect")
+            && let Ok(index) = BUILTIN_WORKFLOW_IDS.binary_search(&workflow_id.as_str())
+        {
             return Ok(ResolvedWorkflowAction::Builtin(BUILTIN_WORKFLOW_IDS[index]));
         }
 
@@ -272,6 +302,7 @@ fn require_official_binding(
         && (id.as_str() != expected.plugin_id
             || action.name != expected.action
             || action.executable.shipped_binary_name() != Some(expected.executable)
+            || (workflow_id == "noko/web-collect" && !action.args.is_empty())
             || action.host_scopes.len() != expected.declared_host_scopes.len()
             || !expected
                 .declared_host_scopes

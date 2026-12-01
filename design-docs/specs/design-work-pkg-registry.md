@@ -498,6 +498,7 @@ stateDiagram-v2
     - Excluded Apple identifiers (`noko/apple-*`, `riela/apple-*` per `D16`) -> `ExcludedStandaloneOnly`.
     - Digest mismatch -> `DigestMismatch` (fail closed).
     - Two enabled plugins in the winning scope claiming the same `workflow_id` -> `AmbiguousBinding` (fail closed before spawning).
+    - Built-in authority comes from the catalog grant. `caller_ceiling` is a host-scope ceiling for manifest plugins and a per-ID allow-list for privileged built-ins.
     - Runtime arguments (`--variables`, `--config`, `-- [args...]`) never alter the resolved `pinned_tier_executable` or escalate `host_scopes` (`effective_scopes = manifest.host_scopes ∩ caller_policy_ceiling`).
 - **Coordinator & 4-Phase Consolidation**:
   - `Coordinator::coordinated` acquires `Catalog -> Activation`, runs consolidation recovery, then runs body.

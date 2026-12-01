@@ -171,8 +171,6 @@ async fn full_application_routes_local_execution_and_enforces_owner() {
             execution,
             console: Arc::new(Console),
             configuration: Arc::new(Config),
-            ask: domains.clone(),
-            bots: domains.clone(),
             providers: domains,
         },
         false,

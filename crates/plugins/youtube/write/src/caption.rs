@@ -64,8 +64,7 @@ pub async fn insert_caption(
     )
     .body(Bytes::from(body))
     .map_err(|_| MutationError::InvalidRequest)?;
-    client
-        .execute(request, cancel)
+    crate::execute(client, request, cancel)
         .await
         .map_err(|_| MutationError::Transport)
 }

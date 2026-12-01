@@ -131,6 +131,11 @@ Executed only after the global D17 & D21 gate is satisfied:
 
 ## 5. Progress Log
 
+### Session: 2026-12-01 (Reserved launch recovery)
+**Tasks Completed**: Implemented the focused `recover_pre_launch` transaction with authenticated placement, task version and fence, live lease, cancellation checks, and digest CAS. The attempt and lease lifecycle remain unchanged.
+**Verification**: Focused offline locked Work recovery and launch-lease tests passed; complete log: `target/riela-recover-check/test.log` (exit 0, five tests).
+**Notes**: Existing takeover and combined Start paths authorize within their transactions; the durable Reserved takeover test uses a persisted, deserializable fixture and reopens the database. Broader plan completion criteria remain open.
+
 ### Session: 2026-11-28 (PLAN-WAVE-6 Step 4 Plan Authoring)
 **Tasks Completed**: Authored gated Phase 5 Rust implementation plan from accepted `design-docs/specs/design-work-pkg-registry.md`.
 **Notes**: Gated by D17/D21; Rust implementation begins after Wave 6 Lean 4 specifications (`w6-lean-work-runtime`) and Phase 0-4 crates land.

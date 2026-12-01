@@ -47,9 +47,20 @@ fn retry<T>(mut f: impl FnMut() -> Result<T, Errno>) -> Result<T, Errno> {
     }
 }
 
+// Device and mode fields have different widths on supported Unix targets.
+#[allow(clippy::unnecessary_cast)]
+fn stat_dev(stat: &fs::Stat) -> u64 {
+    stat.st_dev as u64
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn stat_mode(stat: &fs::Stat) -> u32 {
+    stat.st_mode as u32
+}
+
 fn identity(fd: impl AsFd) -> Result<(u64, u64), StorageError> {
     let s = retry(|| fs::fstat(&fd)).map_err(io_error)?;
-    Ok((s.st_dev as u64, s.st_ino))
+    Ok((stat_dev(&s), s.st_ino))
 }
 
 fn staging_metadata_valid(
@@ -99,11 +110,11 @@ impl FsafePrivateStorage {
         let info = noko_fsafe::FileInfo {
             kind,
             size: s.st_size as u64,
-            mode: s.st_mode as u32,
+            mode: stat_mode(&s),
             uid: s.st_uid,
             nlink: s.st_nlink as u64,
             identity: noko_fsafe::Identity {
-                dev: s.st_dev as u64,
+                dev: stat_dev(&s),
                 ino: s.st_ino,
             },
         };
@@ -246,7 +257,7 @@ impl FsafePrivateStorage {
         if result.is_err()
             && let Some(id) = staged_identity
             && let Ok(s) = fs::statat(parent, temp.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-            && (s.st_dev as u64, s.st_ino) == id
+            && (stat_dev(&s), s.st_ino) == id
         {
             let _ = fs::unlinkat(parent, temp.as_str(), AtFlags::REMOVEDIR);
         }
@@ -413,7 +424,7 @@ impl FsafePrivateStorage {
         })();
         if result.is_err()
             && let Ok(s) = fs::statat(dir, tmp.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-            && (s.st_dev as u64, s.st_ino) == temp_id
+            && (stat_dev(&s), s.st_ino) == temp_id
         {
             let _ = fs::unlinkat(dir, tmp.as_str(), AtFlags::empty());
         }
@@ -584,7 +595,7 @@ impl FsafePrivateStorage {
                     })();
                     if !matches!(stage, Ok(true))
                         && let Ok(s) = fs::statat(&dir, tmp.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-                        && (s.st_dev as u64, s.st_ino) == tmp_id
+                        && (stat_dev(&s), s.st_ino) == tmp_id
                     {
                         let _ = fs::unlinkat(&dir, tmp.as_str(), AtFlags::empty());
                     }

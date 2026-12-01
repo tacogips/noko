@@ -174,7 +174,45 @@ pub async fn run_seatbelt(
     runner: &dyn ProcessRunner,
     cancel: CancellationToken,
 ) -> Result<RunResult, SeatbeltError> {
-    let (invocation, _) = prepare_invocation(policy, host, command, PluginRootAccess::Writable)?;
+    run_seatbelt_with_access(
+        policy,
+        host,
+        command,
+        runner,
+        cancel,
+        PluginRootAccess::Writable,
+    )
+    .await
+}
+
+/// Launch with a read-only working directory; explicitly granted writable paths remain bounded.
+pub async fn run_seatbelt_read_only(
+    policy: &SandboxPolicy,
+    host: &HostPaths,
+    command: CommandSpec,
+    runner: &dyn ProcessRunner,
+    cancel: CancellationToken,
+) -> Result<RunResult, SeatbeltError> {
+    run_seatbelt_with_access(
+        policy,
+        host,
+        command,
+        runner,
+        cancel,
+        PluginRootAccess::ReadOnly,
+    )
+    .await
+}
+
+async fn run_seatbelt_with_access(
+    policy: &SandboxPolicy,
+    host: &HostPaths,
+    command: CommandSpec,
+    runner: &dyn ProcessRunner,
+    cancel: CancellationToken,
+    access: PluginRootAccess,
+) -> Result<RunResult, SeatbeltError> {
+    let (invocation, _) = prepare_invocation(policy, host, command, access)?;
     runner
         .run(invocation, cancel)
         .await

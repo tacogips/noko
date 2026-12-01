@@ -145,10 +145,18 @@ async fn run(publisher: RuntimeEvidencePublisher) -> Result<SessionSnapshot, imp
 #[tokio::test]
 async fn committed_runner_snapshot_is_the_only_accepted_evidence() {
     let (root, store) = store();
+    store
+        .immediate_transaction(|tx| {
+            work_schema::initialize(tx, &root.join("runtime-message-log.sqlite")).unwrap();
+            Ok(())
+        })
+        .unwrap();
     let host = host();
     let binding = binding();
-    let attempt = host.register(binding.clone()).unwrap();
-    let publisher = RuntimeEvidencePublisher::new(attempt, binding.clone(), store.clone());
+    let attempt = host
+        .register_direct(binding.clone(), Arc::new(Driver))
+        .unwrap();
+    let publisher = RuntimeEvidencePublisher::new_direct(attempt, binding.clone(), store.clone());
     let snapshot = run(publisher).await.unwrap();
     assert_eq!(store.load(&snapshot.session_id).unwrap(), snapshot);
     assert_eq!(host.verify_report(&actor(), &binding, &snapshot), Ok(()));
@@ -436,4 +444,246 @@ async fn runner_rejects_a_mismatched_capability_binding() {
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[tokio::test]
+async fn graphql_deferred_request_stages_drained_continuation() {
+    graphql_request_during_step(false).await;
+}
+
+#[tokio::test]
+async fn graphql_immediate_request_cancels_running_attempt() {
+    graphql_request_during_step(true).await;
+}
+
+async fn graphql_request_during_step(immediate: bool) {
+    use async_graphql::{EmptySubscription, Request, Schema};
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use noko_graphql::handover::{HandoverMutation, HandoverQuery, HostTaskHandoverProvider};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct BlockingDriver {
+        entered: Notify,
+        release: Notify,
+        start_count: AtomicUsize,
+    }
+    impl StepExecutionDriver for BlockingDriver {
+        fn execute_and_validate<'a>(
+            &'a self,
+            step: &'a ValidatedStep,
+            _: &'a SessionSnapshot,
+            _: &'a ExecutionId,
+            _: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                if step.step.id.as_str() == "start" {
+                    self.start_count.fetch_add(1, Ordering::SeqCst);
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(StagedStepOutput {
+                    accepted_output: json!({}),
+                    pending_route_publication: json!({}),
+                })
+            })
+        }
+        fn publish(
+            &self,
+            step: &ValidatedStep,
+            _: &SessionSnapshot,
+            _: &StepExecution,
+        ) -> Result<Option<StepId>, String> {
+            Ok((step.step.id.as_str() == "start").then(|| StepId::new("next").unwrap()))
+        }
+    }
+    let (root, store) = store();
+    let root = root.canonicalize().unwrap();
+    store.immediate_transaction(|tx| {
+        work_schema::initialize(tx, &root.join("runtime-message-log.sqlite")).unwrap();
+        let conn = tx.connection();
+        let mut task = Task::new(TaskId::new("task").unwrap(), IntentId::new("intent").unwrap(), "test".into(), "test".into());
+        task.state = TaskState::Running;
+        task.fence = 1;
+        task.plan = Some(TaskPlan::Workflow { workflow: WorkflowReference { name: "workflow".into(), scope: None, workflow_definition_dir: None } });
+        let attempt = Attempt { id: AttemptId::new("attempt").unwrap(), task_id: task.id.clone(), generation: 1, session_id: "session".into(), entry: AttemptEntry::Start, lineage: None, isolation: None, state: AttemptState::Running, outcome: None, launch: Some(AttemptLaunchMetadata { phase: LaunchPhase::NodeStarted, token_digest: String::new(), reserved_at: now(), authorized_at: Some(now()), node_started_at: Some(now()), updated_at: now() }), judged_attempt_id: None, takeover_lineage: None, superseded_by_fence: None };
+        conn.execute("INSERT INTO work_intents VALUES('intent','{}')", []).unwrap();
+        conn.execute("INSERT INTO work_tasks VALUES('task','intent',1,1,'running',?1)", [serde_json::to_string(&task).unwrap()]).unwrap();
+        conn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,payload_json) VALUES('session','attempt','task','running',1,'nodeStarted',?1)", [serde_json::to_string(&attempt).unwrap()]).unwrap();
+        conn.execute("INSERT INTO work_leases VALUES('session',1,'active',?1,'2026-12-01T04:10:00Z')", [lease::credential_digest(b"01234567890123456789012345678901")]).unwrap();
+        conn.execute("INSERT INTO work_evidence VALUES('evidence-placement-attempt','task','session',?1)", [json!({"kind":"placement","hostId":"host"}).to_string()]).unwrap();
+        Ok(())
+    }).unwrap();
+    let definition = WorkflowDefinition::materialize(serde_json::from_value(json!({"id":"workflow","nodes":[{"id":"start","kind":"agent"},{"id":"next","kind":"agent"}],"steps":[{"id":"start","nodeId":"start","transitions":[{"toStepId":"next"}]},{"id":"next","nodeId":"next"}]})).unwrap()).unwrap();
+    let payloads = NodePayloads::new();
+    let mut initial = snapshot("session", SessionStatus::Created);
+    initial.current_step_id = Some(StepId::new("start").unwrap());
+    noko_store_sqlite::attempt_proof::create_claimed(
+        &store, &initial, "owner", "workflow",
+        &json!({"kind":"workStart","taskId":"task","attemptId":"attempt","fence":1,"hostId":"host","sessionId":"session","workflowId":"workflow","attemptGeneration":1,"claimGeneration":"generation","leaseCredentialDigest":lease::credential_digest(b"01234567890123456789012345678901"),"workflowEvidence":{"workflow":definition.authored(),"payloads":payloads}}),
+        "generation",
+    ).unwrap();
+    let runtime_host = Arc::new(host());
+    let clock = Arc::new(FakeClock::new(now()));
+    let provider = Arc::new(HostTaskHandoverProvider::new(
+        root.clone(),
+        store.clone(),
+        runtime_host.clone(),
+        clock.clone(),
+        NonZeroUsize::new(2).unwrap(),
+    ));
+    let schema = Schema::build(
+        HandoverQuery(provider.clone()),
+        HandoverMutation(provider),
+        EmptySubscription,
+    )
+    .finish();
+    let driver = Arc::new(BlockingDriver {
+        entered: Notify::new(),
+        release: Notify::new(),
+        start_count: AtomicUsize::new(0),
+    });
+    let binding = binding();
+    let capability = runtime_host
+        .register_direct(binding.clone(), driver.clone())
+        .unwrap();
+    let publisher =
+        RuntimeEvidencePublisher::new_direct(capability, binding.clone(), store.clone());
+    let catalog = PluginCatalog::default();
+    let context = ValidationContext {
+        catalog: &catalog,
+        actions: &[],
+    };
+    let request = PreflightRequest {
+        definition: definition.clone(),
+        payloads: &payloads,
+        fresh: true,
+        resume: false,
+        rerun: false,
+        max_steps: Some(2),
+        max_loop_iterations: 0,
+        stall_recovery: None,
+        supports_live_cross_workflow: false,
+    };
+    let runner = WorkflowRunner::default();
+    let running = publisher.run_claimed_suspendable(
+        &runner,
+        request,
+        &context,
+        clock.clone(),
+        driver.as_ref(),
+        CancellationToken::new(),
+        zeroize::Zeroizing::new(b"01234567890123456789012345678901".to_vec()),
+        "owner",
+        "generation",
+    );
+    let requester = async {
+        driver.entered.notified().await;
+        let response = schema.execute(Request::new(format!("mutation {{ requestTaskHandover(input:{{taskId:\"task\",reason:\"handover\",immediate:{immediate}}}) {{ requestId errors {{ code }} }} }}")).data(actor())).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert_eq!(
+            response.data.into_json().unwrap()["requestTaskHandover"]["errors"],
+            json!([])
+        );
+        driver.release.notify_one();
+    };
+    let result = {
+        tokio::pin!(running);
+        tokio::pin!(requester);
+        tokio::select! {
+            result = &mut running => panic!("runner finished before request: {result:?}"),
+            () = &mut requester => running.await.unwrap(),
+        }
+    };
+    if immediate {
+        assert_eq!(result.status, SessionStatus::Cancelled);
+        assert_eq!(
+            runtime_host.continuation(&actor(), &binding, &result),
+            Ok(None)
+        );
+        drop(schema);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+        return;
+    }
+    assert_eq!(result.status, SessionStatus::Suspended);
+    assert_eq!(result.current_step_id.as_ref().unwrap().as_str(), "next");
+    assert_eq!(driver.start_count.load(Ordering::SeqCst), 1);
+    // Drop every runtime host and database handle before recovering the report.
+    drop(schema);
+    drop(runtime_host);
+    drop(store);
+    let reopened = Arc::new(SqliteStore::from_database(schema::open(&root).unwrap()));
+    assert_eq!(reopened.load(&result.session_id).unwrap(), result);
+    let host = Arc::new(host());
+    let provider = Arc::new(HostTaskHandoverProvider::new(
+        root.clone(),
+        reopened.clone(),
+        host.clone(),
+        clock.clone(),
+        NonZeroUsize::new(2).unwrap(),
+    ));
+    let reopened_schema = Schema::build(
+        HandoverQuery(provider.clone()),
+        HandoverMutation(provider),
+        EmptySubscription,
+    )
+    .finish();
+    let report = reopened_schema.execute(Request::new("mutation($input:ReportAttemptInput!) { reportAttempt(input:$input) { taskState handoverId errors { code } } }").variables(async_graphql::Variables::from_json(json!({"input":{"attemptId":"attempt","token":URL_SAFE_NO_PAD.encode(b"01234567890123456789012345678901"),"snapshot":result,"deliverables":[]}}))).data(actor())).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let report = report.data.into_json().unwrap();
+    assert_eq!(report["reportAttempt"]["errors"], json!([]));
+    assert_eq!(report["reportAttempt"]["taskState"], "waiting");
+    let handover_id = report["reportAttempt"]["handoverId"].as_str().unwrap();
+    let takeover = reopened_schema.execute(Request::new(format!("mutation {{ takeoverTask(input:{{taskId:\"task\",handoverId:\"{handover_id}\",hostId:\"host\",traits:[]}}) {{ attemptId sessionId fence heartbeatToken packet {{ resumeStepId }} errors {{ code }} }} }}")).data(actor())).await;
+    assert!(takeover.errors.is_empty(), "{:?}", takeover.errors);
+    let takeover = takeover.data.into_json().unwrap();
+    assert_eq!(takeover["takeoverTask"]["errors"], json!([]));
+    assert_eq!(takeover["takeoverTask"]["packet"]["resumeStepId"], "next");
+    let takeover = &takeover["takeoverTask"];
+    let successor = HandoverRuntimeBinding {
+        task_id: "task".into(),
+        attempt_id: takeover["attemptId"].as_str().unwrap().into(),
+        session_id: takeover["sessionId"].as_str().unwrap().into(),
+        fence: takeover["fence"].as_u64().unwrap(),
+        host_id: "host".into(),
+    };
+    let token = URL_SAFE_NO_PAD
+        .decode(takeover["heartbeatToken"].as_str().unwrap())
+        .unwrap();
+    let capability = host
+        .register_direct(successor.clone(), driver.clone())
+        .unwrap();
+    let publisher = RuntimeEvidencePublisher::new_direct(capability, successor, reopened.clone());
+    let request = PreflightRequest {
+        definition,
+        payloads: &payloads,
+        fresh: true,
+        resume: false,
+        rerun: false,
+        max_steps: Some(2),
+        max_loop_iterations: 0,
+        stall_recovery: None,
+        supports_live_cross_workflow: false,
+    };
+    let resumed = publisher
+        .run_suspendable(
+            &runner,
+            request,
+            &context,
+            clock.clone(),
+            driver.as_ref(),
+            CancellationToken::new(),
+            zeroize::Zeroizing::new(token),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.status, SessionStatus::Completed);
+    assert_eq!(resumed.executions.len(), 1);
+    assert_eq!(resumed.executions[0].step_id.as_str(), "next");
+    assert_eq!(driver.start_count.load(Ordering::SeqCst), 1);
+    drop(reopened_schema);
+    drop(reopened);
+    std::fs::remove_dir_all(root).unwrap();
 }

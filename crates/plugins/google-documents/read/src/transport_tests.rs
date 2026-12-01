@@ -99,3 +99,149 @@ async fn document_read_returns_provider_rate_limit_without_retrying() {
     ));
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
+
+const SHEET_ID: &str = "fixture-sheet-moon-garden_17";
+const SHEET_PATH: &str = "/v4/spreadsheets/fixture-sheet-moon-garden_17";
+const SHEET_FIELDS: &str = "spreadsheetId,properties(title)";
+
+fn sheet_request(server: &MockServer) -> Request<bytes::Bytes> {
+    let mut request = authenticated_request(
+        ReadOperation::SpreadsheetGet,
+        &[SHEET_ID],
+        &[("fields", SHEET_FIELDS)],
+        None,
+        "fixture-sheets-bearer",
+    )
+    .expect("construct spreadsheet request");
+    assert_eq!(request.method(), Method::GET);
+    assert_eq!(request.uri().scheme_str(), Some("https"));
+    assert_eq!(request.uri().host(), Some("sheets.googleapis.com"));
+    assert!(request.headers()[header::AUTHORIZATION].is_sensitive());
+    let target = request.uri().path_and_query().expect("spreadsheet target");
+    *request.uri_mut() = format!("{}{target}", server.uri())
+        .parse()
+        .expect("retarget only the origin for loopback");
+    request
+}
+
+async fn expect_sheet_read(server: &MockServer, response: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(SHEET_PATH))
+        .and(query_param("fields", SHEET_FIELDS))
+        .and(header_match(
+            "authorization",
+            "Bearer fixture-sheets-bearer",
+        ))
+        .respond_with(response)
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn spreadsheet_read_returns_synthetic_metadata_over_loopback() {
+    let server = MockServer::start().await;
+    let spreadsheet = json!({"spreadsheetId": SHEET_ID, "properties": {"title": "Moon Garden"}});
+    expect_sheet_read(
+        &server,
+        ResponseTemplate::new(200).set_body_json(&spreadsheet),
+    )
+    .await;
+    let body = execute_request(sheet_request(&server), 4096, &CancellationToken::new())
+        .await
+        .expect("read fixture spreadsheet");
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), spreadsheet);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn spreadsheet_read_returns_provider_rate_limit_without_retrying() {
+    let server = MockServer::start().await;
+    expect_sheet_read(
+        &server,
+        ResponseTemplate::new(429).set_body_json(json!({"error": {"message": "Invented quota"}})),
+    )
+    .await;
+    let result = execute_request(sheet_request(&server), 4096, &CancellationToken::new()).await;
+    assert!(matches!(
+        result,
+        Err(ReadError::Provider(StatusCode::TOO_MANY_REQUESTS))
+    ));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+const DRIVE_FILE_ID: &str = "fixture-file-paper-kite_42";
+const DRIVE_PATH: &str = "/drive/v3/files/fixture-file-paper-kite_42";
+const DRIVE_FIELDS: &str = "id,name,mimeType";
+
+fn drive_request(server: &MockServer) -> Request<bytes::Bytes> {
+    let mut request = authenticated_request(
+        ReadOperation::FilesGet,
+        &[DRIVE_FILE_ID],
+        &[("fields", DRIVE_FIELDS)],
+        None,
+        "fixture-drive-bearer",
+    )
+    .expect("construct drive request");
+    assert_eq!(request.method(), Method::GET);
+    assert_eq!(request.uri().scheme_str(), Some("https"));
+    assert_eq!(request.uri().host(), Some("www.googleapis.com"));
+    assert!(request.headers()[header::AUTHORIZATION].is_sensitive());
+    let target = request.uri().path_and_query().expect("drive target");
+    *request.uri_mut() = format!("{}{target}", server.uri())
+        .parse()
+        .expect("retarget only the origin for loopback");
+    request
+}
+
+async fn expect_drive_read(server: &MockServer, response: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(DRIVE_PATH))
+        .and(query_param("fields", DRIVE_FIELDS))
+        .and(header_match("authorization", "Bearer fixture-drive-bearer"))
+        .respond_with(response)
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn drive_read_returns_synthetic_metadata_over_loopback() {
+    let server = MockServer::start().await;
+    let file = json!({"id": DRIVE_FILE_ID, "name": "Paper Kite", "mimeType": "text/plain"});
+    expect_drive_read(&server, ResponseTemplate::new(200).set_body_json(&file)).await;
+    let body = execute_request(drive_request(&server), 4096, &CancellationToken::new())
+        .await
+        .expect("read fixture file");
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), file);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn drive_read_returns_provider_error_without_retry_or_body_disclosure() {
+    let server = MockServer::start().await;
+    expect_drive_read(
+        &server,
+        ResponseTemplate::new(429).set_body_string("synthetic sensitive provider detail"),
+    )
+    .await;
+    let result = execute_request(drive_request(&server), 4096, &CancellationToken::new()).await;
+    assert!(matches!(
+        result,
+        Err(ReadError::Provider(StatusCode::TOO_MANY_REQUESTS))
+    ));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn drive_read_rejects_oversized_response() {
+    let server = MockServer::start().await;
+    expect_drive_read(
+        &server,
+        ResponseTemplate::new(200).set_body_string("x".repeat(1024)),
+    )
+    .await;
+    let result = execute_request(drive_request(&server), 16, &CancellationToken::new()).await;
+    assert!(matches!(result, Err(ReadError::ResponseBody)));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}

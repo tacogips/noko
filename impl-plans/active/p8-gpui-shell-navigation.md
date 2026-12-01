@@ -1,10 +1,12 @@
 # Phase 8 GPUI Shell and Navigation Implementation Plan
 
-**Status**: Ready  
+> Roadmap status: Skipped for Noko. This Phase 8 plan is historical reference for a separate desktop project.
+
+**Status**: Skipped for Noko
 **Design Reference**: `design-docs/specs/design-gpui-desktop.md` §§2–4.1, 6–8; `design-docs/specs/design-verification-cutover.md` §§2.2.2, 2.6; decisions D12, D14, D17, D19, D20, D21  
 **Created / Last Updated**: 2026-11-28
 
-Production implementation begins after GATE-0. This plan owns the shell, UI-free host seams, retained web host and importer. Views and packaging are owned by `p8-gpui-workflow-watchdog-views.md` and `p8-gpui-plugins-agents-packaging.md`; server primitives are coordinated with `p6-server-http-graphql.md`.
+Historical implementation detail follows. This plan owns the shell, UI-free host seams, retained web host and importer. Views and packaging are owned by `p8-gpui-workflow-watchdog-views.md` and `p8-gpui-plugins-agents-packaging.md`; server primitives are coordinated with `p6-server-http-graphql.md`.
 
 | Task | Deliverables | Depends on | Status |
 |---|---|---|---|

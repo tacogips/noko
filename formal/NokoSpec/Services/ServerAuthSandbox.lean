@@ -19,13 +19,10 @@ def readQueries : List String := [
   "workflows", "workflow", "workflowExecution", "workflowDefinitionHistory",
   "workflowDefinition", "workflowDefinitionDiff", "routines", "routine", "taskHandover",
   "tasksAwaitingHandover", "consoleInstances", "consoleInstance", "opsOverview", "configuration",
-  "bots", "bot", "botActivity", "botMemory", "botMemoryHistory", "botMemoryDiff", "botJobHistory",
-  "botSuggestions", "modelCatalog", "providers", "provider", "askConversations", "askConversation",
-  "askActivity", "plugins", "plugin"]
+  "modelCatalog", "providers", "provider", "plugins", "plugin"]
 
 def adminMutations : List String := [
-  "removeBot", "saveProviderInstance", "removeProviderInstance", "mintPairingCode",
-  "revokePairingGrant", "addRemote", "removeRemote", "useRemote",
+  "saveProviderInstance", "removeProviderInstance",
   "updateAssistantConfiguration", "updateAppearanceConfiguration", "updateHTTPServerConfiguration",
   "createProfileConfiguration", "removeProfileConfiguration", "switchProfileConfiguration",
   "addWorkflowDirectoryConfiguration", "updateWorkflowStorageConfiguration",
@@ -38,16 +35,12 @@ def operateMutations : List String := [
   "restoreWorkflowDefinition", "undoWorkflowDefinition", "redoWorkflowDefinition", "importWorkflowDefinition",
   "exportWorkflowDefinition", "createRoutine", "completeRoutine", "setRoutineStatus", "setRoutineOverlapPolicy",
   "deleteRoutine", "requestTaskHandover", "answerTask", "takeoverTask", "heartbeatAttempt", "reportAttempt",
-  "createBot", "updateBot", "setBotPaused", "setBotListState", "answerBotRequest", "updateBotMemory",
-  "undoBotMemoryChange", "captureBotFeedback", "runBotJob", "decideBotSuggestion", "refreshProviders",
-  "startAsk", "sendAskMessage", "cancelAsk", "confirmAskAction", "dismissAskAction", "removeAskConversation",
-  "runPluginAction"]
+  "refreshProviders", "runPluginAction"]
 
 def requiredScope (root : RootKind) (field : String) : Option ApiScope :=
   if field ∈ ["__schema", "__type", "__typename"] then some .read
   else match root with
-    | .query => if field ∈ ["pairingGrants", "remotes"] then some .admin
-                else if field ∈ readQueries then some .read else none
+    | .query => if field ∈ readQueries then some .read else none
     | .mutation => if field ∈ adminMutations then some .admin
                    else if field ∈ operateMutations then some .operate else none
 
@@ -71,6 +64,18 @@ theorem scope_antisymmetric (a b : ApiScope) (h₁ : scopeAllows a b = true)
 
 theorem unknown_field_denied (s : ApiScope) (r : RootKind) (f : String)
     (h : requiredScope r f = none) : authorizeField s r f = false := by simp [authorizeField, h]
+
+-- D25 retired roots have no scope, even for an administrative caller.
+theorem retired_roots_denied (scope : ApiScope) :
+    (["bots", "bot", "botActivity", "botMemory", "botMemoryHistory", "botMemoryDiff",
+      "botJobHistory", "botSuggestions", "askConversations", "askConversation", "askActivity",
+      "pairingGrants", "remotes"].all (fun f => authorizeField scope .query f == false)) = true ∧
+    (["removeBot", "mintPairingCode", "revokePairingGrant", "addRemote", "removeRemote", "useRemote",
+      "createBot", "updateBot", "setBotPaused", "setBotListState", "answerBotRequest", "updateBotMemory",
+      "undoBotMemoryChange", "captureBotFeedback", "runBotJob", "decideBotSuggestion", "startAsk",
+      "sendAskMessage", "cancelAsk", "confirmAskAction", "dismissAskAction", "removeAskConversation"].all
+      (fun f => authorizeField scope .mutation f == false)) = true := by
+  cases scope <;> decide
 
 theorem restricted_queries : authorizeField .read .query "pairingGrants" = false ∧
     authorizeField .read .query "remotes" = false := by decide
@@ -353,8 +358,8 @@ theorem sandbox_env_safe (p : SandboxPolicy) (ok : validateSandboxPolicy p = tru
   simp only [validateSandboxPolicy, Bool.and_eq_true, List.all_eq_true] at ok
   exact ok.2 key member
 
-theorem scope_table_counts : readQueries.length = 30 ∧ operateMutations.length = 46 ∧
-    adminMutations.length = 20 := by decide
+theorem scope_table_counts : readQueries.length = 19 ∧ operateMutations.length = 30 ∧
+    adminMutations.length = 14 := by decide
 
 theorem scope_table_unique : readQueries.Nodup ∧ operateMutations.Nodup ∧
     adminMutations.Nodup := by decide
@@ -393,19 +398,19 @@ theorem unsafe_backslash (component : String) (h : component.toList.contains '\\
 theorem admin_table_complete (field : String) (h : field ∈ adminMutations) :
     requiredScope .mutation field = some .admin := by
   simp [adminMutations] at h
-  rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h <;>
+  rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h <;>
     subst field <;> decide
 
 theorem operate_table_complete (field : String) (h : field ∈ operateMutations) :
     requiredScope .mutation field = some .operate := by
   simp [operateMutations] at h
-  rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h <;>
+  rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h <;>
     subst field <;> decide
 
 theorem read_table_complete (field : String) (h : field ∈ readQueries) :
     requiredScope .query field = some .read := by
   simp [readQueries] at h
-  rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h <;>
+  rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h <;>
     subst field <;> decide
 
 theorem operate_denies_admin_mutations (field : String) (h : field ∈ adminMutations) :
@@ -432,5 +437,81 @@ theorem sandbox_owner_paths_nonempty (p : SandboxPolicy) (ok : validateSandboxPo
   simpa using h
 
 theorem seccomp_general_socketpair : seccompAllowSyscall .generalCommand 53 1 1 = true := by decide
+
+inductive PluginTier where | read | write | admin deriving DecidableEq, Repr
+
+def tierRank : PluginTier → Nat
+  | .read => 0 | .write => 1 | .admin => 2
+
+structure SandboxPluginBinaryPolicy where
+  allowedExecutables : Option (List String)
+  deniedExecutables : List String
+  maxTier : Option PluginTier
+  deriving DecidableEq, Repr
+
+def policyAllowsPluginBinary (pol : SandboxPluginBinaryPolicy) (exe : String) (tier : PluginTier) : Bool :=
+  !(pol.deniedExecutables.contains exe) &&
+  (match pol.allowedExecutables with | none => true | some allowed => allowed.contains exe) &&
+  (match pol.maxTier with | none => true | some ceiling => tierRank tier ≤ tierRank ceiling)
+
+def mergeSandboxPluginPolicy (envPol nodePol : SandboxPluginBinaryPolicy) (exe : String) (tier : PluginTier) : Bool :=
+  policyAllowsPluginBinary envPol exe tier && policyAllowsPluginBinary nodePol exe tier
+
+/-- Binary-level enforcement in sandboxed execution (D24):
+    - On Bubblewrap / Container: only policy-allowed binaries are bind-mounted read-only (denied binaries absent);
+      writable directories are mounted `noexec`.
+    - On macOS Seatbelt: SBPL denies `process-exec` on plugin roots and non-allowed `noko-*` binaries
+      and allows `process-exec` only for literal policy-allowed canonical paths; writable staging dirs deny exec.
+    - Inside any sandbox, on-demand `autoInstall` is unconditionally disabled (`false`). -/
+structure SandboxBinaryEnforcement where
+  backend : SandboxBackend
+  envPolicy : SandboxPluginBinaryPolicy
+  nodePolicy : SandboxPluginBinaryPolicy
+  writableNoExec : Bool
+  autoInstallEnabled : Bool
+  deriving DecidableEq
+
+def sandboxEnforcementValid (e : SandboxBinaryEnforcement) : Bool :=
+  e.writableNoExec && !e.autoInstallEnabled
+
+def sandboxCanExecPluginBinary
+    (e : SandboxBinaryEnforcement) (exe : String) (tier : PluginTier) (fromWritableDir : Bool) : Bool :=
+  if fromWritableDir && e.writableNoExec then false
+  else mergeSandboxPluginPolicy e.envPolicy e.nodePolicy exe tier
+
+theorem sandbox_plugin_deny_wins
+    (pol : SandboxPluginBinaryPolicy) (exe : String) (tier : PluginTier)
+    (hd : exe ∈ pol.deniedExecutables) :
+    policyAllowsPluginBinary pol exe tier = false := by
+  simp [policyAllowsPluginBinary, hd]
+
+theorem sandbox_plugin_read_only_blocks_writer
+    (pol : SandboxPluginBinaryPolicy) (exe : String)
+    (hr : pol.maxTier = some .read) :
+    policyAllowsPluginBinary pol exe .write = false ∧
+    policyAllowsPluginBinary pol exe .admin = false := by
+  simp [policyAllowsPluginBinary, hr, tierRank]
+
+theorem sandbox_plugin_node_cannot_widen_env
+    (envPol nodePol : SandboxPluginBinaryPolicy) (exe : String) (tier : PluginTier)
+    (h : policyAllowsPluginBinary envPol exe tier = false) :
+    mergeSandboxPluginPolicy envPol nodePol exe tier = false := by
+  simp [mergeSandboxPluginPolicy, h]
+
+theorem sandbox_binary_enforcement_blocks_denied_and_writable_exec
+    (e : SandboxBinaryEnforcement) (exe : String) (tier : PluginTier) (fromWritable : Bool)
+    (hv : sandboxEnforcementValid e = true)
+    (h : mergeSandboxPluginPolicy e.envPolicy e.nodePolicy exe tier = false ∨ fromWritable = true) :
+    sandboxCanExecPluginBinary e exe tier fromWritable = false := by
+  simp only [sandboxEnforcementValid, Bool.and_eq_true] at hv
+  rcases h with hdenied | hw
+  · simp [sandboxCanExecPluginBinary, hdenied]
+  · simp [sandboxCanExecPluginBinary, hw, hv.1]
+
+example :
+    let envPol : SandboxPluginBinaryPolicy := ⟨some ["noko-x-reader"], ["noko-x-writer"], some .read⟩
+    let nodePol : SandboxPluginBinaryPolicy := ⟨none, [], some .admin⟩
+    mergeSandboxPluginPolicy envPol nodePol "noko-x-reader" .read = true ∧
+    mergeSandboxPluginPolicy envPol nodePol "noko-x-writer" .write = false := by decide
 
 end NokoSpec.Services.ServerAuthSandbox

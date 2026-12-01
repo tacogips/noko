@@ -1,4 +1,17 @@
 #![cfg(unix)]
+#[path = "execution_launch/claimed_suspension.rs"]
+mod claimed_suspension;
+#[path = "execution_launch/git_resume.rs"]
+mod git_resume;
+
+#[path = "execution_launch/recovery_fence.rs"]
+mod recovery_fence;
+#[path = "execution_launch/resume_fixture_support.rs"]
+mod resume_fixture_support;
+#[path = "execution_launch/resume_fixtures.rs"]
+mod resume_fixtures;
+#[path = "execution_launch/route_history.rs"]
+mod route_history;
 use noko_clock::{Clock, SystemClock};
 use noko_graphql::{
     Scope,
@@ -375,496 +388,62 @@ async fn trusted_run_completes_and_denied_requests_do_not_launch() {
 }
 
 #[tokio::test]
-async fn real_resume_reopens_sqlite_and_rejects_contended_or_wrong_owner() {
-    use noko_graphql::execution::ResumeSessionInput;
-    use noko_retention::exec_lock::SessionExecutionLockRegistry;
-    let root = std::env::temp_dir().join(format!("noko-resume-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&root).unwrap();
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let root = root.canonicalize().unwrap();
-    let lock_dir = root.join("locks");
-    std::fs::create_dir(&lock_dir).unwrap();
-    let registry = Arc::new(SessionExecutionLockRegistry::new(
-        noko_fsafe::Root::open(&lock_dir, true, None).unwrap(),
-        root.join("runtime-message-log.sqlite"),
-    ));
-    let store = Arc::new(SqliteStore::from_database(schema::open(&root).unwrap()));
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let factory = Arc::new(Factory {
-        clock: clock.clone(),
-        output: Arc::new(Output(Mutex::new(None))),
-        wait_seconds: 0,
-    });
-    let provider = SqliteExecutionProvider::new(store.clone(), factory.clone(), clock.clone())
-        .with_execution_locks(registry.clone());
-    let completed = provider
-        .execute_workflow(&principal("owner"), input())
-        .await
-        .unwrap();
-    let loaded = store
-        .load_owned_snapshot_with_admission(&SessionId::new(completed.session_id).unwrap(), "owner")
-        .unwrap()
-        .unwrap();
-    let admission = loaded.admission.unwrap();
-    let mut snapshot = loaded.snapshot;
-    let id = SessionId::new(uuid::Uuid::new_v4().to_string()).unwrap();
-    snapshot.session_id = id.clone();
-    snapshot.root_session_id = id.clone();
-    snapshot.status = SessionStatus::Suspended;
-    snapshot.current_step_id = Some(StepId::new("start").unwrap());
-    snapshot.executions.clear();
-    let modern = snapshot.clone();
-    snapshot
-        .metadata
-        .as_object_mut()
-        .unwrap()
-        .remove("_nokoLoopOverrideVersion");
-    snapshot.metadata["_nokoRecoveryWitness"]
-        .as_object_mut()
-        .unwrap()
-        .remove("loopOverride");
-    store
-        .create_owned_snapshot(&snapshot, "owner", "trusted")
-        .unwrap();
-    drop(provider);
-    drop(store);
-    let store = Arc::new(SqliteStore::from_database(schema::open(&root).unwrap()));
-    let without_locks = SqliteExecutionProvider::new(store.clone(), factory.clone(), clock.clone());
-    let provider = SqliteExecutionProvider::new(store.clone(), factory, clock)
-        .with_execution_locks(registry.clone());
-    let request = || ResumeSessionInput {
-        workflow_id: "fixture".into(),
-        session_id: id.as_str().into(),
-        manager_session_id: None,
-    };
-    assert!(
-        without_locks
-            .resume_session(&principal("owner"), request())
-            .await
-            .is_err()
-    );
-    assert!(
-        provider
-            .resume_session(&principal("other"), request())
-            .await
-            .is_err()
-    );
-    let mut wrong = request();
-    wrong.workflow_id = "wrong".into();
-    assert!(
-        provider
-            .resume_session(&principal("owner"), wrong)
-            .await
-            .is_err()
-    );
-    let lock = registry.acquire(id.as_str(), false).unwrap();
-    assert!(
-        provider
-            .resume_session(&principal("owner"), request())
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        store.load_owned_snapshot(&id, "owner").unwrap().unwrap().1,
-        snapshot
-    );
-    drop(lock);
-    for alteration in 0..5 {
-        let mut incompatible = modern.clone();
-        let other_id = SessionId::new(uuid::Uuid::new_v4().to_string()).unwrap();
-        incompatible.session_id = other_id.clone();
-        incompatible.root_session_id = other_id.clone();
-        match alteration {
-            0 => {
-                incompatible
-                    .metadata
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("_nokoRecoveryWitness");
-            }
-            1 => incompatible.metadata["_nokoRecoveryWitness"]["definition"]["id"] = json!("drift"),
-            2 => incompatible.metadata = snapshot.metadata.clone(),
-            3 => {
-                incompatible.metadata["_nokoLoopOverrideVersion"]["input"] = json!(1);
-                incompatible.metadata["_nokoRecoveryWitness"]["loopOverride"]["input"] = json!(1);
-                incompatible.metadata["_nokoRecoveryWitness"]["maxLoopIterations"] = json!(1);
-            }
-            _ => incompatible.metadata["_nokoRecoveryWitness"]["maxSteps"] = json!(1),
-        }
-        store
-            .create_owned_snapshot_with_admission(&incompatible, "owner", "trusted", &admission)
-            .unwrap();
-        let bad = ResumeSessionInput {
-            workflow_id: "fixture".into(),
-            session_id: other_id.as_str().into(),
-            manager_session_id: None,
-        };
-        assert!(
-            provider
-                .resume_session(&principal("owner"), bad)
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            store
-                .load_owned_snapshot(&other_id, "owner")
-                .unwrap()
-                .unwrap()
-                .1,
-            incompatible
-        );
-    }
-    let mut continued = snapshot.clone();
-    let continued_id = SessionId::new(uuid::Uuid::new_v4().to_string()).unwrap();
-    continued.session_id = continued_id.clone();
-    continued.root_session_id = continued_id.clone();
-    store
-        .create_owned_snapshot(&continued, "owner", "trusted")
-        .unwrap();
-    let continue_input = noko_graphql::execution::ContinueSessionInput {
-        workflow_id: "fixture".into(),
-        session_id: continued_id.as_str().into(),
-        input: noko_graphql::registry::WorkflowJsonObject::new(
-            json!({"answer": "unsafe replacement"}),
-        )
-        .unwrap(),
-    };
-    assert!(
-        provider
-            .continue_session(&principal("owner"), continue_input)
-            .await
-            .unwrap()
-            .accepted
-    );
-    let after_continue = store
-        .load_owned_snapshot(&continued_id, "owner")
-        .unwrap()
-        .unwrap()
-        .1;
-    assert_eq!(after_continue.status, SessionStatus::Completed);
-    assert_eq!(after_continue.variables, json!({"answer":42}));
-    let result = provider
-        .resume_session(&principal("owner"), request())
-        .await
-        .unwrap();
-    assert_eq!(result.status.as_deref(), Some("completed"));
-    assert_eq!(
-        result.lineage.unwrap().source_step_id.as_deref(),
-        Some("start")
-    );
-    let resumed = store.load_owned_snapshot(&id, "owner").unwrap().unwrap().1;
-    assert_eq!(resumed.status, SessionStatus::Completed);
-    assert_eq!(resumed.executions.len(), 2);
-    assert_eq!(
-        resumed.recovery_lineage.unwrap().source_step_id.as_deref(),
-        Some("start")
-    );
-    assert!(
-        provider
-            .resume_session(&principal("owner"), request())
-            .await
-            .is_err()
-    );
-    drop(without_locks);
-    drop(provider);
-    drop(store);
-    drop(registry);
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[tokio::test]
-async fn resumed_runner_survives_waiter_abort_and_can_be_stopped() {
-    use noko_graphql::execution::ResumeSessionInput;
-    use noko_retention::exec_lock::SessionExecutionLockRegistry;
-    let root = std::env::temp_dir().join(format!("noko-resume-cancel-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&root).unwrap();
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let root = root.canonicalize().unwrap();
-    let locks = root.join("locks");
-    std::fs::create_dir(&locks).unwrap();
-    let registry = Arc::new(SessionExecutionLockRegistry::new(
-        noko_fsafe::Root::open(&locks, true, None).unwrap(),
-        root.join("runtime-message-log.sqlite"),
-    ));
-    let store = Arc::new(SqliteStore::from_database(schema::open(&root).unwrap()));
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let quick = Arc::new(Factory {
-        clock: clock.clone(),
-        output: Arc::new(Output(Mutex::new(None))),
-        wait_seconds: 0,
-    });
-    let seed = SqliteExecutionProvider::new(store.clone(), quick, clock.clone())
-        .with_execution_locks(registry.clone());
-    let finished = seed
-        .execute_workflow(&principal("owner"), input())
-        .await
-        .unwrap();
-    let loaded = store
-        .load_owned_snapshot_with_admission(&SessionId::new(finished.session_id).unwrap(), "owner")
-        .unwrap()
-        .unwrap();
-    let mut snapshot = loaded.snapshot;
-    let id = SessionId::new(uuid::Uuid::new_v4().to_string()).unwrap();
-    snapshot.session_id = id.clone();
-    snapshot.root_session_id = id.clone();
-    snapshot.status = SessionStatus::Suspended;
-    snapshot.current_step_id = Some(StepId::new("start").unwrap());
-    snapshot.executions.clear();
-    store
-        .create_owned_snapshot_with_admission(
-            &snapshot,
-            "owner",
-            "trusted",
-            &loaded.admission.unwrap(),
-        )
-        .unwrap();
-    let (tx, rx) = oneshot::channel();
-    let slow = Arc::new(Factory {
-        clock: clock.clone(),
-        output: Arc::new(Output(Mutex::new(Some(tx)))),
-        wait_seconds: 60,
-    });
-    let provider = Arc::new(
-        SqliteExecutionProvider::new(store.clone(), slow, clock)
-            .with_execution_locks(registry.clone()),
-    );
-    let request = || ResumeSessionInput {
-        workflow_id: "fixture".into(),
-        session_id: id.as_str().into(),
-        manager_session_id: None,
-    };
-    let run = {
-        let provider = provider.clone();
-        let request = request();
-        tokio::spawn(async move { provider.resume_session(&principal("owner"), request).await })
-    };
-    assert_eq!(rx.await.unwrap(), id.as_str());
-    assert!(
-        provider
-            .resume_session(&principal("owner"), request())
-            .await
-            .is_err()
-    );
-    run.abort();
-    assert!(registry.acquire(id.as_str(), false).is_err());
-    let stopped = provider
-        .stop_session(&principal("owner"), stop(id.as_str(), "fixture"))
-        .await
-        .unwrap();
-    assert_eq!(stopped.status.as_deref(), Some("cancelled"));
-    assert_eq!(
-        store
-            .load_owned_snapshot(&id, "owner")
-            .unwrap()
-            .unwrap()
-            .1
-            .status,
-        SessionStatus::Cancelled
-    );
-    drop(seed);
-    drop(provider);
-    drop(store);
-    drop(registry);
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-struct LocalRouteFactory(Factory);
-impl ExecutionFactory for LocalRouteFactory {
-    fn resolve(
-        &self,
-        name: &str,
-        instance: Option<&str>,
-    ) -> Result<TrustedWorkflow, ExecutionRejection> {
-        let mut trusted = self.0.resolve(name, instance)?;
-        trusted.definition = WorkflowDefinition::materialize(serde_json::from_value(json!({
-            "id":"fixture",
-            "nodes":[{"id":"start","kind":"projection"},{"id":"wait","kind":"sleep"}],
-            "loop":{"gates":[{"id":"review","stepId":"start"}]},
-            "transitions":[
-                {"fromStepId":"start","target":{"kind":"local","toStepId":"wait","label":"primary"}},
-                {"fromStepId":"start","target":{"kind":"local","toStepId":"wait","label":"secondary"}}
-            ]
-        })).unwrap()).unwrap();
-        Ok(trusted)
-    }
-    fn driver(
-        &self,
-        workflow: &ValidatedWorkflow,
-        _payloads: &NodePayloads,
-    ) -> Result<DispatchDriver, ExecutionRejection> {
-        self.0.driver(workflow, _payloads)
-    }
-}
-
-#[tokio::test]
-async fn local_routes_graphql_owner_snapshot_and_resume() {
+async fn graphql_default_timeout_fails_hanging_sleep_and_persists_admission() {
     use async_graphql::{EmptySubscription, Request, Schema};
-    use noko_graphql::execution::{ExecutionMutation, ExecutionQuery, ResumeSessionInput};
-    use noko_retention::exec_lock::SessionExecutionLockRegistry;
+    use noko_graphql::execution::{ExecutionMutation, ExecutionQuery};
+    use noko_session::model::FailureKind;
+    use std::time::Duration;
 
-    let root = std::env::temp_dir().join(format!("noko-local-route-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("noko-default-timeout-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let root = root.canonicalize().unwrap();
-    let locks = root.join("locks");
-    std::fs::create_dir(&locks).unwrap();
-    let registry = Arc::new(SessionExecutionLockRegistry::new(
-        noko_fsafe::Root::open(&locks, true, None).unwrap(),
-        root.join("runtime-message-log.sqlite"),
+    let store = Arc::new(SqliteStore::from_database(
+        schema::open(&root.canonicalize().unwrap()).unwrap(),
     ));
-    let store = Arc::new(SqliteStore::from_database(schema::open(&root).unwrap()));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let factory = Arc::new(LocalRouteFactory(Factory {
-        clock: clock.clone(),
-        output: Arc::new(Output(Mutex::new(None))),
-        wait_seconds: 0,
-    }));
-    let provider = Arc::new(
-        SqliteExecutionProvider::new(store.clone(), factory.clone(), clock.clone())
-            .with_execution_locks(registry.clone())
-            .with_local_routes(),
-    );
+    let (started, session_id) = oneshot::channel();
+    let provider = Arc::new(SqliteExecutionProvider::new(
+        store.clone(),
+        Arc::new(Factory {
+            clock: clock.clone(),
+            output: Arc::new(Output(Mutex::new(Some(started)))),
+            wait_seconds: 60,
+        }),
+        clock,
+    ));
     let schema = Schema::build(
         ExecutionQuery(provider.clone()),
-        ExecutionMutation(provider.clone()),
+        ExecutionMutation(provider),
         EmptySubscription,
     )
     .finish();
-    let execute = schema.execute(Request::new(
-        "mutation { executeWorkflow(input: {workflowName: \"trusted\", runtimeVariables: {primary: true, secondary: false, answer: 42}, maxSteps: 2}) { sessionId status } }"
-    ).data(principal("owner"))).await;
-    assert!(execute.errors.is_empty(), "{:?}", execute.errors);
-    let result = execute.data.into_json().unwrap();
-    assert_eq!(result["executeWorkflow"]["status"], "completed");
-    let id = SessionId::new(result["executeWorkflow"]["sessionId"].as_str().unwrap()).unwrap();
-    let query = format!(
-        "{{ workflowExecution(workflowExecutionId: \"{}\") {{ session {{ sessionId transitions {{ when }} }} }} }}",
-        id.as_str()
-    );
-    let owner = schema
-        .execute(Request::new(&query).data(principal("owner")))
-        .await;
-    assert!(owner.errors.is_empty(), "{:?}", owner.errors);
-    assert_eq!(
-        owner.data.into_json().unwrap()["workflowExecution"]["session"]["transitions"],
-        json!([{"when":"primary"},{"when":null}])
-    );
-    let other = schema
-        .execute(Request::new(&query).data(principal("other")))
-        .await;
-    assert!(other.errors.is_empty(), "{:?}", other.errors);
-    assert_eq!(
-        other.data.into_json().unwrap()["workflowExecution"],
-        Value::Null
-    );
-    let reopened = SqliteStore::from_database(schema::open(&root).unwrap());
-    assert!(
-        reopened
-            .load_owned_snapshot(&id, "other")
-            .unwrap()
-            .is_none()
-    );
-    let loaded = reopened
+    for invalid in [0, -1] {
+        let query = format!(
+            "mutation {{ executeWorkflow(input: {{workflowName: \"trusted\", defaultTimeoutMs: {invalid}}}) {{ sessionId }} }}"
+        );
+        assert!(
+            !schema
+                .execute(Request::new(query).data(principal("owner")))
+                .await
+                .errors
+                .is_empty()
+        );
+    }
+    let result = tokio::time::timeout(Duration::from_secs(5), schema.execute(Request::new(
+        "mutation { executeWorkflow(input: {workflowName: \"trusted\", maxSteps: 2, defaultTimeoutMs: 100}) { sessionId status } }"
+    ).data(principal("owner")))).await.unwrap();
+    assert_eq!(result.errors.len(), 1);
+    assert_eq!(result.errors[0].message, "Workflow execution failed");
+    let id = SessionId::new(session_id.await.unwrap()).unwrap();
+    let loaded = store
         .load_owned_snapshot_with_admission(&id, "owner")
         .unwrap()
         .unwrap();
-    let snapshot = loaded.snapshot;
-    assert!(
-        reopened
-            .review_receipt(&id, &snapshot.executions[0].execution_id)
-            .unwrap()
-            .is_some()
-    );
-    assert_eq!(snapshot.messages.len(), 1);
-    let message = &snapshot.messages[0];
-    assert_eq!(message.from_step_id.as_str(), "start");
-    assert_eq!(message.to_step_id.as_str(), "wait");
+    assert_eq!(loaded.admission.unwrap()["defaultTimeoutMs"], 100);
+    assert_eq!(loaded.snapshot.status, SessionStatus::Failed);
     assert_eq!(
-        message.source_step_execution_id,
-        snapshot.executions[0].execution_id
+        loaded.snapshot.executions.last().unwrap().failure_kind,
+        Some(FailureKind::NodeTimeout)
     );
-    assert_eq!(
-        message.payload,
-        json!({"primary":true,"secondary":false,"answer":42,"_rielaInput":{"communicationIds":[],"messages":[],"sourceStepIds":[],"stepId":"start","workflowExecutionId":id.as_str()}})
-    );
-    let mut suspended = snapshot.clone();
-    let resumed_id = SessionId::new(uuid::Uuid::new_v4().to_string()).unwrap();
-    suspended.session_id = resumed_id.clone();
-    suspended.root_session_id = resumed_id.clone();
-    suspended.status = SessionStatus::Suspended;
-    suspended.current_step_id = Some(StepId::new("start").unwrap());
-    suspended.executions.clear();
-    suspended.messages.clear();
-    suspended.variables = json!({"primary":false,"secondary":true,"answer":42});
-    store
-        .create_owned_snapshot_with_admission(
-            &suspended,
-            "owner",
-            "trusted",
-            &loaded.admission.unwrap(),
-        )
-        .unwrap();
-    let request = || ResumeSessionInput {
-        workflow_id: "fixture".into(),
-        session_id: resumed_id.as_str().into(),
-        manager_session_id: None,
-    };
-    let wrong_mode = SqliteExecutionProvider::new(store.clone(), factory, clock)
-        .with_execution_locks(registry.clone());
-    assert!(
-        wrong_mode
-            .resume_session(&principal("owner"), request())
-            .await
-            .is_err()
-    );
-    assert!(
-        provider
-            .resume_session(&principal("other"), request())
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        store
-            .load_owned_snapshot(&resumed_id, "owner")
-            .unwrap()
-            .unwrap()
-            .1,
-        suspended
-    );
-    assert_eq!(
-        provider
-            .resume_session(&principal("owner"), request())
-            .await
-            .unwrap()
-            .status
-            .as_deref(),
-        Some("completed")
-    );
-    let resumed = reopened
-        .load_owned_snapshot(&resumed_id, "owner")
-        .unwrap()
-        .unwrap()
-        .1;
-    assert!(
-        reopened
-            .review_receipt(&resumed_id, &resumed.executions[0].execution_id)
-            .unwrap()
-            .is_some()
-    );
-    assert_eq!(
-        resumed.executions[0]
-            .selected_transition_label()
-            .unwrap()
-            .as_str(),
-        "secondary"
-    );
-    assert_eq!(resumed.messages.len(), 1);
-    assert_eq!(resumed.messages[0].payload["secondary"], true);
-    drop(schema);
-    drop(provider);
-    drop(wrong_mode);
-    drop(reopened);
-    drop(store);
-    drop(registry);
     std::fs::remove_dir_all(root).unwrap();
 }

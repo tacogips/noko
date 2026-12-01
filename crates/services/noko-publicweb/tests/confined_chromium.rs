@@ -41,7 +41,7 @@ impl GuardedFetch for SyntheticFetch {
             let (content_type, body) = match url {
                 PAGE => (
                     "text/html",
-                    r#"<!DOCTYPE html><head><link rel="icon" href="data:,"></head><body><p id="result">unrendered fixture</p><img src="/blocked.png"><script src="application.js"></script></body>"#,
+                    r#"<!DOCTYPE html><head><title>Fixture</title><link rel="icon" href="data:,"></head><body><p id="result">unrendered fixture</p><a href="story"></a><img src="/blocked.png"><script src="application.js"></script></body>"#,
                 ),
                 SCRIPT => (
                     "text/javascript",
@@ -127,6 +127,29 @@ async fn confined_chromium_renders_only_synthetic_responses() {
         .await
         .expect("the actual confined Playwright bridge must render and shut down cleanly");
     assert_eq!(text, format!("{FINAL} | {SCRIPT}"));
+    assert_eq!(*fetch.0.lock().unwrap(), [PAGE, FINAL, SCRIPT]);
+    assert_eq!(fs::read_dir(&bridge.stage_parent).unwrap().count(), 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires an installed Playwright runtime, matching Chromium cache and supported confinement"]
+async fn confined_chromium_projects_synthetic_page() {
+    let (bridge, root) = browser_fixture("projection");
+    let fetch = SyntheticFetch::default();
+    let cancel = CancellationToken::new();
+    let mut mediator = Mediator::new(&fetch, &[], None, Duration::from_secs(20), &cancel);
+    let page = bridge
+        .render_page(PAGE, Duration::ZERO, 256, &mut mediator)
+        .await
+        .expect("the actual confined bridge must project and shut down cleanly");
+    assert_eq!(page.url, FINAL);
+    assert_eq!(page.title, "Fixture");
+    assert_eq!(page.text.trim(), format!("{FINAL} | {SCRIPT}"));
+    assert_eq!(
+        page.links,
+        ["https://redirected-fixture.invalid/directory/story"]
+    );
     assert_eq!(*fetch.0.lock().unwrap(), [PAGE, FINAL, SCRIPT]);
     assert_eq!(fs::read_dir(&bridge.stage_parent).unwrap().count(), 0);
     fs::remove_dir_all(root).unwrap();
@@ -329,7 +352,7 @@ async fn confined_chromium_cancellation_reaps_observed_descendants() {
     let fetch = BlockingFetch::default();
     let cancel = CancellationToken::new();
     let mut mediator = Mediator::new(&fetch, &[], None, Duration::from_secs(30), &cancel);
-    let render = bridge.render(PAGE, Duration::ZERO, 100, &mut mediator);
+    let render = bridge.render_page(PAGE, Duration::ZERO, 100, &mut mediator);
     tokio::pin!(render);
     let observed = tokio::select! {
         biased;

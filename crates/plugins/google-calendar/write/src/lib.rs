@@ -4,8 +4,8 @@
 use bytes::Bytes;
 use http::{Method, Request, header};
 use noko_httpx::{
-    ClientOptions, HttpDoer, HttpxClient, RedirectPolicy, RetryAfterAbove, parse_retry_after,
-    read_body,
+    ClientOptions, HttpDoer, HttpxClient, HttpxError, RedirectPolicy, RetryAfterAbove,
+    parse_retry_after, read_body,
 };
 use serde_json::Value;
 use std::time::Duration;
@@ -66,6 +66,8 @@ fn rate_limited(body: &[u8]) -> bool {
 pub struct CalendarWriter {
     client: HttpxClient,
     max_retries: u8,
+    #[cfg(test)]
+    test_origin: Option<Url>,
 }
 
 impl CalendarWriter {
@@ -79,6 +81,8 @@ impl CalendarWriter {
                 ..Default::default()
             }),
             max_retries,
+            #[cfg(test)]
+            test_origin: None,
         })
     }
 
@@ -90,6 +94,22 @@ impl CalendarWriter {
         body: Bytes,
         cancel: &CancellationToken,
     ) -> Result<Value, WriteError> {
+        #[cfg(test)]
+        let url = if let Some(origin) = &self.test_origin {
+            assert_eq!(origin.scheme(), "http");
+            assert!(
+                origin
+                    .host_str()
+                    .and_then(|host| host.parse::<std::net::IpAddr>().ok())
+                    .is_some_and(|ip| ip.is_loopback())
+            );
+            let mut local = origin.clone();
+            local.set_path(url.path());
+            local.set_query(url.query());
+            local
+        } else {
+            url
+        };
         for attempt in 0..=self.max_retries {
             let request = Request::builder()
                 .method(method.clone())
@@ -114,13 +134,17 @@ impl CalendarWriter {
             } else {
                 Some(Duration::ZERO)
             };
-            let data = read_body(response, 65_536).await.map_err(|_| {
-                if status.is_server_error() {
-                    WriteError::OutcomeUnknown
-                } else {
-                    WriteError::Response
-                }
-            })?;
+            let data = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(WriteError::OutcomeUnknown),
+                data = read_body(response, 65_536) => data.map_err(|error| {
+                    if status.is_server_error() || matches!(error, HttpxError::Body(_)) {
+                        WriteError::OutcomeUnknown
+                    } else {
+                        WriteError::Response
+                    }
+                })?,
+            };
             if status.is_success() {
                 return if data.is_empty() {
                     Ok(Value::Null)
@@ -207,6 +231,9 @@ impl CalendarWriter {
         .await
     }
 }
+
+#[cfg(test)]
+mod wire_tests;
 
 #[cfg(test)]
 mod tests {

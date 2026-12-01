@@ -10,11 +10,28 @@ project_tool_cache = '''
 {%- endif -%}
 '''
 
+# Linked Git worktrees share the sccache cache with the primary checkout.
+rust_cache = '''
+{%- if [config_root, ".git"] | join_path is file and not ([config_root, "ign-template.json"] | join_path is exists) -%}
+{%- set primary = exec(command="git -C " ~ (config_root | quote) ~ " worktree list --porcelain") | split(pat="\n") | first | regex_replace(pattern="^worktree ", rep="") | trim -%}
+{{ [primary, ".mise", "cache"] | join_path }}
+{%- else -%}
+{{ vars.project_tool_cache }}
+{%- endif -%}
+'''
+
 [env]
-# Set CARGO_HOME explicitly to reuse registry configuration and credentials.
-CARGO_HOME = "${CARGO_HOME:-{{ vars.project_tool_cache }}/cargo}"
+# CARGO_HOME is intentionally not overridden: mise records each installed Rust
+# toolchain as one machine-wide symlink to $CARGO_HOME/bin, so per-project
+# CARGO_HOME values make projects repoint it at each other and break concurrent
+# builds. The default ~/.cargo registry is shared by every project and worktree.
+# It is pinned explicitly so a stale per-project CARGO_HOME inherited from an
+# older shell or agent process cannot repoint the shared toolchain symlink.
+CARGO_HOME = "{{ env.HOME }}/.cargo"
+# Resolve relative overrides from the project root and preserve absolute overrides.
+CARGO_BUILD_BUILD_DIR = '{{ env.CARGO_BUILD_BUILD_DIR | default(value=env.HOME ~ "/builds/rust-targets/{workspace-path-hash}", boolean=true) }}'
 PRE_COMMIT_HOME = "{{ vars.project_tool_cache }}/pre-commit"
-SCCACHE_DIR = "${SCCACHE_DIR:-{{ vars.project_tool_cache }}/sccache}"
+SCCACHE_DIR = '{{ [config_root, env.SCCACHE_DIR | default(value=vars.rust_cache ~ "/sccache", boolean=true)] | join_path }}'
 RUSTC_WRAPPER = "sccache"
 CARGO_TERM_QUIET = "true"
 
@@ -56,6 +73,10 @@ macos-arm64 = { asset_pattern = "lean-*-darwin_aarch64.tar.zst" }
 linux-x64 = { asset_pattern = "lean-*-linux.tar.zst" }
 linux-arm64 = { asset_pattern = "lean-*-linux_aarch64.tar.zst" }
 windows-x64 = { asset_pattern = "lean-*-windows.tar.zst" }
+
+[tasks."riela:status"]
+description = "Report one status line per Riela run directory"
+run = "python3 scripts/riela-status.py"
 
 [tasks."verify:lean"]
 description = "Check a Lean 4 proof (defaults to verification/Smoke.lean)"
@@ -100,7 +121,9 @@ sh scripts/test-external-api-offline.sh \
   -p 'noko-plugin-x-*' \
   -p noko-x-reader -p noko-x-writer \
   -p 'noko-plugin-instagram-*' \
+  -p noko-instagram-reader \
   -p 'noko-plugin-notion-*' \
+  -p noko-notion-reader -p noko-notion-writer \
   -p 'noko-plugin-resend-*' \
   -p 'noko-plugin-gcal-*' \
   -p 'noko-plugin-gmail-*' \
@@ -112,6 +135,7 @@ sh scripts/test-external-api-offline.sh \
   -p 'noko-plugin-thread-*' \
   -p 'noko-plugin-meta-*' \
   -p 'noko-plugin-gservice-*' \
+  -p noko-google-service-writer \
   -p 'noko-plugin-tiktok-*' \
   -p 'noko-plugin-gocr-*' \
   -p noko-plugin-s3-backend-upstream \
@@ -119,8 +143,13 @@ sh scripts/test-external-api-offline.sh \
   -p noko-oauth -p noko-google-auth \
   -p 'noko-plugin-webhooky-*' -p noko-webhooky \
   -p noko-ai-agents -p noko-ai-agents-cli
+sh scripts/test-external-api-offline.sh -p noko-gmail-reader --test gmail_workflow --test gmail_command_subprocess
+# The authored Gmail fixture launches its own plugin sandbox and uses only a synthetic loopback transport.
+cargo nextest run --offline --locked -p noko-gmail-reader --test gmail_authored
 # Keep the PublicWeb feature graph separate from the provider test build.
 sh scripts/test-external-api-offline.sh -p noko-publicweb
+# Keep the server feature graph separate and select only the external catalog fixtures.
+sh scripts/test-external-api-offline.sh -p noko-server --lib -E 'test(catalog_home_assistant_read_write_and_denial) | test(catalog_dispatch_synthesizes_and_publishes_audio)'
 '''
 
 [tasks.test-verbose]
@@ -218,3 +247,7 @@ else
   echo "Using existing custom Git hooks path: $hooks_path"
 fi
 '''
+
+[tasks.archtest]
+description = "Run architecture tests"
+run = "cargo nextest run --locked --offline -p noko-archtest"

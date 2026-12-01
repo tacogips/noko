@@ -20,12 +20,16 @@ pub async fn post_once(
     token: &str,
     body: Vec<u8>,
 ) -> Result<u16, TransportError> {
-    let uri = format!(
+    let uri = graph_uri(version, path);
+    post_to(&uri, token, body).await
+}
+
+fn graph_uri(version: &ApiVersion, path: &GraphPath) -> String {
+    format!(
         "https://graph.facebook.com/{}/{}",
         version.as_str(),
         path.as_str()
-    );
-    post_to(&uri, token, body).await
+    )
 }
 
 async fn post_to(uri: &str, token: &str, body: Vec<u8>) -> Result<u16, TransportError> {
@@ -54,8 +58,35 @@ mod tests {
     use super::*;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
-        matchers::{method, path},
+        matchers::{body_bytes, header, method, path},
     };
+    #[tokio::test]
+    async fn post_once_sends_one_exact_mutation_and_returns_success_or_failure() {
+        for status in [200, 400, 503] {
+            let server = MockServer::start().await;
+            let body = br#"{"status":"PAUSED"}"#.to_vec();
+            Mock::given(method("POST"))
+                .and(path("/v25.0/123"))
+                .and(header("authorization", "Bearer fixture-token"))
+                .and(header("content-type", "application/json"))
+                .and(body_bytes(body.clone()))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let production = graph_uri(
+                &ApiVersion::parse("v25.0").unwrap(),
+                &GraphPath::parse("123").unwrap(),
+            );
+            let endpoint = production
+                .strip_prefix("https://graph.facebook.com/")
+                .unwrap();
+            let uri = format!("{}/{endpoint}", server.uri());
+            assert_eq!(post_to(&uri, "fixture-token", body).await, Ok(status));
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
+
     #[tokio::test]
     async fn refuses_same_host_307_and_308_without_second_post() {
         for code in [307, 308] {

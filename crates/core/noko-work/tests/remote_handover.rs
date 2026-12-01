@@ -119,6 +119,18 @@ fn snapshot(session: &str, status: SessionStatus) -> SessionSnapshot {
     }
 }
 
+fn admit_continuation(root: &Path, running: &SessionSnapshot) {
+    let store = noko_store_sqlite::session::SqliteStore::from_database(
+        noko_store_sqlite::schema::open(root).unwrap(),
+    );
+    let admission = json!({"kind":"workStart", "taskId":"task", "attemptId":PREDECESSOR,
+        "sessionId":SOURCE_SESSION, "workflowEvidence":{"workflow":{"id":"workflow",
+        "nodes":[{"id":"next","kind":"agent"}]}}});
+    store
+        .create_owned_snapshot_with_admission(running, "owner", "workflow", &admission)
+        .unwrap();
+}
+
 fn packet(reason: Value) -> HandoverPacket {
     let mut packet = HandoverPacket::new(HandoverContract {
         guard_policy: json!({}),
@@ -970,3 +982,6 @@ fn latest_durable_gate_execution_controls_terminal_acceptance() {
 
 #[path = "../src/workstore/report/suspension_tests.rs"]
 mod suspension_tests;
+
+#[path = "remote_handover/pending.rs"]
+mod pending;

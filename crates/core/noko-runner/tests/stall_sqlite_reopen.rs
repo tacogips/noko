@@ -113,6 +113,7 @@ async fn staged_publication_replays_after_sqlite_reopen_without_redispatch() {
             driver: &driver,
             observers: &[],
             cancel: CancellationToken::new(),
+            default_step_timeout_ms: None,
         };
         assert!(matches!(
             WorkflowRunner::default()
@@ -137,6 +138,7 @@ async fn staged_publication_replays_after_sqlite_reopen_without_redispatch() {
         driver: &driver,
         observers: &[],
         cancel: CancellationToken::new(),
+        default_step_timeout_ms: None,
     };
     let snapshot = WorkflowRunner::default()
         .run_sequential(request(&payloads, true), &validation, session, &runtime)

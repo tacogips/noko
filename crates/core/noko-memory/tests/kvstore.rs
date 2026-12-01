@@ -113,3 +113,58 @@ fn bounded_reads_reject_oversized_and_aggregate_data() {
     assert_eq!(store.get("s", "timestamp").unwrap(), Some(json!(0)));
     assert!(store.set_bounded("s", "c", &json!(3), "t", 4).is_ok());
 }
+
+#[test]
+fn cancellation_while_waiting_for_write_lock_preserves_existing_value() {
+    use std::{sync::mpsc, thread, time::Duration};
+    use tokio_util::sync::CancellationToken;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = KvStore::new(&root, "test").unwrap();
+    store.set("scope", "key", &json!(1), "first").unwrap();
+    let lock = Connection::open(root.join("test.sqlite")).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for delete in [false, true] {
+        let cancel = CancellationToken::new();
+        let worker_cancel = cancel.clone();
+        let worker_store = store.clone();
+        let (started, waiting) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            started.send(()).unwrap();
+            let outcome = if delete {
+                worker_store
+                    .delete_cancellable("scope", "key", &worker_cancel)
+                    .map(|_| ())
+            } else {
+                worker_store
+                    .set_bounded_cancellable(
+                        "scope",
+                        "key",
+                        &json!(2),
+                        "second",
+                        1000,
+                        &worker_cancel,
+                    )
+                    .map(|_| ())
+            };
+            finished.send(outcome).unwrap();
+        });
+        waiting.recv().unwrap();
+        assert!(matches!(
+            result.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        cancel.cancel();
+        assert!(matches!(
+            result.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Err(KvError::Cancelled)
+        ));
+        worker.join().unwrap();
+    }
+    lock.execute_batch("ROLLBACK").unwrap();
+    let record = store.get_entry("scope", "key").unwrap().unwrap();
+    assert_eq!(record.value, json!(1));
+    assert_eq!(record.updated_at, "first");
+}

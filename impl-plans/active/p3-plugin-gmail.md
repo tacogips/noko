@@ -131,6 +131,31 @@ Executed only after the global D17 & D21 gate is satisfied:
 
 ## 5. Progress Log
 
+### Session: 2026-12-01 (Reader fixture environment isolation)
+**Tasks Completed**: Moved the core-hosted reader fixture's environment access into test support and exposed its loopback client through a test-only import. The production endpoint remains unchanged.
+**Tasks In Progress**: Linux execution and verification of the shipped reader executable against the synthetic local API remain open; the authored wrapper and core-hosted entrypoint are separate test paths.
+**Verification**: Locked offline macOS ARM64 architecture and focused Gmail tests passed, as did targeted formatting and line limits. Complete logs and exit statuses are under `target/IMPL-06/phase6-regression-audit/gmail-env-fix-*`. No live Gmail requests were made.
+
+### Session: 2026-12-01 (Reader entrypoint wire)
+**Tasks Completed**: Added a core-hosted child process test that compiles the reader entrypoint with a test-only loopback transport destination. It exercises credential selection and the production HTTP client with synthetic data, including success, authentication failure, rate limiting, and response-size rejection. Updated the separate authored fixture for Linux and macOS and made its child require fixture inputs.
+**Tasks In Progress**: The authored adapter fixture and entrypoint wire test are separate paths; a combined adapter-to-entrypoint test and Linux execution remain unverified. Broader Gmail parity remains open.
+**Verification**: Locked offline macOS tests and scoped Clippy are recorded under `target/gmail-entry-verification/`; no live Gmail requests were made.
+
+### Session: 2026-12-01 (Authored reader process)
+**Tasks Completed**: Exercised the registered Gmail read manifest and authored adapter dispatch through a confined test-built process sharing the production reader command, with a synthetic credential and loopback-only Gmail fixture. The test checks the exact request path and bearer header, filtered output, and its byte bound. The existing opt-in live smoke remains separate.
+**Tasks In Progress**: Full Gmail capability parity and the broader plan criteria remain open.
+**Verification**: The reader and adapter compilation checks passed. After the snapshot rotation implementation reached the shared adapter, an independent locked offline `cargo test -p noko-adapter --test gmail_authored` rerun passed both tests. The complete result is in `target/gmail-process-verification/independent-current-test.log`. Touched Rust files were below 1,000 lines. No lockfile changes were needed for this increment.
+
+### Session: 2026-12-01 (Authored message read)
+**Tasks Completed**: Added bounded message metadata retrieval, authenticated reader execution, and Gmail-specific routing for the registered read action. Added synthetic loopback coverage for the shared reader path and authored projection, including field filtering and authentication errors.
+**Tasks In Progress**: Other Gmail operations and full capability parity remain outside this focused message-read increment.
+**Verification**: Scoped locked offline tests and checks are recorded under `target/gmail-message-verification/`; live smoke tests remain opt-in.
+
+### Session: 2026-12-01 (Bounded profile read)
+**Tasks Completed**: Added a fixed, bounded profile message-count read using the existing Gmail transport and caller-supplied headers; the offline wire contract shares its URL and response limit.
+**Tasks In Progress**: Authored Gmail read dispatch and synthetic message fixture remain unimplemented. The reader binary currently exposes only credential-free commands; its GraphQL and collector commands return unavailable, and the read crate lacks a message provider and authenticated composition. No manifest route was wired to an unavailable command.
+**Verification**: Focused offline Gmail core tests passed with the live test skipped; see the session verification logs under `target/gmail-authored-verification/`.
+
 ### Session: 2026-11-28 (Wave 3 Planning)
 **Tasks Completed**: Plan authored against accepted `design-docs/specs/design-plugins-google-productivity.md`.
 **Blockers**: Rust implementation gated by Global D17 & D21 Prerequisite.

@@ -137,7 +137,7 @@ enum DistinctKey {
     Integer(i64),
 }
 
-fn pointer(path: &Value) -> Result<Vec<String>> {
+pub(super) fn pointer(path: &Value) -> Result<Vec<String>> {
     let path = path
         .as_str()
         .filter(|s| s.len() <= 4096)
@@ -193,7 +193,7 @@ fn lookup_impl<'a>(mut value: &'a Value, path: &[String], canonical: bool) -> Op
     Some(value)
 }
 
-fn lookup<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
+pub(super) fn lookup<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
     lookup_impl(value, path, true)
 }
 
@@ -391,22 +391,57 @@ fn compile(steps: &Value) -> Result<Vec<Operation>> {
         .collect()
 }
 
+pub(crate) fn validate_postprocess(steps: &Value) -> Result<()> {
+    let mut budget = Budget(TRANSFORM_BYTES);
+    validate_keys(steps, &mut budget)?;
+    compile(steps).map(|_| ())
+}
+
+pub(crate) fn postprocess(
+    input: &Value,
+    steps: &Value,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Value> {
+    let config = Map::from_iter([
+        (String::from("input"), input.clone()),
+        (String::from("steps"), steps.clone()),
+    ]);
+    let output = transform_inner(&config, cancelled, false)?;
+    output.get("value").cloned().ok_or_else(invalid)
+}
+
 pub(super) fn transform(
     config: &Map<String, Value>,
     cancelled: &dyn Fn() -> bool,
+) -> Result<Value> {
+    transform_inner(config, cancelled, true)
+}
+
+fn transform_inner(
+    config: &Map<String, Value>,
+    cancelled: &dyn Fn() -> bool,
+    check_input: bool,
 ) -> Result<Value> {
     if !allowed(config, &["input", "steps", "jsonSchema"]) {
         return Err(invalid());
     }
     let input = config.get("input").ok_or_else(invalid)?;
-    transform_bounded(input)?;
+    if check_input {
+        transform_bounded(input)?;
+    }
     let steps = config.get("steps").ok_or_else(invalid)?;
     transform_bounded(steps)?;
     let mut validation_budget = Budget(TRANSFORM_BYTES);
-    validate_keys(input, &mut validation_budget)?;
+    if check_input {
+        validate_keys(input, &mut validation_budget)?;
+    }
     validate_keys(steps, &mut validation_budget)?;
     let ops = compile(steps)?;
-    let mut current = Budget(TRANSFORM_BYTES).clone_value(input, 0)?;
+    let mut current = if check_input {
+        Budget(TRANSFORM_BYTES).clone_value(input, 0)?
+    } else {
+        input.clone()
+    };
     for op in ops {
         if cancelled() {
             return Err(AdapterError("plugin invocation cancelled".into()));

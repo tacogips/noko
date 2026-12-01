@@ -39,7 +39,6 @@ fn inventory_and_scope_match_the_formal_table_bijectively() {
     let mut formal = BTreeMap::new();
     for (kind, scope, fields) in [
         (Query, Read, lean_fields("readQueries").collect::<Vec<_>>()),
-        (Query, Admin, vec!["pairingGrants", "remotes"]),
         (
             Mutation,
             Operate,
@@ -60,15 +59,15 @@ fn inventory_and_scope_match_the_formal_table_bijectively() {
         .iter()
         .map(|field| ((field.kind, field.name), field.scope))
         .collect();
-    assert_eq!(root_fields().len(), 98);
+    assert_eq!(root_fields().len(), 63);
     assert_eq!(inventory.len(), root_fields().len());
     assert_eq!(inventory, formal);
 
     let counts = [
-        (Query, Read, 30),
-        (Query, Admin, 2),
-        (Mutation, Operate, 46),
-        (Mutation, Admin, 20),
+        (Query, Read, 19),
+        (Query, Admin, 0),
+        (Mutation, Operate, 30),
+        (Mutation, Admin, 14),
     ];
     for (kind, scope, expected) in counts {
         assert_eq!(
@@ -100,23 +99,23 @@ fn published_inventory_matches_the_current_catalog_with_planned_differences() {
         .map(|field| (field.kind, field.name))
         .collect();
     let excluded = [
-        (RootKind::Query, "workflowInstances"),
-        (RootKind::Query, "workflowInstance"),
-        (RootKind::Query, "workflowSession"),
-        (RootKind::Query, "workflowSessions"),
-        (RootKind::Query, "sessionProgress"),
-        (RootKind::Query, "sessionHealth"),
-        (RootKind::Query, "loopEvidence"),
-        (RootKind::Query, "loopSessions"),
-        (RootKind::Query, "loopWorkflowStats"),
-        (RootKind::Query, "loopEvidenceDiff"),
-        (RootKind::Query, "managerSession"),
         (RootKind::Mutation, "createWorkflowInstance"),
-        (RootKind::Mutation, "updateWorkflowInstance"),
         (RootKind::Mutation, "deleteWorkflowInstance"),
-        (RootKind::Mutation, "sendManagerMessage"),
         (RootKind::Mutation, "replayCommunication"),
         (RootKind::Mutation, "retryCommunicationDelivery"),
+        (RootKind::Mutation, "sendManagerMessage"),
+        (RootKind::Mutation, "updateWorkflowInstance"),
+        (RootKind::Query, "loopEvidence"),
+        (RootKind::Query, "loopEvidenceDiff"),
+        (RootKind::Query, "loopSessions"),
+        (RootKind::Query, "loopWorkflowStats"),
+        (RootKind::Query, "managerSession"),
+        (RootKind::Query, "sessionHealth"),
+        (RootKind::Query, "sessionProgress"),
+        (RootKind::Query, "workflowInstance"),
+        (RootKind::Query, "workflowInstances"),
+        (RootKind::Query, "workflowSession"),
+        (RootKind::Query, "workflowSessions"),
     ];
     let new_plugins = [
         (RootKind::Query, "plugin"),
@@ -153,15 +152,15 @@ fn profiles_mount_exact_domain_and_scope_boundaries() {
     use HostSurfaceProfile::*;
 
     let expectations: [(HostSurfaceProfile, &[Domain], usize, usize); 4] = [
-        (ServeMachine, &[Console, Configuration], 28, 56),
-        (ServeBrowser, &[Routine], 30, 61),
+        (ServeMachine, &[Console, Configuration], 15, 34),
+        (ServeBrowser, &[Routine], 17, 39),
         (
             CliLibrary,
             &[WorkflowExecution, Console, Configuration],
-            27,
-            55,
+            14,
+            33,
         ),
-        (NokoApp, &[TaskHandover], 30, 61),
+        (NokoApp, &[TaskHandover], 17, 39),
     ];
     for (profile, omitted, queries, mutations) in expectations {
         assert_eq!(

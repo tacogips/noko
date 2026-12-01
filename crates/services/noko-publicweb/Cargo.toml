@@ -29,7 +29,6 @@ feed-rs.workspace = true
 scraper.workspace = true
 serde_json.workspace = true
 
-noko-httpx = { path = "../../foundation/noko-httpx" }
 noko-sandbox = { path = "../noko-sandbox" }
 noko-procrun = { path = "../../foundation/noko-procrun" }
 base64.workspace = true

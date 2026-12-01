@@ -31,7 +31,7 @@ impl PageLinkPattern {
             .map_err(|_| ParseError::InvalidMarkup)
     }
 
-    fn matches(&self, base: &Url, url: &Url) -> Result<bool, ParseError> {
+    pub fn matches(&self, base: &Url, url: &Url) -> Result<bool, ParseError> {
         if base.origin() != url.origin() {
             return Ok(false);
         }

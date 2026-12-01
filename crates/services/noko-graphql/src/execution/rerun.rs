@@ -62,6 +62,7 @@ impl SqliteExecutionProvider {
             .factory
             .resolve(&name, instance)
             .map_err(|_| unavailable())?;
+        validate_source_admission(admission.as_ref(), &trusted)?;
         let (effective_loop_iterations, loop_config) = recover_loop_iterations(
             &source.metadata,
             witness,
@@ -69,8 +70,18 @@ impl SqliteExecutionProvider {
             max_steps,
             admission.as_ref(),
         )?;
+        let default_timeout_ms =
+            recover_default_timeout(&source.metadata, witness, admission.as_ref())?;
         let mut expected = json!({"definition":trusted.definition.authored(), "payloads":trusted.payloads,
             "instance":instance, "maxSteps":max_steps, "maxLoopIterations":effective_loop_iterations});
+        if admission
+            .as_ref()
+            .and_then(|v| v.get("version"))
+            .and_then(|v| v.as_u64())
+            .is_some_and(|version| matches!(version, 2 | 3))
+        {
+            expected["defaultTimeoutMs"] = json!(default_timeout_ms);
+        }
         if let Some(config) = loop_config {
             expected["loopOverride"] = config;
         }
@@ -112,7 +123,7 @@ impl SqliteExecutionProvider {
         let target = StepId::new(&input.step_id).map_err(|_| unavailable())?;
         let reachable = reachable_steps(&validated.workflow, &target).ok_or_else(unavailable)?;
         let mut driver = self
-            .admitted_driver(&validated.workflow, &trusted.payloads)
+            .admitted_driver(&validated.workflow, &trusted.payloads, &principal.id)
             .map_err(|_| unavailable())?;
         if let Some(policy) = &stall {
             let effective = self
@@ -120,6 +131,13 @@ impl SqliteExecutionProvider {
                 .map_err(|_| unavailable())?;
             expected["stallRecovery"] = json!({"input":policy, "effective":effective});
         }
+        noko_runner::runner::execution::validate_timeout_routes(
+            &validated.workflow,
+            serde_json::to_value(&trusted.payloads).ok().as_ref(),
+            default_timeout_ms,
+            &driver,
+        )
+        .map_err(|_| unavailable())?;
         if *witness != expected {
             return Err(unavailable());
         }
@@ -285,6 +303,7 @@ impl SqliteExecutionProvider {
                 supports_live_cross_workflow: false,
             };
             let runtime = SequentialRun {
+                default_step_timeout_ms: default_timeout_ms,
                 store: store.as_ref(),
                 clock,
                 driver: &driver,

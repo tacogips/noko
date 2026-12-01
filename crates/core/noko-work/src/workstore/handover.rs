@@ -114,6 +114,9 @@ pub(super) fn load_verified(
     let Some((task_id, session_id, status, payload, digest)) = row else {
         return Ok(None);
     };
+    if payload.len() > crate::handover::model::PACKET_MAX_BYTES {
+        return Err(WorkStoreError::HandoverDigestMismatch);
+    }
     let packet: HandoverPacket =
         serde_json::from_str(&payload).map_err(|_| WorkStoreError::HandoverDigestMismatch)?;
     let actual = packet
@@ -121,12 +124,47 @@ pub(super) fn load_verified(
         .map_err(|_| WorkStoreError::HandoverDigestMismatch)?;
     if packet.digest != digest
         || actual != digest
-        || packet
-            .properties
-            .get("taskId")
-            .is_some_and(|value| value.as_str() != Some(&task_id))
+        || packet.properties.get("taskId").and_then(Value::as_str) != Some(task_id.as_str())
     {
         return Err(WorkStoreError::HandoverDigestMismatch);
+    }
+    if packet.contract.properties.contains_key("continuation") {
+        crate::handover::continuation::verify_stage_packet(&packet)
+            .map_err(|_| WorkStoreError::HandoverDigestMismatch)?;
+        if packet.contract.properties.contains_key("continuation") {
+            let task = super::transition::load_task(conn, &task_id)
+                .map_err(|_| WorkStoreError::HandoverDigestMismatch)?;
+            if serde_json::to_value(task.guard)
+                .map_err(|_| WorkStoreError::HandoverDigestMismatch)?
+                != packet.contract.guard_policy
+            {
+                return Err(WorkStoreError::HandoverDigestMismatch);
+            }
+        }
+        let graph = authenticated_graph(conn, &packet)?;
+        crate::handover::continuation::verify_graph(&packet, &graph)
+            .map_err(|_| WorkStoreError::HandoverDigestMismatch)?;
+        let source = packet
+            .properties
+            .get("fromSessionId")
+            .and_then(Value::as_str)
+            .ok_or(WorkStoreError::HandoverDigestMismatch)?;
+        if session_id.as_deref() != Some(source) {
+            return Err(WorkStoreError::HandoverDigestMismatch);
+        }
+        let step: Option<String> = conn.query_row(
+                "SELECT json_extract(header_json,'$.currentStepId') FROM workflow_runtime_snapshots WHERE session_id=?1 AND json_extract(header_json,'$.status')='suspended' AND json_extract(header_json,'$.workflowId')=?2",
+                params![source, packet.properties["workflow"]["workflowId"].as_str()], |row| row.get(0),
+            ).map_err(|_| WorkStoreError::HandoverDigestMismatch)?;
+        if step.as_deref()
+            != packet
+                .contract
+                .properties
+                .get("resumeStepId")
+                .and_then(Value::as_str)
+        {
+            return Err(WorkStoreError::HandoverDigestMismatch);
+        }
     }
     Ok(Some(StoredHandover {
         task_id,
@@ -134,6 +172,46 @@ pub(super) fn load_verified(
         status,
         packet,
     }))
+}
+
+/// Reconstruct the graph from the source attempt's durable admission, without
+/// loading the separately stored execution payloads or credentials.
+pub(super) fn authenticated_graph(
+    conn: &Connection,
+    packet: &HandoverPacket,
+) -> Result<noko_workflow::model::WorkflowGraph, WorkStoreError> {
+    let field = |key: &str| packet.properties.get(key).and_then(Value::as_str);
+    let source = field("fromSessionId").ok_or(WorkStoreError::HandoverDigestMismatch)?;
+    let attempt = field("fromAttemptId").ok_or(WorkStoreError::HandoverDigestMismatch)?;
+    let task = field("taskId").ok_or(WorkStoreError::HandoverDigestMismatch)?;
+    let workflow = packet
+        .properties
+        .get("workflow")
+        .and_then(|v| v.get("workflowId"))
+        .and_then(Value::as_str)
+        .ok_or(WorkStoreError::HandoverDigestMismatch)?;
+    let authored: String = conn.query_row(
+        "SELECT json_extract(d.admission_json,'$.workflowEvidence.workflow') FROM workflow_execution_admissions d JOIN workflow_execution_owners o ON o.session_id=d.session_id JOIN work_attempts a ON a.session_id=d.session_id WHERE d.session_id=?1 AND a.attempt_id=?2 AND a.task_id=?3 AND o.workflow_name=?4 AND json_extract(d.admission_json,'$.sessionId')=?1 AND json_extract(d.admission_json,'$.attemptId')=?2 AND json_extract(d.admission_json,'$.taskId')=?3 AND json_extract(d.admission_json,'$.kind') IN ('workStart','workTakeover')",
+        params![source, attempt, task, workflow], |row| row.get(0),
+    ).map_err(|_| WorkStoreError::HandoverDigestMismatch)?;
+    if authored.len() > 8 * 1024 * 1024 {
+        return Err(WorkStoreError::HandoverDigestMismatch);
+    }
+    let authored: noko_workflow::model::AuthoredWorkflow =
+        serde_json::from_str(&authored).map_err(|_| WorkStoreError::HandoverDigestMismatch)?;
+    if authored.id.as_str() != workflow {
+        return Err(WorkStoreError::HandoverDigestMismatch);
+    }
+    let definition = noko_workflow::model::WorkflowDefinition::materialize(authored)
+        .map_err(|_| WorkStoreError::HandoverDigestMismatch)?;
+    Ok(noko_workflow::model::WorkflowGraph {
+        steps: definition
+            .steps()
+            .iter()
+            .map(|step| step.id.clone())
+            .collect(),
+        transitions: definition.transitions().to_vec(),
+    })
 }
 
 /// Read the newest typed answer without creating the store or searching decision reasons.
@@ -277,7 +355,26 @@ pub fn record_answer(
     let task_payload = serde_json::to_string(&task).map_err(backend)?;
     let decision_payload = serde_json::to_string(decision).map_err(backend)?;
     let evidence = json!({"kind":"handoverAnswer", "handoverId": handover_id.as_str(), "questionId":question_id, "answer":answer, "decisionId":decision.id.as_str()}).to_string();
-    let reservation = json!({"kind":"takeover", "handoverId":handover_id.as_str(), "decisionId":decision.id.as_str()}).to_string();
+    let from_attempt = handover
+        .packet
+        .properties
+        .get("fromAttemptId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or(WorkStoreError::VersionConflict)?;
+    let from_session = handover
+        .packet
+        .properties
+        .get("fromSessionId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or(WorkStoreError::VersionConflict)?;
+    if handover.session_id.as_deref() != Some(from_session) {
+        return Err(WorkStoreError::VersionConflict);
+    }
+    let reservation = json!({"kind":"takeover", "handoverId":handover_id.as_str(), "decisionId":decision.id.as_str(),
+        "fromAttemptId":from_attempt, "fromSessionId":from_session,
+        "handoverDigest":handover.packet.digest, "scheduledVersion":task.version}).to_string();
     conn.execute_batch("SAVEPOINT noko_work_answer")
         .map_err(backend)?;
     let result = (|| {

@@ -12,14 +12,26 @@ mod terminal_policy;
 mod transition;
 pub use transition::TransitionError;
 pub mod schema;
+pub mod start;
 use crate::error::WorkStoreError;
 use noko_session::store::StoreError;
+use noko_store_sqlite::policy::CURRENT_GENERATION;
 use noko_store_sqlite::schema::{ReadOnlyDatabase, open_strict_read_only};
 use std::path::Path;
 
-const GENERATION: i64 = 13;
+fn require_work_generation(generation: i64, path: &Path) -> Result<(), WorkStoreError> {
+    // Generation 14 adds Git lineage without changing the generation 13 Work tables.
+    if generation == 13 || generation == i64::from(CURRENT_GENERATION) {
+        return Ok(());
+    }
+    Err(WorkStoreError::IncompatibleSchemaGeneration {
+        found: generation,
+        expected: i64::from(CURRENT_GENERATION),
+        path: path.to_path_buf(),
+    })
+}
 
-/// Open an existing gen-13 database without creating files or modifying its schema.
+/// Open an existing compatible database without creating files or modifying its schema.
 /// Missing databases are reported as `None`.
 pub fn open_read_only(root: &Path) -> Result<Option<ReadOnlyDatabase>, WorkStoreError> {
     if matches!(std::fs::symlink_metadata(root), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
@@ -35,13 +47,7 @@ pub fn open_read_only(root: &Path) -> Result<Option<ReadOnlyDatabase>, WorkStore
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|error| WorkStoreError::Backend(error.to_string()))?;
-    if generation != GENERATION {
-        return Err(WorkStoreError::IncompatibleSchemaGeneration {
-            found: generation,
-            expected: GENERATION,
-            path: root.join("runtime-message-log.sqlite"),
-        });
-    }
+    require_work_generation(generation, &root.join("runtime-message-log.sqlite"))?;
     Ok(Some(db))
 }
 

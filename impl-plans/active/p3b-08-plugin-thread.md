@@ -78,3 +78,7 @@ Run in foreground:
 ### Session: 2026-11-29 (review revision)
 - Addressed IMPL-03B-THREAD-01: parse attached and separated CLI options, reject malformed tokens, and test privacy flags, reader validation, and secret handling.
 - Scoped offline fmt and clippy passed; nextest passed 24 tests with no failures. Fresh logs: `tmp/impl-03b-p3b-plugins-social-web-apple/p3b-08-plugin-thread/thread-01-final2-{fmt,clippy,nextest}.log`. Independent review remains pending.
+
+### Session: 2026-12-01 (writer wire coverage)
+- Exercised production writer request construction and HTTP execution through a private loopback mapping: create and publish across two CLI invocations, four token grants, encoded requests, redirect refusal, single dispatch, response limit, and CLI error redaction. Production origins remain fixed. There is no automatic create-and-publish orchestrator to exercise.
+- Independent Rust 1.100 locked offline writer tests (6 passed), strict all-targets Clippy, touched-file formatting, and line limits passed (exit 0). Complete logs and exit codes: `target/phase6-threads-wire-independent/{tests,clippy,rustfmt,lines}.{log,exit}`. Live token exchange is not covered by the read-only live smoke policy.

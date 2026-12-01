@@ -5,7 +5,7 @@ use crate::{
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use std::{
     io::{Read, Seek, SeekFrom, Write},
-    os::fd::OwnedFd,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -15,6 +15,12 @@ pub struct Root {
     pub(crate) fd: OwnedFd,
     identity: Identity,
     pub(crate) hooks: Option<Arc<dyn FaultHooks>>,
+}
+
+impl AsFd for Root {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
 }
 
 impl Root {
@@ -84,6 +90,12 @@ impl Root {
             Err(FsafeError::IdentityChanged)
         }
     }
+    /// Check whether the pinned directory resides on a read-only mount.
+    #[cfg(target_os = "macos")]
+    pub fn is_read_only_mount(&self) -> Result<bool, FsafeError> {
+        let stat = fs::fstatfs(&self.fd).map_err(|e| sys_unix::error("stat filesystem", "", e))?;
+        Ok(stat.f_flags & libc::MNT_RDONLY as u32 != 0)
+    }
     /// Resolve the descriptor's current path.
     pub fn stable_path(&self) -> Result<PathBuf, FsafeError> {
         sys_unix::fd_path(&self.fd)
@@ -149,10 +161,88 @@ impl Root {
         Ok((bytes, partial))
     }
 
+    /// Open an executable regular file without following links.
+    pub fn open_executable_descriptor(&self, rel: &str) -> Result<(OwnedFd, Identity), FsafeError> {
+        let (file, _) = self.open_bounded_regular_file(rel, 512 * 1024 * 1024)?;
+        let info = sys_unix::info(&file)?;
+        if info.mode & 0o111 == 0 {
+            return Err(FsafeError::PermissiveMode);
+        }
+        Ok((file.into(), info.identity))
+    }
+
+    /// Open a fresh read-only descriptor for a bounded, single-link pinned file.
+    pub fn open_readonly_descriptor_at_identity(
+        &self,
+        rel: &str,
+        max_bytes: u64,
+        expected: Identity,
+    ) -> Result<OwnedFd, FsafeError> {
+        let (file, _) = self.open_bounded_regular_file(rel, max_bytes)?;
+        let info = sys_unix::info(&file)?;
+        if info.identity != expected {
+            return Err(FsafeError::IdentityChanged);
+        }
+        if info.nlink != 1 {
+            return Err(FsafeError::HardLinked);
+        }
+        Ok(file.into())
+    }
+
+    /// Open an existing private regular file for descriptor-bound child output.
+    pub fn open_private_writable_descriptor(&self, rel: &str) -> Result<OwnedFd, FsafeError> {
+        let (parent, leaf) = split_leaf(rel)?;
+        let parent = self.open_dir(&parent)?;
+        let fd = sys_unix::retry(|| {
+            fs::openat(
+                &parent.fd,
+                leaf.as_str(),
+                OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+        })
+        .map_err(|e| sys_unix::error("open", rel, e))?;
+        let info = sys_unix::info(&fd)?;
+        crate::check_owner_policy(
+            &info,
+            &OwnerCheck {
+                want_dir: false,
+                require_single_link: true,
+                allowed_perm: Some(0o600),
+            },
+            crate::current_euid(),
+        )?;
+        Ok(fd)
+    }
+
     /// Return the size of a bounded regular file from its opened, no-follow descriptor.
     pub fn regular_file_len(&self, rel: &str, max_bytes: u64) -> Result<u64, FsafeError> {
         self.open_bounded_regular_file(rel, max_bytes)
             .map(|(_, size)| size)
+    }
+
+    /// Admit a single-link, current-user output through one no-follow descriptor.
+    pub fn read_admitted_output(&self, rel: &str, max_bytes: u64) -> Result<Vec<u8>, FsafeError> {
+        let (file, _) = self.open_bounded_regular_file(rel, max_bytes)?;
+        let info = sys_unix::info(&file)?;
+        if info.uid != crate::current_euid() {
+            return Err(FsafeError::NotOwner);
+        }
+        if info.nlink != 1 {
+            return Err(FsafeError::HardLinked);
+        }
+        let mut bytes = Vec::new();
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|source| FsafeError::Io {
+                op: "read",
+                path: rel.into(),
+                source,
+            })?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(FsafeError::TooLarge);
+        }
+        Ok(bytes)
     }
 
     /// Open a pinned, no-follow regular file with reads limited to its opened size.
@@ -391,6 +481,41 @@ mod tests {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"abc");
+    }
+
+    #[test]
+    fn identity_checked_descriptor_rejects_unsafe_inputs() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file");
+        std::fs::write(&path, b"abc").unwrap();
+        let root = Root::open(temp.path(), false, None).unwrap();
+        let identity = root.stat_at("file").unwrap().info.identity;
+        assert!(
+            root.open_readonly_descriptor_at_identity("file", 3, identity)
+                .is_ok()
+        );
+        assert!(
+            root.open_readonly_descriptor_at_identity("file", 2, identity)
+                .is_err()
+        );
+        symlink("file", temp.path().join("link")).unwrap();
+        assert!(
+            root.open_readonly_descriptor_at_identity("link", 3, identity)
+                .is_err()
+        );
+        std::fs::hard_link(&path, temp.path().join("hard")).unwrap();
+        assert!(
+            root.open_readonly_descriptor_at_identity("file", 3, identity)
+                .is_err()
+        );
+        std::fs::remove_file(temp.path().join("hard")).unwrap();
+        std::fs::rename(&path, temp.path().join("old")).unwrap();
+        std::fs::write(&path, b"xyz").unwrap();
+        assert!(
+            root.open_readonly_descriptor_at_identity("file", 3, identity)
+                .is_err()
+        );
     }
 
     #[test]

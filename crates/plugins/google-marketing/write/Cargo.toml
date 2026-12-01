@@ -10,14 +10,11 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-noko-buildinfo = { path = "../../../foundation/noko-buildinfo" }
-noko-cliargs = { path = "../../../foundation/noko-cliargs" }
 noko-clock = { path = "../../../foundation/noko-clock" }
 noko-flock = { path = "../../../foundation/noko-flock" }
 noko-fsafe = { path = "../../../foundation/noko-fsafe" }
 noko-httpx = { path = "../../../foundation/noko-httpx" }
 noko-redact = { path = "../../../foundation/noko-redact" }
-noko-retry = { path = "../../../foundation/noko-retry" }
 noko-tool-kit = { path = "../../../sdk/noko-tool-kit" }
 noko-oauth = { path = "../../../sdk/noko-oauth" }
 noko-google-auth = { path = "../../../sdk/noko-google-auth" }

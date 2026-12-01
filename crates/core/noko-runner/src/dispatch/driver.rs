@@ -1,4 +1,5 @@
 //! Configured dispatch through the sequential runner's validation/publication seam.
+mod git;
 
 use crate::{
     dispatch::{
@@ -71,12 +72,55 @@ fn plugin_node(kind: &NodeKind) -> Option<&PluginNode> {
     }
 }
 
+fn fanout_join_context<'a>(
+    snapshot: &'a SessionSnapshot,
+    step_id: &StepId,
+) -> Option<noko_session::PluginFanoutJoinContext<'a>> {
+    let active = snapshot.executions.last()?;
+    let source = snapshot
+        .executions
+        .get(snapshot.executions.len().checked_sub(2)?)?;
+    if &active.step_id != step_id
+        || active.status != noko_session::ExecutionStatus::Running
+        || source.status != noko_session::ExecutionStatus::Completed
+    {
+        return None;
+    }
+    let mut candidates = snapshot.messages.iter().filter_map(|message| {
+        if &message.to_step_id != step_id
+            || message.source_step_execution_id != source.execution_id
+            || message.delivery_kind != noko_session::MessageDeliveryKind::Direct
+            || message.lifecycle_status != noko_session::MessageLifecycleStatus::Delivered
+        {
+            return None;
+        }
+        let group_id = message
+            .payload
+            .get("fanoutJoin")?
+            .get("groupId")?
+            .as_str()?;
+        Some(noko_session::PluginFanoutJoinContext {
+            parent_session_id: &snapshot.session_id,
+            source_execution_id: &message.source_step_execution_id,
+            group_id,
+        })
+    });
+    let candidate = candidates.next()?;
+    if candidates.next().is_some() {
+        None
+    } else {
+        Some(candidate)
+    }
+}
+
 fn route_matches(kind: &NodeKind, dispatch: &DispatchNode) -> bool {
     match dispatch {
-        DispatchNode::Monitored => matches!(
-            kind,
-            NodeKind::Agent(_) | NodeKind::Command(_) | NodeKind::Container(_)
-        ),
+        DispatchNode::Monitored => {
+            matches!(
+                kind,
+                NodeKind::Agent(_) | NodeKind::Command(_) | NodeKind::Container(_)
+            ) || matches!(kind, NodeKind::Registry(reference) if reference.plugin.is_none())
+        }
         DispatchNode::Plugin { .. } => plugin_node(kind).is_some(),
         DispatchNode::Projection => matches!(kind, NodeKind::Projection(_)),
         DispatchNode::Sleep { .. } => matches!(kind, NodeKind::Sleep(_)),
@@ -113,10 +157,81 @@ fn validate_route<'a>(
         kind: FailureKind::PolicyBlocked,
         message: "node dispatch does not match preflight".into(),
         rerun_restart: None,
+        teardown: None,
     })
 }
 
+impl DispatchDriver {
+    fn timeout_plugin(&self, step: &ValidatedStep) -> bool {
+        let Some(target @ noko_workflow::plugin::AuthorizedPluginTarget::BuiltIn { canonical_id }) =
+            step.plugin_target.as_ref()
+        else {
+            return false;
+        };
+        canonical_id.as_str() == "noko/command-result"
+            && matches!(
+                self.nodes.get(&step.step.node_id),
+                Some(DispatchNode::Plugin { .. })
+            )
+            && self.plugin_executor.as_ref().is_some_and(|executor| {
+                executor.supports_step_timeout(&self.workflow.definition.authored().id, target)
+            })
+    }
+
+    /// Verify that this exact monitored route is selected for this execution.
+    #[must_use]
+    pub fn selects_monitored_driver(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        driver: &Arc<dyn StepExecutionDriver>,
+    ) -> bool {
+        self.nodes.get(&step.step.node_id).is_some_and(|route| {
+            matches!(route, DispatchNode::Monitored)
+                && Arc::ptr_eq(&self.monitored, driver)
+                && validate_route(&self.workflow, step, snapshot, route).is_ok()
+        })
+    }
+}
+
 impl StepExecutionDriver for DispatchDriver {
+    fn requires_step_teardown_proof(&self, step: &ValidatedStep) -> bool {
+        self.timeout_plugin(step)
+            || matches!(
+                self.nodes.get(&step.step.node_id),
+                Some(DispatchNode::Monitored)
+            ) && self.monitored.requires_step_teardown_proof(step)
+    }
+
+    fn supports_step_timeout(&self, step: &ValidatedStep) -> bool {
+        self.timeout_plugin(step)
+            || matches!(
+                self.nodes.get(&step.step.node_id),
+                Some(DispatchNode::Sleep { .. } | DispatchNode::Projection)
+            )
+    }
+
+    fn supports_workflow_step_timeout(
+        &self,
+        workflow: &ValidatedWorkflow,
+        step: &ValidatedStep,
+    ) -> bool {
+        if self.workflow.definition != workflow.definition || !workflow.steps.contains(step) {
+            return false;
+        }
+        let Some(dispatch) = self.nodes.get(&step.step.node_id) else {
+            return false;
+        };
+        let authored = workflow.definition.authored();
+        let node = authored
+            .nodes
+            .iter()
+            .chain(&authored.node_registry)
+            .find(|node| node.id == step.step.node_id);
+        node.is_some_and(|node| route_matches(&node.kind, dispatch))
+            && self.supports_step_timeout(step)
+    }
+
     fn history_input(&self, step: &ValidatedStep, snapshot: &SessionSnapshot) -> Option<Value> {
         let node = self.nodes.get(&step.step.node_id)?;
         validate_route(&self.workflow, step, snapshot, node).ok()?;
@@ -125,6 +240,23 @@ impl StepExecutionDriver for DispatchDriver {
             _ => None,
         }
     }
+    fn git_attempt_request(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution_id: &ExecutionId,
+    ) -> Result<Option<noko_session::GitAttemptRequest>, StepFailure> {
+        git::request(self, step, snapshot, execution_id)
+    }
+    fn execute_git_attempt<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        record: &'a noko_session::GitAttemptRecord,
+        cancel: CancellationToken,
+    ) -> crate::runner::execution::GitAttemptFuture<'a> {
+        Box::pin(git::execute(self, step, snapshot, record, cancel))
+    }
     fn execute_and_validate<'a>(
         &'a self,
         step: &'a ValidatedStep,
@@ -132,7 +264,22 @@ impl StepExecutionDriver for DispatchDriver {
         execution_id: &'a ExecutionId,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        self.execute_owned(step, snapshot, execution_id, cancel, None)
+    }
+    fn execute_owned<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        execution_id: &'a ExecutionId,
+        cancel: CancellationToken,
+        owned: Option<&'a crate::runner::execution::OwnedPluginExecution>,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
         Box::pin(async move {
+            if git::route(step).is_some() {
+                return Err(StepFailure::from(
+                    "Git finalization requires a staged reservation".to_owned(),
+                ));
+            }
             let node = self
                 .nodes
                 .get(&step.step.node_id)
@@ -158,6 +305,7 @@ impl StepExecutionDriver for DispatchDriver {
                         .await;
                 }
                 DispatchNode::Plugin { input, attachments } => {
+                    let verified_route = self.timeout_plugin(step);
                     let configuration = plugin_node(kind)
                         .and_then(|plugin| plugin.attributes.get("config"))
                         .map(|value| {
@@ -165,6 +313,7 @@ impl StepExecutionDriver for DispatchDriver {
                                 kind: FailureKind::PolicyBlocked,
                                 message: "preflight plugin configuration is not an object".into(),
                                 rerun_restart: None,
+                                teardown: None,
                             })
                         })
                         .transpose()?;
@@ -175,10 +324,11 @@ impl StepExecutionDriver for DispatchDriver {
                                 kind: FailureKind::PolicyBlocked,
                                 message: "preflight plugin version is not a string".into(),
                                 rerun_restart: None,
+                                teardown: None,
                             })
                         })
                         .transpose()?;
-                    execute_plugin_for_workflow(
+                    let result = execute_plugin_for_workflow(
                         PluginDispatch {
                             step,
                             resolver: self.plugin_resolver.as_deref(),
@@ -187,18 +337,68 @@ impl StepExecutionDriver for DispatchDriver {
                             attachments,
                             session_id: &snapshot.session_id.to_string(),
                             execution_id: &execution_id.to_string(),
+                            fanout_join: fanout_join_context(snapshot, &step.step.id),
                             input: input.clone(),
-                            cancel,
+                            cancel: cancel.clone(),
                         },
                         PluginAuthoredContext {
                             version,
                             config: configuration,
                         },
                         &self.workflow.definition.authored().id,
+                        owned
+                            .map(crate::runner::execution::OwnedPluginExecution::identity)
+                            .filter(|identity| {
+                                identity.workflow_execution_id == snapshot.session_id
+                                    && identity.step_execution_id == *execution_id
+                                    && snapshot.executions.last().is_some_and(|execution| {
+                                        execution.execution_id == *execution_id
+                                            && execution.step_id == step.step.id
+                                            && execution.status
+                                                == noko_session::ExecutionStatus::Running
+                                    })
+                            }),
                     )
-                    .await
-                    .map_err(|error| StepFailure::from(error.to_string()))?
-                    .output
+                    .await;
+                    let teardown = if verified_route {
+                        let verified = self
+                            .plugin_executor
+                            .as_ref()
+                            .zip(step.plugin_target.as_ref())
+                            .is_some_and(|(executor, target)| {
+                                executor.step_teardown_verified(
+                                    &self.workflow.definition.authored().id,
+                                    target,
+                                )
+                            });
+                        Some(if verified {
+                            crate::attempt::TeardownResult::Verified
+                        } else {
+                            crate::attempt::TeardownResult::Unverified
+                        })
+                    } else {
+                        None
+                    };
+                    if teardown == Some(crate::attempt::TeardownResult::Unverified) {
+                        return Err(StepFailure {
+                            kind: FailureKind::PolicyBlocked,
+                            message: "plugin teardown unverified".into(),
+                            rerun_restart: None,
+                            teardown,
+                        });
+                    }
+                    result
+                        .map_err(|error| StepFailure {
+                            kind: if verified_route && cancel.is_cancelled() {
+                                FailureKind::Cancelled
+                            } else {
+                                FailureKind::AdapterFailure
+                            },
+                            message: error.to_string(),
+                            rerun_restart: None,
+                            teardown,
+                        })?
+                        .output
                 }
                 DispatchNode::Projection => {
                     execute_projection(snapshot, &step.step.id)
@@ -213,6 +413,7 @@ impl StepExecutionDriver for DispatchDriver {
                                 kind: FailureKind::Cancelled,
                                 message: "sleep cancelled".into(),
                                 rerun_restart: None,
+                                teardown: None,
                             });
                         }
                     }
@@ -222,6 +423,7 @@ impl StepExecutionDriver for DispatchDriver {
                         kind: FailureKind::PolicyBlocked,
                         message: "placed execution is unavailable".into(),
                         rerun_restart: None,
+                        teardown: None,
                     })?;
                     let mut request = request.as_ref().clone();
                     request.execution_key = format!("{}/{}", snapshot.session_id, execution_id);
@@ -231,6 +433,7 @@ impl StepExecutionDriver for DispatchDriver {
                                 kind: FailureKind::PolicyBlocked,
                                 message: "plugin target is not authorized".into(),
                                 rerun_restart: None,
+                                teardown: None,
                             })?);
                     } else if step.plugin_target.is_some()
                         || request.preflight_plugin_target.is_some()
@@ -239,6 +442,7 @@ impl StepExecutionDriver for DispatchDriver {
                             kind: FailureKind::PolicyBlocked,
                             message: "placed node target does not match preflight".into(),
                             rerun_restart: None,
+                            teardown: None,
                         });
                     }
                     let result = executor
@@ -255,7 +459,14 @@ impl StepExecutionDriver for DispatchDriver {
                     result.output
                 }
             };
-            self.output.validate_in_session(step, snapshot, output)
+            self.output
+                .validate_in_session(step, snapshot, output)
+                .map_err(|mut failure| {
+                    if self.timeout_plugin(step) {
+                        failure.teardown = Some(crate::attempt::TeardownResult::Verified);
+                    }
+                    failure
+                })
         })
     }
     fn publish(
@@ -287,331 +498,4 @@ impl StepExecutionDriver for DispatchDriver {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use noko_clock::SystemClock;
-    use noko_session::{
-        AdapterFuture, NodeOutcome, PluginExecutionRequest, ProjectedAttachment, ProjectionError,
-        SessionId, SessionStatus,
-    };
-    use noko_workflow::{
-        model::{PluginId, WorkflowDefinition},
-        placement::{Placement, PlacementTarget},
-        plugin::AuthorizedPluginTarget,
-        validate::{DefaultValidator, PluginCatalog, ValidationContext},
-    };
-    use serde_json::json;
-
-    fn snapshot(workflow: &ValidatedWorkflow) -> SessionSnapshot {
-        let now = Utc::now();
-        let session_id = SessionId::new("session").unwrap();
-        SessionSnapshot {
-            session_id: session_id.clone(),
-            root_session_id: session_id,
-            parent_session_id: None,
-            workflow_id: workflow.definition.authored().id.clone(),
-            status: SessionStatus::Running,
-            failure_kind: None,
-            current_step_id: None,
-            created_at: now,
-            updated_at: now,
-            executions: vec![],
-            messages: vec![],
-            variables: json!({}),
-            recovery_lineage: None,
-            metadata: json!({}),
-        }
-    }
-
-    #[test]
-    fn route_requires_preflight_step_workflow_and_kind() {
-        let definition = WorkflowDefinition::materialize(
-            serde_json::from_value(json!({"id":"demo", "nodes":[{"id":"n", "kind":"agent"}]}))
-                .unwrap(),
-        )
-        .unwrap();
-        let catalog = PluginCatalog::default();
-        let workflow = DefaultValidator
-            .validate(
-                definition,
-                &ValidationContext {
-                    catalog: &catalog,
-                    actions: &[],
-                },
-            )
-            .unwrap();
-        let mut snapshot = snapshot(&workflow);
-        let step = &workflow.steps[0];
-        assert!(validate_route(&workflow, step, &snapshot, &DispatchNode::Monitored).is_ok());
-        assert!(validate_route(&workflow, step, &snapshot, &DispatchNode::Projection).is_err());
-        let mut changed_step = step.clone();
-        changed_step.step.id = StepId::new("other").unwrap();
-        assert!(
-            validate_route(
-                &workflow,
-                &changed_step,
-                &snapshot,
-                &DispatchNode::Monitored
-            )
-            .is_err()
-        );
-        snapshot.workflow_id = noko_workflow::model::WorkflowId::new("other").unwrap();
-        assert!(validate_route(&workflow, step, &snapshot, &DispatchNode::Monitored).is_err());
-    }
-
-    struct PluginFixture;
-
-    impl PluginExecutor for PluginFixture {
-        fn execute_for_workflow<'a>(
-            &'a self,
-            target: &'a AuthorizedPluginTarget,
-            request: &'a PluginExecutionRequest,
-            authored: PluginAuthoredContext<'a>,
-            workflow_id: &'a noko_workflow::model::WorkflowId,
-        ) -> AdapterFuture<'a, NodeOutcome> {
-            Box::pin(async move {
-                let mut outcome = self.execute_authored(target, request, authored).await?;
-                outcome.output["workflow"] = json!(workflow_id.as_str());
-                Ok(outcome)
-            })
-        }
-
-        fn execute_authored<'a>(
-            &'a self,
-            target: &'a AuthorizedPluginTarget,
-            request: &'a PluginExecutionRequest,
-            authored: PluginAuthoredContext<'a>,
-        ) -> AdapterFuture<'a, NodeOutcome> {
-            assert!(
-                matches!(target, AuthorizedPluginTarget::BuiltIn { canonical_id } if canonical_id.as_str() == "fixture")
-            );
-            Box::pin(async move {
-                Ok(NodeOutcome {
-                    output: json!({"authored": authored.config, "version": authored.version, "runtime": request.input}),
-                })
-            })
-        }
-        fn execute<'a>(
-            &'a self,
-            _: &'a AuthorizedPluginTarget,
-            _: &'a PluginExecutionRequest,
-        ) -> AdapterFuture<'a, NodeOutcome> {
-            unreachable!("dispatch must use the configured hook")
-        }
-
-        fn execute_configured<'a>(
-            &'a self,
-            target: &'a AuthorizedPluginTarget,
-            request: &'a PluginExecutionRequest,
-            configuration: Option<&'a serde_json::Map<String, Value>>,
-        ) -> AdapterFuture<'a, NodeOutcome> {
-            assert!(
-                matches!(target, AuthorizedPluginTarget::BuiltIn { canonical_id } if canonical_id.as_str() == "fixture")
-            );
-            Box::pin(async move {
-                Ok(NodeOutcome {
-                    output: json!({"authored": configuration, "runtime": request.input}),
-                })
-            })
-        }
-    }
-
-    impl AttachmentProjector for PluginFixture {
-        fn project(&self, _: &Attachment) -> Result<ProjectedAttachment, ProjectionError> {
-            unreachable!("the fixture has no attachments")
-        }
-    }
-
-    impl MonitoredOutput for PluginFixture {
-        fn validate_and_stage(
-            &self,
-            _: &ValidatedStep,
-            output: Value,
-        ) -> Result<StagedStepOutput, String> {
-            Ok(StagedStepOutput {
-                accepted_output: output,
-                pending_route_publication: Value::Null,
-            })
-        }
-
-        fn publish(
-            &self,
-            _: &ValidatedStep,
-            _: &SessionSnapshot,
-            _: &StepExecution,
-        ) -> Result<Option<StepId>, String> {
-            unreachable!("the fixture only stages output")
-        }
-    }
-
-    impl StepExecutionDriver for PluginFixture {
-        fn execute_and_validate<'a>(
-            &'a self,
-            _: &'a ValidatedStep,
-            _: &'a SessionSnapshot,
-            _: &'a ExecutionId,
-            _: CancellationToken,
-        ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>>
-        {
-            unreachable!("the plugin route is not monitored")
-        }
-
-        fn publish(
-            &self,
-            _: &ValidatedStep,
-            _: &SessionSnapshot,
-            _: &StepExecution,
-        ) -> Result<Option<StepId>, String> {
-            unreachable!("the fixture only stages output")
-        }
-    }
-
-    #[tokio::test]
-    async fn dispatch_forwards_only_the_preflight_plugin_configuration() {
-        let authored = json!({"enabled": true, "nested": ["fixture", {"count": 4}]});
-        let runtime = json!({"config": {"enabled": false}, "value": "input"});
-        let catalog = PluginCatalog {
-            allowed: [PluginId::new("fixture").unwrap()].into(),
-        };
-        for (node, expected, version) in [
-            (
-                json!({"nodes":[{"id":"n", "kind":"plugin", "pluginId":"fixture", "config":authored}]}),
-                authored.clone(),
-                None,
-            ),
-            (
-                json!({"nodes":[{"id":"n", "kind":"addon", "addonId":"fixture", "config":authored}]}),
-                authored.clone(),
-                None,
-            ),
-            (
-                json!({"nodeRegistry":[{"id":"n", "kind":"task", "addon":{"name":"fixture", "config":authored}}]}),
-                authored.clone(),
-                None,
-            ),
-            (
-                json!({"nodes":[{"id":"n", "kind":"plugin", "pluginId":"fixture"}]}),
-                Value::Null,
-                None,
-            ),
-            (
-                json!({"nodes":[{"id":"n", "kind":"plugin", "pluginId":"fixture", "version":"2"}]}),
-                Value::Null,
-                Some("2"),
-            ),
-            (
-                json!({"nodes":[{"id":"n", "kind":"plugin", "pluginId":"fixture", "version":"1", "config":authored}]}),
-                authored.clone(),
-                Some("1"),
-            ),
-        ] {
-            let mut source = json!({"id":"demo", "steps":[{"id":"step", "nodeId":"n"}]});
-            source
-                .as_object_mut()
-                .unwrap()
-                .extend(node.as_object().unwrap().clone());
-            let definition =
-                WorkflowDefinition::materialize(serde_json::from_value(source).unwrap()).unwrap();
-            let workflow = Arc::new(
-                DefaultValidator
-                    .validate(
-                        definition,
-                        &ValidationContext {
-                            catalog: &catalog,
-                            actions: &[],
-                        },
-                    )
-                    .unwrap(),
-            );
-            let snapshot = snapshot(&workflow);
-            let driver = DispatchDriver {
-                workflow,
-                nodes: BTreeMap::from([(
-                    NodeId::new("n").unwrap(),
-                    DispatchNode::Plugin {
-                        input: runtime.clone(),
-                        attachments: vec![],
-                    },
-                )]),
-                monitored: Arc::new(PluginFixture),
-                output: Arc::new(PluginFixture),
-                clock: Arc::new(SystemClock),
-                plugin_resolver: None,
-                plugin_executor: Some(Arc::new(PluginFixture)),
-                projector: Arc::new(PluginFixture),
-                distributed: None,
-            };
-            let output = driver
-                .execute_and_validate(
-                    &driver.workflow.steps[0],
-                    &snapshot,
-                    &ExecutionId::new("attempt").unwrap(),
-                    CancellationToken::new(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                output.accepted_output,
-                json!({"authored": expected, "version": version, "runtime": runtime, "workflow": "demo"})
-            );
-            let mut wrong_snapshot = snapshot.clone();
-            wrong_snapshot.workflow_id = noko_workflow::model::WorkflowId::new("other").unwrap();
-            assert!(
-                driver
-                    .execute_and_validate(
-                        &driver.workflow.steps[0],
-                        &wrong_snapshot,
-                        &ExecutionId::new("attempt").unwrap(),
-                        CancellationToken::new(),
-                    )
-                    .await
-                    .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn placed_kind_must_exactly_match_preflight() {
-        let agent = NodeKind::Agent(Default::default());
-        let mut request = NodeRequest {
-            execution_key: String::new(),
-            placement: Placement {
-                target: PlacementTarget::default(),
-                workspace: "workspace".into(),
-                exports: vec![],
-            },
-            node_kind: agent.clone(),
-            plugin_id: None,
-            preflight_plugin_target: None,
-            version: None,
-            integrity_digest: None,
-            input: Value::Null,
-            exports: vec![],
-        };
-        let placed = |request| DispatchNode::Placed {
-            request: Box::new(request),
-            deadline: None,
-        };
-        assert!(route_matches(&agent, &placed(request.clone())));
-        request.node_kind = NodeKind::Sleep(Default::default());
-        assert!(!route_matches(&agent, &placed(request)));
-        let different_agent =
-            serde_json::from_value(json!({"kind":"agent", "prompt":"changed"})).unwrap();
-        let request = placed(NodeRequest {
-            execution_key: String::new(),
-            placement: Placement {
-                target: PlacementTarget::default(),
-                workspace: "workspace".into(),
-                exports: vec![],
-            },
-            node_kind: different_agent,
-            plugin_id: None,
-            preflight_plugin_target: None,
-            version: None,
-            integrity_digest: None,
-            input: Value::Null,
-            exports: vec![],
-        });
-        assert!(!route_matches(&agent, &request));
-    }
-}
+mod tests;

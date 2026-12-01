@@ -131,6 +131,7 @@ mod tests {
             )
             .unwrap(),
             cancel: CancellationToken::new(),
+            teardown_timeout: std::time::Duration::from_secs(1),
             events: sink,
         }
     }

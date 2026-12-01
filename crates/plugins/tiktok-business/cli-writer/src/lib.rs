@@ -116,6 +116,78 @@ pub async fn run_with_executor(
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn writer_dispatches_authorized_status_updates_over_loopback() {
+        use std::os::unix::fs::PermissionsExt;
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_json, header, method, path},
+        };
+
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("profiles.json");
+        std::fs::write(&config, r#"{"schemaVersion":1,"profiles":[{"id":"test","capability":"writer","apiVersion":"v1.3","accessTokenEnvironmentVariable":"TIKTOK_TEST_TOKEN","advertiserIds":["123"],"operations":["campaigns.status.update","adgroups.status.update","ads.status.update"]}]}"#).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut env = EnvMap::new();
+        env.insert(
+            "TIKTOK_BUSINESS_GATEWAY_CONFIG".into(),
+            config.to_string_lossy().into_owned(),
+        );
+        env.insert("TIKTOK_TEST_TOKEN".into(), "synthetic-token".into());
+        let executor = TikTokExecutor::loopback_for_testing(&format!("{}/", server.uri())).unwrap();
+        for (operation, endpoint, payload) in [
+            (
+                "campaigns.status.update",
+                "/campaign/status/update/",
+                json!({"advertiser_id":"123","operation_status":"ENABLE","campaign_ids":["456"]}),
+            ),
+            (
+                "adgroups.status.update",
+                "/adgroup/status/update/",
+                json!({"advertiser_id":"123","operation_status":"ENABLE","adgroup_ids":["456"],"allow_partial_success":false}),
+            ),
+            (
+                "ads.status.update",
+                "/ad/status/update/",
+                json!({"advertiser_id":"123","operation_status":"ENABLE","ad_ids":["456"]}),
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(endpoint))
+                .and(header("access-token", "synthetic-token"))
+                .and(header("content-type", "application/json"))
+                .and(body_json(payload))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    json!({"code":0,"data":{"updated":1},"request_id":"synthetic-request"}),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let args = [
+                operation,
+                "--profile",
+                "test",
+                "--advertiser-id",
+                "123",
+                "--resource-id",
+                "456",
+                "--resource-family",
+                "MANUAL",
+                "--status",
+                "ENABLE",
+                "--confirm-status",
+                "ENABLE",
+            ]
+            .map(str::to_owned);
+            assert_eq!(
+                run_with_executor(&args, &env, &executor).await.unwrap(),
+                json!({"data":{"updated":1},"request_id":"synthetic-request"})
+            );
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
     async fn confirmation_and_family_rejected_before_credentials() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();

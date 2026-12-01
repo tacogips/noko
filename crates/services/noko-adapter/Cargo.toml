@@ -27,16 +27,23 @@ noko-memory = { path = "../../core/noko-memory" }
 noko-acp = { path = "../../sdk/noko-acp" }
 noko-ai-agents = { path = "../../ai-agents/noko-ai-agents" }
 noko-session = { path = "../../core/noko-session" }
+noko-gitexec = { path = "../../core/noko-gitexec" }
+noko-fsafe = { path = "../../foundation/noko-fsafe" }
+ring.workspace = true
 noko-runner = { path = "../../core/noko-runner" }
 noko-workflow = { path = "../../core/noko-workflow" }
 noko-plugin = { path = "../noko-plugin" }
 noko-procrun = { path = "../../foundation/noko-procrun" }
 noko-sandbox = { path = "../noko-sandbox" }
 noko-redact = { path = "../../foundation/noko-redact" }
+serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "macros"] }
 tokio-util.workspace = true
 noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
+rustix = { workspace = true, features = ["fs", "net"] }
+tempfile.workspace = true
+rusqlite.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

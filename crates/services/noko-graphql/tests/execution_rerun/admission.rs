@@ -69,3 +69,19 @@ pub(super) fn tampered_loop_admissions(snapshot: &SessionSnapshot) -> [SessionSn
     steps.metadata["_nokoRecoveryWitness"]["maxSteps"] = json!(3);
     [deleted, edited, steps]
 }
+
+pub(super) fn tampered_timeout_admissions(snapshot: &SessionSnapshot) -> [SessionSnapshot; 2] {
+    let mut removed = snapshot.clone();
+    removed
+        .metadata
+        .as_object_mut()
+        .unwrap()
+        .remove("_nokoDefaultTimeoutVersion");
+    removed.metadata["_nokoRecoveryWitness"]
+        .as_object_mut()
+        .unwrap()
+        .remove("defaultTimeoutMs");
+    let mut edited = snapshot.clone();
+    edited.metadata["_nokoRecoveryWitness"]["defaultTimeoutMs"] = json!(30001);
+    [removed, edited]
+}

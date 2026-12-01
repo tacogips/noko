@@ -52,6 +52,14 @@ impl BundleSource {
             capture_authored: false,
         })
     }
+    pub(crate) fn opened(root: Root) -> Result<Self, LoadError> {
+        let directory = root.stable_path()?;
+        Ok(Self {
+            reader: BundleReader::Disk(root),
+            directory,
+            capture_authored: false,
+        })
+    }
     /// Open an explicitly selected direct workflow directory.
     pub fn direct(directory: &Path) -> Result<Self, LoadError> {
         let root = Root::open(directory, true, None)?;
@@ -93,6 +101,8 @@ pub struct ResolvedBundle {
     pub configured_workflow_directory: PathBuf,
     /// Detached execution assets retained for mutable workflows.
     pub pinned_execution: Option<Arc<crate::mutable::PinnedExecutionRoot>>,
+    /// Source identity captured under the catalog lock for mutable workflows.
+    pub source_pin: Option<noko_workflow::model::WorkflowSourcePin>,
     pub(crate) authored_capture: Option<Box<AuthoredCapture>>,
 }
 
@@ -464,6 +474,7 @@ fn load_bundle_inner(
         package_manifest,
         configured_workflow_directory,
         pinned_execution: None,
+        source_pin: None,
         authored_capture,
     })
 }

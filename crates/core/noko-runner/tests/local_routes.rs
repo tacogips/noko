@@ -21,7 +21,8 @@ use noko_runner::{
     runner::{
         WorkflowRunner,
         dispatch::{MonitoredConfig, MonitoredDriver, MonitoredKind, MonitoredOutput},
-        execution::{SequentialRun, SequentialRunError, StagedStepOutput},
+        execution::{SequentialRun, SequentialRunError, StagedStepOutput, StepExecutionDriver},
+        local_routes::{LocalRouteError, LocalRoutePublisher},
     },
 };
 use noko_session::{
@@ -138,9 +139,19 @@ impl Harness {
     }
 
     fn driver(&self, changed: bool, output: Value) -> DispatchDriver {
+        self.driver_definition(definition(changed), output)
+    }
+
+    fn driver_definition(&self, definition: WorkflowDefinition, output: Value) -> DispatchDriver {
+        self.unbound_driver(definition, output)
+            .with_local_routes(&self.payloads)
+            .unwrap()
+    }
+
+    fn unbound_driver(&self, definition: WorkflowDefinition, output: Value) -> DispatchDriver {
         let node = NodeId::new("start").unwrap();
         let workflow = DefaultValidator
-            .validate_with_payloads(definition(changed), &self.payloads, &self.context())
+            .validate_with_payloads(definition, &self.payloads, &self.context())
             .unwrap();
         DispatchDriver {
             workflow: Arc::new(workflow),
@@ -184,8 +195,6 @@ impl Harness {
             projector: Arc::new(UnusedHost),
             distributed: None,
         }
-        .with_local_routes(&self.payloads)
-        .unwrap()
     }
 
     async fn run(
@@ -218,6 +227,7 @@ impl Harness {
                     driver: &driver,
                     observers: &[],
                     cancel: CancellationToken::new(),
+                    default_step_timeout_ms: None,
                 },
             )
             .await
@@ -285,6 +295,12 @@ async fn local_publisher_recovers_selected_label_and_one_message_in_sqlite() {
         assert_eq!(execution.status, ExecutionStatus::Running);
         assert!(execution.selected_transition_label().is_none());
         assert!(execution.pending_route_publication().is_some());
+        let accepted = json!({"primary":true,"verdict":"confirmed"});
+        assert_eq!(execution.accepted_output.as_ref(), Some(&accepted));
+        assert_eq!(
+            execution.output_digest.as_deref(),
+            Some(noko_runner::runner::rerun::history::commitment(&accepted).as_str())
+        );
         assert!(matches!(
             harness.run(&store, &session, true, true, Value::Null).await,
             Err(SequentialRunError::Publication(_))
@@ -315,6 +331,11 @@ async fn local_publisher_recovers_selected_label_and_one_message_in_sqlite() {
         message.communication_id.as_str(),
         format!("local-route-{}", source.execution_id)
     );
+    assert_eq!(
+        source.output_digest.as_deref(),
+        Some(noko_runner::runner::rerun::history::commitment(&message.payload).as_str())
+    );
+    assert_eq!(source.accepted_output.as_ref(), Some(&message.payload));
     assert_eq!(message.delivery_kind, MessageDeliveryKind::Direct);
     assert_eq!(message.lifecycle_status, MessageLifecycleStatus::Delivered);
     assert_eq!(message.from_step_id, source.step_id);
@@ -386,4 +407,255 @@ async fn explicit_condition_can_reject_a_true_routing_flag() {
             .is_none()
     );
     assert!(completed.messages.is_empty());
+}
+
+fn fanout_definition() -> WorkflowDefinition {
+    WorkflowDefinition::materialize(serde_json::from_value(json!({
+        "id":"fixture", "nodes":[{"id":"start","kind":"agent"},{"id":"branch","kind":"projection"},{"id":"finish","kind":"projection"}],
+        "transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"branch","joinStepId":"finish","fanoutDecl":{"groupId":"wave","itemsFrom":"/items"}}}]
+    })).unwrap()).unwrap()
+}
+
+#[test]
+fn unsupported_fanout_is_rejected_when_binding_local_routes() {
+    let harness = Harness::new();
+    for (field, value, reason) in [
+        ("externalWorkflowId", json!("remote"), "external"),
+        (
+            "writeOwnership",
+            json!({"mode":"read-only"}),
+            "write_ownership",
+        ),
+        (
+            "changeTracking",
+            json!({"pathsFrom":"/paths"}),
+            "change_tracking",
+        ),
+        ("failurePolicy", json!("fail-fast"), "failure_policy"),
+        ("concurrency", json!(2), "concurrency"),
+        (
+            "dependencies",
+            json!({"branchIdFrom":"/id","dependsOnFrom":"/depends"}),
+            "dependencies",
+        ),
+        ("itemVariable", json!("item"), "item_variable"),
+        (
+            "includeStepOutputs",
+            json!(["start"]),
+            "include_step_outputs",
+        ),
+    ] {
+        let mut authored = json!({
+            "id":"fixture", "nodes":[{"id":"start","kind":"agent"},{"id":"branch","kind":"projection"},{"id":"finish","kind":"projection"}],
+            "transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"branch","joinStepId":"finish","fanoutDecl":{"groupId":"wave","itemsFrom":"/items"}}}]
+        });
+        let target = &mut authored["transitions"][0]["target"];
+        if field == "externalWorkflowId" {
+            target[field] = value;
+        } else {
+            target["fanoutDecl"][field] = value;
+        }
+        let definition =
+            WorkflowDefinition::materialize(serde_json::from_value(authored).unwrap()).unwrap();
+        let driver = harness.unbound_driver(definition, Value::Null);
+        let direct = LocalRoutePublisher::new(Arc::clone(&driver.workflow), &harness.payloads);
+        assert!(
+            matches!(direct, Err(LocalRouteError::UnsupportedFanout { ref step, reason: actual }) if step == "start" && actual == reason),
+            "direct binding: {field}"
+        );
+        let bound = driver.with_local_routes(&harness.payloads);
+        assert!(
+            matches!(bound, Err(LocalRouteError::UnsupportedFanout { ref step, reason: actual }) if step == "start" && actual == reason),
+            "driver binding: {field}"
+        );
+    }
+    let mut authored = serde_json::to_value(fanout_definition().authored()).unwrap();
+    authored["transitions"][0]["target"]["fanoutDecl"]["concurrency"] = json!(1);
+    let definition =
+        WorkflowDefinition::materialize(serde_json::from_value(authored).unwrap()).unwrap();
+    let driver = harness.unbound_driver(definition, Value::Null);
+    assert!(LocalRoutePublisher::new(Arc::clone(&driver.workflow), &harness.payloads).is_ok());
+    assert!(driver.with_local_routes(&harness.payloads).is_ok());
+}
+
+struct InterruptFanout<'a>(&'a dyn noko_session::ClaimedSessionStore);
+impl noko_session::ClaimedSessionStore for InterruptFanout<'_> {
+    fn save_claimed(&self, a: &SessionSnapshot, b: &SessionSnapshot) -> Result<(), StoreError> {
+        self.0.save_claimed(a, b)
+    }
+    fn release_claimed(&self, a: &SessionSnapshot, b: &SessionSnapshot) -> Result<(), StoreError> {
+        self.0.release_claimed(a, b)
+    }
+    fn transfer_claimed(
+        &self,
+        a: &SessionSnapshot,
+        b: &SessionSnapshot,
+        e: &noko_session::ExecutionId,
+    ) -> Result<(), StoreError> {
+        self.0.transfer_claimed(a, b, e)
+    }
+    fn settle_claimed(
+        &self,
+        a: &SessionSnapshot,
+        b: &SessionSnapshot,
+        e: &noko_session::ExecutionId,
+        r: bool,
+    ) -> Result<(), StoreError> {
+        self.0.settle_claimed(a, b, e, r)
+    }
+    fn publish_claimed(
+        &self,
+        a: &SessionSnapshot,
+        b: &SessionSnapshot,
+        e: &noko_session::ExecutionId,
+        r: bool,
+        receipt: Option<&noko_session::AcceptedReviewReceipt>,
+    ) -> Result<(), StoreError> {
+        self.0.publish_claimed(a, b, e, r, receipt)
+    }
+    fn prepare_empty_fanout(
+        &self,
+        a: &SessionSnapshot,
+        e: &noko_session::ExecutionId,
+        g: &str,
+        j: &StepId,
+        c: &Value,
+    ) -> Result<(), StoreError> {
+        self.0.prepare_empty_fanout(a, e, g, j, c)
+    }
+    fn settle_fanout(
+        &self,
+        _: &SessionSnapshot,
+        _: &SessionSnapshot,
+        _: &noko_session::ExecutionId,
+        _: &str,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Backend("interrupted after pin".into()))
+    }
+}
+
+#[tokio::test]
+async fn empty_fanout_reopens_and_delivers_once_without_rerunning_source() {
+    use noko_store_sqlite::attempt_proof::{ClaimedStore, create_claimed};
+    let h = Harness::new();
+    let id = SessionId::new("empty-fanout").unwrap();
+    let definition = fanout_definition();
+    let driver = h.driver_definition(definition.clone(), json!({"items":[]}));
+    let time = Utc::now();
+    let initial = SessionSnapshot {
+        session_id: id.clone(),
+        root_session_id: id.clone(),
+        parent_session_id: None,
+        workflow_id: definition.authored().id.clone(),
+        status: SessionStatus::Created,
+        failure_kind: None,
+        current_step_id: Some(StepId::new("start").unwrap()),
+        created_at: time,
+        updated_at: time,
+        executions: vec![],
+        messages: vec![],
+        variables: json!({}),
+        recovery_lineage: None,
+        metadata: json!({}),
+    };
+    let request = |resume: bool| PreflightRequest {
+        definition: definition.clone(),
+        payloads: &h.payloads,
+        fresh: !resume,
+        resume,
+        rerun: false,
+        max_steps: Some(3),
+        max_loop_iterations: 0,
+        stall_recovery: None,
+        supports_live_cross_workflow: false,
+    };
+    {
+        let store = h.open();
+        create_claimed(
+            &store,
+            &initial,
+            "owner",
+            "fixture",
+            &json!({}),
+            "generation",
+        )
+        .unwrap();
+        let claim = ClaimedStore::bind(&store, &initial, "owner", "generation").unwrap();
+        let runtime = SequentialRun {
+            store: &store,
+            clock: h.clock.clone(),
+            driver: &driver,
+            observers: &[],
+            cancel: CancellationToken::new(),
+            default_step_timeout_ms: None,
+        };
+        assert!(
+            WorkflowRunner::default()
+                .run_sequential_claimed_fresh(
+                    request(false),
+                    &h.context(),
+                    initial,
+                    &runtime,
+                    &store,
+                    &InterruptFanout(&claim)
+                )
+                .await
+                .is_err()
+        );
+        let staged = store.load(&id).unwrap();
+        assert_eq!(staged.executions[0].status, ExecutionStatus::Running);
+        assert!(staged.messages.is_empty());
+        let workflow = DefaultValidator
+            .validate_with_payloads(definition.clone(), &h.payloads, &h.context())
+            .unwrap();
+        let source = workflow
+            .steps
+            .iter()
+            .find(|s| s.step.id.as_str() == "start")
+            .unwrap();
+        let publication = driver
+            .publish_step(source, &staged, &staged.executions[0])
+            .unwrap();
+        assert_eq!(
+            publication.fanout.unwrap().target_step_id.as_str(),
+            "branch"
+        );
+    }
+    {
+        let store = h.open();
+        let staged = store.load(&id).unwrap();
+        let claim = ClaimedStore::bind(&store, &staged, "owner", "generation").unwrap();
+        let runtime = SequentialRun {
+            store: &store,
+            clock: h.clock.clone(),
+            driver: &driver,
+            observers: &[],
+            cancel: CancellationToken::new(),
+            default_step_timeout_ms: None,
+        };
+        let result = WorkflowRunner::default()
+            .run_sequential_claimed(
+                request(true),
+                &h.context(),
+                id.clone(),
+                &runtime,
+                &store,
+                &claim,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.status, SessionStatus::Completed);
+        assert_eq!(result.messages.len(), 1);
+        assert_eq!(
+            result.messages[0].payload["fanoutJoin"]["branches"],
+            json!([])
+        );
+        assert_eq!(
+            result.messages[0].payload["fanoutJoin"]["allBranchesCompleted"],
+            true
+        );
+        assert_eq!(h.calls.load(Ordering::SeqCst), 1);
+    }
+    let reopened = h.open().load(&id).unwrap();
+    assert_eq!(reopened.messages.len(), 1);
 }

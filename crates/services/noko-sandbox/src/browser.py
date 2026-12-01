@@ -14,6 +14,7 @@ import time
 
 AUTO = {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True}
 MAX_FRAME = 4 * 1024 * 1024
+MAX_RESULT_FRAME = 512 * 1024
 MAX_EVENTS = 4096
 MAX_SESSIONS = 100
 INIT = """(() => {
@@ -21,6 +22,204 @@ for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'WebTranspor
   Object.defineProperty(globalThis, name, {value: undefined, writable: false, configurable: false});
 }
 })()"""
+
+
+class RootLoad:
+    """Track the committed document, including same-URL navigations."""
+
+    def __init__(self, frame_id):
+        self.frame_id = frame_id
+        self.loader = None
+        self.ready = set()
+        self.pending = True
+        self.generation = 0
+        self.cross_document_pending = False
+
+    def begin(self, cross_document=False):
+        self.cross_document_pending |= cross_document
+        self.pending = True
+        self.generation += 1
+
+    def event(self, kind, data):
+        if kind == "Page.frameNavigated":
+            frame = data["frame"]
+            if frame["id"] == self.frame_id:
+                self.loader = frame.get("loaderId")
+                self.pending = False
+                self.cross_document_pending = False
+                self.generation += 1
+        elif data.get("frameId") == self.frame_id:
+            if kind == "Page.frameStartedLoading":
+                self.begin()
+            elif kind == "Page.frameStartedNavigating":
+                if data.get("navigationType") not in ("sameDocument", "historySameDocument"):
+                    self.begin(cross_document=True)
+                else:
+                    self.generation += 1
+            elif kind == "Page.navigatedWithinDocument":
+                if not self.cross_document_pending:
+                    self.pending = False
+                self.generation += 1
+            elif kind == "Page.lifecycleEvent" and data["name"] == "DOMContentLoaded":
+                self.ready.add(data["loaderId"])
+
+    def snapshot(self, frame):
+        if (self.pending or frame["id"] != self.frame_id
+                or self.loader != frame.get("loaderId") or self.loader not in self.ready):
+            return None
+        return self.generation, self.loader, frame["url"] + frame.get("urlFragment", "")
+
+
+EXTRACT = r"""(() => {
+  const bounded = (value, max) => {
+    let count = 0, end = 0;
+    for (const char of value || '') {
+      if (count++ === max) break;
+      end += char.length;
+    }
+    return (value || '').slice(0, end).toWellFormed();
+  };
+  if (document.readyState === 'loading') throw Error('document is loading');
+  const links = [];
+  const articles = [], mains = [], visibleLinks = new Set();
+  const encoder = new TextEncoder();
+  let date = null, count = 0, textLength = 0, linkBytes = 0, linksFull = false;
+  const stack = document.documentElement ? [[document.documentElement, 0, false]] : [];
+  while (stack.length) {
+    const [node, depth, hiddenParent] = stack.pop();
+    if (++count > 20000 || depth > 128) throw Error('document bounds');
+    if (node.nodeType === 3 || node.nodeType === 4) {
+      textLength += node.length;
+      if (textLength > 200000) throw Error('document text bounds');
+    }
+    if (node.nodeType !== 1) continue;
+    const tag = node.localName;
+    let hidden = hiddenParent;
+    if (PROJECTION && !hidden) {
+      const style = getComputedStyle(node);
+      hidden = ['script', 'style', 'noscript', 'iframe', 'svg', 'template'].includes(tag) ||
+        node.hasAttribute('hidden') || node.getAttribute('aria-hidden') === 'true' ||
+        style.display === 'none' || style.contentVisibility === 'hidden';
+    }
+    if (PROJECTION) {
+      if (tag === 'article' && articles.length < 20) articles.push([node, hidden]);
+      if ((tag === 'main' || node.getAttribute('role') === 'main') && mains.length < 20)
+        mains.push([node, hidden]);
+      if (tag === 'a' && !hidden) visibleLinks.add(node);
+    }
+    if (PROJECTION && tag === 'meta' && date === null) {
+      const key = node.getAttribute('property') || node.getAttribute('name') || '';
+      if (key.length <= 32 && ['article:published_time', 'datepublished', 'date'].includes(key.toLowerCase()))
+        date = bounded(node.getAttribute('content'), 80) || null;
+    }
+    for (let child = node.lastChild; child; child = child.previousSibling) {
+      if (stack.length + count >= 20000) throw Error('document bounds');
+      stack.push([child, depth + 1, hidden]);
+    }
+  }
+  // Bound the DOM before asking Chromium for its rendered text. innerText
+  // falls back to textContent for a non-rendered body, which is not readable
+  // page text.
+  const body = document.body;
+  const visible = body && getComputedStyle(body).display !== 'none' &&
+    getComputedStyle(document.documentElement).display !== 'none';
+  // Select the longest qualifying article, or main if no article qualifies.
+  // The first pass bounds all nodes before innerText is read.
+  let region = body;
+  if (PROJECTION && visible) {
+    let descendantCount = 0;
+    const renderedContents = anchor => {
+      const pending = Array.from(anchor.childNodes, child => [child, true]);
+      while (pending.length) {
+        const [child, textVisible] = pending.pop();
+        if (++descendantCount > 20000) throw Error('document bounds');
+        if (child.nodeType === 3 && child.length && textVisible) {
+          const range = document.createRange();
+          range.selectNodeContents(child);
+          if (range.getClientRects().length) return true;
+        } else if (child.nodeType === 1) {
+          const style = getComputedStyle(child);
+          if (['script', 'style', 'noscript', 'iframe', 'svg', 'template'].includes(child.localName) ||
+              child.hasAttribute('hidden') || child.getAttribute('aria-hidden') === 'true' ||
+              style.display === 'none' || style.contentVisibility === 'hidden') continue;
+          const childVisible = style.visibility !== 'hidden' && style.visibility !== 'collapse';
+          if (childVisible && child.getClientRects().length) return true;
+          let children = child.childNodes;
+          if (child.localName === 'details' && !child.open) {
+            const summary = Array.from(child.children).find(item => item.localName === 'summary');
+            children = summary ? [summary] : [];
+          }
+          for (const item of children) pending.push([item, childVisible]);
+        }
+      }
+      return false;
+    };
+    for (const group of [articles, mains]) {
+      let longest = 0, selected = null;
+      for (const [node, hidden] of group) {
+        const style = getComputedStyle(node);
+        if (hidden || style.visibility === 'hidden' || style.visibility === 'collapse' ||
+            !node.getClientRects().length) continue;
+        const text = node.innerText || '';
+        if (text.replace(/\s/g, '').length >= 80 && text.length > longest) {
+          longest = text.length;
+          selected = node;
+        }
+      }
+      if (selected) { region = selected; break; }
+    }
+    for (const node of region.querySelectorAll('a[href]')) {
+      if (linksFull || links.length >= 200) break;
+      const style = getComputedStyle(node);
+      if (!visibleLinks.has(node) || style.visibility === 'hidden' || style.visibility === 'collapse' ||
+          node.closest('[hidden], [aria-hidden="true"]')) continue;
+      let closed = false;
+      for (let ancestor = node.parentElement; ancestor; ancestor = ancestor.parentElement) {
+        if (ancestor.localName === 'details' && !ancestor.open) {
+          const summary = Array.from(ancestor.children).find(child => child.localName === 'summary');
+          if (!summary || !summary.contains(node)) { closed = true; break; }
+        }
+      }
+      if (closed) continue;
+      if (!node.getClientRects().length &&
+          (style.display !== 'contents' || !renderedContents(node))) continue;
+      const href = node.href;
+      if (href && href.length <= 4096 && encoder.encode(href).length <= 4096) {
+        const safeHref = href.toWellFormed();
+        const size = encoder.encode(JSON.stringify(safeHref)).length + 1;
+        if (linkBytes + size > 128 * 1024) linksFull = true;
+        else { links.push(safeHref); linkBytes += size; }
+      }
+    }
+  }
+  const url = location.href;
+  if (url.length > 4096 || encoder.encode(url).length > 4096) throw Error('document URL bounds');
+  return {url, title: PROJECTION ? bounded(document.title, 500) : '',
+          text: visible ? bounded(region.innerText, LIMIT) : '', links, published_at: date};
+})()"""
+
+
+def extract_committed(call, pump, root, root_load, config):
+    def snapshot():
+        frame = call("Page.getFrameTree", session=root)["frameTree"]["frame"]
+        return root_load.snapshot(frame)
+
+    while (selected := snapshot()) is None:
+        pump()
+    world = call("Page.createIsolatedWorld", {"frameId": root_load.frame_id,
+                 "worldName": "noko-reader"}, root)["executionContextId"]
+    if snapshot() != selected:
+        raise RuntimeError("document changed before extraction")
+    expression = EXTRACT.replace("LIMIT", str(config["max_text_chars"])).replace(
+        "PROJECTION", "true" if config.get("projection") else "false")
+    result = call("Runtime.evaluate", {"expression": expression,
+                  "contextId": world, "returnByValue": True}, root)
+    value = result.get("result", {}).get("value")
+    if "exceptionDetails" in result or not isinstance(value, dict):
+        raise RuntimeError("document extraction failed")
+    if snapshot() != selected or value.get("url") != selected[2]:
+        raise RuntimeError("document changed during extraction")
+    return value
 
 
 def main():
@@ -81,8 +280,7 @@ def main():
     sessions = {}
     buffer = bytearray()
     root = None
-    root_frame = None
-    ready_loaders = set()
+    root_load = None
     event_count = 0
     unpaused_initial_page = False
 
@@ -110,6 +308,8 @@ def main():
 
     def pump(until=None):
         nonlocal event_count, unpaused_initial_page
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Chromium deadline expired")
         while (end := buffer.find(b"\0")) < 0:
             remaining = min(deadline, until if until is not None else deadline) - time.monotonic()
             if remaining <= 0:
@@ -167,10 +367,14 @@ def main():
             if data["waitingForDebugger"]:
                 call("Runtime.runIfWaitingForDebugger", session=sid)
         elif kind == "Target.detachedFromTarget":
-            raise RuntimeError("Chromium target detached")
-        elif kind == "Page.lifecycleEvent" and session == root and root is not None:
-            if data["name"] == "DOMContentLoaded" and data["frameId"] == root_frame:
-                ready_loaders.add(data["loaderId"])
+            sid = data.get("sessionId")
+            owned = sessions.get(sid)
+            if (not owned or owned[1] != "iframe" or sid == root or
+                    (data.get("targetId") is not None and data["targetId"] != owned[0])):
+                raise RuntimeError("Chromium target detached")
+            del sessions[sid]
+        elif root_load is not None and session == root and kind and kind.startswith("Page."):
+            root_load.event(kind, data)
         elif kind == "Fetch.requestPaused":
             if session not in sessions:
                 raise RuntimeError("unowned Chromium request")
@@ -184,8 +388,12 @@ def main():
                 return True
             if not frame:
                 raise RuntimeError("request has no frame")
+            main_navigation = (root_load is not None and session == root
+                               and resource == "document" and frame == root_load.frame_id)
+            if main_navigation:
+                root_load.begin(cross_document=True)
             print(json.dumps({"url": request["url"], "method": request["method"],
-                  "resource_type": resource, "main_navigation": session == root and resource == "document" and frame == root_frame,
+                  "resource_type": resource, "main_navigation": main_navigation,
                   "target_id": target, "request_id": rid,
                   "redirected_request_id": data.get("redirectedRequestId"), "frame_id": frame}), flush=True)
             reply = json.loads(sys.stdin.buffer.readline(MAX_FRAME + 1))
@@ -208,23 +416,22 @@ def main():
         page = call("Target.createTarget", {"url": "about:blank", "browserContextId": context})["targetId"]
         while not (root := next((sid for sid, item in sessions.items() if item[0] == page and item[1] == "page"), None)):
             pump()
-        root_frame = call("Page.getFrameTree", session=root)["frameTree"]["frame"]["id"]
+        root_load = RootLoad(call("Page.getFrameTree", session=root)["frameTree"]["frame"]["id"])
         navigation = call("Page.navigate", {"url": config["url"]}, root)
         loader = navigation.get("loaderId")
-        if navigation.get("errorText") or navigation.get("frameId") != root_frame or not loader:
+        if navigation.get("errorText") or navigation.get("frameId") != root_load.frame_id or not loader:
             raise RuntimeError("navigation failed")
-        while loader not in ready_loaders:
+        while root_load.pending or root_load.loader not in root_load.ready:
             pump()
         wait_until = min(deadline, time.monotonic() + config["wait_ms"] / 1000)
         while time.monotonic() < wait_until:
             if not pump(wait_until):
                 break
-        world = call("Page.createIsolatedWorld", {"frameId": root_frame, "worldName": "noko-reader"}, root)["executionContextId"]
-        result = call("Runtime.evaluate", {"expression": "document.body ? document.body.innerText : ''",
-                      "contextId": world, "returnByValue": True}, root)
-        if "exceptionDetails" in result or not isinstance(result["result"].get("value"), str):
-            raise RuntimeError("document extraction failed")
-        text = result["result"]["value"][:config["max_text_chars"]]
+        value = extract_committed(call, pump, root, root_load, config)
+        if config.get("projection"):
+            output = {"page": value}
+        else:
+            output = {"result": value["text"]}
         dispatch("Browser.close")
     finally:
         os.close(hw)
@@ -242,7 +449,12 @@ def main():
         shutil.rmtree(profile)
     if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
         raise RuntimeError("Chromium did not exit cleanly")
-    print(json.dumps({"result": text}), flush=True)
+    frame = json.dumps(output, ensure_ascii=False, separators=(",", ":")).encode()
+    if len(frame) + 1 > MAX_RESULT_FRAME:
+        raise RuntimeError("document result exceeds the frame budget")
+    sys.stdout.buffer.write(frame + b"\n")
+    sys.stdout.buffer.flush()
 
 
-main()
+if __name__ == "__main__":
+    main()

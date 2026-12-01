@@ -11,13 +11,7 @@ pub fn upgrade_phase4a_attempts(tx: &Tx<'_>, database_path: &Path) -> Result<(),
     let generation: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(backend)?;
-    if generation != 13 {
-        return Err(WorkStoreError::IncompatibleSchemaGeneration {
-            found: generation,
-            expected: 13,
-            path: database_path.to_path_buf(),
-        });
-    }
+    super::require_work_generation(generation, database_path)?;
     let mut statement = conn
         .prepare("PRAGMA table_info(work_attempts)")
         .map_err(backend)?;

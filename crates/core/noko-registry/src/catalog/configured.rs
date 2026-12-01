@@ -1,4 +1,6 @@
 //! Configured, descriptor-pinned workflow discovery.
+mod receipt;
+mod resolved;
 pub(crate) mod witness;
 use super::{
     ResolveError, WorkflowCandidate, WorkflowQuery, WorkflowRank, WorkflowScope, resolve_workflow,
@@ -118,6 +120,8 @@ pub enum CatalogError {
     Activation(#[from] ActivationError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Bundle(#[from] crate::bundle::resolved::BundleError),
     #[error("catalog selection failed: {0:?}")]
     Resolve(ResolveError),
     #[error("invalid catalog source")]
@@ -148,6 +152,9 @@ impl Catalog {
             package_reader: None,
             package_locators: Mutex::default(),
         }
+    }
+    pub(crate) fn matches_registry(&self, registry: &MutableRegistry) -> bool {
+        self.registry.same_configuration(registry)
     }
     pub(crate) fn bind_registry(&mut self, registry: &MutableRegistry) -> bool {
         if !self.registry.same_configuration(registry) {

@@ -587,7 +587,6 @@ async fn plugin_graphql_scope_and_all_operations_are_checked_over_http() {
 async fn real_client_and_plugin_tokens_are_disjoint_over_loopback() {
     let fixture = Fixture::start().await;
     let client = fixture.issue_client(KeyPurpose::Client, None);
-    let worker = fixture.issue_client(KeyPurpose::Worker, None);
     let plugin = fixture.issue_plugin(true, Duration::from_secs(30));
     let token = plugin.token().expose_secret();
 
@@ -626,20 +625,6 @@ async fn real_client_and_plugin_tokens_are_disjoint_over_loopback() {
             .await
             .0,
         403
-    );
-    assert_eq!(
-        fixture
-            .post("/graphql", Some(&worker.token), None, GRAPHQL)
-            .await
-            .0,
-        401
-    );
-    assert_eq!(
-        fixture
-            .post(SCOPED, Some(&worker.token), None, "{}")
-            .await
-            .0,
-        401
     );
     assert_eq!(
         fixture

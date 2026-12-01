@@ -19,18 +19,6 @@ fn route(method: Method, path: &str) -> Result<Route, Rejection> {
 #[test]
 fn ordered_routes_and_limits() {
     let cases = [
-        (
-            Method::POST,
-            "/api/v1/pairing/redeem",
-            Route::PairingRedeem,
-            4096,
-        ),
-        (
-            Method::POST,
-            "/distributed/v1/worker",
-            Route::Worker,
-            2 * MIB,
-        ),
         (Method::POST, "/api/v1/auth/login", Route::Auth, 65536),
         (Method::GET, "/healthz", Route::Health, 0),
         (Method::GET, "/overview", Route::Overview, 0),
@@ -239,75 +227,19 @@ fn duplicate_security_headers_rejected() {
     }
 }
 #[test]
-fn worker_pairing_and_bearer_requirements() {
-    let mut h = headers();
-    assert_eq!(
-        admit(&config(), &Method::POST, "/distributed/v1/worker", &h, 0)
-            .err()
-            .unwrap()
-            .code,
-        "json_content_type_required"
-    );
-    h.insert("content-type", HeaderValue::from_static("application/json"));
-    assert_eq!(
-        admit(&config(), &Method::POST, "/distributed/v1/worker", &h, 0)
-            .err()
-            .unwrap()
-            .code,
-        "invalid_bearer"
-    );
-    h.insert("authorization", HeaderValue::from_static("bEaReR abc"));
-    assert_eq!(
-        admit(&config(), &Method::POST, "/distributed/v1/worker", &h, 0)
-            .unwrap()
-            .bearer,
-        Some("abc")
-    );
-    for (path, max) in [("/graphql", 256), ("/distributed/v1/worker", 263)] {
-        h.insert(
-            "authorization",
-            HeaderValue::from_str(&format!("Bearer {}", "x".repeat(max - 7))).unwrap(),
-        );
-        assert!(admit(&config(), &Method::POST, path, &h, 0).is_ok());
-        h.insert(
-            "authorization",
-            HeaderValue::from_str(&format!("Bearer {}", "x".repeat(max - 6))).unwrap(),
-        );
-        assert_eq!(
-            admit(&config(), &Method::POST, path, &h, 0)
-                .err()
-                .unwrap()
-                .code,
-            "invalid_bearer"
-        );
+fn retired_routes_fail_before_authentication_or_fallback() {
+    for path in ["/distributed/v1/worker", "/api/v1/pairing/redeem"] {
+        for method in [Method::GET, Method::POST] {
+            assert_eq!(
+                route(method, path).unwrap_err().status,
+                StatusCode::NOT_FOUND
+            );
+        }
     }
-    h.insert("origin", HeaderValue::from_static("http://localhost:8787"));
-    assert_eq!(
-        admit(&config(), &Method::POST, "/distributed/v1/worker", &h, 0)
-            .err()
-            .unwrap()
-            .code,
-        "invalid_origin"
-    );
-    h.remove("origin");
-    h.remove("authorization");
-    h.remove("content-type");
-    assert_eq!(
-        admit(&config(), &Method::POST, "/api/v1/pairing/redeem", &h, 0)
-            .err()
-            .unwrap()
-            .status,
-        StatusCode::UNSUPPORTED_MEDIA_TYPE
-    );
 }
 #[test]
 fn response_headers_cover_success_and_errors() {
-    for (route, reject) in [
-        (Some(Route::Auth), false),
-        (Some(Route::Worker), false),
-        (Some(Route::PairingRedeem), false),
-        (Some(Route::Static), true),
-    ] {
+    for (route, reject) in [(Some(Route::Auth), false), (Some(Route::Static), true)] {
         let h = security_headers(route, reject);
         assert_eq!(h[header::CACHE_CONTROL], "no-store");
         assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");

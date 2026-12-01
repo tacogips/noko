@@ -336,7 +336,14 @@ impl<'a> PluginLauncher<'a> {
         }
         let started = Instant::now();
         let resolver = PluginResolver::new(self.stores, self.admission);
-        let Ok(ResolvedWorkflowAction::External(action)) = resolver.resolve(workflow) else {
+        let resolve_action = |id: &str| {
+            if authorized.is_some() {
+                resolver.resolve_manifest_action(id)
+            } else {
+                resolver.resolve(id)
+            }
+        };
+        let Ok(ResolvedWorkflowAction::External(action)) = resolve_action(workflow) else {
             return Err(PluginLaunchError::EntryUnavailable);
         };
         if expected.is_some_and(|(plugin, name)| {
@@ -366,7 +373,7 @@ impl<'a> PluginLauncher<'a> {
                 .require_current()
                 .map_err(|_| PluginLaunchError::EntryUnavailable)?;
             let Ok(ResolvedWorkflowAction::External(current)) =
-                resolver.resolve(action.workflow_id())
+                resolve_action(action.workflow_id())
             else {
                 return Err(PluginLaunchError::EntryUnavailable);
             };

@@ -72,9 +72,14 @@ async fn contested(reconcile_first: bool) {
     let root = fixture::test_root();
     let store = Arc::new(fixture::fixture(&root));
     let (schema, host) = fixture::mount_runtime_authority(&root, store.clone());
-    let takeover = schema.execute(Request::new("mutation { takeoverTask(input: {taskId: \"task\", handoverId: \"handover\", hostId: \"host\", traits: [\"screen\"]}) { attemptId sessionId fence errors { code } } }").data(fixture::actor())).await.data.into_json().unwrap();
+    let takeover = schema.execute(Request::new("mutation { takeoverTask(input: {taskId: \"task\", handoverId: \"handover\", hostId: \"host\", traits: [\"screen\"]}) { attemptId sessionId fence heartbeatToken errors { code } } }").data(fixture::actor())).await.data.into_json().unwrap();
     let take = &takeover["takeoverTask"];
     assert_eq!(take["errors"], json!([]));
+    let token = base64::Engine::decode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        take["heartbeatToken"].as_str().unwrap(),
+    )
+    .unwrap();
     let binding = HandoverRuntimeBinding {
         task_id: "task".into(),
         attempt_id: take["attemptId"].as_str().unwrap().into(),
@@ -124,13 +129,14 @@ async fn contested(reconcile_first: bool) {
             supports_live_cross_workflow: false,
         };
         RuntimeEvidencePublisher::new(capability, task_binding, task_store)
-            .run(
+            .run_suspendable(
                 &WorkflowRunner::default(),
                 request,
                 &context,
                 Arc::new(FakeClock::new(fixture::now())),
                 &driver,
                 task_cancel,
+                zeroize::Zeroizing::new(token),
             )
             .await
     });

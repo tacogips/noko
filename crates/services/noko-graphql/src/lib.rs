@@ -2,9 +2,7 @@
 
 use noko_workspace_hack as _;
 
-pub mod ask;
 mod authorization;
-pub mod bots;
 pub mod configuration;
 pub mod console;
 pub mod definition;

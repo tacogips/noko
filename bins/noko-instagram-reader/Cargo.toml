@@ -22,13 +22,10 @@ noko-redact = { path = "../../crates/foundation/noko-redact" }
 noko-retry = { path = "../../crates/foundation/noko-retry" }
 noko-sqlitex = { path = "../../crates/foundation/noko-sqlitex" }
 noko-tool-kit = { path = "../../crates/sdk/noko-tool-kit" }
-noko-oauth = { path = "../../crates/sdk/noko-oauth" }
-anyhow = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-util = { workspace = true }
 noko-plugin-instagram-core = { path = "../../crates/plugins/instagram/core" }
-noko-plugin-instagram-webhook = { path = "../../crates/plugins/instagram/webhook" }
 noko-plugin-instagram-read = { path = "../../crates/plugins/instagram/read" }
 noko-plugin-instagram-cli = { path = "../../crates/plugins/instagram/cli" }
 noko-plugin-instagram-cli-reader = { path = "../../crates/plugins/instagram/cli-reader" }
@@ -38,3 +35,7 @@ noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-wo
 tempfile = { workspace = true }
 wiremock = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+noko-adapter = { path = "../../crates/services/noko-adapter" }
+noko-session = { path = "../../crates/core/noko-session" }
+noko-workflow = { path = "../../crates/core/noko-workflow" }

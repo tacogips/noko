@@ -64,6 +64,16 @@ fn validate_event_root(root: &PinnedRoot, configured: &Path) -> Result<(), Routi
 /// Workflow deactivation supplied by the registry consumer.
 pub trait Activator {
     fn deactivate(&self, workflow: &str) -> Result<(), String>;
+
+    /// Validate a routine's eventual deactivation target before creating it.
+    fn validate_deactivation_target(&self, _workflow: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Authorize deactivation before completing a routine.
+    fn authorize_deactivation(&self, workflow: &str) -> Result<(), String> {
+        self.validate_deactivation_target(workflow)
+    }
 }
 
 /// Routine operation failure, including preserved recovery evidence when applicable.
@@ -140,6 +150,13 @@ impl<'a> RoutineService<'a> {
     ) -> Result<RoutineMutationResult, RoutineServiceError> {
         self.validate(&record)?;
         let lock = self.lock()?;
+        if record.deactivate_workflow_on_completion
+            && let Some(activator) = self.activator
+        {
+            activator
+                .validate_deactivation_target(&record.workflow)
+                .map_err(RoutineServiceError)?;
+        }
         if self
             .store
             .load(&record.id)
@@ -212,6 +229,13 @@ impl<'a> RoutineService<'a> {
     ) -> Result<RoutineMutationResult, RoutineServiceError> {
         let lock = self.lock()?;
         let mut record = self.get(id)?;
+        if record.deactivate_workflow_on_completion
+            && let Some(activator) = self.activator
+        {
+            activator
+                .authorize_deactivation(&record.workflow)
+                .map_err(RoutineServiceError)?;
+        }
         let expected = record.clone();
         record.status = RoutineStatus::Completed;
         record.updated_at = self.clock.now();

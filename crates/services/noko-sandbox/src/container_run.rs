@@ -1,7 +1,7 @@
 //! Local-only execution for a host-resolved workflow container.
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
-mod command;
+pub(crate) mod command;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(all(test, unix))]
@@ -53,7 +53,7 @@ impl ContainerLimits {
         Ok(limits)
     }
 
-    fn validate(self) -> Result<(), SandboxError> {
+    pub(crate) fn validate(self) -> Result<(), SandboxError> {
         if !(64..=32768).contains(&self.memory_mib)
             || !(1..=32).contains(&self.cpus)
             || !(16..=4096).contains(&self.pids)
@@ -156,7 +156,7 @@ fn select<'a>(
 fn require_local(runtime: ContainerRuntime, is_linux: bool) -> Result<(), SandboxError> {
     match runtime {
         ContainerRuntime::AppleContainer => Err(blocked(
-            "Apple Container lacks an enforced local-only image run policy",
+            "Apple Container requires verified workload isolation and shutdown",
         )),
         ContainerRuntime::Docker | ContainerRuntime::Podman if !is_linux => Err(blocked(
             "verified OCI bind mounts require a native Linux runtime",
@@ -178,6 +178,12 @@ pub async fn run_workflow_container(
     cancel: CancellationToken,
 ) -> Result<RunResult, OciRunError> {
     let resolved = select(decision, policy, limits)?;
+    #[cfg(unix)]
+    if resolved.runtime() == ContainerRuntime::AppleContainer {
+        resolved
+            .apple_artifacts()
+            .map_err(|_| blocked("Apple Container artifact binding unavailable or changed"))?;
+    }
     require_local(resolved.runtime(), cfg!(target_os = "linux"))?;
     #[cfg(target_os = "linux")]
     {

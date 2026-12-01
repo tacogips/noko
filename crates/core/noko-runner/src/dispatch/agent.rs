@@ -7,7 +7,7 @@ use noko_session::{AdapterError, NodeOutcome, NodePayload, ToolPolicyPreset};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    attempt::{AttemptResult, TeardownOptions, supervise_attempt},
+    attempt::{AttemptResult, TeardownOptions, supervise_attempt, verify_failed_completion},
     dispatch::{AttemptExecutionContext, MonitoredNodeAdapter},
 };
 
@@ -41,16 +41,17 @@ pub async fn execute_agent(
     let payload = execution_payload(&attempt.payload, attempt.force_read_only);
     let policy = attempt.adapter.teardown_policy();
     let adapter = attempt.adapter;
-    let context = attempt.context;
+    let mut context = attempt.context;
+    context.teardown_timeout = attempt.teardown_timeout;
     let execution_context = context.clone();
-    supervise_attempt(
-        attempt.clock,
+    let mut result = supervise_attempt(
+        attempt.clock.clone(),
         attempt.parent_cancel,
-        context,
+        context.clone(),
         attempt.deadline,
         attempt.watchdog_claim,
         TeardownOptions {
-            policy,
+            policy: policy.clone(),
             timeout: attempt.teardown_timeout,
         },
         async move {
@@ -59,7 +60,16 @@ pub async fn execute_agent(
                 .await
         },
     )
-    .await
+    .await;
+    verify_failed_completion(
+        &mut result,
+        &policy,
+        attempt.clock.as_ref(),
+        &context,
+        attempt.teardown_timeout,
+    )
+    .await;
+    result
 }
 
 #[cfg(test)]

@@ -338,16 +338,20 @@ mod linux {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn replaced_parent_is_classified_before_creation() {
         let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let path = root.path().join("parent");
         fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         let parent = BrowserStageParent::open(&path).unwrap();
         let original = root.path().join("original");
         fs::rename(&path, &original).unwrap();
         fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(matches!(
             parent.create_classified(),
             Err(BrowserStageCreateError::NoStage(_))
@@ -358,9 +362,8 @@ mod tests {
 
     #[test]
     fn staging_refuses_parents_other_users_can_write() {
-        use std::os::unix::fs::PermissionsExt;
-
         let parent = tempfile::tempdir().unwrap();
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
         for mode in [0o770, 0o702] {
             fs::set_permissions(parent.path(), fs::Permissions::from_mode(mode)).unwrap();
             match BrowserStage::create(parent.path()) {
@@ -381,11 +384,14 @@ mod tests {
     #[test]
     fn retiring_a_replaced_stage_leaves_both_directories_untouched() {
         let parent = tempfile::tempdir().unwrap();
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let stage = BrowserStage::create(parent.path()).unwrap();
         let original = stage.directory().with_file_name("original");
         fs::rename(stage.directory(), &original).unwrap();
         fs::create_dir(stage.directory()).unwrap();
+        fs::set_permissions(stage.directory(), fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(stage.script(), b"replacement").unwrap();
+        fs::set_permissions(stage.script(), fs::Permissions::from_mode(0o600)).unwrap();
 
         assert!(stage.retire().is_err());
         assert_eq!(fs::read(stage.script()).unwrap(), b"replacement");
@@ -399,13 +405,19 @@ mod tests {
     #[test]
     fn retire_clears_nested_state_without_following_symlinks() {
         let parent = tempfile::tempdir().unwrap();
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let outside = parent.path().join("outside");
         fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(outside.join("value"), b"outside").unwrap();
+        fs::set_permissions(outside.join("value"), fs::Permissions::from_mode(0o600)).unwrap();
         let stage = BrowserStage::create(parent.path()).unwrap();
         let child = stage.directory().join("home").join("cache");
         fs::create_dir_all(&child).unwrap();
+        fs::set_permissions(child.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(child.join("value"), b"inside").unwrap();
+        fs::set_permissions(child.join("value"), fs::Permissions::from_mode(0o600)).unwrap();
         std::os::unix::fs::symlink(&outside, child.join("link")).unwrap();
 
         stage.retire().unwrap();
@@ -419,6 +431,7 @@ mod tests {
         use std::os::unix::fs::DirBuilderExt;
 
         let parent = tempfile::tempdir().unwrap();
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let stage = BrowserStage::create(parent.path()).unwrap();
         for name in ["home", "tmp"] {
             fs::DirBuilder::new()
@@ -434,14 +447,15 @@ mod tests {
         fs::DirBuilder::new().mode(0o700).create(&tmp).unwrap();
         let unknown = tmp.join("nested");
         fs::create_dir(&unknown).unwrap();
+        fs::set_permissions(&unknown, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(unknown.join("value"), b"preserved").unwrap();
+        fs::set_permissions(unknown.join("value"), fs::Permissions::from_mode(0o600)).unwrap();
         assert!(preserved.retire().is_err());
         assert_eq!(fs::read(unknown.join("value")).unwrap(), b"preserved");
 
         let permissive = BrowserStage::create(parent.path()).unwrap();
         let runtime = permissive.directory().join("home");
         fs::create_dir(&runtime).unwrap();
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(permissive.retire().is_err());
         assert!(runtime.is_dir());

@@ -37,8 +37,8 @@ proptest! {
 
 #[test]
 fn vendor_capabilities_and_catalog_are_closed() {
-    assert_eq!(Vendor::ALL.len(), 9);
-    assert_eq!(Vendor::ALL.iter().filter(|v| v.is_cli()).count(), 4);
+    assert_eq!(Vendor::ALL.len(), 10);
+    assert_eq!(Vendor::ALL.iter().filter(|v| v.is_cli()).count(), 5);
     assert_eq!(
         Vendor::ALL.iter().filter(|v| v.supports_models()).count(),
         5

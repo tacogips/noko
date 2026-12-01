@@ -4,18 +4,30 @@ use crate::mount_stage::{
 };
 use noko_fsafe::Identity;
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, ResolveFlags, StatxFlags, fchmod,
-    flock, fstat, fsync, openat2, statx,
+    AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags,
+    StatxFlags, fchmod, flock, fstat, fsync, openat2, renameat_with, statx,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::{
     fs::File,
     io::{self, Read, Write},
-    os::fd::{AsFd, OwnedFd},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::{Component, Path, PathBuf},
     sync::{Arc, Weak},
 };
+
+mod create_spec;
+mod engine;
+mod lost_create;
+mod podman_init;
+pub(super) use create_spec::{CreateMount, CreateSpec, verify_effective};
+pub use create_spec::{EngineProfile, Workload};
+pub use lost_create::LostCreateOutcome;
+mod retirement;
+mod stage_records;
+pub use engine::EngineIntent;
+pub use retirement::RetirementFailure;
 
 fn denied() -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, "invalid broker custody")
@@ -59,6 +71,35 @@ fn read_record(file: File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn pending_record(name: &[u8]) -> Option<(&str, &str)> {
+    let text = std::str::from_utf8(name).ok()?.strip_prefix("pending-")?;
+    if let Some((attempt, _)) = stage_records::parse_name(text) {
+        return Some(("stage", attempt));
+    }
+    let (kind, attempt) = text.split_once('-')?;
+    if matches!(
+        kind,
+        "lease"
+            | "intent"
+            | "container"
+            | "init"
+            | "cold"
+            | "witness"
+            | "start"
+            | "cancel"
+            | "create"
+            | "request"
+            | "remove"
+            | "absent"
+            | "released"
+    ) && valid_name(attempt)
+    {
+        Some((kind, attempt))
+    } else {
+        None
+    }
+}
+
 /// An exclusively held durable journal. Every record remains charged across
 /// restarts; automatic recovery or deletion is deliberately unavailable.
 pub struct Custody {
@@ -94,20 +135,76 @@ struct Reservation {
 
 /// A successfully staged reservation. Dropping it never releases its journal charge.
 pub struct Grant {
+    #[cfg(test)]
+    synthetic_paths: Option<Vec<std::path::PathBuf>>,
     stages: Vec<MountStage>,
+    bindings: Vec<(u8, Rights, Stamp)>,
     authority: StageAuthority,
     peer_uid: u32,
+    peer_gid: u32,
     peer_pid: i32,
 }
+
+/// An expected registered slot and the exact admitted directory descriptor.
+pub struct StageBinding<'a> {
+    pub slot: u8,
+    pub rights: Rights,
+    pub source: BorrowedFd<'a>,
+}
+
+fn verify_bindings(
+    stored: &[(u8, Rights, Stamp)],
+    expected: &[StageBinding<'_>],
+) -> io::Result<()> {
+    if stored.len() != expected.len() {
+        return Err(denied());
+    }
+    for ((slot, rights, source), expected) in stored.iter().zip(expected) {
+        if *slot != expected.slot
+            || *rights != expected.rights
+            || *source != stamp(expected.source)?
+        {
+            return Err(denied());
+        }
+    }
+    Ok(())
+}
 impl Grant {
+    pub(super) fn verify_host_stage(
+        &self,
+        root: &MountStageRoot,
+        peer: (u32, u32, i32),
+        bindings: &[StageBinding<'_>],
+    ) -> io::Result<()> {
+        let journal = self.authority.live_journal()?;
+        self.authority.verify(&journal)?;
+        if self.peer() != peer || journal.paired_root(root)? != self.authority.root_stamp {
+            return Err(denied());
+        }
+        self.stage_paths_for(bindings)?;
+        self.authority.verify(&journal)
+    }
+    /// Verify the ordered slot, rights and source identities before acquiring paths.
+    pub(in crate::mount_broker) fn stage_paths_for(
+        &self,
+        expected: &[StageBinding<'_>],
+    ) -> io::Result<Vec<&Path>> {
+        verify_bindings(&self.bindings, expected)?;
+        self.stage_paths()
+    }
     /// Recheck journal custody and every attachment at path acquisition time.
-    pub fn stage_paths(&self) -> io::Result<Vec<&Path>> {
+    fn stage_paths(&self) -> io::Result<Vec<&Path>> {
         let journal = self.authority.live_journal()?;
         self.verify_paths(&journal)
     }
 
     fn verify_paths(&self, journal: &Journal) -> io::Result<Vec<&Path>> {
         self.authority.verify(journal)?;
+        #[cfg(test)]
+        if let Some(paths) = &self.synthetic_paths {
+            self.authority.verify(journal)?;
+            return Ok(paths.iter().map(|path| path.as_path()).collect());
+        }
         let paths = self
             .stages
             .iter()
@@ -127,8 +224,8 @@ impl Grant {
     pub fn attempt(&self) -> &str {
         &self.authority.reservation.attempt
     }
-    pub fn peer(&self) -> (u32, i32) {
-        (self.peer_uid, self.peer_pid)
+    pub fn peer(&self) -> (u32, u32, i32) {
+        (self.peer_uid, self.peer_gid, self.peer_pid)
     }
 }
 
@@ -138,6 +235,17 @@ pub struct StageFailure {
     /// Cleanup handles for the completed stages. The failing stage may be in `error`.
     pub stages: Vec<MountRollback>,
     pub error: MountStageError,
+}
+
+/// A failed owned staging operation keeps the admitted descriptors or lease.
+pub enum OwnedStageFailure {
+    /// No staging was attempted; the original lease is available for retry.
+    Descriptor { error: io::Error, lease: Box<Lease> },
+    /// Staging failed; cleanup witnesses and exact descriptor copies remain owned.
+    Stage {
+        failure: StageFailure,
+        bindings: Vec<super::OwnedStageBinding>,
+    },
 }
 
 impl StageFailure {
@@ -167,6 +275,41 @@ impl Lease {
     pub fn stage_names(&self) -> impl Iterator<Item = &str> {
         self.ids.iter().map(MountStageId::name)
     }
+    /// Stage the admitted transfer while retaining its exact descriptor bindings.
+    /// A failed duplication leaves the lease untouched and performs no mount work.
+    pub fn stage_owned(self) -> Result<super::HostStageProvision, OwnedStageFailure> {
+        let bindings = self
+            .request
+            .entries
+            .iter()
+            .map(|(slot, rights, fd, _)| {
+                Ok(super::OwnedStageBinding {
+                    slot: *slot,
+                    rights: *rights,
+                    source: fd.try_clone()?,
+                })
+            })
+            .collect::<io::Result<Vec<_>>>();
+        let bindings = match bindings {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                return Err(OwnedStageFailure::Descriptor {
+                    error,
+                    lease: Box::new(self),
+                });
+            }
+        };
+        let root = self.authority.root.clone();
+        let peer = (
+            self.request.peer_uid,
+            self.request.peer_gid,
+            self.request.peer_pid,
+        );
+        match self.stage() {
+            Ok(grant) => Ok(super::HostStageProvision::new(grant, root, bindings, peer)),
+            Err(failure) => Err(OwnedStageFailure::Stage { failure, bindings }),
+        }
+    }
     /// Consume the reservation exactly once; each descriptor is paired with its
     /// original rights and durably reserved stage identity.
     pub fn stage(self) -> Result<Grant, StageFailure> {
@@ -178,6 +321,12 @@ impl Lease {
                 Ok(journal)
             })
             .map_err(|error| StageFailure::from_progress(Vec::new(), error.into()))?;
+        let bindings = self
+            .request
+            .entries
+            .iter()
+            .map(|(slot, rights, _, stamp)| (*slot, *rights, *stamp))
+            .collect();
         let stages = stage_entries(
             self.request.entries,
             self.ids,
@@ -195,20 +344,38 @@ impl Lease {
                     dev: stat.st_dev,
                     ino: stat.st_ino,
                 };
-                self.authority.root.stage_with_id(
+                let stage_name = id.name().to_owned();
+                self.authority.root.stage_with_evidence(
                     &fd,
                     identity,
                     rights == Rights::ReadOnly,
                     id,
                     &verify,
+                    &|evidence| {
+                        if let Some(evidence) = evidence {
+                            verify()?;
+                            stage_records::publish(
+                                &journal,
+                                &self.authority.reservation.attempt,
+                                &stage_name,
+                                evidence,
+                            )?;
+                            verify()?;
+                        }
+                        Ok(())
+                    },
                 )
             },
         )
         .map_err(|(stages, error)| StageFailure::from_progress(stages, error))?;
         let grant = Grant {
+            #[cfg(test)]
+            synthetic_paths: None,
             stages,
+            bindings,
             authority: self.authority,
             peer_uid: self.request.peer_uid,
+            peer_gid: self.request.peer_gid,
             peer_pid: self.request.peer_pid,
         };
         if let Err(error) = grant.verify_paths(&journal) {
@@ -239,6 +406,7 @@ struct Record {
     version: u8,
     attempt: String,
     peer_uid: u32,
+    peer_gid: u32,
     peer_pid: i32,
     root: (u64, u64, u64),
     slots: Vec<RecordSlot>,
@@ -352,7 +520,49 @@ impl Journal {
         Ok(File::from(record))
     }
 
+    // An interrupted publication is isolated to its attempt and remains charged.
+    fn verify_no_pending(&self, attempt: &str) -> io::Result<()> {
+        for entry in Dir::read_from(&self.fd)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let stage_prefix = format!("pending-stage-{attempt}--");
+            if name.to_bytes().starts_with(stage_prefix.as_bytes())
+                || pending_record(name.to_bytes())
+                    .is_some_and(|(_, pending_attempt)| pending_attempt == attempt)
+            {
+                return Err(denied());
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_record(&self, name: &str, bytes: &[u8]) -> io::Result<File> {
+        let pending = format!("pending-{name}");
+        let mut file = File::from(openat2(
+            &self.fd,
+            pending.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+            ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )?);
+        // Persist the charge before writing, then publish only complete records.
+        fsync(&self.fd)?;
+        fchmod(&file, Mode::from_raw_mode(0o600))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        renameat_with(
+            &self.fd,
+            pending.as_str(),
+            &self.fd,
+            name,
+            RenameFlags::NOREPLACE,
+        )?;
+        fsync(&self.fd)?;
+        Ok(file)
+    }
+
     fn verify_reservation(&self, reservation: &Reservation) -> io::Result<()> {
+        self.verify_no_pending(&reservation.attempt)?;
         let name = format!("lease-{}", reservation.attempt);
         let file = self.open_record(name.as_str())?;
         if self.record_identity(&file)? != self.record_identity(&reservation.file)?
@@ -364,12 +574,131 @@ impl Journal {
     }
 
     fn validate_records(&self) -> io::Result<HashSet<String>> {
+        self.validate_records_inner(true)
+    }
+
+    fn validate_records_inner(&self, enforce_capacity: bool) -> io::Result<HashSet<String>> {
         let mut names = HashSet::new();
+        let mut attempts = HashSet::new();
+        let mut intents = HashMap::new();
+        let mut containers = HashMap::new();
+        let mut creates = HashMap::new();
+        let mut requests = HashMap::new();
+        let mut podman_requests = HashSet::new();
+        let mut starts = HashMap::new();
+        let mut inits = HashMap::new();
+        let mut witnesses = HashMap::new();
+        let mut cold_records = HashMap::new();
+        let mut removes = HashMap::new();
+        let mut absences = HashMap::new();
+        let mut cancellations = HashMap::new();
+        let mut releases = HashMap::new();
         let mut count = 0usize;
+        let mut pending_leases = HashSet::new();
+        let mut reserved_stages = HashMap::new();
+        let mut stage_records = HashMap::new();
+        let mut detached_mounts = HashSet::new();
         for entry in Dir::read_from(&self.fd)? {
             let entry = entry?;
             let name = entry.file_name();
             if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            if let Some((kind, attempt)) = pending_record(name.to_bytes()) {
+                // Validate ownership and type even though contents may be torn.
+                self.open_record(name)?;
+                if kind == "lease" {
+                    pending_leases.insert(attempt.to_owned());
+                }
+                continue;
+            }
+            if name.to_bytes().starts_with(b"stage-") {
+                let text = name.to_str().map_err(|_| denied())?;
+                let record = stage_records::read(self, text)?;
+                let binding = record.binding();
+                if !detached_mounts.insert(binding.detached_mount)
+                    || stage_records
+                        .insert(binding.key, (binding.source, binding.placeholder_dev))
+                        .is_some()
+                {
+                    return Err(denied());
+                }
+                continue;
+            }
+            if name.to_bytes().starts_with(b"request-") {
+                let text = name.to_str().map_err(|_| denied())?;
+                let request = engine::read_create_request(self, text)?;
+                if request.profile == Some(EngineProfile::PodmanCompat) {
+                    podman_requests.insert(request.attempt.clone());
+                }
+                if requests.insert(request.attempt, request.engine).is_some() {
+                    return Err(denied());
+                }
+                continue;
+            }
+            if name.to_bytes().starts_with(b"cold-") {
+                let text = name.to_str().map_err(|_| denied())?;
+                let record = podman_init::read_cold_cleanup(self, text)?;
+                if cold_records
+                    .insert(record.attempt, (record.engine, Some(record.container)))
+                    .is_some()
+                {
+                    return Err(denied());
+                }
+                continue;
+            }
+            if name.to_bytes().starts_with(b"witness-") {
+                let text = name.to_str().map_err(|_| denied())?;
+                let witness = podman_init::read_witness(self, text)?;
+                if witnesses
+                    .insert(witness.attempt, (witness.engine, Some(witness.container)))
+                    .is_some()
+                {
+                    return Err(denied());
+                }
+                continue;
+            }
+            if [
+                b"intent-".as_slice(),
+                b"container-",
+                b"start-",
+                b"init-",
+                b"cancel-",
+                b"create-",
+                b"remove-",
+                b"absent-",
+                b"released-",
+            ]
+            .iter()
+            .any(|prefix| name.to_bytes().starts_with(prefix))
+            {
+                let text = name.to_str().map_err(|_| denied())?;
+                let marker = engine::read_marker(self, text)?;
+                let records = if text.starts_with("intent-") {
+                    &mut intents
+                } else if text.starts_with("container-") {
+                    &mut containers
+                } else if text.starts_with("create-") {
+                    &mut creates
+                } else if text.starts_with("remove-") {
+                    &mut removes
+                } else if text.starts_with("absent-") {
+                    &mut absences
+                } else if text.starts_with("released-") {
+                    &mut releases
+                } else if text.starts_with("init-") {
+                    &mut inits
+                } else if text.starts_with("start-") {
+                    &mut starts
+                } else {
+                    &mut cancellations
+                };
+                if records
+                    .insert(marker.attempt, (marker.engine, marker.container))
+                    .is_some()
+                {
+                    return Err(denied());
+                }
                 continue;
             }
             let id = name
@@ -396,8 +725,13 @@ impl Journal {
             {
                 return Err(denied());
             }
+            attempts.insert(stored.attempt.clone());
             let mut slot_ids = HashSet::new();
             for slot in stored.slots {
+                reserved_stages.insert(
+                    (stored.attempt.clone(), slot.stage.clone()),
+                    ((slot.dev, slot.ino), stored.root.0),
+                );
                 if !valid_name(&slot.stage)
                     || !names.insert(slot.stage)
                     || !slot_ids.insert(slot.slot)
@@ -406,9 +740,56 @@ impl Journal {
                 }
             }
             count = count.checked_add(1).ok_or_else(denied)?;
-            if count >= self.capacity {
-                return Err(io::Error::other("broker lease capacity exhausted"));
-            }
+        }
+        if stage_records
+            .iter()
+            .any(|(key, source)| reserved_stages.get(key) != Some(source))
+            || requests.iter().any(|(attempt, engine)| {
+                creates.get(attempt).map(|(value, _)| value) != Some(engine)
+            })
+            || intents.keys().any(|attempt| !attempts.contains(attempt))
+            || containers.iter().any(|(attempt, (engine, _))| {
+                creates.get(attempt).map(|(value, _)| value) != Some(engine)
+            })
+            || creates.iter().any(|(attempt, (engine, _))| {
+                intents.get(attempt).map(|(value, _)| value) != Some(engine)
+            })
+            || cold_records.iter().any(|(attempt, marker)| {
+                !podman_requests.contains(attempt) || containers.get(attempt) != Some(marker)
+            })
+            || inits
+                .iter()
+                .any(|(attempt, marker)| containers.get(attempt) != Some(marker))
+            || witnesses
+                .iter()
+                .any(|(attempt, marker)| inits.get(attempt) != Some(marker))
+            || starts.iter().any(|(attempt, marker)| {
+                podman_requests.contains(attempt) && witnesses.get(attempt) != Some(marker)
+            })
+            || starts
+                .iter()
+                .any(|(attempt, marker)| containers.get(attempt) != Some(marker))
+            || removes
+                .iter()
+                .any(|(attempt, marker)| containers.get(attempt) != Some(marker))
+            || absences
+                .iter()
+                .any(|(attempt, marker)| removes.get(attempt) != Some(marker))
+            || releases
+                .iter()
+                .any(|(attempt, marker)| absences.get(attempt) != Some(marker))
+            || cancellations.iter().any(|(attempt, (engine, _))| {
+                intents.get(attempt).map(|(value, _)| value) != Some(engine)
+            })
+        {
+            return Err(denied());
+        }
+        count = count
+            .checked_add(pending_leases.difference(&attempts).count())
+            .ok_or_else(denied)?;
+        names.extend(pending_leases);
+        if enforce_capacity && count.saturating_sub(releases.len()) >= self.capacity {
+            return Err(io::Error::other("broker lease capacity exhausted"));
         }
         Ok(names)
     }
@@ -450,25 +831,14 @@ impl Custody {
             version: 1,
             attempt: attempt.clone(),
             peer_uid: request.peer_uid,
+            peer_gid: request.peer_gid,
             peer_pid: request.peer_pid,
             root: authority,
             slots,
         };
         let mut bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
         bytes.push(b'\n');
-        let mut file = File::from(openat2(
-            &journal.fd,
-            name.as_str(),
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-            ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-        )?);
-        // Sync the directory before writing: even a partial record remains a charge.
-        fsync(&journal.fd)?;
-        fchmod(&file, Mode::from_raw_mode(0o600))?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fsync(&journal.fd)?;
+        let file = journal.publish_record(&name, &bytes)?;
         Ok(Lease {
             request,
             ids,
@@ -487,281 +857,6 @@ impl Custody {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use rustix::fs::mkfifoat;
-    use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc, time::Duration};
-
-    fn fixture(path: &Path, capacity: usize) -> Custody {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-        let fd = directory(path).unwrap();
-        flock(&fd, FlockOperation::NonBlockingLockExclusive).unwrap();
-        Custody {
-            journal: Arc::new(Journal {
-                root: path.to_owned(),
-                fd,
-                capacity,
-                owner_uid: rustix::process::getuid().as_raw(),
-            }),
-        }
-    }
-    fn record() -> Record {
-        Record {
-            version: 1,
-            attempt: MountStageId::new().unwrap().name().to_owned(),
-            peer_uid: 123,
-            peer_pid: 42,
-            root: (1, 2, 3),
-            slots: vec![RecordSlot {
-                slot: 7,
-                writable: false,
-                dev: 4,
-                ino: 5,
-                mount: 6,
-                stage: MountStageId::new().unwrap().name().to_owned(),
-            }],
-        }
-    }
-    fn save(root: &Path, record: &Record) {
-        let path = root.join(format!("lease-{}", record.attempt));
-        fs::write(&path, serde_json::to_vec(record).unwrap()).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-    }
-
-    fn test_lease(custody: &Custody, stage_root: &Path) -> Lease {
-        let root = MountStageRoot::test_pin(stage_root);
-        let source = openat2(
-            CWD,
-            stage_root,
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::NO_SYMLINKS,
-        )
-        .unwrap();
-        let admitted = stamp(&source).unwrap();
-        let record = record();
-        save(&custody.journal.root, &record);
-        let name = format!("lease-{}", record.attempt);
-        let file = custody.journal.open_record(name.as_str()).unwrap();
-        Lease {
-            request: ReceivedRequest {
-                peer_uid: record.peer_uid,
-                peer_pid: record.peer_pid,
-                entries: vec![(7, Rights::ReadOnly, source, admitted)],
-            },
-            ids: vec![MountStageId::new().unwrap()],
-            authority: StageAuthority {
-                journal: Arc::downgrade(&custody.journal),
-                root,
-                root_stamp: record.root,
-                reservation: Reservation {
-                    attempt: record.attempt,
-                    file,
-                    bytes: fs::read(custody.journal.root.join(name)).unwrap(),
-                },
-            },
-        }
-    }
-
-    #[test]
-    fn validly_named_fifo_is_rejected_without_waiting_for_a_writer() {
-        let root = tempfile::tempdir().unwrap();
-        let custody = fixture(root.path(), 2);
-        let name = format!("lease-{}", record().attempt);
-        mkfifoat(&custody.journal.fd, name.as_str(), Mode::RUSR | Mode::WUSR).unwrap();
-        let (send, receive) = mpsc::channel();
-        let verifier = std::thread::spawn(move || {
-            send.send(custody.journal.validate_records()).unwrap();
-        });
-        let result = receive.recv_timeout(Duration::from_secs(2));
-        assert_eq!(
-            result.unwrap().unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        verifier.join().unwrap();
-    }
-
-    #[test]
-    fn live_lock_is_required_before_staging_and_is_not_transferred_to_a_reopened_journal() {
-        let journal = tempfile::tempdir().unwrap();
-        let stage = tempfile::tempdir().unwrap();
-        let custody = fixture(journal.path(), 2);
-        let lease = test_lease(&custody, stage.path());
-        let in_flight = lease.authority.live_journal().unwrap();
-        drop(custody);
-        let separate = directory(journal.path()).unwrap();
-        assert!(flock(&separate, FlockOperation::NonBlockingLockExclusive).is_err());
-        drop(in_flight);
-        let reopened = fixture(journal.path(), 2);
-        let failure = lease.stage().err().expect("orphaned lease staged");
-        assert!(failure.stages.is_empty());
-        assert!(stage.path().read_dir().unwrap().next().is_none());
-        assert_eq!(reopened.journal.validate_records().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn reservation_bytes_and_exact_inode_must_still_be_bound() {
-        let journal = tempfile::tempdir().unwrap();
-        let stage = tempfile::tempdir().unwrap();
-        let custody = fixture(journal.path(), 2);
-        let lease = test_lease(&custody, stage.path());
-        let reservation = &lease.authority.reservation;
-        let path = journal
-            .path()
-            .join(format!("lease-{}", reservation.attempt));
-        custody.journal.verify_reservation(reservation).unwrap();
-        fs::write(&path, b"changed").unwrap();
-        assert!(custody.journal.verify_reservation(reservation).is_err());
-        fs::write(&path, &reservation.bytes).unwrap();
-        custody.journal.verify_reservation(reservation).unwrap();
-        fs::rename(&path, journal.path().join("original")).unwrap();
-        fs::write(&path, &reservation.bytes).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(custody.journal.verify_reservation(reservation).is_err());
-        assert!(lease.stage().is_err());
-        assert!(stage.path().read_dir().unwrap().next().is_none());
-    }
-    #[test]
-    fn durable_charge_survives_restart_and_malformed_records_block() {
-        let root = tempfile::tempdir().unwrap();
-        let r = record();
-        {
-            let journal = fixture(root.path(), 2);
-            save(root.path(), &r);
-            assert_eq!(journal.journal.validate_records().unwrap().len(), 2);
-        }
-        let journal = fixture(root.path(), 1);
-        assert!(journal.journal.validate_records().is_err());
-        let path = root.path().join(format!("lease-{}", r.attempt));
-        fs::write(path, b"{partial").unwrap();
-        assert!(journal.journal.validate_records().is_err());
-    }
-    #[test]
-    fn duplicate_stages_and_foreign_entries_are_rejected() {
-        let root = tempfile::tempdir().unwrap();
-        let journal = fixture(root.path(), 4);
-        let a = record();
-        let mut b = record();
-        b.slots[0].stage = a.slots[0].stage.clone();
-        save(root.path(), &a);
-        save(root.path(), &b);
-        assert!(journal.journal.validate_records().is_err());
-        fs::remove_file(root.path().join(format!("lease-{}", b.attempt))).unwrap();
-        fs::write(root.path().join("foreign"), b"").unwrap();
-        assert!(journal.journal.validate_records().is_err());
-    }
-    #[test]
-    fn partial_staging_retains_prior_witness_and_stops() {
-        let open_path = |path| {
-            openat2(
-                CWD,
-                path,
-                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-                ResolveFlags::NO_SYMLINKS,
-            )
-            .unwrap()
-        };
-        let root = open_path("/");
-        let other = open_path("/tmp");
-        let identity = fstat(&root).unwrap().st_ino;
-        let root_stamp = stamp(&root).unwrap();
-        let other_stamp = stamp(&other).unwrap();
-        let first = MountStageId::new().unwrap();
-        let first_name = first.name().to_owned();
-        let temp = tempfile::tempdir().unwrap();
-        fs::create_dir(temp.path().join(&first_name)).unwrap();
-        let stage_root = MountStageRoot::test_pin(temp.path());
-        let second = MountStageId::new().unwrap();
-        let mut calls = 0;
-        let result = stage_entries(
-            vec![
-                (1, Rights::ReadOnly, root, root_stamp),
-                (2, Rights::Writable, other, other_stamp),
-            ],
-            vec![first, second],
-            |rights, fd, _, id| {
-                calls += 1;
-                if calls == 1 {
-                    assert_eq!(rights, Rights::ReadOnly);
-                    assert_eq!(fstat(fd).unwrap().st_ino, identity);
-                    assert_eq!(id.name(), first_name);
-                    let stage = stage_root.test_placeholder(id.name());
-                    assert_eq!(stage.path(), Some(temp.path().join(&first_name).as_path()));
-                    Ok(stage)
-                } else {
-                    assert_eq!(rights, Rights::Writable);
-                    Err(MountStageError::Preparation(denied()))
-                }
-            },
-        );
-        let (partial, error) = result.err().expect("staging unexpectedly succeeded");
-        let failure = StageFailure::from_progress(partial, error);
-        let witnesses: &[MountRollback] = &failure.stages;
-        assert_eq!(witnesses.len(), 1);
-        assert!(temp.path().join(&first_name).is_dir());
-        assert_eq!(calls, 2);
-    }
-
-    #[test]
-    fn replacement_journal_is_not_accepted() {
-        let parent = tempfile::tempdir().unwrap();
-        let path = parent.path().join("journal");
-        let stage = parent.path().join("stage");
-        fs::create_dir(&path).unwrap();
-        fs::create_dir(&stage).unwrap();
-        let journal = fixture(&path, 1);
-        let lease = test_lease(&journal, &stage);
-        let attempt = lease.authority.reservation.attempt.clone();
-        fs::rename(&path, parent.path().join("original")).unwrap();
-        fs::create_dir(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(journal.journal.verify_binding().is_err());
-        let failure = lease.stage().err().expect("replacement journal accepted");
-        assert!(failure.stages.is_empty());
-        assert!(stage.read_dir().unwrap().next().is_none());
-        assert!(
-            parent
-                .path()
-                .join("original")
-                .join(format!("lease-{attempt}"))
-                .is_file()
-        );
-    }
-
-    #[test]
-    fn grant_declines_paths_after_custody_expires_and_retains_cleanup() {
-        let journal = tempfile::tempdir().unwrap();
-        let stage = tempfile::tempdir().unwrap();
-        let custody = fixture(journal.path(), 2);
-        let lease = test_lease(&custody, stage.path());
-        let name = lease.ids[0].name();
-        fs::create_dir(stage.path().join(name)).unwrap();
-        let staged = lease.authority.root.test_placeholder(name);
-        let grant = Grant {
-            stages: vec![staged],
-            authority: lease.authority,
-            peer_uid: lease.request.peer_uid,
-            peer_pid: lease.request.peer_pid,
-        };
-        drop(custody);
-        assert_eq!(
-            grant.stage_paths().unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        assert_eq!(grant.into_cleanup().len(), 1);
-    }
-
-    #[test]
-    fn overlapping_journal_and_stage_paths_are_rejected() {
-        let root = tempfile::tempdir().unwrap();
-        let journal = fixture(root.path(), 2);
-        let child = root.path().join("nested-stage");
-        fs::create_dir(&child).unwrap();
-        let stage = MountStageRoot::test_pin(&child);
-        assert_eq!(
-            journal.journal.paired_root(&stage).unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied,
-        );
-    }
-}
+mod tests;
+#[cfg(test)]
+pub(super) use tests::{cold_test_intent, write_native_lost_create_request};

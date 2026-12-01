@@ -3,7 +3,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Key-value storage failure.
@@ -19,6 +19,8 @@ pub enum KvError {
     ValueTooLarge,
     #[error("unsupported store schema")]
     UnsupportedSchema,
+    #[error("operation cancelled")]
+    Cancelled,
     #[error("database error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("invalid stored JSON: {0}")]
@@ -42,6 +44,7 @@ pub struct KvRecord {
 }
 
 /// A SQLite-backed store, scoped to a validated file name.
+#[derive(Clone)]
 pub struct KvStore {
     path: PathBuf,
 }
@@ -62,13 +65,16 @@ impl KvStore {
         })
     }
     fn open(&self) -> Result<Connection, KvError> {
+        self.open_with_timeout(Duration::from_millis(5_000))
+    }
+    fn open_with_timeout(&self, timeout: Duration) -> Result<Connection, KvError> {
         let mut conn = Connection::open_with_flags(
             &self.path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        conn.busy_timeout(Duration::from_millis(5_000))?;
+        conn.busy_timeout(timeout)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version != 0 {
             return Err(KvError::UnsupportedSchema);
@@ -194,9 +200,40 @@ impl KvStore {
         timestamp: &str,
         max_bytes: usize,
     ) -> Result<KvRecord, KvError> {
+        self.set_bounded_inner(scope, key, value, timestamp, max_bytes, None)
+    }
+
+    /// Set a value atomically, aborting before commit when cancellation is observed.
+    pub fn set_bounded_cancellable(
+        &self,
+        scope: &str,
+        key: &str,
+        value: &Value,
+        timestamp: &str,
+        max_bytes: usize,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<KvRecord, KvError> {
+        self.retry_cancellable(cancel, || {
+            self.set_bounded_inner(scope, key, value, timestamp, max_bytes, Some(cancel))
+        })
+    }
+
+    fn set_bounded_inner(
+        &self,
+        scope: &str,
+        key: &str,
+        value: &Value,
+        timestamp: &str,
+        max_bytes: usize,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<KvRecord, KvError> {
         Self::validate(scope, key)?;
         let encoded = serde_json::to_string(value)?;
-        let mut conn = self.open()?;
+        let mut conn = if cancel.is_some() {
+            self.open_with_timeout(Duration::ZERO)?
+        } else {
+            self.open()?
+        };
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing: Option<i64> = tx
             .query_row(
@@ -221,6 +258,9 @@ impl KvStore {
             params![scope, key],
             |row| row.get(0),
         )?;
+        if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+            return Err(KvError::Cancelled);
+        }
         tx.commit()?;
         Ok(KvRecord {
             key: key.to_owned(),
@@ -230,6 +270,30 @@ impl KvStore {
         })
     }
 
+    fn retry_cancellable<T>(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+        mut operation: impl FnMut() -> Result<T, KvError>,
+    ) -> Result<T, KvError> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if cancel.is_cancelled() {
+                return Err(KvError::Cancelled);
+            }
+            match operation() {
+                Err(KvError::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
+                    if matches!(
+                        error.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// Delete one entry and return whether it existed.
     pub fn delete(&self, scope: &str, key: &str) -> Result<bool, KvError> {
         Self::validate(scope, key)?;
@@ -237,6 +301,29 @@ impl KvStore {
             "DELETE FROM kv_entries WHERE scope=?1 AND key=?2",
             params![scope, key],
         )? > 0)
+    }
+
+    /// Delete atomically, aborting before commit when cancellation is observed.
+    pub fn delete_cancellable(
+        &self,
+        scope: &str,
+        key: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<bool, KvError> {
+        Self::validate(scope, key)?;
+        self.retry_cancellable(cancel, || {
+            let mut conn = self.open_with_timeout(Duration::ZERO)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let deleted = tx.execute(
+                "DELETE FROM kv_entries WHERE scope=?1 AND key=?2",
+                params![scope, key],
+            )? > 0;
+            if cancel.is_cancelled() {
+                return Err(KvError::Cancelled);
+            }
+            tx.commit()?;
+            Ok(deleted)
+        })
     }
 
     /// List literal-prefix matches in key order with bounded pagination.

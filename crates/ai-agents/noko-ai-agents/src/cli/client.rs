@@ -467,7 +467,17 @@ pub(super) async fn run(
             )
             .await?;
         let selected = client.version().unwrap_or(1);
-        let mut request = json!({"cwd":env.get("PWD").filter(|v| v.starts_with('/')).map(String::as_str).unwrap_or("/"),"mcpServers":[]});
+        let cwd_key = if options.agent.is_none() && vendor == Vendor::CursorAcp {
+            super::CURSOR_ACP_WORKING_DIR
+        } else {
+            "PWD"
+        };
+        let cwd = env
+            .get(cwd_key)
+            .filter(|v| v.starts_with('/'))
+            .map(String::as_str)
+            .unwrap_or("/");
+        let mut request = json!({"cwd": cwd, "mcpServers": []});
         if options.agent.is_none()
             && let Some(id) = &options.session
         {

@@ -1,6 +1,6 @@
+use noko_adapter::workflow_plugin::composition::{OwnerMemoryStore, OwnerRoot};
 use noko_adapter::workflow_plugin::{BuiltinWorkflow, memory::MemoryBuiltinWorkflow};
 use noko_clock::SystemClock;
-use noko_memory::store::MemoryStore;
 use noko_session::{
     AdapterError, AdapterFuture, NodeOutcome, PluginAuthoredContext, PluginExecutionRequest,
 };
@@ -52,7 +52,7 @@ async fn four_actions_persist_across_reopen_and_are_workflow_bound() {
     let allowed = BTreeSet::from(["chat-memory".to_owned()]);
     let fallback = Fallback;
     let bound = MemoryBuiltinWorkflow {
-        store: MemoryStore::new(&dir, &clock),
+        store: OwnerMemoryStore::new(&OwnerRoot::new(&dir, "test-owner").unwrap(), &clock),
         workflow_id: workflow.clone(),
         allowed_memories: allowed.clone(),
         query_limits: Default::default(),
@@ -71,7 +71,7 @@ async fn four_actions_persist_across_reopen_and_are_workflow_bound() {
     assert!(run(&bound, &other, "load", json!({})).await.is_err());
     drop(bound);
     let reopened = MemoryBuiltinWorkflow {
-        store: MemoryStore::new(&dir, &clock),
+        store: OwnerMemoryStore::new(&OwnerRoot::new(&dir, "test-owner").unwrap(), &clock),
         workflow_id: workflow.clone(),
         allowed_memories: allowed,
         query_limits: Default::default(),

@@ -25,12 +25,12 @@ fn preflight(
 fn every_operation_and_original_root_name_constrain_scope() {
     let document = "
         query Selected { workflows { id } }
-        query Other {
+        mutation Other {
             ... Outer @skip(if: true)
-            ... on Query @include(if: false) { standard: remotes { id } }
+            ... on Mutation @include(if: false) { standard: enablePlugin }
         }
-        fragment Outer on Query { ... Inner }
-        fragment Inner on Query { disguised: pairingGrants { id } }
+        fragment Outer on Mutation { ... Inner }
+        fragment Inner on Mutation { disguised: saveProviderInstance }
     ";
     assert_eq!(
         preflight(document, Some("Selected"), 300, Scope::Operate),

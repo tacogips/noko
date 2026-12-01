@@ -1,7 +1,12 @@
 //! Durable routines executed with host-supplied authority and event policy.
-use std::{cell::RefCell, collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::Arc,
+};
 
-use super::BuiltinWorkflow;
+use super::{BuiltinWorkflow, composition::OwnerRoot};
 use noko_clock::{Clock, SystemClock};
 use noko_registry::routine::{Activator, RoutineService, RoutineStore};
 use noko_routine::{RoutineFilter, RoutineRecord, RoutineStatus};
@@ -19,13 +24,104 @@ pub type BotLookup = dyn Fn(&str) -> bool + Send + Sync;
 
 /// A host-created binding; neither paths nor authority come from workflow input.
 pub struct RoutineBuiltinWorkflow<'a> {
-    pub store: Arc<SqliteStore>,
+    store: Arc<SqliteStore>,
     pub workflow_id: WorkflowId,
-    pub event_root: PathBuf,
-    pub store_root: String,
+    event_root: PathBuf,
+    store_root: String,
     pub activator: Option<Arc<dyn Activator + Send + Sync>>,
     pub bot_exists: Option<Arc<BotLookup>>,
     pub fallback: &'a dyn BuiltinWorkflow,
+}
+
+impl<'a> RoutineBuiltinWorkflow<'a> {
+    /// Open workflow-specific routine storage beneath an authenticated owner root.
+    pub fn new(
+        owner: &OwnerRoot,
+        workflow_id: WorkflowId,
+        activator: Option<Arc<dyn Activator + Send + Sync>>,
+        bot_exists: Option<Arc<BotLookup>>,
+        fallback: &'a dyn BuiltinWorkflow,
+    ) -> Result<Self, AdapterError> {
+        let root = owner
+            .as_path()
+            .join("routines")
+            .join(noko_memory::digest::sha256_hex(
+                workflow_id.as_str().as_bytes(),
+            ));
+        let database_root = root.clone();
+        noko_fsafe::ensure_private_dir(&database_root, &Default::default())
+            .map_err(|_| invalid())?;
+        let store = Arc::new(SqliteStore::from_database(
+            noko_store_sqlite::schema::open(&database_root).map_err(|_| invalid())?,
+        ));
+        Ok(Self {
+            store,
+            workflow_id,
+            event_root: root,
+            store_root: database_root.to_string_lossy().into_owned(),
+            activator,
+            bot_exists,
+            fallback,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ActivatorRejection {
+    WorkflowOutsideGrant,
+    NotGranted,
+}
+impl ActivatorRejection {
+    fn from_reason(reason: &str) -> Option<Self> {
+        match reason {
+            "workflow is outside the grant" => Some(Self::WorkflowOutsideGrant),
+            "deactivation is not granted" => Some(Self::NotGranted),
+            _ => None,
+        }
+    }
+    fn message(self) -> &'static str {
+        match self {
+            Self::WorkflowOutsideGrant => "workflow is outside the grant",
+            Self::NotGranted => "deactivation is not granted",
+        }
+    }
+}
+struct RedactedActivator<'a> {
+    inner: &'a dyn Activator,
+    rejection: Cell<Option<ActivatorRejection>>,
+}
+impl RedactedActivator<'_> {
+    fn preflight(&self, result: Result<(), String>) -> Result<(), String> {
+        result.map_err(|reason| {
+            self.rejection.set(ActivatorRejection::from_reason(&reason));
+            "invalid or unauthorized routine request".into()
+        })
+    }
+    fn rejection(&self) -> AdapterError {
+        self.rejection
+            .get()
+            .map_or_else(invalid, |reason| AdapterError(reason.message().into()))
+    }
+}
+impl Activator for RedactedActivator<'_> {
+    fn validate_deactivation_target(&self, workflow: &str) -> Result<(), String> {
+        self.preflight(self.inner.validate_deactivation_target(workflow))
+    }
+    fn authorize_deactivation(&self, workflow: &str) -> Result<(), String> {
+        self.preflight(self.inner.authorize_deactivation(workflow))
+    }
+    fn deactivate(&self, workflow: &str) -> Result<(), String> {
+        self.inner
+            .deactivate(workflow)
+            .map_err(|_| "invalid or unauthorized routine request".into())
+    }
+}
+
+fn routine_service_rejection(
+    _error: noko_registry::routine::RoutineServiceError,
+    activator: Option<&RedactedActivator<'_>>,
+) -> AdapterError {
+    activator.map_or_else(invalid, RedactedActivator::rejection)
 }
 
 struct Store<'a> {
@@ -124,9 +220,9 @@ fn bounded_record(record: &RoutineRecord, origin: Option<&Value>) -> Result<(), 
     Ok(())
 }
 fn invalid() -> AdapterError {
-    AdapterError("invalid or unauthorized routine operation".into())
+    AdapterError("invalid or unauthorized routine request".into())
 }
-fn is_routine(id: &str) -> bool {
+pub(super) fn is_routine(id: &str) -> bool {
     matches!(
         id,
         "noko/routine-create"
@@ -280,9 +376,9 @@ fn render_value(
         }
     }
 }
-fn view(record: &RoutineRecord, root: &str, origin: Option<Value>) -> Value {
+fn view(record: &RoutineRecord, origin: Option<Value>) -> Value {
     let overlap = record.overlap.as_ref();
-    json!({"routineId":record.id,"name":record.name,"instruction":record.instruction,"task":record.task,"schedule":record.schedule,"timezone":record.timezone,"workflowName":record.workflow,"completionCriteria":record.completion_criteria,"status":record.status,"createdAt":record.created_at,"updatedAt":record.updated_at,"completedAt":record.completed_at,"completionNote":record.completion_note,"lastRunAt":record.last_run_at,"runCount":record.run_count,"eventRoot":root,"sourceId":format!("{}-cron",record.id),"bindingId":format!("{}-binding",record.id),"deactivateWorkflowOnCompletion":record.deactivate_workflow_on_completion,"origin":origin,"overlapPolicy":overlap.and_then(|v| v.policy.as_ref()),"maxQueuedRuns":overlap.and_then(|v| v.max_queued_runs),"maxConcurrentRuns":overlap.and_then(|v| v.max_concurrent_runs),"botId":record.bot_id})
+    json!({"routineId":record.id,"name":record.name,"instruction":record.instruction,"task":record.task,"schedule":record.schedule,"timezone":record.timezone,"workflowName":record.workflow,"completionCriteria":record.completion_criteria,"status":record.status,"createdAt":record.created_at,"updatedAt":record.updated_at,"completedAt":record.completed_at,"completionNote":record.completion_note,"lastRunAt":record.last_run_at,"runCount":record.run_count,"sourceId":format!("{}-cron",record.id),"bindingId":format!("{}-binding",record.id),"deactivateWorkflowOnCompletion":record.deactivate_workflow_on_completion,"origin":origin,"overlapPolicy":overlap.and_then(|v| v.policy.as_ref()),"maxQueuedRuns":overlap.and_then(|v| v.max_queued_runs),"maxConcurrentRuns":overlap.and_then(|v| v.max_concurrent_runs),"botId":record.bot_id})
 }
 impl BuiltinWorkflow for RoutineBuiltinWorkflow<'_> {
     fn execute<'a>(
@@ -372,7 +468,6 @@ impl BuiltinWorkflow for RoutineBuiltinWorkflow<'_> {
             }) {
                 return Err(invalid());
             }
-            let root = self.event_root.to_str().ok_or_else(invalid)?;
             let origin = config
                 .get("origin")
                 .filter(|v| v.is_object())
@@ -386,11 +481,15 @@ impl BuiltinWorkflow for RoutineBuiltinWorkflow<'_> {
                 origins: &origins,
             };
             let clock = SystemClock;
+            let activator = self.activator.as_deref().map(|inner| RedactedActivator {
+                inner,
+                rejection: Cell::new(None),
+            });
             let mut service = RoutineService::new(
                 &mut store,
                 &self.event_root,
                 &clock,
-                self.activator.as_deref().map(|v| v as &dyn Activator),
+                activator.as_ref().map(|v| v as &dyn Activator),
                 self.bot_exists
                     .as_deref()
                     .map(|v| v as &dyn Fn(&str) -> bool),
@@ -440,7 +539,9 @@ impl BuiltinWorkflow for RoutineBuiltinWorkflow<'_> {
                         updated_at: now,
                     };
                     bounded_record(&record, origin.as_ref())?;
-                    let m = service.create(record).map_err(|_| invalid())?;
+                    let m = service
+                        .create(record)
+                        .map_err(|error| routine_service_rejection(error, activator.as_ref()))?;
                     Some((m.routine, m.diagnostics, "created"))
                 }
                 "complete" => {
@@ -459,7 +560,7 @@ impl BuiltinWorkflow for RoutineBuiltinWorkflow<'_> {
                             required(config, input, "routineId")?,
                             text(config, input, "note").map(str::to_owned),
                         )
-                        .map_err(|_| invalid())?;
+                        .map_err(|error| routine_service_rejection(error, activator.as_ref()))?;
                     Some((m.routine, m.diagnostics, "completed"))
                 }
                 "get" => {
@@ -515,7 +616,7 @@ impl BuiltinWorkflow for RoutineBuiltinWorkflow<'_> {
                     let mut views = Vec::with_capacity(records.len());
                     for record in &records {
                         let origin = origins.borrow().get(&record.id).cloned().flatten();
-                        views.push(view(record, root, origin));
+                        views.push(view(record, origin));
                     }
                     result["count"] = json!(views.len());
                     result["routines"] = json!(views);
@@ -530,7 +631,7 @@ impl BuiltinWorkflow for RoutineBuiltinWorkflow<'_> {
                     origins.borrow().get(&record.id).cloned().flatten()
                 };
                 result["routineId"] = json!(record.id);
-                result["routine"] = view(&record, root, origin);
+                result["routine"] = view(&record, origin);
                 if kind == "created" || kind == "completed" {
                     result[kind] = json!(true);
                 }
@@ -554,6 +655,119 @@ impl BuiltinWorkflow for RoutineBuiltinWorkflow<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn store_error_path_is_redacted() {
+        struct FailingStore;
+        impl RoutineStore for FailingStore {
+            fn routine_store_root(&self) -> &str {
+                "unused"
+            }
+            fn load(&self, _: &str) -> Result<Option<RoutineRecord>, String> {
+                Err("store failed: /private/synthetic/routine.sqlite".into())
+            }
+            fn list(&self, _: &RoutineFilter) -> Result<Vec<RoutineRecord>, String> {
+                unreachable!()
+            }
+            fn compare_write(
+                &mut self,
+                _: &str,
+                _: Option<&RoutineRecord>,
+                _: Option<&RoutineRecord>,
+            ) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+        let mut store = FailingStore;
+        let clock = SystemClock;
+        let service =
+            RoutineService::new(&mut store, std::path::Path::new("."), &clock, None, None);
+        let error = service.get("routine").unwrap_err();
+        assert!(error.0.contains("/private/synthetic/routine.sqlite"));
+        let exposed = routine_service_rejection(error, None).0;
+        assert_eq!(exposed, "invalid or unauthorized routine request");
+        assert!(!exposed.contains("/private/synthetic/routine.sqlite"));
+    }
+
+    #[tokio::test]
+    async fn execute_with_activator_redacts_store_failure() {
+        struct Allowed;
+        impl Activator for Allowed {
+            fn deactivate(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        struct Fallback;
+        impl BuiltinWorkflow for Fallback {
+            fn execute<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a PluginExecutionRequest,
+            ) -> AdapterFuture<'a, NodeOutcome> {
+                Box::pin(async { Err(invalid()) })
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let owner = OwnerRoot::new(&root, "test-owner").unwrap();
+        let workflow = WorkflowId::new("flow").unwrap();
+        let handler = RoutineBuiltinWorkflow::new(
+            &owner,
+            workflow.clone(),
+            Some(Arc::new(Allowed)),
+            None,
+            &Fallback,
+        )
+        .unwrap();
+        let request = PluginExecutionRequest {
+            operation_id: "step".into(),
+            input: json!({"name":"n", "task":"t", "workflow":"flow", "every":"5m", "deactivateWorkflowOnCompletion":true}),
+            attachments: vec![],
+            cancel: tokio_util::sync::CancellationToken::new(),
+        };
+        handler
+            .execute_for_workflow(
+                "noko/routine-create",
+                &request,
+                PluginAuthoredContext::default(),
+                &workflow,
+            )
+            .await
+            .unwrap();
+        let path = root.to_str().unwrap();
+        let escaped = path.replace(char::from(39), "''");
+        handler.store.transaction(|tx| {
+            tx.connection().execute_batch(&format!(
+                "CREATE TRIGGER fail_routine_insert BEFORE INSERT ON routines BEGIN SELECT RAISE(ABORT, '{escaped}'); END;"
+            )).unwrap();
+            Ok(())
+        }).unwrap();
+        let raw = handler
+            .store
+            .transaction(|tx| {
+                Ok(tx
+                    .connection()
+                    .execute_batch("INSERT INTO routines SELECT * FROM routines LIMIT 1"))
+            })
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            raw.contains(path),
+            "raw store error did not contain path: {raw}"
+        );
+        let error = handler
+            .execute_for_workflow(
+                "noko/routine-create",
+                &request,
+                PluginAuthoredContext::default(),
+                &workflow,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, "invalid or unauthorized routine request");
+        assert!(!error.0.contains(root.to_str().unwrap()));
+    }
+
     #[test]
     fn record_limit_includes_origin_metadata() {
         let now = SystemClock.now();

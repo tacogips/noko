@@ -1,0 +1,228 @@
+//! Incremental Docker multiplexed output with bounded capture.
+use super::engine_io::ControlledStream;
+use std::io;
+
+/// One ordered fragment from the live engine stream, or its current state.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OutputPoll {
+    Pending,
+    Progress { stderr: bool, bytes: Vec<u8> },
+    Finished,
+}
+
+pub(super) struct OutputStream {
+    stream: Option<ControlledStream>,
+    header: [u8; 8],
+    header_len: usize,
+    remaining: usize,
+    stderr_frame: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    limits: (usize, usize, usize),
+    truncated: bool,
+    eof: bool,
+}
+impl OutputStream {
+    pub(super) fn new(stdout: usize, stderr: usize, total: usize) -> Self {
+        Self {
+            stream: None,
+            header: [0; 8],
+            header_len: 0,
+            remaining: 0,
+            stderr_frame: false,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            limits: (stdout, stderr, total),
+            truncated: false,
+            eof: false,
+        }
+    }
+    pub(super) fn attach(&mut self, stream: ControlledStream) {
+        self.stream = Some(stream);
+    }
+    pub(super) fn finished(&self) -> bool {
+        self.eof
+    }
+    pub(super) fn stdout(&self) -> &[u8] {
+        &self.stdout
+    }
+    pub(super) fn stderr(&self) -> &[u8] {
+        &self.stderr
+    }
+    pub(super) fn truncated(&self) -> bool {
+        self.truncated
+    }
+    pub(super) fn poll(&mut self) -> io::Result<OutputPoll> {
+        if self.eof {
+            return Ok(OutputPoll::Finished);
+        }
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "output not attached"))?;
+        if self.remaining == 0 {
+            match stream.read_poll(&mut self.header[self.header_len..]) {
+                Ok(0) if self.header_len == 0 => {
+                    self.eof = true;
+                    return Ok(OutputPoll::Finished);
+                }
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => self.header_len += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(OutputPoll::Pending),
+                Err(e) => return Err(e),
+            }
+            if self.header_len != 8 {
+                return Ok(OutputPoll::Pending);
+            }
+            if !matches!(self.header[0], 1 | 2) || self.header[1..4] != [0; 3] {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            self.stderr_frame = self.header[0] == 2;
+            self.remaining = u32::from_be_bytes(
+                self.header[4..8]
+                    .try_into()
+                    .map_err(|_| io::ErrorKind::InvalidData)?,
+            ) as usize;
+            self.header_len = 0;
+            // Empty frames do not constitute progress.
+            if self.remaining == 0 {
+                return Ok(OutputPoll::Pending);
+            }
+        }
+        let mut buf = [0u8; 256];
+        let amount = self.remaining.min(buf.len());
+        let n = match stream.read_poll(&mut buf[..amount]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(OutputPoll::Pending),
+            Err(e) => return Err(e),
+        };
+        self.remaining -= n;
+        let total_left = self
+            .limits
+            .2
+            .saturating_sub(self.stdout.len() + self.stderr.len());
+        let (target, limit) = if self.stderr_frame {
+            (&mut self.stderr, self.limits.1)
+        } else {
+            (&mut self.stdout, self.limits.0)
+        };
+        let retain = n.min(limit.saturating_sub(target.len())).min(total_left);
+        target.extend_from_slice(&buf[..retain]);
+        self.truncated |= retain < n;
+        Ok(OutputPoll::Progress {
+            stderr: self.stderr_frame,
+            bytes: buf[..n].to_vec(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mount_broker::EngineIoControl;
+    use std::{
+        io::Write,
+        os::unix::net::UnixStream,
+        time::{Duration, Instant},
+    };
+
+    fn setup() -> (OutputStream, UnixStream, EngineIoControl) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let control = EngineIoControl::new(Instant::now() + Duration::from_secs(5));
+        let mut output = OutputStream::new(2, 2, 3);
+        output.attach(ControlledStream::new(client, control.clone()));
+        (output, server, control)
+    }
+    fn frame(stream: u8, data: &[u8]) -> Vec<u8> {
+        let mut result = vec![stream, 0, 0, 0];
+        result.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        result.extend_from_slice(data);
+        result
+    }
+    #[test]
+    fn ordered_progress_and_capture_truncation() {
+        let (mut output, mut server, _) = setup();
+        server.write_all(&frame(1, b"abc")).unwrap();
+        server.write_all(&frame(2, b"de")).unwrap();
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(
+            output.poll().unwrap(),
+            OutputPoll::Progress {
+                stderr: false,
+                bytes: b"abc".to_vec()
+            }
+        );
+        assert_eq!(
+            output.poll().unwrap(),
+            OutputPoll::Progress {
+                stderr: true,
+                bytes: b"de".to_vec()
+            }
+        );
+        assert_eq!(output.poll().unwrap(), OutputPoll::Finished);
+        assert_eq!(output.stdout(), b"ab");
+        assert_eq!(output.stderr(), b"d");
+        assert!(output.truncated());
+    }
+    #[test]
+    fn exact_capture_limits_are_not_truncated_until_an_extra_byte_arrives() {
+        let (mut output, mut server, _) = setup();
+        server.write_all(&frame(1, b"ab")).unwrap();
+        server.write_all(&frame(2, b"c")).unwrap();
+        assert_eq!(
+            output.poll().unwrap(),
+            OutputPoll::Progress {
+                stderr: false,
+                bytes: b"ab".to_vec()
+            }
+        );
+        assert_eq!(
+            output.poll().unwrap(),
+            OutputPoll::Progress {
+                stderr: true,
+                bytes: b"c".to_vec()
+            }
+        );
+        assert_eq!(output.stdout(), b"ab");
+        assert_eq!(output.stderr(), b"c");
+        assert!(!output.truncated());
+
+        server.write_all(&frame(2, b"d")).unwrap();
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(
+            output.poll().unwrap(),
+            OutputPoll::Progress {
+                stderr: true,
+                bytes: b"d".to_vec()
+            }
+        );
+        assert_eq!(output.poll().unwrap(), OutputPoll::Finished);
+        assert_eq!(output.stdout(), b"ab");
+        assert_eq!(output.stderr(), b"c");
+        assert!(output.truncated());
+    }
+    #[test]
+    fn malformed_and_partial_frames_fail_closed() {
+        for bytes in [
+            vec![3, 0, 0, 0, 0, 0, 0, 1, 65],
+            vec![1, 1, 0, 0, 0, 0, 0, 1, 65],
+            vec![1, 0, 0],
+        ] {
+            let (mut output, mut server, _) = setup();
+            server.write_all(&bytes).unwrap();
+            server.shutdown(std::net::Shutdown::Write).unwrap();
+            while matches!(output.poll(), Ok(OutputPoll::Pending)) {}
+            assert!(!output.finished());
+        }
+    }
+    #[test]
+    fn withheld_output_observes_cancellation() {
+        let (mut output, _server, control) = setup();
+        control.cancel();
+        assert_eq!(
+            output.poll().unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+    }
+}

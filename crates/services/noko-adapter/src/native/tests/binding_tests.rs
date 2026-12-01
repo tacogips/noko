@@ -1,9 +1,9 @@
 use super::*;
-use crate::bind_native_node;
+use crate::{NativeBindError, bind_native_node};
 use noko_sandbox::{ContainerInventory, ContainerRuntime, EnvMap};
-use std::os::unix::fs::PermissionsExt;
+use std::{os::unix::fs::PermissionsExt, path::Path};
 
-fn setup(f: &Fixture) -> (NativeHostConfig, ContainerInventory) {
+pub(super) fn setup(f: &Fixture) -> (NativeHostConfig, ContainerInventory) {
     let mut config = adapter(
         f,
         Arc::new(Mock {
@@ -41,6 +41,11 @@ fn binds_default_concrete_and_trusted_override_per_node() {
             "fixture:one",
             true,
         ),
+        (
+            json!({"runtime":"docker","image":"fixture:two","runnerPath":"/opt/fixture/docker","command":["/bin/cat"]}),
+            "fixture:two",
+            false,
+        ),
     ] {
         let f = Fixture::new();
         let (config, inventory) = setup(&f);
@@ -55,7 +60,10 @@ fn binds_default_concrete_and_trusted_override_per_node() {
             &inventory,
         )
         .unwrap();
-        assert_eq!(result.config.container.as_ref().unwrap().image(), expected);
+        let selected = result.config.container.as_ref().unwrap();
+        assert_eq!(selected.image(), expected);
+        assert_eq!(selected.runtime(), ContainerRuntime::Docker);
+        assert_eq!(selected.runner_path(), Path::new("/opt/fixture/docker"));
         assert_eq!((result.config.command)().path, PathBuf::from("/bin/cat"));
     }
 }
@@ -265,9 +273,58 @@ fn read_only_paths_must_be_disjoint_from_explicit_and_implicit_writes() {
             assert!(bound.is_ok());
         } else {
             assert_eq!(
-                bound.err().as_deref(),
-                Some("sandbox read-only and writable paths overlap")
+                bound.err(),
+                Some(NativeBindError::Invalid(
+                    "sandbox read-only and writable paths overlap".into()
+                ))
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn read_only_rejects_container_and_plugin_ipc_before_launch() {
+    for (backend, ipc) in [
+        (SandboxBackend::Container, SandboxIpcProfile::GeneralCommand),
+        (SandboxBackend::Seatbelt, SandboxIpcProfile::PluginIpc),
+    ] {
+        let fixture = Fixture::new();
+        let mut native = adapter(
+            &fixture,
+            Arc::new(Mock {
+                proof: ShutdownProof::NeverStarted,
+            }),
+        );
+        native.config.policy.backend = backend;
+        native.config.policy.ipc = ipc;
+        let mut input = payload("");
+        input.tool_policy.preset = ToolPolicyPreset::ReadOnly;
+        assert!(native.execute_monitored(&input, &ctx()).await.is_err());
+        assert!(!native.config.lifecycle.is_fenced());
+    }
+}
+
+#[test]
+fn apple_container_is_rejected_at_binding_for_both_node_forms() {
+    for node in [
+        json!({"nodeType":"container", "container":{"profile":"apple", "command":["/bin/cat"]}}),
+        json!({"nodeType":"command", "command":{"executable":"/bin/cat"}, "sandbox":{"backend":"container", "container":{"profile":"apple"}}}),
+    ] {
+        let fixture = Fixture::new();
+        let (config, mut inventory) = setup(&fixture);
+        let registry = config.host.app_root.join("containers.toml");
+        fs::write(&registry, "[profiles.apple]\nruntime='apple-container'\nimage='fixture:apple'\nrunnerPath='/fixture/apple'\n").unwrap();
+        inventory
+            .register(
+                ContainerRuntime::AppleContainer,
+                "/fixture/apple".into(),
+                ["fixture:apple".into()],
+            )
+            .unwrap();
+        let error = match bind_native_node(&node, config, &EnvMap::new(), &inventory) {
+            Ok(_) => panic!("Apple Container must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error, NativeBindError::AppleContainerUnsupported);
     }
 }

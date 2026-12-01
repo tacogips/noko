@@ -32,6 +32,7 @@ pub enum NetworkPolicy {
 }
 
 /// Inputs supplied explicitly by the caller. Environment values are not debug-printed.
+#[derive(Clone)]
 pub struct SandboxPolicy {
     pub backend: SandboxBackend,
     pub ipc: SandboxIpcProfile,
@@ -44,6 +45,7 @@ pub struct SandboxPolicy {
 }
 
 /// Trusted host roots supplied by the composition root.
+#[derive(Clone)]
 pub struct HostPaths {
     pub app_root: PathBuf,
     pub owner_home: PathBuf,

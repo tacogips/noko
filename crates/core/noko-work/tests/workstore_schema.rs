@@ -1,13 +1,14 @@
 #![cfg(unix)]
 
 use noko_store_sqlite::Tx;
+use noko_store_sqlite::policy::CURRENT_GENERATION;
 use noko_work::error::WorkStoreError;
 use noko_work::workstore::schema::initialize;
 use rusqlite::{Connection, TransactionBehavior};
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
-fn initializes_live_generation_thirteen_and_preserves_stub_rows() {
+fn initializes_current_runtime_generation_and_preserves_stub_rows() {
     let root = tempfile::tempdir().unwrap();
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let root_path = root.path().canonicalize().unwrap();
@@ -35,7 +36,7 @@ fn initializes_live_generation_thirteen_and_preserves_stub_rows() {
     let generation: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(generation, 13);
+    assert_eq!(generation, i64::from(CURRENT_GENERATION));
     let session: String = connection
         .query_row(
             "SELECT session_id FROM work_attempts WHERE session_id='legacy'",
@@ -54,6 +55,11 @@ fn initializes_live_generation_thirteen_and_preserves_stub_rows() {
     assert_eq!(flags, (1, 1));
     let delete_action: String = connection.query_row("SELECT on_delete FROM pragma_foreign_key_list('work_leases') WHERE `table`='work_attempts'", [], |row| row.get(0)).unwrap();
     assert_eq!(delete_action, "CASCADE");
+    assert!(
+        noko_work::workstore::open_read_only(&root_path)
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
@@ -72,9 +78,9 @@ fn incompatible_generation_is_rejected_without_mutating_database_bytes() {
         initialize(&Tx::new(&transaction), &path),
         Err(WorkStoreError::IncompatibleSchemaGeneration {
             found: 99,
-            expected: 13,
+            expected,
             ..
-        })
+        }) if expected == i64::from(CURRENT_GENERATION)
     ));
     transaction.rollback().unwrap();
     drop(connection);

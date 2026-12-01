@@ -34,6 +34,12 @@ use std::{
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 type FileIdentity = (u64, u64);
 
+// rustix uses platform-specific device and inode types.
+#[allow(clippy::unnecessary_cast)]
+fn file_identity(stat: &fs::Stat) -> FileIdentity {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
 #[derive(Default)]
 struct Reservations {
     by_inode: HashMap<FileIdentity, Vec<OwnedFd>>,
@@ -66,7 +72,7 @@ impl Reservation {
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
             return Err(CacheError::ForeignDatabase);
         }
-        let identity = (stat.st_dev as u64, stat.st_ino as u64);
+        let identity = file_identity(&stat);
         if reserved.by_inode.contains_key(&identity) {
             return Err(CacheError::Busy);
         }
@@ -92,7 +98,7 @@ pub(super) fn checked_open(
             if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
                 return Err(CacheError::ForeignDatabase);
             }
-            Some((stat.st_dev as u64, stat.st_ino))
+            Some(file_identity(&stat))
         }
         Err(rustix::io::Errno::NOENT) => None,
         Err(e) => return Err(CacheError::Io(e.into())),
@@ -119,7 +125,7 @@ pub(super) fn checked_open(
             return Err(CacheError::Io(e.into()));
         }
     };
-    let opened = (stat.st_dev as u64, stat.st_ino as u64);
+    let opened = file_identity(&stat);
     if owner != Some(opened)
         && let Some(quarantine) = reserved.by_inode.get_mut(&opened)
     {
@@ -161,8 +167,8 @@ impl Scope {
             .map_err(|_| SQLITE_CANTOPEN)?;
         let held = fs::fstat(&self.dir).map_err(|_| SQLITE_CANTOPEN)?;
         if FileType::from_raw_mode(root.st_mode) != FileType::Directory
-            || (root.st_dev as u64, root.st_ino as u64) != self.root_identity
-            || (held.st_dev as u64, held.st_ino as u64) != self.root_identity
+            || file_identity(&root) != self.root_identity
+            || file_identity(&held) != self.root_identity
             || root.st_uid != rustix::process::geteuid().as_raw()
             || root.st_mode & 0o777 != 0o700
         {
@@ -177,8 +183,8 @@ impl Scope {
         let file = b.file.as_ref().ok_or(SQLITE_CANTOPEN)?;
         let fd = fs::fstat(file).map_err(|_| SQLITE_CANTOPEN)?;
         if FileType::from_raw_mode(entry.st_mode) != FileType::RegularFile
-            || (entry.st_dev as u64, entry.st_ino as u64) != b.identity.ok_or(SQLITE_CANTOPEN)?
-            || (fd.st_dev as u64, fd.st_ino as u64) != b.identity.ok_or(SQLITE_CANTOPEN)?
+            || file_identity(&entry) != b.identity.ok_or(SQLITE_CANTOPEN)?
+            || file_identity(&fd) != b.identity.ok_or(SQLITE_CANTOPEN)?
             || entry.st_nlink != 1
             || entry.st_uid != rustix::process::geteuid().as_raw()
             || index != 0 && entry.st_mode & 0o777 != 0o600
@@ -253,7 +259,7 @@ impl CacheVfsRuntime {
             let (name, file) = iter.next().ok_or(CacheError::ForeignDatabase)?;
             let identity = file
                 .as_ref()
-                .map(|file| fs::fstat(file).map(|stat| (stat.st_dev as u64, stat.st_ino)))
+                .map(|file| fs::fstat(file).map(|stat| file_identity(&stat)))
                 .transpose()
                 .map_err(|e| CacheError::Io(e.into()))?;
             Ok(BoundFile {
@@ -269,7 +275,7 @@ impl CacheVfsRuntime {
         let scope = Arc::new(Scope {
             root,
             dir,
-            root_identity: (root_stat.st_dev as u64, root_stat.st_ino as u64),
+            root_identity: file_identity(&root_stat),
             files,
         });
         for i in 0..3 {

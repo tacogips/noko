@@ -6,14 +6,52 @@ use noko_plugin_notion_core::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(test)]
+#[path = "../../../crates/plugins/notion/read/src/resolvers.rs"]
+mod test_resolvers;
+#[cfg(not(test))]
+use noko_plugin_notion_read::resolvers;
+#[cfg(test)]
+use test_resolvers as resolvers;
+
+#[derive(Default)]
+struct Destinations {
+    #[cfg(test)]
+    loopback: Option<String>,
+}
+
 async fn read_direct(
     name: &str,
     args: &serde_json::Map<String, Value>,
     token: &str,
+    destination: &Destinations,
 ) -> Result<Value, String> {
     let plan = noko_plugin_notion_read::build_request(name, args).map_err(|e| e.to_string())?;
     let request = notion_request(plan.method, &plan.path, plan.body.as_ref(), token)
         .map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    let request = if let Some(origin) = &destination.loopback {
+        let target = url::Url::parse(origin).expect("loopback origin");
+        assert_eq!(target.scheme(), "http");
+        assert_eq!(target.host_str(), Some("127.0.0.1"));
+        assert_eq!(target.path(), "/");
+        assert!(target.query().is_none() && target.fragment().is_none());
+        let path = request
+            .uri()
+            .path_and_query()
+            .expect("request path")
+            .as_str()
+            .to_owned();
+        let (mut parts, body) = request.into_parts();
+        parts.uri = format!("{}{}", origin.trim_end_matches('/'), path)
+            .parse()
+            .unwrap();
+        http::Request::from_parts(parts, body)
+    } else {
+        request
+    };
+    #[cfg(not(test))]
+    let _ = destination;
     let response = Transport::new()
         .execute(request, &CancellationToken::new(), DEFAULT_MAX_BODY_BYTES)
         .await
@@ -29,6 +67,15 @@ async fn read_operation(
     args: &serde_json::Map<String, Value>,
     token: &str,
 ) -> Result<Value, String> {
+    read_operation_with(name, args, token, &Destinations::default()).await
+}
+
+async fn read_operation_with(
+    name: &str,
+    args: &serde_json::Map<String, Value>,
+    token: &str,
+    destination: &Destinations,
+) -> Result<Value, String> {
     if name == "findChildPage" {
         let parent = args
             .get("parentId")
@@ -38,7 +85,7 @@ async fn read_operation(
             .get("title")
             .and_then(Value::as_str)
             .ok_or("missing title")?;
-        return noko_plugin_notion_read::resolvers::find_child_page(parent, title, |id, cursor| {
+        return resolvers::find_child_page(parent, title, |id, cursor| {
             let token = token.to_owned();
             async move {
                 let mut params = serde_json::Map::new();
@@ -47,9 +94,9 @@ async fn read_operation(
                 if let Some(cursor) = cursor {
                     params.insert("startCursor".into(), json!(cursor));
                 }
-                read_direct("blockChildren", &params, &token)
+                read_direct("blockChildren", &params, &token, destination)
                     .await
-                    .map_err(noko_plugin_notion_read::resolvers::ResolveError::Page)
+                    .map_err(resolvers::ResolveError::Page)
             }
         })
         .await
@@ -57,8 +104,20 @@ async fn read_operation(
     }
     if matches!(name, "downloadBlockImage" | "downloadBlockFile") {
         let id = args.get("id").and_then(Value::as_str).ok_or("missing id")?;
-        let block = read_direct("block", args, token).await?;
-        return noko_plugin_notion_read::resolvers::download_block(
+        let block = read_direct("block", args, token, destination).await?;
+        #[cfg(test)]
+        if let Some(origin) = &destination.loopback {
+            return resolvers::download_block_loopback(
+                &block,
+                id,
+                name == "downloadBlockImage",
+                &CancellationToken::new(),
+                origin,
+            )
+            .await
+            .map_err(|e| e.to_string());
+        }
+        return resolvers::download_block(
             &block,
             id,
             name == "downloadBlockImage",
@@ -67,7 +126,7 @@ async fn read_operation(
         .await
         .map_err(|e| e.to_string());
     }
-    read_direct(name, args, token).await
+    read_direct(name, args, token, destination).await
 }
 
 async fn request(name: String, args: Value, token: String) -> Value {
@@ -92,3 +151,6 @@ async fn main() {
     .await;
     std::process::exit(code);
 }
+
+#[cfg(test)]
+mod wire_tests;

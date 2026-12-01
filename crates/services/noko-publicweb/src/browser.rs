@@ -178,8 +178,30 @@ impl<'a, F: GuardedFetch> Mediator<'a, F> {
     }
 }
 
+/// Bounded browser page data. The URL is the admitted main-frame navigation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserPage {
+    pub url: String,
+    pub title: String,
+    pub text: String,
+    pub links: Vec<String>,
+    pub published_at: Option<String>,
+}
+
 /// Rendering boundary, injectable for offline fixtures. Implementations must only use the mediator.
 pub trait BrowserBridge {
+    /// Rich projections must be explicitly supported; text alone is not metadata.
+    fn render_page<'a, F: GuardedFetch + Sync>(
+        &'a self,
+        _url: &'a str,
+        _wait: Duration,
+        _max_text_chars: usize,
+        _mediator: &'a mut Mediator<'_, F>,
+    ) -> Pin<Box<dyn Future<Output = Result<BrowserPage, BrowserError>> + Send + 'a>> {
+        Box::pin(async { Err(BrowserError::Unavailable) })
+    }
+
     fn render<'a, F: GuardedFetch + Sync>(
         &'a self,
         url: &'a str,

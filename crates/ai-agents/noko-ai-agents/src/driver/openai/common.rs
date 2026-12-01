@@ -42,6 +42,7 @@ pub(crate) struct VendorSession {
     transport: Arc<dyn StreamingHttpTransport>,
     clock: Arc<dyn Clock>,
     id: Option<String>,
+    worker_max_tokens: Option<u32>,
 }
 impl VendorSession {
     pub(crate) fn new(
@@ -61,7 +62,12 @@ impl VendorSession {
             transport,
             clock,
             id,
+            worker_max_tokens: None,
         }
+    }
+    pub(crate) fn with_worker_max_tokens(mut self, max_tokens: u32) -> Self {
+        self.worker_max_tokens = Some(max_tokens);
+        self
     }
     async fn run(
         &mut self,
@@ -153,6 +159,9 @@ impl VendorSession {
                     content.push(json!({"type":"input_image","image_url":format!("data:{};base64,{}", image.mime_type, data)}));
                 }
                 let mut body = json!({"model":model,"input":[{"role":"user","content":content}],"stream":true});
+                if let Some(max) = self.worker_max_tokens {
+                    body["max_output_tokens"] = json!(max);
+                }
                 if let Some(system) = &self.config.system_prompt {
                     body["instructions"] = json!(system);
                 }
@@ -181,6 +190,9 @@ impl VendorSession {
                     content.push(json!({"type":"image","source":{"type":"base64","media_type":image.mime_type,"data":data}}));
                 }
                 let mut body = json!({"model":model,"messages":[{"role":"user","content":content}],"max_tokens":4096,"stream":true});
+                if let Some(max) = self.worker_max_tokens {
+                    body["max_tokens"] = json!(max);
+                }
                 if let Some(system) = &self.config.system_prompt {
                     body["system"] = json!(system);
                 }
@@ -203,6 +215,9 @@ impl VendorSession {
                     parts.push(json!({"inlineData":{"mimeType":image.mime_type,"data":data}}));
                 }
                 let mut body = json!({"contents":[{"role":"user","parts":parts}]});
+                if let Some(max) = self.worker_max_tokens {
+                    body["generationConfig"] = json!({"maxOutputTokens":max});
+                }
                 if web {
                     body["tools"] = json!([{"google_search":{}}]);
                 }
@@ -340,7 +355,12 @@ impl VendorSession {
         let mut text = String::new();
         let mut id = self.id.clone();
         let mut usage = None;
-        let mut stop_reason = "end_turn".to_string();
+        let mut stop_reason = if self.worker_max_tokens.is_some() {
+            "missing_terminal"
+        } else {
+            "end_turn"
+        }
+        .to_string();
         let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
         let (chunks_tx, chunks_rx) = tokio::sync::mpsc::channel(1);
         let stream_cancel = cancel.child_token();
@@ -370,7 +390,7 @@ impl VendorSession {
                 tokio::select! {
                     biased;
                     Some(event) = rx.recv() => {
-                        deliver(self.vendor, event, &mut text, &mut id, &mut usage, &mut stop_reason, sink, &cancel, &redactor).await?;
+                        deliver(self.vendor, event, &mut text, &mut id, &mut usage, &mut stop_reason, sink, &cancel, &redactor, self.worker_max_tokens.is_some()).await?;
                     }
                     result = &mut stream => break result,
                     () = &mut pump, if !pump_done => pump_done = true,
@@ -387,6 +407,7 @@ impl VendorSession {
                     sink,
                     &cancel,
                     &redactor,
+                    self.worker_max_tokens.is_some(),
                 )
                 .await?;
             }
@@ -455,6 +476,7 @@ async fn deliver(
     sink: &dyn EventSink,
     cancel: &CancellationToken,
     redactor: &Redactor,
+    strict_terminal: bool,
 ) -> Result<(), AgentError> {
     let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
         return Ok(());
@@ -483,6 +505,24 @@ async fn deliver(
     }
     let mut events = Vec::new();
     parse_event(vendor, &value, text, id, usage, stop, &mut events);
+    if strict_terminal {
+        let raw = match vendor {
+            HttpVendor::OpenAi => value.pointer("/response/status"),
+            HttpVendor::Anthropic => value.pointer("/delta/stop_reason"),
+            HttpVendor::Gemini => value.pointer("/candidates/0/finishReason"),
+            _ => None,
+        }
+        .and_then(Value::as_str);
+        if let Some(raw) = raw {
+            *stop = match (vendor, raw) {
+                (HttpVendor::OpenAi, "completed")
+                | (HttpVendor::Anthropic, "end_turn" | "stop_sequence")
+                | (HttpVendor::Gemini, "STOP") => "end_turn",
+                _ => "unexpected_terminal",
+            }
+            .into();
+        }
+    }
     for event in events {
         tokio::select! {
             biased;

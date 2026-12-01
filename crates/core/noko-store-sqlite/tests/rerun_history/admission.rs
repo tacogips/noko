@@ -1,6 +1,104 @@
 use super::*;
 
 #[test]
+fn workflow_context_history_requires_immutable_owner_and_origin() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(&root);
+    let pinned = |origin| json!({"version":3,"workflowSource":{"originId":origin,"mutableRegistryDigest":"tree","definitionRevision":"revision"}});
+    for (id, owner, admission) in [
+        ("same", "owner", pinned("origin")),
+        ("foreign", "owner", pinned("other")),
+        ("other-owner", "other", pinned("origin")),
+        ("unpinned", "owner", json!({"version":2})),
+    ] {
+        store
+            .create_owned_snapshot_with_admission(&snapshot(id), owner, "workflow", &admission)
+            .unwrap();
+    }
+    let mut forged = snapshot("forged");
+    forged.metadata = pinned("origin");
+    store
+        .create_owned_snapshot(&forged, "owner", "workflow")
+        .unwrap();
+    let mut running = snapshot("running");
+    running.status = SessionStatus::Running;
+    store
+        .create_owned_snapshot_with_admission(&running, "owner", "workflow", &pinned("origin"))
+        .unwrap();
+    let workflow = WorkflowId::new("workflow").unwrap();
+    let current = SessionId::new("current").unwrap();
+    drop(store);
+    let store = open(&root);
+    let found = store
+        .recent_workflow_context_history("owner", &workflow, "origin", &current, 100)
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].session_id.as_str(), "same");
+    assert!(
+        store
+            .recent_workflow_context_history("owner", &workflow, "origin", &current, 101)
+            .is_err()
+    );
+    assert!(
+        store
+            .recent_workflow_context_history(
+                "owner",
+                &workflow,
+                "origin",
+                &found[0].session_id,
+                100
+            )
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn legacy_nonterminal_rerun_is_rejected_after_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(&root);
+    let mut source = snapshot("source");
+    source.status = SessionStatus::Running;
+    store
+        .create_owned_snapshot(&source, "owner", "workflow")
+        .unwrap();
+    let request = commit(&source);
+    drop(store);
+    let reopened = open(&root);
+    assert!(matches!(
+        reopened.commit_rerun(&request),
+        Err(StoreError::InvocationConflict)
+    ));
+    missing(&reopened, &request.destination.session_id);
+}
+
+#[test]
+fn timeout_and_ambiguous_admissions_cannot_rerun_after_reopen() {
+    for admission in [
+        json!({}),
+        json!({"version": 2, "defaultTimeoutMs": 5}),
+        json!({"version": 2}),
+        json!({"version": 2, "defaultTimeoutMs": "invalid"}),
+        json!({"version": 3}),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let store = open(&root);
+        let source = snapshot("source");
+        store
+            .create_owned_snapshot_with_admission(&source, "owner", "workflow", &admission)
+            .unwrap();
+        let request = commit(&source);
+        drop(store);
+        let reopened = open(&root);
+        assert!(matches!(
+            reopened.commit_rerun_with_admission(&request, Some(&admission)),
+            Err(StoreError::InvocationConflict)
+        ));
+        missing(&reopened, &request.destination.session_id);
+    }
+}
+
+#[test]
 fn mutable_snapshots_cannot_replace_or_create_admission() {
     let root = tempfile::tempdir().unwrap();
     let store = open(&root);
@@ -54,7 +152,7 @@ fn rerun_rechecks_and_copies_source_admission() {
     let root = tempfile::tempdir().unwrap();
     let store = open(&root);
     let source = snapshot("source");
-    let admitted = json!({"selector": {"profile": "host"}, "limit": 2});
+    let admitted = json!({"version": 1, "selector": {"profile": "host"}, "limit": 2});
     store
         .create_owned_snapshot_with_admission(&source, "owner", "workflow", &admitted)
         .unwrap();
@@ -269,4 +367,31 @@ fn corrupt_admission_never_loads_or_copies_to_a_rerun() {
         Err(StoreError::InvalidHistory(_))
     ));
     missing(&store, &request.destination.session_id);
+}
+
+#[test]
+fn unresolved_attempt_blocks_atomic_rerun_after_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, source, request) = setup(&root);
+    let attempt = ExecutionId::new("proof-attempt").unwrap();
+    store
+        .reserve_attempt_proof(&source.session_id, "owner", &attempt)
+        .unwrap();
+    drop(store);
+    let store = open(&root);
+    assert!(matches!(
+        store.commit_rerun(&request),
+        Err(StoreError::InvocationConflict)
+    ));
+    missing(&store, &request.destination.session_id);
+    assert!(
+        store
+            .settle_attempt_proof(&source.session_id, "foreign", &attempt)
+            .is_err()
+    );
+    missing(&store, &request.destination.session_id);
+    store
+        .settle_attempt_proof(&source.session_id, "owner", &attempt)
+        .unwrap();
+    store.commit_rerun(&request).unwrap();
 }

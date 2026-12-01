@@ -9,6 +9,7 @@ pub enum AgentBackend {
     Codex,
     ClaudeCode,
     CursorCli,
+    CursorAcp,
     OpenAi,
     Anthropic,
     Gemini,
@@ -23,6 +24,7 @@ impl AgentBackend {
             Self::Codex => Vendor::Codex,
             Self::ClaudeCode => Vendor::ClaudeCode,
             Self::CursorCli => Vendor::Cursor,
+            Self::CursorAcp => Vendor::CursorAcp,
             Self::OpenAi => Vendor::OpenAi,
             Self::Anthropic => Vendor::Anthropic,
             Self::Gemini => Vendor::Gemini,
@@ -39,6 +41,7 @@ impl FromStr for AgentBackend {
             "codexAgent" => Ok(Self::Codex),
             "claudeCodeAgent" => Ok(Self::ClaudeCode),
             "cursorCliAgent" => Ok(Self::CursorCli),
+            "cursorAcpAgent" => Ok(Self::CursorAcp),
             "officialOpenAISDK" => Ok(Self::OpenAi),
             "officialAnthropicSDK" => Ok(Self::Anthropic),
             "officialGeminiSDK" => Ok(Self::Gemini),
@@ -53,11 +56,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn selects_only_the_seven_planned_backends() {
+    fn selects_only_supported_agent_backends() {
         for (name, vendor) in [
             ("codexAgent", Vendor::Codex),
             ("claudeCodeAgent", Vendor::ClaudeCode),
             ("cursorCliAgent", Vendor::Cursor),
+            ("cursorAcpAgent", Vendor::CursorAcp),
             ("officialOpenAISDK", Vendor::OpenAi),
             ("officialAnthropicSDK", Vendor::Anthropic),
             ("officialGeminiSDK", Vendor::Gemini),
@@ -65,7 +69,14 @@ mod tests {
         ] {
             assert_eq!(name.parse::<AgentBackend>().unwrap().vendor(), vendor);
         }
-        for name in ["codex", "openrouter", "antigravity", "", "CodexAgent"] {
+        for name in [
+            "openCodeAgent",
+            "codex",
+            "openrouter",
+            "antigravity",
+            "",
+            "CodexAgent",
+        ] {
             assert!(name.parse::<AgentBackend>().is_err());
         }
     }

@@ -362,7 +362,7 @@ async fn loopback_serves_assets_through_admission() {
             explicit: Some(root),
             ..Default::default()
         },
-        None,
+        Some(Arc::new(Next)),
     ));
     let html = call(
         &assets,
@@ -432,6 +432,23 @@ async fn loopback_serves_assets_through_admission() {
                 .contains("cache-control: no-cache")
         );
         assert_eq!(body, if expect_body { "loopback index" } else { "" });
+    }
+    for path in ["/distributed/v1/worker", "/api/v1/pairing/redeem"] {
+        for auth in ["", "Authorization: Bearer legacy-worker-token\r\n"] {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream.write_all(format!("POST {path} HTTP/1.1\r\nHost: fixture.local\r\n{auth}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").as_bytes()).await.unwrap();
+            let mut bytes = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                stream.read_to_end(&mut bytes),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let wire = String::from_utf8(bytes).unwrap();
+            assert!(wire.starts_with("HTTP/1.1 404"), "{path}: {wire}");
+            assert!(!wire.ends_with("next"), "{path} reached fallback");
+        }
     }
     cancel.cancel();
     server.await.unwrap().unwrap();

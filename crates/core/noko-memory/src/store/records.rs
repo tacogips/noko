@@ -82,7 +82,7 @@ const WORKFLOW_QUERY: &str = "
     WHERE l.workflow_id=?1
     ORDER BY l.registered_at DESC,l.entry_id DESC LIMIT ?3";
 
-fn schema(tx: &Transaction<'_>) -> Result<(), MemoryError> {
+pub(super) fn schema(tx: &Transaction<'_>) -> Result<(), MemoryError> {
     tx.execute_batch("CREATE TABLE IF NOT EXISTS memory_record_details (entry_id INTEGER PRIMARY KEY REFERENCES memory_entries(id), node_id TEXT, registered_at TEXT NOT NULL, tags TEXT NOT NULL, related_ids TEXT NOT NULL, files TEXT NOT NULL)")?;
     let lookup_exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_record_lookup')",
@@ -177,8 +177,9 @@ impl MemoryStore<'_> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         schema(&tx)?;
         validate_links(&tx, workflow, &input.related_record_ids)?;
-        let old: Option<(Option<String>, String, String)> = tx.query_row("SELECT d.node_id,d.registered_at,d.files FROM memory_entries e JOIN memory_record_details d ON d.entry_id=e.id WHERE e.id=?1 AND e.workflow_id=?2 AND (?3 IS NULL OR d.node_id=?3)", params![record_id, workflow, node_scope], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        let (node_id, registered_at, old_files) = old.ok_or(MemoryError::InvalidId)?;
+        let old: Option<(Option<String>, String, String, String, String)> = tx.query_row("SELECT d.node_id,d.registered_at,d.files,d.tags,d.related_ids FROM memory_entries e JOIN memory_record_details d ON d.entry_id=e.id WHERE e.id=?1 AND e.workflow_id=?2 AND (?3 IS NULL OR d.node_id=?3)", params![record_id, workflow, node_scope], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+        let (node_id, registered_at, old_files, old_tags, old_related) =
+            old.ok_or(MemoryError::InvalidId)?;
         let files = match &input.files {
             Some(files) => files.clone(),
             None => serde_json::from_str(&old_files)?,
@@ -195,6 +196,15 @@ impl MemoryStore<'_> {
                 serde_json::to_string(&files)?,
                 record_id
             ],
+        )?;
+        let metadata_changed = serde_json::from_str::<Vec<String>>(&old_tags)? != input.tags
+            || serde_json::from_str::<Vec<i64>>(&old_related)? != input.related_record_ids
+            || serde_json::from_str::<Vec<Value>>(&old_files)? != files;
+        super::snapshot::record_updated(
+            &tx,
+            record_id,
+            &serde_json::to_string(&input.payload)?,
+            metadata_changed,
         )?;
         tx.commit()?;
         Ok(MemoryRecord {

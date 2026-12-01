@@ -1,5 +1,5 @@
 use async_graphql::{EmptySubscription, Request, Schema, async_trait::async_trait};
-use noko_graphql::{Scope, ask::BotOrigin, bots::BotPrincipal, providers::*};
+use noko_graphql::{Scope, providers::*};
 use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct Mock {
@@ -82,26 +82,6 @@ impl ProvidersProvider for Mock {
             Ok(sample())
         }
     }
-    async fn pairing_grants(
-        &self,
-        principal: &BotPrincipal,
-    ) -> Result<PairingGrantListPayload, ProviderError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("pairing_grants:{}", principal.id));
-        Ok(PairingGrantListPayload { grants: vec![] })
-    }
-    async fn remotes(&self, principal: &BotPrincipal) -> Result<RemoteListPayload, ProviderError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("remotes:{}", principal.id));
-        Ok(RemoteListPayload {
-            active: "local".into(),
-            remotes: vec![],
-        })
-    }
     async fn refresh_providers(
         &self,
         principal: &BotPrincipal,
@@ -144,80 +124,6 @@ impl ProvidersProvider for Mock {
             origin: None,
         })
     }
-    async fn mint_pairing_code(
-        &self,
-        principal: &BotPrincipal,
-        input: MintPairingCodeInput,
-    ) -> Result<PairingCodePayload, ProviderError> {
-        assert_eq!(input.address, "local");
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("mint_pairing_code:{}", principal.id));
-        Ok(PairingCodePayload {
-            code: "one-time".into(),
-            expires_at: "later".into(),
-            address: "local".into(),
-            scope: "read".into(),
-        })
-    }
-    async fn revoke_pairing_grant(
-        &self,
-        principal: &BotPrincipal,
-        input: RevokePairingGrantInput,
-    ) -> Result<PairingGrantListPayload, ProviderError> {
-        assert_eq!(input.grant_id, "g");
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("revoke_pairing_grant:{}", principal.id));
-        Ok(PairingGrantListPayload { grants: vec![] })
-    }
-    async fn add_remote(
-        &self,
-        principal: &BotPrincipal,
-        input: AddRemoteInput,
-    ) -> Result<RemoteListPayload, ProviderError> {
-        assert_eq!((&*input.name, &*input.code), ("n", "c"));
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("add_remote:{}", principal.id));
-        Ok(RemoteListPayload {
-            active: "local".into(),
-            remotes: vec![],
-        })
-    }
-    async fn remove_remote(
-        &self,
-        principal: &BotPrincipal,
-        input: RemoveRemoteInput,
-    ) -> Result<RemoteListPayload, ProviderError> {
-        assert_eq!(input.name, "n");
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("remove_remote:{}", principal.id));
-        Ok(RemoteListPayload {
-            active: "local".into(),
-            remotes: vec![],
-        })
-    }
-    async fn use_remote(
-        &self,
-        principal: &BotPrincipal,
-        input: UseRemoteInput,
-    ) -> Result<RemoteListPayload, ProviderError> {
-        assert_eq!(input.name, "n");
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("use_remote:{}", principal.id));
-        Ok(RemoteListPayload {
-            active: "local".into(),
-            remotes: vec![],
-        })
-    }
 }
 fn request(query: &str, scope: Scope) -> Request {
     Request::new(query).data(BotPrincipal {
@@ -249,8 +155,6 @@ async fn operations_enforce_scope_and_forward_trusted_principal() {
             Scope::Read,
         ),
         ("{ providers { providers { instanceId } } }", Scope::Read),
-        ("{ pairingGrants { grants { grantId } } }", Scope::Admin),
-        ("{ remotes { active } }", Scope::Admin),
         (
             "mutation { refreshProviders(input: {}) { providers { instanceId } } }",
             Scope::Operate,
@@ -259,42 +163,15 @@ async fn operations_enforce_scope_and_forward_trusted_principal() {
             "mutation { removeProviderInstance(input: {instanceId: \"x\"}) { providers { instanceId } } }",
             Scope::Admin,
         ),
-        (
-            "mutation { mintPairingCode(input: {address: \"local\"}) { code } }",
-            Scope::Admin,
-        ),
-        (
-            "mutation { revokePairingGrant(input: {grantId: \"g\"}) { grants { grantId } } }",
-            Scope::Admin,
-        ),
-        (
-            "mutation { addRemote(input: {name: \"n\", code: \"c\"}) { active } }",
-            Scope::Admin,
-        ),
-        (
-            "mutation { removeRemote(input: {name: \"n\"}) { active } }",
-            Scope::Admin,
-        ),
-        (
-            "mutation { useRemote(input: {name: \"n\"}) { active } }",
-            Scope::Admin,
-        ),
     ];
     let sdl = schema.sdl();
     for signature in [
-        "modelCatalog(providerInstanceId: String, remote: String): ModelCatalogPayload!",
-        "providers(remote: String): ProviderListPayload!",
-        "provider(instanceId: String!, remote: String): ProviderPayload!",
-        "pairingGrants: PairingGrantListPayload!",
-        "remotes: RemoteListPayload!",
+        "modelCatalog(providerInstanceId: String): ModelCatalogPayload!",
+        "providers: ProviderListPayload!",
+        "provider(instanceId: String!): ProviderPayload!",
         "refreshProviders(input: RefreshProvidersInput!): ProviderListPayload!",
         "saveProviderInstance(input: SaveProviderInstanceInput!): ProviderPayload!",
         "removeProviderInstance(input: RemoveProviderInstanceInput!): ProviderListPayload!",
-        "mintPairingCode(input: MintPairingCodeInput!): PairingCodePayload!",
-        "revokePairingGrant(input: RevokePairingGrantInput!): PairingGrantListPayload!",
-        "addRemote(input: AddRemoteInput!): RemoteListPayload!",
-        "removeRemote(input: RemoveRemoteInput!): RemoteListPayload!",
-        "useRemote(input: UseRemoteInput!): RemoteListPayload!",
     ] {
         assert!(sdl.contains(signature), "missing SDL {signature}");
     }
@@ -328,13 +205,6 @@ async fn operations_enforce_scope_and_forward_trusted_principal() {
             .iter()
             .all(|call| call.ends_with(":trusted"))
     );
-    for query in [
-        "{ pairingGrants { grants { grantId } } }",
-        "{ remotes { active } }",
-    ] {
-        let result = schema.execute(request(query, Scope::Read)).await;
-        assert_eq!(result.errors[0].message, "scope_insufficient");
-    }
     let result = schema
         .execute(request(
             "mutation { refreshProviders(input: {}) { providers { instanceId } } }",
@@ -342,7 +212,9 @@ async fn operations_enforce_scope_and_forward_trusted_principal() {
         ))
         .await;
     assert_eq!(result.errors[0].message, "scope_insufficient");
-    let result = schema.execute(Request::new("{ remotes { active } }")).await;
+    let result = schema
+        .execute(Request::new("{ providers { providers { instanceId } } }"))
+        .await;
     assert_eq!(result.errors[0].message, "unauthenticated");
     let result = schema
         .execute(request(

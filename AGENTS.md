@@ -212,6 +212,8 @@ This is noko - a Rust project with mise-managed development environment.
 
 **Cargo Output Configuration**: When running cargo commands, use `CARGO_TERM_QUIET=true` to reduce noise. For nextest, use `NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1`.
 
+**Quiet workflow monitoring**: Use `mise exec -- <command>` for Cargo and Riela so the project config supplies the Rust environment. Save Riela events and stderr under the run directory in `target/`. Use `mise run --quiet riela:status -- <run-dir>...` when no execution handle is available (add `--wait-seconds 30` after `--` to wait for the first exit). Prefer a bounded wait on an existing handle and read detailed logs only for failures or decisions. When a required objective must be reread, keep the read to the instructions needed for the decision and avoid echoing the file in routine status checks.
+
 ## Design Documentation
 
 **IMPORTANT**: When creating design documents, you (the LLM model) MUST follow the design-doc skill.

@@ -13,7 +13,7 @@ structure SemVer where
 def semVerGe (a b : SemVer) : Bool :=
   a.major > b.major || (a.major == b.major &&
     (a.minor > b.minor || (a.minor == b.minor && a.patch >= b.patch)))
-inductive Platform where | macos | linux deriving DecidableEq, BEq
+inductive Platform where | darwinArm64 | darwinX64 | linuxArm64 | linuxX64 deriving DecidableEq, BEq
 inductive SandboxMode where | auto | seatbelt | bubblewrap | container deriving DecidableEq, BEq
 inductive ManifestSandboxField where | mode (value : SandboxMode) | noneRejected deriving DecidableEq, BEq
 inductive WorkflowIdKind where | excluded | allowed deriving DecidableEq, BEq
@@ -41,23 +41,42 @@ def validExecutable (s : String) : Bool :=
     s.toList.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'z') ||
       ('A' ≤ c && c ≤ 'Z') || c == '-' || c == '_' || c == '.' || c == '/')
 
+def isExcludedCommandName (s : String) : Bool :=
+  ["apple", "kaiba", "monja"].any (·.isPrefixOf s) ||
+  ["noko", "all", "local"].contains s
+
 structure ActionSpec where
   name : String
   workflowIds : List String
   pinnedExecutable : String
   declaredHostScopes : List HostScope
   deriving DecidableEq
+structure CommandSpec where
+  name : String
+  pinnedExecutable : String
+  declaredHostScopes : List HostScope
+  fixedArgs : List String := []
+  timeoutSeconds : Nat := 120
+  deriving DecidableEq
 structure PluginManifest where
   id : PluginId
   actions : List ActionSpec
+  commands : List CommandSpec := []
   sandbox : ManifestSandboxField
   platforms : List Platform
   minNokoVersion : SemVer
   deriving DecidableEq
 
+def supportsCmd (m : PluginManifest) : Bool := !m.commands.isEmpty
+
 def manifestValid (platform : Platform) (version : SemVer) (m : PluginManifest) : Bool :=
-  validPluginId m.id && m.actions.all (fun a => validSlug a.name && validExecutable a.pinnedExecutable && a.workflowIds.all validWorkflowId) &&
-  (m.actions.map (·.name)).Nodup && m.sandbox != .noneRejected &&
+  validPluginId m.id &&
+  m.actions.all (fun a => validSlug a.name && validExecutable a.pinnedExecutable && a.workflowIds.all validWorkflowId) &&
+  (m.actions.map (·.name)).Nodup &&
+  m.commands.all (fun c => validSlug c.name && !isExcludedCommandName c.name &&
+    validExecutable c.pinnedExecutable && 1 ≤ c.timeoutSeconds && c.timeoutSeconds ≤ 3600) &&
+  (m.commands.map (·.name)).Nodup &&
+  m.sandbox != .noneRejected &&
   m.platforms.contains platform && semVerGe version m.minNokoVersion
 
 def validateManifest (hostPlatform : Platform) (hostVer : SemVer) (m : PluginManifest) : Except String PluginManifest :=
@@ -66,14 +85,19 @@ def validateManifest (hostPlatform : Platform) (hostVer : SemVer) (m : PluginMan
 theorem validateManifest_sound {p v m result} (h : validateManifest p v m = .ok result) :
     result = m ∧ validPluginId m.id = true ∧
     m.actions.all (fun a => validSlug a.name && validExecutable a.pinnedExecutable && a.workflowIds.all validWorkflowId) = true ∧
-    (m.actions.map (·.name)).Nodup ∧ (m.sandbox != .noneRejected) = true ∧
+    (m.actions.map (·.name)).Nodup ∧
+    m.commands.all (fun c => validSlug c.name && !isExcludedCommandName c.name &&
+      validExecutable c.pinnedExecutable && 1 ≤ c.timeoutSeconds && c.timeoutSeconds ≤ 3600) = true ∧
+    (m.commands.map (·.name)).Nodup ∧
+    (m.sandbox != .noneRejected) = true ∧
     m.platforms.contains p = true ∧ semVerGe v m.minNokoVersion = true := by
   unfold validateManifest at h
   split at h
   · rename_i valid
     cases h
     simp only [manifestValid, Bool.and_eq_true] at valid
-    exact ⟨rfl, valid.1.1.1.1.1, valid.1.1.1.1.2, of_decide_eq_true valid.1.1.1.2, valid.1.1.2, valid.1.2, valid.2⟩
+    exact ⟨rfl, valid.1.1.1.1.1.1.1, valid.1.1.1.1.1.1.2, of_decide_eq_true valid.1.1.1.1.1.2,
+      valid.1.1.1.1.2, of_decide_eq_true valid.1.1.1.2, valid.1.1.2, valid.1.2, valid.2⟩
   · contradiction
 
 theorem validateManifest_excludes_workflows {p v m result} (h : validateManifest p v m = .ok result)
@@ -247,8 +271,381 @@ theorem authorizeHostCall_scoped_iff (t : HostTransport) (ctx : PluginInvocation
   | none => simp [authorizeHostCall, and_assoc]
   | some id => simp [authorizeHostCall, and_assoc]
 
+inductive CatalogOrigin where
+  | defaultCatalog
+  | customRegistry (name : String)
+  | localSource
+  deriving DecidableEq, BEq
+
+inductive InstallScope where
+  | user
+  | project
+  deriving DecidableEq, BEq
+
+structure ReleaseId where
+  origin : CatalogOrigin
+  pluginId : PluginId
+  version : SemVer
+  target : Platform
+  sha256 : String
+  deriving DecidableEq, BEq
+
+inductive PackageInstallState where
+  | available (autoInstallSuppressed : Bool)
+  | installed (enabled : Bool) (generation : Nat)
+  | linked (enabled : Bool)
+  deriving DecidableEq, BEq
+
+structure CatalogPackage where
+  id : PluginId
+  scope : InstallScope
+  release : ReleaseId
+  state : PackageInstallState
+  manifest : PluginManifest
+  deriving DecidableEq
+
+inductive DownloadError where
+  | alreadyInstalledOrLinked
+  | manifestIdMismatch
+  | trustAnchorInvalid
+  | checksumMismatch
+  | platformUnsupported
+  deriving DecidableEq
+
+def downloadCatalogPackage
+    (hostPlatform : Platform) (hostVer : SemVer)
+    (trustVerified digestVerified : Bool) (pkg : CatalogPackage) :
+    Except DownloadError CatalogPackage :=
+  match pkg.state with
+  | .available _ =>
+    if pkg.id != pkg.manifest.id || pkg.release.pluginId != pkg.id then .error .manifestIdMismatch
+    else if !manifestValid hostPlatform hostVer pkg.manifest then .error .platformUnsupported
+    else if !trustVerified then .error .trustAnchorInvalid
+    else if !digestVerified then .error .checksumMismatch
+    else .ok { pkg with state := .installed true 1 }
+  | .installed _ _ | .linked _ => .error .alreadyInstalledOrLinked
+
+def uninstallCatalogPackage (pkg : CatalogPackage) : Except String CatalogPackage :=
+  match pkg.state with
+  | .installed _ _ => .ok { pkg with state := .available true }
+  | .linked _ => .error "linked"
+  | .available _ => .error "not installed"
+
+def matchesCatalogFilter (cmdOnly installedOnly availableOnly : Bool) (pkg : CatalogPackage) : Bool :=
+  (!cmdOnly || supportsCmd pkg.manifest) &&
+  (!installedOnly || (match pkg.state with | .installed _ _ | .linked _ => true | .available _ => false)) &&
+  (!availableOnly || (match pkg.state with | .available _ => true | _ => false))
+
+def searchCatalog (catalog : List CatalogPackage) (cmdOnly installedOnly availableOnly : Bool) : List CatalogPackage :=
+  catalog.filter (matchesCatalogFilter cmdOnly installedOnly availableOnly)
+
+theorem downloadCatalogPackage_requires_id_match
+    (p : Platform) (v : SemVer) (t d : Bool) (pkg : CatalogPackage) (sup : Bool)
+    (ha : pkg.state = .available sup) (hm : pkg.id ≠ pkg.manifest.id) :
+    downloadCatalogPackage p v t d pkg = .error .manifestIdMismatch := by
+  have hne : (pkg.id != pkg.manifest.id) = true := bne_iff_ne.mpr hm
+  simp [downloadCatalogPackage, ha, hne]
+
+theorem downloadCatalogPackage_requires_trust_and_digest
+    (p : Platform) (v : SemVer) (pkg : CatalogPackage) (sup : Bool)
+    (ha : pkg.state = .available sup)
+    (hid : pkg.id = pkg.manifest.id) (hrid : pkg.release.pluginId = pkg.id)
+    (hv : manifestValid p v pkg.manifest = true) :
+    downloadCatalogPackage p v false true pkg = .error .trustAnchorInvalid ∧
+    downloadCatalogPackage p v true false pkg = .error .checksumMismatch := by
+  constructor <;> simp [downloadCatalogPackage, ha, hid, hrid, hv]
+
+theorem uninstallCatalogPackage_suppresses_auto_install
+    (pkg : CatalogPackage) (en : Bool) (gen : Nat) (hs : pkg.state = .installed en gen) :
+    uninstallCatalogPackage pkg = .ok { pkg with state := .available true } := by
+  simp [uninstallCatalogPackage, hs]
+
+abbrev CommandPath := List String
+
+/-- Host-owned canonical subcommand extraction over final child argv, skipping known
+    value-taking global flags (e.g. `--timeout-ms 5000 digest` -> `["digest"]`). -/
+def extractCanonicalSubcommands (valueFlags : List String) : List String → List String
+  | [] => []
+  | tok :: rest =>
+    if tok == "--" then rest
+    else if valueFlags.contains tok then
+      match rest with
+      | [] => []
+      | _ :: tail => extractCanonicalSubcommands valueFlags tail
+    else if tok.toList.head? == some '-' then
+      extractCanonicalSubcommands valueFlags rest
+    else
+      tok :: extractCanonicalSubcommands valueFlags rest
+
+structure PluginExecConfig where
+  deniedCommands : List CommandPath
+  sandbox : Bool := true
+  unsandboxedReleases : List ReleaseId := []
+  autoInstall : Bool := true
+  deriving DecidableEq
+
+def effectiveExecConfig (userCfg projectCfg : PluginExecConfig) (offlineFlag : Bool) : PluginExecConfig :=
+  { deniedCommands := userCfg.deniedCommands ++ projectCfg.deniedCommands
+    sandbox := userCfg.sandbox
+    unsandboxedReleases := userCfg.unsandboxedReleases
+    autoInstall := userCfg.autoInstall && projectCfg.autoInstall && !offlineFlag }
+
+def isTokenPrefix : List String → List String → Bool
+  | [], _ => true
+  | _ :: _, [] => false
+  | p :: ps, t :: ts => p == t && isTokenPrefix ps ts
+
+def isDeniedCommand
+    (cfg : PluginExecConfig) (valueFlags : List String)
+    (cmdName : String) (finalChildArgv : List String) : Bool :=
+  let invoked := cmdName :: extractCanonicalSubcommands valueFlags finalChildArgv
+  cfg.deniedCommands.any (fun rule => !rule.isEmpty && isTokenPrefix rule invoked)
+
+theorem effectiveExecConfig_project_cannot_relax_denials
+    (userCfg projectCfg : PluginExecConfig) (offline : Bool)
+    (vf : List String) (cmdName : String) (argv : List String)
+    (h : isDeniedCommand userCfg vf cmdName argv = true) :
+    isDeniedCommand (effectiveExecConfig userCfg projectCfg offline) vf cmdName argv = true := by
+  simp only [isDeniedCommand, effectiveExecConfig, List.any_append, Bool.or_eq_true]
+  exact Or.inl h
+
+theorem effectiveExecConfig_project_cannot_disable_sandbox
+    (userCfg projectCfg : PluginExecConfig) (offline : Bool) :
+    (effectiveExecConfig userCfg projectCfg offline).sandbox = userCfg.sandbox ∧
+    (effectiveExecConfig userCfg projectCfg offline).unsandboxedReleases = userCfg.unsandboxedReleases :=
+  ⟨rfl, rfl⟩
+
+theorem isDeniedCommand_blocks_whole_command
+    (cfg : PluginExecConfig) (vf : List String) (cmdName : String) (argv : List String)
+    (h : [cmdName] ∈ cfg.deniedCommands) :
+    isDeniedCommand cfg vf cmdName argv = true := by
+  simp only [isDeniedCommand, List.any_eq_true]
+  exact ⟨[cmdName], h, by simp [isTokenPrefix]⟩
+
+theorem isDeniedCommand_blocks_subcommand_after_global_flag
+    (cfg : PluginExecConfig) (vf : List String) (cmdName flag val sub : String) (rest : List String)
+    (hflag : flag ≠ "--") (hf : flag ∈ vf)
+    (hsub : sub ≠ "--") (hvf : sub ∉ vf) (hs : sub.toList.head? ≠ some '-')
+    (hd : [cmdName, sub] ∈ cfg.deniedCommands) :
+    isDeniedCommand cfg vf cmdName (flag :: val :: sub :: rest) = true := by
+  simp only [isDeniedCommand, List.any_eq_true]
+  refine ⟨[cmdName, sub], hd, ?_⟩
+  simp only [List.isEmpty_cons, Bool.not_false, Bool.true_and, isTokenPrefix, beq_self_eq_true, Bool.true_and]
+  unfold extractCanonicalSubcommands
+  simp only [hflag, hf, ↓reduceIte, beq_iff_eq, List.elem_eq_mem, decide_eq_true_eq]
+  unfold extractCanonicalSubcommands
+  simp [hsub, hvf, hs, isTokenPrefix]
+
+structure ResolvedExecTarget where
+  pkg : CatalogPackage
+  cmd : CommandSpec
+  deriving DecidableEq
+
+def packageCommandMatches (pkg : CatalogPackage) (cmdName : String) : List ResolvedExecTarget :=
+  if pkg.id == pkg.manifest.id && pkg.release.pluginId == pkg.id then
+    (pkg.manifest.commands.filter (fun c => c.name == cmdName)).map (fun c => ⟨pkg, c⟩)
+  else []
+
+def isPackageActiveForExec (pkg : CatalogPackage) : Bool :=
+  match pkg.state with
+  | .installed true _ => true
+  | .linked true => true
+  | .available false => true
+  | .installed false _ | .linked false | .available true => false
+
+def resolveExecTarget (catalog : List CatalogPackage) (cmdName : String) : Except ResolveError ResolvedExecTarget :=
+  if isExcludedCommandName cmdName then .error .excluded
+  else
+    let active := (catalog.filter isPackageActiveForExec).flatMap (fun p => packageCommandMatches p cmdName)
+    match active with
+    | [] =>
+      if (catalog.flatMap (fun p => packageCommandMatches p cmdName)).isEmpty then .error .notFound
+      else .error .disabled
+    | [t] => .ok t
+    | _ :: _ :: _ => .error .ambiguous
+
+theorem packageCommandMatches_empty_when_no_commands (pkg : CatalogPackage) (cmdName : String)
+    (h : supportsCmd pkg.manifest = false) : packageCommandMatches pkg cmdName = [] := by
+  simp only [supportsCmd, Bool.not_eq_false', List.isEmpty_iff] at h
+  simp [packageCommandMatches, h]
+
+inductive ExecPlanError where
+  | deniedByConfig
+  | resolution (err : ResolveError)
+  | installBlocked
+  | trustAnchorInvalid
+  | checksumMismatch
+  | sandboxRequiredButUnavailable
+  deriving DecidableEq
+
+structure ExecPlan where
+  release : ReleaseId
+  pinnedExecutable : String
+  finalArgv : List String
+  useSandbox : Bool
+  issuePluginToken : Bool
+  downloaded : Bool
+  hookFreeInstall : Bool
+  deriving DecidableEq
+
+def canRunUnconfined (cfg : PluginExecConfig) (pkg : CatalogPackage) : Bool :=
+  match pkg.state with
+  | .installed true _ =>
+    pkg.scope == .user && !cfg.sandbox && cfg.unsandboxedReleases.contains pkg.release
+  | _ => false
+
+def planPluginExec
+    (catalog : List CatalogPackage) (hostPlatform : Platform) (hostVer : SemVer)
+    (userCfg projectCfg : PluginExecConfig) (offline : Bool)
+    (valueFlags : List String) (cmdName : String) (callerArgs : List String)
+    (trustVerified digestVerified : ReleaseId → Bool) (sandboxAvailable : Bool) :
+    Except ExecPlanError ExecPlan :=
+  let cfg := effectiveExecConfig userCfg projectCfg offline
+  match resolveExecTarget catalog cmdName with
+  | .error e => .error (.resolution e)
+  | .ok target =>
+    let finalArgv := target.cmd.fixedArgs ++ callerArgs
+    if isDeniedCommand cfg valueFlags cmdName finalArgv then .error .deniedByConfig
+    else
+      match target.pkg.state with
+      | .installed true _ | .linked true =>
+        let useSandbox := !canRunUnconfined cfg target.pkg
+        if useSandbox && !sandboxAvailable then .error .sandboxRequiredButUnavailable
+        else .ok ⟨target.pkg.release, target.cmd.pinnedExecutable, finalArgv, useSandbox, useSandbox, false, false⟩
+      | .available false =>
+        if !cfg.autoInstall then .error .installBlocked
+        else if !manifestValid hostPlatform hostVer target.pkg.manifest then .error .installBlocked
+        else if !trustVerified target.pkg.release then .error .trustAnchorInvalid
+        else if !digestVerified target.pkg.release then .error .checksumMismatch
+        else if !sandboxAvailable then .error .sandboxRequiredButUnavailable
+        else .ok ⟨target.pkg.release, target.cmd.pinnedExecutable, finalArgv, true, true, true, true⟩
+      | _ => .error (.resolution .disabled)
+
+theorem planPluginExec_unconfined_never_issues_plugin_token
+    (catalog : List CatalogPackage) (hp : Platform) (hv : SemVer)
+    (uCfg pCfg : PluginExecConfig) (offline : Bool) (vf : List String)
+    (cmdName : String) (args : List String) (tv dv : ReleaseId → Bool) (sb : Bool) (plan : ExecPlan)
+    (h : planPluginExec catalog hp hv uCfg pCfg offline vf cmdName args tv dv sb = .ok plan) :
+    plan.issuePluginToken = plan.useSandbox := by
+  unfold planPluginExec at h
+  cases hr : resolveExecTarget catalog cmdName with
+  | error e => simp [hr] at h
+  | ok target =>
+    simp only [hr] at h
+    split at h
+    · contradiction
+    · cases hs : target.pkg.state with
+      | installed en gen =>
+        cases en with
+        | false => simp [hs] at h
+        | true =>
+          simp only [hs] at h
+          split at h <;> (try contradiction)
+          cases h; rfl
+      | linked en =>
+        cases en with
+        | false => simp [hs] at h
+        | true =>
+          simp only [hs] at h
+          split at h <;> (try contradiction)
+          cases h; rfl
+      | available sup =>
+        cases sup with
+        | true => simp [hs] at h
+        | false =>
+          simp only [hs] at h
+          repeat (split at h <;> try contradiction)
+          cases h; rfl
+
+theorem planPluginExec_newly_downloaded_always_sandboxed_and_hook_free
+    (catalog : List CatalogPackage) (hp : Platform) (hv : SemVer)
+    (uCfg pCfg : PluginExecConfig) (offline : Bool) (vf : List String)
+    (cmdName : String) (args : List String) (tv dv : ReleaseId → Bool) (sb : Bool) (plan : ExecPlan)
+    (h : planPluginExec catalog hp hv uCfg pCfg offline vf cmdName args tv dv sb = .ok plan)
+    (hd : plan.downloaded = true) :
+    plan.useSandbox = true ∧ plan.hookFreeInstall = true ∧ tv plan.release = true ∧ dv plan.release = true := by
+  unfold planPluginExec at h
+  cases hr : resolveExecTarget catalog cmdName with
+  | error e => simp [hr] at h
+  | ok target =>
+    simp only [hr] at h
+    split at h
+    · contradiction
+    · cases hs : target.pkg.state with
+      | installed en gen =>
+        cases en with
+        | false => simp [hs] at h
+        | true =>
+          simp only [hs] at h
+          split at h <;> (try contradiction)
+          cases h; simp at hd
+      | linked en =>
+        cases en with
+        | false => simp [hs] at h
+        | true =>
+          simp only [hs] at h
+          split at h <;> (try contradiction)
+          cases h; simp at hd
+      | available sup =>
+        cases sup with
+        | true => simp [hs] at h
+        | false =>
+          simp only [hs] at h
+          split at h; · contradiction
+          split at h; · contradiction
+          split at h; · contradiction
+          split at h; · contradiction
+          split at h; · contradiction
+          cases h
+          simp_all
+
 example : effectiveScopes ["read", "write"] ["read"] = ["read"] := by decide
 example : authorizeHostCall .apiHttp ⟨"p", ["read"], true, true⟩ (.scoped (some "p") "read") = true := by decide
 example : authorizeHostCall .pluginSocket ⟨"p", ["read"], true, true⟩ .ownerControl = false := by decide
+example : isDeniedCommand ⟨[["x-writer"], ["x-reader", "digest"]], true, [], true⟩ ["--timeout-ms"] "x-reader" ["--timeout-ms", "5000", "digest"] = true := by decide
+example : isDeniedCommand ⟨[["x-writer"], ["x-reader", "digest"]], true, [], true⟩ ["--timeout-ms"] "x-reader" ["--timeout-ms", "5000", "health"] = false := by decide
+
+section GitPublishBranch
+
+inductive PublishRemoteObservation where
+  | absent | current | different | unknown
+  deriving DecidableEq, Repr
+
+inductive PublishPlan where
+  | createWithAbsentLease | alreadyCurrent | checkExistingAncestor | refuse
+  deriving DecidableEq, Repr
+
+/-- The host has already checked the repository binding and local divergence. -/
+def selectPublishPlan (destinationApproved branchAllowed tracking allowCreate exactBranch : Bool)
+    (remote : PublishRemoteObservation) : PublishPlan :=
+  if destinationApproved && branchAllowed && (tracking || (allowCreate && exactBranch)) then
+    match remote with
+    | .absent => if allowCreate && exactBranch then .createWithAbsentLease else .refuse
+    | .current => .alreadyCurrent
+    | .different => if tracking then .checkExistingAncestor else .refuse
+    | .unknown => .refuse
+  else .refuse
+
+theorem publish_creation_requires_exact_branch (destinationApproved branchAllowed tracking allowCreate : Bool)
+    (remote : PublishRemoteObservation) :
+    selectPublishPlan destinationApproved branchAllowed tracking allowCreate false remote ≠ .createWithAbsentLease := by
+  cases destinationApproved <;> cases branchAllowed <;> cases tracking <;>
+    cases allowCreate <;> cases remote <;> decide
+
+theorem unknown_observation_never_authorizes_publish
+    (destinationApproved branchAllowed tracking allowCreate exactBranch : Bool) :
+    selectPublishPlan destinationApproved branchAllowed tracking allowCreate exactBranch .unknown = .refuse := by
+  simp [selectPublishPlan]
+
+theorem untracked_publish_never_updates_existing_remote
+    (destinationApproved branchAllowed allowCreate exactBranch : Bool) :
+    selectPublishPlan destinationApproved branchAllowed false allowCreate exactBranch .different = .refuse := by
+  simp [selectPublishPlan]
+
+theorem exact_creation_grant_can_publish_missing_branch (tracking : Bool) :
+    selectPublishPlan true true tracking true true .absent = .createWithAbsentLease := by
+  simp [selectPublishPlan]
+
+end GitPublishBranch
 
 end NokoSpec.Services.PluginSystem

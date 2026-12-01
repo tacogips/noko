@@ -12,3 +12,5 @@ pub mod lineexchange;
 pub mod openai;
 pub mod openrouter;
 pub mod proc;
+
+pub mod acp_external;

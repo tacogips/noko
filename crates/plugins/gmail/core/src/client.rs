@@ -79,12 +79,40 @@ fn require_pinned(url: &str, headers: &HeaderMap) -> Result<(), GmailHttpError> 
 #[derive(Clone)]
 pub struct GmailHttpClient {
     request_timeout: Duration,
+    #[cfg(test)]
+    loopback_origin: Option<String>,
 }
 
 impl GmailHttpClient {
     #[must_use]
     pub fn new(request_timeout: Duration) -> Self {
-        Self { request_timeout }
+        Self {
+            request_timeout,
+            #[cfg(test)]
+            loopback_origin: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_loopback(request_timeout: Duration, origin: &str) -> Self {
+        let url = Url::parse(origin).expect("loopback origin");
+        assert_eq!(url.scheme(), "http");
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        assert_eq!(url.path(), "/");
+        assert!(url.query().is_none() && url.fragment().is_none());
+        Self {
+            request_timeout,
+            loopback_origin: Some(origin.trim_end_matches('/').to_owned()),
+        }
+    }
+
+    #[cfg(test)]
+    fn to_loopback(&self, mut request: Request<Bytes>) -> Request<Bytes> {
+        if let Some(origin) = &self.loopback_origin {
+            let target = request.uri().path_and_query().expect("request target");
+            *request.uri_mut() = format!("{origin}{target}").parse().expect("loopback URI");
+        }
+        request
     }
 
     /// Read one Gmail response with a strict maximum response body size.
@@ -96,6 +124,8 @@ impl GmailHttpClient {
         cancel: &CancellationToken,
     ) -> Result<GmailResponse, GmailHttpError> {
         let request = request(Method::GET, url, headers, Bytes::new())?;
+        #[cfg(test)]
+        let request = self.to_loopback(request);
         self.dispatch_get(request, limit, cancel).await
     }
 
@@ -155,6 +185,8 @@ impl GmailHttpClient {
         if cancel.is_cancelled() {
             return Err(GmailHttpError::Cancelled);
         }
+        #[cfg(test)]
+        let request = self.to_loopback(request);
         let deadline = self.request_timeout.min(Duration::from_secs(30));
         let task = tokio::spawn(async move {
             let client = HttpxClient::new(ClientOptions {

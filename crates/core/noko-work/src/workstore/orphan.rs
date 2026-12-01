@@ -1,7 +1,7 @@
 //! Transactional orphan fencing.
 use chrono::{DateTime, SecondsFormat, Utc};
 use noko_session::model::{FailureKind, SessionId, SessionStatus};
-use noko_store_sqlite::{Tx, session};
+use noko_store_sqlite::{Tx, attempt_proof, session};
 use rusqlite::OptionalExtension;
 
 use crate::{
@@ -223,6 +223,7 @@ fn fence_inner(tx: &Tx<'_>, session_id: &str, now: DateTime<Utc>) -> Result<u64,
     snapshot.failure_kind = Some(FailureKind::Unknown("leaseLost".into()));
     snapshot.updated_at = now;
     session::save(tx, &snapshot).map_err(backend)?;
+    attempt_proof::fence_claims_in(tx, &id).map_err(backend)?;
     attempt.outcome = Some(
         crate::evidence::projector::project(&attempt.id, &snapshot, &[])
             .map_err(backend)?

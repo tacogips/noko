@@ -19,8 +19,8 @@ use noko_clock::SystemClock;
 use noko_graphql::{
     Scope,
     execution::{
-        ExecutionFactory, ExecutionMutation, ExecutionPrincipal, ExecutionQuery,
-        ExecutionRejection, NativeDispatchFactory, NativeHost, NativeInputs,
+        DirectDriverRegistration, ExecutionFactory, ExecutionMutation, ExecutionPrincipal,
+        ExecutionQuery, ExecutionRejection, NativeDispatchFactory, NativeHost, NativeInputs,
         SqliteExecutionProvider, TrustedWorkflow,
     },
 };
@@ -41,9 +41,9 @@ use noko_sandbox::{
     NetworkPolicy, SandboxBackend, SandboxIpcProfile, SandboxPolicy,
 };
 use noko_session::{
-    AdapterError, AdapterFuture, Attachment, AttachmentProjector, ExecutionId, ExecutionStatus,
-    NodeOutcome, NodePayload, ProjectedAttachment, ProjectionError, SessionId, SessionSnapshot,
-    SessionStatus, StepExecution, ToolPolicy, ToolPolicyPreset,
+    AdapterError, AdapterFuture, Attachment, AttachmentProjector, ExecutionId, NodeOutcome,
+    NodePayload, ProjectedAttachment, ProjectionError, SessionId, SessionSnapshot, StepExecution,
+    ToolPolicy, ToolPolicyPreset,
 };
 use noko_store_sqlite::{SqliteStore, schema};
 use noko_workflow::{
@@ -77,7 +77,10 @@ impl Drop for FixtureRoot {
 
 #[derive(Default)]
 struct Observations {
+    mismatch: AtomicUsize,
     native_inputs: AtomicUsize,
+    #[cfg(target_os = "linux")]
+    broker_inputs: AtomicUsize,
     native_command_admissions: AtomicUsize,
     subprocesses: AtomicUsize,
     fallback_launches: AtomicUsize,
@@ -89,7 +92,43 @@ struct FixtureHost {
     seen: Arc<Observations>,
 }
 
+#[cfg(target_os = "linux")]
+struct UnusedBrokerPort;
+#[cfg(target_os = "linux")]
+impl noko_adapter::LinuxBrokerPort for UnusedBrokerPort {
+    fn execute<'a>(
+        &'a self,
+        _: noko_adapter::LinuxBrokerExecution<'a>,
+    ) -> Pin<Box<dyn Future<Output = noko_adapter::LinuxBrokerReport> + Send + 'a>> {
+        unreachable!("mismatched target must fail before calling the broker")
+    }
+}
+
 impl NativeHost for FixtureHost {
+    #[cfg(target_os = "linux")]
+    fn linux_broker(
+        &self,
+        node: &NodeId,
+    ) -> Result<Option<Arc<noko_adapter::LinuxBroker>>, ExecutionRejection> {
+        assert_eq!(node.as_str(), "native");
+        self.seen.broker_inputs.fetch_add(1, Ordering::SeqCst);
+        let engine = noko_sandbox::mount_broker::HostEngineConfig::new(
+            "/nonexistent/fixture-engine.sock".into(),
+            0,
+            0,
+            noko_sandbox::mount_broker::EngineGeneration::new("fixture").unwrap(),
+        )
+        .unwrap();
+        Ok(Some(Arc::new(
+            noko_adapter::LinuxBroker::new(
+                Arc::new(engine),
+                ContainerRuntime::Podman,
+                "/opt/noko-fixture/container".into(),
+                Arc::new(UnusedBrokerPort),
+            )
+            .unwrap(),
+        )))
+    }
     fn inputs(&self, node: &NodeId) -> Result<NativeInputs, ExecutionRejection> {
         assert_eq!(node.as_str(), "native");
         self.seen.native_inputs.fetch_add(1, Ordering::SeqCst);
@@ -99,6 +138,13 @@ impl NativeHost for FixtureHost {
             .register(
                 ContainerRuntime::AppleContainer,
                 runner_path,
+                ["fixture:local".into()],
+            )
+            .unwrap();
+        inventory
+            .register(
+                ContainerRuntime::Docker,
+                PathBuf::from("/opt/noko-fixture/container"),
                 ["fixture:local".into()],
             )
             .unwrap();
@@ -249,6 +295,10 @@ impl ExecutionFactory for BaseFactory {
                 "command",
                 json!({"nodeType":"command","command":{"executable":"/bin/cat"},"sandbox":{"backend":"container"}}),
             ),
+            "ordinary-only" | "command-concrete" => (
+                "command",
+                json!({"nodeType":"command","command":{"executable":"/bin/cat"},"sandbox":{"backend":"container","container":{"runtime":"docker","image":"fixture:local","runnerPath":"/opt/noko-fixture/container"}}}),
+            ),
             "command-default" => (
                 "command",
                 json!({"nodeType":"command","command":{"executable":"/bin/cat"},"sandbox":{"backend":"container","container":"default"}}),
@@ -263,12 +313,16 @@ impl ExecutionFactory for BaseFactory {
             ),
             _ => unreachable!("unconfigured fixture workflow"),
         };
-        let authored = serde_json::from_value(json!({
-            "id":"native-fixture",
-            "nodes":[{"id":"ordinary","kind":"agent"},{"id":"native","kind":kind}],
-            "transitions":[{"fromStepId":"ordinary","target":{"kind":"local","toStepId":"native"}}]
-        }))
-        .unwrap();
+        let definition = if name == "ordinary-only" {
+            json!({"id":"native-fixture", "nodes":[
+                {"id":"ordinary","kind":"agent"}, {"id":"native","kind":kind}
+            ], "steps":[{"id":"ordinary","nodeId":"ordinary"}]})
+        } else {
+            json!({"id":"native-fixture", "nodes":[
+                {"id":"ordinary","kind":"agent"}, {"id":"native","kind":kind}
+            ], "transitions":[{"fromStepId":"ordinary","target":{"kind":"local","toStepId":"native"}}]})
+        };
+        let authored = serde_json::from_value(definition).unwrap();
         Ok(TrustedWorkflow {
             name: name.into(),
             definition: WorkflowDefinition::materialize(authored).unwrap(),
@@ -304,8 +358,13 @@ impl ExecutionFactory for BaseFactory {
     fn monitored_driver(
         &self,
         _: &ValidatedWorkflow,
-        _: &NodePayloads,
+        payloads: &NodePayloads,
     ) -> Result<MonitoredDriver, ExecutionRejection> {
+        let input = if self.0.mismatch.load(Ordering::SeqCst) == 0 {
+            payloads[&NodeId::new("native").unwrap()].clone()
+        } else {
+            json!({})
+        };
         Ok(MonitoredDriver {
             nodes: [(
                 NodeId::new("native").unwrap(),
@@ -316,7 +375,7 @@ impl ExecutionFactory for BaseFactory {
                         policy_input: Default::default(),
                     },
                     payload: NodePayload {
-                        input: json!({}),
+                        input,
                         tool_policy: ToolPolicy {
                             preset: ToolPolicyPreset::Default,
                         },
@@ -397,6 +456,12 @@ async fn authenticated_d22_admission_preserves_base_routes_and_fails_closed() {
     assert!(!unauthenticated.errors.is_empty());
     assert_eq!(seen.native_inputs.load(Ordering::SeqCst), 0);
 
+    seen.mismatch.store(1, Ordering::SeqCst);
+    let mismatch = schema.execute(authorized_request("command-default")).await;
+    assert_code(&mismatch, "INVALID_EXECUTION");
+    assert_eq!(seen.native_inputs.load(Ordering::SeqCst), 0);
+    seen.mismatch.store(0, Ordering::SeqCst);
+
     let missing = schema.execute(authorized_request("command-default")).await;
     assert_code(&missing, "INVALID_EXECUTION");
     assert_eq!(seen.native_inputs.load(Ordering::SeqCst), 1);
@@ -407,8 +472,7 @@ async fn authenticated_d22_admission_preserves_base_routes_and_fails_closed() {
     fs::write(&registry, "default='fixture'\n[profiles.fixture]\nruntime='apple-container'\nimage='fixture:local'\nrunnerPath='/opt/noko-fixture/container'\n").unwrap();
     fs::set_permissions(&registry, fs::Permissions::from_mode(0o600)).unwrap();
 
-    // Apple Container is rejected by the production launcher before spawning.
-    // This covers real admission and fail-closed execution, not engine success.
+    // Apple Container is rejected during binding before any route dispatch.
     for name in [
         "command-selectorless",
         "command-default",
@@ -416,32 +480,226 @@ async fn authenticated_d22_admission_preserves_base_routes_and_fails_closed() {
         "container-default",
     ] {
         let response = schema.execute(authorized_request(name)).await;
-        assert_code(&response, "EXECUTION_FAILED");
-        let id = seen
-            .ordinary_sessions
-            .lock()
-            .unwrap()
-            .pop()
-            .expect("base monitored step ran");
-        let (_, snapshot) = store
-            .load_owned_snapshot(&id, "fixture-owner")
-            .unwrap()
-            .unwrap();
-        assert_eq!(snapshot.status, SessionStatus::Failed);
-        assert_eq!(snapshot.executions.len(), 2);
-        assert_eq!(snapshot.executions[0].status, ExecutionStatus::Completed);
+        assert_code(&response, "INVALID_EXECUTION");
         assert_eq!(
-            snapshot.executions[0].accepted_output,
-            Some(json!({"ordinary":true}))
+            response.errors[0].message,
+            "Apple Container is not admitted"
         );
-        assert_eq!(snapshot.executions[1].status, ExecutionStatus::Failed);
-        assert_eq!(
-            snapshot.executions[1].failure_reason.as_deref(),
-            Some("adapter: container execution failed")
-        );
+        assert!(seen.ordinary_sessions.lock().unwrap().is_empty());
     }
     assert_eq!(seen.native_inputs.load(Ordering::SeqCst), 5);
-    assert_eq!(seen.native_command_admissions.load(Ordering::SeqCst), 4);
+    assert_eq!(seen.native_command_admissions.load(Ordering::SeqCst), 0);
+    #[cfg(target_os = "linux")]
+    assert_eq!(seen.broker_inputs.load(Ordering::SeqCst), 0);
     assert_eq!(seen.subprocesses.load(Ordering::SeqCst), 0);
     assert_eq!(seen.fallback_launches.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn direct_payload_mismatch_is_rejected_before_host_binding() {
+    let root = FixtureRoot::new();
+    for name in ["db", "app", "owner-home", "state", "work"] {
+        private_directory(&root.0.join(name));
+    }
+    let store = Arc::new(SqliteStore::from_database(
+        schema::open(&root.0.join("db")).unwrap(),
+    ));
+    let seen = Arc::new(Observations::default());
+    seen.mismatch.store(1, Ordering::SeqCst);
+    let factory = NativeDispatchFactory::new(
+        Arc::new(BaseFactory(seen.clone())),
+        Arc::new(FixtureHost {
+            root: root.0.clone(),
+            seen: seen.clone(),
+        }),
+    );
+    let provider = Arc::new(SqliteExecutionProvider::new(
+        store,
+        Arc::new(factory),
+        Arc::new(SystemClock),
+    ));
+    let schema = Schema::build(
+        ExecutionQuery(provider.clone()),
+        ExecutionMutation(provider),
+        EmptySubscription,
+    )
+    .finish();
+    let response = schema.execute(authorized_request("command-default")).await;
+    assert_code(&response, "INVALID_EXECUTION");
+    assert_eq!(seen.native_inputs.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn composed_native_routes_preserve_exact_direct_claim_authority() {
+    let root = FixtureRoot::new();
+    for name in ["db", "app", "owner-home", "state", "work", "locks"] {
+        private_directory(&root.0.join(name));
+    }
+    let registry = root.0.join("app/containers.toml");
+    fs::write(&registry, "default='fixture'\n[profiles.fixture]\nruntime='apple-container'\nimage='fixture:local'\nrunnerPath='/opt/noko-fixture/container'\n").unwrap();
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o600)).unwrap();
+    let store = Arc::new(SqliteStore::from_database(
+        schema::open(&root.0.join("db")).unwrap(),
+    ));
+    let seen = Arc::new(Observations::default());
+    let factory = Arc::new(NativeDispatchFactory::new(
+        Arc::new(BaseFactory(seen.clone())),
+        Arc::new(FixtureHost {
+            root: root.0.clone(),
+            seen: seen.clone(),
+        }),
+    ));
+    let locks = Arc::new(
+        noko_retention::exec_lock::SessionExecutionLockRegistry::new(
+            noko_fsafe::Root::open(&root.0.join("locks"), true, None).unwrap(),
+            root.0.join("runtime-message-log.sqlite"),
+        ),
+    );
+    let provider = Arc::new(
+        SqliteExecutionProvider::new(store.clone(), factory.clone(), Arc::new(SystemClock))
+            .with_execution_locks(locks.clone())
+            .with_direct_driver(
+                DirectDriverRegistration::new("fixture-direct".into(), seen.clone()).unwrap(),
+            ),
+    );
+    let schema = Schema::build(
+        ExecutionQuery(provider.clone()),
+        ExecutionMutation(provider),
+        EmptySubscription,
+    )
+    .finish();
+    let _ = schema.execute(authorized_request("ordinary-only")).await;
+    let id = seen
+        .ordinary_sessions
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("ordinary route executed");
+    let (_, snapshot) = store
+        .load_owned_snapshot(&id, "fixture-owner")
+        .unwrap()
+        .unwrap();
+    let executions = snapshot
+        .executions
+        .iter()
+        .map(|entry| entry.execution_id.clone())
+        .collect::<Vec<_>>();
+    assert!(
+        store
+            .direct_route_history_matches(&id, "fixture-owner", &executions, "fixture-direct")
+            .unwrap()
+    );
+    let claimed: bool = store
+        .immediate_transaction(|tx| {
+            tx.connection()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workflow_claim_protocol WHERE session_id=?1)",
+                    [id.as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(|error| noko_session::StoreError::Backend(error.to_string()))
+        })
+        .unwrap();
+    assert!(
+        claimed,
+        "eligible registered ordinary route must be claimed"
+    );
+    let _ = schema.execute(authorized_request("command-concrete")).await;
+    let id = seen.ordinary_sessions.lock().unwrap().pop().unwrap();
+    let (_, snapshot) = store
+        .load_owned_snapshot(&id, "fixture-owner")
+        .unwrap()
+        .unwrap();
+    let executions = snapshot
+        .executions
+        .iter()
+        .map(|entry| entry.execution_id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(executions.len(), 2);
+    assert!(
+        !store
+            .direct_route_history_matches(&id, "fixture-owner", &executions, "fixture-direct")
+            .unwrap()
+    );
+    let identities: Vec<Option<String>> = store.immediate_transaction(|tx| {
+        executions.iter().map(|execution| {
+            tx.connection().query_row(
+                "SELECT identity FROM workflow_execution_routes WHERE session_id=?1 AND execution_id=?2",
+                [id.as_str(), execution.as_str()], |row| row.get(0),
+            ).map_err(|error| noko_session::StoreError::Backend(error.to_string()))
+        }).collect()
+    }).unwrap();
+    assert_eq!(identities, vec![Some("fixture-direct".into()), None]);
+    let claimed: bool = store
+        .immediate_transaction(|tx| {
+            tx.connection()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workflow_claim_protocol WHERE session_id=?1)",
+                    [id.as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(|error| noko_session::StoreError::Backend(error.to_string()))
+        })
+        .unwrap();
+    assert!(
+        !claimed,
+        "native adapter does not inherit direct driver authority"
+    );
+    assert_eq!(seen.subprocesses.load(Ordering::SeqCst), 0);
+
+    let apple = schema.execute(authorized_request("command-default")).await;
+    assert_code(&apple, "INVALID_EXECUTION");
+    assert_eq!(apple.errors[0].message, "Apple Container is not admitted");
+    assert!(seen.ordinary_sessions.lock().unwrap().is_empty());
+    assert_eq!(seen.subprocesses.load(Ordering::SeqCst), 0);
+    assert_eq!(seen.fallback_launches.load(Ordering::SeqCst), 0);
+
+    // A different object with the same registration identity cannot inherit the binding.
+    let other = Arc::new(Observations::default());
+    let wrong = Arc::new(
+        SqliteExecutionProvider::new(store.clone(), factory, Arc::new(SystemClock))
+            .with_execution_locks(locks)
+            .with_direct_driver(
+                DirectDriverRegistration::new("fixture-direct".into(), other).unwrap(),
+            ),
+    );
+    let wrong_schema = Schema::build(
+        ExecutionQuery(wrong.clone()),
+        ExecutionMutation(wrong),
+        EmptySubscription,
+    )
+    .finish();
+    let _ = wrong_schema
+        .execute(authorized_request("ordinary-only"))
+        .await;
+    let id = seen.ordinary_sessions.lock().unwrap().pop().unwrap();
+    let (_, snapshot) = store
+        .load_owned_snapshot(&id, "fixture-owner")
+        .unwrap()
+        .unwrap();
+    let executions = snapshot
+        .executions
+        .iter()
+        .map(|entry| entry.execution_id.clone())
+        .collect::<Vec<_>>();
+    assert!(
+        !store
+            .direct_route_history_matches(&id, "fixture-owner", &executions, "fixture-direct")
+            .unwrap()
+    );
+    let claimed: bool = store
+        .immediate_transaction(|tx| {
+            tx.connection()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workflow_claim_protocol WHERE session_id=?1)",
+                    [id.as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(|error| noko_session::StoreError::Backend(error.to_string()))
+        })
+        .unwrap();
+    assert!(
+        !claimed,
+        "an unrelated registered driver cannot acquire a claim"
+    );
 }

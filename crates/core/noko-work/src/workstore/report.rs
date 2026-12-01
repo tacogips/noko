@@ -1,7 +1,10 @@
 //! Atomic credential-bound reconciliation for remote attempt reports.
 
 mod suspension;
-pub use suspension::{read_suspension_candidate, stage_suspension};
+pub use suspension::{
+    RequestedSuspensionInput, read_suspension_candidate, read_takeover_continuation,
+    stage_requested_suspension, stage_suspension,
+};
 
 use chrono::{DateTime, Utc};
 use noko_session::{

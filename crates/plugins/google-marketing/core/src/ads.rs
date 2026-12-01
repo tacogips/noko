@@ -33,6 +33,8 @@ pub struct AdsHttpTransport {
     access_token: SecretString,
     developer_token: SecretString,
     cancel: CancellationToken,
+    #[cfg(test)]
+    loopback_addr: Option<std::net::SocketAddr>,
 }
 impl AdsHttpTransport {
     #[must_use]
@@ -46,6 +48,8 @@ impl AdsHttpTransport {
             access_token,
             developer_token,
             cancel,
+            #[cfg(test)]
+            loopback_addr: None,
         }
     }
 }
@@ -72,6 +76,14 @@ impl AdsTransport for AdsHttpTransport {
             let url = format!(
                 "https://googleads.googleapis.com/v25/customers/{customer}{separator}{method}"
             );
+            #[cfg(test)]
+            let url = match self.loopback_addr {
+                Some(addr) if addr.ip().is_loopback() => {
+                    format!("http://{addr}/v25/customers/{customer}{separator}{method}")
+                }
+                Some(_) => return Err(AdsError::InvalidRequest),
+                None => url,
+            };
             let payload = serde_json::to_vec(&body).map_err(|_| AdsError::InvalidRequest)?;
             let request = http::Request::post(url)
                 .header(
@@ -94,3 +106,7 @@ impl AdsTransport for AdsHttpTransport {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "ads_wire_tests.rs"]
+mod wire_tests;

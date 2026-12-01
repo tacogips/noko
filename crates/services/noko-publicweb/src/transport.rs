@@ -350,6 +350,11 @@ mod tests;
 
 pub(super) const EXA_ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
 
+#[cfg(test)]
+tokio::task_local! {
+    static EXA_LOOPBACK: (std::net::SocketAddr, Option<Arc<rustls::ClientConfig>>);
+}
+
 /// One fixed-origin authenticated request through the same pinned direct TLS transport.
 pub(crate) async fn exa_post(
     authorization: header::HeaderValue,
@@ -359,6 +364,19 @@ pub(crate) async fn exa_post(
 ) -> Result<FetchResponse, FetchError> {
     let resolver = ResolverService::new(crate::dns::SystemResolver);
     let operation = async {
+        #[cfg(test)]
+        if let Ok((address, config)) = EXA_LOOPBACK.try_with(Clone::clone) {
+            if !address.ip().is_loopback() || address.port() == 0 {
+                return Err(FetchError::Connect);
+            }
+            let mut url = ::url::Url::parse(EXA_ENDPOINT).map_err(|_| FetchError::Connect)?;
+            url.set_host(Some("safe.example"))
+                .map_err(|_| FetchError::Connect)?;
+            let destination = AdmittedDestination { url, address };
+            return DirectTransport { config }
+                .send_exa(&destination, authorization, body, deadline)
+                .await;
+        }
         let destination = resolver
             .admit(EXA_ENDPOINT, &[], deadline, cancel)
             .await

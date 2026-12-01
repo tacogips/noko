@@ -40,6 +40,12 @@ Large features are split into multiple related plans with cross-references.
 
 | Plan | Status | Design Reference | Last Updated |
 |------|--------|------------------|--------------|
+| [p6-closeout-ledger.md](active/p6-closeout-ledger.md) | In Progress | `design-docs/specs/design-verification-cutover.md`, D25 | 2026-12-02 |
+| [p6-server-http-graphql.md](active/p6-server-http-graphql.md) | In Progress: recovery integration | Phase 6 closeout ledger | 2026-12-02 |
+| [p6-sandbox-publicweb.md](active/p6-sandbox-publicweb.md) | In Progress: browser lifecycle evidence | Phase 6 closeout ledger | 2026-12-02 |
+| [p6-plugin-host-catalog.md](active/p6-plugin-host-catalog.md) | In Progress: owner adjudication | Phase 6 closeout ledger | 2026-12-02 |
+| [p6-media-http-tts.md](active/p6-media-http-tts.md) | Completed for Phase 6; deferred items in ledger | Phase 6 closeout ledger | 2026-12-02 |
+| [p6-acp-agents-typed-providers.md](active/p6-acp-agents-typed-providers.md) | Completed for Phase 6; deferred items in ledger | Phase 6 closeout ledger | 2026-12-02 |
 | [w1-lean-fsafe-flock.md](active/w1-lean-fsafe-flock.md) | Ready (Wave 1 Lean 4 Executable) | `design-docs/specs/design-lean-verification.md` (#4.1, #4.4) | 2026-11-28 |
 | [w1-lean-httpx-retry.md](active/w1-lean-httpx-retry.md) | Ready (Wave 1 Lean 4 Executable) | `design-docs/specs/design-lean-verification.md` (#4.2, #4.3) | 2026-11-28 |
 | [w1-lean-cron-routine.md](active/w1-lean-cron-routine.md) | Ready (Wave 1 Lean 4 Executable) | `design-docs/specs/design-lean-verification.md` (#4.5, #4.6) | 2026-11-28 |
@@ -68,16 +74,21 @@ Large features are split into multiple related plans with cross-references.
 | [p5-work-runtime.md](active/p5-work-runtime.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-work-pkg-registry.md` (#2, #7.1) | 2026-11-28 |
 | [p5-dirtxn-retention.md](active/p5-dirtxn-retention.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-work-pkg-registry.md` (#3, #4, #7.2, #7.3) | 2026-11-28 |
 | [p5-pkg-registry.md](active/p5-pkg-registry.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-work-pkg-registry.md` (#5, #6, #7.4) | 2026-11-28 |
-| [p8-gpui-shell-navigation.md](active/p8-gpui-shell-navigation.md) | Ready (Gated by GATE-0) | `design-docs/specs/design-gpui-desktop.md` (§2–§4.1, §6–§8), `design-docs/specs/design-verification-cutover.md` (§2.2.2, §2.6) | 2026-11-28 |
-| [p8-gpui-workflow-watchdog-views.md](active/p8-gpui-workflow-watchdog-views.md) | Ready (Gated by GATE-0) | `design-docs/specs/design-gpui-desktop.md` (§4.2–§4.3, §4.6, §6–§8), `design-docs/specs/decisions.md` (D18) | 2026-11-28 |
-| [p8-gpui-plugins-agents-packaging.md](active/p8-gpui-plugins-agents-packaging.md) | Ready (Gated by GATE-0) | `design-docs/specs/design-gpui-desktop.md` (§4.4–§4.5, §4.7–§4.8, §5–§8), `design-docs/specs/decisions.md` (D12, D14, D16, D20) | 2026-11-28 |
+| [p7-tasks-knowledge-stores.md](active/p7-tasks-knowledge-stores.md) | Ready (D25 Redesigned) | `design-docs/specs/design-bot-drone-orchestration.md` (§§1.1, 1.3, 4.4, 6.1) | 2026-12-01 |
+| [p7-bot-drone-orchestration.md](active/p7-bot-drone-orchestration.md) | Ready (D25 Redesigned) | `design-docs/specs/design-bot-drone-orchestration.md` (§§1–6, 8, 10) | 2026-12-01 |
+| [p7-tailcat-mesh-delegation.md](active/p7-tailcat-mesh-delegation.md) | Ready (D25 Redesigned) | `design-docs/specs/design-distributed-tailcat-p2p.md`, `design-docs/specs/design-bot-drone-orchestration.md` (§7–§8) | 2026-12-01 |
+| [p8-gpui-shell-navigation.md](active/p8-gpui-shell-navigation.md) | Deferred (separate desktop project) | `design-docs/specs/design-gpui-desktop.md` (§2–§4.1, §6–§8), `design-docs/specs/design-verification-cutover.md` (§2.2.2, §2.6) | 2026-11-28 |
+| [p8-gpui-workflow-watchdog-views.md](active/p8-gpui-workflow-watchdog-views.md) | Deferred (separate desktop project) | `design-docs/specs/design-gpui-desktop.md` (§4.2–§4.3, §4.6, §6–§8), `design-docs/specs/decisions.md` (D18) | 2026-11-28 |
+| [p8-gpui-plugins-agents-packaging.md](active/p8-gpui-plugins-agents-packaging.md) | Deferred (separate desktop project) | `design-docs/specs/design-gpui-desktop.md` (§4.4–§4.5, §4.7–§4.8, §5–§8), `design-docs/specs/decisions.md` (D12, D14, D16, D20) | 2026-11-28 |
 | [p9-lean-oracle-differential-tests.md](active/p9-lean-oracle-differential-tests.md) | Ready (Gated by GATE-0) | `design-docs/specs/design-verification-cutover.md` (§4, §7), `design-docs/specs/design-lean-verification.md` | 2026-11-28 |
 | [p10-cutover-verification.md](active/p10-cutover-verification.md) | Ready (Gated by GATE-0) | `design-docs/specs/design-verification-cutover.md` (§3–§7), `design-docs/specs/decisions.md` (D12, D14–D21) | 2026-11-28 |
+| [p11-riela-e2e-parity.md](active/p11-riela-e2e-parity.md) | Planning (after CLI/plugin closeout and applicable Phases 9–10) | Verification and cutover (§§2, 4–6), Server and plugin host (§§2, 4–8) | 2026-12-01 |
 
 ## Completed Plans
 
 | Plan | Completed | Design Reference |
 |------|-----------|------------------|
+| [d20-git-transport-no-effect.md](completed/d20-git-transport-no-effect.md) | 2026-12-01 | `design-docs/specs/design-server-cli-bots-ask.md`, `design-docs/specs/design-workflow-runner.md` |
 | [w3-lean-google-gmail-oauth.md](completed/w3-lean-google-gmail-oauth.md) | 2026-11-28 | `design-docs/specs/design-plugins-google-productivity.md` (#3.1, #5, #6) |
 | [w3-lean-google-docs-cal-mkt-svc.md](completed/w3-lean-google-docs-cal-mkt-svc.md) | 2026-11-28 | `design-docs/specs/design-plugins-google-productivity.md` (#3.2-#3.6, #6.2) |
 | [w3-lean-productivity-notion-wrike.md](completed/w3-lean-productivity-notion-wrike.md) | 2026-11-28 | `design-docs/specs/design-plugins-google-productivity.md` (#4.1, #4.2, #5, #6.2) |
@@ -118,6 +129,8 @@ Large features are split into multiple related plans with cross-references.
 | [p2-10-usage-dispatch-cli-bin.md](completed/p2-10-usage-dispatch-cli-bin.md) | 2026-11-29 | `design-docs/specs/design-aiagents-acp.md` (§§1.1–1.2, 5.5, 6, 7.2, 8.1), `design-docs/specs/command.md` (§5), `formal/NokoSpec/Agents/AgentDriverPolicy.lean` |
 
 ## Phase Dependencies (for impl-exec-auto)
+
+Use the [execution schedule and D25 merge gate](SCHEDULE.md#d25-scope-and-merge-gate) for current Phase 6 onward dispatch. Older Wave 7 inputs and the Phase 8 desktop plans are historical where superseded.
 
 **IMPORTANT**: This section is used by impl-exec-auto to determine which plans to load.
 Only plans from eligible phases should be read to minimize context loading.

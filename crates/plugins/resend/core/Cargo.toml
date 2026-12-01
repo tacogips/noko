@@ -15,7 +15,6 @@ noko-httpx = { path = "../../../foundation/noko-httpx" }
 noko-kinko = { path = "../../../foundation/noko-kinko" }
 noko-procrun = { path = "../../../foundation/noko-procrun" }
 noko-redact = { path = "../../../foundation/noko-redact" }
-noko-tool-kit = { path = "../../../sdk/noko-tool-kit" }
 base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }

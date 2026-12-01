@@ -332,3 +332,21 @@ fn dangling_owner_alias_blocks_admission() {
     .unwrap();
     assert!(validate_sandbox_policy(&fixture.policy(), &fixture.host).is_err());
 }
+
+#[test]
+fn read_only_working_directory_rejects_overlapping_write_grants() {
+    let fixture = Fixture::new();
+    let mut policy = fixture.policy();
+    let allowed_write = fixture.root.join("separate-write");
+    fs::create_dir(&allowed_write).unwrap();
+    policy.write_paths.push(allowed_write.clone());
+    let admitted =
+        validate_with_working_access(&policy, &fixture.host, PluginRootAccess::ReadOnly).unwrap();
+    assert!(admitted.read_paths().contains(&policy.working_dir));
+    assert!(!admitted.write_paths().contains(&policy.working_dir));
+    assert!(admitted.write_paths().contains(&allowed_write));
+    policy.write_paths.push(policy.working_dir.clone());
+    assert!(
+        validate_with_working_access(&policy, &fixture.host, PluginRootAccess::ReadOnly).is_err()
+    );
+}

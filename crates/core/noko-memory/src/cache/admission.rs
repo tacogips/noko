@@ -373,8 +373,12 @@ mod unix {
         path: &Path,
         expected: Option<(u64, u64)>,
         existing_only: bool,
+        expected_root: Option<noko_fsafe::Identity>,
     ) -> Result<Admitted, CacheError> {
         let pinned = noko_fsafe::Root::open(root, true, None).map_err(|_| invalid())?;
+        if expected_root.is_some_and(|identity| identity != pinned.identity()) {
+            return Err(invalid());
+        }
         let dir = fs::open(
             root,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -388,6 +392,21 @@ mod unix {
             || root_stat.st_ino as u64 != pinned.identity().ino
         {
             return Err(invalid());
+        }
+        // Never seed a new authority beside an unmerged legacy binding store.
+        // An operator must explicitly migrate or archive it first.
+        if expected_root.is_some() {
+            for name in [
+                "media-bindings.sqlite",
+                "media-bindings.sqlite-journal",
+                "media-bindings.sqlite-wal",
+                "media-bindings.sqlite-shm",
+            ] {
+                match fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Err(rustix::io::Errno::NOENT) => {}
+                    _ => return Err(invalid()),
+                }
+            }
         }
         let coordination_fd = checked_open(
             &dir,
@@ -834,6 +853,7 @@ pub(super) fn execute<T>(
     path: &std::path::Path,
     expected: Option<(u64, u64)>,
     existing_only: bool,
+    expected_root: Option<noko_fsafe::Identity>,
     operation: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, super::CacheError>,
 ) -> Result<T, super::CacheError> {
     use rusqlite::{TransactionBehavior, functions::FunctionFlags};
@@ -842,7 +862,7 @@ pub(super) fn execute<T>(
     } else {
         root
     };
-    let mut admitted = open(root, path, expected, existing_only)?;
+    let mut admitted = open(root, path, expected, existing_only, expected_root)?;
     let generation = admitted.generation;
     let conn = admitted.connection_mut();
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -886,6 +906,7 @@ pub(super) fn execute<T>(
     _path: &std::path::Path,
     _expected: Option<(u64, u64)>,
     _existing_only: bool,
+    _expected_root: Option<noko_fsafe::Identity>,
     _operation: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, super::CacheError>,
 ) -> Result<T, super::CacheError> {
     Err(super::CacheError::Invalid("cache admission unsupported"))

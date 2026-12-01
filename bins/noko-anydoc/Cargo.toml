@@ -10,26 +10,9 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-noko-buildinfo = { path = "../../crates/foundation/noko-buildinfo" }
-noko-cliargs = { path = "../../crates/foundation/noko-cliargs" }
-noko-clock = { path = "../../crates/foundation/noko-clock" }
-noko-flock = { path = "../../crates/foundation/noko-flock" }
-noko-fsafe = { path = "../../crates/foundation/noko-fsafe" }
-noko-httpx = { path = "../../crates/foundation/noko-httpx" }
-noko-kinko = { path = "../../crates/foundation/noko-kinko" }
-noko-procrun = { path = "../../crates/foundation/noko-procrun" }
-noko-redact = { path = "../../crates/foundation/noko-redact" }
-noko-retry = { path = "../../crates/foundation/noko-retry" }
-noko-sqlitex = { path = "../../crates/foundation/noko-sqlitex" }
-noko-tool-kit = { path = "../../crates/sdk/noko-tool-kit" }
-anyhow = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-util = { workspace = true }
-noko-plugin-anydoc-core = { path = "../../crates/plugins/anydoc/core" }
-noko-plugin-anydoc-native = { path = "../../crates/plugins/anydoc/native" }
-noko-plugin-anydoc-external = { path = "../../crates/plugins/anydoc/external" }
-noko-plugin-anydoc-cli = { path = "../../crates/plugins/anydoc/cli" }
 noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]

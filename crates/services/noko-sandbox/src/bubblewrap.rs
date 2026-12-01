@@ -37,10 +37,47 @@ pub async fn run_bubblewrap(
     runner: &dyn ProcessRunner,
     cancel: CancellationToken,
 ) -> Result<RunResult, BubblewrapError> {
+    run_bubblewrap_with_access(
+        policy,
+        host,
+        command,
+        runner,
+        cancel,
+        crate::PluginRootAccess::Writable,
+    )
+    .await
+}
+
+/// Launch with a read-only working directory; explicitly granted writable paths remain bounded.
+pub async fn run_bubblewrap_read_only(
+    policy: &SandboxPolicy,
+    host: &HostPaths,
+    command: CommandSpec,
+    runner: &dyn ProcessRunner,
+    cancel: CancellationToken,
+) -> Result<RunResult, BubblewrapError> {
+    run_bubblewrap_with_access(
+        policy,
+        host,
+        command,
+        runner,
+        cancel,
+        crate::PluginRootAccess::ReadOnly,
+    )
+    .await
+}
+
+async fn run_bubblewrap_with_access(
+    policy: &SandboxPolicy,
+    host: &HostPaths,
+    command: CommandSpec,
+    runner: &dyn ProcessRunner,
+    cancel: CancellationToken,
+    access: crate::PluginRootAccess,
+) -> Result<RunResult, BubblewrapError> {
     #[cfg(target_os = "linux")]
     {
-        let (invocation, _) =
-            prepare_invocation(policy, host, command, crate::PluginRootAccess::Writable)?;
+        let (invocation, _) = prepare_invocation(policy, host, command, access)?;
         verify_backend(&invocation, runner, &cancel).await?;
         runner
             .run(invocation, cancel)
@@ -52,7 +89,7 @@ pub async fn run_bubblewrap(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (policy, host, command, runner, cancel);
+        let _ = (policy, host, command, runner, cancel, access);
         Err(denied("Bubblewrap requires Linux").into())
     }
 }

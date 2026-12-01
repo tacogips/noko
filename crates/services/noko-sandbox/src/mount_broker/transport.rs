@@ -65,8 +65,12 @@ pub struct DirectorySlot {
     stamp: Stamp,
 }
 impl DirectorySlot {
-    #[allow(dead_code)] // Reserved for trusted in-crate administrative registration.
-    pub(crate) fn new(id: u8, rights: Rights, fd: OwnedFd) -> io::Result<Self> {
+    /// Register an administrator-selected directory descriptor and its maximum rights.
+    ///
+    /// This is host authority: callers must never derive the descriptor or rights
+    /// from an untrusted request. Admission still verifies the peer and the exact
+    /// descriptor identity, and staging requires a privileged protected root.
+    pub fn new(id: u8, rights: Rights, fd: OwnedFd) -> io::Result<Self> {
         let stamp = stamp(&fd)?;
         Ok(Self {
             id,
@@ -81,6 +85,7 @@ impl DirectorySlot {
 pub struct ReceivedRequest {
     pub(crate) entries: Vec<(u8, Rights, OwnedFd, Stamp)>,
     pub(crate) peer_uid: u32,
+    pub(crate) peer_gid: u32,
     pub(crate) peer_pid: i32,
 }
 impl ReceivedRequest {
@@ -163,6 +168,7 @@ pub fn receive(
     Ok(ReceivedRequest {
         entries,
         peer_uid: peer.uid.as_raw(),
+        peer_gid: peer.gid.as_raw(),
         peer_pid: peer.pid.as_raw_pid(),
     })
 }

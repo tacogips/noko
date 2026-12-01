@@ -26,6 +26,8 @@ pub struct HandoverRequest {
     pub target: Option<String>,
     pub sinks: Vec<HandoverSinkKind>,
     pub requested_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored_envelope: Option<serde_json::Value>,
 }
 
 /// Inputs for a new request; the ID and clock come from the caller.
@@ -213,6 +215,7 @@ pub fn request(tx: &Tx<'_>, input: RequestInput<'_>) -> Result<HandoverRequest, 
         target: input.target.map(str::to_owned),
         sinks,
         requested_at: input.requested_at,
+        authored_envelope: None,
     };
     let payload = serde_json::to_string(&record).map_err(backend)?;
     conn.execute_batch("SAVEPOINT noko_work_handover_request")
@@ -242,4 +245,149 @@ pub fn request(tx: &Tx<'_>, input: RequestInput<'_>) -> Result<HandoverRequest, 
 
 fn backend(error: impl std::fmt::Display) -> WorkStoreError {
     WorkStoreError::Backend(error.to_string())
+}
+
+/// Attach a validated authored envelope only to a newly admitted request.
+/// An existing pending request always wins, preserving the Work idempotency contract.
+pub fn request_authored(
+    tx: &Tx<'_>,
+    input: RequestInput<'_>,
+    envelope: serde_json::Value,
+) -> Result<HandoverRequest, WorkStoreError> {
+    if !validate_authored_envelope(&envelope) {
+        return Err(WorkStoreError::Backend(
+            "invalid authored handover envelope".into(),
+        ));
+    }
+    let id = input.request_id.to_owned();
+    let mut record = request(tx, input)?;
+    if record.request_id == id {
+        record.authored_envelope = Some(envelope);
+        tx.connection()
+            .execute(
+                "UPDATE work_handover_requests SET payload_json=?1 WHERE id=?2 AND consumed=0",
+                params![serde_json::to_string(&record).map_err(backend)?, id],
+            )
+            .map_err(backend)?;
+    }
+    Ok(record)
+}
+
+/// Validate the restricted workflow-authored handover envelope.
+pub fn validate_authored_envelope(value: &serde_json::Value) -> bool {
+    let Some(o) = value.as_object() else {
+        return false;
+    };
+    if o.keys().any(|k| {
+        ![
+            "reason",
+            "question",
+            "presence",
+            "progressNote",
+            "resumeStepId",
+        ]
+        .contains(&k.as_str())
+    }) {
+        return false;
+    }
+    if !o
+        .get("resumeStepId")
+        .and_then(|v| v.as_str())
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return false;
+    }
+    if o.get("progressNote")
+        .is_some_and(|v| v.as_str().is_none_or(|s| s.len() > 8192))
+    {
+        return false;
+    }
+    if let Some(question) = o.get("question") {
+        let Some(q) = question.as_object() else {
+            return false;
+        };
+        if !["id", "text"].iter().all(|k| {
+            q.get(*k)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+        }) {
+            return false;
+        }
+        if q.get("options").is_some_and(|v| {
+            !v.as_array().is_some_and(|a| {
+                a.iter().all(|v| {
+                    v.as_object().is_some_and(|x| {
+                        x.get("id").and_then(|v| v.as_str()).is_some()
+                            && x.get("label").and_then(|v| v.as_str()).is_some()
+                            && x.get("description").is_none_or(|v| v.is_string())
+                    })
+                })
+            })
+        }) {
+            return false;
+        }
+        if ["answerSchema", "defaultAnswer"]
+            .iter()
+            .any(|k| q.get(*k).is_some_and(|v| !v.is_object()))
+            || q.get("impact").is_some_and(|v| !v.is_string())
+        {
+            return false;
+        }
+    }
+    if let Some(presence) = o.get("presence") {
+        let Some(p) = presence.as_object() else {
+            return false;
+        };
+        if !p.get("instructions").is_some_and(|v| v.is_string())
+            || !p.get("traits").and_then(|v| v.as_array()).is_some_and(|a| {
+                a.iter().all(|v| {
+                    v.as_str().is_some_and(|s| {
+                        [
+                            "userReachable",
+                            "interactive",
+                            "tccApproved",
+                            "hardwareKey",
+                            "gui",
+                        ]
+                        .contains(&s)
+                    })
+                })
+            })
+        {
+            return false;
+        }
+    }
+    match o.get("reason").and_then(|v| v.as_str()) {
+        Some("userInputRequired") => o.get("question").is_some(),
+        Some("userPresenceRequired") => o
+            .get("presence")
+            .and_then(|v| v.get("traits"))
+            .and_then(|v| v.as_array())
+            .is_some_and(|v| !v.is_empty()),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod authored_tests {
+    use super::validate_authored_envelope;
+    use serde_json::json;
+
+    #[test]
+    fn only_valid_authorized_envelopes_are_admitted() {
+        assert!(validate_authored_envelope(
+            &json!({"reason":"userInputRequired","question":{"id":"q","text":"Choose"},"resumeStepId":"next"})
+        ));
+        assert!(validate_authored_envelope(
+            &json!({"reason":"userPresenceRequired","presence":{"traits":["interactive"],"instructions":"Attend"},"resumeStepId":"next"})
+        ));
+        for value in [
+            json!({"reason":"operatorMove","resumeStepId":"next"}),
+            json!({"reason":"userInputRequired","question":{"id":"q","text":""},"resumeStepId":"next"}),
+            json!({"reason":"userPresenceRequired","presence":{"traits":["unknown"],"instructions":""},"resumeStepId":"next"}),
+            json!({"reason":"userPresenceRequired","presence":{"traits":["interactive"],"instructions":""}}),
+        ] {
+            assert!(!validate_authored_envelope(&value));
+        }
+    }
 }

@@ -252,7 +252,7 @@ pub fn open_with_authority(
             generation = 0;
         }
     }
-    if (9..CURRENT_GENERATION).contains(&generation) && table_count > 0 {
+    if (9..13).contains(&generation) && table_count > 0 {
         return Err(StoreError::Backend(format!(
             "migration for populated schema generation {generation} requires a verified historical layout"
         )));
@@ -360,9 +360,16 @@ pub fn open_with_authority(
         return Err(StoreError::ConcurrentProbeMutation);
     }
     tx.execute_batch(crate::session::SCHEMA).map_err(backend)?;
+    tx.execute_batch(crate::definition_apply::SCHEMA)
+        .map_err(backend)?;
+    tx.execute_batch(crate::git_lineage::SCHEMA)
+        .map_err(backend)?;
     tx.execute_batch(crate::auxiliary::SCHEMA)
         .map_err(backend)?;
     tx.execute_batch(crate::journal::SCHEMA).map_err(backend)?;
+    tx.execute_batch(crate::inbound_receipts::SCHEMA)
+        .map_err(backend)?;
+    crate::inbound_receipts::migrate(&tx)?;
     tx.execute_batch(crate::definition_history::SCHEMA)
         .map_err(backend)?;
     tx.execute_batch(crate::routine::SCHEMA).map_err(backend)?;

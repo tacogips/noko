@@ -1,8 +1,13 @@
 //! Host-supplied native dispatch composition for direct container nodes.
 
-use std::{collections::HashSet, future::Future, pin::Pin, sync::Arc};
+use std::{
+    collections::HashSet,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, Weak},
+};
 
-use noko_adapter::{NativeHostConfig, bind_native_node};
+use noko_adapter::{NativeBindError, NativeHostConfig, bind_native_node};
 use noko_runner::{
     dispatch::driver::{DispatchDriver, DispatchNode},
     runner::{
@@ -32,29 +37,48 @@ pub struct NativeInputs {
 
 pub trait NativeHost: Send + Sync + 'static {
     fn inputs(&self, node: &NodeId) -> Result<NativeInputs, ExecutionRejection>;
+
+    /// Explicit host provision for the selected node's Linux container broker.
+    /// A missing broker leaves Linux container dispatch fail-closed.
+    #[cfg(target_os = "linux")]
+    fn linux_broker(
+        &self,
+        _node: &NodeId,
+    ) -> Result<Option<Arc<noko_adapter::LinuxBroker>>, ExecutionRejection> {
+        Ok(None)
+    }
 }
 
 /// Adds native routes while retaining the host factory's catalog and other routes.
 pub struct NativeDispatchFactory {
     base: Arc<dyn ExecutionFactory>,
     host: Arc<dyn NativeHost>,
+    routes: Mutex<Vec<Weak<NativeMonitoredRoutes>>>,
 }
 
 impl NativeDispatchFactory {
     #[must_use]
     pub fn new(base: Arc<dyn ExecutionFactory>, host: Arc<dyn NativeHost>) -> Self {
-        Self { base, host }
+        Self {
+            base,
+            host,
+            routes: Mutex::new(Vec::new()),
+        }
     }
 
     fn bind(
         &self,
         nodes: &[NodeId],
+        _workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
         mut monitored: MonitoredDriver,
     ) -> Result<MonitoredDriver, ExecutionRejection> {
         for node_id in nodes {
             let payload = payloads.get(node_id).ok_or_else(invalid)?;
             let config = monitored.nodes.get_mut(node_id).ok_or_else(invalid)?;
+            if config.payload.input != *payload {
+                return Err(invalid());
+            }
             let MonitoredKind::Stdio { executor, .. } = &mut config.kind else {
                 return Err(invalid());
             };
@@ -65,7 +89,18 @@ impl NativeDispatchFactory {
                 &inputs.environment,
                 &inputs.inventory,
             )
-            .map_err(|_| invalid())?;
+            .map_err(|error| match error {
+                NativeBindError::AppleContainerUnsupported => ExecutionRejection {
+                    code: "INVALID_EXECUTION".into(),
+                    message: "Apple Container is not admitted".into(),
+                },
+                NativeBindError::Invalid(_) => invalid(),
+            })?;
+            #[cfg(target_os = "linux")]
+            let adapter = match self.host.linux_broker(node_id)? {
+                Some(broker) => adapter.with_linux_broker(broker),
+                None => adapter,
+            };
             *executor = Arc::new(adapter);
         }
         Ok(monitored)
@@ -117,8 +152,12 @@ fn native_nodes(
         if !requests_container {
             continue;
         }
+        // A registry declaration is eligible only for a resolved container payload.
+        // The base dispatch and concrete monitored route are checked before binding.
         match &node.kind {
             NodeKind::Container(_) if payload_kind == Some("container") => {}
+            NodeKind::Registry(registry)
+                if registry.plugin.is_none() && payload_kind == Some("container") => {}
             NodeKind::Command(_)
                 if payload_kind == Some("command")
                     && payload_sandbox
@@ -151,6 +190,10 @@ impl NativeMonitoredRoutes {
 }
 
 impl StepExecutionDriver for NativeMonitoredRoutes {
+    fn requires_step_teardown_proof(&self, step: &ValidatedStep) -> bool {
+        self.driver(step).requires_step_teardown_proof(step)
+    }
+
     fn history_input(&self, step: &ValidatedStep, snapshot: &SessionSnapshot) -> Option<Value> {
         self.driver(step).history_input(step, snapshot)
     }
@@ -222,6 +265,13 @@ impl ExecutionFactory for NativeDispatchFactory {
         self.base.resolve(name, instance)
     }
 
+    fn pin_receipt(
+        &self,
+        operation: &noko_registry::mutable::PinOperation,
+    ) -> Result<Option<noko_registry::mutable::PinReceipt>, ExecutionRejection> {
+        self.base.pin_receipt(operation)
+    }
+
     fn driver(
         &self,
         workflow: &ValidatedWorkflow,
@@ -232,25 +282,50 @@ impl ExecutionFactory for NativeDispatchFactory {
         if nodes.is_empty() {
             return Ok(driver);
         }
-        if nodes.iter().any(|node| {
-            driver
-                .nodes
-                .get(node)
-                .is_some_and(|route| !matches!(route, DispatchNode::Monitored))
-        }) {
+        if nodes
+            .iter()
+            .any(|node| !matches!(driver.nodes.get(node), Some(DispatchNode::Monitored)))
+        {
             return Err(invalid());
         }
         let monitored = self.base.monitored_driver(workflow, payloads)?;
-        let native = self.bind(&nodes, payloads, monitored)?;
+        let native = self.bind(&nodes, workflow, payloads, monitored)?;
         for node in &nodes {
             driver.nodes.insert(node.clone(), DispatchNode::Monitored);
         }
-        driver.monitored = Arc::new(NativeMonitoredRoutes {
+        let routes = Arc::new(NativeMonitoredRoutes {
             nodes: nodes.into_iter().collect(),
             base: driver.monitored,
             native,
         });
+        let mut registered = self.routes.lock().map_err(|_| invalid())?;
+        registered.retain(|route| route.strong_count() != 0);
+        registered.push(Arc::downgrade(&routes));
+        driver.monitored = routes;
         Ok(driver)
+    }
+
+    fn selects_registered_driver(
+        &self,
+        dispatch: &DispatchDriver,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        driver: &Arc<dyn StepExecutionDriver>,
+    ) -> bool {
+        if dispatch.selects_monitored_driver(step, snapshot, driver) {
+            return true;
+        }
+        // Native adapters are separately bound and never acquire the base driver's authority.
+        let Ok(routes) = self.routes.lock() else {
+            return false;
+        };
+        routes.iter().filter_map(Weak::upgrade).any(|route| {
+            let wrapped: Arc<dyn StepExecutionDriver> = route.clone();
+            Arc::ptr_eq(&dispatch.monitored, &wrapped)
+                && !route.nodes.contains(&step.step.node_id)
+                && Arc::ptr_eq(&route.base, driver)
+                && dispatch.selects_monitored_driver(step, snapshot, &wrapped)
+        })
     }
 
     fn monitored_driver(
@@ -260,7 +335,7 @@ impl ExecutionFactory for NativeDispatchFactory {
     ) -> Result<MonitoredDriver, ExecutionRejection> {
         let nodes = native_nodes(workflow, payloads)?;
         let monitored = self.base.monitored_driver(workflow, payloads)?;
-        self.bind(&nodes, payloads, monitored)
+        self.bind(&nodes, workflow, payloads, monitored)
     }
 }
 
@@ -307,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn authored_registry_rejects_container_requests_even_with_unresolved_neighbors() {
+    fn registry_selects_only_resolved_container_payloads() {
         let workflow = workflow(json!({
             "id":"test",
             "nodeRegistry":[
@@ -317,8 +392,12 @@ mod tests {
             "steps":[{"id":"run", "nodeId":"registry"}]
         }));
         let id = NodeId::new("registry").unwrap();
+        let payloads = NodePayloads::from([(id.clone(), json!({"nodeType":"container"}))]);
+        assert_eq!(
+            native_nodes(&workflow, &payloads).unwrap(),
+            vec![id.clone()]
+        );
         for payload in [
-            json!({"nodeType":"container"}),
             json!({"nodeType":"command", "sandbox":{"backend":"container"}}),
             json!({"nodeType":"agent", "sandbox":{"backend":"container"}}),
         ] {

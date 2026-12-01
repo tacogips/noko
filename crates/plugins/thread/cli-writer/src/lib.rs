@@ -7,6 +7,14 @@ use tokio_util::sync::CancellationToken;
 
 /// Execute a writer command against an injected environment snapshot.
 pub async fn run(args: &[String], env: &EnvMap) -> Result<String, String> {
+    run_with_request_map(args, env, |request| request).await
+}
+
+async fn run_with_request_map(
+    args: &[String],
+    env: &EnvMap,
+    map: impl FnOnce(http::Request<bytes::Bytes>) -> http::Request<bytes::Bytes>,
+) -> Result<String, String> {
     if args.is_empty() || args[0] == "help" || args.iter().any(|a| a == "--help") {
         return Ok(format!(
             "noko-thread-writer\nCommands: scopes, {}",
@@ -53,7 +61,7 @@ pub async fn run(args: &[String], env: &EnvMap) -> Result<String, String> {
     let request =
         noko_plugin_thread_write::request_for(command, &o, token).map_err(|e| e.to_string())?;
     let bytes = Transport::default()
-        .execute(request, &CancellationToken::new())
+        .execute(map(request), &CancellationToken::new())
         .await
         .map_err(|e| e.to_string())?;
     safe_json(
@@ -151,3 +159,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod wire_tests;

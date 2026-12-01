@@ -354,6 +354,42 @@ fn takeover_state(store: &SqliteStore) -> TakeoverState {
         .unwrap()
 }
 
+#[tokio::test]
+async fn timeout_admission_rejects_before_takeover_reservation() {
+    let root = test_root();
+    let store = Arc::new(fixture(&root));
+    store
+        .immediate_transaction(|tx| {
+            let conn = tx.connection();
+            conn.execute(
+                "INSERT INTO workflow_execution_owners VALUES('source-session','actor','workflow')",
+                [],
+            )
+            .unwrap();
+            let admission = serde_json::to_vec(&json!({"version":2,"defaultTimeoutMs":1})).unwrap();
+            conn.execute(
+                "INSERT INTO workflow_execution_admissions VALUES('source-session',1,?1)",
+                [admission],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let before = takeover_state(&store);
+    let (schema, _) = mount(&root, store.clone());
+    let response = schema.execute(Request::new(
+        "mutation { takeoverTask(input: {taskId: \"task\", handoverId: \"handover\", hostId: \"host\", traits: [\"screen\"]}) { attemptId sessionId heartbeatToken errors { code } } }"
+    ).data(actor())).await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let result = response.data.into_json().unwrap();
+    assert_eq!(result["takeoverTask"]["errors"][0]["code"], "conflict");
+    assert!(result["takeoverTask"]["attemptId"].is_null());
+    assert!(result["takeoverTask"]["heartbeatToken"].is_null());
+    assert_eq!(takeover_state(&store), before);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn sealed_source_packet(store: &SqliteStore) -> DurablePacket {
     store
         .transaction(|tx| {

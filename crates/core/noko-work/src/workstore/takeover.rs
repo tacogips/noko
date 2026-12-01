@@ -13,6 +13,7 @@ use crate::{
     ids::{AttemptId, DecisionId, HandoverId, TaskId},
     model::TaskPlan,
     records::{Decision, DecisionKind, DecisionProducer, TakeoverPlacement},
+    task::Task,
 };
 
 /// Host-supplied placement and fresh credential for a remote attempt.
@@ -138,6 +139,7 @@ fn reserve_inner(
         }
     }
     let answer = reason_admission(conn, &handover, &source, &input)?;
+    consume_pending(conn, &input, &task, &source, &handover, answer.as_ref())?;
     let policy = task.guard.lease.clone().unwrap_or_default();
     let ttl = i64::try_from(policy.ttl_ms)
         .ok()
@@ -202,7 +204,6 @@ fn reserve_inner(
         params![input.handover_id.as_str(), handover.packet.digest],
     ).map_err(backend)?;
     require_one(changed)?;
-    consume_pending(conn, &input, answer.as_ref())?;
     conn.execute(
         "INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,authorized_at,payload_json) VALUES(?1,?2,?3,'prepared',?4,'authorized',?5,?6)",
         params![attempt.session_id,attempt.id.as_str(),task.id.as_str(),num(attempt.generation)?,input.now.to_rfc3339(),serde_json::to_string(&attempt).map_err(backend)?],
@@ -285,7 +286,7 @@ fn reason_admission(
                     return Ok(Some(decision));
                 }
             }
-            Err(crate::error::WorkStoreError::UnansweredQuestions.into())
+            Ok(None)
         }
         Some("userPresenceRequired") => {
             let required: Vec<String> = serde_json::from_value(
@@ -311,6 +312,9 @@ fn reason_admission(
 fn consume_pending(
     conn: &Connection,
     input: &TakeoverInput<'_>,
+    task: &Task,
+    source: &Attempt,
+    handover: &handover::StoredHandover,
     answer: Option<&Decision>,
 ) -> Result<(), TransitionError> {
     let row: Option<(String, String)> = conn
@@ -322,14 +326,69 @@ fn consume_pending(
         .optional()
         .map_err(backend)?;
     let Some((id, payload)) = row else {
+        if answer.is_some() {
+            return Err(TransitionError::Conflict);
+        }
+        if handover
+            .packet
+            .properties
+            .get("reason")
+            .and_then(|reason| reason.get("kind"))
+            .and_then(Value::as_str)
+            == Some("userInputRequired")
+        {
+            return Err(crate::error::WorkStoreError::UnansweredQuestions.into());
+        }
         return Ok(());
     };
     let value: Value = serde_json::from_str(&payload).map_err(backend)?;
     if value.get("kind").and_then(Value::as_str) != Some("takeover")
         || value.get("handoverId").and_then(Value::as_str) != Some(input.handover_id.as_str())
-        || answer.is_some_and(|decision| {
-            value.get("decisionId").and_then(Value::as_str) != Some(decision.id.as_str())
-        })
+        || task.state != TaskState::Scheduled
+        || value.get("decisionId").and_then(Value::as_str) != answer.map(|d| d.id.as_str())
+        || value.get("decisionId").is_some() != answer.is_some()
+    {
+        return Err(TransitionError::Conflict);
+    }
+    let decision = answer.ok_or(TransitionError::Conflict)?;
+    let identity: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT task_id,session_id FROM work_decisions WHERE id=?1",
+            [decision.id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(backend)?;
+    if identity
+        .as_ref()
+        .map(|(task_id, session_id)| (task_id.as_str(), session_id.as_deref()))
+        != Some((task.id.as_str(), Some(source.session_id.as_str())))
+    {
+        return Err(TransitionError::Conflict);
+    }
+    let binding_keys = [
+        "fromAttemptId",
+        "fromSessionId",
+        "handoverDigest",
+        "scheduledVersion",
+    ];
+    if binding_keys.iter().all(|key| value.get(*key).is_none()) {
+        let latest: Option<String> = conn
+            .query_row(
+                "SELECT id FROM work_decisions WHERE task_id=?1 ORDER BY rowid DESC LIMIT 1",
+                [task.id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(backend)?;
+        if latest.as_deref() != Some(decision.id.as_str()) {
+            return Err(TransitionError::Conflict);
+        }
+    } else if value.get("fromAttemptId").and_then(Value::as_str) != Some(source.id.as_str())
+        || value.get("fromSessionId").and_then(Value::as_str) != Some(source.session_id.as_str())
+        || value.get("handoverDigest").and_then(Value::as_str)
+            != Some(handover.packet.digest.as_str())
+        || value.get("scheduledVersion").and_then(Value::as_u64) != Some(task.version)
     {
         return Err(TransitionError::Conflict);
     }

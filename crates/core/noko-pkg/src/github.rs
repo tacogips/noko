@@ -46,7 +46,7 @@ fn safe_component(s: &str) -> bool {
 
 /// True only for a full lowercase Git commit ID.
 pub fn valid_revision(s: &str) -> bool {
-    s.len() == 40
+    matches!(s.len(), 40 | 64)
         && s.bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
@@ -330,4 +330,17 @@ async fn checkout_inner(
         revision: checked.into(),
         stderr,
     })
+}
+
+#[cfg(test)]
+mod revision_length_tests {
+    use super::valid_revision;
+
+    #[test]
+    fn accepts_only_full_lowercase_sha1_and_sha256_ids() {
+        assert!(valid_revision(&"a".repeat(40)));
+        assert!(valid_revision(&"b".repeat(64)));
+        assert!(!valid_revision(&"a".repeat(41)));
+        assert!(!valid_revision(&"A".repeat(64)));
+    }
 }

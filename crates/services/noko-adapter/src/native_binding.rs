@@ -5,7 +5,7 @@ use std::{path::Path, sync::Arc};
 
 use noko_procrun::CommandSpec;
 use noko_sandbox::{
-    ContainerInventory, ContainerRegistry, EnvMap, NetworkPolicy, SandboxBackend,
+    ContainerInventory, ContainerRegistry, ContainerRuntime, EnvMap, NetworkPolicy, SandboxBackend,
     WorkflowContainer, validate_sandbox_policy,
 };
 use noko_workflow::{
@@ -15,6 +15,38 @@ use noko_workflow::{
 use serde_json::Value;
 
 use crate::{NativeAdapter, NativeHostConfig};
+
+/// Rejection while binding a native node to host authority.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NativeBindError {
+    /// The selected runtime is not admitted for production execution.
+    AppleContainerUnsupported,
+    /// The node or host policy failed validation.
+    Invalid(String),
+}
+
+impl From<String> for NativeBindError {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+impl From<&str> for NativeBindError {
+    fn from(message: &str) -> Self {
+        Self::Invalid(message.to_owned())
+    }
+}
+
+impl std::fmt::Display for NativeBindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AppleContainerUnsupported => f.write_str("Apple Container is not admitted"),
+            Self::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for NativeBindError {}
 
 /// Bind an effective, previously validated node payload to trusted host inputs.
 /// The host supplies a per-node effective policy, including any runtime-owned
@@ -28,7 +60,7 @@ pub fn bind_native_node(
     mut config: NativeHostConfig,
     env: &EnvMap,
     inventory: &ContainerInventory,
-) -> Result<NativeAdapter, String> {
+) -> Result<NativeAdapter, NativeBindError> {
     let node = payload
         .as_object()
         .ok_or("node payload must be an object")?;
@@ -209,8 +241,15 @@ pub fn bind_native_node(
     Ok(NativeAdapter::new(config))
 }
 
-fn resolved(decision: WorkflowContainer<'_>) -> Result<noko_sandbox::ResolvedContainer, String> {
+fn resolved(
+    decision: WorkflowContainer<'_>,
+) -> Result<noko_sandbox::ResolvedContainer, NativeBindError> {
     match decision {
+        WorkflowContainer::Resolved(target)
+            if target.runtime() == ContainerRuntime::AppleContainer =>
+        {
+            Err(NativeBindError::AppleContainerUnsupported)
+        }
         WorkflowContainer::Resolved(target) => Ok(target),
         _ => Err("legacy container declarations are unsupported".into()),
     }

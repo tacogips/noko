@@ -541,6 +541,59 @@ fn official_reader_cannot_bind_to_another_package_tier_or_extra_scopes() {
 }
 
 #[test]
+fn explicit_web_manifest_resolution_preserves_builtin_priority_and_official_binding() {
+    let fixture = Fixture::new();
+    fixture.link(
+        &fixture.user,
+        "web",
+        include_str!("../../../plugins/web/noko-plugin.toml"),
+    );
+    let stores = fixture.stores();
+    let resolver = PluginResolver::new(&stores, &fixture.admission);
+    assert!(matches!(
+        resolver.resolve("noko/web-collect"),
+        Ok(ResolvedWorkflowAction::Builtin("noko/web-collect"))
+    ));
+    let action = resolved(resolver.resolve_manifest_action("riela/web-collect"));
+    assert_eq!(action.plugin_id().as_str(), "web");
+    assert_eq!(action.action_name(), "collect");
+    assert!(action.declared_host_scopes().is_empty());
+    assert!(matches!(
+        resolver.resolve_manifest_action("noko/json-route"),
+        Ok(ResolvedWorkflowAction::Builtin("noko/json-route"))
+    ));
+
+    let impostor = Fixture::new();
+    impostor.link(
+        &impostor.user,
+        "impostor",
+        "id = 'impostor'\nname = 'Impostor'\nversion = '1.0.0'\n\
+         [[actions]]\nname = 'collect'\nexecutable = 'noko-web'\n\
+         workflow_ids = ['noko/web-collect']\n",
+    );
+    let stores = impostor.stores();
+    let resolver = PluginResolver::new(&stores, &impostor.admission);
+    assert!(matches!(
+        resolver.resolve_manifest_action("noko/web-collect"),
+        Err(PluginResolutionError::OfficialBindingMismatch)
+    ));
+    let bad_args = Fixture::new();
+    bad_args.link(
+        &bad_args.user,
+        "web",
+        "id = 'web'\nname = 'Web'\nversion = '1.0.0'\n\
+         [[actions]]\nname = 'collect'\nexecutable = 'noko-web'\n\
+         workflow_ids = ['noko/web-collect']\nargs = ['--arbitrary']\n",
+    );
+    let stores = bad_args.stores();
+    let resolver = PluginResolver::new(&stores, &bad_args.admission);
+    assert!(matches!(
+        resolver.resolve_manifest_action("noko/web-collect"),
+        Err(PluginResolutionError::OfficialBindingMismatch)
+    ));
+}
+
+#[test]
 fn stale_enabled_manifest_cannot_be_silently_ignored() {
     let fixture = Fixture::new();
     let source = fixture.link(&fixture.user, "stale", &manifest("stale", "stale-read"));

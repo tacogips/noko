@@ -8,3 +8,5 @@ import NokoSpec.Services.PluginSystem
 import NokoSpec.Services.PublicWebPolicy
 import NokoSpec.Services.ServerAuthSandbox
 import NokoSpec.Services.ServingAdmission
+import NokoSpec.Services.BotDroneLifecycle
+import NokoSpec.Services.TaskKnowledgeModel

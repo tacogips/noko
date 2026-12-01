@@ -26,13 +26,29 @@ pub async fn execute_mutation(
     token: &str,
     cancel: &CancellationToken,
 ) -> Result<Value, DispatchError> {
+    execute_mutation_with(name, arguments, token, cancel, &Destination::default()).await
+}
+
+#[derive(Default)]
+pub(crate) struct Destination {
+    #[cfg(test)]
+    pub(crate) loopback: Option<String>,
+}
+
+pub(crate) async fn execute_mutation_with(
+    name: &str,
+    arguments: &Map<String, Value>,
+    token: &str,
+    cancel: &CancellationToken,
+    destination: &Destination,
+) -> Result<Value, DispatchError> {
     let request = build_request(name, arguments, token).map_err(|error| DispatchError {
         message: error.to_string(),
         outcome: Outcome::NotDispatched,
         retryable: false,
         retry_after: None,
     })?;
-    execute_request(request, cancel).await
+    execute_request_with(request, cancel, destination).await
 }
 
 /// Execute a prebuilt mutation request and classify provider failures.
@@ -40,6 +56,37 @@ pub async fn execute_request(
     request: Request<Bytes>,
     cancel: &CancellationToken,
 ) -> Result<Value, DispatchError> {
+    execute_request_with(request, cancel, &Destination::default()).await
+}
+
+pub(crate) async fn execute_request_with(
+    request: Request<Bytes>,
+    cancel: &CancellationToken,
+    destination: &Destination,
+) -> Result<Value, DispatchError> {
+    #[cfg(test)]
+    let mut request = request;
+    #[cfg(test)]
+    if let Some(origin) = &destination.loopback {
+        let source = url::Url::parse(&request.uri().to_string()).expect("production URL");
+        assert_eq!(source.scheme(), "https");
+        assert_eq!(source.host_str(), Some("api.notion.com"));
+        assert!(source.path().starts_with("/v1/"));
+        let target = url::Url::parse(origin).expect("loopback origin");
+        assert_eq!(target.scheme(), "http");
+        assert_eq!(target.host_str(), Some("127.0.0.1"));
+        assert_eq!(target.path(), "/");
+        assert!(target.query().is_none() && target.fragment().is_none());
+        *request.uri_mut() = format!(
+            "{}{}",
+            origin.trim_end_matches('/'),
+            request.uri().path_and_query().unwrap()
+        )
+        .parse()
+        .unwrap();
+    }
+    #[cfg(not(test))]
+    let _ = destination;
     let response = Transport::new()
         .execute(request, cancel, DEFAULT_MAX_BODY_BYTES)
         .await

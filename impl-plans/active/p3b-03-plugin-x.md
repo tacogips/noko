@@ -385,3 +385,11 @@ Late cancellation, denied shards, and malformed shards publish no author
 delta. The same deadline covers preload, provider reads, and the optional
 cache write. The Astra intake, Lean build, and 1,033-test offline run are
 under `target/social-api-policy-review/rollout-x-timeline-cache`.
+
+The OpenAPI media mutations now have production-transport loopback tests
+for multipart upload and both append routes, synthetic bearer credentials
+and bytes, response error mapping, the 1 MiB response limit, single-dispatch
+failure behavior, and redirect refusal. The X write suite passed 38 tests
+locked and offline; evidence is in `target/media-wire-verification/`.
+The separately opted-in live X smoke remains read-only; no live upload or
+post was performed.

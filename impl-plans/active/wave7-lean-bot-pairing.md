@@ -1,5 +1,7 @@
 # Wave 7 Child Plan: Lean 4 Specification for BotPairingAuth
 
+> Historical Wave 7 planning record. The [D25 execution schedule](../SCHEDULE.md#d25-scope-and-merge-gate) controls current work and acceptance. Do not dispatch superseded scope from this record.
+
 **Plan ID**: `wave7-lean-bot-pairing`
 **Status**: In Progress
 **Wave**: 1 (parallel, no dependencies)

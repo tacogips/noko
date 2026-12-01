@@ -1,6 +1,8 @@
 # Phase 8 GPUI Workflow and Watchdog Views Implementation Plan
 
-**Status**: Ready  
+> Roadmap status: Skipped for Noko. This Phase 8 plan is historical reference for a separate desktop project.
+
+**Status**: Skipped for Noko
 **Design Reference**: `design-docs/specs/design-gpui-desktop.md` §§4.2–4.3, 4.6, 6–8; `design-docs/specs/design-verification-cutover.md` §§2.2.2, 2.6; decisions D17, D18, D19, D21  
 **Created / Last Updated**: 2026-11-28
 

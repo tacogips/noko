@@ -194,6 +194,12 @@ fn unbound_batch_enforces_limits_and_preserves_order() {
         batch(&object(json!({"items":[1,2,3],"size":3,"maxBatchBytes":5}))).unwrap()["items"],
         json!([[1, 2], [3]])
     );
+    let empty_bound = batch(&object(
+        json!({"items":[],"bindItems":true,"uniqueBy":"id"}),
+    ))
+    .unwrap();
+    assert_eq!(empty_bound["items"], json!([]));
+    assert_eq!(empty_bound["receipt"]["batchDigests"], json!([]));
     assert!(
         batch(&object(
             json!({"items":["x".repeat(4_000_000)], "context":"y".repeat(4_000_000)})
@@ -205,10 +211,10 @@ fn unbound_batch_enforces_limits_and_preserves_order() {
         json!({"items":[1],"maxBatchBytes":2}),
         json!({"items":[],"minItems":1}),
         json!({"items":[],"size":0}),
-        json!({"items":[],"bindItems":true,"uniqueBy":"id"}),
+        json!({"items":[],"bindItems":true}),
         json!({"items":[],"jsonSchema":{"type":"object","required":["missing"]}}),
     ] {
-        assert!(batch(&object(bad)).is_err());
+        assert!(batch(&object(bad.clone())).is_err(), "accepted {bad}");
     }
 }
 

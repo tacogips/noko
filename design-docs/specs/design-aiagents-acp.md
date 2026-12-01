@@ -896,3 +896,13 @@ All Phase 1 SDK and Wave 2 clarifications, owner live-check gates, and non-porte
 - `design-docs/specs/decisions.md` (binding owner decisions D1-D21)
 - `formal/NokoSpec/Common/{AssocMap,ListLemmas,Rel,GoogleTokenSource,WriteRetry,TomlSubset}.lean`
 - Read-only reference repositories: `/Users/taco/gits/tacogips/vemna` (`impl-plans/`, `design-docs/`, `internal/{acp,gatewaykit,oauth,googleauth,aiagents}/`) and `/Users/taco/gits/tacogips/riela` (`Sources/{RielaAdapters,RielaCore,RielaCLI}/`)
+
+### ACP subprocesses and native API-key providers
+
+The December 2026 owner decision selects ACP for Cursor and defers OpenCode. The original IMPL-02 baseline had nine vendors. Its Phase 6 extension adds `cursor-acp` as a distinct CLI driver alongside `cursor` and `cursor-api`, with matching Lean dispatch and capability entries. Noko starts the trusted local binary using its fixed ACP entry point and communicates over bounded stdio JSON-RPC. The host selects the executable, workspace, session store, permissions and limits. Capabilities are read during initialization. Expose only the supported Noko surface and preserve existing text output, redaction and confirmed process custody.
+
+An active Cursor ACP turn takes cancellation through its token. Noko sends `session/cancel` and then closes the owned process group without waiting for a peer stop reason. The separate session interrupt method requires exclusive access to the session and cannot interrupt a concurrently borrowed turn. The default server requires an embedding host to provision a workflow-bound Cursor ACP grant. Standalone CLI provisioning uses the operator-configured confined launcher and working directory.
+
+Direct model API keys use Noko's native provider and HTTP layers. Rig is a reference for provider/transport boundaries and typed evaluation. TypeSafe AI is the provider and Jev is its structured decision model. Accept named typed questions over a shared state, validate exact answer names and kinds, and preserve the reported scores, confidence and distributions. Decision thresholds belong to the caller. Defaults use synthetic loopback fixtures, with explicit credential-gated live checks.
+
+References. [Cursor ACP](https://prod.cursor.com/docs/cli/acp), [OpenCode ACP](https://opencode.ai/docs/cli/acp/), [Rig typed evaluation](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-typesafeai), [TypeSafe API](https://docs.typesafe.ai/introduction/quickstart).

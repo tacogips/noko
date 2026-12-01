@@ -250,6 +250,7 @@ async fn run(
                 driver,
                 observers: &[],
                 cancel: CancellationToken::new(),
+                default_step_timeout_ms: None,
             },
             json!({"choose":"second", "selectedTransitionLabel":"untrusted-output"}),
             json!({}),

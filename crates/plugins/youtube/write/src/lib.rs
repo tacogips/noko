@@ -90,3 +90,56 @@ mod tests {
         assert!(!valid_caption_upload(0, ""));
     }
 }
+
+// Keep the production request URI intact until this test-only loopback redirect.
+#[cfg(test)]
+tokio::task_local! { static TEST_ORIGIN: String; }
+
+async fn execute(
+    client: &noko_plugin_youtube_core::YouTubeTransport,
+    request: http::Request<bytes::Bytes>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(http::StatusCode, Vec<u8>), noko_httpx::HttpxError> {
+    let (status, _, body) = execute_with_headers(client, request, cancel).await?;
+    Ok((status, body))
+}
+
+async fn execute_with_headers(
+    client: &noko_plugin_youtube_core::YouTubeTransport,
+    request: http::Request<bytes::Bytes>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(http::StatusCode, http::HeaderMap, Vec<u8>), noko_httpx::HttpxError> {
+    #[cfg(test)]
+    let request = {
+        let mut request = request;
+        if let Ok(origin) = TEST_ORIGIN.try_with(Clone::clone) {
+            let target = url::Url::parse(&origin).unwrap();
+            assert_eq!(target.scheme(), "http");
+            assert_eq!(target.host_str(), Some("127.0.0.1"));
+            assert!(target.port().is_some());
+            assert_eq!(target.path(), "/");
+            assert_eq!(request.uri().scheme_str(), Some("https"));
+            assert_eq!(
+                request.uri().authority().unwrap().as_str(),
+                "www.googleapis.com"
+            );
+            let suffix = request.uri().path_and_query().unwrap().as_str();
+            *request.uri_mut() = format!("{origin}{suffix}").parse().unwrap();
+        }
+        request
+    };
+    client.execute_with_headers(request, cancel).await
+}
+
+#[cfg(test)]
+mod wire_tests;
+
+#[cfg(test)]
+extern crate self as noko_plugin_youtube_write;
+
+#[cfg(test)]
+#[path = "../../../../../bins/noko-youtube/src/write.rs"]
+mod cli_dispatch;
+
+#[cfg(test)]
+mod cli_dispatch_tests;

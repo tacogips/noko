@@ -1,5 +1,5 @@
-use super::{AdmittedDestination, EXA_ENDPOINT, FetchError, FetchResponse, Instant};
-use crate::discovery::{DiscoveryQuery, request};
+use super::EXA_LOOPBACK;
+use crate::discovery::{DiscoveryError, DiscoveryQuery, DiscoveryResult, Zeroizing, discovery_exa};
 use hyper::{StatusCode, header};
 use serde_json::{Value, json};
 use std::{str, time::Duration};
@@ -52,7 +52,10 @@ fn assert_request(headers: &str, body: &[u8]) {
     );
 }
 
-async fn exchange(status: StatusCode, response_body: Vec<u8>) -> Result<FetchResponse, FetchError> {
+async fn exchange(
+    status: StatusCode,
+    response_body: Vec<u8>,
+) -> Result<DiscoveryResult, DiscoveryError> {
     let (transport, acceptor) = super::trusted_fixture_tls();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -96,9 +99,12 @@ async fn exchange(status: StatusCode, response_body: Vec<u8>) -> Result<FetchRes
                     .is_err()
             );
         } else {
-            assert_eq!(status, StatusCode::OK);
             // No Content-Length is available to the client. The sender must cap the actual bytes.
-            let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            let mut response = format!(
+                "HTTP/1.1 {}\r\nTransfer-Encoding: chunked\r\n\r\n",
+                status.as_u16()
+            )
+            .into_bytes();
             for chunk in response_body.chunks(16_384) {
                 response.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
                 response.extend_from_slice(chunk);
@@ -109,30 +115,17 @@ async fn exchange(status: StatusCode, response_body: Vec<u8>) -> Result<FetchRes
         }
     });
 
-    let request = request(
-        "synthetic-token",
-        &DiscoveryQuery {
-            query: "synthetic query".into(),
-            max_results: 9,
-            timeout: FIXTURE_TIMEOUT,
-            cancellation: CancellationToken::new(),
-        },
-    )
-    .unwrap();
-    assert_eq!(request.uri(), EXA_ENDPOINT);
-    let authorization = request.headers()[header::AUTHORIZATION].clone();
-    assert!(authorization.is_sensitive());
-    // Reuse the fixed Exa path and substitute only the fixture identity and admitted pin.
-    let mut url = ::url::Url::parse(EXA_ENDPOINT).unwrap();
-    url.set_host(Some("safe.example")).unwrap();
-    let destination = AdmittedDestination { url, address };
+    let query = DiscoveryQuery {
+        query: "synthetic query".into(),
+        max_results: 9,
+        timeout: FIXTURE_TIMEOUT,
+        cancellation: CancellationToken::new(),
+    };
     let result = timeout(
         FIXTURE_TIMEOUT,
-        transport.send_exa(
-            &destination,
-            authorization,
-            request.into_body(),
-            Instant::now() + FIXTURE_TIMEOUT,
+        EXA_LOOPBACK.scope(
+            (address, transport.config),
+            discovery_exa(Zeroizing::new("synthetic-token".into()), query),
         ),
     )
     .await
@@ -143,22 +136,118 @@ async fn exchange(status: StatusCode, response_body: Vec<u8>) -> Result<FetchRes
 
 #[tokio::test]
 async fn guarded_post_pins_tcp_and_authenticates_tls_and_exact_http_request() {
-    let mut body = br#"{"choices":[{"message":{"annotations":[]}}]}"#.to_vec();
+    let mut body = br#"{"choices":[{"message":{"annotations":[{"type":"url_citation","url_citation":{"url":"https://example.test/synthetic"}}]}}]}"#.to_vec();
     body.resize(RESPONSE_CAP, b' ');
-    let response = exchange(StatusCode::OK, body.clone()).await.unwrap();
-    assert_eq!(response.status, 200);
-    assert_eq!(response.url, "https://safe.example/api/v1/chat/completions");
-    assert_eq!(response.body, body);
+    let result = exchange(StatusCode::OK, body).await.unwrap();
+    assert_eq!(result.urls, ["https://example.test/synthetic"]);
 }
 
 #[tokio::test]
 async fn guarded_post_rejects_streamed_response_over_cap() {
     let result = exchange(StatusCode::OK, vec![b' '; RESPONSE_CAP + 1]).await;
-    assert!(matches!(result, Err(FetchError::BodyTooLarge)));
+    assert!(matches!(result, Err(DiscoveryError::ResponseTooLarge)));
 }
 
 #[tokio::test]
 async fn guarded_post_refuses_redirect_without_a_second_request() {
     let result = exchange(StatusCode::FOUND, Vec::new()).await;
-    assert!(matches!(result, Err(FetchError::InvalidRedirect)));
+    assert!(matches!(result, Err(DiscoveryError::Redirect)));
+}
+
+#[tokio::test]
+async fn provider_status_is_reported_without_response_data() {
+    let error = exchange(
+        StatusCode::TOO_MANY_REQUESTS,
+        b"synthetic-private-response".to_vec(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error, DiscoveryError::Status(429));
+    assert!(!format!("{error:?} {error}").contains("synthetic-private-response"));
+}
+
+#[tokio::test]
+async fn non_loopback_fixture_is_rejected_before_connecting() {
+    let (transport, _) = super::trusted_fixture_tls();
+    let query = DiscoveryQuery {
+        query: "synthetic query".into(),
+        max_results: 1,
+        timeout: FIXTURE_TIMEOUT,
+        cancellation: CancellationToken::new(),
+    };
+    let result = EXA_LOOPBACK
+        .scope(
+            ("8.8.8.8:443".parse().unwrap(), transport.config),
+            discovery_exa(Zeroizing::new("synthetic-token".into()), query),
+        )
+        .await;
+    assert_eq!(result, Err(DiscoveryError::Transport));
+}
+
+#[tokio::test]
+async fn untrusted_tls_is_rejected_by_production_path() {
+    let (_, acceptor) = super::trusted_fixture_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        assert!(acceptor.accept(socket).await.is_err());
+    });
+    let query = DiscoveryQuery {
+        query: "synthetic query".into(),
+        max_results: 1,
+        timeout: FIXTURE_TIMEOUT,
+        cancellation: CancellationToken::new(),
+    };
+    let result = EXA_LOOPBACK
+        .scope(
+            (address, None),
+            discovery_exa(Zeroizing::new("synthetic-token".into()), query),
+        )
+        .await;
+    assert_eq!(result, Err(DiscoveryError::Transport));
+    timeout(FIXTURE_TIMEOUT, server).await.unwrap().unwrap();
+}
+
+async fn stalled_handshake(cancel_after_accept: bool) -> DiscoveryError {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let cancellation = CancellationToken::new();
+    let server_cancel = cancellation.clone();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        if cancel_after_accept {
+            server_cancel.cancel();
+        }
+        let mut bytes = [0; 4096];
+        while socket.read(&mut bytes).await.unwrap_or(0) != 0 {}
+    });
+    let query = DiscoveryQuery {
+        query: "synthetic query".into(),
+        max_results: 1,
+        timeout: Duration::from_millis(200),
+        cancellation,
+    };
+    let result = timeout(
+        FIXTURE_TIMEOUT,
+        EXA_LOOPBACK.scope(
+            (address, None),
+            discovery_exa(Zeroizing::new("synthetic-token".into()), query),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    timeout(FIXTURE_TIMEOUT, server).await.unwrap().unwrap();
+    result
+}
+
+#[tokio::test]
+async fn production_transport_obeys_cancellation_during_handshake() {
+    assert_eq!(stalled_handshake(true).await, DiscoveryError::Cancelled);
+}
+
+#[tokio::test]
+async fn production_transport_obeys_deadline_during_handshake() {
+    assert_eq!(stalled_handshake(false).await, DiscoveryError::Deadline);
 }

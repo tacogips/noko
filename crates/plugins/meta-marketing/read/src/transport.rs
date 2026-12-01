@@ -62,12 +62,12 @@ async fn get_graph(
     if token.is_empty() {
         return Err("missing credential");
     }
-    let uri = graph_uri(GRAPH_ORIGIN, version, path, query);
+    let uri = graph_uri(version, path, query);
     get_from(&graph_client(), &uri, token, cancel, max_attempts).await
 }
 
-fn graph_uri(origin: &str, version: &ApiVersion, path: &GraphPath, query: &GraphQuery) -> String {
-    let mut uri = format!("{origin}/{}/{}", version.as_str(), path.as_str());
+fn graph_uri(version: &ApiVersion, path: &GraphPath, query: &GraphQuery) -> String {
+    let mut uri = format!("{GRAPH_ORIGIN}/{}/{}", version.as_str(), path.as_str());
     let encoded = query.encode();
     if !encoded.is_empty() {
         uri.push('?');
@@ -83,6 +83,16 @@ pub async fn get_next(
     token: &str,
     cancel: &CancellationToken,
 ) -> Result<(StatusCode, Vec<u8>), &'static str> {
+    get_next_with(next, version, token, cancel, |url| url.to_string()).await
+}
+
+async fn get_next_with(
+    next: &str,
+    version: &ApiVersion,
+    token: &str,
+    cancel: &CancellationToken,
+    request_uri: impl FnOnce(&url::Url) -> String,
+) -> Result<(StatusCode, Vec<u8>), &'static str> {
     if token.is_empty() {
         return Err("missing credential");
     }
@@ -90,7 +100,7 @@ pub async fn get_next(
     GraphQuery::parse(url.query().unwrap_or(""))?;
     get_from(
         &graph_client(),
-        url.as_str(),
+        &request_uri(&url),
         token,
         cancel,
         super::MAX_ATTEMPTS,
@@ -205,12 +215,15 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let uri = graph_uri(
-            &server.uri(),
+        let production = graph_uri(
             &ApiVersion::parse("v25.0").unwrap(),
             &GraphPath::parse("me/adaccounts").unwrap(),
             &GraphQuery::parse("fields=id&limit=1").unwrap(),
         );
+        let endpoint = production
+            .strip_prefix("https://graph.facebook.com/")
+            .unwrap();
+        let uri = format!("{}/{endpoint}", server.uri());
         let response = get_from(
             &graph_client(),
             &uri,
@@ -225,6 +238,54 @@ mod tests {
         assert_eq!(requests[0].url.query(), Some("fields=id&limit=1"));
         assert!(requests[0].body.is_empty());
         response
+    }
+
+    #[tokio::test]
+    async fn next_page_validates_cursor_and_sends_exact_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v25.0/123/insights"))
+            .and(query_param("after", "fixture-cursor"))
+            .and(query_param("limit", "2"))
+            .and(header("authorization", "Bearer fixture-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"data":[{"id":"1"}]}"#))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let version = ApiVersion::parse("v25.0").unwrap();
+        let cancel = CancellationToken::new();
+        let map =
+            |url: &url::Url| format!("{}{}?{}", server.uri(), url.path(), url.query().unwrap());
+        let (status, body) = get_next_with(
+            "https://graph.facebook.com/v25.0/123/insights?after=fixture-cursor&limit=2",
+            &version,
+            "fixture-token",
+            &cancel,
+            map,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, br#"{"data":[{"id":"1"}]}"#);
+        for invalid in [
+            "https://evil.example/v25.0/123/insights?after=x",
+            "http://graph.facebook.com/v25.0/123/insights?after=x",
+            "https://graph.facebook.com/v24.0/123/insights?after=x",
+            "https://graph.facebook.com/v25.0/123/insights?access_token=secret",
+        ] {
+            assert!(
+                get_next_with(invalid, &version, "fixture-token", &cancel, map)
+                    .await
+                    .is_err()
+            );
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].url.query(),
+            Some("after=fixture-cursor&limit=2")
+        );
+        assert!(requests[0].body.is_empty());
     }
 
     #[tokio::test]

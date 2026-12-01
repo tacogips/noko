@@ -1,0 +1,25 @@
+[package]
+name = "noko-gitexec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+noko-clock = { path = "../../foundation/noko-clock" }
+noko-flock = { path = "../../foundation/noko-flock" }
+noko-fsafe = { path = "../../foundation/noko-fsafe" }
+noko-procrun = { path = "../../foundation/noko-procrun" }
+thiserror.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+ring.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
+
+[dev-dependencies]
+tempfile.workspace = true

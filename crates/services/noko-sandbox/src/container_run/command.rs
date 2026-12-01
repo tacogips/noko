@@ -11,13 +11,13 @@ use crate::{ContainerRuntime, NetworkPolicy, SandboxError, ValidatedPolicy};
 
 const MAX_OUTPUT_BYTES: u64 = 128 * 1024 * 1024;
 
-pub(super) struct Mount {
+pub(crate) struct Mount {
     pub path: PathBuf,
     pub identity: Identity,
     pub readonly: bool,
 }
 
-pub(super) fn mounts(policy: &ValidatedPolicy) -> Result<Vec<Mount>, SandboxError> {
+pub(crate) fn mounts(policy: &ValidatedPolicy) -> Result<Vec<Mount>, SandboxError> {
     let mut requested = BTreeMap::new();
     for path in policy.read_paths() {
         requested.insert(path.as_path(), (true, false));
@@ -112,7 +112,7 @@ pub(super) fn prefix(runtime: ContainerRuntime) -> Vec<String> {
     }
 }
 
-pub(super) fn validate_guest(
+pub(crate) fn validate_guest(
     command: &CommandSpec,
     policy: &ValidatedPolicy,
 ) -> Result<(), SandboxError> {

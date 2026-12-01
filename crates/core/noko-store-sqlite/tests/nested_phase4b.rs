@@ -345,7 +345,7 @@ fn strict_read_only_does_not_create_sidecars() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     let db = schema::open_strict_read_only(&root.path().canonicalize().unwrap()).unwrap();
-    assert_eq!(db.user_version().unwrap(), 13);
+    assert_eq!(db.user_version().unwrap(), 14);
     drop(db);
     let after: std::collections::BTreeSet<_> = std::fs::read_dir(root.path())
         .unwrap()

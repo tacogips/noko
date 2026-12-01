@@ -13,7 +13,6 @@ workspace = true
 noko-clock = { path = "../../foundation/noko-clock" }
 noko-workflow = { path = "../noko-workflow" }
 noko-session = { path = "../noko-session" }
-noko-loop = { path = "../noko-loop" }
 chrono = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

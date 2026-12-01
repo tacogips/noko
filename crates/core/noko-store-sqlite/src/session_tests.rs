@@ -1,4 +1,4 @@
-use crate::{auxiliary, definition_history, journal, payload, session, tx::Tx};
+use crate::{auxiliary, definition_history, inbound_receipts, journal, payload, session, tx::Tx};
 use chrono::Utc;
 use noko_session::{
     model::{
@@ -17,9 +17,11 @@ fn setup() -> Connection {
         journal::SCHEMA,
         definition_history::SCHEMA,
         auxiliary::SCHEMA,
+        inbound_receipts::SCHEMA,
     ] {
         conn.execute_batch(schema).unwrap();
     }
+    inbound_receipts::migrate(&conn).unwrap();
     conn
 }
 fn snapshot() -> SessionSnapshot {

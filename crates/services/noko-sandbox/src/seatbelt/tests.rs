@@ -320,3 +320,18 @@ async fn real_seatbelt_loopback_requires_network_egress() {
     assert_eq!(allowed.exit_code, 0);
     assert!(listener.accept().is_ok());
 }
+
+#[test]
+fn read_only_working_directory_has_no_write_rule() {
+    let fixture = Fixture::new();
+    let admitted = crate::policy::validate_with_working_access(
+        &fixture.policy,
+        &fixture.host,
+        PluginRootAccess::ReadOnly,
+    )
+    .unwrap();
+    let profile = render_seatbelt_profile(&admitted).unwrap();
+    let working = literal(&fixture.policy.working_dir).unwrap();
+    assert!(profile.contains(&format!("(allow file-read* (subpath {working}))")));
+    assert!(!profile.contains(&format!("(allow file-write* (subpath {working}))")));
+}

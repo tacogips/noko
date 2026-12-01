@@ -93,3 +93,7 @@ Run in foreground:
 - Added historical Hacker News and guarded article acquisition, CLI JSONPath/CSS extraction and retry options, proxy request-body handling, and schema validation corrections with offline tests.
 - Acceptance remains incomplete: collector retry and completion semantics, LLM-based learning, browser egress isolation, and complete security and integration coverage remain outstanding.
 - Final scoped format and Clippy checks passed; nextest passed 50 tests. Complete logs are `second-cont-final-{fmt,clippy,nextest}.log` in the plan evidence directory.
+
+### Session: 2026-12-01 — authored collector dispatch
+- Bound the explicitly authorized web manifest action through the existing built-in collision, retained normal built-in precedence, and connected the server command router. The host requires the selected catalog origin to match the grant origin for this action; provisioning the verified official origin remains a host responsibility.
+- The focused catalog regression passed before its additional fixed-argument denial case (exit 0, `target/web-collect-dispatch-verification/catalog-test.log`); the authored subprocess regression passed (exit 0, `target/web-authored-launch-test.log`). Final verification and production/live checks remain subject to the session handoff.

@@ -8,9 +8,12 @@ use rusqlite::{Transaction, params};
 use std::time::Duration;
 
 mod admission;
+mod authority;
 #[cfg(unix)]
 mod bound_vfs;
 mod canonical;
+mod exchange;
+pub use authority::BindingStore;
 use canonical::{nfc, swift_json};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -18,6 +21,9 @@ use std::path::{Path, PathBuf};
 /// Largest accepted input or output frame in bytes.
 pub const MAXIMUM_FRAME_BYTES: i64 = 67_108_864;
 const APPLICATION_ID: i64 = 1_380_533_064;
+// Exchange revisions reserve this prefix; ordinary content hashes are mapped out
+// of it so an exchange revision cannot be recreated by a later regular put.
+const EXCHANGE_REVISION_PREFIX: &str = "00000000000000000000000000000000";
 
 /// Cache operation failure.
 #[derive(Debug, thiserror::Error)]
@@ -135,13 +141,20 @@ impl CacheStore {
                     .create(&self.root)?;
             }
             let path = self.path_for(id, existing_only)?;
-            admission::execute(&self.root, &path, expected, existing_only, operation)
+            admission::execute(&self.root, &path, expected, existing_only, None, operation)
         }
         #[cfg(not(unix))]
         {
             let path = self.path_for(id, existing_only)?;
             if existing_only || std::fs::symlink_metadata(&path).is_ok() {
-                return admission::execute(&self.root, &path, expected, existing_only, operation);
+                return admission::execute(
+                    &self.root,
+                    &path,
+                    expected,
+                    existing_only,
+                    None,
+                    operation,
+                );
             }
             if !existing_only {
                 #[cfg(unix)]
@@ -165,6 +178,7 @@ impl CacheStore {
                                 &path,
                                 expected,
                                 existing_only,
+                                None,
                                 operation,
                             );
                         }
@@ -542,7 +556,8 @@ impl CacheStore {
                 let canonical = serde_json::json!({"key": entry.key, "fetchedAt": timestamp(fetched)?, "payload": entry.payload});
                 let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
                 digest.update(scope.as_bytes()); digest.update(&[0]); digest.update(swift_json(&canonical)?.as_bytes());
-                let revision = digest.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>();
+                let mut revision = digest.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>();
+                if revision.starts_with(EXCHANGE_REVISION_PREFIX) { revision.replace_range(..1, "1"); }
                 prepared.push((entry, fetched, payload, bytes, revision));
             }
             let expired = expire(tx, policy, now_ms)?;

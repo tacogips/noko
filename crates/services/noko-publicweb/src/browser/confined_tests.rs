@@ -368,8 +368,57 @@ fn fixture_bridge(script: &'static str) -> (ConfinedBrowserBridge, PathBuf) {
         owner_home: root.clone(),
         fixture: Some(script),
         stage_failure: None,
+        #[cfg(not(target_os = "linux"))]
+        fixture_needs_witness: false,
     };
     (bridge, root)
+}
+#[cfg(all(unix, not(target_os = "linux")))]
+#[tokio::test]
+async fn successful_host_exit_without_witness_retains_stage_and_capacity() {
+    let script = "import json,sys\nc=json.loads(sys.stdin.readline())\nprint(json.dumps({'url':c['url'].split('#')[0],'method':'GET','resource_type':'document','main_navigation':True,'target_id':'root','request_id':'1','redirected_request_id':None,'frame_id':'root'}),flush=True)\nassert json.loads(sys.stdin.readline())['ok']\nprint(json.dumps({'result':'ok'}),flush=True)\n";
+    let (mut bridge, root) = fixture_bridge(script);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut mediator = Mediator::new(&FakeFetch, &[], None, Duration::from_secs(5), &cancel);
+    assert_eq!(
+        bridge
+            .render("https://example.test/", Duration::ZERO, 100, &mut mediator)
+            .await,
+        Ok("ok".to_owned())
+    );
+    assert_eq!(std::fs::read_dir(&bridge.stage_parent).unwrap().count(), 0);
+    bridge.fixture_needs_witness = true;
+    let mut mediator = Mediator::new(&FakeFetch, &[], None, Duration::from_secs(5), &cancel);
+    assert_eq!(
+        bridge
+            .render("https://example.test/", Duration::ZERO, 100, &mut mediator)
+            .await,
+        Err(BrowserError::Failed)
+    );
+    assert_eq!(std::fs::read_dir(&bridge.stage_parent).unwrap().count(), 1);
+    let mut leases = Vec::new();
+    for _ in 1..STAGE_CAPACITY {
+        leases.push(
+            StageLifecycle::reserve(&bridge, &cancel, Instant::now() + Duration::from_secs(3))
+                .await
+                .unwrap(),
+        );
+    }
+    assert!(
+        StageLifecycle::reserve(
+            &bridge,
+            &cancel,
+            Instant::now() + Duration::from_millis(100)
+        )
+        .await
+        .is_err()
+    );
+    for lease in leases {
+        retire_stage(lease, Instant::now() + Duration::from_secs(3))
+            .await
+            .unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 #[cfg(unix)]
 #[tokio::test]
@@ -636,4 +685,101 @@ async fn redirect_continuation_requires_exact_predecessor_and_spends_once() {
             .is_err()
     );
     assert_eq!(sends.lock().unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rich_projection_requires_the_admitted_main_frame_url() {
+    for (reported, succeeds) in [
+        ("https://example.test/", true),
+        ("https://other.test/", false),
+    ] {
+        let script = if succeeds {
+            "import json,sys\nc=json.loads(sys.stdin.readline())\nprint(json.dumps({'url':c['url'].split('#')[0],'method':'GET','resource_type':'document','main_navigation':True,'target_id':'root','request_id':'1','redirected_request_id':None,'frame_id':'root'}),flush=True)\nassert json.loads(sys.stdin.readline())['ok']\nprint(json.dumps({'page':{'url':'https://example.test/','title':'Title','text':'Body','links':['/story'],'published_at':'2025-01-01'}}),flush=True)\n"
+        } else {
+            "import json,sys\nc=json.loads(sys.stdin.readline())\nprint(json.dumps({'url':c['url'].split('#')[0],'method':'GET','resource_type':'document','main_navigation':True,'target_id':'root','request_id':'1','redirected_request_id':None,'frame_id':'root'}),flush=True)\nassert json.loads(sys.stdin.readline())['ok']\nprint(json.dumps({'page':{'url':'https://other.test/','title':'Title','text':'Body','links':[],'published_at':None}}),flush=True)\n"
+        };
+        let (bridge, root) = fixture_bridge(script);
+        let fetcher = FakeFetch;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut mediator = Mediator::new(&fetcher, &[], None, Duration::from_secs(5), &cancel);
+        let result = bridge
+            .render_page("https://example.test/", Duration::ZERO, 100, &mut mediator)
+            .await;
+        if succeeds {
+            assert_eq!(result.unwrap().url, reported);
+        } else {
+            assert!(result.is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(unix)]
+struct EchoFetch;
+#[cfg(unix)]
+impl GuardedFetch for EchoFetch {
+    fn terminal_fixture_only(&self) -> bool {
+        true
+    }
+    fn fetch<'a>(
+        &'a self,
+        url: &'a str,
+        _: &'a crate::transport::FetchOptions<'a>,
+        _: &'a tokio_util::sync::CancellationToken,
+        _: &'a mut crate::transport::FetchBudget,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<crate::transport::FetchResponse, crate::transport::FetchError>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            Ok(crate::transport::FetchResponse {
+                status: 200,
+                url: url.to_owned(),
+                headers: Default::default(),
+                body: vec![],
+            })
+        })
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rich_projection_tracks_later_navigation_and_rejects_oversized_fields() {
+    const SCRIPT: &str = "import json,sys\nc=json.loads(sys.stdin.readline())\ndef route(url,id):\n print(json.dumps({'url':url,'method':'GET','resource_type':'document','main_navigation':True,'target_id':'root','request_id':id,'redirected_request_id':None,'frame_id':'root'}),flush=True)\n assert json.loads(sys.stdin.readline())['ok']\nroute(c['url'],'1')\nroute('https://example.test/next','2')\nprint(json.dumps({'page':{'url':'https://example.test/next','title':'Title','text':'Body','links':[],'published_at':None}}),flush=True)\n";
+    const OVERSIZED: &str = "import json,sys\nc=json.loads(sys.stdin.readline())\nprint(json.dumps({'url':c['url'],'method':'GET','resource_type':'document','main_navigation':True,'target_id':'root','request_id':'1','redirected_request_id':None,'frame_id':'root'}),flush=True)\nassert json.loads(sys.stdin.readline())['ok']\nprint(json.dumps({'page':{'url':c['url'],'title':'x'*501,'text':'Body','links':[],'published_at':None}}),flush=True)\n";
+    for (script, succeeds) in [(SCRIPT, true), (OVERSIZED, false)] {
+        let (bridge, root) = fixture_bridge(script);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut mediator = Mediator::new(&EchoFetch, &[], None, Duration::from_secs(5), &cancel);
+        let result = bridge
+            .render_page("https://example.test/", Duration::ZERO, 100, &mut mediator)
+            .await;
+        if succeeds {
+            assert_eq!(result.unwrap().url, "https://example.test/next");
+        } else {
+            assert!(result.is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rich_projection_rejects_aggregate_encoded_link_budget() {
+    const SCRIPT: &str = "import json,sys\nc=json.loads(sys.stdin.readline())\nprint(json.dumps({'url':c['url'],'method':'GET','resource_type':'document','main_navigation':True,'target_id':'root','request_id':'1','redirected_request_id':None,'frame_id':'root'}),flush=True)\nassert json.loads(sys.stdin.readline())['ok']\nprint(json.dumps({'page':{'url':c['url'],'title':'','text':'','links':['a'*4000]*33,'published_at':None}}),flush=True)\n";
+    let (bridge, root) = fixture_bridge(SCRIPT);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut mediator = Mediator::new(&EchoFetch, &[], None, Duration::from_secs(5), &cancel);
+    assert!(
+        bridge
+            .render_page("https://example.test/", Duration::ZERO, 100, &mut mediator)
+            .await
+            .is_err()
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }

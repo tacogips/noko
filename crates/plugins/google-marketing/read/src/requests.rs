@@ -4,6 +4,7 @@ use http::{Method, Request};
 use url::Url;
 
 /// Supported read operations and resource identifiers.
+#[cfg_attr(test, derive(Clone))]
 pub enum ReadOperation<'a> {
     AdsAccessibleCustomers,
     AdsSearch {
@@ -351,11 +352,36 @@ pub async fn send(
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<noko_plugin_gmarketing_core::http::Response, ReadError> {
     let request = build_request(operation, token, developer_token)?;
+    #[cfg(test)]
+    let request = retarget_loopback(request)?;
     Ok(
         noko_plugin_gmarketing_core::http::execute(client, request, cancel, 8 * 1024 * 1024)
             .await?,
     )
 }
+
+#[cfg(test)]
+tokio::task_local! {
+    static LOOPBACK_ADDR: std::net::SocketAddr;
+}
+
+#[cfg(test)]
+fn retarget_loopback(mut request: Request<Bytes>) -> Result<Request<Bytes>, RequestError> {
+    if let Ok(addr) = LOOPBACK_ADDR.try_with(|addr| *addr) {
+        if !addr.ip().is_loopback() {
+            return Err(RequestError::Build);
+        }
+        let path = request.uri().path_and_query().ok_or(RequestError::Build)?;
+        *request.uri_mut() = format!("http://{addr}{path}")
+            .parse()
+            .map_err(|_| RequestError::Build)?;
+    }
+    Ok(request)
+}
+
+#[cfg(test)]
+#[path = "marketing_wire_tests.rs"]
+mod marketing_wire_tests;
 
 #[cfg(test)]
 mod tests {

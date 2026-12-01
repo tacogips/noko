@@ -47,8 +47,7 @@ pub async fn upload_video(
     .header("x-upload-content-type", upload.media_type)
     .body(Bytes::from(body))
     .map_err(|_| MutationError::InvalidRequest)?;
-    let (status, headers, _) = client
-        .execute_with_headers(request, cancel)
+    let (status, headers, _) = crate::execute_with_headers(client, request, cancel)
         .await
         .map_err(|_| MutationError::Transport)?;
     if !status.is_success() {
@@ -76,8 +75,7 @@ pub async fn upload_video(
             )
             .body(Bytes::from(chunk))
             .map_err(|_| MutationError::InvalidRequest)?;
-        let (status, headers, body) = client
-            .execute_with_headers(request, cancel)
+        let (status, headers, body) = crate::execute_with_headers(client, request, cancel)
             .await
             .map_err(|_| MutationError::Transport)?;
         if end + 1 == upload.size {

@@ -1,0 +1,7 @@
+# Authored page state
+
+`noko/page-state` version 1 provides durable, workflow-scoped per-page state through the existing KV store. This is a deliberately smaller and different contract from the local Riela `page-state` pagination helper, which carries traversal state through `start`, `accept`, and `resume` without durable storage. It does not claim wire compatibility with that helper.
+
+An authored `load` requires a nonblank `pageId` of at most 400 UTF-8 bytes. It returns `when.always` and a payload containing the exact `pageId`, a nonnegative integer `revision`, and a JSON object `state`. A missing page reads as revision 0 and an empty object. `update` also requires `expectedRevision` and a replacement object `state`, limited to 65,536 serialized bytes. On a matching revision the atomic update increments it, including for identical state. A stale revision conflicts without mutation; reload before retrying. Revision exhaustion fails closed. No delete operation is provided.
+
+The scope defaults to the host-bound workflow ID; another scope must be explicitly granted by the host. Page identities are encoded injectively under the reserved `noko/page-state/` KV key prefix. Authored ordinary KV key operations and collection checkpoints cannot write that prefix. The reservation assumes existing stores contain no compatible legacy records under it; incompatible records fail closed, while a compatible legacy record would be interpreted as page state. Trusted direct store access is outside this built-in's authority boundary.

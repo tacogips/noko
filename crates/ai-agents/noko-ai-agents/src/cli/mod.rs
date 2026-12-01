@@ -2,9 +2,11 @@
 mod client;
 mod commands;
 mod server;
+mod typesafe;
 use crate::{
     core::{EnvMap, Vendor},
     driver::{
+        acp_external::{AcpBackend, ConfinedAcpExecutor},
         dispatch::MultiVendorExecutor,
         httpturn::{HttpxTransport, StreamingHttpTransport},
     },
@@ -24,10 +26,45 @@ pub struct CliIo {
     pub stderr: Box<dyn AsyncWrite + Send + Unpin>,
 }
 
+const CURSOR_ACP_WORKING_DIR: &str = "NOKO_CURSOR_ACP_WORKING_DIR";
+
 pub async fn run(args: Vec<String>, env: EnvMap, io: CliIo, cancel: CancellationToken) -> i32 {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let transport: Arc<dyn StreamingHttpTransport> = Arc::new(HttpxTransport::new());
-    let executor = Arc::new(MultiVendorExecutor::new(transport.clone(), clock.clone()));
+    // These process-level settings are trusted host configuration. The launcher
+    // must itself enforce filesystem and network confinement before invoking ACP.
+    let mut executor = MultiVendorExecutor::new(transport.clone(), clock.clone());
+    match (
+        env.get("NOKO_CURSOR_ACP_CONFINED_LAUNCHER"),
+        env.get(CURSOR_ACP_WORKING_DIR),
+    ) {
+        (None, None) => {}
+        (Some(launcher), Some(cwd)) => {
+            match ConfinedAcpExecutor::new(
+                AcpBackend::Cursor,
+                launcher.into(),
+                cwd.into(),
+                clock.clone(),
+            ) {
+                Ok(cursor) => executor = executor.with_cursor_acp_launcher(cursor),
+                Err(_) => {
+                    let mut stderr = io.stderr;
+                    let _ = stderr
+                        .write_all(b"UsageError: invalid trusted Cursor ACP configuration\n")
+                        .await;
+                    return 2;
+                }
+            }
+        }
+        _ => {
+            let mut stderr = io.stderr;
+            let _ = stderr
+                .write_all(b"UsageError: incomplete trusted Cursor ACP configuration\n")
+                .await;
+            return 2;
+        }
+    }
+    let executor = Arc::new(executor);
     run_with_executor(args, env, io, cancel, executor, transport, clock).await
 }
 

@@ -4,7 +4,10 @@
 //! Legacy providers supply already-rendered configuration and are responsible
 //! for preserving literal application data and whole-input forwarding semantics.
 
-mod transform_select;
+mod canonical;
+pub mod gather;
+mod receipt;
+pub(crate) mod transform_select;
 
 use std::collections::HashSet;
 
@@ -144,35 +147,42 @@ impl BuiltinWorkflow for DataBuiltinWorkflow<'_> {
 
 // Render only authored syntax. Resolved application values are cloned without
 // further traversal, so data containing template delimiters stays literal.
-pub(super) fn render_config(
+/// Render an authored configuration with bounded input substitution.
+pub fn render_config(
     id: &str,
     authored: &Map<String, Value>,
     input: &Value,
 ) -> Result<Map<String, Value>, AdapterError> {
-    let mut budget = Budget(MAX_BYTES);
+    let mut budget = Budget(
+        if matches!(id, "noko/record-manifest" | "noko/snapshot-store") {
+            64 * 1024 * 1024
+        } else {
+            MAX_BYTES
+        },
+    );
     budget.charge(2)?;
     let mut rendered = Map::new();
     for (index, (key, value)) in authored.iter().enumerate() {
         budget.charge(usize::from(index != 0) + 1)?;
         budget.charge_string(key)?;
-        let output = if key == "jsonSchema" {
-            budget.clone_value(value, 0)?
-        } else if id == "noko/json-compose" && key == "payload" && is_whole_input(value) {
-            let object = input.as_object().ok_or_else(invalid)?;
-            budget.charge(2)?;
-            let mut filtered = Map::new();
-            for (key, value) in object
-                .iter()
-                .filter(|(key, _)| !["_rielaInput", "upstream", "runtime"].contains(&key.as_str()))
-            {
-                budget.charge(usize::from(!filtered.is_empty()) + 1)?;
-                budget.charge_string(key)?;
-                filtered.insert(key.clone(), budget.clone_value(value, 1)?);
-            }
-            Value::Object(filtered)
-        } else {
-            render_value(value, input, &mut budget, 0)?
-        };
+        let output =
+            if key == "jsonSchema" || (id == "noko/command-result" && key == "stdoutSchema") {
+                budget.clone_value(value, 0)?
+            } else if id == "noko/json-compose" && key == "payload" && is_whole_input(value) {
+                let object = input.as_object().ok_or_else(invalid)?;
+                budget.charge(2)?;
+                let mut filtered = Map::new();
+                for (key, value) in object.iter().filter(|(key, _)| {
+                    !["_rielaInput", "upstream", "runtime"].contains(&key.as_str())
+                }) {
+                    budget.charge(usize::from(!filtered.is_empty()) + 1)?;
+                    budget.charge_string(key)?;
+                    filtered.insert(key.clone(), budget.clone_value(value, 1)?);
+                }
+                Value::Object(filtered)
+            } else {
+                render_value(value, input, &mut budget, 0)?
+            };
         rendered.insert(key.clone(), output);
     }
     Ok(rendered)
@@ -397,7 +407,7 @@ fn integer(
 }
 
 /// Batch rendered items with size, identity and encoded-byte bounds.
-/// Bound receipts are unavailable until canonical encoding is shared.
+/// Bound batches carry a canonical receipt for authenticated fanout joins.
 pub fn batch(config: &Map<String, Value>) -> Result<Value, AdapterError> {
     if !allowed(
         config,
@@ -449,7 +459,7 @@ pub fn batch(config: &Map<String, Value>) -> Result<Value, AdapterError> {
         Some(Value::Bool(value)) => *value,
         _ => return Err(invalid()),
     };
-    if bind {
+    if bind && key.is_none() {
         return Err(invalid());
     }
     let mut batches: Vec<Vec<&Value>> = Vec::new();
@@ -495,9 +505,20 @@ pub fn batch(config: &Map<String, Value>) -> Result<Value, AdapterError> {
         .into_iter()
         .map(|batch| Value::Array(batch.into_iter().cloned().collect()))
         .collect();
+    let sealed = if bind {
+        Some(receipt::seal(
+            &batches,
+            key.ok_or_else(invalid)?,
+            config.get("context").unwrap_or(&Value::Null),
+        )?)
+    } else {
+        None
+    };
     let mut result = json!({"items":batches, "itemCount":items.len(), "batchCount":batch_count});
     let result_obj = result.as_object_mut().ok_or_else(invalid)?;
-    if let Some(context) = config.get("context") {
+    if bind {
+        result_obj.insert("receipt".into(), sealed.ok_or_else(invalid)?);
+    } else if let Some(context) = config.get("context") {
         result_obj.insert("context".into(), context.clone());
     }
     validate_payload(config, &result)?;

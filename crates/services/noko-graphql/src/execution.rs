@@ -1,7 +1,14 @@
 //! Isolated workflow execution and session-control GraphQL boundary.
+pub use noko_retention::exec_lock::SessionExecutionLockRegistry;
+
+mod builtin_dispatch;
+pub use builtin_dispatch::{BuiltinDispatchFactory, BuiltinDispatchHost};
 
 mod native_dispatch;
 pub use native_dispatch::{NativeDispatchFactory, NativeHost, NativeInputs};
+
+mod route_witness;
+pub use route_witness::{CatalogGatherRouteWitness, DirectDriverRegistration};
 
 mod launch;
 mod read;
@@ -15,6 +22,35 @@ use async_graphql::{
 };
 
 use crate::{Scope, registry::WorkflowJsonObject};
+
+/// Inbound event provided only through the host execution API, never GraphQL input.
+#[derive(Clone, Debug)]
+pub struct TrustedInboundEvent {
+    pub origin: String,
+    pub workflow_id: noko_workflow::model::WorkflowId,
+    pub receipt: String,
+    pub caller: String,
+    pub tenant: String,
+    pub scope: String,
+    pub text: String,
+    pub personas: Vec<TrustedInboundPersona>,
+    /// Host-authenticated reply target and connector capability, never workflow input.
+    pub reply: Option<TrustedInboundReply>,
+}
+
+/// Opaque destination and capability identified by the authenticated event provider.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrustedInboundReply {
+    pub destination: String,
+    pub capability: String,
+}
+
+/// Catalog-selected persona for an inbound event.
+#[derive(Clone, Debug)]
+pub struct TrustedInboundPersona {
+    pub id: String,
+    pub scope: String,
+}
 
 /// Transport-authenticated identity, never decoded from GraphQL input.
 #[derive(Clone)]

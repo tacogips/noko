@@ -25,8 +25,7 @@ pub async fn set_privacy(
         .header(http::header::CONTENT_TYPE, "application/json")
         .body(Bytes::from(payload))
         .map_err(|_| MutationError::InvalidRequest)?;
-    client
-        .execute(request, cancel)
+    crate::execute(client, request, cancel)
         .await
         .map_err(|_| MutationError::Transport)
 }
@@ -52,8 +51,7 @@ pub(crate) async fn verify_video_owner(
         .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
         .body(Bytes::new())
         .map_err(|_| MutationError::InvalidRequest)?;
-    let (status, body) = client
-        .execute(request, cancel)
+    let (status, body) = crate::execute(client, request, cancel)
         .await
         .map_err(|_| MutationError::Transport)?;
     if !status.is_success() {

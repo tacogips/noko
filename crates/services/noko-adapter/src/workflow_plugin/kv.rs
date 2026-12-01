@@ -1,6 +1,7 @@
 //! SQLite-backed KV operations bound to a host-owned workflow and store.
 use super::BuiltinWorkflow;
-use noko_memory::kvstore::{KvRecord, KvStore};
+use super::composition::OwnerKvStore;
+use noko_memory::kvstore::KvRecord;
 use noko_session::{
     AdapterError, AdapterFuture, NodeOutcome, PluginAuthoredContext, PluginExecutionRequest,
 };
@@ -13,7 +14,7 @@ const MAX_LIST: usize = 100;
 
 /// A host-created binding. The store and grants are never obtained from workflow input.
 pub struct KvBuiltinWorkflow<'a> {
-    pub store: KvStore,
+    pub store: OwnerKvStore,
     pub workflow_id: WorkflowId,
     pub allowed_scopes: BTreeSet<String>,
     pub fallback: &'a dyn BuiltinWorkflow,
@@ -21,7 +22,12 @@ pub struct KvBuiltinWorkflow<'a> {
 fn is_kv(id: &str) -> bool {
     matches!(
         id,
-        "noko/kv-set" | "noko/kv-get" | "noko/kv-delete" | "noko/kv-list"
+        "noko/kv-set"
+            | "noko/kv-get"
+            | "noko/kv-delete"
+            | "noko/kv-list"
+            | "noko/collection-checkpoint"
+            | "noko/page-state"
     )
 }
 fn invalid() -> AdapterError {
@@ -139,6 +145,24 @@ impl BuiltinWorkflow for KvBuiltinWorkflow<'_> {
             {
                 return Err(invalid());
             }
+            if id == "noko/page-state" {
+                return super::page_state::execute(
+                    &self.store,
+                    self.workflow_id.as_str(),
+                    &self.allowed_scopes,
+                    request,
+                    authored,
+                );
+            }
+            if id == "noko/collection-checkpoint" {
+                return super::collection_checkpoint::execute(
+                    &self.store,
+                    self.workflow_id.as_str(),
+                    &self.allowed_scopes,
+                    request,
+                    authored,
+                );
+            }
             let empty = Map::new();
             let config = authored.config.unwrap_or(&empty);
             let input = request.input.as_object().ok_or_else(invalid)?;
@@ -162,7 +186,11 @@ impl BuiltinWorkflow for KvBuiltinWorkflow<'_> {
             let key = || {
                 field("key")
                     .and_then(Value::as_str)
-                    .filter(|k| !k.trim().is_empty() && k.len() <= 1024)
+                    .filter(|k| {
+                        !k.trim().is_empty()
+                            && k.len() <= 1024
+                            && !k.starts_with(super::page_state::KEY_PREFIX)
+                    })
                     .ok_or_else(invalid)
             };
             let operation = id.strip_prefix("noko/kv-").ok_or_else(invalid)?;
@@ -177,16 +205,24 @@ impl BuiltinWorkflow for KvBuiltinWorkflow<'_> {
                     if serde_json::to_vec(&value).map_err(|_| invalid())?.len() > MAX_VALUE_BYTES {
                         return Err(invalid());
                     }
-                    let record = self
-                        .store
-                        .set_bounded(
-                            scope,
-                            key,
-                            &value,
+                    let store = self.store.clone();
+                    let owned_scope = scope.to_owned();
+                    let owned_key = key.to_owned();
+                    let owned_value = value.clone();
+                    let cancel = request.cancel.clone();
+                    let record = tokio::task::spawn_blocking(move || {
+                        store.set_bounded_cancellable(
+                            &owned_scope,
+                            &owned_key,
+                            &owned_value,
                             &chrono::Utc::now().to_rfc3339(),
                             MAX_VALUE_BYTES,
+                            &cancel,
                         )
-                        .map_err(|_| invalid())?;
+                    })
+                    .await
+                    .map_err(|_| invalid())?
+                    .map_err(|_| invalid())?;
                     json!({"status":"ok","operation":operation,"scope":scope,"saved":true,"key":key,"value":value,"entry":entry(&record,scope)})
                 }
                 "get" => {
@@ -209,7 +245,16 @@ impl BuiltinWorkflow for KvBuiltinWorkflow<'_> {
                 }
                 "delete" => {
                     let key = key()?;
-                    let deleted = self.store.delete(scope, key).map_err(|_| invalid())?;
+                    let store = self.store.clone();
+                    let owned_scope = scope.to_owned();
+                    let owned_key = key.to_owned();
+                    let cancel = request.cancel.clone();
+                    let deleted = tokio::task::spawn_blocking(move || {
+                        store.delete_cancellable(&owned_scope, &owned_key, &cancel)
+                    })
+                    .await
+                    .map_err(|_| invalid())?
+                    .map_err(|_| invalid())?;
                     json!({"status":"ok","operation":operation,"scope":scope,"deleted":deleted,"key":key})
                 }
                 "list" => {

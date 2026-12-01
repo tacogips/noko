@@ -158,51 +158,43 @@ fn expires_and_touches_on_exact_utc_boundaries_with_purpose_binding() {
             Err(ApiKeyError::InvalidRequest)
         ));
     }
-    let worker = store
-        .issue(
+    assert!(matches!(
+        store.issue(
             ApiKeyIssue {
                 purpose: KeyPurpose::Worker,
                 worker_id: Some("worker-fixture".into()),
                 expires_at: Some(max),
                 ..client(Scope::Read)
             },
+            now()
+        ),
+        Err(ApiKeyError::InvalidRequest)
+    ));
+    let issued = store
+        .issue(
+            ApiKeyIssue {
+                expires_at: Some(max),
+                ..client(Scope::Read)
+            },
             now(),
         )
         .unwrap();
-    for binding in [None, Some("worker-fixture")] {
-        assert_eq!(
-            store
-                .verify(&worker.token, KeyPurpose::Worker, binding, now())
-                .unwrap(),
-            Some(worker.record.clone())
-        );
-    }
-    assert!(
-        store
-            .verify(&worker.token, KeyPurpose::Worker, Some("wrong"), now())
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        store
-            .verify(&worker.token, KeyPurpose::Client, None, now())
-            .unwrap()
-            .is_none()
-    );
-    assert!(store.touch(&worker.record.id, now()).unwrap());
+    assert!(store.touch(&issued.record.id, now()).unwrap());
     assert!(
         !store
-            .touch(&worker.record.id, now() + TimeDelta::seconds(59))
+            .touch(&issued.record.id, now() + TimeDelta::seconds(59))
             .unwrap()
     );
-    let second_touch = now() + TimeDelta::seconds(60);
-    assert!(store.touch(&worker.record.id, second_touch).unwrap());
-    assert_eq!(store.list().unwrap()[0].last_used_at, Some(second_touch));
+    assert!(
+        store
+            .touch(&issued.record.id, now() + TimeDelta::seconds(60))
+            .unwrap()
+    );
     assert!(
         store
             .verify(
-                &worker.token,
-                KeyPurpose::Worker,
+                &issued.token,
+                KeyPurpose::Client,
                 None,
                 max - TimeDelta::microseconds(1)
             )
@@ -211,11 +203,11 @@ fn expires_and_touches_on_exact_utc_boundaries_with_purpose_binding() {
     );
     assert!(
         store
-            .verify(&worker.token, KeyPurpose::Worker, None, max)
+            .verify(&issued.token, KeyPurpose::Client, None, max)
             .unwrap()
             .is_none()
     );
-    assert!(!store.touch(&worker.record.id, max).unwrap());
+    assert!(!store.touch(&issued.record.id, max).unwrap());
 }
 
 fn legacy_record(token: &str, id: &str) -> Value {
@@ -223,6 +215,29 @@ fn legacy_record(token: &str, id: &str) -> Value {
         "digest": digest_hex(token),
         "record": {"id":id, "name":"Legacy fixture", "purpose":"client", "createdAt":12.25}
     })
+}
+
+#[test]
+fn stored_worker_credentials_are_not_client_credentials() {
+    let location = Location::new();
+    let token = format!("riela_{}", "W".repeat(43));
+    let mut worker = legacy_record(&token, "legacy-worker");
+    worker["record"]["purpose"] = json!("worker");
+    worker["record"]["workerID"] = json!("fixture-worker");
+    private_json(&location.legacy(), &json!({"version": 1, "keys": [worker]}));
+    let store = location.store();
+    assert!(
+        store
+            .verify(&token, KeyPurpose::Client, None, now())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .verify(&token, KeyPurpose::Worker, None, now())
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]

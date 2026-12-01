@@ -114,6 +114,7 @@ async fn production_projection_commits_exact_inputs_after_sqlite_reopen() {
         driver: &driver,
         observers: &[],
         cancel: CancellationToken::new(),
+        default_step_timeout_ms: None,
     };
     let request = PreflightRequest {
         definition: wf,
@@ -239,6 +240,7 @@ async fn production_projection_commits_exact_inputs_after_sqlite_reopen() {
         driver: &driver,
         observers: &[],
         cancel: CancellationToken::new(),
+        default_step_timeout_ms: None,
     };
     let request = PreflightRequest {
         definition: definition(),

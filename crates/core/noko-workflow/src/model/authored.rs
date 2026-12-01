@@ -228,11 +228,45 @@ fn trigger_defaults_empty(value: &TriggerDefaults) -> bool {
 }
 
 /// Materialized graph with an explicit step list.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct WorkflowDefinition {
     authored: AuthoredWorkflow,
     steps: Vec<StepRef>,
     transitions: Vec<Transition>,
+    lease: Option<ExecutionLease>,
+    source: Option<WorkflowSourcePin>,
+}
+
+/// Host-captured mutable registry source for an admitted execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowSourcePin {
+    pub origin_id: String,
+    pub mutable_registry_digest: String,
+    pub definition_revision: String,
+}
+
+impl PartialEq for WorkflowDefinition {
+    fn eq(&self, other: &Self) -> bool {
+        self.authored == other.authored
+            && self.steps == other.steps
+            && self.transitions == other.transitions
+    }
+}
+
+// An opaque lifetime guard is deliberately excluded from semantic graph equality.
+#[derive(Clone)]
+struct ExecutionLease {
+    _lease: std::sync::Arc<dyn Send + Sync>,
+}
+impl std::fmt::Debug for ExecutionLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExecutionLease")
+    }
+}
+impl PartialEq for ExecutionLease {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// Materialization failed before a graph could be built.
@@ -335,7 +369,26 @@ impl WorkflowDefinition {
             authored,
             steps,
             transitions,
+            lease: None,
+            source: None,
         })
+    }
+    /// Retain host-owned execution assets for the lifetime of this graph and its clones.
+    #[must_use]
+    pub fn with_execution_lease(mut self, lease: std::sync::Arc<dyn Send + Sync>) -> Self {
+        self.lease = Some(ExecutionLease { _lease: lease });
+        self
+    }
+    /// Attach provenance captured from the same immutable source as the graph.
+    #[must_use]
+    pub fn with_source_pin(mut self, source: WorkflowSourcePin) -> Self {
+        self.source = Some(source);
+        self
+    }
+    /// Return the host-captured source pin, if this is a mutable catalog workflow.
+    #[must_use]
+    pub fn source_pin(&self) -> Option<&WorkflowSourcePin> {
+        self.source.as_ref()
     }
     /// Authored source used to materialize the definition.
     #[must_use]
@@ -357,6 +410,22 @@ impl WorkflowDefinition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn execution_lease_lives_until_last_graph_clone() {
+        let value = std::sync::Arc::new(());
+        let weak = std::sync::Arc::downgrade(&value);
+        let authored =
+            serde_json::from_value(serde_json::json!({"id":"demo", "nodes":[]})).unwrap();
+        let definition = WorkflowDefinition::materialize(authored)
+            .unwrap()
+            .with_execution_lease(value.clone());
+        let copy = definition.clone();
+        drop(value);
+        drop(definition);
+        assert!(weak.upgrade().is_some());
+        drop(copy);
+        assert!(weak.upgrade().is_none());
+    }
     #[test]
     fn workflow_id_legacy_alias_is_canonicalized() {
         let source: AuthoredWorkflow =

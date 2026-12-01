@@ -90,14 +90,28 @@ pub fn bind_plugin(
     digest: Option<&str>,
     context: &ValidationContext<'_>,
 ) -> Result<AuthorizedPluginTarget, PluginBindingError> {
-    if context.catalog.allowed.contains(id) {
+    // The official web collector also has a built-in catalog name. A host
+    // supplying its manifest action explicitly selects the confined process;
+    // every other built-in retains the usual priority.
+    let web_manifest = id.as_str() == "noko/web-collect"
+        && context.actions.iter().any(|action| {
+            action.enabled
+                && action.canonical_id == *id
+                && action.package_id == "web"
+                && action.action_name == "collect"
+        });
+    if context.catalog.allowed.contains(id) && !web_manifest {
         return Ok(AuthorizedPluginTarget::BuiltIn {
             canonical_id: id.clone(),
         });
     }
     let mut matches = context.actions.iter().filter(|action| {
         action.enabled
-            && (id.as_str() == action.action_name
+            && ((web_manifest
+                && action.canonical_id == *id
+                && action.package_id == "web"
+                && action.action_name == "collect")
+                || id.as_str() == action.action_name
                 || id.as_str() == format!("{}/{}", action.package_id, action.action_name))
             && version.is_none_or(|version| action.version == version)
             && digest.is_none_or(|digest| action.integrity_digest == digest)

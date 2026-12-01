@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# This feature is for explicit test invocations only; no production crate enables it.
+[features]
+test-hooks = []
+
 [lints]
 workspace = true
 
@@ -42,3 +46,5 @@ tokio-util = { workspace = true, features = ["rt"] }
 noko-procrun = { path = "../../foundation/noko-procrun" }
 tokio = { workspace = true, features = ["macros", "rt"] }
 noko-surface = { path = "../../core/noko-surface" }
+noko-memory = { path = "../../core/noko-memory" }
+noko-publicweb = { path = "../noko-publicweb" }

@@ -21,11 +21,9 @@ noko-retry = { path = "../../crates/foundation/noko-retry" }
 noko-tool-kit = { path = "../../crates/sdk/noko-tool-kit" }
 noko-oauth = { path = "../../crates/sdk/noko-oauth" }
 noko-google-auth = { path = "../../crates/sdk/noko-google-auth" }
-anyhow = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-util = { workspace = true }
 noko-plugin-gmail-core = { path = "../../crates/plugins/gmail/core" }
-noko-plugin-gmail-read = { path = "../../crates/plugins/gmail/read" }
 noko-plugin-gmail-cli = { path = "../../crates/plugins/gmail/cli" }
 noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
@@ -33,3 +31,11 @@ noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-wo
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock = { workspace = true }
+
+http.workspace = true
+noko-adapter = { path = "../../crates/services/noko-adapter" }
+noko-plugin = { path = "../../crates/services/noko-plugin" }
+noko-sandbox = { path = "../../crates/services/noko-sandbox" }
+noko-session = { path = "../../crates/core/noko-session" }
+noko-workflow = { path = "../../crates/core/noko-workflow" }
+serde_json.workspace = true

@@ -1,6 +1,9 @@
 //! Host-selected sandbox configuration and container inventory.
 
 mod admission;
+#[cfg(unix)]
+mod apple_artifacts;
+pub mod apple_lifecycle;
 mod browser;
 #[cfg(target_os = "linux")]
 pub mod browser_witness;
@@ -20,11 +23,13 @@ pub mod worker;
 mod workflow;
 
 pub use admission::{AdmissionError, AdmissionLease, AdmissionPool};
+#[cfg(unix)]
+pub use apple_artifacts::{AppleArtifact, AppleArtifactCopies, AppleArtifactSet};
 pub use browser::{
     BrowserLaunch, BrowserLaunchError, BrowserStage, BrowserStageCreateError, BrowserStageParent,
     spawn_browser_bridge,
 };
-pub use bubblewrap::{BubblewrapError, run_bubblewrap};
+pub use bubblewrap::{BubblewrapError, run_bubblewrap, run_bubblewrap_read_only};
 pub use container::{
     ContainerError, ContainerInventory, ContainerRuntime, ContainerSelection, ContainerTarget,
     ResolvedContainer,
@@ -37,7 +42,7 @@ pub use policy::{
     ValidatedPolicy, validate_sandbox_policy,
 };
 pub use registry::{ContainerRegistry, EnvMap, REGISTRY_FILE};
-pub use seatbelt::{SeatbeltError, render_seatbelt_profile, run_seatbelt};
+pub use seatbelt::{SeatbeltError, render_seatbelt_profile, run_seatbelt, run_seatbelt_read_only};
 pub use workflow::{WorkflowContainer, WorkflowContainerError};
 
 /// The exact bridge script admitted by the sandbox and staged by callers.

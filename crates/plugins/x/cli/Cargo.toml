@@ -10,11 +10,6 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-noko-clock = { path = "../../../foundation/noko-clock" }
-noko-httpx = { path = "../../../foundation/noko-httpx" }
-noko-procrun = { path = "../../../foundation/noko-procrun" }
-noko-redact = { path = "../../../foundation/noko-redact" }
-noko-tool-kit = { path = "../../../sdk/noko-tool-kit" }
 base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
@@ -28,18 +23,15 @@ rand_core = { workspace = true }
 regex = { workspace = true }
 ring = { workspace = true }
 rustix = { workspace = true, features = ["fs", "process"] }
-rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
-tokio-rustls = { workspace = true }
 tokio-util = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
-webpki-roots = { workspace = true }
 zeroize = { workspace = true }
 noko-plugin-x-core = { path = "../core" }
 noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }

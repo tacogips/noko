@@ -6,6 +6,7 @@ use noko_clock::Clock;
 use crate::{
     core::{AgentError, SessionConfig, Vendor},
     driver::{
+        acp_external::ConfinedAcpExecutor,
         anthropic::AnthropicDriver,
         antigravity::AntigravityDriver,
         claudecode::ClaudeCodeDriver,
@@ -22,6 +23,7 @@ use crate::{
 
 /// Dispatches each supported vendor to its corresponding driver.
 pub struct MultiVendorExecutor {
+    cursor_acp: Option<ConfinedAcpExecutor>,
     claude_code: ClaudeCodeDriver,
     codex: CodexDriver,
     cursor: CursorDriver,
@@ -37,6 +39,7 @@ impl MultiVendorExecutor {
     /// Constructs drivers sharing a transport and clock.
     pub fn new(transport: Arc<dyn StreamingHttpTransport>, clock: Arc<dyn Clock>) -> Self {
         Self {
+            cursor_acp: None,
             claude_code: ClaudeCodeDriver,
             codex: CodexDriver::new(clock.clone()),
             cursor: CursorDriver,
@@ -47,6 +50,12 @@ impl MultiVendorExecutor {
             gemini: GeminiDriver::new(transport.clone(), clock.clone()),
             openrouter: OpenRouterDriver::new(transport, clock),
         }
+    }
+
+    /// Installs a trusted host-confined Cursor ACP launcher.
+    pub fn with_cursor_acp_launcher(mut self, cursor: ConfinedAcpExecutor) -> Self {
+        self.cursor_acp = Some(cursor);
+        self
     }
 
     /// Constructs drivers using the production HTTP transport.
@@ -65,6 +74,16 @@ impl Executor for MultiVendorExecutor {
             Vendor::ClaudeCode => &self.claude_code,
             Vendor::Codex => &self.codex,
             Vendor::Cursor => &self.cursor,
+            Vendor::CursorAcp => match &self.cursor_acp {
+                Some(driver) => driver,
+                None => {
+                    return Box::pin(async {
+                        Err(AgentError::InvalidParams(
+                            "Cursor ACP confinement not configured".into(),
+                        ))
+                    });
+                }
+            },
             Vendor::Antigravity => &self.antigravity,
             Vendor::CursorApi => &self.cursor_api,
             Vendor::OpenAi => &self.openai,

@@ -73,6 +73,29 @@ pub async fn manage_subscription(
     cancel: &CancellationToken,
 ) -> Result<Value, &'static str> {
     let request = subscription_request(mode, account_id, token, operation)?;
+    #[cfg(test)]
+    let request = loopback_request(request);
+    execute_subscription(request, cancel).await
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static LOOPBACK_ORIGIN: String;
+}
+
+#[cfg(test)]
+fn loopback_request(mut request: Request<Bytes>) -> Request<Bytes> {
+    let _ = LOOPBACK_ORIGIN.try_with(|origin| {
+        let target = request.uri().path_and_query().expect("request target");
+        *request.uri_mut() = format!("{origin}{target}").parse().expect("loopback URI");
+    });
+    request
+}
+
+async fn execute_subscription(
+    request: Request<Bytes>,
+    cancel: &CancellationToken,
+) -> Result<Value, &'static str> {
     let body = execute_once(request, cancel).await?;
     serde_json::from_slice(&body).map_err(|_| "DECODING_FAILED")
 }
@@ -140,3 +163,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "subscription_wire.rs"]
+mod subscription_wire;

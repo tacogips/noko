@@ -1,6 +1,6 @@
 //! Asynchronous upload of host-authorized local files.
 use crate::confined_roots::ConfinedRoots;
-use crate::dispatch::{DispatchError, execute_mutation, execute_request};
+use crate::dispatch::{Destination, DispatchError, execute_mutation_with, execute_request_with};
 use crate::uploads::{UploadOptions, Uploaded};
 use bytes::Bytes;
 use http::{Request, header};
@@ -40,6 +40,17 @@ pub async fn upload_local_file_async(
     token: &str,
     cancel: &CancellationToken,
 ) -> Result<Uploaded<Value>, UploadWorkflowError> {
+    upload_with(roots, path, options, token, cancel, &Destination::default()).await
+}
+
+pub(crate) async fn upload_with(
+    roots: &ConfinedRoots,
+    path: &Path,
+    options: UploadOptions<'_>,
+    token: &str,
+    cancel: &CancellationToken,
+    destination: &Destination,
+) -> Result<Uploaded<Value>, UploadWorkflowError> {
     let filename = options
         .filename
         .or_else(|| path.file_name().and_then(|s| s.to_str()))
@@ -68,7 +79,7 @@ pub async fn upload_local_file_async(
     }
     let create_args =
         json!({"mode":"single_part", "filename":filename, "content_type":content_type});
-    let created = execute_mutation(
+    let created = execute_mutation_with(
         if image {
             "createFileUpload"
         } else {
@@ -77,6 +88,7 @@ pub async fn upload_local_file_async(
         create_args.as_object().ok_or(UploadWorkflowError::Policy)?,
         token,
         cancel,
+        destination,
     )
     .await
     .map_err(UploadWorkflowError::Provider)?;
@@ -115,7 +127,7 @@ pub async fn upload_local_file_async(
                 retry_after: None,
             })
         })?;
-    let sent = execute_request(request, cancel)
+    let sent = execute_request_with(request, cancel, destination)
         .await
         .map_err(UploadWorkflowError::Provider)?;
     if sent.get("status").and_then(Value::as_str) != Some("uploaded")

@@ -10,7 +10,7 @@ const MAX_ADMISSION_BYTES: usize = 8 * 1024 * 1024;
 // container that reduces it to zero. Count the required root object too.
 const MAX_CONTAINER_DEPTH: usize = 127;
 
-pub(super) fn encode(admission: &Value) -> Result<Vec<u8>, StoreError> {
+pub(crate) fn encode(admission: &Value) -> Result<Vec<u8>, StoreError> {
     if !is_valid(admission) {
         return Err(invalid());
     }
@@ -21,7 +21,7 @@ pub(super) fn encode(admission: &Value) -> Result<Vec<u8>, StoreError> {
     Ok(bytes)
 }
 
-pub(super) fn insert(tx: &Tx<'_>, id: &SessionId, bytes: &[u8]) -> Result<(), StoreError> {
+pub(crate) fn insert(tx: &Tx<'_>, id: &SessionId, bytes: &[u8]) -> Result<(), StoreError> {
     tx.connection()
         .execute(
             "INSERT INTO workflow_execution_admissions(session_id,version,admission_json) VALUES(?1,?2,?3)",
@@ -31,7 +31,7 @@ pub(super) fn insert(tx: &Tx<'_>, id: &SessionId, bytes: &[u8]) -> Result<(), St
     Ok(())
 }
 
-pub(super) fn read(tx: &Tx<'_>, id: &SessionId) -> Result<Option<Value>, StoreError> {
+pub(crate) fn read(tx: &Tx<'_>, id: &SessionId) -> Result<Option<Value>, StoreError> {
     let stored: Option<(i64, Vec<u8>)> = tx
         .connection()
         .query_row(

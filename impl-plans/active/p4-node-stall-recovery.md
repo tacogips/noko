@@ -126,3 +126,9 @@ Run formatting checks and the runner E1 harness during Phase 4; use the reposito
 
 ### 2026-11-28
 Plan authored; implementation and execution of the test matrix remain for the Phase 4 coding wave.
+
+### 2026-12-01
+Connected eligible owner-bound direct GraphQL launches to atomic session and claim admission and Runner claim transfer. Focused GraphQL coverage exercises launch, SQLite reopen, waiter abort and stop, alongside existing synthetic resume coverage. A real launch-to-suspend-to-resume test remains blocked because the current Runner and GraphQL paths do not produce suspended sessions. The broader watchdog completion criteria remain open.
+
+### 2026-12-01 — claimed suspension follow-up
+Added combined claimed and suspendable runner entry points and a transaction-scoped SQLite claim release. A direct-driver regression now suspends a claimed run, reopens SQLite, checks ownership and contention, and resumes via GraphQL. The full execution launch suite still has three legacy synthetic positive fixtures failing with `SESSION_CONTROL_UNAVAILABLE`; their projection and sleep routes lack eligible claim and route history. Production Work composition remains open: it needs a runtime-gated claimed store preserving cancellation settlement, trusted launch authority, and claimed takeover admission. The broader completion criteria remain open.

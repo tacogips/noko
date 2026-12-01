@@ -4,19 +4,19 @@ import NokoSpec.Common.ListLemmas
 namespace NokoSpec.Agents.AgentDriverPolicy
 
 inductive Vendor where
-  | claudeCode | codex | cursor | antigravity | cursorApi | openai | anthropic | gemini | openrouter
+  | claudeCode | codex | cursor | cursorAcp | antigravity | cursorApi | openai | anthropic | gemini | openrouter
   deriving DecidableEq, Repr
 inductive DriverTarget where
-  | claudeCode | codex | cursor | antigravity | cursorApi | openai | anthropic | gemini | openrouter
+  | claudeCode | codex | cursor | cursorAcp | antigravity | cursorApi | openai | anthropic | gemini | openrouter
   deriving DecidableEq, Repr
 
 def dispatch : Vendor → DriverTarget
   | .claudeCode => .claudeCode | .codex => .codex | .cursor => .cursor
-  | .antigravity => .antigravity | .cursorApi => .cursorApi | .openai => .openai
+  | .cursorAcp => .cursorAcp | .antigravity => .antigravity | .cursorApi => .cursorApi | .openai => .openai
   | .anthropic => .anthropic | .gemini => .gemini | .openrouter => .openrouter
 
 def isCLI : Vendor → Bool
-  | .claudeCode | .codex | .cursor | .antigravity => true | _ => false
+  | .claudeCode | .codex | .cursor | .cursorAcp | .antigravity => true | _ => false
 def supportsMCP : Vendor → Bool
   | .claudeCode | .codex => true | _ => false
 def supportsModels (v : Vendor) : Bool := !(isCLI v)
@@ -24,6 +24,14 @@ def supportsUsage : Vendor → Bool
   | .claudeCode | .codex => true | _ => false
 def supportsTranscription : Vendor → Bool
   | .openai | .gemini | .openrouter => true | _ => false
+
+theorem cursor_acp_is_a_separate_cli_driver :
+    dispatch .cursorAcp = .cursorAcp ∧
+    dispatch .cursorAcp ≠ dispatch .cursor ∧
+    dispatch .cursorAcp ≠ dispatch .cursorApi ∧
+    isCLI .cursorAcp = true ∧ supportsMCP .cursorAcp = false ∧
+    supportsModels .cursorAcp = false ∧ supportsUsage .cursorAcp = false ∧
+    supportsTranscription .cursorAcp = false := by decide
 
 theorem dispatch_total_and_injective (v₁ v₂ : Vendor) : dispatch v₁ = dispatch v₂ → v₁ = v₂ := by
   cases v₁ <;> cases v₂ <;> simp [dispatch]
@@ -141,8 +149,47 @@ def supportsPreset : Vendor → ToolPolicyPreset → Bool
   | _, _ => false
 theorem preset_support_sound (p : ToolPolicyPreset) :
     supportsPreset .antigravity p = false ∧ supportsPreset .cursor p = false ∧
+    supportsPreset .cursorAcp p = false ∧
     supportsPreset .cursorApi .webSearch = false ∧ supportsPreset .cursorApi .noTools = true := by
   cases p <;> decide
+
+/-- The Cursor ACP worker receives launcher authority from the host, not from
+the authored worker input.  The booleans abstract the host's validation of its
+grant and the bounded, text-only request. -/
+structure CursorHostGrant where
+  workflow : String
+  executable : String
+  workingDirectory : String
+  policyValid : Bool
+
+structure CursorWorkerRequest where
+  workflow : String
+  requestValid : Bool
+
+def cursorLaunch (grant : Option CursorHostGrant) (request : CursorWorkerRequest) :
+    Option (String × String) :=
+  match grant with
+  | none => none
+  | some g =>
+    if g.workflow == request.workflow && g.policyValid && request.requestValid then
+      some (g.executable, g.workingDirectory)
+    else none
+
+theorem cursor_missing_grant_denied (request : CursorWorkerRequest) :
+    cursorLaunch none request = none := by rfl
+
+theorem cursor_launch_uses_host_configuration (grant : CursorHostGrant)
+    (request : CursorWorkerRequest) (executable workingDirectory : String)
+    (h : cursorLaunch (some grant) request = some (executable, workingDirectory)) :
+    executable = grant.executable ∧ workingDirectory = grant.workingDirectory := by
+  simp only [cursorLaunch] at h
+  split at h
+  · cases h; exact ⟨rfl, rfl⟩
+  · contradiction
+
+theorem cursor_wrong_workflow_denied (grant : CursorHostGrant) (request : CursorWorkerRequest)
+    (h : grant.workflow ≠ request.workflow) : cursorLaunch (some grant) request = none := by
+  simp [cursorLaunch, h]
 
 inductive TemplateBindingState where
   | missing | nullVal | present (val : String)

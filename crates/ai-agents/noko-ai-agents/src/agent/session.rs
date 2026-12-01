@@ -535,7 +535,13 @@ impl Agent {
             entry.config.lock().await.vendor_session_id = Some(id.to_owned());
         }
         if !v2 {
-            if let Err(error) = bridge.settle(result.is_ok()).await {
+            if let Err(error) = bridge
+                .settle(
+                    matches!(&result, Ok(result) if result.stop_reason == "end_turn")
+                        && !turn_cancel.is_cancelled(),
+                )
+                .await
+            {
                 *entry.active.lock().await = None;
                 return Err(error);
             }
@@ -543,7 +549,12 @@ impl Agent {
             let cancelled = turn_cancel.is_cancelled()
                 || matches!(&result, Err(AgentError::Cancelled))
                 || matches!(&result, Ok(result) if result.stop_reason == "cancelled");
-            if let Err(error) = bridge.settle(!cancelled && result.is_ok()).await {
+            if let Err(error) = bridge
+                .settle(
+                    !cancelled && matches!(&result, Ok(result) if result.stop_reason == "end_turn"),
+                )
+                .await
+            {
                 *entry.active.lock().await = None;
                 return Err(error);
             }

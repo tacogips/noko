@@ -5,6 +5,14 @@ use thiserror::Error;
 
 pub mod feed_hn;
 
+#[cfg(test)]
+mod index_network_tests;
+
+#[cfg(test)]
+tokio::task_local! {
+    static LOOPBACK_INDEX: std::net::SocketAddr;
+}
+
 /// Maximum encoded workflow configuration and output size.
 pub const MAX_BYTES: usize = 8_000_000;
 
@@ -366,7 +374,7 @@ async fn fetch_public_inner(
             .body(bytes::Bytes::new())?;
         let response = tokio::time::timeout(
             remaining,
-            noko_plugin_web_core::transport::send_public(&url, request, limits.response_bytes),
+            send_index_request(&url, request, limits.response_bytes),
         )
         .await??;
         if !response.status().is_redirection() {
@@ -387,6 +395,42 @@ async fn fetch_public_inner(
         }
     }
     Err(invalid("redirect limit exceeded").into())
+}
+
+async fn send_index_request(
+    url: &url::Url,
+    request: http::Request<bytes::Bytes>,
+    limit: usize,
+) -> Result<http::Response<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(test)]
+    if let Ok(address) = LOOPBACK_INDEX.try_with(|address| *address) {
+        if url.host_str() != Some("fixture.invalid") || !address.ip().is_loopback() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid fixture destination",
+            )
+            .into());
+        }
+        let mut local = url.clone();
+        local
+            .set_scheme("http")
+            .map_err(|_| "invalid fixture scheme")?;
+        local.set_host(Some(&address.ip().to_string()))?;
+        local
+            .set_port(Some(address.port()))
+            .map_err(|_| "invalid fixture port")?;
+        return noko_plugin_web_core::transport::send_standalone(
+            &local,
+            request,
+            limit,
+            noko_plugin_web_core::ssrf::ExecContext::StandaloneCli {
+                allow_private: true,
+            },
+            true,
+        )
+        .await;
+    }
+    noko_plugin_web_core::transport::send_public(url, request, limit).await
 }
 
 #[cfg(test)]

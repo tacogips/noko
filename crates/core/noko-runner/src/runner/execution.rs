@@ -1,7 +1,19 @@
 //! Sequential session orchestration over injected execution and publication hooks.
-
-use std::{future::Future, pin::Pin, sync::Arc};
-
+mod claimed_launch;
+mod driver_contract;
+mod entrypoints;
+mod fanout_publication;
+mod git_attempt;
+mod git_predecessor;
+mod identity;
+mod local_fanout_settlement;
+pub use driver_contract::{GitAttemptFuture, StagedStepOutput, StepExecutionDriver, StepFailure};
+pub use fanout_publication::{FanoutPublication, PublishedStepRoute, StepPublication};
+pub use identity::OwnedPluginExecution;
+mod support;
+mod suspension;
+use super::{RunnerPreparationError, WorkflowRunner};
+use crate::preflight::PreflightRequest;
 use noko_clock::Clock;
 use noko_session::{
     CommunicationId, ExecutionId, ExecutionStatus, FailureKind, MessageDeliveryKind,
@@ -13,124 +25,12 @@ use noko_workflow::{
     validate::{ValidatedStep, ValidationContext},
 };
 use serde_json::Value;
+use std::sync::Arc;
+pub use support::validate_timeout_routes;
+use support::{append_local_delivery, cancel_claimed_race, effective_step_timeout};
+use suspension::RunCapabilities;
+pub use suspension::{ContinuationRun, InitialContinuation, SuspensionBoundary};
 use tokio_util::sync::CancellationToken;
-
-use super::{RunnerPreparationError, WorkflowRunner, dispatch::MonitoredOutput};
-use crate::preflight::PreflightRequest;
-
-/// Accepted output and durable publication marker provided by a validating driver.
-pub struct StagedStepOutput {
-    pub accepted_output: Value,
-    pub pending_route_publication: Value,
-}
-
-/// Typed execution failure preserved when the session is settled.
-#[derive(Debug, thiserror::Error)]
-#[error("{message}")]
-pub struct StepFailure {
-    pub kind: FailureKind,
-    pub message: String,
-    /// A verified, drained watchdog rerun with its shared one-based restart index.
-    pub rerun_restart: Option<u32>,
-}
-
-impl From<String> for StepFailure {
-    fn from(message: String) -> Self {
-        Self {
-            kind: FailureKind::AdapterFailure,
-            message,
-            rerun_restart: None,
-        }
-    }
-}
-
-/// Selected route reported by the trusted output publisher.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PublishedStepRoute {
-    pub next_step_id: Option<StepId>,
-    pub transition_label: Option<TransitionLabel>,
-}
-
-/// A committed route and the runner-owned local delivery it authorizes.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StepPublication {
-    pub route: PublishedStepRoute,
-    pub deliver_accepted_output: bool,
-    /// Present only when a trusted publisher accepted a declared review gate.
-    pub accepted_review: Option<noko_session::AcceptedReviewReceipt>,
-}
-
-/// Host-owned dispatch, validation and publication seam. Implementations must validate
-/// output before returning it from `execute_and_validate` and make publication idempotent.
-pub trait StepExecutionDriver: Send + Sync {
-    /// Exact input consumed by this driver, including its ordered inbox; absent when unknown.
-    fn history_input(&self, _step: &ValidatedStep, _snapshot: &SessionSnapshot) -> Option<Value> {
-        None
-    }
-    fn execute_and_validate<'a>(
-        &'a self,
-        step: &'a ValidatedStep,
-        snapshot: &'a SessionSnapshot,
-        execution_id: &'a ExecutionId,
-        cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>>;
-    /// Execute with a caller's publication policy when the driver can preserve raw output.
-    fn execute_with_publication<'a>(
-        &'a self,
-        _step: &'a ValidatedStep,
-        _snapshot: &'a SessionSnapshot,
-        _execution_id: &'a ExecutionId,
-        _cancel: CancellationToken,
-        _output: &'a dyn MonitoredOutput,
-    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
-        Box::pin(async {
-            Err(StepFailure {
-                kind: FailureKind::PolicyBlocked,
-                message: "monitored driver cannot bind local publication".into(),
-                rerun_restart: None,
-            })
-        })
-    }
-
-    fn publish(
-        &self,
-        step: &ValidatedStep,
-        snapshot: &SessionSnapshot,
-        execution: &StepExecution,
-    ) -> Result<Option<StepId>, String>;
-
-    /// Publish the staged output and return its actual selected route. On replay,
-    /// return the same choice from the idempotent publication receipt. The
-    /// compatibility path preserves the legacy destination without a label.
-    fn publish_route(
-        &self,
-        step: &ValidatedStep,
-        snapshot: &SessionSnapshot,
-        execution: &StepExecution,
-    ) -> Result<PublishedStepRoute, String> {
-        self.publish(step, snapshot, execution)
-            .map(|next_step_id| PublishedStepRoute {
-                next_step_id,
-                transition_label: None,
-            })
-    }
-
-    /// Publish and describe any local delivery to be saved with the step completion.
-    fn publish_step(
-        &self,
-        step: &ValidatedStep,
-        snapshot: &SessionSnapshot,
-        execution: &StepExecution,
-    ) -> Result<StepPublication, String> {
-        self.publish_route(step, snapshot, execution)
-            .map(|route| StepPublication {
-                route,
-                deliver_accepted_output: false,
-                accepted_review: None,
-            })
-    }
-}
-
 /// Dependencies for sequential orchestration; concrete execution remains injected.
 pub struct SequentialRun<'a> {
     pub store: &'a dyn SessionStore,
@@ -138,8 +38,9 @@ pub struct SequentialRun<'a> {
     pub driver: &'a dyn StepExecutionDriver,
     pub observers: &'a [Arc<dyn RunEndObserver>],
     pub cancel: CancellationToken,
+    /// Admitted fallback applied only when the workflow does not specify a timeout.
+    pub default_step_timeout_ms: Option<u64>,
 }
-
 /// Error returned while preparing or executing a session.
 #[derive(Debug, thiserror::Error)]
 pub enum SequentialRunError {
@@ -147,6 +48,8 @@ pub enum SequentialRunError {
     Preparation(#[from] RunnerPreparationError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    GitLineage(#[from] noko_session::GitLineageError),
     #[error("session already exists")]
     SessionExists,
     #[error("session is incompatible with this run")]
@@ -160,94 +63,7 @@ pub enum SequentialRunError {
     #[error("route publication failed: {0}")]
     Publication(String),
 }
-
 impl WorkflowRunner {
-    /// Execute a fresh or resumed run through injected step hooks. Rerun history and
-    /// concrete node, memory and watchdog integration are not supplied by this seam.
-    pub async fn run_sequential(
-        &self,
-        request: PreflightRequest<'_>,
-        validation: &ValidationContext<'_>,
-        session_id: SessionId,
-        runtime: &SequentialRun<'_>,
-    ) -> Result<SessionSnapshot, SequentialRunError> {
-        self.run_sequential_with_initial_state(
-            request,
-            validation,
-            session_id,
-            runtime,
-            Value::Object(Default::default()),
-            Value::Object(Default::default()),
-        )
-        .await
-    }
-
-    /// Execute with initial variables and host metadata persisted before dispatch.
-    /// Existing persisted values are used on resume.
-    pub async fn run_sequential_with_initial_state(
-        &self,
-        request: PreflightRequest<'_>,
-        validation: &ValidationContext<'_>,
-        session_id: SessionId,
-        runtime: &SequentialRun<'_>,
-        variables: Value,
-        metadata: Value,
-    ) -> Result<SessionSnapshot, SequentialRunError> {
-        self.run_with_initial_state_inner(
-            request,
-            validation,
-            session_id,
-            runtime,
-            (variables, metadata),
-            None,
-        )
-        .await
-    }
-
-    /// Execute with an explicit trusted review-publication capability.
-    pub async fn run_sequential_published(
-        &self,
-        request: PreflightRequest<'_>,
-        validation: &ValidationContext<'_>,
-        session_id: SessionId,
-        runtime: &SequentialRun<'_>,
-        publisher: &dyn noko_session::ReviewPublisher,
-    ) -> Result<SessionSnapshot, SequentialRunError> {
-        self.run_with_initial_state_inner(
-            request,
-            validation,
-            session_id,
-            runtime,
-            (
-                Value::Object(Default::default()),
-                Value::Object(Default::default()),
-            ),
-            Some(publisher),
-        )
-        .await
-    }
-
-    /// Execute with initial state and an explicit trusted review-publication capability.
-    pub async fn run_sequential_with_initial_state_published(
-        &self,
-        request: PreflightRequest<'_>,
-        validation: &ValidationContext<'_>,
-        session_id: SessionId,
-        runtime: &SequentialRun<'_>,
-        initial: (Value, Value),
-        publisher: &dyn noko_session::ReviewPublisher,
-    ) -> Result<SessionSnapshot, SequentialRunError> {
-        self.run_with_initial_state_inner(
-            request,
-            validation,
-            session_id,
-            runtime,
-            initial,
-            Some(publisher),
-        )
-        .await
-    }
-
     async fn run_with_initial_state_inner(
         &self,
         request: PreflightRequest<'_>,
@@ -255,8 +71,9 @@ impl WorkflowRunner {
         session_id: SessionId,
         runtime: &SequentialRun<'_>,
         initial: (Value, Value),
-        publisher: Option<&dyn noko_session::ReviewPublisher>,
+        capabilities: RunCapabilities<'_>,
     ) -> Result<SessionSnapshot, SequentialRunError> {
+        let persistence = runtime.store.execution_persistence();
         let (variables, metadata) = initial;
         if !variables.is_object() || !metadata.is_object() {
             return Err(SequentialRunError::InvalidSession);
@@ -268,6 +85,12 @@ impl WorkflowRunner {
         let workflow = serde_json::to_value(request.definition.authored()).ok();
         let payloads = serde_json::to_value(request.payloads).ok();
         let validated = self.prepare(request, validation)?;
+        validate_timeout_routes(
+            &validated.workflow,
+            payloads.as_ref(),
+            runtime.default_step_timeout_ms,
+            runtime.driver,
+        )?;
         let workflow_id = validated.workflow.definition.authored().id.clone();
         let now = runtime.clock.now();
         let snapshot = if resume {
@@ -311,11 +134,11 @@ impl WorkflowRunner {
             snapshot,
             runtime,
             workflow.zip(payloads),
-            publisher,
+            capabilities,
+            persistence,
         )
         .await
     }
-
     /// Run an atomically admitted rerun destination through the validated loop.
     pub async fn run_sequential_rerun(
         &self,
@@ -347,6 +170,7 @@ impl WorkflowRunner {
         runtime: &SequentialRun<'_>,
         publisher: Option<&dyn noko_session::ReviewPublisher>,
     ) -> Result<SessionSnapshot, SequentialRunError> {
+        let persistence = runtime.store.execution_persistence();
         if !request.rerun
             || request.fresh
             || request.resume
@@ -358,6 +182,12 @@ impl WorkflowRunner {
         let workflow = serde_json::to_value(request.definition.authored()).ok();
         let payloads = serde_json::to_value(request.payloads).ok();
         let validated = self.prepare(request, validation)?;
+        validate_timeout_routes(
+            &validated.workflow,
+            payloads.as_ref(),
+            runtime.default_step_timeout_ms,
+            runtime.driver,
+        )?;
         if snapshot.workflow_id != validated.workflow.definition.authored().id
             || !validated
                 .workflow
@@ -372,22 +202,32 @@ impl WorkflowRunner {
             snapshot,
             runtime,
             workflow.zip(payloads),
-            publisher,
+            RunCapabilities {
+                publisher,
+                ..Default::default()
+            },
+            persistence,
         )
         .await
     }
-
-    pub(super) async fn run_validated_snapshot(
+    async fn run_validated_snapshot(
         &self,
         validated: crate::preflight::ValidatedRun,
         mut snapshot: SessionSnapshot,
         runtime: &SequentialRun<'_>,
         history_context: Option<(Value, Value)>,
-        publisher: Option<&dyn noko_session::ReviewPublisher>,
+        capabilities: RunCapabilities<'_>,
+        persistence: noko_session::ExecutionPersistence,
     ) -> Result<SessionSnapshot, SequentialRunError> {
-        snapshot.status = SessionStatus::Running;
-        snapshot.updated_at = runtime.clock.now();
-        runtime.store.save(&snapshot)?;
+        let RunCapabilities {
+            publisher,
+            claim,
+            boundary,
+            stop_before,
+        } = capabilities;
+        if let Some(cancelled) = support::start_running(&mut snapshot, runtime, claim)? {
+            return Ok(cancelled);
+        }
         let recovery_count = snapshot
             .executions
             .iter()
@@ -405,6 +245,9 @@ impl WorkflowRunner {
                 snapshot.status = SessionStatus::Completed;
                 break;
             };
+            if stop_before == Some(&step_id) {
+                return Err(SequentialRunError::AmbiguousAttempt);
+            }
             let step = validated
                 .workflow
                 .steps
@@ -414,6 +257,14 @@ impl WorkflowRunner {
             let running = snapshot.executions.iter().rposition(|execution| {
                 execution.step_id == step_id && execution.status == ExecutionStatus::Running
             });
+            if let Some(suspended) =
+                suspension::at_boundary(boundary, &snapshot, &step_id, running.is_none(), runtime)?
+            {
+                return Ok(suspended);
+            }
+            if runtime.cancel.is_cancelled() {
+                continue;
+            }
             let is_review = validated
                 .workflow
                 .definition
@@ -434,14 +285,22 @@ impl WorkflowRunner {
                     } => return Err(SequentialRunError::AmbiguousAttempt),
                     _ => None,
                 };
-            let execution_index = if let Some(index) = running {
-                if snapshot.executions[index].accepted_output.is_none()
-                    || snapshot.executions[index]
-                        .pending_route_publication()
-                        .is_none()
+            if let Some(index) = running {
+                let execution = &snapshot.executions[index];
+                if execution.accepted_output.is_some()
+                    != execution.pending_route_publication().is_some()
                 {
                     return Err(SequentialRunError::AmbiguousAttempt);
                 }
+            }
+            let staged_output = running.is_some_and(|index| {
+                snapshot.executions[index].accepted_output.is_some()
+                    && snapshot.executions[index]
+                        .pending_route_publication()
+                        .is_some()
+            });
+            let execution_index = if staged_output {
+                let index = running.ok_or(SequentialRunError::InvalidSession)?;
                 if is_review
                     && !publisher
                         .ok_or_else(|| {
@@ -455,17 +314,25 @@ impl WorkflowRunner {
                 }
                 index
             } else {
-                if pending_rerun.is_none() && charged >= validated.budget.maximum {
+                if running.is_none()
+                    && pending_rerun.is_none()
+                    && charged >= validated.budget.maximum
+                {
                     snapshot.status = SessionStatus::Failed;
                     snapshot.failure_kind = Some(FailureKind::MaxStepsExceeded);
                     break;
                 }
-                if pending_rerun.is_none() {
+                if running.is_none() && pending_rerun.is_none() {
                     charged += 1;
                 }
-                let execution_id = ExecutionId::new(uuid::Uuid::new_v4().to_string())
-                    .map_err(|_| SequentialRunError::InvalidSession)?;
-                let mut execution = StepExecution {
+                let execution_id = if let Some(index) = running {
+                    snapshot.executions[index].execution_id.clone()
+                } else {
+                    ExecutionId::new(uuid::Uuid::new_v4().to_string())
+                        .map_err(|_| SequentialRunError::InvalidSession)?
+                };
+                if running.is_none() {
+                    let mut execution = StepExecution {
                     execution_id: execution_id.clone(),
                     step_id: step.step.id.clone(),
                     node_id: step.step.node_id.clone(),
@@ -486,29 +353,170 @@ impl WorkflowRunner {
                     backend: None,
                     metadata: Value::Object(Default::default()),
                 };
-                if let (Some((workflow, payloads)), Some(input)) = (
-                    history_context.as_ref(),
-                    runtime.driver.history_input(step, &snapshot),
-                ) {
-                    super::rerun::history::attach(
-                        &mut execution.input_snapshot,
-                        workflow,
-                        payloads,
-                        &input,
-                        &snapshot.variables,
-                    );
+                    if let (Some((workflow, payloads)), Some(input)) = (
+                        history_context.as_ref(),
+                        runtime.driver.history_input(step, &snapshot),
+                    ) {
+                        super::rerun::history::attach(
+                            &mut execution.input_snapshot,
+                            workflow,
+                            payloads,
+                            &input,
+                            &snapshot.variables,
+                        );
+                    }
+                    let before_attempt = snapshot.clone();
+                    snapshot.executions.push(execution);
+                    if let Some(claim) = claim {
+                        match claim.transfer_claimed(&before_attempt, &snapshot, &execution_id) {
+                            Err(StoreError::CancellationPending)
+                                if runtime.cancel.is_cancelled() =>
+                            {
+                                snapshot = before_attempt;
+                                continue;
+                            }
+                            result => result?,
+                        }
+                    } else {
+                        runtime.store.save(&snapshot)?;
+                    }
                 }
-                snapshot.executions.push(execution);
-                runtime.store.save(&snapshot)?;
-                let result = runtime
+                let timeout = effective_step_timeout(
+                    step,
+                    &validated.workflow,
+                    runtime.default_step_timeout_ms,
+                    history_context.as_ref().map(|(_, payloads)| payloads),
+                );
+                let git_request = runtime
                     .driver
-                    .execute_and_validate(
-                        step,
-                        &snapshot,
-                        &execution_id,
-                        runtime.cancel.child_token(),
-                    )
-                    .await;
+                    .git_attempt_request(step, &snapshot, &execution_id)
+                    .map_err(SequentialRunError::Step)?;
+                let git_request =
+                    git_attempt::validate(step, &snapshot, &execution_id, git_request)?;
+                if git_request.is_some()
+                    && timeout.is_some()
+                    && !runtime.driver.supports_step_timeout(step)
+                {
+                    return Err(SequentialRunError::Step(StepFailure {
+                        kind: FailureKind::PolicyBlocked,
+                        message: "step timeout requires a verified cancellation contract".into(),
+                        rerun_restart: None,
+                        teardown: None,
+                    }));
+                }
+                let git_store = runtime.store.git_finalization_store();
+                let git_record = if let Some(request) = git_request {
+                    if claim.is_some() && running.is_none() {
+                        return Err(noko_session::GitLineageError::Unsupported.into());
+                    }
+                    let store = git_store.ok_or(noko_session::GitLineageError::Unsupported)?;
+                    let mut record = if running.is_some() {
+                        store.git_attempt_for_reentry(&request)?
+                    } else {
+                        store.stage_git_attempt(&request)?
+                    };
+                    if record.binding != request {
+                        return Err(noko_session::GitLineageError::InvocationConflict.into());
+                    }
+                    record.commit_predecessor =
+                        git_predecessor::read(store, &snapshot, &record, claim.is_some());
+                    Some(record)
+                } else {
+                    None
+                };
+                if running.is_some() && git_record.is_none() {
+                    return Err(SequentialRunError::AmbiguousAttempt);
+                }
+                if git_record.is_none()
+                    && claim.is_none()
+                    && persistence == noko_session::ExecutionPersistence::Durable
+                    && runtime.driver.requires_step_teardown_proof(step)
+                {
+                    runtime
+                        .store
+                        .reserve_attempt_proof(&snapshot.session_id, &execution_id)?;
+                }
+                let result = if timeout.is_some() && !runtime.driver.supports_step_timeout(step) {
+                    Err(StepFailure {
+                        kind: FailureKind::PolicyBlocked,
+                        message: "step timeout requires a verified cancellation contract".into(),
+                        rerun_restart: None,
+                        teardown: None,
+                    })
+                } else {
+                    let cancel = runtime.cancel.child_token();
+                    let owned =
+                        identity::fresh(&snapshot, step, &execution_id, pending_rerun.is_some());
+                    let operation = async {
+                        if let Some(record) = git_record.as_ref() {
+                            runtime
+                                .driver
+                                .execute_git_attempt(step, &snapshot, record, cancel.clone())
+                                .await
+                                .map(|(output, disposition)| (output, Some(disposition)))
+                        } else {
+                            runtime
+                                .driver
+                                .execute_claimed_owned(
+                                    step,
+                                    &snapshot,
+                                    &execution_id,
+                                    cancel.clone(),
+                                    owned.as_ref(),
+                                    claim,
+                                )
+                                .await
+                                .map(|output| (output, None))
+                        }
+                    };
+                    tokio::pin!(operation);
+                    if let Some(ms) = timeout {
+                        tokio::select! {
+                            biased;
+                            result = &mut operation => result,
+                            () = runtime.clock.sleep(std::time::Duration::from_millis(ms)) => {
+                                cancel.cancel();
+                                match operation.await {
+                                    Err(failure) if runtime.driver.requires_step_teardown_proof(step) && failure.teardown == Some(crate::attempt::TeardownResult::Unverified) => Err(failure),
+                                    Ok(_) => Err(StepFailure { kind: FailureKind::NodeTimeout, message: "step deadline exceeded".into(), rerun_restart: None, teardown: Some(crate::attempt::TeardownResult::Verified) }),
+                                    Err(StepFailure { kind: FailureKind::Cancelled, teardown, .. }) =>
+                                        Err(StepFailure { kind: FailureKind::NodeTimeout, message: "step deadline exceeded".into(), rerun_restart: None, teardown }),
+                                    Err(failure) => Err(failure),
+                                }
+                            }
+                        }
+                    } else {
+                        operation.await
+                    }
+                };
+                let (result, git_failure_disposition) =
+                    git_attempt::classify(result, running.is_some())?;
+                if git_record.is_some()
+                    || (persistence == noko_session::ExecutionPersistence::Durable
+                        && runtime.driver.requires_step_teardown_proof(step))
+                {
+                    let proven = match &result {
+                        Ok(_) => true,
+                        Err(failure) => {
+                            matches!(
+                                failure.teardown,
+                                Some(
+                                    crate::attempt::TeardownResult::Verified
+                                        | crate::attempt::TeardownResult::NotRequired
+                                )
+                            )
+                        }
+                    };
+                    if proven {
+                        if git_record.is_none() && claim.is_none() {
+                            runtime
+                                .store
+                                .settle_attempt_proof(&snapshot.session_id, &execution_id)?;
+                        }
+                    } else {
+                        return Err(SequentialRunError::AmbiguousAttempt);
+                    }
+                }
                 // Receipts may have updated the durable execution during dispatch.
                 snapshot = runtime.store.load(&snapshot.session_id)?;
                 let index = snapshot
@@ -516,23 +524,56 @@ impl WorkflowRunner {
                     .iter()
                     .position(|execution| execution.execution_id == execution_id)
                     .ok_or(SequentialRunError::InvalidSession)?;
+                let before_settlement = snapshot.clone();
                 if runtime.cancel.is_cancelled() {
-                    snapshot.executions[index].status = ExecutionStatus::Cancelled;
+                    support::mark_cancelled(&mut snapshot.executions[index]);
                     snapshot.executions[index].failure_kind = Some(FailureKind::Cancelled);
                     snapshot.executions[index].completed_at = Some(runtime.clock.now());
                     snapshot.status = SessionStatus::Cancelled;
                     snapshot.failure_kind = Some(FailureKind::Cancelled);
                     snapshot.updated_at = runtime.clock.now();
-                    runtime.store.save(&snapshot)?;
+                    if git_record.is_none()
+                        && let Some(claim) = claim
+                    {
+                        claim.settle_claimed(
+                            &before_settlement,
+                            &snapshot,
+                            &execution_id,
+                            false,
+                        )?;
+                        claim.publish_claimed(&snapshot, &snapshot, &execution_id, true, None)?;
+                    } else if let Some(record) = &git_record {
+                        git_store
+                            .ok_or(noko_session::GitLineageError::Unsupported)?
+                            .settle_git_attempt(
+                                record,
+                                &before_settlement,
+                                &snapshot,
+                                git_failure_disposition
+                                    .as_ref()
+                                    .unwrap_or(&noko_session::GitDisposition::StoppedUnknown),
+                            )?;
+                        if let Some(claim) = claim {
+                            claim.publish_claimed(
+                                &snapshot,
+                                &snapshot,
+                                &execution_id,
+                                true,
+                                None,
+                            )?;
+                        }
+                    } else {
+                        runtime.store.save(&snapshot)?;
+                    }
                     for observer in runtime.observers {
                         observer.on_end(&RunEvent::SessionCompleted);
                     }
                     return Ok(snapshot);
                 }
-                let staged = match result {
+                let (staged, git_disposition) = match result {
                     Ok(staged) => staged,
                     Err(error) => {
-                        snapshot.executions[index].status = ExecutionStatus::Failed;
+                        support::mark_failed(&mut snapshot.executions[index]);
                         snapshot.executions[index].failure_kind = Some(error.kind.clone());
                         snapshot.executions[index].completed_at = Some(runtime.clock.now());
                         if error.kind == FailureKind::Stalled
@@ -542,24 +583,182 @@ impl WorkflowRunner {
                                 "stall_recovery:rerun:restart={restart}; attempt stalled; triggering rerun"
                             ));
                             snapshot.updated_at = runtime.clock.now();
-                            runtime.store.save(&snapshot)?;
+                            if git_record.is_none()
+                                && let Some(claim) = claim
+                            {
+                                match claim.settle_claimed(
+                                    &before_settlement,
+                                    &snapshot,
+                                    &execution_id,
+                                    false,
+                                ) {
+                                    Err(StoreError::CancellationPending)
+                                        if runtime.cancel.is_cancelled() =>
+                                    {
+                                        return cancel_claimed_race(
+                                            claim,
+                                            &before_settlement,
+                                            &execution_id,
+                                            false,
+                                            runtime,
+                                        );
+                                    }
+                                    result => result?,
+                                }
+                                match claim.publish_claimed(
+                                    &snapshot,
+                                    &snapshot,
+                                    &execution_id,
+                                    false,
+                                    None,
+                                ) {
+                                    Err(StoreError::CancellationPending)
+                                        if runtime.cancel.is_cancelled() =>
+                                    {
+                                        return cancel_claimed_race(
+                                            claim,
+                                            &snapshot,
+                                            &execution_id,
+                                            true,
+                                            runtime,
+                                        );
+                                    }
+                                    result => result?,
+                                }
+                            } else if let Some(record) = &git_record {
+                                git_store
+                                    .ok_or(noko_session::GitLineageError::Unsupported)?
+                                    .settle_git_attempt(
+                                        record,
+                                        &before_settlement,
+                                        &snapshot,
+                                        git_failure_disposition.as_ref().unwrap_or(
+                                            &noko_session::GitDisposition::StoppedUnknown,
+                                        ),
+                                    )?;
+                                if let Some(claim) = claim {
+                                    claim.publish_claimed(
+                                        &snapshot,
+                                        &snapshot,
+                                        &execution_id,
+                                        false,
+                                        None,
+                                    )?;
+                                }
+                            } else {
+                                runtime.store.save(&snapshot)?;
+                            }
                             continue;
                         }
                         snapshot.executions[index].failure_reason = Some(error.message.clone());
                         snapshot.status = SessionStatus::Failed;
                         snapshot.failure_kind = Some(error.kind.clone());
                         snapshot.updated_at = runtime.clock.now();
-                        runtime.store.save(&snapshot)?;
+                        if git_record.is_none()
+                            && let Some(claim) = claim
+                        {
+                            match claim.settle_claimed(
+                                &before_settlement,
+                                &snapshot,
+                                &execution_id,
+                                false,
+                            ) {
+                                Err(StoreError::CancellationPending)
+                                    if runtime.cancel.is_cancelled() =>
+                                {
+                                    return cancel_claimed_race(
+                                        claim,
+                                        &before_settlement,
+                                        &execution_id,
+                                        false,
+                                        runtime,
+                                    );
+                                }
+                                result => result?,
+                            }
+                            match claim.publish_claimed(
+                                &snapshot,
+                                &snapshot,
+                                &execution_id,
+                                true,
+                                None,
+                            ) {
+                                Err(StoreError::CancellationPending)
+                                    if runtime.cancel.is_cancelled() =>
+                                {
+                                    return cancel_claimed_race(
+                                        claim,
+                                        &snapshot,
+                                        &execution_id,
+                                        true,
+                                        runtime,
+                                    );
+                                }
+                                result => result?,
+                            }
+                        } else if let Some(record) = &git_record {
+                            git_store
+                                .ok_or(noko_session::GitLineageError::Unsupported)?
+                                .settle_git_attempt(
+                                    record,
+                                    &before_settlement,
+                                    &snapshot,
+                                    git_failure_disposition
+                                        .as_ref()
+                                        .unwrap_or(&noko_session::GitDisposition::StoppedUnknown),
+                                )?;
+                            if let Some(claim) = claim {
+                                claim.publish_claimed(
+                                    &snapshot,
+                                    &snapshot,
+                                    &execution_id,
+                                    true,
+                                    None,
+                                )?;
+                            }
+                        } else {
+                            runtime.store.save(&snapshot)?;
+                        }
                         for observer in runtime.observers {
                             observer.on_end(&RunEvent::SessionCompleted);
                         }
                         return Err(SequentialRunError::Step(error));
                     }
                 };
-                snapshot.executions[index].accepted_output = Some(staged.accepted_output);
+                support::stage_accepted_output(
+                    &mut snapshot.executions[index],
+                    staged.accepted_output,
+                );
                 snapshot.executions[index]
                     .set_pending_route_publication(staged.pending_route_publication);
-                if is_review {
+                if git_record.is_none()
+                    && let Some(claim) = claim
+                {
+                    match claim.settle_claimed(
+                        &before_settlement,
+                        &snapshot,
+                        &execution_id,
+                        is_review,
+                    ) {
+                        Err(StoreError::CancellationPending) if runtime.cancel.is_cancelled() => {
+                            return cancel_claimed_race(
+                                claim,
+                                &before_settlement,
+                                &execution_id,
+                                false,
+                                runtime,
+                            );
+                        }
+                        result => result?,
+                    }
+                } else if let Some(record) = &git_record {
+                    let disposition = git_disposition
+                        .as_ref()
+                        .ok_or(noko_session::GitLineageError::Unresolved)?;
+                    git_store
+                        .ok_or(noko_session::GitLineageError::Unsupported)?
+                        .settle_git_attempt(record, &before_settlement, &snapshot, disposition)?;
+                } else if is_review {
                     if let Some(publisher) = publisher {
                         publisher.save_review_stage(&snapshot, &execution_id)?;
                     } else {
@@ -573,11 +772,12 @@ impl WorkflowRunner {
                 }
                 index
             };
+            let before_publication = snapshot.clone();
             let publication = runtime
                 .driver
                 .publish_step(step, &snapshot, &snapshot.executions[execution_index])
                 .map_err(SequentialRunError::Publication)?;
-            let route = publication.route;
+            let route = publication.route.clone();
             if route.next_step_id.as_ref().is_some_and(|id| {
                 !validated
                     .workflow
@@ -586,6 +786,23 @@ impl WorkflowRunner {
                     .any(|step| &step.step.id == id)
             }) {
                 return Err(SequentialRunError::MissingStep);
+            }
+            if fanout_publication::publish(
+                self,
+                &validated,
+                history_context.as_ref(),
+                publisher,
+                stop_before,
+                persistence,
+                &publication,
+                &mut snapshot,
+                execution_index,
+                claim,
+                runtime,
+            )
+            .await?
+            {
+                continue;
             }
             if publication.deliver_accepted_output {
                 append_local_delivery(
@@ -604,7 +821,39 @@ impl WorkflowRunner {
             execution.set_selected_transition_label(route.transition_label.as_ref());
             snapshot.current_step_id = route.next_step_id;
             snapshot.updated_at = runtime.clock.now();
-            if let Some(receipt) = publication.accepted_review.as_ref() {
+            if let Some(claim) = claim {
+                if stop_before.is_some() && snapshot.current_step_id.as_ref() == stop_before {
+                    snapshot.executions[execution_index].set_completes_root_without_output(true);
+                    snapshot.status = SessionStatus::Completed;
+                } else if snapshot.current_step_id.is_none() {
+                    snapshot.status = SessionStatus::Completed;
+                }
+                let execution_id = &snapshot.executions[execution_index].execution_id;
+                match claim.publish_claimed(
+                    &before_publication,
+                    &snapshot,
+                    execution_id,
+                    snapshot.status.is_terminal(),
+                    publication.accepted_review.as_ref(),
+                ) {
+                    Err(StoreError::CancellationPending) if runtime.cancel.is_cancelled() => {
+                        return cancel_claimed_race(
+                            claim,
+                            &before_publication,
+                            execution_id,
+                            true,
+                            runtime,
+                        );
+                    }
+                    result => result?,
+                }
+                if snapshot.status.is_terminal() {
+                    for observer in runtime.observers {
+                        observer.on_end(&RunEvent::SessionCompleted);
+                    }
+                    return Ok(snapshot);
+                }
+            } else if let Some(receipt) = publication.accepted_review.as_ref() {
                 if snapshot.current_step_id.is_none() {
                     snapshot.status = SessionStatus::Completed;
                 }
@@ -629,63 +878,26 @@ impl WorkflowRunner {
             }
         }
         snapshot.updated_at = runtime.clock.now();
-        runtime.store.save(&snapshot)?;
+        if let Some(claim) = claim {
+            let previous = runtime.store.load(&snapshot.session_id)?;
+            match claim.release_claimed(&previous, &snapshot) {
+                Err(StoreError::CancellationPending) if runtime.cancel.is_cancelled() => {
+                    snapshot = previous.clone();
+                    snapshot.status = SessionStatus::Cancelled;
+                    snapshot.failure_kind = Some(FailureKind::Cancelled);
+                    snapshot.updated_at = runtime.clock.now();
+                    claim.release_claimed(&previous, &snapshot)?;
+                }
+                result => result?,
+            }
+        } else {
+            runtime.store.save(&snapshot)?;
+        }
         for observer in runtime.observers {
             observer.on_end(&RunEvent::SessionCompleted);
         }
         Ok(snapshot)
     }
 }
-
-fn append_local_delivery(
-    snapshot: &mut SessionSnapshot,
-    execution_index: usize,
-    next: Option<&StepId>,
-    created_at: chrono::DateTime<chrono::Utc>,
-) -> Result<(), SequentialRunError> {
-    let invalid = || SequentialRunError::Publication("invalid local message delivery".into());
-    let execution = &snapshot.executions[execution_index];
-    let (Some(next), Some(payload)) = (next, execution.accepted_output.as_ref()) else {
-        return Err(invalid());
-    };
-    let communication_id = CommunicationId::new(format!("local-route-{}", execution.execution_id))
-        .map_err(|_| invalid())?;
-    if let Some(existing) = snapshot
-        .messages
-        .iter()
-        .find(|message| message.communication_id == communication_id)
-    {
-        if existing.from_step_id == execution.step_id
-            && &existing.to_step_id == next
-            && existing.source_step_execution_id == execution.execution_id
-            && existing.delivery_kind == MessageDeliveryKind::Direct
-            && &existing.payload == payload
-        {
-            return Ok(());
-        }
-        return Err(invalid());
-    }
-    let created_order = snapshot
-        .messages
-        .iter()
-        .map(|message| message.created_order)
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or_else(invalid)?;
-    snapshot.messages.push(WorkflowMessage {
-        communication_id,
-        from_step_id: execution.step_id.clone(),
-        to_step_id: next.clone(),
-        source_step_execution_id: execution.execution_id.clone(),
-        lifecycle_status: MessageLifecycleStatus::Delivered,
-        delivery_kind: MessageDeliveryKind::Direct,
-        payload: payload.clone(),
-        created_order,
-        created_at,
-    });
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests;

@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "phase6_domains_http/inline_builtin.rs"]
+mod inline_builtin;
+
 #[path = "phase6_domains_http/execution_routes.rs"]
 mod execution_routes;
 #[path = "phase6_domains_http/full_profiles.rs"]

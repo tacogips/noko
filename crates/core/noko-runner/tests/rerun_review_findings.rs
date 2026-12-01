@@ -247,6 +247,7 @@ async fn checked_publisher_receipt_survives_sqlite_reopen_and_replays() {
         driver: &driver,
         observers: &[],
         cancel: CancellationToken::new(),
+        default_step_timeout_ms: None,
     };
     let request = || PreflightRequest {
         definition: definition.clone(),
@@ -266,6 +267,7 @@ async fn checked_publisher_receipt_survives_sqlite_reopen_and_replays() {
         driver: &driver,
         observers: &[],
         cancel: CancellationToken::new(),
+        default_step_timeout_ms: None,
     };
     let mem_id = SessionId::new("memory-interrupted-review").unwrap();
     assert!(
@@ -353,6 +355,7 @@ async fn checked_publisher_receipt_survives_sqlite_reopen_and_replays() {
         driver: &driver,
         observers: &[],
         cancel: CancellationToken::new(),
+        default_step_timeout_ms: None,
     };
     let resume = || {
         let mut value = request();

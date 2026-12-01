@@ -4,6 +4,7 @@ use noko_workspace_hack as _;
 pub mod api_keys;
 mod application;
 pub mod assets;
+pub mod builtin_execution;
 pub mod configuration;
 pub mod console;
 mod identity;
@@ -14,7 +15,8 @@ pub mod passkeys;
 pub mod plugin_ingress;
 mod principal;
 pub mod serving_admission;
-pub mod worker;
+pub mod work_execution;
+pub mod workflow_ops;
 
 pub use application::{
     AdditionalRequest, AdditionalRoutes, AuthenticatedPrincipal, HttpApplication,
@@ -33,8 +35,6 @@ const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsa
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
-    PairingRedeem,
-    Worker,
     Auth,
     Health,
     Overview,
@@ -47,16 +47,15 @@ impl Route {
     #[must_use]
     pub const fn body_limit(self) -> usize {
         match self {
-            Self::PairingRedeem => 4096,
             Self::Auth => 64 * 1024,
-            Self::Worker | Self::Api => 2 * MIB,
+            Self::Api => 2 * MIB,
             Self::Graphql => 5 * MIB,
             Self::Health | Self::Overview | Self::Static => 0,
         }
     }
     #[must_use]
     pub const fn no_store(self) -> bool {
-        matches!(self, Self::PairingRedeem | Self::Worker | Self::Auth)
+        matches!(self, Self::Auth)
     }
 }
 
@@ -170,19 +169,8 @@ fn classify(method: &RequestMethod, c: &[String]) -> Result<Route, Rejection> {
     let get = matches!(method, RequestMethod::Get);
     let method_error = || bad(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
     match p.as_slice() {
-        ["api", "v1", "pairing", "redeem"] => {
-            if post {
-                Ok(Route::PairingRedeem)
-            } else {
-                Err(method_error())
-            }
-        }
-        ["distributed", "v1", "worker"] => {
-            if post {
-                Ok(Route::Worker)
-            } else {
-                Err(method_error())
-            }
+        ["api", "v1", "pairing", "redeem"] | ["distributed", "v1", "worker"] => {
+            Err(bad(StatusCode::NOT_FOUND, "not_found"))
         }
         ["api", "v1", "auth", ..] => Ok(Route::Auth),
         ["healthz"] => {
@@ -357,9 +345,6 @@ pub fn admit<'a>(
         || legacy.is_some()
         || profile.is_some()
         || legacy_profile.is_some();
-    if matches!(route, Route::PairingRedeem | Route::Worker) && origin.is_some() {
-        return Err(bad(StatusCode::FORBIDDEN, "invalid_origin"));
-    }
     if browser && !method.read_only() {
         if origin != Some(config.origin) {
             return Err(bad(StatusCode::FORBIDDEN, "invalid_origin"));
@@ -380,25 +365,9 @@ pub fn admit<'a>(
             ));
         }
     }
-    if matches!(route, Route::PairingRedeem | Route::Worker)
-        && !json_type(one(headers, "content-type").map_err(|_| {
-            bad(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "json_content_type_required",
-            )
-        })?)
-    {
-        return Err(bad(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "json_content_type_required",
-        ));
-    }
     let auth = one(headers, "authorization")
         .map_err(|_| bad(StatusCode::UNAUTHORIZED, "invalid_bearer"))?;
-    let token = bearer(auth, if route == Route::Worker { 263 } else { 256 })?;
-    if route == Route::Worker && token.is_none() {
-        return Err(bad(StatusCode::UNAUTHORIZED, "invalid_bearer"));
-    }
+    let token = bearer(auth, 256)?;
     Ok(AdmittedRequest {
         method,
         route,

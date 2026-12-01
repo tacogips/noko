@@ -51,8 +51,7 @@ pub async fn mutate_subscription(
         .header(http::header::CONTENT_TYPE, "application/json")
         .body(Bytes::from(payload))
         .map_err(|_| MutationError::InvalidRequest)?;
-    client
-        .execute(request, cancel)
+    crate::execute(client, request, cancel)
         .await
         .map_err(|_| MutationError::Transport)
 }
@@ -71,8 +70,7 @@ pub(crate) async fn verify_channel(
         .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
         .body(Bytes::new())
         .map_err(|_| MutationError::InvalidRequest)?;
-    let (status, body) = client
-        .execute(channels, cancel)
+    let (status, body) = crate::execute(client, channels, cancel)
         .await
         .map_err(|_| MutationError::Transport)?;
     if !status.is_success() {

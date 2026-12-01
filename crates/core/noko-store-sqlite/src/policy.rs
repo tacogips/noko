@@ -6,9 +6,9 @@ use noko_session::{
 };
 
 /// Current runtime schema generation.
-pub const CURRENT_GENERATION: u32 = 13;
+pub const CURRENT_GENERATION: u32 = 14;
 /// Generations for which a migration step exists.
-pub const REGISTERED_SOURCES: &[u32] = &[2, 3, 9, 10, 11, 12];
+pub const REGISTERED_SOURCES: &[u32] = &[2, 3, 9, 10, 11, 12, 13];
 
 /// Whether every step from the stamped generation to the target exists.
 #[must_use]

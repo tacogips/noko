@@ -89,6 +89,32 @@ pub struct PluginAuthoredContext<'a> {
     pub version: Option<&'a str>,
     pub config: Option<&'a Map<String, Value>>,
 }
+/// Runner-owned identity for a Git finalization attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginExecutionIdentity {
+    pub workflow_execution_id: crate::SessionId,
+    pub step_execution_id: crate::ExecutionId,
+    pub attempt: std::num::NonZeroU32,
+    /// Immediate predecessor first, followed by older authenticated attempts.
+    pub predecessors: Vec<crate::ExecutionId>,
+}
+/// Identity selected by the trusted workflow dispatcher for this invocation.
+#[derive(Debug, Clone, Copy)]
+pub struct PluginDispatchContext<'a> {
+    pub workflow_id: &'a noko_workflow::model::WorkflowId,
+    pub step_id: &'a noko_workflow::model::StepId,
+    /// Trusted Git finalization identity, absent when provenance is unavailable.
+    pub execution_identity: Option<&'a PluginExecutionIdentity>,
+    /// Runner-selected provenance of the join delivered to this step, if unambiguous.
+    pub fanout_join: Option<PluginFanoutJoinContext<'a>>,
+}
+/// Identity of a delivered local fanout join, selected by the runner.
+#[derive(Debug, Clone, Copy)]
+pub struct PluginFanoutJoinContext<'a> {
+    pub parent_session_id: &'a crate::SessionId,
+    pub source_execution_id: &'a crate::ExecutionId,
+    pub group_id: &'a str,
+}
 /// An event emitted by an authorized plugin execution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginExecutionEvent {
@@ -101,6 +127,32 @@ pub trait PluginEventSink: Send + Sync {
 }
 /// Execute an authorized plugin asynchronously.
 pub trait PluginExecutor: Send + Sync {
+    /// Bind the authored route digest to authority held by a trusted host port.
+    /// `None` preserves legacy reservation behavior; it does not grant effects.
+    fn git_capability_digest(
+        &self,
+        _workflow_id: &noko_workflow::model::WorkflowId,
+        _target: &AuthorizedPluginTarget,
+        _base: &str,
+    ) -> Result<Option<String>, AdapterError> {
+        Ok(None)
+    }
+    /// Whether the trusted executor guarantees cancellation and teardown for this route.
+    fn supports_step_timeout(
+        &self,
+        _workflow_id: &noko_workflow::model::WorkflowId,
+        _target: &AuthorizedPluginTarget,
+    ) -> bool {
+        false
+    }
+    /// Whether the route's most recent invocation has no outstanding process ownership.
+    fn step_teardown_verified(
+        &self,
+        _workflow_id: &noko_workflow::model::WorkflowId,
+        _target: &AuthorizedPluginTarget,
+    ) -> bool {
+        false
+    }
     fn execute<'a>(
         &'a self,
         target: &'a AuthorizedPluginTarget,
@@ -136,6 +188,27 @@ pub trait PluginExecutor: Send + Sync {
         _workflow_id: &'a noko_workflow::model::WorkflowId,
     ) -> AdapterFuture<'a, NodeOutcome> {
         self.execute_authored(target, request, authored)
+    }
+    /// Execute with the current trusted workflow and resolved step identity.
+    fn execute_for_step<'a>(
+        &'a self,
+        target: &'a AuthorizedPluginTarget,
+        request: &'a PluginExecutionRequest,
+        authored: PluginAuthoredContext<'a>,
+        context: PluginDispatchContext<'a>,
+    ) -> AdapterFuture<'a, NodeOutcome> {
+        self.execute_for_workflow(target, request, authored, context.workflow_id)
+    }
+    /// Finalization is unavailable until a trusted host implements this side channel.
+    fn execute_git_finalization<'a>(
+        &'a self,
+        _target: &'a AuthorizedPluginTarget,
+        _request: &'a PluginExecutionRequest,
+        _authored: PluginAuthoredContext<'a>,
+        _context: PluginDispatchContext<'a>,
+        _record: &'a crate::GitAttemptRecord,
+    ) -> AdapterFuture<'a, crate::GitFinalizeOutcome> {
+        Box::pin(async { Err(AdapterError("Git finalization unsupported".into())) })
     }
     /// Execute with an optional event sink; existing executors remain compatible.
     fn execute_with_events<'a>(
@@ -273,4 +346,14 @@ pub trait AttachmentProjector {
         &self,
         attachment: &Attachment,
     ) -> Result<ProjectedAttachment, crate::ProjectionError>;
+
+    /// Project for a preflight-authorized target; ordinary projectors ignore the target.
+    fn project_for_target(
+        &self,
+        target: &noko_workflow::plugin::AuthorizedPluginTarget,
+        attachment: &Attachment,
+    ) -> Result<ProjectedAttachment, crate::ProjectionError> {
+        let _ = target;
+        self.project(attachment)
+    }
 }

@@ -6,6 +6,20 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+tokio::task_local! {
+    static LOOPBACK_ORIGIN: String;
+}
+
+#[cfg(test)]
+fn loopback_request(mut request: http::Request<Bytes>) -> http::Request<Bytes> {
+    let _ = LOOPBACK_ORIGIN.try_with(|origin| {
+        let target = request.uri().path_and_query().expect("request target");
+        *request.uri_mut() = format!("{origin}{target}").parse().expect("loopback URI");
+    });
+    request
+}
+
 /// Mutation endpoint selection, with target identifiers as path segments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
@@ -61,6 +75,8 @@ impl WriterService {
         cancel: &CancellationToken,
     ) -> Result<Value, &'static str> {
         let request = self.request(operation, target, payload)?;
+        #[cfg(test)]
+        let request = loopback_request(request);
         let response = execute_once(request, cancel).await?;
         serde_json::from_slice(&response).map_err(|_| "DECODING_FAILED")
     }
@@ -568,3 +584,7 @@ mod tests {
         assert!(writer.request(Operation::SendMessage, "123", serde_json::json!({"recipient":{"id":"1"},"message":{"attachment":{"type":"MEDIA_SHARE","payload":{"id":"2"}}}})).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "service_wire.rs"]
+mod service_wire;

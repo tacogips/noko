@@ -473,3 +473,4 @@ Per `D17` and `D21` ([decisions.md](decisions.md)), **no Rust production impleme
 - [command.md](command.md) — Complete CLI command tree, `noko plugin` surface, environment variables, and Homebrew units
 - [dependencies.md](dependencies.md) — Rust crate selections and supply-chain vulnerability triage policy
 - [design-lean-verification.md](design-lean-verification.md) — Lean 4 specification architecture and verification workflow
+- [design-bot-drone-orchestration.md](design-bot-drone-orchestration.md) — Future architecture: `noko run` vs. `noko send`, Main Bot / Drone / Topic orchestration, direct output pass-through, and unidirectional Main-to-Sub multi-node delegation

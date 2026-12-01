@@ -1,0 +1,8 @@
+[advisories]
+# RUSTSEC-2023-0071 affects RSA private-key operations. The noko-server
+# WebAuthn dependency path constructs public keys and verifies signatures:
+# webauthn-rs-core-0.6.2/src/crypto.rs:562 (RsaS256 verification) and
+# crypto-glue-0.2.3/src/x509/chain.rs:367,379. Although crypto-glue exposes
+# private-key operations (src/rsa.rs:23,35), these are not called by noko-server
+# or its WebAuthn dependencies. Reassess when the dependency path changes.
+ignore = ["RUSTSEC-2023-0071"]

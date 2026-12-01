@@ -23,8 +23,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     dispatch::{
-        AttemptExecutionContext, BackendEventObserver, BackendEventReceipt, MonitoredNodeAdapter,
-        MonitoredStdioExecutor, ReceiptedAttemptEventSink,
+        AttemptExecutionContext, BackendEventObserver, BackendEventReceipt, LegacyTeardownPolicy,
+        MonitoredNodeAdapter, MonitoredStdioExecutor, ReceiptedAttemptEventSink,
         agent::{AgentAttempt, execute_agent},
         stdio::{StdioAttempt, execute_stdio},
     },
@@ -116,6 +116,7 @@ pub trait MonitoredOutput: Send + Sync {
                 route,
                 deliver_accepted_output: false,
                 accepted_review: None,
+                fanout: None,
             })
     }
 }
@@ -193,6 +194,19 @@ impl StepPolicyMonitoredDriver {
 }
 
 impl StepExecutionDriver for MonitoredDriver {
+    fn requires_step_teardown_proof(&self, step: &ValidatedStep) -> bool {
+        self.nodes.get(&step.step.node_id).is_some_and(|config| {
+            let policy = match &config.kind {
+                MonitoredKind::Agent { adapter, .. } => adapter.teardown_policy(),
+                MonitoredKind::Stdio { executor, .. } => executor.teardown_policy(),
+            };
+            matches!(
+                policy,
+                LegacyTeardownPolicy::VerifiedBy(_) | LegacyTeardownPolicy::MonitoredVerifiedBy(_)
+            )
+        })
+    }
+
     fn execute_and_validate<'a>(
         &'a self,
         step: &'a ValidatedStep,
@@ -271,6 +285,7 @@ impl MonitoredDriver {
                     step_id: step.step.id.clone(),
                 },
                 cancel: cancel.child_token(),
+                teardown_timeout: config.teardown_timeout,
                 events,
             };
             let claim = CancellationToken::new();
@@ -344,6 +359,8 @@ impl MonitoredDriver {
                         kind: FailureKind::PolicyBlocked,
                         message: "standard I/O execution blocked by policy".into(),
                         rerun_restart: None,
+                        // Policy is evaluated before the executor is spawned.
+                        teardown: Some(crate::attempt::TeardownResult::Verified),
                     })?,
                 };
                 Ok::<_, StepFailure>(result)
@@ -357,25 +374,38 @@ impl MonitoredDriver {
             let result = result?;
             match result.outcome {
                 RaceOutcome::NormalCompletion => {
+                    let failure = |message: String| StepFailure {
+                        teardown: Some(result.teardown),
+                        ..StepFailure::from(message)
+                    };
                     let output = result
                         .completion
-                        .ok_or_else(|| "attempt completion missing".to_owned())?
-                        .map_err(|error| error.to_string())?
-                        .map_err(|error| error.to_string())?
+                        .ok_or_else(|| failure("attempt completion missing".to_owned()))?
+                        .map_err(|error| failure(error.to_string()))?
+                        .map_err(|error| failure(error.to_string()))?
                         .output;
-                    publication.validate_in_session(step, snapshot, output)
+                    publication
+                        .validate_in_session(step, snapshot, output)
+                        .map_err(|mut error| {
+                            // A successful adapter completion has no interrupted work to prove stopped.
+                            error.teardown = Some(crate::attempt::TeardownResult::NotRequired);
+                            error
+                        })
                 }
                 RaceOutcome::ParentCancel => Err(StepFailure {
+                    teardown: Some(result.teardown),
                     kind: FailureKind::Cancelled,
                     message: "attempt cancelled".into(),
                     rerun_restart: None,
                 }),
                 RaceOutcome::SupervisorDeadline => Err(StepFailure {
+                    teardown: Some(result.teardown),
                     kind: FailureKind::NodeTimeout,
                     message: "attempt timed out".into(),
                     rerun_restart: None,
                 }),
                 RaceOutcome::WatchdogClaim => Err(StepFailure {
+                    teardown: Some(result.teardown),
                     kind: FailureKind::Stalled,
                     message: "attempt stalled".into(),
                     rerun_restart: (watchdog_outcome == WatchdogOutcome::Rerun
@@ -391,6 +421,10 @@ impl MonitoredDriver {
 }
 
 impl StepExecutionDriver for StepPolicyMonitoredDriver {
+    fn requires_step_teardown_proof(&self, step: &ValidatedStep) -> bool {
+        self.driver.requires_step_teardown_proof(step)
+    }
+
     fn execute_and_validate<'a>(
         &'a self,
         step: &'a ValidatedStep,
@@ -477,6 +511,46 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[derive(Default)]
+    struct ProofStore {
+        inner: MemStore,
+        attempt: std::sync::Mutex<Option<ExecutionId>>,
+    }
+    impl noko_session::SessionStore for ProofStore {
+        fn execution_persistence(&self) -> noko_session::ExecutionPersistence {
+            noko_session::ExecutionPersistence::Durable
+        }
+        fn load(&self, id: &SessionId) -> Result<SessionSnapshot, noko_session::StoreError> {
+            self.inner.load(id)
+        }
+        fn save(&self, snapshot: &SessionSnapshot) -> Result<(), noko_session::StoreError> {
+            self.inner.save(snapshot)
+        }
+        fn reserve_attempt_proof(
+            &self,
+            _: &SessionId,
+            id: &ExecutionId,
+        ) -> Result<(), noko_session::StoreError> {
+            let mut attempt = self.attempt.lock().unwrap();
+            if attempt.is_some() {
+                return Err(noko_session::StoreError::InvocationConflict);
+            }
+            *attempt = Some(id.clone());
+            Ok(())
+        }
+        fn settle_attempt_proof(
+            &self,
+            _: &SessionId,
+            id: &ExecutionId,
+        ) -> Result<(), noko_session::StoreError> {
+            let mut attempt = self.attempt.lock().unwrap();
+            if attempt.as_ref() != Some(id) {
+                return Err(noko_session::StoreError::InvocationConflict);
+            }
+            *attempt = None;
+            Ok(())
+        }
+    }
     struct Agent(AtomicUsize);
     impl MonitoredNodeAdapter for Agent {
         fn execute_monitored<'a>(
@@ -553,13 +627,14 @@ mod tests {
             workspace_probe: None,
             output: Arc::new(Output),
         };
-        let store = MemStore::new();
+        let store = ProofStore::default();
         let runtime = SequentialRun {
             store: &store,
             clock,
             driver: &driver,
             observers: &[],
             cancel: CancellationToken::new(),
+            default_step_timeout_ms: None,
         };
         let definition = WorkflowDefinition::materialize(
             serde_json::from_value(json!({"id":"demo", "nodes":[{"id":"n", "kind":"agent"}]}))
@@ -594,6 +669,7 @@ mod tests {
             .unwrap();
         assert_eq!(result.status, noko_session::SessionStatus::Completed);
         assert_eq!(agent.0.load(Ordering::SeqCst), 1);
+        assert!(store.attempt.lock().unwrap().is_none());
         Ok(())
     }
 }

@@ -109,7 +109,10 @@ impl StepExecutionDriver for Ports {
 fn adapter(root: &Path, workflow: &str, grants: &[&str]) -> Arc<WorkflowPluginAdapter<'static>> {
     let ports = Box::leak(Box::new(Ports));
     let builtin = Box::leak(Box::new(CacheBuiltinWorkflow {
-        store: CacheStore::new(root),
+        store: noko_adapter::workflow_plugin::composition::OwnerCacheStore::new(
+            &noko_adapter::workflow_plugin::composition::OwnerRoot::new(root, "test-owner")
+                .unwrap(),
+        ),
         workflow_id: WorkflowId::new(workflow).unwrap(),
         allowed_scopes: grants
             .iter()
@@ -225,6 +228,7 @@ async fn run(
 async fn cache_operations_use_authorized_workflow_and_persist() {
     let root = std::env::temp_dir().join(format!("noko-cache-dispatch-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -472,12 +476,17 @@ async fn reserved_runtime_cache_maintenance_uses_stored_policy_without_row_acces
         std::process::id()
     ));
     std::fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let store = CacheStore::new(&root);
+    let store = CacheStore::new(
+        noko_adapter::workflow_plugin::composition::OwnerRoot::new(&root, "test-owner")
+            .unwrap()
+            .as_path(),
+    );
     let old = Utc::now() - chrono::Duration::seconds(10);
     store
         .configure(
@@ -502,9 +511,11 @@ async fn reserved_runtime_cache_maintenance_uses_stored_policy_without_row_acces
             old.timestamp_millis(),
         )
         .unwrap();
+    let owner_root =
+        noko_adapter::workflow_plugin::composition::OwnerRoot::new(&root, "test-owner").unwrap();
     std::fs::rename(
-        root.join("seed.cache.sqlite"),
-        root.join("x-gateway-test.cache.sqlite"),
+        owner_root.as_path().join("seed.cache.sqlite"),
+        owner_root.as_path().join("x-gateway-test.cache.sqlite"),
     )
     .unwrap();
 
@@ -564,4 +575,135 @@ async fn reserved_runtime_cache_maintenance_uses_stored_policy_without_row_acces
         .is_err()
     );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn authored_exchange_checks_revision_scope_budget_and_reopen() {
+    let root = std::env::temp_dir().join(format!("noko-exchange-dispatch-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let root = root.as_path();
+    let first = adapter(root, "flow", &["shared"]);
+    let fetched = Utc::now().to_rfc3339();
+    let request =
+        json!({"key":"item", "fetchedAt":fetched, "payload":{"n":1}, "expectedRevision":null});
+    let result = run(
+        first.clone(),
+        "flow",
+        "exchange",
+        request.clone(),
+        json!({}),
+        "1",
+    )
+    .await
+    .unwrap();
+    let revision = result["revision"].as_str().unwrap();
+    assert!(
+        run(
+            first.clone(),
+            "flow",
+            "exchange",
+            request.clone(),
+            json!({}),
+            "1"
+        )
+        .await
+        .is_err()
+    );
+    let second = adapter(root, "other", &[]);
+    assert!(
+        run(
+            second.clone(),
+            "other",
+            "exchange",
+            request.clone(),
+            json!({}),
+            "1"
+        )
+        .await
+        .is_ok()
+    );
+    let mut update = request.clone();
+    update["expectedRevision"] = json!(revision);
+    update["payload"] = json!({"n":2});
+    update["maxOutputBytes"] = json!(1);
+    assert!(
+        run(
+            first.clone(),
+            "flow",
+            "exchange",
+            update.clone(),
+            json!({}),
+            "1"
+        )
+        .await
+        .is_err()
+    );
+    update["maxOutputBytes"] = json!(1024);
+    let updated = run(
+        adapter(root, "flow", &[]),
+        "flow",
+        "exchange",
+        update.clone(),
+        json!({}),
+        "1",
+    )
+    .await
+    .unwrap();
+    assert_ne!(updated["revision"], result["revision"]);
+    assert!(
+        run(first, "flow", "exchange", update, json!({}), "1")
+            .await
+            .is_err()
+    );
+    let read = run(
+        adapter(root, "flow", &[]),
+        "flow",
+        "get",
+        json!({"key":"item"}),
+        json!({}),
+        "1",
+    )
+    .await
+    .unwrap();
+    assert_eq!(read["results"][0]["entry"]["payload"], json!({"n":2}));
+    let current_revision = updated["revision"].as_str().unwrap();
+    let left = json!({"key":"item", "fetchedAt":fetched, "payload":{"n":3}, "expectedRevision":current_revision});
+    let right = json!({"key":"item", "fetchedAt":fetched, "payload":{"n":4}, "expectedRevision":current_revision});
+    // Competing transactions must have at most one successful replacement.
+    let (left_result, right_result) = tokio::join!(
+        run(
+            adapter(root, "flow", &[]),
+            "flow",
+            "exchange",
+            left,
+            json!({}),
+            "1"
+        ),
+        run(
+            adapter(root, "flow", &[]),
+            "flow",
+            "exchange",
+            right,
+            json!({}),
+            "1"
+        )
+    );
+    assert_ne!(left_result.is_ok(), right_result.is_ok());
+    let read_other = run(
+        second,
+        "other",
+        "get",
+        json!({"key":"item"}),
+        json!({}),
+        "1",
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_other["results"][0]["entry"]["payload"], json!({"n":1}));
 }

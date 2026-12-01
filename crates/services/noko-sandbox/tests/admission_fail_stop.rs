@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use std::{path::Path, time::Duration};
+use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
 
 use noko_procrun::ShutdownProof;
 use noko_sandbox::{AdmissionError, AdmissionPool};
@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 #[tokio::test]
 async fn unverified_shutdown_fences_other_pool_after_lease_drop() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let first = AdmissionPool::new(temp.path(), 1, Duration::from_secs(2), Duration::ZERO).unwrap();
     let second =
         AdmissionPool::new(temp.path(), 1, Duration::from_secs(2), Duration::ZERO).unwrap();
@@ -35,6 +36,7 @@ async fn unverified_shutdown_fences_other_pool_after_lease_drop() {
 #[tokio::test]
 async fn confirmed_shutdown_releases_armed_slots() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let pool = AdmissionPool::new(temp.path(), 2, Duration::from_secs(2), Duration::ZERO).unwrap();
     let cancel = CancellationToken::new();
     let mut lease = pool
@@ -74,6 +76,7 @@ async fn child_arms_fail_stop_slot() {
 #[tokio::test]
 async fn fail_stop_survives_process_exit_and_pool_reopen() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let exit = std::process::Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
         .arg("child_arms_fail_stop_slot")
@@ -100,6 +103,7 @@ async fn fail_stop_survives_process_exit_and_pool_reopen() {
 #[tokio::test]
 async fn quarantined_slots_are_bounded_and_healthy_slots_reopen() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let pool = || {
         AdmissionPool::new(temp.path(), 8, Duration::from_secs(1), Duration::ZERO)
             .unwrap()

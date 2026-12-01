@@ -106,6 +106,60 @@ fn d22_default_is_resolved_exactly_and_legacy_or_missing_guards_fail_closed() {
     assert!(ContainerLimits::from_host_environment(&env("unbounded")).is_err());
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn apple_container_entry_rejects_unbound_artifacts_without_spawning() {
+    use std::{future::Future, pin::Pin};
+
+    use noko_procrun::{ProcessRunner, ProcrunError, RunResult};
+    use tokio_util::sync::CancellationToken;
+
+    struct NoSpawn;
+    impl ProcessRunner for NoSpawn {
+        fn run<'a>(
+            &'a self,
+            _: CommandSpec,
+            _: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<RunResult, ProcrunError>> + Send + 'a>> {
+            panic!("unqualified Apple runtime must not spawn")
+        }
+    }
+
+    let fixture = Fixture::new();
+    let mut inventory = ContainerInventory::default();
+    inventory
+        .register(
+            ContainerRuntime::AppleContainer,
+            PathBuf::from("/usr/bin/true"),
+            ["workflow:invented".into()],
+        )
+        .unwrap();
+    let resolved = inventory
+        .resolve(
+            ContainerRuntime::AppleContainer,
+            Some("workflow:invented"),
+            None,
+        )
+        .unwrap();
+    let error = super::run_workflow_container(
+        &WorkflowContainer::Resolved(resolved),
+        &fixture.policy,
+        &fixture.host,
+        ContainerLimits::default(),
+        CommandSpec::new("/bin/true"),
+        &NoSpawn,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.exit_code(), 125);
+    assert!(
+        error
+            .to_string()
+            .contains("artifact binding unavailable or changed")
+    );
+}
+
 #[test]
 fn mounts_and_launch_are_explicit_for_docker_and_podman() {
     let mut fixture = Fixture::new();
@@ -436,4 +490,31 @@ fn failed_oci_cleanup_retains_identity_and_source_pin() {
         }
         other => panic!("unexpected cleanup result: {other}"),
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn helper_workload_bounds_stdin_before_creation() {
+    let fixture = Fixture::new();
+    let policy = validate_sandbox_policy(&fixture.policy, &fixture.host).unwrap();
+    let mut command = CommandSpec::new("/bin/tool");
+    assert!(
+        crate::mount_broker::Workload::from_approved(&command, &policy, ContainerLimits::default())
+            .is_ok()
+    );
+    command.stdin = Some(Vec::new());
+    assert!(
+        crate::mount_broker::Workload::from_approved(&command, &policy, ContainerLimits::default())
+            .is_ok()
+    );
+    command.stdin = Some(b"payload".to_vec());
+    assert!(
+        crate::mount_broker::Workload::from_approved(&command, &policy, ContainerLimits::default())
+            .is_ok()
+    );
+    command.stdin = Some(vec![0; 1024 * 1024 + 1]);
+    assert!(
+        crate::mount_broker::Workload::from_approved(&command, &policy, ContainerLimits::default())
+            .is_err()
+    );
 }

@@ -242,7 +242,7 @@ mod tests {
                 *callback_seen.borrow_mut() = Some((metadata.ino(), metadata.mode(), bytes));
             }))
         });
-        let result = super::super::execute(&root, &path, None, false, |_| Ok(()));
+        let result = super::super::execute(&root, &path, None, false, None, |_| Ok(()));
         assert!(matches!(result, Err(CacheError::ForeignDatabase)));
         let (inode, mode, bytes) = seen.borrow_mut().take().expect("handoff callback ran");
         let metadata = std::fs::metadata(&path).unwrap();
@@ -350,13 +350,19 @@ mod tests {
                 .unwrap();
             assert_eq!(status.code(), Some(86), "crash point {point}");
             assert_eq!(root.join("crash.cache.sqlite").exists(), point == 3);
-            let result =
-                super::super::execute(&root, &root.join("crash.cache.sqlite"), None, false, |tx| {
+            let result = super::super::execute(
+                &root,
+                &root.join("crash.cache.sqlite"),
+                None,
+                false,
+                None,
+                |tx| {
                     let count: i64 =
                         tx.query_row("SELECT count(*) FROM cache_entries", [], |r| r.get(0))?;
                     assert_eq!(count, 0);
                     Ok(())
-                });
+                },
+            );
             assert!(result.is_ok(), "retry at point {point}: {result:?}");
         }
     }

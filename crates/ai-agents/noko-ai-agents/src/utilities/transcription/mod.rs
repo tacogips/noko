@@ -50,6 +50,20 @@ pub struct TranscriptionRequest {
     pub api_key_env: Option<String>,
     pub env: EnvMap,
 }
+/// A host-admitted audio snapshot and host-owned provider configuration.
+#[derive(Clone)]
+pub struct AdmittedTranscriptionRequest {
+    pub vendor: Vendor,
+    pub protocol_version: String,
+    pub timeout: Duration,
+    pub audio: Vec<u8>,
+    pub mime_type: String,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub api_key_env: Option<String>,
+    pub env: EnvMap,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transcript {
     pub text: String,
@@ -101,6 +115,38 @@ pub async fn transcribe(
     clock: &dyn Clock,
     cancel: &CancellationToken,
 ) -> Result<Transcript, TranscriptionError> {
+    transcribe_inner(req, None, transport, clock, cancel).await
+}
+
+/// Transcribe an already admitted immutable snapshot without reopening a path.
+pub async fn transcribe_admitted(
+    req: AdmittedTranscriptionRequest,
+    transport: &dyn StreamingHttpTransport,
+    clock: &dyn Clock,
+    cancel: &CancellationToken,
+) -> Result<Transcript, TranscriptionError> {
+    let audio = req.audio;
+    let request = TranscriptionRequest {
+        vendor: req.vendor,
+        protocol_version: req.protocol_version,
+        timeout: req.timeout,
+        audio_path: PathBuf::new(),
+        mime_type: req.mime_type,
+        model: req.model,
+        base_url: req.base_url,
+        api_key_env: req.api_key_env,
+        env: req.env,
+    };
+    transcribe_inner(request, Some(audio), transport, clock, cancel).await
+}
+
+async fn transcribe_inner(
+    req: TranscriptionRequest,
+    audio: Option<Vec<u8>>,
+    transport: &dyn StreamingHttpTransport,
+    clock: &dyn Clock,
+    cancel: &CancellationToken,
+) -> Result<Transcript, TranscriptionError> {
     if !req.vendor.supports_transcription() {
         return Err(fail(-32021, "vendor does not support transcription"));
     }
@@ -120,10 +166,16 @@ pub async fn transcribe(
     if cancel.is_cancelled() {
         return Err(fail(-32602, "cancelled"));
     }
-    let metadata =
-        std::fs::metadata(&req.audio_path).map_err(|_| fail(-32602, "audio file unavailable"))?;
-    if !metadata.is_file() || metadata.len() > 25_000_000 {
-        return Err(fail(-32602, "invalid audio file"));
+    if let Some(bytes) = &audio {
+        if bytes.len() > 25_000_000 {
+            return Err(fail(-32602, "invalid audio file"));
+        }
+    } else {
+        let metadata = std::fs::metadata(&req.audio_path)
+            .map_err(|_| fail(-32602, "audio file unavailable"))?;
+        if !metadata.is_file() || metadata.len() > 25_000_000 {
+            return Err(fail(-32602, "invalid audio file"));
+        }
     }
     let format = match req.mime_type.to_ascii_lowercase().as_str() {
         "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
@@ -135,8 +187,12 @@ pub async fn transcribe(
         "audio/aac" => "aac",
         _ => return Err(fail(-32602, "invalid audio MIME type")),
     };
-    let bytes =
-        std::fs::read(&req.audio_path).map_err(|_| fail(-32602, "audio file unavailable"))?;
+    let bytes = match audio {
+        Some(bytes) => bytes,
+        None => {
+            std::fs::read(&req.audio_path).map_err(|_| fail(-32602, "audio file unavailable"))?
+        }
+    };
     if bytes.len() > 25_000_000 {
         return Err(fail(-32602, "audio file too large"));
     }

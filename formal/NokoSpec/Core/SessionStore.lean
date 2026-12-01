@@ -3,8 +3,8 @@ import NokoSpec.Common.ListLemmas
 
 namespace NokoSpec.Core.SessionStore
 
-def currentGeneration : Nat := 13
-def registeredSources : List Nat := [2, 3, 9, 10, 11, 12]
+def currentGeneration : Nat := 14
+def registeredSources : List Nat := [2, 3, 9, 10, 11, 12, 13]
 def hasCompletePath (stamped target : Nat) (sources : List Nat) : Bool :=
   stamped == target || (stamped < target && (List.range (target - stamped)).all (fun n => sources.contains (stamped + n)))
 def decideDiscard (writable : Bool) (stamped : Nat) (sources : List Nat)
@@ -57,16 +57,23 @@ def reopenOrphanSidecars (exclusiveDirectoryControl holdsLock privateRoot sideca
   else (.noOp, files)
 
 theorem migratable_gens_complete :
-    hasCompletePath 9 13 registeredSources = true ∧ hasCompletePath 10 13 registeredSources = true ∧
-    hasCompletePath 11 13 registeredSources = true ∧ hasCompletePath 12 13 registeredSources = true ∧
-    hasCompletePath 13 13 registeredSources = true := by decide
+    hasCompletePath 9 currentGeneration registeredSources = true ∧
+    hasCompletePath 10 currentGeneration registeredSources = true ∧
+    hasCompletePath 11 currentGeneration registeredSources = true ∧
+    hasCompletePath 12 currentGeneration registeredSources = true ∧
+    hasCompletePath 13 currentGeneration registeredSources = true ∧
+    hasCompletePath 14 currentGeneration registeredSources = true := by decide
 
 theorem legacy_two_three_no_path :
-    hasCompletePath 2 13 registeredSources = false ∧ hasCompletePath 3 13 registeredSources = false ∧
-    hasCompletePath 0 13 registeredSources = false ∧ hasCompletePath 1 13 registeredSources = false ∧
-    hasCompletePath 4 13 registeredSources = false ∧ hasCompletePath 5 13 registeredSources = false ∧
-    hasCompletePath 6 13 registeredSources = false ∧ hasCompletePath 7 13 registeredSources = false ∧
-    hasCompletePath 8 13 registeredSources = false := by decide
+    hasCompletePath 2 currentGeneration registeredSources = false ∧
+    hasCompletePath 3 currentGeneration registeredSources = false ∧
+    hasCompletePath 0 currentGeneration registeredSources = false ∧
+    hasCompletePath 1 currentGeneration registeredSources = false ∧
+    hasCompletePath 4 currentGeneration registeredSources = false ∧
+    hasCompletePath 5 currentGeneration registeredSources = false ∧
+    hasCompletePath 6 currentGeneration registeredSources = false ∧
+    hasCompletePath 7 currentGeneration registeredSources = false ∧
+    hasCompletePath 8 currentGeneration registeredSources = false := by decide
 
 theorem discard_requires_exclusive_control (auth : DiscardAuthority) (eligible : Bool)
     (files : DiskFiles) (faults : RemovalFaults) (h : auth.exclusiveDirectoryControl = false) :
@@ -309,5 +316,115 @@ theorem sidecar_failure_is_partial (auth : DiscardAuthority) (eligible : Bool)
   · simp [executeDiscard, ha, hm, hw]
   · simp only [executeDiscard, ha, ↓reduceIte, hm, Bool.false_eq_true]
     split <;> simp_all
+
+section GitRecovery
+
+-- The store and catalog supply these identities. The workflow cannot select them.
+structure GitRecoveryBinding where
+  owner : String
+  rootRun : String
+  revision : String
+  execution : String
+  capability : String
+  deriving DecidableEq
+
+def admitsGitRecovery (rootRun : Bool) (liveClaim : Option Nat) (requestedClaim : Nat)
+    (persisted requested : GitRecoveryBinding) : Bool :=
+  rootRun && decide (liveClaim = some requestedClaim) && decide (persisted = requested)
+
+inductive GitRecoveryEvidence where
+  | checkedNoEffect | attributedCommit | uncertain
+  deriving DecidableEq
+
+inductive GitRecoverySettlement where
+  | retainAttempt | settleNoEffect | settleCommit
+  deriving DecidableEq
+
+def decideGitRecovery (admitted : Bool) (evidence : GitRecoveryEvidence) : GitRecoverySettlement :=
+  if admitted then
+    match evidence with
+    | .checkedNoEffect => .settleNoEffect
+    | .attributedCommit => .settleCommit
+    | .uncertain => .retainAttempt
+  else .retainAttempt
+
+theorem stale_git_claim_retains_attempt (rootRun : Bool) (liveClaim : Option Nat) (requestedClaim : Nat)
+    (persisted requested : GitRecoveryBinding) (evidence : GitRecoveryEvidence)
+    (stale : liveClaim ≠ some requestedClaim) :
+    decideGitRecovery (admitsGitRecovery rootRun liveClaim requestedClaim persisted requested)
+      evidence = .retainAttempt := by
+  simp [decideGitRecovery, admitsGitRecovery, stale]
+
+theorem mismatched_git_binding_retains_attempt (rootRun : Bool) (liveClaim : Option Nat) (requestedClaim : Nat)
+    (persisted requested : GitRecoveryBinding) (evidence : GitRecoveryEvidence)
+    (mismatch : persisted ≠ requested) :
+    decideGitRecovery (admitsGitRecovery rootRun liveClaim requestedClaim persisted requested)
+      evidence = .retainAttempt := by
+  simp [decideGitRecovery, admitsGitRecovery, mismatch]
+
+theorem missing_git_claim_retains_attempt (requestedClaim : Nat)
+    (persisted requested : GitRecoveryBinding) (evidence : GitRecoveryEvidence) :
+    decideGitRecovery (admitsGitRecovery true none requestedClaim persisted requested)
+      evidence = .retainAttempt := by
+  simp [decideGitRecovery, admitsGitRecovery]
+
+theorem nonroot_git_claim_retains_attempt (liveClaim : Option Nat) (requestedClaim : Nat)
+    (persisted requested : GitRecoveryBinding) (evidence : GitRecoveryEvidence) :
+    decideGitRecovery (admitsGitRecovery false liveClaim requestedClaim persisted requested)
+      evidence = .retainAttempt := by
+  simp [decideGitRecovery, admitsGitRecovery]
+
+theorem current_git_claim_settles_exact_effect (generation : Nat) (binding : GitRecoveryBinding) :
+    decideGitRecovery (admitsGitRecovery true (some generation) generation binding binding) .attributedCommit =
+      .settleCommit := by
+  simp [decideGitRecovery, admitsGitRecovery]
+
+theorem checked_git_refusal_settles_without_effect :
+    decideGitRecovery true .checkedNoEffect = .settleNoEffect := rfl
+
+theorem uncertain_git_effect_retains_attempt (admitted : Bool) :
+    decideGitRecovery admitted .uncertain = .retainAttempt := by
+  cases admitted <;> rfl
+
+end GitRecovery
+
+section DispatchClaim
+
+/-- The owner and executor identities come from the store and host registration. -/
+structure DispatchBinding where
+  session : String
+  owner : String
+  execution : String
+  generation : String
+  deriving DecidableEq
+
+/-- Models the active-attempt and ancestor checks on direct route publication. -/
+def admitsDirectRoute (active : Option DispatchBinding) (requested : DispatchBinding)
+    (snapshotMatches executionRunning ancestorsActive : Bool) (hostIdentity : String) : Bool :=
+  decide (active = some requested) && snapshotMatches && executionRunning && ancestorsActive &&
+    !requested.generation.isEmpty && !hostIdentity.isEmpty
+
+theorem stale_generation_denies_direct_route (active requested : DispatchBinding)
+    (snapshotMatches executionRunning ancestorsActive : Bool) (identity : String)
+    (stale : active.generation ≠ requested.generation) :
+    admitsDirectRoute (some active) requested snapshotMatches executionRunning ancestorsActive
+      identity = false := by
+  have mismatch : active ≠ requested := fun equal => stale (congrArg DispatchBinding.generation equal)
+  simp [admitsDirectRoute, mismatch]
+
+theorem stale_execution_denies_direct_route (active requested : DispatchBinding)
+    (snapshotMatches executionRunning ancestorsActive : Bool) (identity : String)
+    (stale : active.execution ≠ requested.execution) :
+    admitsDirectRoute (some active) requested snapshotMatches executionRunning ancestorsActive
+      identity = false := by
+  have mismatch : active ≠ requested := fun equal => stale (congrArg DispatchBinding.execution equal)
+  simp [admitsDirectRoute, mismatch]
+
+theorem inactive_ancestor_denies_direct_route (active : Option DispatchBinding)
+    (requested : DispatchBinding) (snapshotMatches executionRunning : Bool) (identity : String) :
+    admitsDirectRoute active requested snapshotMatches executionRunning false identity = false := by
+  simp [admitsDirectRoute]
+
+end DispatchClaim
 
 end NokoSpec.Core.SessionStore

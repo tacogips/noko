@@ -81,12 +81,14 @@ pub enum ContainerError {
 ///
 /// Populate this from the host's runtime discovery. Workflow input may select from
 /// this inventory, but it cannot add runner paths or images to it.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ContainerInventory {
     runtimes: BTreeMap<ContainerRuntime, RuntimeInventory>,
+    #[cfg(unix)]
+    apple_artifacts: BTreeMap<(PathBuf, String), std::sync::Arc<crate::AppleArtifactSet>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct RuntimeInventory {
     preferred: Option<PathBuf>,
     runners: BTreeMap<PathBuf, BTreeSet<String>>,
@@ -113,11 +115,43 @@ impl ContainerInventory {
                 }
             })
             .collect::<Result<_, _>>()?;
+        #[cfg(unix)]
+        if runtime == ContainerRuntime::AppleContainer {
+            self.apple_artifacts
+                .retain(|(runner, _), _| runner != &runner_path);
+        }
         self.runtimes
             .entry(runtime)
             .or_default()
             .runners
             .insert(runner_path, images);
+        Ok(())
+    }
+
+    /// Bind an owner-provisioned artifact set to an already inventoried, pinned Apple image.
+    #[cfg(unix)]
+    pub fn bind_apple_artifacts(
+        &mut self,
+        runner: &Path,
+        image: &str,
+        artifacts: std::sync::Arc<crate::AppleArtifactSet>,
+    ) -> Result<(), ContainerError> {
+        let digest = image
+            .strip_prefix("sha256:")
+            .ok_or(ContainerError::InvalidTarget("image must be pinned"))?;
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(ContainerError::InvalidTarget("image must be pinned"));
+        }
+        self.resolve(ContainerRuntime::AppleContainer, Some(image), Some(runner))?;
+        artifacts
+            .verify()
+            .map_err(|_| ContainerError::ImageUnavailable)?;
+        self.apple_artifacts
+            .insert((runner.to_owned(), image.to_owned()), artifacts);
         Ok(())
     }
 
@@ -172,19 +206,59 @@ impl ContainerInventory {
             runtime,
             runner_path: runner.clone(),
             image: image.clone(),
+            #[cfg(unix)]
+            apple_artifacts: self
+                .apple_artifacts
+                .get(&(runner.clone(), image.clone()))
+                .cloned(),
         })
     }
 }
 
 /// A concrete runtime, trusted runner path, and required image admitted on the host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ResolvedContainer {
     runtime: ContainerRuntime,
     runner_path: PathBuf,
     image: String,
+    #[cfg(unix)]
+    apple_artifacts: Option<std::sync::Arc<crate::AppleArtifactSet>>,
 }
 
+impl PartialEq for ResolvedContainer {
+    fn eq(&self, other: &Self) -> bool {
+        let same = self.runtime == other.runtime
+            && self.runner_path == other.runner_path
+            && self.image == other.image;
+        #[cfg(unix)]
+        {
+            same && match (&self.apple_artifacts, &other.apple_artifacts) {
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            same
+        }
+    }
+}
+impl Eq for ResolvedContainer {}
+
 impl ResolvedContainer {
+    #[cfg(unix)]
+    pub(crate) fn apple_artifacts(&self) -> std::io::Result<&crate::AppleArtifactSet> {
+        let artifacts = self.apple_artifacts.as_ref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Apple artifact binding unavailable",
+            )
+        })?;
+        artifacts.verify()?;
+        Ok(artifacts)
+    }
+
     /// The concrete runtime to launch.
     #[must_use]
     pub fn runtime(&self) -> ContainerRuntime {

@@ -171,7 +171,7 @@ fn descriptor_collision_fixture() {
 
 #[test]
 fn multiple_descriptors_keep_their_order() {
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--ignored",
             "--exact",
@@ -179,9 +179,10 @@ fn multiple_descriptors_keep_their_order() {
             "--nocapture",
         ])
         .stdin(std::process::Stdio::null())
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success());
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
 }
 
 #[tokio::test]
@@ -224,7 +225,8 @@ async fn escaped_pipe_holder_has_bounded_drain() {
         .await
         .expect("drain exceeded deadline")
         .unwrap();
-    assert!(result.is_ok(), "{result:?}");
+    let result = result.expect("fixture failed");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
 }
 
 #[tokio::test]

@@ -5,7 +5,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -14,14 +14,15 @@ use noko_clock::{Clock, FakeClock, SystemClock};
 use noko_graphql::{
     Scope,
     execution::{
-        ExecuteWorkflowInput, ExecutionFactory, ExecutionPrincipal, ExecutionProvider,
-        ExecutionRejection, ResumeSessionInput, SqliteExecutionProvider, StallRecoveryInput,
-        StallStrategyInput, TrustedWorkflow,
+        DirectDriverRegistration, ExecuteWorkflowInput, ExecutionFactory, ExecutionPrincipal,
+        ExecutionProvider, ExecutionRejection, ResumeSessionInput, SqliteExecutionProvider,
+        StallRecoveryInput, StallStrategyInput, TrustedWorkflow,
     },
 };
 use noko_runner::{
     dispatch::{
-        AttemptExecutionContext, BackendEventReceipt, MonitoredNodeAdapter, ObservedBackendEvent,
+        AttemptExecutionContext, BackendEventReceipt, LegacyTeardownHook, LegacyTeardownPolicy,
+        MonitoredNodeAdapter, ObservedBackendEvent,
         driver::{DispatchDriver, DispatchNode},
     },
     runner::{
@@ -30,9 +31,9 @@ use noko_runner::{
     },
 };
 use noko_session::{
-    AdapterError, AdapterFuture, Attachment, AttachmentProjector, FailureKind, NodeOutcome,
-    NodePayload, ProjectedAttachment, ProjectionError, SessionId, SessionSnapshot, SessionStatus,
-    StepExecution, ToolPolicy, ToolPolicyPreset,
+    AdapterError, AdapterFuture, Attachment, AttachmentProjector, ExecutionStatus, FailureKind,
+    NodeOutcome, NodePayload, ProjectedAttachment, ProjectionError, SessionId, SessionSnapshot,
+    SessionStatus, SessionStore, StepExecution, ToolPolicy, ToolPolicyPreset,
 };
 use noko_store_sqlite::{SqliteStore, schema};
 use noko_workflow::{
@@ -47,6 +48,20 @@ struct Agent {
     started: Arc<Notify>,
     session: Arc<Mutex<Option<String>>>,
     block_first: bool,
+    verified: bool,
+    stopped: Arc<AtomicBool>,
+}
+struct StopProof(Arc<AtomicBool>);
+impl LegacyTeardownHook for StopProof {
+    fn stop_and_wait<'a>(&'a self, _: &'a AttemptExecutionContext) -> AdapterFuture<'a, ()> {
+        Box::pin(async move {
+            if self.0.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(AdapterError("work still running".into()))
+            }
+        })
+    }
 }
 impl MonitoredNodeAdapter for Agent {
     fn execute_monitored<'a>(
@@ -54,6 +69,7 @@ impl MonitoredNodeAdapter for Agent {
         _: &'a NodePayload,
         context: &'a AttemptExecutionContext,
     ) -> AdapterFuture<'a, NodeOutcome> {
+        self.stopped.store(false, Ordering::SeqCst);
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self.session.lock().unwrap() =
             Some(context.session_envelope.session_id.as_str().to_owned());
@@ -63,8 +79,18 @@ impl MonitoredNodeAdapter for Agent {
         }
         Box::pin(async move {
             context.cancel.cancelled().await;
+            self.stopped.store(true, Ordering::SeqCst);
             Err(AdapterError("cancelled".into()))
         })
+    }
+    fn teardown_policy(&self) -> LegacyTeardownPolicy {
+        if self.verified {
+            LegacyTeardownPolicy::MonitoredVerifiedBy(Arc::new(StopProof(self.stopped.clone())))
+        } else {
+            LegacyTeardownPolicy::MonitoredVerifiedBy(Arc::new(StopProof(Arc::new(
+                AtomicBool::new(false),
+            ))))
+        }
     }
 }
 struct Host;
@@ -105,6 +131,8 @@ struct Factory {
     session: Arc<Mutex<Option<String>>>,
     repeated: bool,
     block_first: bool,
+    verified: bool,
+    registered: Option<Arc<dyn noko_runner::runner::execution::StepExecutionDriver>>,
 }
 impl Factory {
     fn monitored(&self) -> MonitoredDriver {
@@ -118,6 +146,8 @@ impl Factory {
                             started: self.started.clone(),
                             session: self.session.clone(),
                             block_first: self.block_first,
+                            verified: self.verified,
+                            stopped: Arc::new(AtomicBool::new(false)),
                         }),
                         force_read_only: true,
                     },
@@ -179,6 +209,18 @@ impl ExecutionFactory for Factory {
             distributed: None,
         })
     }
+    fn selects_registered_driver(
+        &self,
+        dispatch: &DispatchDriver,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        driver: &Arc<dyn noko_runner::runner::execution::StepExecutionDriver>,
+    ) -> bool {
+        self.registered
+            .as_ref()
+            .is_some_and(|registered| Arc::ptr_eq(registered, driver))
+            && dispatch.selects_monitored_driver(step, snapshot, &dispatch.monitored)
+    }
     fn monitored_driver(
         &self,
         _: &ValidatedWorkflow,
@@ -220,6 +262,93 @@ fn input() -> ExecuteWorkflowInput {
     }
 }
 #[tokio::test]
+async fn unverified_watchdog_retains_durable_attempt_ownership() {
+    let root = std::env::temp_dir().join(format!("noko-unverified-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = root.canonicalize().unwrap();
+    let store = Arc::new(SqliteStore::from_database(schema::open(&root).unwrap()));
+    let clock = Arc::new(FakeClock::new(SystemClock.now()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(Notify::new());
+    let session = Arc::new(Mutex::new(None));
+    let provider = Arc::new(SqliteExecutionProvider::new(
+        store.clone(),
+        Arc::new(Factory {
+            clock: clock.clone(),
+            calls: calls.clone(),
+            started: started.clone(),
+            session: session.clone(),
+            repeated: false,
+            block_first: false,
+            verified: false,
+            registered: None,
+        }),
+        clock.clone(),
+    ));
+    let task = {
+        let provider = provider.clone();
+        tokio::spawn(async move {
+            provider
+                .execute_workflow(&principal("owner"), input())
+                .await
+        })
+    };
+    started.notified().await;
+    for _ in 0..10000 {
+        if clock.pending_waiters() > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(clock.pending_waiters() > 0);
+    clock.advance(Duration::from_secs(5));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .err()
+            .unwrap()
+            .code,
+        "EXECUTION_FAILED"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let id = SessionId::new(session.lock().unwrap().clone().unwrap()).unwrap();
+    let reopened = SqliteStore::from_database(schema::open(&root).unwrap());
+    let loaded = reopened
+        .load_owned_snapshot_with_admission(&id, "owner")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        loaded.snapshot.executions.last().unwrap().failure_kind,
+        None
+    );
+    assert!(
+        reopened
+            .immediate_transaction(|tx| noko_store_sqlite::attempt_proof::require_settled(
+                tx, &id, "owner"
+            ))
+            .is_err()
+    );
+    assert!(
+        noko_store_sqlite::attempt_proof::claim(
+            &reopened,
+            &loaded.snapshot,
+            "owner",
+            "trusted",
+            loaded.admission.as_ref(),
+            "replacement"
+        )
+        .is_err()
+    );
+    drop(reopened);
+    drop(provider);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn override_drives_real_watchdog_and_persists_owner_bound_evidence() {
     let root = std::env::temp_dir().join(format!("noko-overrides-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
@@ -239,6 +368,8 @@ async fn override_drives_real_watchdog_and_persists_owner_bound_evidence() {
             session: session.clone(),
             repeated: false,
             block_first: false,
+            verified: true,
+            registered: None,
         }),
         clock.clone(),
     ));
@@ -331,20 +462,26 @@ async fn repeated_node_step_policies_are_restored_on_owner_resume() {
     let calls = Arc::new(AtomicUsize::new(0));
     let started = Arc::new(Notify::new());
     let session = Arc::new(Mutex::new(None));
+    let mut factory = Factory {
+        clock: clock.clone(),
+        calls: calls.clone(),
+        started: started.clone(),
+        session: session.clone(),
+        repeated: true,
+        block_first: false,
+        verified: true,
+        registered: None,
+    };
+    let registered: Arc<dyn noko_runner::runner::execution::StepExecutionDriver> =
+        Arc::new(factory.monitored());
+    factory.registered = Some(registered.clone());
+    let factory = Arc::new(factory);
+    let registration =
+        DirectDriverRegistration::new("fixture-direct-v1".into(), registered).unwrap();
     let provider = Arc::new(
-        SqliteExecutionProvider::new(
-            store.clone(),
-            Arc::new(Factory {
-                clock: clock.clone(),
-                calls: calls.clone(),
-                started: started.clone(),
-                session: session.clone(),
-                repeated: true,
-                block_first: false,
-            }),
-            clock.clone(),
-        )
-        .with_execution_locks(registry.clone()),
+        SqliteExecutionProvider::new(store.clone(), factory, clock.clone())
+            .with_direct_driver(registration)
+            .with_execution_locks(registry.clone()),
     );
     let mut request = input();
     request.max_steps = Some(2);
@@ -412,10 +549,40 @@ async fn repeated_node_step_policies_are_restored_on_owner_resume() {
     suspended.status = SessionStatus::Suspended;
     suspended.failure_kind = None;
     suspended.current_step_id = Some(StepId::new("second").unwrap());
-    suspended.executions.clear();
+    // Seed one settled historical route as required by durable recovery.
+    suspended.executions.truncate(1);
+    let mut running = suspended.clone();
+    running.executions[0].status = ExecutionStatus::Running;
+    let mut created = running.clone();
+    created.status = SessionStatus::Created;
+    created.executions.clear();
+    created.messages.clear();
+    noko_store_sqlite::attempt_proof::create_claimed(
+        &store,
+        &created,
+        "owner",
+        "trusted",
+        &admission,
+        "fixture-initial",
+    )
+    .unwrap();
+    noko_store_sqlite::attempt_proof::release_reserved(
+        &store,
+        &resumed_id,
+        "owner",
+        "fixture-initial",
+    )
+    .unwrap();
+    store.save(&running).unwrap();
     store
-        .create_owned_snapshot_with_admission(&suspended, "owner", "trusted", &admission)
+        .record_execution_route(
+            &resumed_id,
+            "owner",
+            &running.executions[0].execution_id,
+            Some("fixture-direct-v1"),
+        )
         .unwrap();
+    store.save(&suspended).unwrap();
     let mut tampered = suspended.clone();
     let tampered_id = SessionId::new(uuid::Uuid::new_v4().to_string()).unwrap();
     tampered.session_id = tampered_id.clone();
@@ -468,7 +635,38 @@ async fn repeated_node_step_policies_are_restored_on_owner_resume() {
         deleted
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    let task = {
+    assert!(
+        store
+            .direct_route_history_matches(
+                &resumed_id,
+                "owner",
+                &[suspended.executions[0].execution_id.clone()],
+                "fixture-direct-v1"
+            )
+            .unwrap(),
+        "fixture must retain direct route evidence"
+    );
+    let durable = store
+        .load_owned_snapshot_with_admission(&resumed_id, "owner")
+        .unwrap()
+        .unwrap();
+    noko_store_sqlite::attempt_proof::claim(
+        &store,
+        &durable.snapshot,
+        "owner",
+        "trusted",
+        durable.admission.as_ref(),
+        "fixture-check",
+    )
+    .expect("fixture claim");
+    noko_store_sqlite::attempt_proof::release_reserved(
+        &store,
+        &resumed_id,
+        "owner",
+        "fixture-check",
+    )
+    .expect("fixture release");
+    let mut task = {
         let provider = provider.clone();
         let request = resume(&resumed_id);
         tokio::spawn(async move { provider.resume_session(&principal("owner"), request).await })
@@ -478,6 +676,16 @@ async fn repeated_node_step_policies_are_restored_on_owner_resume() {
             break;
         }
         tokio::task::yield_now().await;
+    }
+    if task.is_finished() {
+        let result = (&mut task).await.unwrap();
+        panic!(
+            "resume ended before dispatch: {}",
+            result.err().map_or_else(
+                || "unexpected success".into(),
+                |error| format!("{}: {}", error.code, error.message)
+            )
+        );
     }
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert!(clock.pending_waiters() > 0);
@@ -535,6 +743,8 @@ async fn repeated_node_first_step_uses_its_own_watchdog_threshold() {
             session: session.clone(),
             repeated: true,
             block_first: true,
+            verified: true,
+            registered: None,
         }),
         clock.clone(),
     ));
@@ -673,6 +883,8 @@ async fn authenticated_admission_binds_validated_payloads_to_both_factories() {
             session: Arc::new(Mutex::new(None)),
             repeated: false,
             block_first: false,
+            verified: true,
+            registered: None,
         },
         seen: seen.clone(),
     };

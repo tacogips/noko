@@ -2,6 +2,8 @@
 
 pub mod dispatch;
 pub mod execution;
+pub mod fanout;
+mod fanout_support;
 pub mod local_routes;
 pub mod rerun;
 

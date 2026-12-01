@@ -61,6 +61,23 @@ pub trait WorkflowCommand: Send + Sync {
 
 /// Host-specific implementation of canonical built-ins.
 pub trait BuiltinWorkflow: Send + Sync {
+    /// Whether this trusted host can enforce a runner deadline for this route.
+    fn supports_step_timeout(
+        &self,
+        _workflow_id: &noko_workflow::model::WorkflowId,
+        _target: &AuthorizedPluginTarget,
+    ) -> bool {
+        false
+    }
+    /// Whether command teardown has been proven after invocation.
+    fn step_teardown_verified(
+        &self,
+        _workflow_id: &noko_workflow::model::WorkflowId,
+        _target: &AuthorizedPluginTarget,
+    ) -> bool {
+        false
+    }
+
     fn execute<'a>(
         &'a self,
         id: &'a str,
@@ -96,6 +113,16 @@ pub trait BuiltinWorkflow: Send + Sync {
         _workflow_id: &'a noko_workflow::model::WorkflowId,
     ) -> AdapterFuture<'a, NodeOutcome> {
         self.execute_authored(id, request, authored)
+    }
+    /// Execute with runner-selected invocation provenance.
+    fn execute_for_step<'a>(
+        &'a self,
+        id: &'a str,
+        request: &'a PluginExecutionRequest,
+        authored: PluginAuthoredContext<'a>,
+        context: noko_session::PluginDispatchContext<'a>,
+    ) -> AdapterFuture<'a, NodeOutcome> {
+        self.execute_for_workflow(id, request, authored, context.workflow_id)
     }
 }
 
@@ -169,7 +196,7 @@ impl<'host> WorkflowPluginAdapter<'host> {
                 let digest = ManifestDigest::try_from(integrity_digest.clone())
                     .map_err(|_| PluginError("action unavailable".into()))?;
                 let Ok(ResolvedWorkflowAction::External(action)) =
-                    resolver.resolve(&binding.workflow)
+                    resolver.resolve_manifest_action(&binding.workflow)
                 else {
                     return Err(PluginError("action unavailable".into()));
                 };
@@ -232,6 +259,37 @@ impl noko_session::PluginResolver for WorkflowPluginAdapter<'_> {
 }
 
 impl noko_session::PluginExecutor for WorkflowPluginAdapter<'_> {
+    fn execute_for_step<'a>(
+        &'a self,
+        target: &'a AuthorizedPluginTarget,
+        request: &'a PluginExecutionRequest,
+        authored: PluginAuthoredContext<'a>,
+        context: noko_session::PluginDispatchContext<'a>,
+    ) -> AdapterFuture<'a, NodeOutcome> {
+        if let AuthorizedPluginTarget::BuiltIn { canonical_id } = target
+            && matches!(
+                canonical_id.as_str(),
+                "noko/array-gather"
+                    | "noko/workflow-create-register-run"
+                    | "noko/improve-workflow-apply"
+                    | "noko/git-commit"
+                    | "noko/git-push"
+                    | "noko/git-publish-branch"
+            )
+        {
+            return Box::pin(async move {
+                if request.cancel.is_cancelled() {
+                    return Err(AdapterError("plugin invocation cancelled".into()));
+                }
+                self.bind(target)
+                    .map_err(|_| AdapterError("plugin unavailable".into()))?;
+                self.builtins
+                    .execute_for_step(canonical_id.as_str(), request, authored, context)
+                    .await
+            });
+        }
+        self.execute_for_workflow(target, request, authored, context.workflow_id)
+    }
     fn execute_for_workflow<'a>(
         &'a self,
         target: &'a AuthorizedPluginTarget,
@@ -246,6 +304,19 @@ impl noko_session::PluginExecutor for WorkflowPluginAdapter<'_> {
             if let AuthorizedPluginTarget::BuiltIn { canonical_id } = target {
                 self.bind(target)
                     .map_err(|_| AdapterError("plugin unavailable".into()))?;
+                if matches!(
+                    canonical_id.as_str(),
+                    "noko/chat-persona-memory-read"
+                        | "noko/chat-persona-memory-write"
+                        | "noko/chat-persona-router"
+                        | "noko/chat-reply-worker"
+                ) && !self.caller_ceiling.contains(canonical_id.as_str())
+                {
+                    return Err(AdapterError("persona caller grant required".into()));
+                }
+                if canonical_id.as_str() == "noko/record-manifest" {
+                    return record_manifest::execute(request, authored);
+                }
                 if canonical_id.as_str() == "noko/utterance-match" {
                     return utterance_match::execute(request, authored);
                 }
@@ -319,6 +390,19 @@ impl WorkflowPluginAdapter<'_> {
                 let AuthorizedPluginTarget::BuiltIn { canonical_id } = target else {
                     return Err(AdapterError("plugin unavailable".into()));
                 };
+                if matches!(
+                    canonical_id.as_str(),
+                    "noko/chat-persona-memory-read"
+                        | "noko/chat-persona-memory-write"
+                        | "noko/chat-persona-router"
+                        | "noko/chat-reply-worker"
+                ) && !self.caller_ceiling.contains(canonical_id.as_str())
+                {
+                    return Err(AdapterError("persona caller grant required".into()));
+                }
+                if canonical_id.as_str() == "noko/record-manifest" {
+                    return record_manifest::execute(request, authored);
+                }
                 if canonical_id.as_str() == "noko/utterance-match" {
                     return utterance_match::execute(request, authored);
                 }
@@ -461,10 +545,12 @@ impl noko_session::PluginExecutor for TrustedWorkflowPluginAdapter<'_, '_> {
 /// Host-approved workflow launch configuration.
 pub mod launch_options;
 
+mod collection_checkpoint;
 /// Deterministic data operations with host-supplied rendered configuration.
 pub mod data;
 /// Bound SQLite-backed workflow key-value operations.
 pub mod kv;
+mod page_state;
 
 /// Host-bound durable routine workflow operations.
 pub mod routine;
@@ -473,8 +559,14 @@ pub mod routine;
 pub mod cache;
 /// Owner-bound workflow memory operations.
 pub mod memory;
+/// Trusted inbound chat persona routing capability.
+pub mod persona_router;
+
+/// Trusted persona memory capability.
+pub mod persona_memory;
 
 mod progress_tracker;
+mod record_manifest;
 mod time_signal;
 mod utterance_match;
 
@@ -486,3 +578,9 @@ pub mod discovery;
 
 /// Trusted per-workflow built-in composition.
 pub mod composition;
+
+/// Owned workflow plugin dispatch ports.
+pub mod owned;
+
+mod queue;
+mod snapshot;

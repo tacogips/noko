@@ -25,6 +25,11 @@ use rustix::{
     rand::{GetRandomFlags, getrandom},
 };
 
+mod evidence;
+mod orphan;
+
+pub(crate) use evidence::{StageEvidence, StageObjectEvidence};
+
 const MAX_MOUNTINFO_BYTES: u64 = 4 * 1024 * 1024;
 const PROTECTED: MountFlags = MountFlags::NOSUID
     .union(MountFlags::NODEV)
@@ -114,6 +119,8 @@ struct Root {
     path: PathBuf,
     fd: OwnedFd,
     stamp: Stamp,
+    #[cfg(test)]
+    synthetic: bool,
 }
 
 impl MountStageRoot {
@@ -149,6 +156,8 @@ impl MountStageRoot {
             path: path.to_owned(),
             fd,
             stamp,
+            #[cfg(test)]
+            synthetic: false,
         })))
     }
 
@@ -156,6 +165,30 @@ impl MountStageRoot {
         self.0.verify()?;
         let stamp = self.0.stamp;
         Ok((stamp.identity.dev, stamp.identity.ino, stamp.mount_id))
+    }
+
+    /// Verify each reserved name is absent and persist directory changes.
+    pub(crate) fn verify_retired(&self, names: &[String]) -> io::Result<()> {
+        self.0.verify()?;
+        for name in names {
+            verify_absent(&self.0, name)?;
+        }
+        let directory = openat2(
+            &self.0.fd,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )?;
+        if Stamp::read(&directory)? != self.0.stamp {
+            return Err(invalid());
+        }
+        rustix::fs::fsync(&directory)?;
+        self.0.verify()?;
+        for name in names {
+            verify_absent(&self.0, name)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn root_path(&self) -> &Path {
@@ -170,7 +203,15 @@ impl MountStageRoot {
             path: path.to_owned(),
             fd,
             stamp,
+            synthetic: false,
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pin_synthetic(path: &Path) -> Self {
+        let mut root = Self::test_pin(path);
+        Arc::get_mut(&mut root.0).unwrap().synthetic = true;
+        root
     }
 
     #[cfg(test)]
@@ -225,6 +266,19 @@ impl MountStageRoot {
         id: MountStageId,
         check: &impl Fn() -> io::Result<()>,
     ) -> Result<MountStage, MountStageError> {
+        self.stage_with_evidence(source, expected, read_only, id, check, &|_| Ok(()))
+    }
+
+    /// Stage with a persistence hook called just before the mount is attached.
+    pub(crate) fn stage_with_evidence(
+        &self,
+        source: impl AsFd,
+        expected: Identity,
+        read_only: bool,
+        id: MountStageId,
+        check: &impl Fn() -> io::Result<()>,
+        persist: &impl Fn(Option<&StageEvidence>) -> io::Result<()>,
+    ) -> Result<MountStage, MountStageError> {
         self.0.verify()?;
         let source = source.as_fd();
         if !fcntl_getfl(source)
@@ -263,7 +317,7 @@ impl MountStageRoot {
         }
 
         let mut slot = Slot::create(self.0.clone(), id.0, check)?;
-        match slot.attach(&tree, attached, required_options, check) {
+        match slot.attach(&tree, attached, required_options, check, persist) {
             Ok(options) => Ok(MountStage {
                 slot,
                 exposed: true,
@@ -321,6 +375,14 @@ impl MountStage {
 impl Root {
     fn verify(&self) -> io::Result<()> {
         let entry = open_directory(CWD, &self.path)?;
+        #[cfg(test)]
+        if self.synthetic {
+            return if Stamp::read(entry)? == self.stamp {
+                Ok(())
+            } else {
+                Err(invalid())
+            };
+        }
         check_owner(&entry, true)?;
         if Stamp::read(entry)? != self.stamp
             || !MountTable::read()?.entry(self.stamp.mount_id)?.private
@@ -389,12 +451,25 @@ impl Slot {
         expected: Stamp,
         options: MountFlags,
         check: &impl Fn() -> io::Result<()>,
+        persist: &impl Fn(Option<&StageEvidence>) -> io::Result<()>,
     ) -> io::Result<MountFlags> {
         self.root.verify()?;
         if self.visible_stamp()? != self.placeholder {
             return Err(invalid());
         }
-        check()?;
+        evidence::before_attach(
+            || {
+                evidence::capture(
+                    &self.root.fd,
+                    &self._placeholder_fd,
+                    self.placeholder.identity,
+                    tree,
+                    expected.identity,
+                )
+            },
+            check,
+            persist,
+        )?;
         move_mount(
             tree,
             "",

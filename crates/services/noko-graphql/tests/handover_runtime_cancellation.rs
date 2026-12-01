@@ -1,12 +1,19 @@
 #![cfg(unix)]
 
+#[cfg(feature = "test-hooks")]
+#[path = "handover_runtime_cancellation/contested_settlement.rs"]
+mod contested_settlement;
+
+#[path = "handover_runtime_cancellation/retired_recovery.rs"]
+mod retired_recovery;
+
 #[path = "handover_disk.rs"]
 mod fixture;
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use async_graphql::Request;
-use noko_clock::SystemClock;
+use noko_clock::FakeClock;
 use noko_graphql::handover::{HandoverHost, HandoverRuntimeBinding, RuntimeEvidencePublisher};
 use noko_runner::{
     preflight::PreflightRequest,
@@ -49,14 +56,31 @@ impl StepExecutionDriver for WaitingDriver {
     }
 }
 
+async fn wait_for_driver<T: std::fmt::Debug>(
+    ready: &Notify,
+    running: &mut tokio::task::JoinHandle<T>,
+) {
+    tokio::select! {
+        result = running => panic!("runner exited before driver dispatch: {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(5), ready.notified()) => {
+            result.expect("runner did not dispatch the waiting driver");
+        }
+    }
+}
+
 #[tokio::test]
 async fn committed_request_replay_signals_real_runner() {
     let root = fixture::test_root();
     let store = Arc::new(fixture::fixture(&root));
     let (schema, host) = fixture::mount_runtime_authority(&root, store.clone());
-    let takeover = schema.execute(Request::new("mutation { takeoverTask(input: {taskId: \"task\", handoverId: \"handover\", hostId: \"host\", traits: [\"screen\"]}) { attemptId sessionId fence errors { code } } }").data(fixture::actor())).await.data.into_json().unwrap();
+    let takeover = schema.execute(Request::new("mutation { takeoverTask(input: {taskId: \"task\", handoverId: \"handover\", hostId: \"host\", traits: [\"screen\"]}) { attemptId sessionId fence heartbeatToken errors { code } } }").data(fixture::actor())).await.data.into_json().unwrap();
     let take = &takeover["takeoverTask"];
     assert_eq!(take["errors"], json!([]));
+    let token = base64::Engine::decode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        take["heartbeatToken"].as_str().unwrap(),
+    )
+    .unwrap();
     let binding = HandoverRuntimeBinding {
         task_id: "task".into(),
         attempt_id: take["attemptId"].as_str().unwrap().into(),
@@ -88,7 +112,7 @@ async fn committed_request_replay_signals_real_runner() {
     let task_ready = ready.clone();
     let task_store = store.clone();
     let task_binding = binding.clone();
-    let running = tokio::spawn(async move {
+    let mut running = tokio::spawn(async move {
         let payloads = NodePayloads::new();
         let catalog = PluginCatalog::default();
         let context = ValidationContext {
@@ -113,19 +137,18 @@ async fn committed_request_replay_signals_real_runner() {
             supports_live_cross_workflow: false,
         };
         RuntimeEvidencePublisher::new(capability, task_binding, task_store)
-            .run(
+            .run_suspendable(
                 &WorkflowRunner::default(),
                 request,
                 &context,
-                Arc::new(SystemClock),
+                Arc::new(FakeClock::new(fixture::now())),
                 &WaitingDriver(task_ready),
                 CancellationToken::new(),
+                zeroize::Zeroizing::new(token),
             )
             .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(5), ready.notified())
-        .await
-        .unwrap();
+    wait_for_driver(&ready, &mut running).await;
     let request_id: String = store
         .transaction(|tx| {
             Ok(tx
@@ -207,9 +230,14 @@ async fn run_controlled_case(case: &str) {
     let root = fixture::test_root();
     let store = Arc::new(fixture::fixture(&root));
     let (schema, host) = fixture::mount_runtime_authority(&root, store.clone());
-    let takeover = schema.execute(Request::new("mutation { takeoverTask(input: {taskId: \"task\", handoverId: \"handover\", hostId: \"host\", traits: [\"screen\"]}) { attemptId sessionId fence errors { code } } }").data(fixture::actor())).await.data.into_json().unwrap();
+    let takeover = schema.execute(Request::new("mutation { takeoverTask(input: {taskId: \"task\", handoverId: \"handover\", hostId: \"host\", traits: [\"screen\"]}) { attemptId sessionId fence heartbeatToken errors { code } } }").data(fixture::actor())).await.data.into_json().unwrap();
     let take = &takeover["takeoverTask"];
     assert_eq!(take["errors"], json!([]));
+    let token = base64::Engine::decode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        take["heartbeatToken"].as_str().unwrap(),
+    )
+    .unwrap();
     let binding = HandoverRuntimeBinding {
         task_id: "task".into(),
         attempt_id: take["attemptId"].as_str().unwrap().into(),
@@ -244,7 +272,7 @@ async fn run_controlled_case(case: &str) {
     let run_cancel = cleanup.clone();
     let task_store = store.clone();
     let task_binding = binding.clone();
-    let running = tokio::spawn(async move {
+    let mut running = tokio::spawn(async move {
         let payloads = NodePayloads::new();
         let catalog = PluginCatalog::default();
         let context = ValidationContext {
@@ -269,19 +297,18 @@ async fn run_controlled_case(case: &str) {
             supports_live_cross_workflow: false,
         };
         RuntimeEvidencePublisher::new(capability, task_binding, task_store)
-            .run(
+            .run_suspendable(
                 &WorkflowRunner::default(),
                 request,
                 &context,
-                Arc::new(SystemClock),
+                Arc::new(FakeClock::new(fixture::now())),
                 &driver,
                 run_cancel,
+                zeroize::Zeroizing::new(token),
             )
             .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(5), ready.notified())
-        .await
-        .unwrap();
+    wait_for_driver(&ready, &mut running).await;
     match case {
         "rollback" => {
             store.immediate_transaction(|tx| { tx.connection().execute_batch("CREATE TRIGGER fail_handover BEFORE INSERT ON work_handover_requests BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END;").unwrap(); Ok(()) }).unwrap();

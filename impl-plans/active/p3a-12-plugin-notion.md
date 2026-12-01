@@ -104,3 +104,8 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (Step 6 continuation 2, partial)
 - Connected legacy workflow dispatch, confined uploads, publish paths and deferred children, attachment processing, rich-text splitting, composite reads, and standalone root flags.
 - Remaining: complete GraphQL projection, multiple root fields, complex literals, template rendering and workflow response envelope; verify complete upload and publish behavior end to end offline.
+
+### Session: 2026-12-01 (Notion external API wire coverage)
+- Added confined synthetic loopback coverage for real mutation construction and host-authorized asynchronous multipart upload, including request headers and bytes, provider status, response limits, redaction, redirects, and dispatch counts. Test-only routing retains the production origin checks.
+- Added native download resolver wire coverage for credential-free bytes, metadata, query preservation, redirects, and transfer limits. Full read resolver orchestration and separate binary process coverage remain open; live read smoke remains opt-in and was not run.
+- Locked offline loopback tests passed 36 tests with one live smoke skipped; strict read/write all-target Clippy and scoped formatting checks passed. Complete exit-0 logs: `target/notion-wire-verification/final-tests.log`, `target/notion-wire-verification/final-clippy.log`, and `target/notion-wire-verification/final-fmt.log`.

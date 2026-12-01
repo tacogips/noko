@@ -1,9 +1,17 @@
 //! Composable provider, pairing and remote GraphQL roots backed by a host adapter.
 mod types;
-use crate::{RootKind, bots::BotPrincipal, required_scope};
+use crate::{RootKind, Scope, required_scope};
 use async_graphql::{Context, ErrorExtensions, Object, async_trait::async_trait};
 use std::sync::Arc;
 pub use types::*;
+
+/// Immutable identity supplied by the authenticated host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotPrincipal {
+    pub id: String,
+    pub locally_trusted: bool,
+    pub scope: Scope,
+}
 
 /// A deliberately opaque failure: backend diagnostics must never enter a response.
 #[derive(Debug, Clone, Copy)]
@@ -34,11 +42,6 @@ pub trait ProvidersProvider: Send + Sync + 'static {
         instance_id: String,
         remote: Option<String>,
     ) -> Result<ProviderPayload, ProviderError>;
-    async fn pairing_grants(
-        &self,
-        principal: &BotPrincipal,
-    ) -> Result<PairingGrantListPayload, ProviderError>;
-    async fn remotes(&self, principal: &BotPrincipal) -> Result<RemoteListPayload, ProviderError>;
     async fn refresh_providers(
         &self,
         principal: &BotPrincipal,
@@ -54,31 +57,6 @@ pub trait ProvidersProvider: Send + Sync + 'static {
         principal: &BotPrincipal,
         input: RemoveProviderInstanceInput,
     ) -> Result<ProviderListPayload, ProviderError>;
-    async fn mint_pairing_code(
-        &self,
-        principal: &BotPrincipal,
-        input: MintPairingCodeInput,
-    ) -> Result<PairingCodePayload, ProviderError>;
-    async fn revoke_pairing_grant(
-        &self,
-        principal: &BotPrincipal,
-        input: RevokePairingGrantInput,
-    ) -> Result<PairingGrantListPayload, ProviderError>;
-    async fn add_remote(
-        &self,
-        principal: &BotPrincipal,
-        input: AddRemoteInput,
-    ) -> Result<RemoteListPayload, ProviderError>;
-    async fn remove_remote(
-        &self,
-        principal: &BotPrincipal,
-        input: RemoveRemoteInput,
-    ) -> Result<RemoteListPayload, ProviderError>;
-    async fn use_remote(
-        &self,
-        principal: &BotPrincipal,
-        input: UseRemoteInput,
-    ) -> Result<RemoteListPayload, ProviderError>;
 }
 fn principal<'a>(
     ctx: &'a Context<'_>,
@@ -105,24 +83,19 @@ impl ProvidersQuery {
         &self,
         ctx: &Context<'_>,
         provider_instance_id: Option<String>,
-        remote: Option<String>,
     ) -> async_graphql::Result<ModelCatalogPayload> {
         self.0
             .model_catalog(
                 principal(ctx, RootKind::Query, "modelCatalog")?,
                 provider_instance_id,
-                remote,
+                None,
             )
             .await
             .map_err(ProviderError::graphql)
     }
-    async fn providers(
-        &self,
-        ctx: &Context<'_>,
-        remote: Option<String>,
-    ) -> async_graphql::Result<ProviderListPayload> {
+    async fn providers(&self, ctx: &Context<'_>) -> async_graphql::Result<ProviderListPayload> {
         self.0
-            .providers(principal(ctx, RootKind::Query, "providers")?, remote)
+            .providers(principal(ctx, RootKind::Query, "providers")?, None)
             .await
             .map_err(ProviderError::graphql)
     }
@@ -130,29 +103,13 @@ impl ProvidersQuery {
         &self,
         ctx: &Context<'_>,
         instance_id: String,
-        remote: Option<String>,
     ) -> async_graphql::Result<ProviderPayload> {
         self.0
             .provider(
                 principal(ctx, RootKind::Query, "provider")?,
                 instance_id,
-                remote,
+                None,
             )
-            .await
-            .map_err(ProviderError::graphql)
-    }
-    async fn pairing_grants(
-        &self,
-        ctx: &Context<'_>,
-    ) -> async_graphql::Result<PairingGrantListPayload> {
-        self.0
-            .pairing_grants(principal(ctx, RootKind::Query, "pairingGrants")?)
-            .await
-            .map_err(ProviderError::graphql)
-    }
-    async fn remotes(&self, ctx: &Context<'_>) -> async_graphql::Result<RemoteListPayload> {
-        self.0
-            .remotes(principal(ctx, RootKind::Query, "remotes")?)
             .await
             .map_err(ProviderError::graphql)
     }
@@ -195,62 +152,6 @@ impl ProvidersMutation {
                 principal(ctx, RootKind::Mutation, "removeProviderInstance")?,
                 input,
             )
-            .await
-            .map_err(ProviderError::graphql)
-    }
-    async fn mint_pairing_code(
-        &self,
-        ctx: &Context<'_>,
-        input: MintPairingCodeInput,
-    ) -> async_graphql::Result<PairingCodePayload> {
-        self.0
-            .mint_pairing_code(
-                principal(ctx, RootKind::Mutation, "mintPairingCode")?,
-                input,
-            )
-            .await
-            .map_err(ProviderError::graphql)
-    }
-    async fn revoke_pairing_grant(
-        &self,
-        ctx: &Context<'_>,
-        input: RevokePairingGrantInput,
-    ) -> async_graphql::Result<PairingGrantListPayload> {
-        self.0
-            .revoke_pairing_grant(
-                principal(ctx, RootKind::Mutation, "revokePairingGrant")?,
-                input,
-            )
-            .await
-            .map_err(ProviderError::graphql)
-    }
-    async fn add_remote(
-        &self,
-        ctx: &Context<'_>,
-        input: AddRemoteInput,
-    ) -> async_graphql::Result<RemoteListPayload> {
-        self.0
-            .add_remote(principal(ctx, RootKind::Mutation, "addRemote")?, input)
-            .await
-            .map_err(ProviderError::graphql)
-    }
-    async fn remove_remote(
-        &self,
-        ctx: &Context<'_>,
-        input: RemoveRemoteInput,
-    ) -> async_graphql::Result<RemoteListPayload> {
-        self.0
-            .remove_remote(principal(ctx, RootKind::Mutation, "removeRemote")?, input)
-            .await
-            .map_err(ProviderError::graphql)
-    }
-    async fn use_remote(
-        &self,
-        ctx: &Context<'_>,
-        input: UseRemoteInput,
-    ) -> async_graphql::Result<RemoteListPayload> {
-        self.0
-            .use_remote(principal(ctx, RootKind::Mutation, "useRemote")?, input)
             .await
             .map_err(ProviderError::graphql)
     }

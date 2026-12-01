@@ -1,10 +1,10 @@
 //! Owner-bound SQLite cache built-ins for validated workflow invocations.
+use super::composition::OwnerCacheStore;
 use std::{collections::BTreeSet, time::Duration};
 
 use noko_clock::Clock;
 use noko_memory::cache::{
-    CachePolicy, CacheProtection, CachePut, CacheReference, CacheResult, CacheStore,
-    MAXIMUM_FRAME_BYTES,
+    CachePolicy, CacheProtection, CachePut, CacheReference, CacheResult, MAXIMUM_FRAME_BYTES,
 };
 use noko_session::{
     AdapterError, AdapterFuture, NodeOutcome, PluginAuthoredContext, PluginExecutionRequest,
@@ -18,7 +18,7 @@ const INPUT_LIMIT: usize = 1_000_000;
 
 /// The host selects the owner store, workflow identity, scope grants and maintenance authority.
 pub struct CacheBuiltinWorkflow<'a> {
-    pub store: CacheStore,
+    pub store: OwnerCacheStore,
     pub workflow_id: WorkflowId,
     pub allowed_scopes: BTreeSet<String>,
     pub maintenance_cache_ids: BTreeSet<String>,
@@ -33,6 +33,7 @@ fn is_cache(id: &str) -> bool {
     matches!(
         id,
         "noko/cache-configure"
+            | "noko/cache-exchange"
             | "noko/cache-put"
             | "noko/cache-get"
             | "noko/cache-delete"
@@ -276,6 +277,31 @@ impl BuiltinWorkflow for CacheBuiltinWorkflow<'_> {
                 || (scope != self.workflow_id.as_str() && !self.allowed_scopes.contains(scope))
             {
                 return Err(invalid());
+            }
+            if id == "noko/cache-exchange" {
+                let expected = match field("expectedRevision").ok_or_else(invalid)? {
+                    Value::Null => None,
+                    Value::String(value) => Some(value.as_str()),
+                    _ => return Err(invalid()),
+                };
+                let entry = CachePut {
+                    key: text("key").ok_or_else(invalid)?.to_owned(),
+                    fetched_at: text("fetchedAt").ok_or_else(invalid)?.to_owned(),
+                    payload: required(field("payload"))?,
+                    protect_from_eviction: false,
+                };
+                let output = self
+                    .store
+                    .exchange(
+                        cache_id,
+                        scope,
+                        &entry,
+                        expected,
+                        now,
+                        integer("maxOutputBytes", MAXIMUM_FRAME_BYTES)?,
+                    )
+                    .map_err(|_| invalid())?;
+                return Ok(NodeOutcome { output });
             }
             let result = match id {
                 "noko/cache-configure" => cache_result(

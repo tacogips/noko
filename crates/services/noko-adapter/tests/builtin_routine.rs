@@ -1,6 +1,7 @@
 #![cfg(unix)]
 use noko_adapter::workflow_plugin::{
-    BuiltinWorkflow, WorkflowCommand, WorkflowPluginAdapter, routine::RoutineBuiltinWorkflow,
+    BuiltinWorkflow, WorkflowCommand, WorkflowPluginAdapter, composition::OwnerRoot,
+    routine::RoutineBuiltinWorkflow,
 };
 use noko_plugin::{
     invocation::{PluginInvocationRegistry, ScopeSet},
@@ -12,7 +13,6 @@ use noko_session::{
     AdapterError, AdapterFuture, NodeOutcome, PluginAuthoredContext, PluginExecutionRequest,
     PluginExecutor,
 };
-use noko_store_sqlite::{SqliteStore, schema};
 use noko_workflow::{model::WorkflowId, plugin::AuthorizedPluginTarget};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
@@ -78,11 +78,15 @@ async fn authorized_routine_operations_survive_reopen_and_preserve_origin() {
     ));
     std::fs::create_dir(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let dbroot = root.join("db");
-    let events = root.join("events");
-    std::fs::create_dir(&dbroot).unwrap();
-    std::fs::set_permissions(&dbroot, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = root.canonicalize().unwrap();
     let workflow = WorkflowId::new("flow").unwrap();
+    let owner = OwnerRoot::new(&root, "test-owner").unwrap();
+    let events = owner
+        .as_path()
+        .join("routines")
+        .join(noko_memory::digest::sha256_hex(
+            workflow.as_str().as_bytes(),
+        ));
     let wrong = WorkflowId::new("wrong").unwrap();
     let ports = Ports;
     let admission =
@@ -96,24 +100,20 @@ async fn authorized_routine_operations_survive_reopen_and_preserve_origin() {
         build_runtime_parent: None,
         build_tools: BTreeMap::new(),
     };
-    let make_store = || {
-        Arc::new(SqliteStore::from_database(
-            schema::open(&dbroot.canonicalize().unwrap()).unwrap(),
-        ))
-    };
     let activator = Arc::new(Activator(std::sync::atomic::AtomicUsize::new(0)));
-    let execute = |store| RoutineBuiltinWorkflow {
-        store,
-        workflow_id: workflow.clone(),
-        event_root: events.clone(),
-        store_root: dbroot.to_string_lossy().into_owned(),
-        activator: Some(activator.clone()),
-        bot_exists: None,
-        fallback: &ports,
+    let execute = || {
+        RoutineBuiltinWorkflow::new(
+            &owner,
+            workflow.clone(),
+            Some(activator.clone()),
+            None,
+            &ports,
+        )
+        .unwrap()
     };
     let id;
     {
-        let builtins = execute(make_store());
+        let builtins = execute();
         let adapter = WorkflowPluginAdapter {
             stores: &[],
             admission: &admission,
@@ -135,7 +135,7 @@ async fn authorized_routine_operations_survive_reopen_and_preserve_origin() {
         .unwrap()
         .output;
         assert_eq!(noop["completed"], false);
-        assert!(!events.exists());
+        assert!(!events.join("sources").exists());
         assert!(
             call(&adapter, &wrong, &target("create"), json!({}))
                 .await
@@ -230,21 +230,9 @@ async fn authorized_routine_operations_survive_reopen_and_preserve_origin() {
         );
     }
     {
-        let other = root.join("other-db");
-        std::fs::create_dir(&other).unwrap();
-        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let other_store = Arc::new(SqliteStore::from_database(
-            schema::open(&other.canonicalize().unwrap()).unwrap(),
-        ));
-        let builtins = RoutineBuiltinWorkflow {
-            store: other_store,
-            workflow_id: workflow.clone(),
-            event_root: root.join("other-events"),
-            store_root: other.to_string_lossy().into_owned(),
-            activator: None,
-            bot_exists: None,
-            fallback: &ports,
-        };
+        let other = OwnerRoot::new(&root, "other-owner").unwrap();
+        let builtins =
+            RoutineBuiltinWorkflow::new(&other, workflow.clone(), None, None, &ports).unwrap();
         let adapter = WorkflowPluginAdapter {
             stores: &[],
             admission: &admission,
@@ -263,7 +251,7 @@ async fn authorized_routine_operations_survive_reopen_and_preserve_origin() {
         );
     }
     {
-        let builtins = execute(make_store());
+        let builtins = execute();
         let adapter = WorkflowPluginAdapter {
             stores: &[],
             admission: &admission,

@@ -91,6 +91,9 @@ pub struct Projection {
 /// Projection failure.
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectionError {
+    /// Attachment could not be admitted by the host.
+    #[error("invalid attachment")]
+    InvalidAttachment,
     #[error(transparent)]
     Inbox(#[from] InboxError),
 }

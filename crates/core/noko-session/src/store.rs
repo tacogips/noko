@@ -51,10 +51,44 @@ pub enum StoreError {
     #[error("storage backend: {0}")]
     Backend(String),
 }
+/// Persistence contract selected before a runner starts writing or dispatching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionPersistence {
+    /// Ordinary local execution without durable attempt fencing.
+    Local,
+    /// Owner-bound execution requiring durable attempt proof.
+    Durable,
+}
+
 /// Read and save session snapshots.
 pub trait SessionStore: Send + Sync {
+    /// Return the owner-bound Git finalization capability, when available.
+    fn git_finalization_store(&self) -> Option<&dyn crate::GitFinalizationStore> {
+        None
+    }
+    /// Select the persistence contract for the entire run. Owner-bound wrappers
+    /// must explicitly select durable execution; failures never change this choice.
+    fn execution_persistence(&self) -> ExecutionPersistence {
+        ExecutionPersistence::Local
+    }
     fn load(&self, id: &SessionId) -> Result<SessionSnapshot, StoreError>;
     fn save(&self, snapshot: &SessionSnapshot) -> Result<(), StoreError>;
+    /// Reserve a durable fence before dispatching a proof-aware attempt.
+    fn reserve_attempt_proof(
+        &self,
+        _session: &SessionId,
+        _execution: &ExecutionId,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Backend("attempt proof unsupported".into()))
+    }
+    /// Record a proven stop for the exact reserved attempt.
+    fn settle_attempt_proof(
+        &self,
+        _session: &SessionId,
+        _execution: &ExecutionId,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Backend("attempt proof unsupported".into()))
+    }
     /// Read acceptance from publisher-owned durable state, never execution metadata.
     fn review_receipt(
         &self,
@@ -294,6 +328,7 @@ impl SessionStore for MemStore {
             .cloned())
     }
 }
+
 impl ReviewPublisher for MemStore {
     fn save_review_stage(
         &self,

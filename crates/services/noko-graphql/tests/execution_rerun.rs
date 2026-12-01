@@ -204,6 +204,8 @@ async fn graphql_rerun_runs_with_source_inbox_and_owner_bound_lineage() {
         .unwrap()
         .unwrap();
     let commitment = loaded.admission.unwrap();
+    assert_eq!(commitment["version"], 2);
+    assert_eq!(commitment["defaultTimeoutMs"], Value::Null);
     let before = loaded.snapshot;
     // Preserve the real reviewed prefix, execute the selected target, reopen SQLite,
     // then invoke the ordinary GraphQL path for a different target.
@@ -291,6 +293,7 @@ async fn graphql_rerun_runs_with_source_inbox_and_owner_bound_lineage() {
             driver: &failing_driver,
             observers: &[],
             cancel: tokio_util::sync::CancellationToken::new(),
+            default_step_timeout_ms: None,
         };
         let fresh = PreflightRequest {
             definition: trusted.definition.clone(),
@@ -357,6 +360,7 @@ async fn graphql_rerun_runs_with_source_inbox_and_owner_bound_lineage() {
             driver: &driver,
             observers: &[],
             cancel: tokio_util::sync::CancellationToken::new(),
+            default_step_timeout_ms: None,
         };
         let request = PreflightRequest {
             definition: trusted.definition.clone(),
@@ -423,7 +427,10 @@ async fn graphql_rerun_runs_with_source_inbox_and_owner_bound_lineage() {
         (snapshots, owners)
     };
     let initial_counts = counts();
-    for tampered in admission::tampered_loop_admissions(&before) {
+    for tampered in admission::tampered_loop_admissions(&before)
+        .into_iter()
+        .chain(admission::tampered_timeout_admissions(&before))
+    {
         store.save(&tampered).unwrap();
         let rejected = schema
             .execute(Request::new(mutation("wait")).data(principal("owner")))
@@ -459,6 +466,10 @@ async fn graphql_rerun_runs_with_source_inbox_and_owner_bound_lineage() {
         .unwrap();
     assert_eq!(loaded.admission.unwrap(), commitment);
     let destination = loaded.snapshot;
+    assert_eq!(
+        destination.metadata["_nokoRecoveryWitness"]["defaultTimeoutMs"],
+        Value::Null
+    );
     assert_eq!(
         destination.metadata["_nokoRecoveryWitness"]["loopOverride"]["input"],
         1
@@ -606,25 +617,9 @@ async fn graphql_rerun_runs_with_source_inbox_and_owner_bound_lineage() {
     let no_finding = restarted
         .execute(Request::new(rerun("wait")).data(principal("owner")))
         .await;
-    assert!(no_finding.errors.is_empty(), "{:?}", no_finding.errors);
-    let id = SessionId::new(
-        no_finding.data.into_json().unwrap()["rerunSession"]["sessionId"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    assert!(
-        reopened
-            .load(&id)
-            .unwrap()
-            .variables
-            .get("priorReviewFindings")
-            .is_none()
-    );
-    assert_eq!(
-        reopened.load(&id).unwrap().variables["priorReviewFeedback"],
-        "caller"
-    );
+    assert!(!no_finding.errors.is_empty());
+    assert_eq!(reopened.load(&receipt_id).unwrap(), running);
+    assert_eq!((counts(), execution_count()), before_rejection);
     running.status = SessionStatus::Failed;
     reopened.save(&running).unwrap();
     let settled = restarted

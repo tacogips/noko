@@ -10,16 +10,9 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-noko-buildinfo = { path = "../../crates/foundation/noko-buildinfo" }
-noko-cliargs = { path = "../../crates/foundation/noko-cliargs" }
 noko-clock = { path = "../../crates/foundation/noko-clock" }
-noko-flock = { path = "../../crates/foundation/noko-flock" }
-noko-fsafe = { path = "../../crates/foundation/noko-fsafe" }
 noko-httpx = { path = "../../crates/foundation/noko-httpx" }
-noko-redact = { path = "../../crates/foundation/noko-redact" }
-noko-retry = { path = "../../crates/foundation/noko-retry" }
 noko-tool-kit = { path = "../../crates/sdk/noko-tool-kit" }
-anyhow = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-util = { workspace = true }
 noko-plugin-notion-core = { path = "../../crates/plugins/notion/core" }
@@ -31,3 +24,12 @@ noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-wo
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock = { workspace = true }
+
+base64 = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+ring = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+serde_json = { workspace = true }

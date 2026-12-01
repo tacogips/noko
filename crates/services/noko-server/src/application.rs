@@ -88,7 +88,7 @@ pub struct AdditionalRequest<'a> {
     pub cancelled: CancellationToken,
 }
 
-/// Host-provided pairing, worker, auth, console and static handlers.
+/// Host-provided auth, passkey, overview and static handlers.
 ///
 /// Implementations enforce their route-specific authentication and data-access rules.
 #[async_trait]

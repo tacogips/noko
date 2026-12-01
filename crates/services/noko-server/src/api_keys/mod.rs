@@ -94,7 +94,8 @@ impl ApiKeyStore {
         now: DateTime<Utc>,
     ) -> Result<IssuedApiKey, ApiKeyError> {
         let name = input.name.trim();
-        if !valid_name(name)
+        if input.purpose != KeyPurpose::Client
+            || !valid_name(name)
             || !valid_worker_binding(input.purpose, input.worker_id.as_deref())
             || input.expires_at.is_some_and(|expiry| expiry <= now)
         {

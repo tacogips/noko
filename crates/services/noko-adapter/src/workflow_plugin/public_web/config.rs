@@ -87,6 +87,7 @@ pub(super) enum Mode {
 pub(super) struct Page {
     pub mode: Mode,
     pub timeout: Duration,
+    pub wait: Duration,
     pub min_text_chars: usize,
     pub max_text_chars: usize,
     pub metadata_only: bool,
@@ -116,9 +117,7 @@ impl Page {
             "browser" => Mode::Browser,
             _ => return Err(invalid()),
         };
-        // The current browser result lacks the required page projection, but
-        // validate its authored timing exactly the same way as HTTP and parse.
-        bounded(options, "waitMs", 1500, 0, 5000)?;
+        let wait = Duration::from_millis(bounded(options, "waitMs", 1500, 0, 5000)?);
         let timeout = Duration::from_millis(bounded(options, "timeoutMs", 20_000, 1000, 30_000)?);
         let metadata_only = boolean(config, "metadataOnly")?;
         let include_raw = boolean(config, "includeRaw")?;
@@ -132,6 +131,7 @@ impl Page {
         Ok(Self {
             mode,
             timeout,
+            wait,
             min_text_chars: bounded(options, "minTextChars", 400, 0, 20_000)? as usize,
             max_text_chars: bounded(options, "maxTextChars", 20_000, 1, 50_000)? as usize,
             metadata_only,

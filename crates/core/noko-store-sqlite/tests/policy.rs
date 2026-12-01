@@ -7,10 +7,10 @@ use noko_store_sqlite::policy::{
 
 #[test]
 fn complete_generation_paths_match_model() {
-    for generation in 0..=14 {
+    for generation in 0..=15 {
         assert_eq!(
             has_complete_path(generation, CURRENT_GENERATION, REGISTERED_SOURCES),
-            (9..=13).contains(&generation)
+            (9..=14).contains(&generation)
         );
     }
 }

@@ -135,3 +135,9 @@ These require Phase 4 crate and workspace wiring and are deferred during this pl
 
 ### 2026-11-28
 Plan authored; implementation and its behavioral verification remain Phase 4 work.
+
+### Deferred follow-up — embedded Turso compatibility
+
+Priority: low. Evaluate after Phase 10 cutover verification; not an exit criterion for Phases 7-11. Confirmed 2026-12-02.
+
+Evaluate Turso after the current Phase 6 and CLI release work stabilizes. The migration is conditional on equivalent behavior for session-store recovery and memory-cache admission. Treat Turso as a greenfield backend. Existing database files, historical schema versions, and rollback journals are outside the migration contract. Use disposable databases created by the new backend and synthetic data to exercise interrupted opens and committed WAL recovery, read-only inspection without live-file mutation, cache seed publication, secure deletion, and process contention. The current SQLite path uses DELETE mode on a private copy to materialize committed WAL state before immutable inspection. Preserve the recovery outcome through WAL handling, with no requirement for Turso to implement that SQLite-specific transition. Keep SQLite for any store whose durability or data-handling contract fails the experiment. [Turso SQLite compatibility](https://github.com/tursodatabase/turso/blob/main/COMPAT.md)

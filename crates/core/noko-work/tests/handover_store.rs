@@ -39,13 +39,26 @@ fn fixture() -> Connection {
         )
         .unwrap();
     transaction.execute("INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,0,'waiting',?1)", [serde_json::to_string(&task).unwrap()]).unwrap();
+    transaction
+        .execute(
+            "INSERT INTO work_attempts(session_id) VALUES ('session')",
+            [],
+        )
+        .unwrap();
     let mut packet = HandoverPacket::new(HandoverContract {
         guard_policy: json!({}),
         properties: Map::new(),
     });
+    packet.properties.insert("taskId".into(), json!("task"));
+    packet
+        .properties
+        .insert("fromAttemptId".into(), json!("attempt"));
+    packet
+        .properties
+        .insert("fromSessionId".into(), json!("session"));
     packet.properties.insert("questions".into(), json!([{"id":"approval", "answerSchema":{"type":"object", "$defs":{"approval":{"required":["approved"]}}, "$ref":"#/$defs/approval"}}]));
     let packet = packet.sealed().unwrap();
-    transaction.execute("INSERT INTO work_handovers(id,task_id,payload_json,digest,status) VALUES ('handover','task',?1,?2,'sealed')", params![serde_json::to_string(&packet).unwrap(), packet.digest]).unwrap();
+    transaction.execute("INSERT INTO work_handovers(id,task_id,session_id,payload_json,digest,status) VALUES ('handover','task','session',?1,?2,'sealed')", params![serde_json::to_string(&packet).unwrap(), packet.digest]).unwrap();
     transaction.commit().unwrap();
     conn
 }

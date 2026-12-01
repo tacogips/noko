@@ -10,18 +10,14 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-noko-buildinfo = { path = "../../crates/foundation/noko-buildinfo" }
-noko-cliargs = { path = "../../crates/foundation/noko-cliargs" }
 noko-clock = { path = "../../crates/foundation/noko-clock" }
 noko-flock = { path = "../../crates/foundation/noko-flock" }
 noko-fsafe = { path = "../../crates/foundation/noko-fsafe" }
 noko-httpx = { path = "../../crates/foundation/noko-httpx" }
 noko-redact = { path = "../../crates/foundation/noko-redact" }
-noko-retry = { path = "../../crates/foundation/noko-retry" }
 noko-tool-kit = { path = "../../crates/sdk/noko-tool-kit" }
 noko-oauth = { path = "../../crates/sdk/noko-oauth" }
 noko-google-auth = { path = "../../crates/sdk/noko-google-auth" }
-anyhow = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-util = { workspace = true }
 noko-plugin-gocr-core = { path = "../../crates/plugins/google-document-ocr/core" }

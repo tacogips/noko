@@ -1,5 +1,5 @@
 //! Host-bound write-intent workflow action.
-use crate::workflow_plugin::BuiltinWorkflow;
+use crate::workflow_plugin::{BuiltinWorkflow, composition::OwnerRoot};
 use noko_memory::write_intent::{IntentReference, WriteIntentStore};
 use noko_session::{
     AdapterError, AdapterFuture, NodeOutcome, PluginAuthoredContext, PluginExecutionRequest,
@@ -11,6 +11,7 @@ use std::path::PathBuf;
 /// Explicit host grant for one workflow and one write-intent owner.
 pub struct WriteIntentBuiltinWorkflow<'a> {
     pub root: PathBuf,
+    pub owner_root: OwnerRoot,
     pub store_id: String,
     pub scope: String,
     pub workflow_id: WorkflowId,
@@ -117,6 +118,26 @@ impl BuiltinWorkflow for WriteIntentBuiltinWorkflow<'_> {
         authored: PluginAuthoredContext<'a>,
         workflow_id: &'a WorkflowId,
     ) -> AdapterFuture<'a, NodeOutcome> {
+        self.execute_at_root(
+            id,
+            request,
+            authored,
+            workflow_id,
+            self.owner_root.as_path(),
+        )
+    }
+}
+
+impl WriteIntentBuiltinWorkflow<'_> {
+    /// Execute using a host-selected physical root while validating authored coordinates.
+    pub(crate) fn execute_at_root<'a>(
+        &'a self,
+        id: &'a str,
+        request: &'a PluginExecutionRequest,
+        authored: PluginAuthoredContext<'a>,
+        workflow_id: &'a WorkflowId,
+        physical_root: &'a std::path::Path,
+    ) -> AdapterFuture<'a, NodeOutcome> {
         if id != "noko/write-intent-store" {
             return self
                 .fallback
@@ -135,15 +156,23 @@ impl BuiltinWorkflow for WriteIntentBuiltinWorkflow<'_> {
                 0,
             )?;
             let storage = config.get("storage").ok_or_else(invalid)?;
+            let scope = &self.scope;
             if !keys(storage, &["rootDirectory", "storeId", "scope"])
                 || storage.get("rootDirectory").and_then(Value::as_str) != self.root.to_str()
                 || storage.get("storeId").and_then(Value::as_str) != Some(&self.store_id)
-                || storage.get("scope").and_then(Value::as_str) != Some(&self.scope)
+                || storage.get("scope").and_then(Value::as_str) != Some(scope.as_str())
             {
                 return Err(invalid());
             }
-            let store =
-                WriteIntentStore::new(self.root.clone(), self.store_id.clone(), self.scope.clone());
+            // Bind the store to the workflow within the host-selected owner root.
+            let identity = serde_json::to_vec(&[
+                self.workflow_id.as_str(),
+                self.store_id.as_str(),
+                scope.as_str(),
+            ])
+            .map_err(|_| invalid())?;
+            let store_id = format!("intent-{}", noko_memory::digest::sha256_hex(&identity));
+            let store = WriteIntentStore::new(physical_root.to_path_buf(), store_id, scope.clone());
             let output = match config.get("action").and_then(Value::as_str) {
                 Some("stage")
                     if keys(

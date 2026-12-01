@@ -4,9 +4,10 @@ use noko_adapter::workflow_plugin::{
     BuiltinWorkflow, WorkflowCommand, WorkflowPluginAdapter,
     composition::BuiltinHost,
     data::{DataConfig, DataConfigProvider},
+    persona_memory::PersonaMemoryGrant,
 };
 use noko_clock::SystemClock;
-use noko_memory::{cache::CacheStore, store::records::RecordQueryLimits};
+use noko_memory::store::records::RecordQueryLimits;
 use noko_plugin::{
     invocation::{PluginInvocationRegistry, ScopeSet},
     launcher::PluginLaunchHost,
@@ -29,7 +30,6 @@ use noko_session::{
     PluginExecutionRequest, ProjectedAttachment, ProjectionError, SessionId, SessionSnapshot,
     SessionStatus, StepExecution,
 };
-use noko_store_sqlite::{SqliteStore, schema};
 use noko_workflow::{
     model::{NodeId, PluginId, StepId, WorkflowDefinition, WorkflowId},
     plugin::AuthorizedPluginTarget,
@@ -39,6 +39,94 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 struct Ports;
+struct ContextProbe;
+impl BuiltinWorkflow for ContextProbe {
+    fn execute<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a PluginExecutionRequest,
+    ) -> AdapterFuture<'a, NodeOutcome> {
+        Box::pin(async { Err(AdapterError("step context required".into())) })
+    }
+    fn execute_for_step<'a>(
+        &'a self,
+        id: &'a str,
+        _: &'a PluginExecutionRequest,
+        _: noko_session::PluginAuthoredContext<'a>,
+        context: noko_session::PluginDispatchContext<'a>,
+    ) -> AdapterFuture<'a, NodeOutcome> {
+        Box::pin(async move {
+            Ok(NodeOutcome {
+                output: json!({"id": id, "workflow": context.workflow_id.as_str(), "step": context.step_id.as_str(), "group": context.fanout_join.map(|join| join.group_id)}),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn git_and_gather_routes_forward_step_context_after_authorization() {
+    use noko_session::{
+        PluginAuthoredContext, PluginDispatchContext, PluginExecutor, PluginFanoutJoinContext,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/test-tmp");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join(format!("context-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = path.canonicalize().unwrap();
+    let mut adapter = adapter(&path);
+    Arc::get_mut(&mut adapter).unwrap().builtins = &ContextProbe;
+    let workflow = WorkflowId::new("flow").unwrap();
+    let step = StepId::new("step").unwrap();
+    let session = SessionId::new("session").unwrap();
+    let source = ExecutionId::new("source").unwrap();
+    let context = PluginDispatchContext {
+        workflow_id: &workflow,
+        step_id: &step,
+        execution_identity: None,
+        fanout_join: Some(PluginFanoutJoinContext {
+            parent_session_id: &session,
+            source_execution_id: &source,
+            group_id: "group",
+        }),
+    };
+    let request = PluginExecutionRequest {
+        operation_id: "op".into(),
+        input: json!({}),
+        attachments: vec![],
+        cancel: CancellationToken::new(),
+    };
+    for id in [
+        "noko/git-commit",
+        "noko/git-push",
+        "noko/git-publish-branch",
+        "noko/array-gather",
+    ] {
+        let target = AuthorizedPluginTarget::BuiltIn {
+            canonical_id: PluginId::new(id).unwrap(),
+        };
+        let result = adapter
+            .execute_for_step(&target, &request, PluginAuthoredContext::default(), context)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.output,
+            json!({"id": id, "workflow":"flow", "step":"step", "group":"group"})
+        );
+    }
+    request.cancel.cancel();
+    let target = AuthorizedPluginTarget::BuiltIn {
+        canonical_id: PluginId::new("noko/git-commit").unwrap(),
+    };
+    assert!(
+        adapter
+            .execute_for_step(&target, &request, PluginAuthoredContext::default(), context)
+            .await
+            .is_err()
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
 impl BuiltinWorkflow for Ports {
     fn execute<'a>(
         &'a self,
@@ -134,24 +222,51 @@ impl GuardedFetch for NoNetwork {
     }
 }
 fn adapter(root: &std::path::Path) -> Arc<WorkflowPluginAdapter<'static>> {
+    persona_adapter(root, None, false)
+}
+fn persona_adapter(
+    root: &std::path::Path,
+    grant: Option<PersonaMemoryGrant>,
+    allowed: bool,
+) -> Arc<WorkflowPluginAdapter<'static>> {
+    persona_adapter_with_scopes(
+        root,
+        grant,
+        allowed,
+        false,
+        &[
+            "noko/chat-persona-memory-read",
+            "noko/chat-persona-memory-write",
+        ],
+    )
+}
+fn persona_adapter_with_scopes(
+    root: &std::path::Path,
+    grant: Option<PersonaMemoryGrant>,
+    allowed: bool,
+    routines_enabled: bool,
+    scopes: &[&str],
+) -> Arc<WorkflowPluginAdapter<'static>> {
     let root = root.to_owned();
     let ports = Box::leak(Box::new(Ports));
     let builtin = Box::leak(Box::new(BuiltinHost {
         workflow_id: WorkflowId::new("flow").unwrap(),
         data_config: &Provider,
-        kv_root: root.clone(),
+        owner_root: noko_adapter::workflow_plugin::composition::OwnerRoot::new(&root, "test-owner")
+            .unwrap(),
         kv_store_id: "state".into(),
         kv_scopes: Default::default(),
-        cache_store: CacheStore::new(&root),
         cache_scopes: Default::default(),
         maintenance_cache_ids: Default::default(),
-        memory_root: root.clone(),
-        allowed_memories: Default::default(),
+        allowed_memories: if allowed {
+            ["persona-chat-memory".to_owned()].into()
+        } else {
+            Default::default()
+        },
+        persona_memory: grant,
         memory_query_limits: RecordQueryLimits::default(),
         default_node_id: None,
-        routine_store: Arc::new(SqliteStore::from_database(schema::open(&root).unwrap())),
-        routine_event_root: root.clone(),
-        routine_store_root: root.to_string_lossy().into_owned(),
+        routines_enabled,
         activator: None,
         bot_exists: None,
         intent_root: root.clone(),
@@ -184,7 +299,7 @@ fn adapter(root: &std::path::Path) -> Arc<WorkflowPluginAdapter<'static>> {
         bindings: &[],
         commands: ports,
         builtins: builtin,
-        caller_ceiling: ScopeSet::default(),
+        caller_ceiling: ScopeSet::new(scopes.iter().copied()).unwrap(),
         timeout: Duration::from_secs(1),
     })
 }
@@ -283,6 +398,7 @@ async fn validated_composition_dispatches_families_and_rejects_unavailable() {
     use std::os::unix::fs::PermissionsExt;
     let root = std::env::temp_dir().join(format!("noko-composition-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let root = root.canonicalize().unwrap();
     let adapter = adapter(&root);
@@ -377,9 +493,272 @@ async fn validated_composition_dispatches_families_and_rejects_unavailable() {
             .await
             .is_err()
     );
-    let error = run(adapter, "flow", "noko/git-push", json!({}))
-        .await
-        .unwrap_err();
+    let error = run(
+        adapter,
+        "flow",
+        "noko/workflow-create-register-run",
+        json!({}),
+    )
+    .await
+    .unwrap_err();
     assert!(format!("{error:?}").contains("unavailable"));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn authored_page_state_dispatches_through_composed_host() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("noko-page-host-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = root.canonicalize().unwrap();
+    let host = adapter(&root);
+    let updated = run_authored(host.clone(), "flow", "noko/page-state", json!({"value":{"done":true}}), Some(json!({"action":"update","pageId":"page","expectedRevision":0,"state":"{{input.value}}"}))).await.unwrap();
+    assert_eq!(updated["payload"]["revision"], 1);
+    let loaded = run_authored(
+        host.clone(),
+        "flow",
+        "noko/page-state",
+        json!({}),
+        Some(json!({"action":"load","pageId":"page"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(loaded["payload"]["state"], json!({"done":true}));
+    assert!(
+        run_authored(
+            host.clone(),
+            "flow",
+            "noko/page-state",
+            json!({}),
+            Some(json!({"action":"load","pageId":"page","scope":"other"}))
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        run_authored(
+            host,
+            "other",
+            "noko/page-state",
+            json!({}),
+            Some(json!({"action":"load","pageId":"page"}))
+        )
+        .await
+        .is_err()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn persona_memory_authored_dispatch_requires_grant_and_isolates_scope_after_reopen() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("noko-persona-memory-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = root.canonicalize().unwrap();
+    let grant = |scope: &str| PersonaMemoryGrant {
+        memory_id: "persona-chat-memory".into(),
+        bot_id: "invented-bot".into(),
+        scope: scope.into(),
+    };
+    let write = "noko/chat-persona-memory-write";
+    let read = "noko/chat-persona-memory-read";
+    let input =
+        json!({"replyText":"Synthetic reply", "memoryEntries":["Synthetic remembered preference"]});
+    assert!(
+        run_authored(
+            persona_adapter(&root, None, true),
+            "flow",
+            write,
+            input.clone(),
+            Some(json!({}))
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        run_authored(
+            persona_adapter(&root, Some(grant("room-a")), false),
+            "flow",
+            write,
+            input.clone(),
+            Some(json!({}))
+        )
+        .await
+        .is_err()
+    );
+    let caller_without_write = persona_adapter_with_scopes(
+        &root,
+        Some(grant("room-a")),
+        true,
+        false,
+        &["noko/chat-persona-memory-read"],
+    );
+    assert!(
+        run_authored(
+            caller_without_write,
+            "flow",
+            write,
+            input.clone(),
+            Some(json!({}))
+        )
+        .await
+        .is_err()
+    );
+    let host = persona_adapter(&root, Some(grant("room-a")), true);
+    assert!(
+        run_authored(
+            host.clone(),
+            "flow",
+            write,
+            input.clone(),
+            Some(json!({"teamPersonaIds": []}))
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        run_authored(host.clone(), "flow", read, json!({}), Some(json!({})))
+            .await
+            .unwrap()["memoryRecordCount"],
+        0
+    );
+    assert!(
+        run_authored(
+            host.clone(),
+            "flow",
+            write,
+            input.clone(),
+            Some(json!({"maxPayloadBytes": 100}))
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        run_authored(host.clone(), "flow", read, json!({}), Some(json!({})))
+            .await
+            .unwrap()["memoryRecordCount"],
+        0
+    );
+    let allowed = run_authored(
+        host.clone(),
+        "flow",
+        write,
+        json!({"replyText":"Summary. Ask Alice next!", "handoff_alice":true}),
+        Some(json!({"teamPersonaIds":["alice","bob"]})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(allowed["when"]["handoff_alice"], true);
+    assert_eq!(allowed["payload"]["replyText"], "Summary. Ask Alice next!");
+    let route = run_authored(
+        host.clone(),
+        "flow",
+        write,
+        json!({"replyText":"Alice was right. Ask Alice next!", "handoff_alice":true, "handoffTrail":["alice"]}),
+        Some(json!({"teamPersonaIds":["alice","bob"]})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(route["when"]["handoff_alice"], false);
+    assert_eq!(route["payload"]["replyText"], "Alice was right.");
+    assert_eq!(
+        route["payload"]["handoffGuard"]["reason"],
+        "target-persona-already-replied"
+    );
+    let saved = run_authored(host.clone(), "flow", write, input.clone(), Some(json!({})))
+        .await
+        .unwrap();
+    assert_eq!(saved["payload"]["memory"]["entriesWritten"], 1);
+    assert_eq!(saved["payload"]["memory"]["recordIds"], json!([1]));
+    assert!(saved["payload"]["memory"]["recordedAt"].as_str().is_some());
+    assert_eq!(saved["when"]["always"], true);
+    let replay = run_authored(host.clone(), "flow", write, input, Some(json!({})))
+        .await
+        .unwrap();
+    assert_eq!(replay["payload"]["memory"]["idempotentReplay"], true);
+    assert!(
+        run_authored(
+            host,
+            "flow",
+            write,
+            json!({"replyText":"different", "memoryEntries":["Different content"]}),
+            Some(json!({}))
+        )
+        .await
+        .is_err()
+    );
+    let reopened = persona_adapter(&root, Some(grant("room-a")), true);
+    let loaded = run_authored(reopened, "flow", read, json!({}), Some(json!({})))
+        .await
+        .unwrap();
+    assert_eq!(
+        loaded["records"][0]["payload"]["content"],
+        "Synthetic remembered preference"
+    );
+    assert_eq!(loaded["records"][0]["recordId"], 1);
+    assert!(loaded["records"][0]["registeredAt"].as_str().is_some());
+    assert!(
+        loaded["memoryMarkdown"]
+            .as_str()
+            .unwrap()
+            .contains("# record-1")
+    );
+    let isolated = persona_adapter(&root, Some(grant("room-b")), true);
+    let empty = run_authored(isolated, "flow", read, json!({}), Some(json!({})))
+        .await
+        .unwrap();
+    assert_eq!(empty["memoryRecordCount"], 0);
+    let wrong = PersonaMemoryGrant {
+        memory_id: "other-memory".into(),
+        ..grant("room-a")
+    };
+    assert!(
+        run_authored(
+            persona_adapter(&root, Some(wrong), true),
+            "flow",
+            read,
+            json!({}),
+            Some(json!({}))
+        )
+        .await
+        .is_err()
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn routine_storage_is_created_only_for_routine_calls() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let owner =
+        noko_adapter::workflow_plugin::composition::OwnerRoot::new(&root, "test-owner").unwrap();
+    let routines = owner.as_path().join("routines");
+    let host = persona_adapter_with_scopes(&root, None, false, true, &[]);
+    run(
+        host.clone(),
+        "flow",
+        "noko/kv-set",
+        json!({"key":"k", "value":42}),
+    )
+    .await
+    .unwrap();
+    assert!(!routines.exists());
+    let created = run(
+        host.clone(),
+        "flow",
+        "noko/routine-create",
+        json!({"name":"n", "task":"t", "workflow":"flow", "every":"5m"}),
+    )
+    .await
+    .unwrap();
+    assert!(created["routine"].get("eventRoot").is_none());
+    let listed = run(host, "flow", "noko/routine-list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(listed["count"], 1);
+    assert!(routines.exists());
 }

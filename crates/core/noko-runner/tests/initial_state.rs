@@ -61,6 +61,7 @@ async fn initial_state_is_durable_before_dispatch() {
         driver: &driver,
         observers: &[],
         cancel: CancellationToken::new(),
+        default_step_timeout_ms: None,
     };
     let payloads = NodePayloads::new();
     let catalog = PluginCatalog::default();

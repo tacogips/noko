@@ -94,3 +94,8 @@ Run in foreground from repo root (all must exit `0`):
 - Added a guarded resumable video upload with one session attempt, bounded chunks, trusted session URL checks and acknowledged-range validation; positive upload and no-retry integration evidence remains outstanding.
 - Added an injected PKCE loopback login and one-attempt token refresh, and a guarded one-attempt multipart caption insertion.
 - Remaining: OAuth credential persistence and CLI integration, token parsing, migration and single-flight refresh, complete Data API operations, collect execution, write/auth/collect CLI dispatch, positive mutation integration tests, and full plan verification. Completion criteria remain open.
+
+### Session: 2026-12-01 — Phase 6 YouTube writer wire audit
+- Added default synthetic loopback coverage through the production upload, caption, privacy, and subscription request builders and transport. Tests cover ownership checks, request data, success fields, bounded responses, redacted transport errors, and one dispatch for failed mutations, sessions, and chunks; production origins and read-only smoke remain unchanged.
+- Locked offline Rust 1.100 writer tests passed 11/11; strict all-targets Clippy, scoped formatting, and touched-file line limits passed. Complete logs and exit statuses: `target/youtube-write-verification/`.
+- Provider error-body redaction remains open: subscription, privacy, and caption APIs currently return raw provider status and body. Existing semantics were preserved. Broader plan completion criteria remain open.

@@ -3,6 +3,7 @@
 pub(crate) mod consolidation;
 pub(crate) mod delete;
 mod history;
+pub(crate) mod pin_receipt;
 mod pinned_exec;
 mod registration;
 mod replacement;
@@ -10,6 +11,7 @@ mod retirement;
 pub(crate) mod store;
 pub use delete::MutableDeletePhase;
 pub use history::HistoryError;
+pub use pin_receipt::{PinOperation, PinReceipt};
 pub use pinned_exec::PinnedExecutionRoot;
 pub use registration::{MutableRegistration, MutableRegistrationPhase};
 pub use replacement::MutableReplacePhase;

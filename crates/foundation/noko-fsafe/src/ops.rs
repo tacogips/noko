@@ -5,6 +5,8 @@ use crate::{
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
 use std::os::fd::OwnedFd;
 
+// `Stat` field widths and signedness differ between supported Unix platforms.
+#[allow(clippy::unnecessary_cast)]
 fn stat_info(s: &fs::Stat) -> StatInfo {
     let kind = match FileType::from_raw_mode(s.st_mode) {
         FileType::RegularFile => FileKind::Regular,

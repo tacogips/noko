@@ -12,7 +12,12 @@ pub(super) fn authorize(
     let id = PluginId::new(claims.plugin_id).map_err(|_| blocked())?;
     if matches!(
         id.as_str(),
-        "noko/git-commit" | "noko/git-push" | "noko/workflow-create-register-run"
+        "noko/git-commit"
+            | "noko/git-push"
+            | "noko/workflow-create-register-run"
+            | "noko/private-workflow"
+            | "noko/improve-workflow-context"
+            | "noko/improve-workflow-apply"
     ) || !worker.allowed_plugins.contains(&id)
     {
         return Err(blocked());
@@ -225,6 +230,34 @@ mod tests {
             placed_workflow: false,
         };
         assert_eq!(authorize(&worker, &claim), Err(FailureKind::PolicyBlocked));
+    }
+    #[test]
+    fn workflow_operations_are_denied_even_when_allowlisted() {
+        let mut worker = WorkerExecutor {
+            resolver: Some(Arc::new(Adapters)),
+            executor: Some(Arc::new(Adapters)),
+            ..WorkerExecutor::default()
+        };
+        for id in [
+            "noko/private-workflow",
+            "noko/workflow-create-register-run",
+            "noko/improve-workflow-context",
+            "noko/improve-workflow-apply",
+        ] {
+            let canonical = PluginId::new(id).unwrap();
+            worker.allowed_plugins.insert(canonical.clone());
+            worker.catalog.allowed.insert(canonical);
+            for alias in [id.to_owned(), id.replacen("noko/", "riela/", 1)] {
+                let claim = PluginClaims {
+                    plugin_id: &alias,
+                    preflight_target: None,
+                    version: None,
+                    integrity_digest: None,
+                    placed_workflow: false,
+                };
+                assert_eq!(authorize(&worker, &claim), Err(FailureKind::PolicyBlocked));
+            }
+        }
     }
     #[test]
     fn nested_finalization_token_is_rejected() {

@@ -1,9 +1,14 @@
 //! Durable mutable replacement and fail-closed recovery.
+mod recovery;
+#[cfg(test)]
+mod tests;
 use super::store::{CatalogSession, MutableError, MutableRegistry, Shared, hex, lock, tree_digest};
 use crate::bundle::resolved::{BundleError, BundleSource, load_pinned_bundle};
 use noko_dirtxn::dirtxn::{MutablePhase, RegistryRecovery, decide_mutable_recovery};
 use noko_fsafe::{Identity, Root, SyncMode};
 use noko_workflow::model::WorkflowId;
+pub(super) use recovery::recover_all;
+use recovery::recover_one;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -15,6 +20,10 @@ pub enum MutableReplacePhase {
     OriginalBackedUp,
     PublishingReplacement,
     ReplacementPublished,
+    /// Hook after the replacement rename has been synced.
+    ReplacementRenamed,
+    /// Receipt durably published before terminal journal phase.
+    ReceiptPublished,
     /// Authenticated original restored; cleanup may be retried.
     CleanupRestored,
     /// Authenticated replacement published; cleanup may be retried.
@@ -34,7 +43,9 @@ impl MutableReplacePhase {
             Self::OriginalBackedUp => MutablePhase::OriginalBackedUp,
             Self::PublishingReplacement => MutablePhase::PublishingReplacement,
             Self::ReplacementPublished => MutablePhase::ReplacementPublished,
-            Self::CleanupRestored
+            Self::ReplacementRenamed
+            | Self::ReceiptPublished
+            | Self::CleanupRestored
             | Self::CleanupPublished
             | Self::RetirementPrepared
             | Self::RetirementRenamed
@@ -58,6 +69,8 @@ struct Record {
     history_binding: Option<super::history::HistoryBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retirement: Option<super::retirement::Proof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation: Option<super::PinOperation>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -188,7 +201,13 @@ pub(super) fn private_directory(root: &Root) -> Result<(), MutableError> {
     Ok(())
 }
 pub(super) fn ensure_layout(state: &Root) -> Result<(), MutableError> {
-    for name in ["staging", "backups", "record-staging", "retirement"] {
+    for name in [
+        "staging",
+        "backups",
+        "record-staging",
+        "retirement",
+        "receipts",
+    ] {
         if !exists(state, name)? {
             state.mkdir_at(name, 0o700)?;
             state.sync_dir(SyncMode::StandardFsync)?;
@@ -214,6 +233,7 @@ enum Change<'a> {
         expected: &'a str,
         target: Option<(Identity, bool)>,
         transform: &'a Transform<'a>,
+        operation: Option<&'a super::PinOperation>,
     },
 }
 
@@ -256,6 +276,8 @@ impl Drop for Workspace {
     }
 }
 
+type PublicationFence<'a> = dyn Fn(&str, &super::PinOperation) -> Result<(), MutableError> + 'a;
+
 impl MutableRegistry {
     /// Replace an existing mutable workflow with a validated authored directory.
     pub fn replace(
@@ -293,6 +315,7 @@ impl MutableRegistry {
                 expected,
                 target: None,
                 transform,
+                operation: None,
             },
             active,
             &|_| Ok(()),
@@ -313,9 +336,38 @@ impl MutableRegistry {
                 expected,
                 target: Some((identity, require_active)),
                 transform,
+                operation: None,
             },
             active,
             &|_| Ok(()),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_pinned_definition_locked(
+        &self,
+        session: &CatalogSession<'_>,
+        (workflow_id, identity, expected, require_active): (&str, Identity, &str, bool),
+        active: &impl Fn(&str) -> bool,
+        transform: &impl Fn(&[u8], &Root) -> Result<Vec<u8>, MutableError>,
+        operation: &super::PinOperation,
+        fence: &dyn Fn(&str, &super::PinOperation) -> Result<(), MutableError>,
+        hook: &impl Fn(MutableReplacePhase) -> Result<(), MutableError>,
+    ) -> Result<String, MutableError> {
+        super::pin_receipt::validate(operation)?;
+        self.replace_inner_locked(
+            session,
+            workflow_id,
+            Change::Definition {
+                expected,
+                target: Some((identity, require_active)),
+                transform,
+                operation: Some(operation),
+            },
+            active,
+            hook,
+            Some(fence),
         )
     }
 
@@ -328,7 +380,7 @@ impl MutableRegistry {
     ) -> Result<String, MutableError> {
         super::validate_workflow_id(workflow_id).map_err(|_| MutableError::Invalid)?;
         let session = self.catalog_session()?;
-        self.replace_inner_locked(&session, workflow_id, change, active, hook)
+        self.replace_inner_locked(&session, workflow_id, change, active, hook, None)
     }
 
     pub(crate) fn replace_locked(
@@ -344,6 +396,7 @@ impl MutableRegistry {
             Change::Directory(source),
             active,
             &|_| Ok(()),
+            None,
         )
         .map(|_| ())
     }
@@ -368,6 +421,7 @@ impl MutableRegistry {
             },
             active,
             &|_| Ok(()),
+            None,
         )?;
         Ok(super::MutableRegistration {
             workflow_id: workflow,
@@ -383,6 +437,7 @@ impl MutableRegistry {
         change: Change<'_>,
         active: &impl Fn(&str) -> bool,
         hook: &impl Fn(MutableReplacePhase) -> Result<(), MutableError>,
+        fence: Option<&PublicationFence<'_>>,
     ) -> Result<String, MutableError> {
         if !std::ptr::eq(self, session.owner) {
             return Err(MutableError::Invalid);
@@ -573,6 +628,14 @@ impl MutableRegistry {
                 return Err(error);
             }
         };
+        let operation = match &change {
+            Change::Definition { operation, .. } => *operation,
+            _ => None,
+        };
+        if operation.is_some_and(|op| op.new_revision != revision) {
+            remove_dir(state, &staging)?;
+            return Err(MutableError::OperationConflict);
+        }
         let bound_history_home = history_home(self)?;
         if let Err(error) = super::history::capture(
             (&self.history_home, self.clock.as_ref()),
@@ -609,9 +672,16 @@ impl MutableRegistry {
             history_home: Some(bound_history_home),
             history_binding: Some(history_binding),
             retirement: None,
+            operation: operation.cloned(),
         };
         persist(state, &record)?;
         hook(MutableReplacePhase::Prepared)?;
+        if let (Some(fence), Some(operation)) = (fence, operation)
+            && fence(&record.id, operation).is_err()
+        {
+            recover_one(registry, state, self, &record, &|_| Ok(()))?;
+            return Err(MutableError::OperationConflict);
+        }
         phase(
             state,
             &mut record,
@@ -634,6 +704,7 @@ impl MutableRegistry {
         )?;
         registry.rename_exclusive(&format!(".registry-state/{staging}"), workflow_id)?;
         sync(registry, state)?;
+        hook(MutableReplacePhase::ReplacementRenamed)?;
         if transaction_digest(&registry.open_dir(workflow_id)?)? != record.after {
             return Err(MutableError::Invalid);
         }
@@ -649,327 +720,4 @@ impl MutableRegistry {
         }
         Ok(revision)
     }
-}
-enum PendingRecord {
-    Replace(Record),
-    Delete(super::delete::Record),
-    Register(super::registration::Record),
-}
-impl PendingRecord {
-    fn workflow_id(&self) -> &str {
-        match self {
-            Self::Replace(record) => &record.workflow_id,
-            Self::Delete(record) => &record.workflow_id,
-            Self::Register(record) => &record.workflow_id,
-        }
-    }
-}
-/// Recover pending replacements while the catalog lock is held.
-pub(super) fn recover_all(
-    registry: &Root,
-    state: &Root,
-    owner: &MutableRegistry,
-) -> Result<(), MutableError> {
-    let names = state.names_at("transactions")?;
-    if names.is_empty() {
-        super::retirement::preflight_namespace(state, &[])?;
-        return Ok(());
-    }
-    let transactions = state.open_dir("transactions")?;
-    private_directory(&transactions)?;
-    private_directory(&state.open_dir("staging")?)?;
-    private_directory(&state.open_dir("backups")?)?;
-    let locks = state.open_dir("locks")?;
-    let mut records = Vec::new();
-    for name in names {
-        let info = transactions.stat_at(&name)?.info;
-        if info.kind != noko_fsafe::FileKind::Regular
-            || info.uid != noko_fsafe::current_euid()
-            || info.mode & 0o077 != 0
-            || info.nlink != 1
-        {
-            return Err(MutableError::RecoveryRequired);
-        }
-        let raw = transactions.read_file(&name, 65536)?;
-        let json: serde_json::Value = serde_json::from_slice(&raw)?;
-        if json
-            .get("record")
-            .and_then(|v| v.get("operation"))
-            .and_then(|v| v.as_str())
-            == Some("register")
-        {
-            let record = super::registration::decode(&name, &raw, owner)?;
-            if records
-                .iter()
-                .any(|existing: &PendingRecord| existing.workflow_id() == record.workflow_id)
-            {
-                return Err(MutableError::RecoveryRequired);
-            }
-            records.push(PendingRecord::Register(record));
-            continue;
-        }
-        if json
-            .get("record")
-            .and_then(|value| value.get("operation"))
-            .and_then(|value| value.as_str())
-            == Some("delete")
-        {
-            let record = super::delete::decode(&name, &raw)?;
-            if records
-                .iter()
-                .any(|existing: &PendingRecord| existing.workflow_id() == record.workflow_id)
-            {
-                return Err(MutableError::RecoveryRequired);
-            }
-            records.push(PendingRecord::Delete(record));
-            continue;
-        }
-        let envelope: Envelope = serde_json::from_slice(&raw)?;
-        if serde_json::to_vec(&envelope)? != raw {
-            return Err(MutableError::RecoveryRequired);
-        }
-        let record = envelope.record;
-        if name != format!("{}.json", record.id)
-            || uuid::Uuid::parse_str(&record.id)
-                .ok()
-                .map(|v| v.to_string())
-                != Some(record.id.clone())
-            || super::validate_workflow_id(&record.workflow_id).is_err()
-            || envelope.checksum != hex(&serde_json::to_vec(&record)?)
-            || records
-                .iter()
-                .any(|existing: &PendingRecord| existing.workflow_id() == record.workflow_id)
-        {
-            return Err(MutableError::RecoveryRequired);
-        }
-        records.push(PendingRecord::Replace(record));
-    }
-    let proofs: Vec<_> = records
-        .iter()
-        .map(|record| match record {
-            PendingRecord::Replace(r) => (r.id.as_str(), r.retirement.as_ref()),
-            PendingRecord::Delete(r) => (r.id.as_str(), r.retirement.as_ref()),
-            PendingRecord::Register(r) => (r.id.as_str(), r.retirement.as_ref()),
-        })
-        .collect();
-    super::retirement::preflight_namespace(state, &proofs)?;
-    records.sort_by_key(|record| owner.origin(record.workflow_id()));
-    let activation = if records.iter().any(|record| {
-        matches!(
-            record,
-            PendingRecord::Delete(_) | PendingRecord::Register(_)
-        )
-    }) {
-        Some(super::delete::activation(owner, false)?)
-    } else {
-        None
-    };
-    let mut guards = Vec::new();
-    for record in &records {
-        let lock_name = format!(
-            "{}.lock",
-            hex(owner.origin(record.workflow_id()).as_bytes())
-        );
-        if !exists(&locks, &lock_name)? {
-            return Err(MutableError::RecoveryRequired);
-        }
-        guards.push(lock(state, &format!("locks/{lock_name}"))?);
-    }
-    for record in &records {
-        match record {
-            PendingRecord::Replace(record) => {
-                verify_history_binding(owner, state, record)?;
-                observe(registry, state, record)?;
-            }
-            PendingRecord::Register(record) => super::registration::observe(
-                registry,
-                state,
-                owner,
-                activation.as_ref().ok_or(MutableError::RecoveryRequired)?,
-                record,
-            )?,
-            PendingRecord::Delete(record) => super::delete::observe(
-                registry,
-                state,
-                owner,
-                activation.as_ref().ok_or(MutableError::RecoveryRequired)?,
-                record,
-            )?,
-        }
-    }
-    // Older journals predate record-staging; create it only after preflight.
-    ensure_layout(state)?;
-    for record in &records {
-        match record {
-            PendingRecord::Replace(record) => {
-                recover_one(registry, state, owner, record, &|_| Ok(()))?
-            }
-            PendingRecord::Register(record) => super::registration::recover(
-                registry,
-                state,
-                owner,
-                activation.as_ref().ok_or(MutableError::RecoveryRequired)?,
-                record,
-                &|_| Ok(()),
-            )?,
-            PendingRecord::Delete(record) => super::delete::recover(
-                registry,
-                state,
-                owner,
-                activation.as_ref().ok_or(MutableError::RecoveryRequired)?,
-                record,
-                &|_| Ok(()),
-            )?,
-        }
-    }
-    drop(guards);
-    Ok(())
-}
-fn observe(
-    registry: &Root,
-    state: &Root,
-    record: &Record,
-) -> Result<RegistryRecovery, MutableError> {
-    let source = match record.phase {
-        MutableReplacePhase::CleanupRestored => "staging",
-        MutableReplacePhase::CleanupPublished => "backups",
-        _ => "",
-    };
-    super::retirement::observe(
-        state,
-        &record.id,
-        source,
-        record.retirement.as_ref(),
-        !source.is_empty(),
-    )?;
-    let staging = state.open_dir("staging")?;
-    let backups = state.open_dir("backups")?;
-    let dest = exists(registry, &record.workflow_id)?;
-    let stage = exists(&staging, &record.id)?;
-    let backup = exists(&backups, &record.id)?;
-    let live_digest = if dest {
-        Some(transaction_digest(
-            &registry.open_dir(&record.workflow_id)?,
-        )?)
-    } else {
-        None
-    };
-    let stage_ok = !stage || transaction_digest(&staging.open_dir(&record.id)?)? == record.after;
-    let backup_ok = !backup || transaction_digest(&backups.open_dir(&record.id)?)? == record.before;
-    let replacement = live_digest.as_deref() == Some(record.after.as_str()) && !stage;
-    let live_ok = !dest || live_digest.as_deref() == Some(record.before.as_str()) || replacement;
-    let before_live = live_digest.as_deref() == Some(record.before.as_str());
-    let reachable = match record.phase {
-        MutableReplacePhase::Prepared => stage && dest && before_live && !backup,
-        MutableReplacePhase::MovingOriginal => {
-            stage && ((dest && before_live && !backup) || (!dest && backup))
-        }
-        MutableReplacePhase::OriginalBackedUp => stage && !dest && backup,
-        MutableReplacePhase::PublishingReplacement => {
-            (stage && !dest && backup) || (!stage && replacement && backup)
-        }
-        MutableReplacePhase::ReplacementPublished => !stage && replacement && backup,
-        MutableReplacePhase::CleanupRestored => dest && before_live && !backup,
-        MutableReplacePhase::CleanupPublished => dest && replacement && !stage,
-        MutableReplacePhase::RetirementPrepared
-        | MutableReplacePhase::RetirementRenamed
-        | MutableReplacePhase::RetirementRemoved => false,
-    };
-    if matches!(
-        record.phase,
-        MutableReplacePhase::CleanupRestored | MutableReplacePhase::CleanupPublished
-    ) {
-        return if reachable && stage_ok && backup_ok && live_ok {
-            Ok(RegistryRecovery::Finish)
-        } else {
-            Err(MutableError::RecoveryRequired)
-        };
-    }
-    let matches = reachable && stage_ok && backup_ok && live_ok && (stage || replacement);
-    let action = decide_mutable_recovery(
-        record
-            .phase
-            .decision()
-            .ok_or(MutableError::RecoveryRequired)?,
-        matches,
-        true,
-        dest,
-        backup,
-        replacement,
-    );
-    if action == RegistryRecovery::Ambiguous {
-        return Err(MutableError::RecoveryRequired);
-    }
-    Ok(action)
-}
-fn recover_one(
-    registry: &Root,
-    state: &Root,
-    owner: &MutableRegistry,
-    record: &Record,
-    hook: &impl Fn(MutableReplacePhase) -> Result<(), MutableError>,
-) -> Result<(), MutableError> {
-    let action = observe(registry, state, record)?;
-    verify_history_binding(owner, state, record)?;
-    if record.history
-        && action == RegistryRecovery::Finish
-        && record.phase != MutableReplacePhase::CleanupRestored
-    {
-        super::history::capture(
-            (&owner.history_home, owner.clock.as_ref()),
-            &owner.directory,
-            registry,
-            state,
-            &record.workflow_id,
-            &record.id,
-            false,
-        )?;
-        verify_history_binding(owner, state, record)?;
-    }
-    if action == RegistryRecovery::Restore {
-        let mut restoring = record.clone();
-        restoring.phase = MutableReplacePhase::MovingOriginal;
-        persist(state, &restoring)?;
-        registry.rename_exclusive(
-            &format!(".registry-state/backups/{}", record.id),
-            &record.workflow_id,
-        )?;
-        sync(registry, state)?;
-    }
-    let mut terminal = record.clone();
-    if !matches!(
-        record.phase,
-        MutableReplacePhase::CleanupRestored | MutableReplacePhase::CleanupPublished
-    ) {
-        terminal.phase = if action == RegistryRecovery::Finish {
-            MutableReplacePhase::CleanupPublished
-        } else {
-            MutableReplacePhase::CleanupRestored
-        };
-        persist(state, &terminal)?;
-    }
-    let source = if terminal.phase == MutableReplacePhase::CleanupPublished {
-        "backups"
-    } else {
-        "staging"
-    };
-    if terminal.retirement.is_none() {
-        terminal.retirement = super::retirement::proof(state, &terminal.id, source)?;
-        if terminal.retirement.is_some() {
-            persist(state, &terminal)?;
-            hook(MutableReplacePhase::RetirementPrepared)?;
-        }
-    }
-    if let Some(proof) = &terminal.retirement {
-        super::retirement::remove(state, &terminal.id, source, proof, || {
-            hook(MutableReplacePhase::RetirementRenamed)
-        })?;
-        hook(MutableReplacePhase::RetirementRemoved)?;
-    }
-    sync(registry, state)?;
-    state.unlink_at(&format!("transactions/{}.json", record.id))?;
-    state
-        .open_dir("transactions")?
-        .sync_dir(SyncMode::StandardFsync)?;
-    Ok(())
 }
