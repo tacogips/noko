@@ -845,4 +845,4 @@ Per wave constraints (no external `design-docs/qa/*` files required), all clarif
 
 ## Phase 7 serving and admission closeout
 
-The local CLI and serve share the production execution factory. Instance execution assemblies are built per launch; native node IDs that collide across workflows fail closed. Apple Container admission and D24 workspace shadowing follow D29. Instance/environment remote server selection and GraphQL manager controls are deferred to IMPL-11. GraphQL external fanout and inbound persona-router authority fail closed pending IMPL-11.
+The local CLI and serve share the production execution factory. Instance execution assemblies are built per launch; native node IDs that collide across workflows fail closed. Apple Container admission and D24 workspace shadowing follow D31. Instance/environment remote server selection and GraphQL manager controls are deferred to IMPL-11. GraphQL external fanout and inbound persona-router authority fail closed pending IMPL-11.

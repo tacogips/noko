@@ -65,7 +65,7 @@ Phase 6 closeout deferrals (ratified 2026-12-02; decisions recorded in the ledge
 | P6C-D4 | Cursor ACP launcher grant and TypeSafe registration | IMPL-07 |
 | P6C-D5 | Media residuals | IMPL-11 |
 
-D26 assigns MEDIA-0..8 to Phase 7: MEDIA-0 (docs) and MEDIA-1–3 in Wave 1, MEDIA-4–5 in Wave 2, MEDIA-6 after the composition root, MEDIA-7 Lima smoke, and MEDIA-8 after Apple Container admission. MEDIA-P6 covers the Phase 6 fail-closed host path. P7-23 delivered Apple Container admission; unsupported cases remain fail-closed. P7-3 owns authenticated owner composition; P7-15 owns the plugin exec handoff in `completed/p7-cli-noko-root.md`.
+D28 (planned as D26) assigns MEDIA-0..8 to Phase 7: MEDIA-0 (docs) and MEDIA-1–3 in Wave 1, MEDIA-4–5 in Wave 2, MEDIA-6 after the composition root, MEDIA-7 Lima smoke, and MEDIA-8 after Apple Container admission. MEDIA-P6 covers the Phase 6 fail-closed host path. P7-23 delivered Apple Container admission; unsupported cases remain fail-closed. P7-3 owns authenticated owner composition; P7-15 owns the plugin exec handoff in `completed/p7-cli-noko-root.md`.
 
 [D25](../design-docs/specs/decisions.md) governs execution in both the main checkout and the Phase 6 worktree. Where an older plan, dispatch file, design table or proof checklist disagrees, apply the [Bot/Drone design](../design-docs/specs/design-bot-drone-orchestration.md) and the scope below.
 

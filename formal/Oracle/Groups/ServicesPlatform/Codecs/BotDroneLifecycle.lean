@@ -35,4 +35,36 @@ def launchCodec : Codec.ObjectCodec ResolvedLaunch := Codec.struct
 def approvalCodec : Codec.ObjectCodec ApprovalToken := Codec.struct
   [{name := "approvedDigest", encode := fun x => digestCodec.encode x.approvedDigest}, {name := "revoked", encode := fun x => toJson x.revoked}]
   (fun j => do return ⟨← digestCodec.decode (← j.getObjVal? "approvedDigest"), ← j.getObjValAs? Bool "revoked"⟩)
+def modeCodec : Codec.ObjectCodec ExecutionMode := Codec.variant
+  (fun x => (match x with | .directRun => "directRun" | .serve => "serve", Json.mkObj []))
+  [{kind := "directRun", keys := [], decode := fun _ => pure .directRun}, {kind := "serve", keys := [], decode := fun _ => pure .serve}]
+def roleCodec : Codec.ObjectCodec InstanceRole := Codec.variant
+  (fun x => (match x with | .mainBot => "mainBot" | .knowledgeBot => "knowledgeBot" | .drone => "drone" | .systemSupervisor => "systemSupervisor", Json.mkObj []))
+  [{kind := "mainBot", keys := [], decode := fun _ => pure .mainBot}, {kind := "knowledgeBot", keys := [], decode := fun _ => pure .knowledgeBot}, {kind := "drone", keys := [], decode := fun _ => pure .drone}, {kind := "systemSupervisor", keys := [], decode := fun _ => pure .systemSupervisor}]
+def monitorConfigCodec : Codec.ObjectCodec MonitorConfig := Codec.struct
+  [{name := "checkIntervalSeconds", encode := fun x => Codec.encodeU64 x.checkIntervalSeconds}, {name := "maxInterventions", encode := fun x => Codec.encodeU64 x.maxInterventions}, {name := "maxInstanceRestarts", encode := fun x => Codec.encodeU64 x.maxInstanceRestarts}]
+  (fun j => do return ⟨← Codec.u64 (← j.getObjVal? "checkIntervalSeconds"), ← Codec.u64 (← j.getObjVal? "maxInterventions"), ← Codec.u64 (← j.getObjVal? "maxInstanceRestarts")⟩)
+def monitorCapsCodec : Codec.ObjectCodec MonitorCapabilities := Codec.struct
+  [{name := "writesWorkspace", encode := fun x => toJson x.writesWorkspace}, {name := "writesExternal", encode := fun x => toJson x.writesExternal}]
+  (fun j => do return ⟨← j.getObjValAs? Bool "writesWorkspace", ← j.getObjValAs? Bool "writesExternal"⟩)
+def supervisionCodec : Codec.ObjectCodec TargetSupervisionRecord := Codec.struct
+  [{name := "targetEpoch", encode := fun x => Codec.encodeU64 x.targetEpoch}, {name := "state", encode := fun x => stateCodec.encode x.state}, {name := "teardownConfirmed", encode := fun x => toJson x.teardownConfirmed}, {name := "interventionsUsed", encode := fun x => Codec.encodeU64 x.interventionsUsed}, {name := "restartsUsed", encode := fun x => Codec.encodeU64 x.restartsUsed}, {name := "monitorEpoch", encode := fun x => Codec.encodeU64 x.monitorEpoch}, {name := "hasMonitor", encode := fun x => toJson x.hasMonitor}]
+  (fun j => do return ⟨← Codec.u64 (← j.getObjVal? "targetEpoch"), ← stateCodec.decode (← j.getObjVal? "state"), ← j.getObjValAs? Bool "teardownConfirmed", ← Codec.u64 (← j.getObjVal? "interventionsUsed"), ← Codec.u64 (← j.getObjVal? "restartsUsed"), ← Codec.u64 (← j.getObjVal? "monitorEpoch"), ← j.getObjValAs? Bool "hasMonitor"⟩)
+def handoverCodec : Codec.ObjectCodec HandoverBundle := Codec.struct
+  [{name := "sourceEpoch", encode := fun x => Codec.encodeU64 x.sourceEpoch}, {name := "redacted", encode := fun x => toJson x.redacted}, {name := "includesSessionContext", encode := fun x => toJson x.includesSessionContext}, {name := "includesWorkflowLogs", encode := fun x => toJson x.includesWorkflowLogs}]
+  (fun j => do return ⟨← Codec.u64 (← j.getObjVal? "sourceEpoch"), ← j.getObjValAs? Bool "redacted", ← j.getObjValAs? Bool "includesSessionContext", ← j.getObjValAs? Bool "includesWorkflowLogs"⟩)
+def actionCodec : Codec.ObjectCodec MonitorAction := Codec.variant
+  (fun x => match x with
+    | .noop => ("noop", Json.mkObj [])
+    | .cleanupMonitor => ("cleanupMonitor", Json.mkObj [])
+    | .interveneSession => ("interveneSession", Json.mkObj [])
+    | .requestTeardownBeforeRestart => ("requestTeardownBeforeRestart", Json.mkObj [])
+    | .handoverRestart n => ("handoverRestart", Json.mkObj [("newEpoch", Codec.encodeU64 n)])
+    | .escalateOperator => ("escalateOperator", Json.mkObj []))
+  [{kind := "noop", keys := [], decode := fun _ => pure .noop},
+   {kind := "cleanupMonitor", keys := [], decode := fun _ => pure .cleanupMonitor},
+   {kind := "interveneSession", keys := [], decode := fun _ => pure .interveneSession},
+   {kind := "requestTeardownBeforeRestart", keys := [], decode := fun _ => pure .requestTeardownBeforeRestart},
+   {kind := "handoverRestart", keys := ["newEpoch"], decode := fun j => do return .handoverRestart (← Codec.u64 (← j.getObjVal? "newEpoch"))},
+   {kind := "escalateOperator", keys := [], decode := fun _ => pure .escalateOperator}]
 end Oracle.Groups.ServicesPlatform.BotDroneLifecycle
