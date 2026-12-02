@@ -53,7 +53,14 @@ async fn rotate_dispatch_validates_scope_and_survives_reopen() {
     let clock = FakeClock::new(SystemClock.now());
     let workflow = WorkflowId::new("flow").unwrap();
     let host = || MemoryBuiltinWorkflow {
-        store: OwnerMemoryStore::new(&OwnerRoot::new(&root, "test-owner").unwrap(), &clock),
+        store: OwnerMemoryStore::new(
+            &OwnerRoot::new(
+                &root,
+                &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("test-owner"),
+            )
+            .unwrap(),
+            &clock,
+        ),
         workflow_id: workflow.clone(),
         allowed_memories: BTreeSet::from(["allowed".into()]),
         query_limits: Default::default(),

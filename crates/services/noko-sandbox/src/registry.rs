@@ -4,7 +4,10 @@ use std::{
 };
 
 use noko_fsafe::{FsafeError, OwnerCheck, Root, check_owner_policy, current_euid};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+pub mod store;
+pub use store::{ContainerRegistryStore, DefaultSelection, DefaultView, ProfileView};
 
 use crate::container::{
     ContainerError, ContainerInventory, ContainerRuntime, ContainerSelection, ContainerTarget,
@@ -34,7 +37,7 @@ pub struct ContainerRegistry {
     profiles: BTreeMap<String, Registration>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RegistryFile {
     default: Option<RegistryDefault>,
@@ -42,14 +45,14 @@ struct RegistryFile {
     profiles: BTreeMap<String, Registration>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 enum RegistryDefault {
     Profile(String),
     Runtime(Registration),
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Registration {
     runtime: ContainerRuntime,

@@ -1,4 +1,7 @@
 #![cfg(unix)]
+
+type Principal = noko_graphql::execution::ExecutionPrincipal;
+
 #[path = "execution_launch/claimed_suspension.rs"]
 mod claimed_suspension;
 #[path = "execution_launch/git_resume.rs"]
@@ -142,12 +145,8 @@ impl ExecutionFactory for Factory {
         })
     }
 }
-fn principal(id: &str) -> ExecutionPrincipal {
-    ExecutionPrincipal {
-        id: id.into(),
-        locally_trusted: true,
-        scope: Scope::Operate,
-    }
+fn principal(id: &str) -> Principal {
+    ExecutionPrincipal::for_test(id, Scope::Operate, true)
 }
 fn input() -> ExecuteWorkflowInput {
     ExecuteWorkflowInput {
@@ -351,8 +350,33 @@ async fn trusted_run_completes_and_denied_requests_do_not_launch() {
         }),
         clock,
     );
+    let rejection = provider
+        .execute_workflow(&principal(""), input())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(rejection.code, "INVALID_EXECUTION");
+    assert_eq!(rejection.message, "Owner identity is required");
+    store
+        .transaction(|tx| {
+            for table in [
+                "workflow_runtime_snapshots",
+                "workflow_runtime_executions",
+                "workflow_execution_owners",
+            ] {
+                let count: i64 = tx
+                    .connection()
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(count, 0, "unexpected persisted rows in {table}");
+            }
+            Ok(())
+        })
+        .unwrap();
     let mut denied = input();
-    denied.node_patch = Some(noko_graphql::registry::WorkflowJsonObject::new(json!({})).unwrap());
+    denied.bot_id = Some("bot".into());
     assert_eq!(
         provider
             .execute_workflow(&principal("owner"), denied)

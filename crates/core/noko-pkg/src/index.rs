@@ -18,7 +18,7 @@ use url::Url;
 
 pub(crate) const INDEX_LIMIT: u64 = 16 * 1024 * 1024;
 const RECORD_LIMIT: u64 = 1024 * 1024;
-const PACKAGE_LIMIT: usize = 100_000;
+pub(crate) const PACKAGE_LIMIT: usize = 100_000;
 
 /// Registry index or publication validation failure.
 #[derive(Debug, thiserror::Error)]

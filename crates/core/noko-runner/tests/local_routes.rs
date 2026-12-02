@@ -420,7 +420,6 @@ fn fanout_definition() -> WorkflowDefinition {
 fn unsupported_fanout_is_rejected_when_binding_local_routes() {
     let harness = Harness::new();
     for (field, value, reason) in [
-        ("externalWorkflowId", json!("remote"), "external"),
         (
             "writeOwnership",
             json!({"mode":"read-only"}),
@@ -431,30 +430,14 @@ fn unsupported_fanout_is_rejected_when_binding_local_routes() {
             json!({"pathsFrom":"/paths"}),
             "change_tracking",
         ),
-        ("failurePolicy", json!("fail-fast"), "failure_policy"),
-        ("concurrency", json!(2), "concurrency"),
-        (
-            "dependencies",
-            json!({"branchIdFrom":"/id","dependsOnFrom":"/depends"}),
-            "dependencies",
-        ),
-        ("itemVariable", json!("item"), "item_variable"),
-        (
-            "includeStepOutputs",
-            json!(["start"]),
-            "include_step_outputs",
-        ),
+        ("concurrency", json!(2), "concurrency_requires_read_only"),
     ] {
         let mut authored = json!({
             "id":"fixture", "nodes":[{"id":"start","kind":"agent"},{"id":"branch","kind":"projection"},{"id":"finish","kind":"projection"}],
             "transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"branch","joinStepId":"finish","fanoutDecl":{"groupId":"wave","itemsFrom":"/items"}}}]
         });
         let target = &mut authored["transitions"][0]["target"];
-        if field == "externalWorkflowId" {
-            target[field] = value;
-        } else {
-            target["fanoutDecl"][field] = value;
-        }
+        target["fanoutDecl"][field] = value;
         let definition =
             WorkflowDefinition::materialize(serde_json::from_value(authored).unwrap()).unwrap();
         let driver = harness.unbound_driver(definition, Value::Null);
@@ -470,9 +453,61 @@ fn unsupported_fanout_is_rejected_when_binding_local_routes() {
         );
     }
     let mut authored = serde_json::to_value(fanout_definition().authored()).unwrap();
+    authored["transitions"][0]["target"]["externalWorkflowId"] = json!("remote");
+    let definition =
+        WorkflowDefinition::materialize(serde_json::from_value(authored).unwrap()).unwrap();
+    let driver = harness.unbound_driver(definition, Value::Null);
+    assert!(LocalRoutePublisher::new(Arc::clone(&driver.workflow), &harness.payloads).is_ok());
+    assert!(driver.with_local_routes(&harness.payloads).is_ok());
+
+    for (field, value) in [
+        (
+            "dependencies",
+            json!({"branchIdFrom":"/id","dependsOnFrom":"/depends"}),
+        ),
+        ("itemVariable", json!("item")),
+        ("includeStepOutputs", json!(["start"])),
+    ] {
+        let mut authored = serde_json::to_value(fanout_definition().authored()).unwrap();
+        authored["transitions"][0]["target"]["fanoutDecl"][field] = value;
+        let definition =
+            WorkflowDefinition::materialize(serde_json::from_value(authored).unwrap()).unwrap();
+        let driver = harness.unbound_driver(definition, Value::Null);
+        assert!(
+            LocalRoutePublisher::new(Arc::clone(&driver.workflow), &harness.payloads).is_ok(),
+            "direct binding: {field}"
+        );
+        assert!(
+            driver.with_local_routes(&harness.payloads).is_ok(),
+            "driver binding: {field}"
+        );
+    }
+    let mut authored = serde_json::to_value(fanout_definition().authored()).unwrap();
     authored["transitions"][0]["target"]["fanoutDecl"]["concurrency"] = json!(1);
     let definition =
         WorkflowDefinition::materialize(serde_json::from_value(authored).unwrap()).unwrap();
+    let driver = harness.unbound_driver(definition, Value::Null);
+    assert!(LocalRoutePublisher::new(Arc::clone(&driver.workflow), &harness.payloads).is_ok());
+    assert!(driver.with_local_routes(&harness.payloads).is_ok());
+}
+
+#[test]
+fn parallel_fanout_with_read_only_metadata_is_admitted() {
+    let harness = Harness::new();
+    let definition = WorkflowDefinition::materialize(serde_json::from_value(json!({
+        "id":"fixture",
+        "nodes":[
+            {"id":"start","kind":"agent"},
+            {"id":"branch","kind":"agent", "agentSandbox":"read-only",
+             "agentToolPolicy":{"preset":"none"}},
+            {"id":"finish","kind":"projection"}
+        ],
+        "transitions":[
+            {"fromStepId":"start","target":{"kind":"fanout","targetStepId":"branch",
+                "joinStepId":"finish","fanoutDecl":{"groupId":"wave","itemsFrom":"/items","concurrency":2}}},
+            {"fromStepId":"branch","target":{"kind":"local","toStepId":"finish"}}
+        ]
+    })).unwrap()).unwrap();
     let driver = harness.unbound_driver(definition, Value::Null);
     assert!(LocalRoutePublisher::new(Arc::clone(&driver.workflow), &harness.payloads).is_ok());
     assert!(driver.with_local_routes(&harness.payloads).is_ok());

@@ -26,6 +26,7 @@ fn serialize_models<S: Serializer>(
         Backend::CodexAgent => "codex-agent",
         Backend::ClaudeCodeAgent => "claude-code-agent",
         Backend::CursorCliAgent => "cursor-cli-agent",
+        Backend::KiroAcpAgent => "kiro-acp-agent",
         Backend::OpenAi => "official/openai-sdk",
         Backend::Anthropic => "official/anthropic-sdk",
         Backend::Gemini => "official/gemini-sdk",

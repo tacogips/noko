@@ -11,7 +11,7 @@ use std::str::FromStr;
 
 proptest! {
     #[test]
-    fn vendor_roundtrips(index in 0usize..9) {
+    fn vendor_roundtrips(index in 0usize..Vendor::ALL.len()) {
         let vendor = Vendor::ALL[index];
         prop_assert_eq!(Vendor::from_str(vendor.as_str()), Ok(vendor));
         prop_assert!(!vendor.supports_mcp() || vendor.is_cli());
@@ -37,8 +37,30 @@ proptest! {
 
 #[test]
 fn vendor_capabilities_and_catalog_are_closed() {
-    assert_eq!(Vendor::ALL.len(), 10);
-    assert_eq!(Vendor::ALL.iter().filter(|v| v.is_cli()).count(), 5);
+    let expected = [
+        Vendor::ClaudeCode,
+        Vendor::Codex,
+        Vendor::Cursor,
+        Vendor::CursorAcp,
+        Vendor::KiroAcp,
+        Vendor::Antigravity,
+        Vendor::CursorApi,
+        Vendor::OpenAi,
+        Vendor::Anthropic,
+        Vendor::Gemini,
+        Vendor::OpenRouter,
+    ];
+    assert_eq!(
+        Vendor::ALL
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>(),
+        expected.into_iter().collect()
+    );
+    assert_eq!(Vendor::ALL.len(), expected.len());
+    for vendor in Vendor::ALL {
+        assert_eq!(Vendor::from_str(vendor.as_str()), Ok(vendor));
+    }
+    assert_eq!(Vendor::ALL.iter().filter(|v| v.is_cli()).count(), 6);
     assert_eq!(
         Vendor::ALL.iter().filter(|v| v.supports_models()).count(),
         5

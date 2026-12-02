@@ -154,12 +154,7 @@ fn profiles_mount_exact_domain_and_scope_boundaries() {
     let expectations: [(HostSurfaceProfile, &[Domain], usize, usize); 4] = [
         (ServeMachine, &[Console, Configuration], 15, 34),
         (ServeBrowser, &[Routine], 17, 39),
-        (
-            CliLibrary,
-            &[WorkflowExecution, Console, Configuration],
-            14,
-            33,
-        ),
+        (CliLibrary, &[Console, Configuration], 18, 34),
         (NokoApp, &[TaskHandover], 17, 39),
     ];
     for (profile, omitted, queries, mutations) in expectations {
@@ -177,6 +172,21 @@ fn profiles_mount_exact_domain_and_scope_boundaries() {
                 .count(),
             mutations
         );
+        for name in ["workflowSession", "sessionHealth", "sessionProgress"] {
+            let expected = (profile == CliLibrary).then_some(Scope::Read);
+            assert_eq!(profile.required_scope(RootKind::Query, name), expected);
+            assert_eq!(
+                profile
+                    .roots()
+                    .any(|root| root.kind == RootKind::Query && root.name == name),
+                profile == CliLibrary,
+                "{profile:?} {name}"
+            );
+            assert_eq!(
+                profile.root(RootKind::Query, name).map(|root| root.scope),
+                expected
+            );
+        }
         for field in root_fields() {
             let scope = (!omitted.contains(&field.domain)).then_some(field.scope);
             assert_eq!(profile.required_scope(field.kind, field.name), scope);

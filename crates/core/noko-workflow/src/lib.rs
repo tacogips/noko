@@ -1,5 +1,8 @@
 //! Phase 4A workflow crate.
 
+/// Identity used for trusted local host execution.
+pub const LOCAL_OWNER: &str = "local:owner";
+
 pub mod cron;
 pub mod decode;
 pub mod dynamic;

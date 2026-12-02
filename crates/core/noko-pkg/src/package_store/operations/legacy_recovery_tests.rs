@@ -20,6 +20,7 @@ fn prepared_canonical_migration_rejects_changed_legacy_bytes_before_cleanup() {
 
     let materialized = crate::materialize::source(&source, &project, None).unwrap();
     let candidate = Candidate {
+        registry: None,
         inspection: materialized.inspection(),
         source: materialized.source().clone(),
         branch: None,

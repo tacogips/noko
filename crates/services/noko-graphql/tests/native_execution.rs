@@ -397,11 +397,11 @@ impl ExecutionFactory for BaseFactory {
 }
 
 fn authorized_request(name: &str) -> Request {
-    mutation(name).data(ExecutionPrincipal {
-        id: "fixture-owner".into(),
-        locally_trusted: true,
-        scope: Scope::Operate,
-    })
+    mutation(name).data(ExecutionPrincipal::for_test(
+        "fixture-owner",
+        Scope::Operate,
+        true,
+    ))
 }
 
 fn mutation(name: &str) -> Request {

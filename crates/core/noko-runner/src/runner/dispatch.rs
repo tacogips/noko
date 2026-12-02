@@ -1,4 +1,6 @@
 //! Agent and standard I/O execution through monitored supervision.
+//! `MonitoredDriver` is a concrete leaf; external callee resolution is injected at
+//! the `DispatchDriver` layer above monitoring.
 
 use chrono::{DateTime, Utc};
 use noko_clock::Clock;
@@ -194,6 +196,11 @@ impl StepPolicyMonitoredDriver {
 }
 
 impl StepExecutionDriver for MonitoredDriver {
+    fn history_input(&self, step: &ValidatedStep, snapshot: &SessionSnapshot) -> Option<Value> {
+        self.nodes.get(&step.step.node_id)?;
+        noko_session::resolve_inbox(snapshot, &step.step.id).ok()
+    }
+
     fn requires_step_teardown_proof(&self, step: &ValidatedStep) -> bool {
         self.nodes.get(&step.step.node_id).is_some_and(|config| {
             let policy = match &config.kind {
@@ -273,7 +280,11 @@ impl MonitoredDriver {
             let progress = Arc::new(ProgressTracker::new(self.clock.clone()));
             let events = Arc::new(ReceiptedAttemptEventSink {
                 progress: progress.clone(),
-                receipt: self.receipt.clone(),
+                receipt: Arc::new(crate::dispatch::AttemptBoundReceipt::new(
+                    self.receipt.clone(),
+                    snapshot.session_id.clone(),
+                    execution_id.clone(),
+                )),
                 observer: self.observer.clone(),
             });
             let ctx = AttemptExecutionContext {
@@ -421,6 +432,25 @@ impl MonitoredDriver {
 }
 
 impl StepExecutionDriver for StepPolicyMonitoredDriver {
+    fn history_input(&self, step: &ValidatedStep, snapshot: &SessionSnapshot) -> Option<Value> {
+        match self.bindings.get(&step.step.id) {
+            Some((node, _)) if node == &step.step.node_id => {
+                self.driver.history_input(step, snapshot)
+            }
+            _ => None,
+        }
+    }
+
+    fn external_callees(
+        &self,
+    ) -> Option<&dyn crate::runner::fanout::external::ExternalCalleeResolver> {
+        self.driver.external_callees()
+    }
+
+    fn max_fanout_concurrency(&self) -> usize {
+        self.driver.max_fanout_concurrency()
+    }
+
     fn requires_step_teardown_proof(&self, step: &ValidatedStep) -> bool {
         self.driver.requires_step_teardown_proof(step)
     }

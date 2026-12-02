@@ -25,6 +25,8 @@ pub use application::{
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 pub use identity::{SERVER_ID_HEADER, ServerIdentity, ServerIdentityError};
 pub use listener::{ConnectionLimits, HTTP_MAX_HEADER_BYTES, bind_address, serve};
+#[cfg(unix)]
+pub use listener::{bind_private_unix, serve_unix};
 use subtle::ConstantTimeEq;
 
 pub(crate) use noko_plugin::invocation::PLUGIN_BEARER_PREFIX as PLUGIN_TOKEN_PREFIX;

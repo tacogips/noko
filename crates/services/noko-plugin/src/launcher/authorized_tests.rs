@@ -12,6 +12,15 @@ use std::{
 
 #[tokio::test]
 async fn manifest_changed_after_preparation_is_rejected_before_spawn() {
+    assert_revalidation_after_prepare(false).await;
+}
+
+#[tokio::test]
+async fn executable_changed_after_preparation_is_rejected_before_spawn() {
+    assert_revalidation_after_prepare(true).await;
+}
+
+async fn assert_revalidation_after_prepare(swap_executable: bool) {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let base = temp.path().canonicalize().unwrap();
     let app = base.join("app");
@@ -32,7 +41,7 @@ async fn manifest_changed_after_preparation_is_rejected_before_spawn() {
     .unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let manifest = root.join(MANIFEST_FILE);
-    fs::write(&manifest, "id = \"fixture\"\nname = \"Fixture\"\nversion = \"1.0.0\"\n[[actions]]\nname = \"run\"\nexecutable = \"bin/run\"\nworkflow_ids = [\"noko/fixture-run\"]\nsandbox = \"seatbelt\"\n").unwrap();
+    fs::write(&manifest, "id = \"fixture\"\nname = \"Fixture\"\nversion = \"1.0.0\"\n[[actions]]\nname = \"run\"\nexecutable = \"bin/run\"\nworkflow_ids = [\"noko/fixture-run\"]\n").unwrap();
     let store = PluginStore::create(&base.join("private")).unwrap();
     let admission =
         PluginAdmission::new(Platform::DarwinArm64, "1.0.0".parse().unwrap(), None).unwrap();
@@ -69,7 +78,14 @@ async fn manifest_changed_after_preparation_is_rejected_before_spawn() {
     let called = AtomicBool::new(false);
     let mutate = || {
         called.store(true, Ordering::SeqCst);
-        fs::write(&manifest, "changed").unwrap();
+        if swap_executable {
+            let replacement = root.join("bin/replacement");
+            fs::write(&replacement, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&replacement, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::rename(replacement, &executable).unwrap();
+        } else {
+            fs::write(&manifest, "changed").unwrap();
+        }
     };
     let mut launcher = PluginLauncher::new(&registry, &stores, &admission, &host);
     launcher.after_prepare = Some(&mutate);

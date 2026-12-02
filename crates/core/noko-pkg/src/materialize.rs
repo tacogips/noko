@@ -50,6 +50,7 @@ pub struct Materialized {
     root: PathBuf,
     inspection: PackageInspection,
     source: LockSource,
+    registry_id: Option<String>,
 }
 impl Materialized {
     pub fn root(&self) -> &Path {
@@ -57,6 +58,17 @@ impl Materialized {
     }
     pub fn inspection(&self) -> &PackageInspection {
         &self.inspection
+    }
+    pub fn registry_id(&self) -> Option<&str> {
+        self.registry_id.as_deref()
+    }
+    /// Attach the selected registry identity to an archive downloaded from that registry.
+    pub fn with_registry_id(mut self, registry_id: &str) -> Result<Self, MaterializeError> {
+        if self.source.kind != "Registry" || !crate::registries::valid_registry_id(registry_id) {
+            return Err(MaterializeError::LockMismatch);
+        }
+        self.registry_id = Some(registry_id.to_owned());
+        Ok(self)
     }
     pub fn source(&self) -> &LockSource {
         &self.source
@@ -137,6 +149,7 @@ fn finish(
         entry.verify_digest(inspection.digest())?;
     }
     Ok(Materialized {
+        registry_id: None,
         stage,
         root,
         inspection,
@@ -149,7 +162,26 @@ pub fn source(
     staging_parent: &Path,
     expected: Option<&LockEntry>,
 ) -> Result<Materialized, MaterializeError> {
-    let reference = source.to_string_lossy().into_owned();
+    let source_path = source.canonicalize()?;
+    let base = staging_parent.canonicalize()?;
+    let mut from = base.components().peekable();
+    let mut to = source_path.components().peekable();
+    while from.peek().is_some() && from.peek() == to.peek() {
+        from.next();
+        to.next();
+    }
+    let mut relative = PathBuf::new();
+    for _ in from {
+        relative.push("..");
+    }
+    relative.extend(to);
+    if relative.as_os_str().is_empty() {
+        relative.push(".");
+    }
+    let reference = relative
+        .to_str()
+        .ok_or(MaterializeError::LockMismatch)?
+        .to_owned();
     if let Some(entry) = expected
         && (entry.source.kind != "Source" || entry.source.reference.as_deref() != Some(&reference))
     {
@@ -160,17 +192,48 @@ pub fn source(
     let archive_path = stage.path().join("source.zip");
     archive::pack_archive(source, &archive_path)?;
     let root = archive::extract_package_archive(&archive_path, &stage.path().join("tree"))?;
-    let result = finish(
-        stage,
-        root,
-        provenance("Source", Some(source.to_string_lossy().into_owned())),
-        expected,
-    )?;
+    let result = finish(stage, root, provenance("Source", Some(reference)), expected)?;
     if original.digest() != result.inspection.digest() {
         return Err(MaterializeError::InvalidPackage);
     }
     Ok(result)
 }
+/// Materialize a directory selected from a named local registry, preserving its provenance.
+pub fn registry_directory(
+    source_path: &Path,
+    registry_root: &Path,
+    staging_parent: &Path,
+    registry_id: &str,
+    expected: Option<&LockEntry>,
+) -> Result<Materialized, MaterializeError> {
+    let relative = source_path
+        .strip_prefix(registry_root)
+        .map_err(|_| MaterializeError::LockMismatch)?;
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(MaterializeError::LockMismatch);
+    }
+    let reference = relative.to_str().ok_or(MaterializeError::LockMismatch)?;
+    if let Some(entry) = expected
+        && (entry.registry.as_deref() != Some(registry_id)
+            || entry.source.kind != "Registry"
+            || entry.source.reference.as_deref() != Some(reference)
+            || entry.source.archive_digest.is_some())
+    {
+        return Err(MaterializeError::LockMismatch);
+    }
+    let mut result = source(source_path, staging_parent, None)?;
+    if let Some(entry) = expected {
+        entry.verify_digest(result.inspection.digest())?;
+    }
+    result.source = provenance("Registry", Some(reference.into()));
+    result.registry_id = Some(registry_id.into());
+    Ok(result)
+}
+
 /// Expand a caller-sealed archive, checking its exact bytes independently of its tree digest.
 pub fn archive(
     archive_path: &Path,
@@ -275,7 +338,7 @@ pub async fn registry(
     let mut source = provenance("Registry", Some(reference.into()));
     source.archive_digest_algorithm = Some("sha256".into());
     source.archive_digest = Some(digest);
-    let result = finish(stage, root, source, expected)?;
+    let mut result = finish(stage, root, source, expected)?;
     let manifests = result.inspection.manifests();
     let actual_name = manifests
         .workflow
@@ -284,6 +347,9 @@ pub async fn registry(
         .or_else(|| manifests.plugin.as_ref().map(|m| m.id.as_str()));
     if actual_name != Some(package_name) {
         return Err(MaterializeError::LockMismatch);
+    }
+    if let Some(registry_id) = expected.and_then(|entry| entry.registry.as_deref()) {
+        result = result.with_registry_id(registry_id)?;
     }
     Ok(result)
 }

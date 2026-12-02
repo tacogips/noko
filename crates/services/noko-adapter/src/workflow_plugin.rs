@@ -584,3 +584,6 @@ pub mod owned;
 
 mod queue;
 mod snapshot;
+
+mod owner;
+pub use owner::{AuthenticatedOwner, MintKey, OwnerError};

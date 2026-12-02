@@ -71,9 +71,11 @@ impl WorkflowRunner {
             runtime.default_step_timeout_ms,
             runtime.driver,
         )?;
+        crate::runner::fanout::external::admit_entry(self, &validated.workflow, runtime)?;
         if snapshot.workflow_id != validated.workflow.definition.authored().id
             || snapshot.current_step_id
-                != validated.workflow.steps.first().map(|s| s.step.id.clone())
+                != resolve_entry_step(&validated.workflow, &snapshot.metadata)?
+                    .or_else(|| validated.workflow.steps.first().map(|s| s.step.id.clone()))
             || !snapshot.executions.is_empty()
             || !snapshot.messages.is_empty()
         {

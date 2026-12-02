@@ -15,7 +15,9 @@ pub mod manifest;
 pub mod materialize;
 #[cfg(unix)]
 pub mod package_store;
+pub mod plugin_catalog;
 pub mod plugin_manifest;
+pub mod plugin_release;
 pub mod pluginverify;
 pub mod publish;
 pub mod registries;

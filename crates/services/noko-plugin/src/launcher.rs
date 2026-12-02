@@ -2,7 +2,11 @@
 
 #[cfg(all(test, target_os = "macos"))]
 mod authorized_tests;
+mod command;
 mod environment;
+mod event_host;
+mod event_stream;
+mod stream;
 mod supervise;
 
 use std::{
@@ -34,6 +38,11 @@ use crate::{
     registry::{PluginStoragePaths, PluginStore},
     resolution::{PluginResolver, ResolvedAction, ResolvedWorkflowAction},
 };
+
+pub use command::{CommandExit, CommandLaunchOptions};
+pub use event_host::{EventPluginHost, EventStreamRequest};
+pub use event_stream::{EventGrantRequest, EventStreamOptions, StreamEnd, StreamExit};
+pub use stream::{JsonlLineSink, JsonlStreamOptions};
 
 use environment::{BuildRuntime, ChildEnvironment, build_environment};
 
@@ -105,10 +114,18 @@ pub struct PluginProcessOutput {
 pub enum PluginLaunchError {
     #[error("plugin entry is unavailable or changed")]
     EntryUnavailable,
+    #[error("plugin command requires a plugin host API that plugin exec does not provide")]
+    HostScopesRequireIpc,
+    #[error("plugin action requests an unsupported sandbox mode")]
+    UnsupportedActionSandbox,
+    #[error("plugin hook grant does not permit the requested access")]
+    GrantDenied,
     #[error("plugin launch inputs exceed policy")]
     InvalidInput,
     #[error("plugin sandbox could not be prepared")]
     SandboxUnavailable,
+    #[error("plugin sandbox could not be prepared: {0}")]
+    SandboxPreparation(noko_sandbox::SandboxError),
     #[error("plugin authentication could not be issued")]
     CredentialUnavailable,
     #[error("plugin invocation was cancelled")]
@@ -161,6 +178,14 @@ struct Entry {
     build_runtime: Option<BuildRuntime>,
 }
 
+struct PreparedEntry {
+    prepared: noko_sandbox::PreparedPluginLaunch,
+    variables: Vec<(String, String)>,
+    deadline: Instant,
+    cancel: CancellationToken,
+    registration: InvocationRegistration,
+}
+
 impl<'a> PluginLauncher<'a> {
     pub fn new(
         registry: &'a PluginInvocationRegistry,
@@ -176,6 +201,53 @@ impl<'a> PluginLauncher<'a> {
             #[cfg(all(test, target_os = "macos"))]
             after_prepare: None,
         }
+    }
+
+    /// Run a previously authorized command under mandatory confinement. The caller
+    /// must check policy against the fixed argument prefix and all trailing arguments.
+    pub async fn run_command(
+        &self,
+        command: &crate::resolution::ResolvedCommand,
+        options: PluginLaunchOptions<'_>,
+        cancel: CancellationToken,
+    ) -> Result<PluginProcessOutput, PluginLaunchError> {
+        if cancel.is_cancelled() {
+            return Err(PluginLaunchError::Cancelled);
+        }
+        command
+            .require_current()
+            .map_err(|_| PluginLaunchError::EntryUnavailable)?;
+        let entry = Entry {
+            registration: InvocationEntry::for_resolved_command(command),
+            executable: command.pinned_executable().to_owned(),
+            identity: command.executable_identity(),
+            fixed_args: command.command().args.clone(),
+            mode: SandboxMode::Auto,
+            timeout_seconds: command.command().timeout_seconds,
+            root: command.plugin_root().to_owned(),
+            storage: command.storage_paths().clone(),
+            event: None,
+            build_runtime: None,
+        };
+        self.launch(entry, options, None, Instant::now(), cancel, || {
+            command
+                .require_current()
+                .map_err(|_| PluginLaunchError::EntryUnavailable)?;
+            let current = PluginResolver::new(self.stores, self.admission)
+                .resolve_command(&command.command().name)
+                .map_err(|_| PluginLaunchError::EntryUnavailable)?;
+            if current.plugin_id() != command.plugin_id()
+                || current.command() != command.command()
+                || current.pinned_executable() != command.pinned_executable()
+                || current.executable_identity() != command.executable_identity()
+                || current.plugin_root() != command.plugin_root()
+                || current.storage_paths() != command.storage_paths()
+            {
+                return Err(PluginLaunchError::EntryUnavailable);
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Re-resolve the canonical workflow action at handoff without rebinding its executable.
@@ -362,7 +434,7 @@ impl<'a> PluginLauncher<'a> {
             identity: action.executable_identity(),
             fixed_args: action.fixed_args().to_vec(),
             mode: action.sandbox_mode(),
-            timeout_seconds: action.timeout_seconds(),
+            timeout_seconds: Some(action.effective_timeout_seconds()),
             root: action.plugin_root().to_owned(),
             storage: action.storage_paths().clone(),
             event: None,
@@ -407,8 +479,38 @@ impl<'a> PluginLauncher<'a> {
         options: PluginLaunchOptions<'_>,
         cancel: CancellationToken,
     ) -> Result<PluginProcessOutput, PluginLaunchError> {
-        self.run_hook(store, plugin, Hook::Event(name, event), options, cancel)
-            .await
+        self.run_hook(
+            store,
+            plugin,
+            Hook::Event(name, event),
+            None,
+            options,
+            cancel,
+        )
+        .await
+    }
+
+    /// Launch an event hook only if its admitted manifest matches the subscription decision.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_event_for_digest(
+        &self,
+        store: &PluginStore,
+        plugin: &PluginId,
+        name: &str,
+        event: &serde_json::Value,
+        digest: crate::registry::ManifestDigest,
+        options: PluginLaunchOptions<'_>,
+        cancel: CancellationToken,
+    ) -> Result<PluginProcessOutput, PluginLaunchError> {
+        self.run_hook(
+            store,
+            plugin,
+            Hook::Event(name, event),
+            Some(digest),
+            options,
+            cancel,
+        )
+        .await
     }
 
     /// Supervise one named startup process until completion, cancellation or deadline.
@@ -420,7 +522,7 @@ impl<'a> PluginLauncher<'a> {
         options: PluginLaunchOptions<'_>,
         cancel: CancellationToken,
     ) -> Result<PluginProcessOutput, PluginLaunchError> {
-        self.run_hook(store, plugin, Hook::Startup(name), options, cancel)
+        self.run_hook(store, plugin, Hook::Startup(name), None, options, cancel)
             .await
     }
 
@@ -429,6 +531,7 @@ impl<'a> PluginLauncher<'a> {
         store: &PluginStore,
         plugin: &PluginId,
         hook: Hook<'_>,
+        expected_digest: Option<crate::registry::ManifestDigest>,
         options: PluginLaunchOptions<'_>,
         cancel: CancellationToken,
     ) -> Result<PluginProcessOutput, PluginLaunchError> {
@@ -447,6 +550,9 @@ impl<'a> PluginLauncher<'a> {
         let admitted = lifecycle
             .admit_enabled(plugin)
             .map_err(|_| PluginLaunchError::EntryUnavailable)?;
+        if expected_digest.is_some_and(|digest| digest != admitted.manifest_digest()) {
+            return Err(PluginLaunchError::EntryUnavailable);
+        }
         let manifest = admitted.manifest();
         let (selection, pin, arguments, timeout_seconds, event) = match hook {
             Hook::Event(name, payload) => {
@@ -455,6 +561,14 @@ impl<'a> PluginLauncher<'a> {
                     .iter()
                     .find(|event| event.name == name)
                     .ok_or(PluginLaunchError::EntryUnavailable)?;
+                if event.mode != crate::manifest::EventMode::Oneshot {
+                    return Err(PluginLaunchError::EntryUnavailable);
+                }
+                if options.network == NetworkPolicy::EgressAllowed
+                    && event.network != crate::manifest::NetworkGrant::Egress
+                {
+                    return Err(PluginLaunchError::GrantDenied);
+                }
                 (
                     ManifestEntry::Event(name),
                     admitted.event(name),
@@ -579,20 +693,59 @@ impl<'a> PluginLauncher<'a> {
         cancel: CancellationToken,
         revalidate: impl FnOnce() -> Result<(), PluginLaunchError>,
     ) -> Result<PluginProcessOutput, PluginLaunchError> {
+        let cancel = cancel.child_token();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let prepared_entry = self
+            .prepare_entry_launch(&entry, options, stdin, started, cancel, revalidate)
+            .await?;
+        let PreparedEntry {
+            prepared,
+            variables,
+            deadline,
+            cancel,
+            registration,
+        } = prepared_entry;
+        let lease = self
+            .registry
+            .issue(registration, Instant::now().into_std())
+            .map_err(|_| PluginLaunchError::CredentialUnavailable)?;
+        let registry = self.registry.clone();
+        tokio::spawn(supervise::run(
+            registry,
+            lease,
+            prepared,
+            variables,
+            cancel,
+            deadline,
+            entry.build_runtime,
+        ))
+        .await
+        .map_err(|_| PluginLaunchError::ProcessFailed)?
+    }
+
+    async fn prepare_entry_launch(
+        &self,
+        entry: &Entry,
+        options: PluginLaunchOptions<'_>,
+        stdin: Option<&[u8]>,
+        started: Instant,
+        cancel: CancellationToken,
+        revalidate: impl FnOnce() -> Result<(), PluginLaunchError>,
+    ) -> Result<PreparedEntry, PluginLaunchError> {
         let timeout = entry.timeout_seconds.map_or(options.timeout, |seconds| {
             options.timeout.min(Duration::from_secs(seconds))
         });
         let deadline = started
             .checked_add(timeout)
             .ok_or(PluginLaunchError::InvalidInput)?;
-        let mut command = build_command(&entry, options.arguments)?;
+        let mut command = build_command(entry, options.arguments)?;
         command.stdin = stdin.map(<[u8]>::to_vec);
         let ChildEnvironment {
             host,
             variables,
             read_paths,
             write_paths,
-        } = build_environment(self.host, &entry, &options)?;
+        } = build_environment(self.host, entry, &options)?;
         let root_access = if entry.build_runtime.is_some() {
             PluginRootAccess::Writable
         } else {
@@ -614,7 +767,6 @@ impl<'a> PluginLauncher<'a> {
             environment: Default::default(),
         };
         let cancel = cancel.child_token();
-        let _cancel_on_drop = cancel.clone().drop_guard();
         supervise::check_time(&cancel, deadline)?;
         let mut preparation = tokio::spawn({
             let cancel = cancel.clone();
@@ -644,8 +796,8 @@ impl<'a> PluginLauncher<'a> {
                 return Err(PluginLaunchError::Timeout);
             }
             result = &mut preparation => {
-                result.map_err(|_| PluginLaunchError::SandboxUnavailable)?
-                    .map_err(|_| PluginLaunchError::SandboxUnavailable)?
+                result.map_err(|_| PluginLaunchError::sandbox_blocked("preparation task failed"))?
+                    .map_err(PluginLaunchError::SandboxPreparation)?
             }
         };
         #[cfg(all(test, target_os = "macos"))]
@@ -655,28 +807,19 @@ impl<'a> PluginLauncher<'a> {
         revalidate()?;
         supervise::check_time(&cancel, deadline)?;
         let registration = InvocationRegistration {
-            entry: entry.registration,
+            entry: entry.registration.clone(),
             workflow_session_id: options.workflow_session_id,
             caller_ceiling: options.caller_ceiling,
             confinement_established: true,
             expires_at: deadline.into_std(),
         };
-        let lease = self
-            .registry
-            .issue(registration, Instant::now().into_std())
-            .map_err(|_| PluginLaunchError::CredentialUnavailable)?;
-        let registry = self.registry.clone();
-        tokio::spawn(supervise::run(
-            registry,
-            lease,
+        Ok(PreparedEntry {
             prepared,
             variables,
-            cancel,
             deadline,
-            entry.build_runtime,
-        ))
-        .await
-        .map_err(|_| PluginLaunchError::ProcessFailed)?
+            cancel,
+            registration,
+        })
     }
 }
 
@@ -731,5 +874,49 @@ impl ConfinedBuildRunner for SupervisedPluginBuildRunner<'_> {
             return Err(BuildHookFailure);
         }
         Ok(())
+    }
+}
+
+impl PluginLaunchError {
+    fn sandbox_blocked(reason: &'static str) -> Self {
+        Self::SandboxPreparation(noko_sandbox::SandboxError::PolicyBlocked(reason))
+    }
+}
+
+fn require_auto_action_sandbox(mode: SandboxMode) -> Result<(), PluginLaunchError> {
+    if mode == SandboxMode::Auto {
+        Ok(())
+    } else {
+        Err(PluginLaunchError::UnsupportedActionSandbox)
+    }
+}
+
+#[cfg(test)]
+mod action_policy_tests {
+    use super::*;
+
+    #[test]
+    fn action_sandbox_must_be_auto() {
+        assert_eq!(require_auto_action_sandbox(SandboxMode::Auto), Ok(()));
+        for mode in [
+            SandboxMode::Seatbelt,
+            SandboxMode::Bubblewrap,
+            SandboxMode::Container,
+        ] {
+            assert_eq!(
+                require_auto_action_sandbox(mode),
+                Err(PluginLaunchError::UnsupportedActionSandbox)
+            );
+        }
+    }
+
+    #[test]
+    fn action_timeout_defaults_to_120_seconds() {
+        let action: crate::manifest::Action =
+            toml::from_str("name = 'run'\nexecutable = 'bin/run'\n").unwrap();
+        assert_eq!(action.effective_timeout_seconds(), 120);
+        let mut action = action;
+        action.timeout_seconds = Some(42);
+        assert_eq!(action.effective_timeout_seconds(), 42);
     }
 }

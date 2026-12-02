@@ -1,6 +1,10 @@
 //! Isolated workflow execution and session-control GraphQL boundary.
 pub use noko_retention::exec_lock::SessionExecutionLockRegistry;
 
+mod principal;
+use noko_adapter::workflow_plugin::AuthenticatedOwner;
+pub use principal::ExecutionPrincipal;
+
 mod builtin_dispatch;
 pub use builtin_dispatch::{BuiltinDispatchFactory, BuiltinDispatchHost};
 
@@ -12,7 +16,9 @@ pub use route_witness::{CatalogGatherRouteWitness, DirectDriverRegistration};
 
 mod launch;
 mod read;
-pub use launch::{ExecutionFactory, SqliteExecutionProvider, TrustedWorkflow};
+pub use launch::{
+    ExecutionFactory, LaunchControls, LaunchLineage, SqliteExecutionProvider, TrustedWorkflow,
+};
 pub use read::SqliteExecutionReader;
 
 use std::sync::Arc;
@@ -52,14 +58,6 @@ pub struct TrustedInboundPersona {
     pub scope: String,
 }
 
-/// Transport-authenticated identity, never decoded from GraphQL input.
-#[derive(Clone)]
-pub struct ExecutionPrincipal {
-    pub id: String,
-    pub locally_trusted: bool,
-    pub scope: Scope,
-}
-
 #[derive(Debug, Clone, Copy, Enum, Eq, PartialEq)]
 pub enum StallStrategyInput {
     Nudge,
@@ -92,6 +90,17 @@ pub struct ExecuteWorkflowInput {
     pub default_timeout_ms: Option<i32>,
     pub bot_id: Option<String>,
     pub stall_recovery: Option<StallRecoveryInput>,
+}
+
+#[derive(Clone, Default, InputObject)]
+pub struct ExecuteWorkflowOptionsInput {
+    pub entry_step: Option<String>,
+}
+
+#[derive(Clone, Default, InputObject)]
+pub struct RerunSessionOptionsInput {
+    pub preserve_history: Option<bool>,
+    pub max_steps: Option<i32>,
 }
 
 #[derive(Clone, InputObject)]
@@ -195,11 +204,39 @@ pub trait ExecutionProvider: Send + Sync + 'static {
         principal: &ExecutionPrincipal,
         input: ExecuteWorkflowInput,
     ) -> Result<ExecuteWorkflowPayload, ExecutionRejection>;
+    async fn execute_workflow_with_options(
+        &self,
+        principal: &ExecutionPrincipal,
+        input: ExecuteWorkflowInput,
+        options: ExecuteWorkflowOptionsInput,
+    ) -> Result<ExecuteWorkflowPayload, ExecutionRejection> {
+        if options.entry_step.is_some() {
+            return Err(ExecutionRejection {
+                code: "UNSUPPORTED_OVERRIDE".into(),
+                message: "execution options are unsupported".into(),
+            });
+        }
+        self.execute_workflow(principal, input).await
+    }
     async fn rerun_session(
         &self,
         principal: &ExecutionPrincipal,
         input: RerunSessionInput,
     ) -> Result<SessionMutationPayload, ExecutionRejection>;
+    async fn rerun_session_with_options(
+        &self,
+        principal: &ExecutionPrincipal,
+        input: RerunSessionInput,
+        options: RerunSessionOptionsInput,
+    ) -> Result<SessionMutationPayload, ExecutionRejection> {
+        if options.preserve_history.is_some() || options.max_steps.is_some() {
+            return Err(ExecutionRejection {
+                code: "UNSUPPORTED_OVERRIDE".into(),
+                message: "rerun options are unsupported".into(),
+            });
+        }
+        self.rerun_session(principal, input).await
+    }
     async fn resume_session(
         &self,
         principal: &ExecutionPrincipal,
@@ -223,11 +260,34 @@ fn principal<'a>(
     local: bool,
 ) -> async_graphql::Result<&'a ExecutionPrincipal> {
     let principal = ctx.data::<ExecutionPrincipal>()?;
-    if !principal.scope.allows(scope) || (local && !principal.locally_trusted) {
+    if !principal.scope().allows(scope) || (local && !principal.locally_trusted()) {
         return Err(async_graphql::Error::new("scope_insufficient")
             .extend_with(|_, ext| ext.set("code", "scope_insufficient")));
     }
     Ok(principal)
+}
+
+pub(crate) async fn execute_workflow_checked(
+    provider: &dyn ExecutionProvider,
+    ctx: &Context<'_>,
+    mut input: ExecuteWorkflowInput,
+    options: Option<ExecuteWorkflowOptionsInput>,
+) -> async_graphql::Result<ExecuteWorkflowPayload> {
+    let principal = principal(ctx, Scope::Operate, false)?;
+    if let Some(bot) = input.bot_id.as_mut() {
+        *bot = bot.trim().to_owned();
+        if bot.is_empty() {
+            return Err(ExecutionRejection {
+                code: "INVALID_EXECUTION".into(),
+                message: "botId must not be blank".into(),
+            }
+            .graphql());
+        }
+    }
+    provider
+        .execute_workflow_with_options(principal, input, options.unwrap_or_default())
+        .await
+        .map_err(ExecutionRejection::graphql)
 }
 
 /// Query root for use in an isolated schema.
@@ -253,31 +313,23 @@ impl ExecutionMutation {
     async fn execute_workflow(
         &self,
         ctx: &Context<'_>,
-        mut input: ExecuteWorkflowInput,
+        input: ExecuteWorkflowInput,
+        options: Option<ExecuteWorkflowOptionsInput>,
     ) -> async_graphql::Result<ExecuteWorkflowPayload> {
-        let principal = principal(ctx, Scope::Operate, false)?;
-        if let Some(bot) = input.bot_id.as_mut() {
-            *bot = bot.trim().to_owned();
-            if bot.is_empty() {
-                return Err(ExecutionRejection {
-                    code: "INVALID_EXECUTION".into(),
-                    message: "botId must not be blank".into(),
-                }
-                .graphql());
-            }
-        }
-        self.0
-            .execute_workflow(principal, input)
-            .await
-            .map_err(ExecutionRejection::graphql)
+        execute_workflow_checked(self.0.as_ref(), ctx, input, options).await
     }
     async fn rerun_session(
         &self,
         ctx: &Context<'_>,
         input: RerunSessionInput,
+        options: Option<RerunSessionOptionsInput>,
     ) -> async_graphql::Result<SessionMutationPayload> {
         self.0
-            .rerun_session(principal(ctx, Scope::Operate, true)?, input)
+            .rerun_session_with_options(
+                principal(ctx, Scope::Operate, true)?,
+                input,
+                options.unwrap_or_default(),
+            )
             .await
             .map_err(ExecutionRejection::graphql)
     }

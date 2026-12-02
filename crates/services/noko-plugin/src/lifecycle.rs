@@ -3,7 +3,9 @@
 mod installed;
 mod pin;
 
-pub use installed::{BuildHookFailure, ConfinedBuildRunner, InstallOptions, StagedPluginBuild};
+pub use installed::{
+    BuildHookFailure, CatalogInstall, ConfinedBuildRunner, InstallOptions, StagedPluginBuild,
+};
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 

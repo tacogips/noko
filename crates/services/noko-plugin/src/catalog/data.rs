@@ -1,7 +1,7 @@
 use super::{OfficialBinding, binding};
 
-/// The 66 canonical built-in workflow action identifiers, in lexical order.
-pub const BUILTIN_WORKFLOW_IDS: [&str; 66] = [
+/// The 68 canonical built-in workflow action identifiers, in lexical order.
+pub const BUILTIN_WORKFLOW_IDS: [&str; 68] = [
     "noko/array-batch",
     "noko/array-gather",
     "noko/array-select",
@@ -37,6 +37,7 @@ pub const BUILTIN_WORKFLOW_IDS: [&str; 66] = [
     "noko/json-compose",
     "noko/json-route",
     "noko/json-transform",
+    "noko/kiro-sdk-worker",
     "noko/kv-delete",
     "noko/kv-get",
     "noko/kv-list",
@@ -63,6 +64,7 @@ pub const BUILTIN_WORKFLOW_IDS: [&str; 66] = [
     "noko/speech-to-text",
     "noko/text-to-speech",
     "noko/time-signal",
+    "noko/typesafe-decision",
     "noko/utterance-match",
     "noko/video-frames",
     "noko/web-collect",

@@ -1,4 +1,7 @@
 #![cfg(unix)]
+
+type Principal = noko_graphql::execution::ExecutionPrincipal;
+
 use noko_clock::{Clock, SystemClock};
 use noko_graphql::{
     Scope,
@@ -125,12 +128,8 @@ impl ExecutionFactory for Factory {
         })
     }
 }
-fn principal(id: &str) -> ExecutionPrincipal {
-    ExecutionPrincipal {
-        id: id.into(),
-        locally_trusted: true,
-        scope: Scope::Operate,
-    }
+fn principal(id: &str) -> Principal {
+    ExecutionPrincipal::for_test(id, Scope::Operate, true)
 }
 struct LocalRouteFactory(Factory);
 impl ExecutionFactory for LocalRouteFactory {
@@ -439,6 +438,24 @@ async fn graphql_rerun_runs_with_source_inbox_and_owner_bound_lineage() {
         assert_eq!(store.load(&source_id).unwrap(), tampered);
         assert_eq!(counts(), initial_counts);
     }
+    store.save(&before).unwrap();
+    let mut timeout_source = before.clone();
+    timeout_source.metadata["_nokoRecoveryWitness"]["defaultTimeoutMs"] = json!(30000);
+    let mut timeout_admission = commitment.clone();
+    timeout_admission["defaultTimeoutMs"] = json!(30000);
+    store.save(&timeout_source).unwrap();
+    admission::set_admission(&root, &source_id, &timeout_admission);
+    let rejected = schema
+        .execute(Request::new(mutation("wait")).data(principal("owner")))
+        .await;
+    assert_eq!(rejected.errors.len(), 1, "{:?}", rejected.errors);
+    assert!(
+        format!("{:?}", rejected.errors).contains("RERUN_TIMEOUT_UNSAFE"),
+        "{:?}",
+        rejected.errors
+    );
+    assert!(rejected.errors[0].message.contains("defaultTimeoutMs"));
+    admission::set_admission(&root, &source_id, &commitment);
     store.save(&before).unwrap();
     for (owner, step) in [("other", "wait"), ("owner", "absent")] {
         let rejected = schema
@@ -836,12 +853,8 @@ mod watchdog_rerun {
             Ok(self.monitored())
         }
     }
-    fn principal(id: &str) -> ExecutionPrincipal {
-        ExecutionPrincipal {
-            id: id.into(),
-            locally_trusted: true,
-            scope: Scope::Operate,
-        }
+    fn principal(id: &str) -> super::Principal {
+        ExecutionPrincipal::for_test(id, Scope::Operate, true)
     }
     fn input() -> ExecuteWorkflowInput {
         ExecuteWorkflowInput {

@@ -16,6 +16,8 @@ pub use native::{
     OwnedLinuxBrokerPort, take_quarantined_native_broker_recovery,
 };
 pub use native::{NativeAdapter, NativeHostConfig, NativeLifecycle};
+#[cfg(target_os = "macos")]
+pub use native_binding::bind_native_node_with_apple_admission;
 pub use native_binding::{NativeBindError, bind_native_node};
 pub use scenario::{ScenarioAdapter, ScenarioHostConfig};
 
@@ -55,3 +57,6 @@ pub mod git_transport_port;
 
 /// Host-owned Git transport binding and private receipt reconciliation.
 pub mod git_transport;
+
+/// Trusted monitored agent route construction.
+pub mod agent_routes;

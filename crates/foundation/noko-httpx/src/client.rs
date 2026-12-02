@@ -26,7 +26,7 @@ pub struct ClientOptions {
 }
 #[derive(Clone, Default)]
 pub struct HttpxClient {
-    options: ClientOptions,
+    pub(crate) options: ClientOptions,
 }
 pub trait HttpDoer: Send + Sync {
     fn execute<'a>(

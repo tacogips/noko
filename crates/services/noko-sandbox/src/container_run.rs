@@ -1,9 +1,23 @@
 //! Local-only execution for a host-resolved workflow container.
 
-#[cfg(any(target_os = "linux", all(test, unix)))]
+mod apple;
+#[cfg(target_os = "macos")]
+pub use apple::AppleRecoveryReport;
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) mod command;
 #[cfg(target_os = "linux")]
 mod linux;
+pub use apple::{
+    AppleAdmissionError, AppleCliConfig, AppleContainerAdmission, MountStagingCustody,
+    VerifiedAppleCli,
+};
+mod tool;
+#[cfg(all(test, unix))]
+mod tool_tests;
+pub use tool::{
+    ToolContainerProfile, ToolImage, ToolInvocation, inspect_tool_container, run_tool_container,
+};
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -16,6 +30,42 @@ use crate::{
     ContainerRuntime, EnvMap, HostPaths, ResolvedContainer, SandboxBackend, SandboxError,
     SandboxPolicy, WorkflowContainer,
 };
+
+/// Host operating system used by the container admission policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostOs {
+    Macos,
+    Linux,
+    Other,
+}
+
+impl HostOs {
+    /// Detect the operating system of this process.
+    #[must_use]
+    pub const fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Macos
+        } else if cfg!(target_os = "linux") {
+            Self::Linux
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Decide whether a runtime is admitted on the supplied host.
+#[must_use]
+pub const fn container_runtime_admitted(
+    runtime: ContainerRuntime,
+    os: HostOs,
+    apple_admitted: bool,
+) -> bool {
+    match (runtime, os) {
+        (ContainerRuntime::AppleContainer, HostOs::Macos) => apple_admitted,
+        (ContainerRuntime::Docker | ContainerRuntime::Podman, HostOs::Linux) => true,
+        _ => false,
+    }
+}
 
 /// Finite resource ceilings for one ephemeral workflow container.
 #[derive(Debug, Clone, Copy)]
@@ -153,6 +203,8 @@ fn select<'a>(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn require_local(runtime: ContainerRuntime, is_linux: bool) -> Result<(), SandboxError> {
     match runtime {
         ContainerRuntime::AppleContainer => Err(blocked(
@@ -177,21 +229,55 @@ pub async fn run_workflow_container(
     runner: &dyn ProcessRunner,
     cancel: CancellationToken,
 ) -> Result<RunResult, OciRunError> {
+    run_workflow_container_admitted(
+        decision, policy, host, limits, command, runner, cancel, None,
+    )
+    .await
+}
+
+/// Launch with an optional Apple admission. Apple runs require verified macOS
+/// CLI admission, staged mounts, and lifecycle cleanup.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_workflow_container_admitted(
+    decision: &WorkflowContainer<'_>,
+    policy: &SandboxPolicy,
+    host: &HostPaths,
+    limits: ContainerLimits,
+    command: CommandSpec,
+    runner: &dyn ProcessRunner,
+    cancel: CancellationToken,
+    apple_admission: Option<&AppleContainerAdmission>,
+) -> Result<RunResult, OciRunError> {
     let resolved = select(decision, policy, limits)?;
-    #[cfg(unix)]
-    if resolved.runtime() == ContainerRuntime::AppleContainer {
-        resolved
-            .apple_artifacts()
-            .map_err(|_| blocked("Apple Container artifact binding unavailable or changed"))?;
+    if !container_runtime_admitted(
+        resolved.runtime(),
+        HostOs::current(),
+        apple_admission.is_some(),
+    ) {
+        return Err(blocked(match resolved.runtime() {
+            ContainerRuntime::AppleContainer => "Apple Container is not admitted on this host",
+            ContainerRuntime::Docker | ContainerRuntime::Podman => {
+                "verified OCI bind mounts require a native Linux runtime"
+            }
+        })
+        .into());
     }
-    require_local(resolved.runtime(), cfg!(target_os = "linux"))?;
     #[cfg(target_os = "linux")]
     {
         linux::run(resolved, policy, host, limits, command, runner, cancel).await
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let admission = apple_admission
+            .ok_or_else(|| blocked("Apple Container is not admitted on this host"))?;
+        apple::launch::run(
+            resolved, policy, host, limits, command, runner, cancel, admission,
+        )
+        .await
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (host, command, runner, cancel);
-        Err(blocked("verified OCI bind mounts require a native Linux runtime").into())
+        Err(blocked("Apple Container is not admitted on this host").into())
     }
 }

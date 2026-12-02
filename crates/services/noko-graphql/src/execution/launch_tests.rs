@@ -196,11 +196,7 @@ impl Fixture {
         tokio::spawn(async move {
             provider
                 .stop_session(
-                    &ExecutionPrincipal {
-                        id: "owner".into(),
-                        locally_trusted: true,
-                        scope: crate::Scope::Operate,
-                    },
+                    &ExecutionPrincipal::for_test("owner", crate::Scope::Operate, true),
                     StopSessionInput {
                         workflow_id: "fixture".into(),
                         session_id: id,

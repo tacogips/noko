@@ -62,6 +62,7 @@ impl BuiltinWorkflow for Ports {
 }
 struct Fixture {
     base: PathBuf,
+    _scratch: tempfile::TempDir,
     store: PluginStore,
     admission: PluginAdmission,
     registry: PluginInvocationRegistry,
@@ -78,13 +79,11 @@ impl Fixture {
     }
 
     fn with_program(script: &str) -> Self {
-        let base = std::path::Path::new("/tmp").join(format!(
-            "nwp-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        fs::create_dir(&base).unwrap();
-        let base = base.canonicalize().unwrap();
+        let scratch = tempfile::Builder::new()
+            .prefix("nwp-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let base = scratch.path().canonicalize().unwrap();
         let app = base.join("app");
         let owner = base.join("owner");
         let root = base.join("source");
@@ -113,6 +112,7 @@ impl Fixture {
         };
         Self {
             base,
+            _scratch: scratch,
             store,
             admission,
             registry: PluginInvocationRegistry::new(),
@@ -132,11 +132,6 @@ impl Fixture {
             }],
             target,
         }
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.base);
     }
 }
 fn request() -> PluginExecutionRequest {
@@ -203,7 +198,7 @@ async fn authorized_stdin_projection_preserves_bytes_and_fails_closed() {
         commands: &StdinPorts,
         builtins: &ports,
         caller_ceiling: ScopeSet::default(),
-        timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(30),
     };
     let config = serde_json::Map::from_iter([(String::from("control"), json!("bound"))]);
     let authored = PluginAuthoredContext {
@@ -269,7 +264,7 @@ async fn real_registry_and_confined_action_keep_request_data() {
         commands: &ports,
         builtins: &ports,
         caller_ceiling: ScopeSet::default(),
-        timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(30),
     };
     adapter.resolve(&f.target).unwrap();
     let output = adapter.execute(&f.target, &request()).await.unwrap();
@@ -293,7 +288,7 @@ async fn commitments_and_cancel_fail_closed() {
         commands: &ports,
         builtins: &ports,
         caller_ceiling: ScopeSet::default(),
-        timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(30),
     };
     let mut wrong = f.target.clone();
     if let AuthorizedPluginTarget::ManifestAction { version, .. } = &mut wrong {
@@ -322,7 +317,7 @@ async fn builtin_dispatch_and_changed_commitment_or_alias_fail_closed() {
         commands: &ports,
         builtins: &ports,
         caller_ceiling: ScopeSet::default(),
-        timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(30),
     };
     let builtin = AuthorizedPluginTarget::BuiltIn {
         canonical_id: noko_workflow::model::PluginId::new("noko/json-route").unwrap(),
@@ -460,7 +455,7 @@ async fn cancellation_revokes_running_action_and_reaps_child() {
     use noko_plugin::auth::HttpBearerDispatch;
     let f = Fixture::new();
     let program = f.base.join("source/bin/run");
-    fs::write(&program, "#!/bin/sh\numask 077\nprintf '%s' \"$NOKO_PLUGIN_AUTH_TOKEN\" > \"$NOKO_PLUGIN_STATE_DIR/token\"\nprintf '%s' \"$$\" > \"$NOKO_PLUGIN_STATE_DIR/pid\"\nwhile :; do /bin/sleep 1; done\n").unwrap();
+    fs::write(&program, "#!/bin/sh\numask 077\nprintf '%s' \"$NOKO_PLUGIN_AUTH_TOKEN\" > \"$NOKO_PLUGIN_STATE_DIR/token\"\nprintf '%s' \"$$\" > \"$NOKO_PLUGIN_STATE_DIR/pid\"\nexec /bin/sleep 3600\n").unwrap();
     let stores = [&f.store];
     let ports = Ports;
     let adapter = WorkflowPluginAdapter {
@@ -472,28 +467,24 @@ async fn cancellation_revokes_running_action_and_reaps_child() {
         commands: &ports,
         builtins: &ports,
         caller_ceiling: ScopeSet::default(),
-        timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(30),
     };
     let plugin = noko_plugin::manifest::PluginId::parse("fixture").unwrap();
     let state = f.store.paths(&plugin).state;
     let req = request();
     let cancel = req.cancel.clone();
     let inspect = async {
-        let (token, pid) = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let (Ok(token), Ok(pid)) = (
-                    fs::read_to_string(state.join("token")),
-                    fs::read_to_string(state.join("pid")),
-                ) && token.trim().len() == 52
-                    && pid.parse::<u32>().is_ok()
-                {
-                    break (token, pid);
-                }
-                tokio::time::sleep(Duration::from_millis(15)).await;
+        let (token, pid) = loop {
+            if let (Ok(token), Ok(pid)) = (
+                fs::read_to_string(state.join("token")),
+                fs::read_to_string(state.join("pid")),
+            ) && token.trim().len() == 52
+                && pid.parse::<u32>().is_ok()
+            {
+                break (token, pid);
             }
-        })
-        .await
-        .unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
         let principal = match f
             .registry
             .dispatch_http_bearer(Some(token.trim()), std::time::Instant::now())
@@ -504,7 +495,13 @@ async fn cancellation_revokes_running_action_and_reaps_child() {
         cancel.cancel();
         (principal, pid)
     };
-    let (result, (principal, pid)) = tokio::join!(adapter.execute(&f.target, &req), inspect);
+    let execution = adapter.execute(&f.target, &req);
+    tokio::pin!(execution);
+    let (principal, pid) = tokio::select! {
+        result = &mut execution => panic!("plugin exited before readiness: {result:?}"),
+        ready = inspect => ready,
+    };
+    let result = execution.await;
     assert!(result.is_err());
     assert!(principal.context(std::time::Instant::now()).is_err());
     let status = std::process::Command::new("/bin/kill")

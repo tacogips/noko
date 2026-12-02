@@ -140,6 +140,7 @@ fn fixture() -> (
         )]
         .into(),
         command: Some(CommandPorts {
+            media_runner: None,
             runner: runner.clone(),
             pool: Arc::new(
                 noko_sandbox::AdmissionPool::new(

@@ -85,6 +85,7 @@ pub struct PasskeySession {
 pub struct PasskeyUser {
     pub id: Uuid,
     pub name: String,
+    pub enabled: bool,
 }
 
 /// A local passkey service with a pinned relying party and ephemeral ceremonies.
@@ -137,6 +138,24 @@ impl PasskeyService {
             let user = state.provision(name)?.public();
             Ok((user, state.users.len() != count))
         })
+    }
+
+    /// List enabled and revoked users without credential data, sorted by name.
+    pub fn users(&self) -> Result<Vec<PasskeyUser>, PasskeyError> {
+        let mut users: Vec<_> = self.store.read()?.users.iter().map(User::public).collect();
+        users.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(users)
+    }
+
+    /// Look up a user, including revoked users, by exact name.
+    pub fn user_by_name(&self, name: &str) -> Result<Option<PasskeyUser>, PasskeyError> {
+        Ok(self
+            .store
+            .read()?
+            .users
+            .iter()
+            .find(|user| user.name == name)
+            .map(User::public))
     }
 
     /// Start one host-authorized enrollment for an enabled user.

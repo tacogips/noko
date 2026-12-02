@@ -23,6 +23,11 @@ use noko_workflow::validate::ValidationContext;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+mod claimed_ports;
+pub use claimed_ports::{TakeoverGrant, admit_start, prepare_takeover};
+#[cfg(all(test, unix))]
+#[path = "work_execution/claimed_ports_tests.rs"]
+mod claimed_ports_tests;
 mod handover_request;
 #[cfg(test)]
 #[path = "work_execution/handover_request_tests.rs"]
@@ -273,7 +278,7 @@ impl WorkLauncher {
             .sender
             .try_reserve()
             .map_err(|_| WorkAdmissionError::Unavailable)?;
-        let (fence, host_id, predecessor) = self.store.immediate_transaction(|tx| {
+        let (attempt, predecessor) = self.store.immediate_transaction(|tx| {
             let mut predecessor = None;
             if let Some(decision) = decision {
                 let owner_matches: bool = tx.connection().query_row(
@@ -290,39 +295,9 @@ impl WorkLauncher {
                     .map_err(|error| noko_session::StoreError::Backend(format!("human rerun decision: {error}")))?;
             }
             let admission_version = if decision.is_some() { input.expected_version.checked_add(1).ok_or_else(|| noko_session::StoreError::Backend("work version overflow".into()))? } else { input.expected_version };
-            let attempt = noko_work::workstore::start::reserve_and_admit(tx, noko_work::workstore::start::StartInput {
-                task_id: input.task_id, expected_version: admission_version,
-                attempt_id: input.attempt_id, decision_id: input.decision_id,
-                snapshot: input.snapshot, workflow_evidence: input.workflow_evidence,
-                owner: input.owner, local_host: input.local_host, workers: input.workers,
-                requirements: input.requirements, placement_maximum_age_ms: input.placement_maximum_age_ms,
-                claim_generation: input.claim_generation, launch_token: input.launch_token,
-                lease_credential: input.lease_credential, now: input.now,
-            }).map_err(|error| noko_session::StoreError::Backend(format!("work admission: {error}")))?;
-            if (decision.is_none() && (attempt.generation != 1 || attempt.entry != noko_work::attempt::AttemptEntry::Start))
-                || (decision.is_some() && (attempt.generation <= 1 || attempt.entry != (noko_work::attempt::AttemptEntry::RerunFromStep { step_id: None }))) {
-                return Err(noko_session::StoreError::Backend("only first Start is supported".into()));
-            }
-            let (fence, host): (i64, String) = tx.connection().query_row(
-                "SELECT json_extract(admission_json, '$.fence'), json_extract(admission_json, '$.hostId') FROM workflow_execution_admissions WHERE session_id=?1",
-                [input.snapshot.session_id.as_str()], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-            ).map_err(|error| noko_session::StoreError::Backend(format!("work admission evidence: {error}")))?;
-            let fence = u64::try_from(fence).map_err(|_| noko_session::StoreError::Backend("invalid work fence".into()))?;
-            Ok((fence, host, predecessor))
+            let attempt = claimed_ports::admit_in(tx, &input, admission_version, decision.is_some())?;
+            Ok((attempt, predecessor))
         })?;
-        let attempt = ClaimedWorkAttempt {
-            workflow_name: input.snapshot.workflow_id.as_str().to_owned(),
-            binding: HandoverRuntimeBinding {
-                task_id: input.task_id.as_str().to_owned(),
-                attempt_id: input.attempt_id.as_str().to_owned(),
-                session_id: input.snapshot.session_id.as_str().to_owned(),
-                fence,
-                host_id,
-            },
-            owner: input.owner.to_owned(),
-            generation: input.claim_generation.to_owned(),
-            credential: Zeroizing::new(input.lease_credential.to_vec()),
-        };
         let (result, receiver) = tokio::sync::oneshot::channel();
         permit.send(QueuedWork {
             predecessor,

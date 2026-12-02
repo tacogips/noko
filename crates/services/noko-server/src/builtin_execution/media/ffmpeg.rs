@@ -1,21 +1,18 @@
 //! Fixed invocation construction for the future seekable media routes.
 //! A caller must supply a freshly opened, identity-checked input descriptor.
+use super::stage::InputMount;
 use super::tools::AdmittedTool;
-use noko_adapter::command_result::{
-    AdmittedExecution, CommandLifecycle, run_admitted_with_custody,
-};
-use noko_procrun::{CommandSpec, ProcessRunner, RunResult, TerminationProfile};
-use noko_sandbox::AdmissionPool;
+use noko_procrun::RunResult;
+use noko_sandbox::ToolInvocation;
 use noko_session::AdapterError;
 use std::{
-    os::fd::OwnedFd,
-    path::Path,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime},
 };
 use tokio_util::sync::CancellationToken;
 
-const FORMATS: &str = "wav,mp3,flac,ogg,mov,matroska,aac";
+pub(super) const FORMATS: &str = "wav,mp3,flac,ogg,mov,matroska,aac";
 const MAX_SEGMENT: u64 = 25_000_000;
 
 pub(super) enum Operation {
@@ -41,18 +38,28 @@ pub(super) enum Operation {
     },
 }
 
+impl Operation {
+    fn pool_weight(&self) -> u8 {
+        match self {
+            Self::Cut { .. } | Self::Normalize => 2,
+            Self::Probe
+            | Self::Silences
+            | Self::SilencesConfigured { .. }
+            | Self::Gray { .. }
+            | Self::Jpeg { .. } => 1,
+        }
+    }
+}
+
 /// The stage must remain held if process shutdown cannot be verified.
 pub(super) struct Execution<'a> {
     pub tool: &'a AdmittedTool,
-    pub lifecycle: &'a Arc<CommandLifecycle>,
-    pub pool: &'a Arc<AdmissionPool>,
-    pub runner: &'a Arc<dyn ProcessRunner>,
+    pub runner: &'a Arc<dyn super::container::MediaContainerRunner>,
     pub custody: Arc<dyn Send + Sync>,
     pub cancel: &'a CancellationToken,
     pub deadline: tokio::time::Instant,
     pub timeout: Duration,
-    pub work: &'a Path,
-    pub input: OwnedFd,
+    pub input: InputMount,
     pub operation: Operation,
 }
 
@@ -60,6 +67,7 @@ pub(super) struct Execution<'a> {
 pub(super) enum RunError {
     Unsafe(AdapterError),
     ProcessExit,
+    Cancelled,
 }
 impl From<AdapterError> for RunError {
     fn from(error: AdapterError) -> Self {
@@ -69,20 +77,17 @@ impl From<AdapterError> for RunError {
 pub(super) async fn run(execution: Execution<'_>) -> Result<RunResult, AdapterError> {
     run_frame(execution).await.map_err(|error| match error {
         RunError::Unsafe(error) => error,
-        RunError::ProcessExit => invalid(),
+        RunError::ProcessExit | RunError::Cancelled => invalid(),
     })
 }
 pub(super) async fn run_frame(execution: Execution<'_>) -> Result<RunResult, RunError> {
     let Execution {
         tool,
-        lifecycle,
-        pool,
         runner,
         custody,
         cancel,
         deadline,
         timeout,
-        work,
         input,
         operation,
     } = execution;
@@ -90,11 +95,6 @@ pub(super) async fn run_frame(execution: Execution<'_>) -> Result<RunResult, Run
         return Err(invalid().into());
     }
     let timeout = timeout.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
-    let weight = if matches!(operation, Operation::Normalize) {
-        2
-    } else {
-        1
-    };
     let probe = matches!(operation, Operation::Probe);
     let mp3 = matches!(operation, Operation::Cut { .. } | Operation::Normalize);
     let jpeg = matches!(operation, Operation::Jpeg { .. });
@@ -102,33 +102,31 @@ pub(super) async fn run_frame(execution: Execution<'_>) -> Result<RunResult, Run
         Operation::Gray { frames, .. } => Some(u64::from(frames) * 272),
         _ => None,
     };
-    let command = spec(tool.path(), work, input, operation, timeout)?;
-    let stdout_limit = command.stdout_limit.ok_or_else(invalid)?;
-    let stderr_limit = command.stderr_limit.ok_or_else(invalid)?;
-    tool.recheck()?;
-    let report = run_admitted_with_custody(AdmittedExecution {
-        lifecycle,
-        pool,
-        runner,
+    let weight = operation.pool_weight();
+    let command = invocation(tool, &input, operation, timeout)?;
+    let stdout_limit = command.stdout_limit;
+    let stderr_limit = command.stderr_limit;
+    let result = super::container::run_with_custody_weighted(
+        runner.clone(),
+        command,
+        cancel.clone(),
+        custody,
         weight,
-        deadline,
-        spec: command,
-        cancel,
-        custody: Some(custody),
-    })
-    .await;
-    tool.recheck()?;
-    let report = report?;
+    )
+    .await
+    .map_err(|error| match error {
+        noko_sandbox::OciRunError::Process(noko_procrun::ProcrunError::Cancelled) => {
+            RunError::Cancelled
+        }
+        _ => RunError::Unsafe(invalid()),
+    })?;
     if cancel.is_cancelled() {
         return Err(invalid().into());
     }
-    let result = report.result.map_err(|_| invalid())?;
     if result.signaled || result.truncated || result.survivors != 0 {
         return Err(invalid().into());
     }
-    if result.exit_code != 0 {
-        return Err(RunError::ProcessExit);
-    }
+    classify_exit(result.exit_code)?;
     if jpeg && result.stdout.is_empty() {
         return Err(RunError::ProcessExit);
     }
@@ -148,6 +146,14 @@ pub(super) async fn run_frame(execution: Execution<'_>) -> Result<RunResult, Run
         validate_probe(&result.stdout)?;
     }
     Ok(result)
+}
+
+fn classify_exit(code: i32) -> Result<(), RunError> {
+    match code {
+        0 => Ok(()),
+        125 => Err(invalid().into()),
+        _ => Err(RunError::ProcessExit),
+    }
 }
 
 fn validate_probe(bytes: &[u8]) -> Result<(), AdapterError> {
@@ -187,17 +193,16 @@ fn number(value: f64) -> Result<String, AdapterError> {
 }
 
 /// Construct argv solely from host-selected operations and validated numbers.
-pub(super) fn spec(
-    path: &Path,
-    work: &Path,
-    input: OwnedFd,
+pub(super) fn invocation(
+    tool: &AdmittedTool,
+    input: &InputMount,
     operation: Operation,
     timeout: Duration,
-) -> Result<CommandSpec, AdapterError> {
-    if timeout.is_zero() || !path.is_absolute() || !work.is_absolute() {
+) -> Result<ToolInvocation, AdapterError> {
+    let path = tool.program();
+    if timeout.is_zero() || !path.is_absolute() || !input.path.is_absolute() {
         return Err(invalid());
     }
-    let mut command = CommandSpec::new(path);
     let mut args = Vec::<String>::new();
     let probe = matches!(operation, Operation::Probe);
     if !probe {
@@ -205,7 +210,7 @@ pub(super) fn spec(
     }
     args.extend([
         "-protocol_whitelist".into(),
-        "fd,pipe".into(),
+        "file,pipe".into(),
         "-format_whitelist".into(),
         FORMATS.into(),
     ]);
@@ -232,11 +237,10 @@ pub(super) fn spec(
             args.extend(["-ss".into(), number(*timestamp)?]);
         }
     }
-    args.extend(["-fd".into(), "3".into()]);
     if !probe {
         args.push("-i".into());
     }
-    args.push("fd:".into());
+    args.push("file:/input/media/input".into());
     let (stdout, stderr) = match operation {
         Operation::Probe => {
             args.extend(
@@ -350,46 +354,44 @@ pub(super) fn spec(
             (10_000_000, 64 * 1024)
         }
     };
-    command.args = args;
-    command.extra_files.push(input);
-    command.inherit_env = false;
-    command.stdin = None;
-    command.dir = Some(work.to_owned());
-    command.termination = TerminationProfile::KillGroupAlways;
-    command.stdout_limit = Some(stdout);
-    command.stderr_limit = Some(stderr);
-    command.output_limit = Some(stdout.saturating_add(stderr));
-    command.deadline = SystemTime::now().checked_add(timeout).map(Into::into);
-    if command.deadline.is_none() {
-        return Err(invalid());
-    }
-    Ok(command)
+    Ok(ToolInvocation {
+        program: path.to_owned(),
+        args,
+        read_only_files: vec![(
+            (input.path.clone(), input.identity),
+            PathBuf::from("/input/media"),
+        )],
+        stdout_limit: stdout,
+        stderr_limit: stderr.max(1),
+        deadline: SystemTime::now().checked_add(timeout).ok_or_else(invalid)?,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn commands_use_fixed_protocol_and_fresh_fd_slot() {
-        let path = Path::new("/usr/bin/ffmpeg");
-        let file = std::fs::File::open("/dev/null").unwrap();
-        let command = spec(
-            path,
-            Path::new("/tmp"),
-            file.into(),
-            Operation::Cut {
-                start: 1.0,
-                duration: 2.0,
-            },
-            Duration::from_secs(1),
-        )
+    fn normalize_uses_weight_two() {
+        assert_eq!(Operation::Normalize.pool_weight(), 2);
+    }
+    #[test]
+    fn commands_use_fixed_protocol_and_mounted_input() {
+        let command = build(Operation::Cut {
+            start: 1.0,
+            duration: 2.0,
+        })
         .unwrap();
-        assert!(!command.inherit_env && command.env.is_empty() && command.stdin.is_none());
-        assert_eq!(command.extra_files.len(), 1);
-        assert!(command.args.windows(3).any(|a| a == ["-fd", "3", "-i"]));
-        assert!(command.args.contains(&"fd:".to_owned()));
+        assert_eq!(command.read_only_files.len(), 1);
+        assert!(command.args.contains(&"file:/input/media/input".to_owned()));
         assert!(command.args.contains(&"pipe:1".to_owned()));
         assert!(!command.args.iter().any(|a| a.contains("/dev/fd")));
+    }
+
+    #[test]
+    fn nonzero_exit_maps_to_process_exit_for_jpeg_retry() {
+        assert!(matches!(classify_exit(1), Err(RunError::ProcessExit)));
+        assert!(matches!(classify_exit(125), Err(RunError::Unsafe(_))));
+        assert!(classify_exit(0).is_ok());
     }
 
     #[test]
@@ -404,7 +406,7 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "fps=1/2.500000:round=up,scale=17:16:flags=area,format=gray")
         );
-        assert_eq!(gray.stdout_limit, Some(4 * 272));
+        assert_eq!(gray.stdout_limit, 4 * 272);
         let retry = build(Operation::Jpeg {
             timestamp: 7.5,
             width: 640,
@@ -415,11 +417,13 @@ mod tests {
         assert!(retry.args.iter().any(|arg| arg == "scale=640:-2"));
     }
 
-    fn build(operation: Operation) -> Result<CommandSpec, AdapterError> {
-        spec(
-            Path::new("/usr/bin/tool"),
-            Path::new("/tmp"),
-            std::fs::File::open("/dev/null").unwrap().into(),
+    fn build(operation: Operation) -> Result<ToolInvocation, AdapterError> {
+        invocation(
+            &AdmittedTool::test_tool("/usr/bin/tool"),
+            &InputMount {
+                path: PathBuf::from("/tmp/input"),
+                identity: noko_fsafe::Identity { dev: 1, ino: 1 },
+            },
             operation,
             Duration::from_secs(1),
         )
@@ -459,13 +463,13 @@ mod tests {
         ];
         for (operation, limit, marker) in cases {
             let command = build(operation).unwrap();
-            assert_eq!(command.stdout_limit, Some(limit));
+            assert_eq!(command.stdout_limit, limit);
             assert!(command.args.iter().any(|arg| arg == marker));
             assert!(
                 command
                     .args
                     .windows(2)
-                    .any(|a| a == ["-protocol_whitelist", "fd,pipe"])
+                    .any(|a| a == ["-protocol_whitelist", "file,pipe"])
             );
             assert!(
                 command
@@ -473,10 +477,13 @@ mod tests {
                     .windows(2)
                     .any(|a| a == ["-format_whitelist", FORMATS])
             );
-            assert!(command.args.windows(2).any(|a| a == ["-fd", "3"]));
-            assert!(command.args.iter().any(|arg| arg == "fd:"));
+            assert!(
+                command
+                    .args
+                    .iter()
+                    .any(|arg| arg == "file:/input/media/input")
+            );
             assert!(!command.args.iter().any(|arg| arg.contains("/dev/fd")));
-            assert!(!command.inherit_env && command.env.is_empty() && command.stdin.is_none());
             if marker == "-show_format" {
                 assert!(!command.args.iter().any(|arg| arg == "-nostdin"));
             } else {

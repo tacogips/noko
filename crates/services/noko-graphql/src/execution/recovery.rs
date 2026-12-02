@@ -3,6 +3,32 @@ use super::*;
 use noko_runner::runner::execution::StepExecutionDriver;
 use noko_workflow::loop_evidence::{EntryMode, RecoveryLineage};
 
+// Reclaim pinned waves before the runner checks their external callee pins.
+fn staged_local_fanout(
+    publication: noko_runner::runner::execution::StepPublication,
+    execution: &noko_session::ExecutionId,
+) -> Option<(
+    noko_session::ExecutionId,
+    String,
+    noko_workflow::model::StepId,
+    Option<noko_workflow::model::StepId>,
+)> {
+    publication.fanout.and_then(|fanout| {
+        fanout.declaration.group_id.map(|group| {
+            (
+                execution.clone(),
+                group,
+                fanout.target_step_id,
+                publication.route.next_step_id,
+            )
+        })
+    })
+}
+
+#[cfg(test)]
+#[path = "../../tests/execution_recovery/fanout.rs"]
+mod fanout_regression;
+
 struct RecoveryStore<'a> {
     store: &'a SqliteStore,
     id: &'a SessionId,
@@ -88,6 +114,9 @@ impl noko_session::GitFinalizationStore for RecoveryStore<'_> {
     }
 }
 impl SessionStore for RecoveryStore<'_> {
+    fn is_fanout_child(&self, snapshot: &SessionSnapshot) -> Result<bool, StoreError> {
+        self.store.is_fanout_child(snapshot)
+    }
     fn git_finalization_store(&self) -> Option<&dyn noko_session::GitFinalizationStore> {
         Some(self)
     }
@@ -128,6 +157,8 @@ impl SessionStore for RecoveryStore<'_> {
                 "_nokoLoopOverrideVersion",
                 "_nokoDefaultTimeoutVersion",
                 "_nokoStallOverrideVersion",
+                "_nokoLaunchOverridesVersion",
+                "_nokoEntryStep",
             ]
             .into_iter()
             .any(|key| snapshot.metadata.get(key) != self.metadata.get(key))
@@ -250,6 +281,17 @@ impl SqliteExecutionProvider {
         principal: &ExecutionPrincipal,
         input: ResumeSessionInput,
     ) -> Result<SessionMutationPayload, ExecutionRejection> {
+        self.resume_controlled(principal, input, LaunchControls::default())
+            .await
+    }
+
+    /// Resume with host-provided cancellation and session notification controls.
+    pub async fn resume_controlled(
+        &self,
+        principal: &ExecutionPrincipal,
+        input: ResumeSessionInput,
+        controls: LaunchControls,
+    ) -> Result<SessionMutationPayload, ExecutionRejection> {
         if input.manager_session_id.is_some() {
             return Err(reject(
                 "UNSUPPORTED_OVERRIDE",
@@ -260,7 +302,7 @@ impl SqliteExecutionProvider {
         let lock = self.acquire_lock(id.as_str()).await?;
         let loaded = self
             .store
-            .load_owned_snapshot_with_admission(&id, &principal.id)
+            .load_owned_snapshot_with_admission(&id, principal.id())
             .map_err(|_| unavailable())?
             .ok_or_else(unavailable)?;
         let name = loaded.workflow_name;
@@ -278,7 +320,7 @@ impl SqliteExecutionProvider {
             )
             && let Ok(failed) = self
                 .store
-                .fail_undispatched_inbound(&id, &principal.id, &name)
+                .fail_undispatched_inbound(&id, principal.id(), &name)
         {
             return Ok(SessionMutationPayload {
                 result: ControlPlaneResult {
@@ -357,13 +399,20 @@ impl SqliteExecutionProvider {
                     .and_then(|input| serde_json::from_value(input).map_err(|_| unavailable()))
             })
             .transpose()?;
-        let trusted = self
+        let mut trusted = self
             .factory
             .resolve(&name, instance)
             .map_err(|_| unavailable())?;
         if validate_source_admission(admission.as_ref(), &trusted).is_err() {
-            self.reconcile_replaced_source(&id, &principal.id, &snapshot, &trusted)?;
+            self.reconcile_replaced_source(&id, principal.id(), &snapshot, &trusted)?;
             return Err(unavailable());
+        }
+        let launch_overrides =
+            launch_overrides::recover(&snapshot.metadata, witness, admission.as_ref())?;
+        if let Some(overrides) = &launch_overrides {
+            trusted.payloads = overrides
+                .apply_payloads(&trusted.payloads)
+                .map_err(|_| unavailable())?;
         }
         let (effective_loop_iterations, loop_config) = recover_loop_iterations(
             &snapshot.metadata,
@@ -381,6 +430,9 @@ impl SqliteExecutionProvider {
             "maxSteps": max_steps,
             "maxLoopIterations": effective_loop_iterations,
         });
+        if let Some(overrides) = &launch_overrides {
+            expected["launchOverrides"] = overrides.to_json();
+        }
         if admission
             .as_ref()
             .and_then(|v| v.get("version"))
@@ -421,8 +473,9 @@ impl SqliteExecutionProvider {
         {
             return Err(unavailable());
         }
+        let owner = principal.owner().map_err(|_| unavailable())?;
         let mut driver = self
-            .admitted_driver(&validated.workflow, &trusted.payloads, &principal.id)
+            .admitted_driver(&validated.workflow, &trusted.payloads, &owner)
             .map_err(|_| unavailable())?;
         if let Some(policy) = &stall_recovery {
             let effective = self
@@ -448,7 +501,7 @@ impl SqliteExecutionProvider {
             .filter(|entry| entry.status == noko_session::ExecutionStatus::Running)
             .collect();
         let gather = self.factory.gather_route_witness(&driver);
-        let staged_fanout = if running.len() == 1 && self.local_routes && gather.is_some() {
+        let staged_fanout = if running.len() == 1 && self.local_routes {
             let execution = running[0];
             let step = validated
                 .workflow
@@ -462,19 +515,24 @@ impl SqliteExecutionProvider {
                 let publication = driver
                     .publish_step(step, &snapshot, execution)
                     .map_err(|_| unavailable())?;
-                publication
+                let registered_external = publication
                     .fanout
-                    .filter(|fanout| !fanout.external)
-                    .and_then(|fanout| {
-                        fanout.declaration.group_id.map(|group| {
-                            (
-                                execution.execution_id.clone(),
-                                group,
-                                fanout.target_step_id,
-                                publication.route.next_step_id,
-                            )
-                        })
-                    })
+                    .as_ref()
+                    .is_some_and(|fanout| fanout.external.is_some())
+                    && driver.external_callees().is_some()
+                    && self.direct_driver.as_ref().is_some_and(|registration| {
+                        self.factory.selects_registered_driver(
+                            &driver,
+                            step,
+                            &snapshot,
+                            &registration.driver,
+                        )
+                    });
+                if gather.is_some() || registered_external {
+                    staged_local_fanout(publication, &execution.execution_id)
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -521,21 +579,30 @@ impl SqliteExecutionProvider {
             }
             Some(
                 self.store
-                    .git_attempt_for_reentry(&request, &principal.id)
+                    .git_attempt_for_reentry(&request, principal.id())
                     .map_err(|_| unavailable())?,
             )
         };
-        let registration = self.direct_driver.as_ref().ok_or_else(unavailable)?;
+        let registration = self.direct_driver.as_ref();
+        let projection = |step: &noko_workflow::validate::ValidatedStep| {
+            matches!(
+                driver.nodes.get(&step.step.node_id),
+                Some(DispatchNode::Projection)
+            )
+        };
         if !validated.workflow.steps.iter().all(|step| {
             adopted
                 .as_ref()
                 .is_some_and(|record| record.binding.step_id == step.step.id.as_str())
-                || self.factory.selects_registered_driver(
-                    &driver,
-                    step,
-                    &snapshot,
-                    &registration.driver,
-                )
+                || projection(step)
+                || registration.is_some_and(|registration| {
+                    self.factory.selects_registered_driver(
+                        &driver,
+                        step,
+                        &snapshot,
+                        &registration.driver,
+                    )
+                })
                 || (staged_fanout.is_some()
                     && gather
                         .as_ref()
@@ -543,19 +610,35 @@ impl SqliteExecutionProvider {
         }) {
             return Err(unavailable());
         }
-        let executions = snapshot
-            .executions
-            .iter()
-            .map(|entry| entry.execution_id.clone())
-            .collect::<Vec<_>>();
-        if !self
-            .store
-            .direct_route_history_matches_except(
-                &id,
-                &principal.id,
-                &executions,
-                &registration.identity,
-                adopted.as_ref().map(|record| &record.binding.execution_id),
+        let mut routes = Vec::new();
+        for execution in &snapshot.executions {
+            if adopted
+                .as_ref()
+                .is_some_and(|record| record.binding.execution_id == execution.execution_id)
+            {
+                continue;
+            }
+            let step = validated
+                .workflow
+                .steps
+                .iter()
+                .find(|step| {
+                    step.step.id == execution.step_id && step.step.node_id == execution.node_id
+                })
+                .ok_or_else(unavailable)?;
+            let identity = if projection(step) {
+                super::route_witness::PROJECTION_ROUTE_IDENTITY
+            } else {
+                &registration.ok_or_else(unavailable)?.identity
+            };
+            routes.push((&execution.execution_id, identity));
+        }
+        if snapshot.executions.is_empty()
+            || !launch_overrides::route_history_matches(
+                &self.store,
+                &snapshot,
+                principal.id(),
+                &routes,
             )
             .map_err(|_| unavailable())?
         {
@@ -569,7 +652,7 @@ impl SqliteExecutionProvider {
                         tx,
                         record,
                         &snapshot,
-                        &principal.id,
+                        principal.id(),
                         &name,
                         admission.as_ref(),
                         &generation,
@@ -582,7 +665,7 @@ impl SqliteExecutionProvider {
                 .store
                 .reclaim_pinned_local_fanout(
                     &snapshot,
-                    &principal.id,
+                    principal.id(),
                     &name,
                     admission.as_ref(),
                     &generation,
@@ -594,7 +677,7 @@ impl SqliteExecutionProvider {
                 let _ = noko_store_sqlite::attempt_proof::release_reserved(
                     &self.store,
                     &id,
-                    &principal.id,
+                    principal.id(),
                     &generation,
                 );
                 return Err(unavailable());
@@ -603,14 +686,16 @@ impl SqliteExecutionProvider {
             noko_store_sqlite::attempt_proof::claim(
                 &self.store,
                 &snapshot,
-                &principal.id,
+                principal.id(),
                 &name,
                 admission.as_ref(),
                 &generation,
             )
             .map_err(|_| unavailable())?;
         }
-        let cancel = CancellationToken::new();
+        let cancel = controls
+            .cancel
+            .map_or_else(CancellationToken::new, |p| p.child_token());
         let (completion_tx, completion) = watch::channel(false);
         {
             let mut runs = match self.runs.lock() {
@@ -619,7 +704,7 @@ impl SqliteExecutionProvider {
                     let _ = noko_store_sqlite::attempt_proof::release_reserved(
                         &self.store,
                         &id,
-                        &principal.id,
+                        principal.id(),
                         &generation,
                     );
                     return Err(unavailable());
@@ -629,7 +714,7 @@ impl SqliteExecutionProvider {
                 let _ = noko_store_sqlite::attempt_proof::release_reserved(
                     &self.store,
                     &id,
-                    &principal.id,
+                    principal.id(),
                     &generation,
                 );
                 return Err(unavailable());
@@ -637,12 +722,15 @@ impl SqliteExecutionProvider {
             runs.insert(
                 input.session_id.clone(),
                 LiveRun {
-                    owner: principal.id.clone(),
+                    owner: principal.id().to_owned(),
                     workflow: input.workflow_id.clone(),
                     cancel: cancel.clone(),
                     completion,
                 },
             );
+        }
+        if let Some(sender) = controls.session_started {
+            let _ = sender.send(input.session_id.clone());
         }
         let guard = LiveGuard {
             runs: self.runs.clone(),
@@ -650,7 +738,7 @@ impl SqliteExecutionProvider {
         };
         let store = self.store.clone();
         let clock = self.clock.clone();
-        let owner = principal.id.clone();
+        let owner = principal.id().to_owned();
         let direct_driver = self.direct_driver.clone();
         let factory = self.factory.clone();
         let task = tokio::spawn(async move {
@@ -720,6 +808,10 @@ impl SqliteExecutionProvider {
                     driver: &driver,
                     registration: direct_driver.as_deref(),
                     gather: gather.as_ref(),
+                    fanout_cap: launch_overrides
+                        .as_ref()
+                        .and_then(|o| o.max_concurrency)
+                        .map(|n| n as usize),
                     factory: factory.as_ref(),
                     store: &store,
                     owner: &owner,
@@ -750,7 +842,12 @@ impl SqliteExecutionProvider {
         let snapshot = task
             .await
             .map_err(|_| unavailable())?
-            .map_err(|_| unavailable())?;
+            .map_err(|error| match error {
+                noko_runner::runner::execution::SequentialRunError::ExternalCalleeDrift => {
+                    reject("EXTERNAL_CALLEE_DRIFT", "external callee drift")
+                }
+                _ => unavailable(),
+            })?;
         let status = match snapshot.status {
             SessionStatus::Completed => "completed",
             SessionStatus::Failed => "failed",
@@ -784,91 +881,8 @@ impl SqliteExecutionProvider {
     }
 }
 
-impl SqliteExecutionProvider {
-    fn reconcile_replaced_source(
-        &self,
-        id: &SessionId,
-        owner: &str,
-        snapshot: &SessionSnapshot,
-        trusted: &TrustedWorkflow,
-    ) -> Result<(), ExecutionRejection> {
-        use noko_registry::mutable::PinOperation;
-        use noko_store_sqlite::definition_apply::DefinitionApplySettlement;
-
-        let record = self
-            .store
-            .definition_apply(id, owner)
-            .map_err(|_| unavailable())?
-            .ok_or_else(unavailable)?;
-        if record.intent.owner != owner || record.intent.session_id != *id {
-            return Err(unavailable());
-        }
-        let intent = &record.intent;
-        if snapshot.workflow_id != trusted.definition.authored().id {
-            return Err(unavailable());
-        }
-        let operation = PinOperation {
-            operation_id: intent.operation_id.clone(),
-            owner: intent.owner.clone(),
-            session_id: intent.session_id.as_str().into(),
-            execution_id: intent.execution_id.as_str().into(),
-            step_id: intent.step_id.as_str().into(),
-            origin_id: intent.origin_id.clone(),
-            base_revision: intent.base_revision.clone(),
-            base_registry_digest: intent.registry_digest.clone(),
-            request_sha256: intent.request_sha256.clone(),
-            new_revision: intent.new_revision.clone(),
-        };
-        let receipt = self.factory.pin_receipt(&operation)?;
-        let settlement = match (record.fence.as_deref(), receipt) {
-            (Some(transaction_id), Some(receipt)) => {
-                let pin = trusted.definition.source_pin().ok_or_else(unavailable)?;
-                if receipt.operation != operation
-                    || receipt.workflow_id != snapshot.workflow_id.as_str()
-                    || receipt.transaction_id != transaction_id
-                    || receipt.after.is_empty()
-                    || pin.origin_id != intent.origin_id
-                    || pin.definition_revision != intent.new_revision
-                {
-                    return Err(unavailable());
-                }
-                let result = DefinitionApplySettlement::Committed {
-                    new_revision: intent.new_revision.clone(),
-                };
-                self.store
-                    .settle_fenced_definition_apply(intent, transaction_id, &result)
-                    .map_err(|_| unavailable())?;
-                result
-            }
-            (Some(transaction_id), None) => {
-                let result = DefinitionApplySettlement::Rejected {
-                    reason: "publication_aborted".into(),
-                };
-                self.store
-                    .settle_fenced_definition_apply(intent, transaction_id, &result)
-                    .map_err(|_| unavailable())?;
-                result
-            }
-            (None, None) => {
-                let result = DefinitionApplySettlement::Rejected {
-                    reason: "definition_conflict".into(),
-                };
-                self.store
-                    .reject_unfenced_definition_apply(intent, "definition_conflict")
-                    .map_err(|_| unavailable())?;
-                result
-            }
-            (None, Some(_)) => return Err(unavailable()),
-        };
-        if matches!(settlement, DefinitionApplySettlement::Committed { .. }) {
-            return Err(reject(
-                "SOURCE_REPLACED_BY_SESSION_APPLY",
-                "source_replaced_by_session_apply",
-            ));
-        }
-        Err(unavailable())
-    }
-}
+#[path = "recovery/reconcile.rs"]
+mod reconcile;
 
 #[cfg(test)]
 #[path = "recovery_tests.rs"]

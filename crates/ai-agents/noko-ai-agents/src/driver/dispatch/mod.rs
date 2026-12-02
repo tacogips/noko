@@ -24,6 +24,7 @@ use crate::{
 /// Dispatches each supported vendor to its corresponding driver.
 pub struct MultiVendorExecutor {
     cursor_acp: Option<ConfinedAcpExecutor>,
+    kiro_acp: Option<ConfinedAcpExecutor>,
     claude_code: ClaudeCodeDriver,
     codex: CodexDriver,
     cursor: CursorDriver,
@@ -40,6 +41,7 @@ impl MultiVendorExecutor {
     pub fn new(transport: Arc<dyn StreamingHttpTransport>, clock: Arc<dyn Clock>) -> Self {
         Self {
             cursor_acp: None,
+            kiro_acp: None,
             claude_code: ClaudeCodeDriver,
             codex: CodexDriver::new(clock.clone()),
             cursor: CursorDriver,
@@ -55,6 +57,12 @@ impl MultiVendorExecutor {
     /// Installs a trusted host-confined Cursor ACP launcher.
     pub fn with_cursor_acp_launcher(mut self, cursor: ConfinedAcpExecutor) -> Self {
         self.cursor_acp = Some(cursor);
+        self
+    }
+
+    /// Installs a trusted host-confined Kiro ACP launcher.
+    pub fn with_kiro_acp_launcher(mut self, kiro: ConfinedAcpExecutor) -> Self {
+        self.kiro_acp = Some(kiro);
         self
     }
 
@@ -80,6 +88,16 @@ impl Executor for MultiVendorExecutor {
                     return Box::pin(async {
                         Err(AgentError::InvalidParams(
                             "Cursor ACP confinement not configured".into(),
+                        ))
+                    });
+                }
+            },
+            Vendor::KiroAcp => match &self.kiro_acp {
+                Some(driver) => driver,
+                None => {
+                    return Box::pin(async {
+                        Err(AgentError::InvalidParams(
+                            "Kiro ACP confinement not configured".into(),
                         ))
                     });
                 }

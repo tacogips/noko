@@ -110,7 +110,8 @@ impl PackageInspection {
     }
 
     /// Require each package-relative action to have framed regular bytes and
-    /// a framed owner-execute bit. Bare shipped names are host catalog references.
+    /// a framed owner-execute bit. Bare action names may reference the host catalog;
+    /// command executables must always be included in the package.
     #[must_use]
     pub fn action_payloads_covered(&self) -> bool {
         self.action_payloads_covered
@@ -345,28 +346,33 @@ fn with_inventory<T>(
 
 fn action_payloads_covered(root: &Root, source: &Inventory, manifests: &PackageManifests) -> bool {
     let nfc = ComposingNormalizer::new_nfc();
-    manifests
-        .plugin
-        .as_ref()
-        .and_then(|plugin| plugin.actions.as_deref())
+    let Some(plugin) = manifests.plugin.as_ref() else {
+        return true;
+    };
+    let covered = |executable: &str| {
+        let Ok(path) = normalized_path(&nfc, executable) else {
+            return false;
+        };
+        source.get(&path).is_some_and(|entry| {
+            framed_file(entry)
+                && entry.stat.info.mode & 0o100 != 0
+                && root
+                    .stat_at(executable)
+                    .is_ok_and(|resolved| resolved == entry.stat)
+        })
+    };
+    plugin
+        .actions
+        .as_deref()
         .unwrap_or_default()
         .iter()
-        .all(|action| {
-            let executable = &action.executable;
-            if is_shipped_executable_name(executable) {
-                return true;
-            }
-            let Ok(path) = normalized_path(&nfc, executable) else {
-                return false;
-            };
-            source.get(&path).is_some_and(|entry| {
-                framed_file(entry)
-                    && entry.stat.info.mode & 0o100 != 0
-                    && root
-                        .stat_at(executable)
-                        .is_ok_and(|resolved| resolved == entry.stat)
-            })
-        })
+        .all(|action| is_shipped_executable_name(&action.executable) || covered(&action.executable))
+        && plugin
+            .commands
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .all(|command| covered(&command.executable))
 }
 
 fn definition_buffer(entry: &Entry) -> Result<Vec<u8>, IntegrityError> {

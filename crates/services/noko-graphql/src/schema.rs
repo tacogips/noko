@@ -362,11 +362,7 @@ impl GraphqlSchema {
             id: principal.id.clone(),
             scope,
         };
-        let execution_principal = ExecutionPrincipal {
-            id: principal.id.clone(),
-            locally_trusted: principal.locally_trusted,
-            scope,
-        };
+        let execution_principal = ExecutionPrincipal::from_registry(&principal, scope);
         if new_domain_identity {
             request = request.data(BotPrincipal {
                 id: principal.id.clone(),
@@ -581,7 +577,7 @@ impl MutationRoot {
 struct SessionMutation(Arc<dyn ExecutionProvider>);
 fn session_principal<'a>(ctx: &'a Context<'_>) -> async_graphql::Result<&'a ExecutionPrincipal> {
     let principal = ctx.data::<ExecutionPrincipal>()?;
-    if !principal.scope.allows(Scope::Operate) || !principal.locally_trusted {
+    if !principal.scope().allows(Scope::Operate) || !principal.locally_trusted() {
         return Err(async_graphql::Error::new("scope_insufficient")
             .extend_with(|_, ext| ext.set("code", "scope_insufficient")));
     }

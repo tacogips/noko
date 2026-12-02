@@ -6,6 +6,10 @@ use serde_json::Value;
 /// A host-admitted claim. Implementations must atomically enforce the exact
 /// generation and expected snapshot for every operation; no local fallback exists.
 pub trait ClaimedSessionStore: Send + Sync {
+    /// Whether this exact claim is a locally admitted fanout child.
+    fn is_local_fanout_child(&self, _expected: &SessionSnapshot) -> Result<bool, StoreError> {
+        Ok(false)
+    }
     /// Record host-authenticated route evidence under this exact active claim.
     fn record_route(
         &self,
@@ -94,6 +98,66 @@ pub trait ClaimedSessionStore: Send + Sync {
             "claimed local fanout recovery unsupported".into(),
         ))
     }
+    /// Verify the complete pinned wave under the active claim as a barrier: every
+    /// member must be prepared and unfenced before any branch is admitted.
+    fn verify_local_fanout_wave(
+        &self,
+        _expected: &SessionSnapshot,
+        _wave: &crate::LocalFanoutWave,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Backend(
+            "claimed local fanout unsupported".into(),
+        ))
+    }
+    /// Read digest-verified terminal receipts in pinned wave order under the claim.
+    fn read_local_fanout_receipts(
+        &self,
+        _expected: &SessionSnapshot,
+        _wave: &crate::LocalFanoutWave,
+    ) -> Result<Vec<(crate::InvocationKey, crate::LocalFanoutReceipt)>, StoreError> {
+        Err(StoreError::Backend(
+            "claimed local fanout unsupported".into(),
+        ))
+    }
+    /// Record an idempotent skipped receipt for an unadmitted branch with no child.
+    /// It must have no output or failure kind, and nonempty blockers must be failed
+    /// dependencies, or the wave must have failed under the fail-fast policy.
+    fn skip_local_fanout_branch(
+        &self,
+        _expected: &SessionSnapshot,
+        _wave: &crate::LocalFanoutWave,
+        _key: &crate::InvocationKey,
+        _receipt: &crate::LocalFanoutReceipt,
+    ) -> Result<crate::NestedInvocation, StoreError> {
+        Err(StoreError::Backend(
+            "claimed local fanout unsupported".into(),
+        ))
+    }
+    /// Fence every nonterminal branch with the given recovery reason; replaying
+    /// the same reason is idempotent and the whole-wave barrier must reject it.
+    fn fence_local_fanout(
+        &self,
+        _expected: &SessionSnapshot,
+        _wave: &crate::LocalFanoutWave,
+        _reason: &str,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Backend(
+            "claimed local fanout unsupported".into(),
+        ))
+    }
+    /// Hold a wave only when each branch is terminal, suspended, or unadmitted
+    /// and blocked solely by suspended or unreceipted dependencies. Atomically
+    /// release the claim to reserved without changing the snapshot; fail closed
+    /// if no attempt is settled.
+    fn hold_local_fanout(
+        &self,
+        _expected: &SessionSnapshot,
+        _wave: &crate::LocalFanoutWave,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Backend(
+            "claimed local fanout unsupported".into(),
+        ))
+    }
     /// Reserve or replay one member of the pinned plan under the active claim.
     fn reserve_local_fanout(
         &self,
@@ -144,8 +208,8 @@ pub trait ClaimedSessionStore: Send + Sync {
             "claimed local fanout unsupported".into(),
         ))
     }
-    /// Atomically publish an all-success local wave and advance to its pinned join.
-    /// Mixed outcomes remain unsupported until the authored policy is pinned.
+    /// Atomically publish the policy decision for a pinned local wave.
+    /// Successful joins advance to the pinned join; failed joins terminalize the parent.
     fn publish_local_fanout(
         &self,
         _expected: &SessionSnapshot,

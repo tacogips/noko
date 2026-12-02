@@ -285,53 +285,45 @@ fn session_latest_and_workflow_definition_options_are_present() {
     for option in ["--workflow", "--scope", "--output"] {
         assert!(cli_options("session.latest").contains(&option), "{option}");
     }
-    let expected = [
+    let common = ["--output", "--session-store", "--workflow-definition-dir"];
+    let mutation = [
         "--actor",
         "--actor-kind",
         "--evidence",
         "--expected-revision",
         "--expected-version",
-        "--field",
-        "--file",
-        "--from",
-        "--from-file",
         "--history-retention",
-        "--keep",
-        "--limit",
-        "--node",
-        "--output",
-        "--patch",
         "--reason",
-        "--session-store",
-        "--text",
-        "--text-file",
-        "--to",
-        "--to-source",
-        "--version",
-        "--workflow-definition-dir",
-        "--all-workflows",
-        "--authored",
         "--dry-run",
-        "--force",
-        "--overwrite",
         "--yes",
     ];
-    for action in [
-        "history",
-        "show",
-        "diff",
-        "update",
-        "update-prompt",
-        "restore",
-        "undo",
-        "redo",
-        "import",
-        "export",
-        "prune",
-        "purge-history",
-    ] {
+    let cases: &[(&str, bool, &[&str])] = &[
+        ("history", false, &["--limit"]),
+        ("show", false, &["--version", "--field", "--authored"]),
+        ("diff", false, &["--from", "--to", "--to-source"]),
+        ("update", true, &["--patch", "--file", "--from-file"]),
+        ("update-prompt", true, &["--node", "--text", "--text-file"]),
+        ("restore", true, &["--version"]),
+        ("undo", true, &[]),
+        ("redo", true, &[]),
+        ("import", true, &["--from-file", "--force"]),
+        (
+            "export",
+            true,
+            &["--to", "--file", "--version", "--overwrite"],
+        ),
+        ("prune", true, &["--keep", "--all-workflows"]),
+        ("purge-history", true, &["--all-workflows"]),
+    ];
+    for &(action, mutating, specific) in cases {
         let id = format!("workflow.definition.{action}");
         let options = cli_options(&id);
+        let mut expected = common.to_vec();
+        if mutating {
+            expected.extend(mutation);
+        }
+        expected.extend_from_slice(specific);
+        assert_eq!(options.len(), expected.len(), "{id}: {options:?}");
         for option in expected {
             assert!(options.contains(&option), "{id}: {option}");
         }
@@ -366,13 +358,7 @@ fn bot_suggestion_options_are_action_specific() {
     ] {
         let id = format!("bot.suggestion.{action}");
         let options = cli_options(&id);
-        for shared in [
-            "--scope",
-            "--session-store",
-            "--working-dir",
-            "--remote",
-            "--output",
-        ] {
+        for shared in ["--scope", "--session-store", "--working-dir", "--output"] {
             assert!(options.contains(&shared), "{id}: {shared}");
         }
         for option in ["--status", "--run", "--mock-scenario", "--reason"] {

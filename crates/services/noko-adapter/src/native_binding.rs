@@ -57,9 +57,32 @@ impl std::error::Error for NativeBindError {}
 /// expansion and dispatch composition remain the caller's responsibility.
 pub fn bind_native_node(
     payload: &Value,
+    config: NativeHostConfig,
+    env: &EnvMap,
+    inventory: &ContainerInventory,
+) -> Result<NativeAdapter, NativeBindError> {
+    bind_native_node_inner(payload, config, env, inventory, false)
+}
+
+/// Bind a native node with a verified host-owned Apple Container admission.
+#[cfg(target_os = "macos")]
+pub fn bind_native_node_with_apple_admission(
+    payload: &Value,
+    config: NativeHostConfig,
+    env: &EnvMap,
+    inventory: &ContainerInventory,
+    admission: Arc<noko_sandbox::AppleContainerAdmission>,
+) -> Result<NativeAdapter, NativeBindError> {
+    bind_native_node_inner(payload, config, env, inventory, true)
+        .map(|adapter| adapter.with_apple_admission(admission))
+}
+
+fn bind_native_node_inner(
+    payload: &Value,
     mut config: NativeHostConfig,
     env: &EnvMap,
     inventory: &ContainerInventory,
+    apple_admitted: bool,
 ) -> Result<NativeAdapter, NativeBindError> {
     let node = payload
         .as_object()
@@ -120,6 +143,7 @@ pub fn bind_native_node(
                 registry
                     .resolve_workflow_execution(&execution, env, inventory)
                     .map_err(|e| e.to_string())?,
+                apple_admitted,
             )?;
             if sandbox.as_ref().is_some_and(|s| s.container.is_some()) {
                 return Err("multiple container selectors are unsupported".into());
@@ -156,6 +180,7 @@ pub fn bind_native_node(
                             .resolve_workflow_sandbox(s, env, inventory)
                             .map_err(|e| e.to_string())?
                             .ok_or("container selection required")?,
+                        apple_admitted,
                     )?)
                 } else {
                     None
@@ -243,10 +268,11 @@ pub fn bind_native_node(
 
 fn resolved(
     decision: WorkflowContainer<'_>,
+    apple_admitted: bool,
 ) -> Result<noko_sandbox::ResolvedContainer, NativeBindError> {
     match decision {
         WorkflowContainer::Resolved(target)
-            if target.runtime() == ContainerRuntime::AppleContainer =>
+            if target.runtime() == ContainerRuntime::AppleContainer && !apple_admitted =>
         {
             Err(NativeBindError::AppleContainerUnsupported)
         }

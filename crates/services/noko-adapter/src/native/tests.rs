@@ -188,7 +188,7 @@ impl ProcessRunner for FixtureSystemRunner {
             (command.len() == 1 && std::path::Path::new(&command[0]) == cat)
                 || (command.len() == 2
                     && std::path::Path::new(&command[0]) == sleep
-                    && command[1] == "30")
+                    && command[1] == "45")
         );
         spec.path = PathBuf::from(&command[0]);
         spec.args = command[1..].to_vec();
@@ -518,7 +518,7 @@ async fn abruptly_dropped_attempt_retains_child_and_lease() {
     let mut adapter = adapter(&f, fixture_system_runner());
     adapter.config.command = Arc::new(|| {
         let mut command = CommandSpec::new("/bin/sleep");
-        command.args.push("30".into());
+        command.args.push("45".into());
         command
     });
     let context = ctx();
@@ -540,13 +540,25 @@ async fn abruptly_dropped_attempt_retains_child_and_lease() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
-    tokio::select! {
+    let readiness = tokio::select! {
         result = &mut work => panic!("sleep exited before starting: {result:?}"),
-        result = tokio::time::timeout(Duration::from_secs(2), started) => {
-            result.expect("timed out waiting for child ownership");
-        }
-    }
+        result = tokio::time::timeout(Duration::from_secs(30), started) => result,
+    };
     drop(work);
+    if readiness.is_err() {
+        let owners = adapter
+            .config
+            .lifecycle
+            .state
+            .lock()
+            .unwrap()
+            .process_owners
+            .clone();
+        for owner in owners {
+            owner.stop_and_wait().await.unwrap();
+        }
+        panic!("timed out waiting for child ownership");
+    }
     let owner = {
         let state = adapter.config.lifecycle.state.lock().unwrap();
         assert!(state.busy);

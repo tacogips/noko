@@ -16,6 +16,7 @@ pub mod providers;
 pub mod registry;
 pub mod routine;
 mod schema;
+pub mod session_views;
 
 pub use authorization::{
     AllRootScopePolicy, RootAuthorizationError, Scope, ScopePolicy, authorize_roots, required_scope,

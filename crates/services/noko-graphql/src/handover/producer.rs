@@ -76,6 +76,9 @@ struct FencedStore<'a> {
 }
 
 impl SessionStore for FencedStore<'_> {
+    fn is_fanout_child(&self, snapshot: &SessionSnapshot) -> Result<bool, StoreError> {
+        self.store.is_fanout_child(snapshot)
+    }
     fn execution_persistence(&self) -> noko_session::ExecutionPersistence {
         if self.durable {
             noko_session::ExecutionPersistence::Durable
@@ -174,7 +177,10 @@ impl Observer {
 
 impl RunEndObserver for Observer {
     fn on_end(&self, event: &RunEvent) {
-        if *event != RunEvent::SessionCompleted {
+        if !matches!(
+            event,
+            RunEvent::SessionCompleted | RunEvent::SessionFailed | RunEvent::SessionCancelled
+        ) {
             return;
         }
         if let Ok(mut result) = self.result.lock()

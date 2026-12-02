@@ -16,6 +16,7 @@ pub enum SdkWorkerKind {
     Codex,
     Claude,
     Cursor,
+    Kiro,
 }
 impl SdkWorkerKind {
     pub fn from_id(id: &str) -> Option<Self> {
@@ -24,6 +25,7 @@ impl SdkWorkerKind {
             "noko/codex-sdk-worker" => Some(Self::Codex),
             "noko/claude-sdk-worker" => Some(Self::Claude),
             "noko/cursor-sdk-worker" => Some(Self::Cursor),
+            "noko/kiro-sdk-worker" => Some(Self::Kiro),
             _ => None,
         }
     }
@@ -33,6 +35,7 @@ impl SdkWorkerKind {
             Self::Codex => "noko/codex-sdk-worker",
             Self::Claude => "noko/claude-sdk-worker",
             Self::Cursor => "noko/cursor-sdk-worker",
+            Self::Kiro => "noko/kiro-sdk-worker",
         }
     }
     pub fn provider(self) -> &'static str {
@@ -41,6 +44,7 @@ impl SdkWorkerKind {
             Self::Codex => "openai",
             Self::Claude => "anthropic",
             Self::Cursor => "cursor",
+            Self::Kiro => "kiro",
         }
     }
     pub fn backend(self) -> &'static str {
@@ -49,6 +53,7 @@ impl SdkWorkerKind {
             Self::Codex => "officialOpenAISDK",
             Self::Claude => "officialAnthropicSDK",
             Self::Cursor => "cursorAcpAgent",
+            Self::Kiro => "kiroAcpAgent",
         }
     }
 }
@@ -58,8 +63,8 @@ impl SdkWorkerKind {
 pub struct SdkWorkerGrant {
     pub workflow_id: WorkflowId,
     pub kind: SdkWorkerKind,
-    /// Host-confined Cursor launcher and working directory, never authored.
-    pub cursor_launcher: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    /// Host-confined ACP launcher and working directory, never authored.
+    pub acp_launcher: Option<(std::path::PathBuf, std::path::PathBuf)>,
     pub credential: SecretString,
     pub base_url: Option<Url>,
     pub models: BTreeSet<String>,
@@ -85,7 +90,7 @@ impl SdkWorkerGrant {
         Self {
             workflow_id,
             kind: SdkWorkerKind::Cursor,
-            cursor_launcher: Some((launcher, cwd)),
+            acp_launcher: Some((launcher, cwd)),
             credential: SecretString::new(""),
             base_url: None,
             models: BTreeSet::new(),
@@ -95,6 +100,27 @@ impl SdkWorkerGrant {
             max_output_bytes,
             max_tokens_ceiling: 0,
         }
+    }
+
+    /// Provision a Kiro ACP grant with the same confinement policy as Cursor.
+    pub fn kiro_acp(
+        workflow_id: WorkflowId,
+        launcher: std::path::PathBuf,
+        cwd: std::path::PathBuf,
+        timeout: Duration,
+        max_prompt_bytes: usize,
+        max_output_bytes: usize,
+    ) -> Self {
+        let mut grant = Self::cursor_acp(
+            workflow_id,
+            launcher,
+            cwd,
+            timeout,
+            max_prompt_bytes,
+            max_output_bytes,
+        );
+        grant.kind = SdkWorkerKind::Kiro;
+        grant
     }
 
     /// Validate binding and host policy before exposing a grant to contract operations.
@@ -132,16 +158,18 @@ impl SdkWorkerGrant {
         &self.workflow_id == workflow_id
             && self.kind == kind
             && endpoint_ok
-            && (kind != SdkWorkerKind::Cursor
-                || self
-                    .cursor_launcher
-                    .as_ref()
-                    .is_some_and(|(launcher, cwd)| launcher.is_absolute() && cwd.is_absolute()))
-            && (if kind == SdkWorkerKind::Cursor {
+            && (!matches!(kind, SdkWorkerKind::Cursor | SdkWorkerKind::Kiro)
+                || self.acp_launcher.as_ref().is_some_and(|(launcher, cwd)| {
+                    launcher.is_absolute()
+                        && cwd.is_absolute()
+                        && cwd.is_dir()
+                        && safe_acp_launcher(launcher)
+                }))
+            && (if matches!(kind, SdkWorkerKind::Cursor | SdkWorkerKind::Kiro) {
                 self.base_url.is_none()
                     && self.credential.expose_secret().is_empty()
-                    && self.models.is_empty()
-                    && self.default_model.is_empty()
+                    && !self.default_model.is_empty()
+                    && self.models.contains(&self.default_model)
             } else {
                 !self.credential.expose_secret().trim().is_empty()
                     && !self.default_model.is_empty()
@@ -152,6 +180,25 @@ impl SdkWorkerGrant {
             && (1..=1_048_576).contains(&self.max_output_bytes)
             && !self.timeout.is_zero()
     }
+}
+
+/// Validate an operator-provisioned ACP launcher on disk.
+#[cfg(unix)]
+pub fn safe_acp_launcher(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    path.canonicalize().is_ok_and(|resolved| resolved == path)
+        && metadata.is_file()
+        && (metadata.uid() == 0 || metadata.uid() == noko_fsafe::current_euid())
+        && metadata.mode() & 0o022 == 0
+        && metadata.mode() & 0o111 != 0
+}
+/// ACP launcher verification is unavailable on non-Unix hosts.
+#[cfg(not(unix))]
+pub fn safe_acp_launcher(_: &std::path::Path) -> bool {
+    false
 }
 
 #[cfg(test)]

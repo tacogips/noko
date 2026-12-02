@@ -3,6 +3,8 @@
 
 pub mod attempt_proof;
 pub mod auxiliary;
+pub mod backend_events;
+pub mod compact;
 pub mod definition_apply;
 pub mod definition_history;
 mod execution_route;
@@ -11,8 +13,10 @@ pub mod inbound_receipts;
 pub mod journal;
 mod local_fanout;
 mod local_fanout_admission;
+mod local_fanout_deps;
 mod local_fanout_publication;
 mod local_fanout_read;
+pub mod loop_baseline;
 pub mod payload;
 pub mod policy;
 pub mod routine;
@@ -21,6 +25,7 @@ pub mod session;
 pub mod tx;
 pub mod workflow_context_history;
 
+pub use rusqlite::Connection;
 pub use session::{OwnedSnapshotWithAdmission, SqliteStore};
 pub use tx::Tx;
 

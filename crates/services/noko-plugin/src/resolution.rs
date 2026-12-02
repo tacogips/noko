@@ -10,7 +10,7 @@ use thiserror::Error;
 use crate::{
     catalog::{self, BUILTIN_WORKFLOW_IDS},
     lifecycle::{AdmittedPlugin, PinnedExecutable, PluginAdmission, PluginLifecycle},
-    manifest::{Action, Command, PluginId, SandboxMode},
+    manifest::{Action, Command, PluginId, SandboxMode, reserved_name},
     registry::{PluginRecord, PluginStoragePaths, PluginStore, RegistrySnapshot},
 };
 
@@ -128,6 +128,11 @@ impl ResolvedAction {
         self.action().timeout_seconds
     }
 
+    /// The action deadline with the manifest default applied.
+    pub fn effective_timeout_seconds(&self) -> u64 {
+        self.action().effective_timeout_seconds()
+    }
+
     /// Revalidate the retained filesystem pins before handing off the executable.
     pub fn require_current(&self) -> Result<(), PluginResolutionError> {
         self.admitted
@@ -156,6 +161,7 @@ pub struct ResolvedCommand {
     admitted: AdmittedPlugin,
     command_index: usize,
     executable: PinnedExecutable,
+    storage: PluginStoragePaths,
 }
 
 impl ResolvedCommand {
@@ -174,6 +180,19 @@ impl ResolvedCommand {
         self.executable.path()
     }
 
+    pub(crate) fn executable_identity(&self) -> noko_fsafe::Identity {
+        self.executable.identity()
+    }
+
+    pub(crate) fn plugin_root(&self) -> &Path {
+        self.admitted.root_path()
+    }
+
+    /// Host-derived plugin configuration, state, and log paths.
+    pub fn storage_paths(&self) -> &PluginStoragePaths {
+        &self.storage
+    }
+
     /// Revalidate the manifest and pinned executable before use.
     pub fn require_current(&self) -> Result<(), PluginResolutionError> {
         self.admitted
@@ -181,6 +200,27 @@ impl ResolvedCommand {
             .and_then(|()| self.executable.require_current())
             .map_err(|_| PluginResolutionError::RegistrationUnavailable)
     }
+}
+
+/// Caller-supplied catalog metadata. The caller must authenticate the catalog,
+/// bind the manifest to its immutable release, and enforce freshness before use.
+/// This type alone does not confer download or execution authority.
+pub struct AvailableCommandPackage<'a> {
+    /// Scope in which this package would be installed.
+    pub store: &'a PluginStore,
+    /// Manifest authenticated by the catalog owner.
+    pub manifest: &'a crate::manifest::PluginManifest,
+    /// Whether automatic installation has been explicitly suppressed.
+    pub auto_install_suppressed: bool,
+}
+
+/// Either an admitted command or catalog metadata that still requires installation.
+pub enum ResolvedExecTarget<'a> {
+    Installed(Box<ResolvedCommand>),
+    Available {
+        package: &'a AvailableCommandPackage<'a>,
+        command: &'a Command,
+    },
 }
 
 /// Resolves canonical names over explicitly configured user and project scopes.
@@ -217,13 +257,88 @@ impl<'a> PluginResolver<'a> {
         self.resolve_inner(input, true)
     }
 
+    /// Resolve registered and caller-authenticated available catalog candidates.
+    ///
+    /// Available results are metadata only, not permission to download or spawn.
+    /// A registration in the same store shadows its catalog entry, including
+    /// disabled registrations. Catalog freshness and release verification are
+    /// the caller's responsibility.
+    pub fn resolve_command_with_available<'b>(
+        &self,
+        name: &str,
+        available: &'b [AvailableCommandPackage<'b>],
+    ) -> Result<ResolvedExecTarget<'b>, PluginResolutionError> {
+        let mut snapshots = Vec::new();
+        for store in self.stores.iter().copied() {
+            if !snapshots
+                .iter()
+                .any(|(path, _): &(&Path, RegistrySnapshot)| *path == store.path())
+            {
+                snapshots.push((store.path(), read_registry(store)?));
+            }
+        }
+        let registered = self.resolve_command(name);
+        if !matches!(
+            registered,
+            Ok(_) | Err(PluginResolutionError::NotFound | PluginResolutionError::Disabled)
+        ) {
+            return Err(registered
+                .err()
+                .unwrap_or(PluginResolutionError::RegistrationUnavailable));
+        }
+        let mut candidate = None;
+        let mut suppressed = false;
+        for package in available {
+            let Some((_, snapshot)) = snapshots
+                .iter()
+                .find(|(path, _)| *path == package.store.path())
+            else {
+                return Err(PluginResolutionError::RegistryUnavailable);
+            };
+            // Existing registration is authoritative for this scope and ID.
+            if snapshot.get(package.manifest.id()).is_some() {
+                continue;
+            }
+            for command in package
+                .manifest
+                .commands()
+                .iter()
+                .filter(|command| command.name == name)
+            {
+                if package.auto_install_suppressed {
+                    suppressed = true;
+                    continue;
+                }
+                if candidate.is_some() || registered.is_ok() {
+                    return Err(PluginResolutionError::AmbiguousBinding);
+                }
+                candidate = Some((package, command));
+            }
+        }
+        for store in self.stores.iter().copied() {
+            let Some((_, snapshot)) = snapshots.iter().find(|(path, _)| *path == store.path())
+            else {
+                return Err(PluginResolutionError::RegistryUnavailable);
+            };
+            if read_registry(store)? != *snapshot {
+                return Err(PluginResolutionError::RegistryUnavailable);
+            }
+        }
+        if let Some((package, command)) = candidate {
+            return Ok(ResolvedExecTarget::Available { package, command });
+        }
+        match registered {
+            Ok(command) => Ok(ResolvedExecTarget::Installed(Box::new(command))),
+            Err(PluginResolutionError::NotFound) if suppressed => {
+                Err(PluginResolutionError::Disabled)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Resolve a command across enabled registered plugins without PATH lookup.
     pub fn resolve_command(&self, name: &str) -> Result<ResolvedCommand, PluginResolutionError> {
-        if ["apple", "kaiba", "monja"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-            || ["noko", "all", "local"].contains(&name)
-        {
+        if reserved_name(name) {
             return Err(PluginResolutionError::ExcludedIdentifier);
         }
         if name.len() > 63
@@ -299,6 +414,7 @@ impl<'a> PluginResolver<'a> {
             admitted,
             command_index: index,
             executable,
+            storage: store.paths(record.id()),
         };
         result.require_current()?;
         Ok(result)
@@ -425,7 +541,8 @@ fn action_matches(action: &Action, slug: &str) -> bool {
         .any(|id| canonical_slug(id).is_ok_and(|id| id == slug))
 }
 
-fn require_official_binding(
+/// Validate that a catalogued official workflow is bound to its designated action.
+pub fn require_official_binding(
     workflow_id: &str,
     id: &PluginId,
     action: &Action,

@@ -108,7 +108,7 @@ pub trait NodeMeshService: Send + Sync {
 - **Lost-ACK Single-Executor Fence**: Main persists `(task_id, selected_sub, attempt_epoch)` BEFORE sending `drone/delegate`. Ambiguous timeouts/disconnects retry strictly against that persisted Sub; spillover to a second Sub is permitted ONLY after confirmed `Rejected(...)` or confirmed teardown `CancelAck` (or enforceable lease/epoch expiry). Sub admission and slot reservation are atomic.
 - **Confined Staging & Workspace Sync**: Bundle extraction, git apply/unbundle (`core.hooksPath=/dev/null`), and optional pinned declarative `mise`/container setup execute inside `noko-fsafe` + `noko-sandbox` with byte/disk caps, bound to `(peer, epoch, topic_id, task_id)`; unverified bytes never become executable. Dirty-tree diffs include tracked, non-gitignored files only.
 - **Control-Plane Priority & Latency**: `control` streams have strict scheduling priority over `data`/`artifact` streams with bounded queues and explicit write/handler deadlines so saturated artifact transfers never starve `agent/heartbeat` or `drone/cancel`.
-- **Clean Layering**: `noko-mesh` implements `noko_orchestrator::RemoteDroneExecutor` and is injected at `bins/noko` (zero circular dependency).
+- **Clean Layering**: `noko-mesh` implements `noko_orchestrator::RemoteDroneExecutor` and is injected at the root package (zero circular dependency).
 - **Sub-Node local policy supremacy (`D24`) & Zero credential shipping**: Effective policy is `sub_node_policy ∩ topic_policy ∩ workflow_policy`; `NodeTelemetry` never contains keys or tokens.
 
 ---
@@ -122,5 +122,9 @@ pub trait NodeMeshService: Send + Sync {
 ## Related Plans
 
 - **Previous**: `impl-plans/active/p7-bot-drone-orchestration.md`
-- **Next**: `impl-plans/active/p7-cli-noko-root.md`
+- **Next**: `impl-plans/completed/p7-cli-noko-root.md`
 - **Depends On**: `p7-bot-drone-orchestration.md`, `p2-aiagents-agent-cli-embed.md`, `p6-sandbox-publicweb.md`
+
+## 2026-12-02 evidence reconciliation
+
+Phase 7 core Rust and Lean gates are recorded in `target/IMPL-07/evidence/P7-90/` and `P7-90-FIX1/`. Task-specific extension evidence is not present in those gate logs; unchecked criteria remain open pending attribution. Deferred to IMPL-11: GitRemoteRef synchronization, remote multi-client Main Bot access, non-CLI escalation channels, and declarative Sub tool setup. Lindera awaits an approved vendored dictionary.

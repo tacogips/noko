@@ -335,6 +335,9 @@ impl MonitoredOutput for PluginFixture {
 }
 
 impl StepExecutionDriver for PluginFixture {
+    fn max_fanout_concurrency(&self) -> usize {
+        3
+    }
     fn execute_and_validate<'a>(
         &'a self,
         _: &'a ValidatedStep,
@@ -502,4 +505,69 @@ fn placed_kind_must_exactly_match_preflight() {
         exports: vec![],
     });
     assert!(!route_matches(&agent, &request));
+}
+
+#[test]
+fn nested_dispatch_wrappers_forward_external_resolver() {
+    use crate::runner::fanout::external::{
+        CalleeDefinition, CalleeRequest, CalleeResolutionError, ExternalCalleeResolver,
+        WithExternalCallees,
+    };
+    struct Resolver(PluginCatalog);
+    impl ExternalCalleeResolver for Resolver {
+        fn resolve(
+            &self,
+            _: &CalleeRequest<'_>,
+        ) -> Result<CalleeDefinition, CalleeResolutionError> {
+            Err(CalleeResolutionError::Unknown)
+        }
+        fn validation_context(&self) -> ValidationContext<'_> {
+            ValidationContext {
+                catalog: &self.0,
+                actions: &[],
+            }
+        }
+        fn driver(
+            &self,
+            _: &crate::preflight::ValidatedRun,
+            _: &noko_workflow::validate::NodePayloads,
+        ) -> Result<Arc<dyn StepExecutionDriver>, CalleeResolutionError> {
+            Err(CalleeResolutionError::Unknown)
+        }
+    }
+    let definition = WorkflowDefinition::materialize(
+        serde_json::from_value(json!({"id":"demo", "nodes":[{"id":"n", "kind":"agent"}]})).unwrap(),
+    )
+    .unwrap();
+    let catalog = PluginCatalog::default();
+    let workflow = Arc::new(
+        DefaultValidator
+            .validate(
+                definition,
+                &ValidationContext {
+                    catalog: &catalog,
+                    actions: &[],
+                },
+            )
+            .unwrap(),
+    );
+    let make = |monitored: Arc<dyn StepExecutionDriver>| DispatchDriver {
+        workflow: workflow.clone(),
+        nodes: BTreeMap::new(),
+        monitored,
+        output: Arc::new(PluginFixture),
+        clock: Arc::new(SystemClock),
+        plugin_resolver: None,
+        plugin_executor: None,
+        projector: Arc::new(PluginFixture),
+        distributed: None,
+    };
+    let resolver = Arc::new(Resolver(PluginCatalog::default()));
+    let inner = WithExternalCallees {
+        inner: PluginFixture,
+        resolver,
+    };
+    let outer = make(Arc::new(make(Arc::new(inner))));
+    assert!(outer.external_callees().is_some());
+    assert_eq!(outer.max_fanout_concurrency(), 3);
 }

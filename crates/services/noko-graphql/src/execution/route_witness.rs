@@ -56,6 +56,8 @@ impl CatalogGatherRouteWitness {
     }
 }
 
+pub(super) const PROJECTION_ROUTE_IDENTITY: &str = "noko:projection:v1";
+
 pub(super) struct WitnessDriver<'a> {
     pub driver: &'a DispatchDriver,
     pub registration: Option<&'a DirectDriverRegistration>,
@@ -63,8 +65,20 @@ pub(super) struct WitnessDriver<'a> {
     pub store: &'a SqliteStore,
     pub owner: &'a str,
     pub gather: Option<&'a CatalogGatherRouteWitness>,
+    pub fanout_cap: Option<usize>,
 }
 impl StepExecutionDriver for WitnessDriver<'_> {
+    fn external_callees(
+        &self,
+    ) -> Option<&dyn noko_runner::runner::fanout::external::ExternalCalleeResolver> {
+        self.driver.external_callees()
+    }
+    fn max_fanout_concurrency(&self) -> usize {
+        self.fanout_cap.map_or_else(
+            || self.driver.max_fanout_concurrency(),
+            |cap| self.driver.max_fanout_concurrency().min(cap),
+        )
+    }
     fn requires_step_teardown_proof(&self, step: &ValidatedStep) -> bool {
         self.driver.requires_step_teardown_proof(step)
     }
@@ -108,17 +122,23 @@ impl StepExecutionDriver for WitnessDriver<'_> {
         owned: Option<&'a noko_runner::runner::execution::OwnedPluginExecution>,
     ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
         Box::pin(async move {
-            let identity = self
-                .registration
-                .filter(|registration| {
-                    self.factory.selects_registered_driver(
-                        self.driver,
-                        step,
-                        snapshot,
-                        &registration.driver,
-                    )
-                })
-                .map(|registration| registration.identity.as_str());
+            let projection = matches!(
+                self.driver.nodes.get(&step.step.node_id),
+                Some(noko_runner::dispatch::driver::DispatchNode::Projection)
+            )
+            .then_some(PROJECTION_ROUTE_IDENTITY);
+            let identity = projection.or_else(|| {
+                self.registration
+                    .filter(|registration| {
+                        self.factory.selects_registered_driver(
+                            self.driver,
+                            step,
+                            snapshot,
+                            &registration.driver,
+                        )
+                    })
+                    .map(|registration| registration.identity.as_str())
+            });
             self.store
                 .record_execution_route(&snapshot.session_id, self.owner, execution, identity)
                 .map_err(|_| StepFailure::from("unable to record dispatch route".to_owned()))?;
@@ -137,13 +157,24 @@ impl StepExecutionDriver for WitnessDriver<'_> {
         claim: Option<&'a dyn noko_session::ClaimedSessionStore>,
     ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
         Box::pin(async move {
-            let identity = self
-                .registration
-                .filter(|r| {
-                    self.factory
-                        .selects_registered_driver(self.driver, step, snapshot, &r.driver)
+            let projection = matches!(
+                self.driver.nodes.get(&step.step.node_id),
+                Some(noko_runner::dispatch::driver::DispatchNode::Projection)
+            )
+            .then_some(PROJECTION_ROUTE_IDENTITY);
+            let identity = projection
+                .or_else(|| {
+                    self.registration
+                        .filter(|r| {
+                            self.factory.selects_registered_driver(
+                                self.driver,
+                                step,
+                                snapshot,
+                                &r.driver,
+                            )
+                        })
+                        .map(|r| r.identity.as_str())
                 })
-                .map(|r| r.identity.as_str())
                 .or_else(|| {
                     self.gather
                         .filter(|w| w.matches(self.driver, step))

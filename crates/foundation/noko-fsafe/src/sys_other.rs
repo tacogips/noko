@@ -151,6 +151,10 @@ impl Root {
     pub fn inventory(&self) -> Result<Vec<TreeEntry>, FsafeError> {
         Err(FsafeError::Unsupported)
     }
+    /// Inventory at most the limit plus one entry.
+    pub fn inventory_bounded(&self, _: usize) -> Result<Option<Vec<TreeEntry>>, FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
     /// Remove tree contents.
     pub fn remove_tree_contents(&self) -> Result<(), FsafeError> {
         Err(FsafeError::Unsupported)

@@ -1,3 +1,5 @@
+> **2026-12-02 closeout:** Phase 7 is complete pending commit (core gate accepted); Phase 8 is skipped. Phase 9 O1/O2: oracle coverage 818/818 and `formal:verify` green. Extension-wave plan criteria remain separately tracked below where task-specific evidence is still needed.
+
 # Noko implementation schedule
 
 Status: planning closure pending. Design authority: [verification and cutover](../design-docs/specs/design-verification-cutover.md) §§2.2, 2.5, 2.7, 7–8; [desktop](../design-docs/specs/design-gpui-desktop.md) §7; [decisions](../design-docs/specs/decisions.md) D1–D25; [bot-drone orchestration](../design-docs/specs/design-bot-drone-orchestration.md); [Tailcat P2P mesh](../design-docs/specs/design-distributed-tailcat-p2p.md). This is an execution schedule, not authorization to implement before GATE-0.
@@ -22,7 +24,7 @@ mise run audit
 
 - [ ] Integrate `plan/wave6-work-pkg-registry` (three Phase 5 plans and four Runtime modules), `plan/wave7-server-cli-bots-ask` (six Phase 6–7 plans and five Services modules), and `plan/wave8-gpui-schedule-cutover` (five Phase 8–10 plans, this schedule, and two Desktop/Audit modules) onto `main`. Verify all 46 plans and all 52 Lean leaf modules and their umbrella imports; sibling files below are awaiting merge, not local copies.
 - [ ] Resolve W8-REC-01 / W3-AMEND-01 with one narrow owner-authorized reconciliation before Phase 0/3/9 `units.toml` activation: 24 units, 55 to 59 binaries, 54 to 58 formulas, in the historical inventory. Reconcile active CLI and service units using the Phase 8 exclusion.
-- [ ] Resolve W8-REC-06 under owner scope: three existing `WebPublicIpGuard` `bv_decide` proofs violate the strict axiom audit. Follow the authorized disposition in the design; do not silently widen the `{propext, Classical.choice, Quot.sound}` policy.
+- [x] W8-REC-06 resolved: all three `WebPublicIpGuard` theorems were reproved without `bv_decide`; the three-axiom allowlist is unchanged (evidence: `target/IMPL-07/evidence/P7-90/formal-verify.log`).
 - [ ] Execute the exact fail-fast GATE-0 commands in [cutover §7](../design-docs/specs/design-verification-cutover.md): Check C builds with warnings as errors and scans for `sorry`, non-Routine `admit`, and prohibited attributes, treating scanner errors as failures; Check A and B run the complete `lake env lean --stdin` environment audit. The isolated `NokoSpec.AuditFixture` negative test must fail with the specified implemented-by diagnostic. The existing pure `Foundation.Routine.admit` is distinguished from the tactic. No Phase 9 tooling is needed for this gate.
 
 ## Phase lanes and plan inventory
@@ -40,8 +42,8 @@ All paths below are relative to `impl-plans/active/`. Main means the planning ar
 | IMPL-04B: IMPL-04A; runner, watchdog, nested and distributed lease internals pass | Main: `p4-runner-core.md`, `p4-node-stall-recovery.md`, `p4-runner-nested-fanout.md`, `p4-distributed-controller-worker.md`, `p4-specialist-surface-observe.md` | Core.RunnerCore, Core.NodeStallWatchdog, Core.NestedFanout, Core.DistributedLeaseFence, Core.SpecialistStore |
 | IMPL-05: IMPL-04B; work, transaction, retention and registry integration passes | Awaiting `plan/wave6-work-pkg-registry`: `p5-work-runtime.md`, `p5-dirtxn-retention.md`, `p5-pkg-registry.md` | Runtime.WorkRuntime, Runtime.DirTxnAtomicity, Runtime.RetentionPolicy, Runtime.PkgRegistryResolve |
 | IMPL-06. After IMPL-02, IMPL-04B and IMPL-05. Retained HTTP/GraphQL server, auth, admission, sandbox and plugin hosting. Remove draft legacy HTTP routes and GraphQL roots before merge. | `p6-server-http-graphql.md`, `p6-sandbox-publicweb.md`, `p6-plugin-host-catalog.md` | Services.ServerAuthSandbox, Services.PublicWebPolicy, Services.PluginSystem |
-| IMPL-07. After IMPL-03A, IMPL-03B and IMPL-06. Core CLI waves first; stores, Bot/Drone and mesh are delivered by the extension waves in the next row. Ship native `monja`/`kaiba` stores, Three-Bot orchestration, Tailcat NodeBot mesh, `noko run`/`send`/`research`/`topic`/`drone`/`mesh` CLI, model catalog and retained `ScopePolicy`. | `p7-tasks-knowledge-stores.md`, `p7-bot-drone-orchestration.md`, `p7-tailcat-mesh-delegation.md`, `p7-cli-noko-root.md`, `p7-bots-pairing.md` (B5 `ScopePolicy` only) | Services.ServerAuthSandbox, Protocol.TailcatBotMesh (+ MeshDelegation), Services.BotDroneLifecycle, Services.TaskKnowledgeModel |
-| IMPL-07 extension waves (formerly IMPL-12). After the Phase 7 core CLI waves and before IMPL-09. Native `monja`/`kaiba` stores + `tantivy`/`lindera` (+ optional Jev) search, Three-Bot/Drone orchestration (`noko send`/`research`/`topic`/`drone`), and Tailcat NodeBot mesh (`noko mesh`). | `p7-tasks-knowledge-stores.md`, `p7-bot-drone-orchestration.md`, `p7-tailcat-mesh-delegation.md` | Protocol.TailcatBotMesh, Protocol.MeshDelegation, Services.BotDroneLifecycle, Services.TaskKnowledgeModel |
+| IMPL-07. After IMPL-03A, IMPL-03B and IMPL-06. Core CLI, model catalog (B2), ScopePolicy (B5), store libraries TK1–TK4, store-side TK5 and TK6; P6C-D1, D2 excluding write_ownership/change_tracking (concurrency above 1 requires every branch target to be read-only, AMB-07), D3 and D4. | `p7-cli-noko-root.md`, `p7-bots-pairing.md`, `p7-tasks-knowledge-stores.md`, `p6-closeout-ledger.md` | Services.ServerAuthSandbox, Services.TaskKnowledgeModel |
+| IMPL-07 extension waves (formerly IMPL-12). After core CLI waves and before IMPL-09. Native monja/kaiba extensions, Bot/Drone orchestration BD1–BD7 and B1, Tailcat mesh M1–M7, and store CLI (`noko board`, `noko knowledge`, `noko search`). Both core and extension waves must pass before IMPL-09. Lindera is deferred pending an approved vendored dictionary. | `p7-tasks-knowledge-stores.md`, `p7-bot-drone-orchestration.md`, `p7-tailcat-mesh-delegation.md` | Protocol.TailcatBotMesh, Protocol.MeshDelegation, Services.BotDroneLifecycle, Services.TaskKnowledgeModel |
 | IMPL-08. Skipped. Desktop belongs to a separate project. | Historical GPUI plans only | No desktop acceptance gate |
 | IMPL-09. After IMPL-00–07. Run applicable oracle, differential, staleness and interop gates for retained contracts. Incremental work may start after IMPL-00. | `p9-lean-oracle-differential-tests.md` | In-scope leaf modules and optional Aeneas kernels |
 | IMPL-10. After IMPL-00–07 and applicable IMPL-09. Verify in-scope release and cutover. | `p10-cutover-verification.md` | Audit.TraceabilityCompleteness and applicable models |
@@ -58,12 +60,12 @@ Phase 6 closeout deferrals (ratified 2026-12-02; decisions recorded in the ledge
 | ID | Scope | Owning phase |
 |---|---|---|
 | P6C-D1 | Production Apple Container admission | IMPL-07 |
-| P6C-D2 | Fanout policies, concurrency, items, dependencies and external fanout | Deferred to IMPL-07 (owner-ratified 2026-12-02) |
+| P6C-D2 | Fanout policies, concurrency, items, dependencies, output inclusion and external fanout; write_ownership/change_tracking deferred | IMPL-07; write_ownership/change_tracking to IMPL-11 |
 | P6C-D3 | Production chat connectors | IMPL-07 |
 | P6C-D4 | Cursor ACP launcher grant and TypeSafe registration | IMPL-07 |
 | P6C-D5 | Media residuals | IMPL-11 |
 
-Real pinned-container ffmpeg/ffprobe is separately assigned to IMPL-07.
+D26 assigns MEDIA-0..8 to Phase 7: MEDIA-0 (docs) and MEDIA-1–3 in Wave 1, MEDIA-4–5 in Wave 2, MEDIA-6 after the composition root, MEDIA-7 Lima smoke, and MEDIA-8 after Apple Container admission. MEDIA-P6 covers the Phase 6 fail-closed host path. P7-23 delivered Apple Container admission; unsupported cases remain fail-closed. P7-3 owns authenticated owner composition; P7-15 owns the plugin exec handoff in `completed/p7-cli-noko-root.md`.
 
 [D25](../design-docs/specs/decisions.md) governs execution in both the main checkout and the Phase 6 worktree. Where an older plan, dispatch file, design table or proof checklist disagrees, apply the [Bot/Drone design](../design-docs/specs/design-bot-drone-orchestration.md) and the scope below.
 
@@ -74,7 +76,7 @@ Real pinned-container ffmpeg/ffprobe is separately assigned to IMPL-07.
 | `rp1.`, `POST /api/v1/pairing/redeem`, paired-remote GraphQL forwarding, `noko serve pairing` and `noko remote` | Remove Phase 6 routes and roots. Supersede Phase 7 tasks B3, B4 and B6. | Tailcat peer identity and Main-to-Sub delegation |
 
 - [x] IMPL-06 D25 surface gate (`target/d25-cleanup/coordinator-server-graphql-rerun.log`, 341 passed). Remove draft runtime exposure and test that superseded HTTP routes and GraphQL roots cannot be reached. Recompute the active SDL/scope inventory. Retain local admission, lease fencing, task handover, authentication, sandbox, plugin host and provider catalog.
-- [x] Reconciled main design, execution plans and Lean proofs from `83ab98e` into the Phase 6 worktree. Phase 7 still waits for Phase 6 closeout and merge.
+- [x] Reconciled main design, execution plans and Lean proofs from `83ab98e` into the Phase 6 worktree. Phase 6 was subsequently closed and merged.
 - [ ] IMPL-07 merge gate. Check CLI/help/dispatch inventory and reject superseded command shapes. Finish direct `noko run` on the retained runner.
 - Historical proof artifacts may remain buildable. Required differential, cutover and parity evidence covers shipped behavior and explicit D25 differences. No legacy Ask, pairing or polling-worker implementation or proof promotion is an exit criterion.
 - Plan Main Bot/Topic/Drone, `noko send` and mesh delivery once the open design items in §§9–10 are resolved for the relevant slice. The [Tailcat design](../design-docs/specs/design-distributed-tailcat-p2p.md) supplies transport, fencing, bounded streams and durable delivery. For Noko, the orchestration design supplies the one-hop execution authority. Replacement work has its own acceptance criteria and is independent of the retained IMPL-06/07 exit gates.

@@ -46,8 +46,7 @@ impl TextAccumulator {
         let grant = authorized.0;
         if self.overflowed
             || kind != grant.kind
-            || (kind == SdkWorkerKind::Cursor && !model.is_empty())
-            || (kind != SdkWorkerKind::Cursor && !grant.models.contains(model))
+            || !grant.models.contains(model)
             || self.text.len() > grant.max_output_bytes
         {
             return Err(invalid());
@@ -65,9 +64,7 @@ impl TextAccumulator {
             return Err(invalid());
         }
         let mut result = json!({"status":"ok", "addon":kind.id(), "executionBackend":kind.backend(), "provider":kind.provider(), "text":text, "replyText":text, "liveExecution":true});
-        if kind != SdkWorkerKind::Cursor {
-            result["model"] = json!(model);
-        }
+        result["model"] = json!(model);
         let encoded = serde_json::to_string(&result).map_err(|_| invalid())?;
         if encoded.len() > grant.max_output_bytes
             || credential_redactor.redact_str(&redactor.redact_str(&encoded)) != encoded

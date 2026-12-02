@@ -24,7 +24,16 @@ pub struct FanoutPublication {
     pub declaration: noko_workflow::fanout::FanoutDeclaration,
     /// Validated entry step for local branches.
     pub target_step_id: StepId,
-    pub external: bool,
+    pub external: Option<noko_workflow::model::WorkflowId>,
+    /// Trusted publisher verified admission for concurrency above one.
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FanoutOutcome {
+    NotFanout,
+    Advanced,
+    Held,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -40,29 +49,31 @@ pub(super) async fn publish(
     index: usize,
     claim: Option<&dyn noko_session::ClaimedSessionStore>,
     runtime: &SequentialRun<'_>,
-) -> Result<bool, SequentialRunError> {
+) -> Result<FanoutOutcome, SequentialRunError> {
     let Some(fanout) = &publication.fanout else {
-        return Ok(false);
+        return Ok(FanoutOutcome::NotFanout);
     };
     if stop_before.is_some() {
         return Err(SequentialRunError::Publication(
             "nested local fanout unsupported".into(),
         ));
     }
-    if publication.accepted_review.is_some()
-        || crate::runner::fanout_support::unsupported_local_fanout(
-            &fanout.declaration,
-            fanout.external,
-        )
-        .is_some()
-    {
+    if publication.accepted_review.is_some() {
         return Err(SequentialRunError::Publication(
             "unsupported fanout route".into(),
         ));
     }
+    if fanout.external.is_none()
+        && let Some(reason) = crate::runner::fanout_support::unsupported_local_fanout(
+            &fanout.declaration,
+            fanout.read_only,
+        )
+    {
+        return Err(SequentialRunError::Publication(reason.into()));
+    }
     let claim = claim
         .ok_or_else(|| SequentialRunError::Publication("fanout requires a durable claim".into()))?;
-    if super::local_fanout_settlement::drive_pinned(
+    let outcome = super::local_fanout_settlement::drive_pinned(
         runner,
         validated,
         history,
@@ -73,25 +84,50 @@ pub(super) async fn publish(
         index,
         claim,
         runtime,
+        None,
     )
-    .await?
-    {
-        return Ok(true);
+    .await?;
+    if outcome != FanoutOutcome::NotFanout {
+        return Ok(outcome);
     }
+    let resolved = if let Some(id) = &fanout.external {
+        let resolver = runtime.driver.external_callees().ok_or_else(|| {
+            SequentialRunError::Publication("external_callee_resolver_unavailable".into())
+        })?;
+        Some(crate::runner::fanout::external::admit_callee(
+            runner,
+            resolver,
+            &snapshot.workflow_id,
+            Some(&snapshot.session_id),
+            &fanout.declaration,
+            id,
+            &fanout.target_step_id,
+            runtime.default_step_timeout_ms,
+        )?)
+    } else {
+        None
+    };
     let execution = &snapshot.executions[index];
     let input = execution
         .accepted_output
         .as_ref()
         .ok_or(SequentialRunError::AmbiguousAttempt)?;
-    let wave = crate::runner::fanout::plan_wave(&fanout.declaration, input, 1)
-        .map_err(|error| SequentialRunError::Publication(error.to_string()))?;
+    let wave = crate::runner::fanout::plan_local_wave(
+        &fanout.declaration,
+        input,
+        runtime.driver.max_fanout_concurrency().max(1),
+    )
+    .map_err(|error| SequentialRunError::Publication(error.to_string()))?;
     let join = publication
         .route
         .next_step_id
         .as_ref()
         .ok_or(SequentialRunError::MissingStep)?;
-    if !wave.branches.is_empty() {
-        let local = crate::runner::fanout::local_journal_wave(
+    if !wave.branches.is_empty()
+        || fanout.declaration.failure_policy
+            == Some(noko_workflow::fanout::FanoutFailurePolicy::CollectPartial)
+    {
+        let mut local = crate::runner::fanout::local_journal_wave(
             &wave,
             &snapshot.session_id,
             &execution.execution_id,
@@ -99,6 +135,14 @@ pub(super) async fn publish(
             &fanout.target_step_id,
             input,
         )?;
+        local.failure_policy = fanout.declaration.failure_policy;
+        crate::runner::fanout::step_outputs::configure_local_wave(
+            &mut local,
+            &fanout.declaration,
+            snapshot,
+            resolved.as_ref().map(|r| &r.pin),
+        )
+        .map_err(|error| SequentialRunError::Publication(error.to_string()))?;
         claim.pin_local_fanout(snapshot, &local)?;
         return super::local_fanout_settlement::drive_pinned(
             runner,
@@ -111,6 +155,7 @@ pub(super) async fn publish(
             index,
             claim,
             runtime,
+            resolved.as_ref(),
         )
         .await;
     }
@@ -137,5 +182,5 @@ pub(super) async fn publish(
     let execution_id = execution.execution_id.clone();
     claim.settle_fanout(snapshot, &next, &execution_id, &wave.group_id)?;
     *snapshot = runtime.store.load(&snapshot.session_id)?;
-    Ok(true)
+    Ok(FanoutOutcome::Advanced)
 }

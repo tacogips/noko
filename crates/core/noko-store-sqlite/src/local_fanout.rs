@@ -2,7 +2,8 @@
 use crate::{SqliteStore, Tx, attempt_proof, journal, session};
 use noko_session::{
     ExecutionStatus, InvocationKey, LocalFanoutReceipt, LocalFanoutStatus, LocalFanoutWave,
-    NestedInvocation, NestedInvocationKind, SessionSnapshot, SessionStatus, StoreError,
+    NestedInvocation, NestedInvocationKind, PinnedCallee, SessionSnapshot, SessionStatus,
+    StoreError,
 };
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashSet;
@@ -33,14 +34,35 @@ pub(crate) fn guard(
     }
     Ok(())
 }
+pub(crate) fn wave_callee(wave: &LocalFanoutWave) -> Result<Option<PinnedCallee>, StoreError> {
+    let mut callee = None;
+    for (index, branch) in wave.branches.iter().enumerate() {
+        let current = if branch.reservation.metadata.get("dispatchVersion").is_some() {
+            noko_session::LocalFanoutDispatch::from_metadata(&branch.reservation.metadata)?.callee
+        } else {
+            None
+        };
+        if current
+            .as_ref()
+            .is_some_and(|pin| pin.entry_step_id != wave.entry)
+            || (index > 0 && current != callee)
+        {
+            return Err(invalid());
+        }
+        callee = current;
+    }
+    Ok(callee)
+}
+
 pub(crate) fn validate(
     expected: &SessionSnapshot,
     wave: &LocalFanoutWave,
+    callee: Option<&PinnedCallee>,
 ) -> Result<(), StoreError> {
     if wave.group.is_empty()
         || wave.group.len() > 1024
         || wave.branches.len() > 10_000
-        || wave.entry == wave.join
+        || (callee.is_none() && wave.entry == wave.join)
         || !expected.executions.iter().any(|execution| {
             execution.execution_id == wave.execution
                 && execution.accepted_output.as_ref() == Some(&wave.input)
@@ -66,13 +88,45 @@ pub(crate) fn validate(
                     &r.branch_id,
                 )
             || r.child_session_id.as_str() != format!("fanout-{}", r.key.0)
-            || r.metadata != serde_json::json!({"groupId":wave.group,"index":branch.index})
+            || r.metadata
+                .get("groupId")
+                .and_then(serde_json::Value::as_str)
+                != Some(wave.group.as_str())
+            || r.metadata.get("index").and_then(serde_json::Value::as_u64)
+                != u64::try_from(branch.index).ok()
+            || (r.metadata.get("dispatchVersion").is_none()
+                && r.metadata != serde_json::json!({"groupId": wave.group, "index": branch.index}))
             || !keys.insert(&r.key)
             || !indices.insert(branch.index)
             || !children.insert(&r.child_session_id)
         {
             return Err(invalid());
         }
+    }
+    let versioned = wave
+        .branches
+        .iter()
+        .any(|b| b.reservation.metadata.get("dispatchVersion").is_some());
+    if versioned {
+        let mut graph = Vec::with_capacity(wave.branches.len());
+        for branch in &wave.branches {
+            let dispatch =
+                noko_session::LocalFanoutDispatch::from_metadata(&branch.reservation.metadata)?;
+            if dispatch.group_id != wave.group
+                || dispatch.index != branch.index
+                || dispatch.branch_id.is_empty()
+                || dispatch.branch_id.len() > 128
+                || dispatch.depends_on.len() > 255
+            {
+                return Err(invalid());
+            }
+            graph.push(noko_workflow::fanout::Branch {
+                id: dispatch.branch_id,
+                depends_on: dispatch.depends_on,
+            });
+        }
+        noko_workflow::fanout::select_wave(&graph, &std::collections::BTreeSet::new())
+            .map_err(|_| invalid())?;
     }
     if serde_json::to_vec(wave).map_err(backend)?.len() > 16_000_000 {
         return Err(invalid());
@@ -93,6 +147,28 @@ pub(crate) fn pinned(
     }
     Ok(())
 }
+// Verify every member under the same store transaction before any child is admitted.
+pub(crate) fn verify_prepared_wave(
+    tx: &Tx<'_>,
+    wave: &LocalFanoutWave,
+    callee: Option<&PinnedCallee>,
+) -> Result<(), StoreError> {
+    let callee = noko_session::callee_journal_bytes(callee, &wave.entry, &wave.join)?;
+    for branch in &wave.branches {
+        let entry = journal::load(tx, &branch.reservation.key)?.ok_or_else(invalid)?;
+        if entry.reservation != branch.reservation || entry.is_fenced() {
+            return Err(invalid());
+        }
+        let reservation = serde_json::to_vec(&branch.reservation).map_err(backend)?;
+        if journal::hydrate(tx, &branch.reservation.key, "reservation")? != reservation
+            || journal::hydrate(tx, &branch.reservation.key, "callee")? != callee
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 impl SqliteStore {
     /// Reclaim only a settled, exactly pinned local wave while holding its host lock.
     #[allow(clippy::too_many_arguments)]
@@ -116,10 +192,12 @@ impl SqliteStore {
                 params![expected.session_id.as_str(), execution.as_str(), group], |row| row.get(0),
             ).optional().map_err(backend)?.ok_or_else(invalid)?;
             let wave: LocalFanoutWave = serde_json::from_str(&json).map_err(backend)?;
-            validate(expected, &wave)?;
+            let callee = wave_callee(&wave)?;
+            validate(expected, &wave, callee.as_ref())?;
             pinned(tx, expected, &wave)?;
+            verify_prepared_wave(tx, &wave, callee.as_ref())?;
             let source = expected.executions.iter().find(|entry| &entry.execution_id == execution).ok_or_else(invalid)?;
-            if wave.execution != *execution || wave.group != group || wave.branches.is_empty()
+            if wave.execution != *execution || wave.group != group
                 || expected.status != SessionStatus::Running || source.status != ExecutionStatus::Running
                 || source.accepted_output.is_none() || source.pending_route_publication().is_none()
                 || expected.current_step_id.as_ref() != Some(&source.step_id)
@@ -152,8 +230,10 @@ impl SqliteStore {
             ).optional().map_err(backend)?.ok_or(StoreError::NotFound)?;
             let wave: LocalFanoutWave = serde_json::from_str(&json).map_err(backend)?;
             if wave.execution != *execution || wave.group != group { return Err(invalid()); }
-            validate(expected, &wave)?;
+            let callee = wave_callee(&wave)?;
+            validate(expected, &wave, callee.as_ref())?;
             pinned(tx, expected, &wave)?;
+            verify_prepared_wave(tx, &wave, callee.as_ref())?;
             let source = expected.executions.iter().find(|e| e.execution_id == *execution).ok_or_else(invalid)?;
             if expected.status != SessionStatus::Running || source.status != ExecutionStatus::Running
                 || source.accepted_output.is_none() || source.pending_route_publication().is_none()
@@ -176,7 +256,8 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         self.immediate_transaction(|tx| {
             attempt_proof::check_claim(tx, expected, owner, generation)?;
-            validate(expected, wave)?;
+            let callee = wave_callee(wave)?;
+            validate(expected, wave, callee.as_ref())?;
             pinned(tx, expected, wave)?;
             let source = expected.executions.iter().find(|e| e.execution_id == wave.execution).ok_or_else(invalid)?;
             if expected.status != SessionStatus::Running || source.status != ExecutionStatus::Running
@@ -198,7 +279,8 @@ impl SqliteStore {
         owner: &str,
         generation: &str,
     ) -> Result<(), StoreError> {
-        validate(expected, wave)?;
+        let callee = wave_callee(wave)?;
+        validate(expected, wave, callee.as_ref())?;
         self.immediate_transaction(|tx| {
             attempt_proof::check_claim(tx, expected, owner, generation)?;
             tx.connection().execute(
@@ -207,11 +289,24 @@ impl SqliteStore {
             ).map_err(backend)?;
             guard(tx, expected, wave, owner, generation)?;
             let exists: bool = tx.connection().query_row("SELECT EXISTS(SELECT 1 FROM workflow_local_fanout_waves WHERE parent_session_id=?1 AND execution_id=?2 AND group_id=?3)", params![expected.session_id.as_str(),wave.execution.as_str(),wave.group], |r| r.get(0)).map_err(backend)?;
-            if exists { return pinned(tx, expected, wave); }
+            if exists {
+                pinned(tx, expected, wave)?;
+                return verify_prepared_wave(tx, wave, callee.as_ref());
+            }
+            // P1: reserve and check all entries before attaching any payload.
             for branch in &wave.branches {
-                if journal::load(tx, &branch.reservation.key)?.is_some() { return Err(invalid()); }
+                let entry = journal::reserve(tx, &branch.reservation)?;
+                if entry.is_fenced() { return Err(invalid()); }
+            }
+            let callee_bytes = noko_session::callee_journal_bytes(callee.as_ref(), &wave.entry, &wave.join)?;
+            // P2: pin both payload roles for every branch under this transaction.
+            for branch in &wave.branches {
+                let reservation = serde_json::to_vec(&branch.reservation).map_err(backend)?;
+                journal::attach(tx, &branch.reservation.key, &expected.root_session_id, "reservation", &reservation)?;
+                journal::attach(tx, &branch.reservation.key, &expected.root_session_id, "callee", &callee_bytes)?;
                 tx.connection().execute("INSERT INTO workflow_local_fanout_branches VALUES (?1,?2)", params![branch.reservation.key.0, expected.session_id.as_str()]).map_err(backend)?;
             }
+            verify_prepared_wave(tx, wave, callee.as_ref())?;
             tx.connection().execute("INSERT INTO workflow_local_fanout_waves VALUES (?1,?2,?3,?4,?5)",params![expected.session_id.as_str(), wave.execution.as_str(), wave.group, serde_json::to_string(expected).map_err(backend)?, serde_json::to_string(wave).map_err(backend)?]).map_err(backend)?;
             Ok(())
         })
@@ -230,7 +325,9 @@ impl SqliteStore {
             if wave.execution != *execution || wave.group != group { return Err(invalid()); }
             guard(tx, expected, &wave, owner, generation)?;
             pinned(tx, expected, &wave)?;
-            validate(expected, &wave)?;
+            let callee = wave_callee(&wave)?;
+            validate(expected, &wave, callee.as_ref())?;
+            verify_prepared_wave(tx, &wave, callee.as_ref())?;
             Ok(wave)
         })
     }
@@ -279,26 +376,34 @@ impl SqliteStore {
                 return Err(invalid());
             }
             let child = session::load(tx, &branch.reservation.child_session_id)?;
+            let callee = wave_callee(wave)?;
             if child.parent_session_id.as_ref() != Some(&expected.session_id)
                 || child.root_session_id != expected.root_session_id
-                || child.workflow_id != expected.workflow_id
+                || child.workflow_id
+                    != *callee
+                        .as_ref()
+                        .map_or(&expected.workflow_id, |pin| &pin.workflow_id)
             {
                 return Err(invalid());
             }
             match receipt.status {
-                LocalFanoutStatus::Completed if child.status == SessionStatus::Completed => {
+                LocalFanoutStatus::Completed
+                    if child.status == SessionStatus::Completed
+                        && receipt.failure_kind.is_none() =>
+                {
                     let last = child.executions.last().ok_or_else(invalid)?;
-                    let output = if last.completes_root_without_output() == Some(true) {
-                        child
-                            .messages
-                            .iter()
-                            .rev()
-                            .find(|m| Some(&m.to_step_id) == child.current_step_id.as_ref())
-                            .map(|m| &m.payload)
-                            .or(last.accepted_output.as_ref())
-                    } else {
-                        last.accepted_output.as_ref()
-                    };
+                    let output =
+                        if callee.is_none() && last.completes_root_without_output() == Some(true) {
+                            child
+                                .messages
+                                .iter()
+                                .rev()
+                                .find(|m| Some(&m.to_step_id) == child.current_step_id.as_ref())
+                                .map(|m| &m.payload)
+                                .or(last.accepted_output.as_ref())
+                        } else {
+                            last.accepted_output.as_ref()
+                        };
                     if last.status != ExecutionStatus::Completed
                         || output.is_none()
                         || receipt.output.as_ref() != output
@@ -312,31 +417,57 @@ impl SqliteStore {
                         return Err(invalid());
                     }
                 }
-                LocalFanoutStatus::Failed
-                    if matches!(
-                        child.status,
-                        SessionStatus::Failed | SessionStatus::Cancelled
-                    ) && receipt.output.is_none()
-                        && (child.status == SessionStatus::Cancelled
-                            || (child.failure_kind.is_some()
+                LocalFanoutStatus::Failed | LocalFanoutStatus::Cancelled => {
+                    let valid = match receipt.status {
+                        LocalFanoutStatus::Failed => {
+                            child.status == SessionStatus::Failed
+                                && child.failure_kind.is_some()
                                 && child.failure_kind
-                                    != Some(noko_session::FailureKind::MaxStepsExceeded))) =>
-                {
-                    if journal::list_by_parent(tx, &child.session_id)?
-                        .iter()
-                        .any(|e| {
-                            e.phase != noko_session::NestedInvocationPhase::Delivered
-                                || e.is_fenced()
-                        })
-                    {
+                                    != Some(noko_session::FailureKind::MaxStepsExceeded)
+                                && receipt.failure_kind == child.failure_kind
+                        }
+                        LocalFanoutStatus::Cancelled => {
+                            child.status == SessionStatus::Cancelled
+                                && receipt.failure_kind == child.failure_kind
+                        }
+                        LocalFanoutStatus::Completed | LocalFanoutStatus::Skipped => false,
+                    };
+                    if !valid || receipt.output.is_some() {
                         return Err(invalid());
+                    }
+                    for inner in journal::list_by_parent(tx, &child.session_id)? {
+                        if inner.phase == noko_session::NestedInvocationPhase::Delivered
+                            && !inner.is_fenced()
+                        {
+                            continue;
+                        }
+                        match session::load(tx, &inner.reservation.child_session_id) {
+                            Ok(snapshot) if snapshot.status != SessionStatus::Running => {}
+                            Err(StoreError::NotFound) => {}
+                            Ok(_) | Err(_) => {
+                                journal::require_recovery_with_reason(
+                                    tx,
+                                    key,
+                                    "ambiguous_running_inner_child",
+                                )?;
+                                return Ok(None);
+                            }
+                        }
+                        if !inner.is_fenced() {
+                            journal::require_recovery_with_reason(
+                                tx,
+                                &inner.reservation.key,
+                                "outer_child_terminalized",
+                            )?;
+                        }
                     }
                 }
                 _ => return Err(invalid()),
             }
             let bytes = serde_json::to_vec(receipt).map_err(backend)?;
-            journal::record_child_terminal(tx, key, &expected.root_session_id, &bytes)
-        })
+            journal::record_child_terminal(tx, key, &expected.root_session_id, &bytes).map(Some)
+        })?
+        .ok_or_else(invalid)
     }
 }
 

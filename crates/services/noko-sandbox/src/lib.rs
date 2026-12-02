@@ -1,5 +1,7 @@
 //! Host-selected sandbox configuration and container inventory.
 
+mod grant_name;
+
 mod admission;
 #[cfg(unix)]
 mod apple_artifacts;
@@ -15,6 +17,7 @@ mod credentials;
 pub mod mount_broker;
 #[cfg(target_os = "linux")]
 pub mod mount_stage;
+mod plugin_command;
 mod plugin_launch;
 mod policy;
 mod registry;
@@ -34,14 +37,28 @@ pub use container::{
     ContainerError, ContainerInventory, ContainerRuntime, ContainerSelection, ContainerTarget,
     ResolvedContainer,
 };
-pub use container_run::{ContainerLimits, OciRunError, run_workflow_container};
+#[cfg(target_os = "macos")]
+pub use container_run::AppleRecoveryReport;
+pub use container_run::{
+    AppleAdmissionError, AppleCliConfig, AppleContainerAdmission, ContainerLimits, HostOs,
+    MountStagingCustody, OciRunError, ToolContainerProfile, ToolImage, ToolInvocation,
+    UnverifiedContainer, VerifiedAppleCli, container_runtime_admitted, inspect_tool_container,
+    run_tool_container, run_workflow_container, run_workflow_container_admitted,
+};
 pub use credentials::{CredentialFileMode, CredentialProjection, ProjectedCredential};
-pub use plugin_launch::{PluginRootAccess, PreparedPluginLaunch, prepare_plugin_launch};
+pub use plugin_command::{PreparedPluginCommandLaunch, prepare_plugin_command_launch};
+pub use plugin_launch::{
+    PluginLineSink, PluginRootAccess, PluginStreamOutput, PreparedPluginLaunch, StreamFraming,
+    StreamRunResult, prepare_plugin_launch,
+};
 pub use policy::{
     HostPaths, NetworkPolicy, SandboxBackend, SandboxError, SandboxIpcProfile, SandboxPolicy,
-    ValidatedPolicy, validate_sandbox_policy,
+    ValidatedPolicy, granted_environment_name_allowed, validate_sandbox_policy,
 };
-pub use registry::{ContainerRegistry, EnvMap, REGISTRY_FILE};
+pub use registry::{
+    ContainerRegistry, ContainerRegistryStore, DefaultSelection, DefaultView, EnvMap, ProfileView,
+    REGISTRY_FILE,
+};
 pub use seatbelt::{SeatbeltError, render_seatbelt_profile, run_seatbelt, run_seatbelt_read_only};
 pub use workflow::{WorkflowContainer, WorkflowContainerError};
 

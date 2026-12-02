@@ -1,0 +1,12 @@
+{
+  "id": "container_node",
+  "nodes": [
+    {
+      "id": "container",
+      "kind": "container",
+      "sandbox": {
+        "backend": "container"
+      }
+    }
+  ]
+}

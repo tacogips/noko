@@ -466,3 +466,159 @@ async fn unsupported_session_options_are_rejected_before_launch() {
 
 #[path = "acp_external/acp_wire_regressions.rs"]
 mod acp_wire_regressions;
+
+#[tokio::test]
+async fn model_selection_is_sent_and_setup_rejects_invalid_responses() {
+    for (model, reply, advertised, selected, succeeds) in [
+        ("allowed-model", "object", true, true, true),
+        ("cursor", "object", true, false, true),
+        ("allowed-model", "object", false, false, true),
+        ("  ", "object", true, false, false),
+        ("allowed-model", "array", true, true, false),
+        ("allowed-model", "error", true, true, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = dir.path().join("fake-agent");
+        let advertised_python = if advertised { "True" } else { "False" };
+        let script = format!(
+            r##"#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get('method')
+    if method == 'initialize': result = {{'protocolVersion': 1}}
+    elif method == 'session/new':
+        result = {{'sessionId': 'test'}}
+        if {advertised_python}: result['models'] = {{'currentModelId':'default','availableModels':[]}}
+    elif method == 'session/set_model':
+        assert msg['params']['sessionId'] == 'test'
+        open('selected-model', 'w').write(msg['params']['modelId'])
+        if {reply:?} == 'error':
+            print(json.dumps({{'jsonrpc':'2.0','id':msg['id'],'error':{{'code':-32603,'message':'failure'}}}}), flush=True)
+            continue
+        result = [] if {reply:?} == 'array' else {{}}
+    else: continue
+    print(json.dumps({{'jsonrpc':'2.0','id':msg['id'],'result':result}}), flush=True)
+"##
+        );
+        std::fs::write(&launcher, script).unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let executor = ConfinedAcpExecutor::new(
+            AcpBackend::Cursor,
+            launcher,
+            dir.path().into(),
+            Arc::new(noko_clock::SystemClock),
+        )
+        .unwrap();
+        let mut session_config = config(Vendor::CursorAcp);
+        session_config.model = Some(model.into());
+        let result = executor
+            .open_session(session_config, Arc::new(Client))
+            .await;
+        if succeeds {
+            let mut session = result.unwrap();
+            if selected {
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join("selected-model")).unwrap(),
+                    model
+                );
+            } else {
+                assert!(!dir.path().join("selected-model").exists());
+            }
+            session.close().await.unwrap();
+        } else {
+            assert!(result.is_err());
+            if model.trim().is_empty() {
+                assert!(!dir.path().join("selected-model").exists());
+            } else {
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join("selected-model")).unwrap(),
+                    model
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn kiro_acp_argv_and_default_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = dir.path().join("fake-agent");
+    std::fs::write(&launcher, r##"#!/usr/bin/python3
+import json, sys, os
+assert sys.argv[1:] == ['acp', '--agent', 'reviewer']
+assert not os.environ.get('AWS_SECRET_ACCESS_KEY')
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get('method')
+    if method == 'initialize': result = {'protocolVersion': 1, 'agentCapabilities': {'modelSelection': True, 'sessionCapabilities': {'setModel': True}}}
+    elif method == 'session/new': result = {'sessionId': 'test'}
+    elif method == 'session/set_model': raise AssertionError('unadvertised model selection')
+    else: continue
+    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':result}), flush=True)
+"##).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let executor = ConfinedAcpExecutor::new(
+        AcpBackend::Kiro,
+        launcher,
+        dir.path().into(),
+        Arc::new(noko_clock::SystemClock),
+    )
+    .unwrap();
+    for model in ["kiro", "real-model"] {
+        let mut c = config(Vendor::KiroAcp);
+        c.model = Some(model.into());
+        c.arguments = vec!["--agent".into(), "reviewer".into()];
+        let mut session = executor.open_session(c, Arc::new(Client)).await.unwrap();
+        session.close().await.unwrap();
+    }
+    let mut c = config(Vendor::KiroAcp);
+    c.arguments = vec!["--agent".into(), "--help".into()];
+    assert!(matches!(
+        executor.open_session(c, Arc::new(Client)).await,
+        Err(AgentError::InvalidParams(_))
+    ));
+}
+
+#[tokio::test]
+async fn kiro_acp_selects_only_advertised_real_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = dir.path().join("fake-agent");
+    std::fs::write(&launcher, r##"#!/usr/bin/python3
+import json, sys
+assert sys.argv[1:] == ['acp']
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get('method')
+    if method == 'initialize': result = {'protocolVersion': 1}
+    elif method == 'session/new': result = {'sessionId': 'test', 'models': {'currentModelId': 'default', 'availableModels': []}}
+    elif method == 'session/set_model':
+        assert msg['params'] == {'sessionId': 'test', 'modelId': 'real-model'}
+        open('selected-model', 'w').write(msg['params']['modelId'])
+        result = {}
+    else: continue
+    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':result}), flush=True)
+"##).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let executor = ConfinedAcpExecutor::new(
+        AcpBackend::Kiro,
+        launcher,
+        dir.path().into(),
+        Arc::new(noko_clock::SystemClock),
+    )
+    .unwrap();
+    for model in ["kiro", "real-model"] {
+        let mut c = config(Vendor::KiroAcp);
+        c.model = Some(model.into());
+        let mut session = executor.open_session(c, Arc::new(Client)).await.unwrap();
+        if model == "kiro" {
+            assert!(!dir.path().join("selected-model").exists());
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("selected-model")).unwrap(),
+                model
+            );
+        }
+        session.close().await.unwrap();
+    }
+}

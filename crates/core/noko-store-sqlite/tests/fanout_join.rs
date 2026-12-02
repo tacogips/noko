@@ -468,6 +468,8 @@ fn local_fanout_claimed_journal_reopens_and_fences_generation() {
         entry: StepId::new("branch").unwrap(),
         input: json!({}),
         context: None,
+        failure_policy: None,
+        concurrency: 1,
         branches: vec![LocalFanoutBranch {
             index: 0,
             item: json!("arbitrary"),
@@ -696,7 +698,16 @@ fn local_fanout_claimed_journal_reopens_and_fences_generation() {
     let receipt = LocalFanoutReceipt {
         status: LocalFanoutStatus::Failed,
         output: None,
+        failure_kind: Some(noko_session::FailureKind::BudgetExceeded),
+        blocked_by: Vec::new(),
     };
+    let mut wrong_reason = receipt.clone();
+    wrong_reason.failure_kind = Some(noko_session::FailureKind::AdapterFailure);
+    assert!(
+        claim
+            .settle_local_fanout(&active, &wave, &key, &wrong_reason)
+            .is_err()
+    );
 
     assert!(
         store
@@ -720,6 +731,8 @@ fn local_fanout_claimed_journal_reopens_and_fences_generation() {
     let different = LocalFanoutReceipt {
         status: LocalFanoutStatus::Completed,
         output: Some(json!(1)),
+        failure_kind: None,
+        blocked_by: Vec::new(),
     };
     assert!(
         claim
@@ -803,6 +816,8 @@ fn local_success_publication_is_atomic_and_survives_reopen() {
         entry: StepId::new("branch").unwrap(),
         input: json!({"items":["a"]}),
         context: None,
+        failure_policy: None,
+        concurrency: 1,
         branches: vec![LocalFanoutBranch {
             index: 0,
             item: json!("a"),
@@ -836,6 +851,8 @@ fn local_success_publication_is_atomic_and_survives_reopen() {
     let receipt = LocalFanoutReceipt {
         status: LocalFanoutStatus::Completed,
         output: Some(json!({"ok":true})),
+        failure_kind: None,
+        blocked_by: Vec::new(),
     };
     claim
         .settle_local_fanout(&active, &wave, &key, &receipt)
@@ -867,8 +884,21 @@ fn local_success_publication_is_atomic_and_survives_reopen() {
     drop(store);
     let store = open(&root);
     let delivered = SessionStore::load(&store, &base.session_id).unwrap();
-    assert_eq!(delivered.current_step_id, Some(wave.join));
+    assert_eq!(delivered.current_step_id, Some(wave.join.clone()));
     assert_eq!(delivered.messages.len(), 1);
+    assert_eq!(
+        store
+            .read_local_fanout_join(
+                &active.workflow_id,
+                &active.session_id,
+                &wave.execution,
+                &wave.group,
+                &wave.join
+            )
+            .unwrap()
+            .unwrap(),
+        delivered.messages[0].payload["fanoutJoin"]
+    );
     assert_eq!(
         delivered.messages[0].payload["fanoutJoin"]["branches"][0]["output"],
         json!({"ok":true})

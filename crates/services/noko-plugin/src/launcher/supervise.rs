@@ -59,7 +59,7 @@ pub(super) async fn run(
                 ProcrunError::Timeout => PluginLaunchError::Timeout,
                 ProcrunError::Cancelled => PluginLaunchError::Cancelled,
                 ProcrunError::Cleanup(_) | ProcrunError::OwnershipLost => PluginLaunchError::CleanupFailed,
-                ProcrunError::InvalidCommand(_) | ProcrunError::Launch(_) => PluginLaunchError::SandboxUnavailable,
+                ProcrunError::InvalidCommand(_) | ProcrunError::Launch(_) => PluginLaunchError::sandbox_blocked("sandbox process launch failed"),
                 _ => PluginLaunchError::ProcessFailed,
             })
         }
@@ -127,9 +127,161 @@ fn scrub_stream(bytes: Vec<u8>, token: &[u8], truncated: bool) -> Vec<u8> {
     output
 }
 
+struct LeaseGuard {
+    registry: PluginInvocationRegistry,
+    lease: InvocationLease,
+}
+impl Drop for LeaseGuard {
+    fn drop(&mut self) {
+        self.registry.revoke(self.lease.invocation_id());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_stream(
+    registry: PluginInvocationRegistry,
+    lease: InvocationLease,
+    prepared: PreparedPluginLaunch,
+    variables: Vec<(String, String)>,
+    granted_env: Vec<(String, Zeroizing<String>)>,
+    output: noko_sandbox::PluginStreamOutput,
+    cancel: CancellationToken,
+    deadline: Instant,
+) -> Result<super::StreamExit, PluginLaunchError> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    };
+    let guard = LeaseGuard { registry, lease };
+    let accepted = Arc::new(AtomicU64::new(0));
+    let accepted_sink = accepted.clone();
+    let failed = Arc::new(AtomicBool::new(false));
+    let failed_sink = failed.clone();
+    let sink = output.sink;
+    let output = noko_sandbox::PluginStreamOutput {
+        max_line_bytes: output.max_line_bytes,
+        sink: Arc::new(move |line| {
+            if serde_json::from_slice::<serde_json::Value>(line).is_err() {
+                failed_sink.store(true, Ordering::Relaxed);
+                false
+            } else {
+                let delivered = sink(line);
+                if delivered {
+                    accepted_sink.fetch_add(1, Ordering::Relaxed);
+                }
+                delivered
+            }
+        }),
+    };
+    let token = guard.lease.token().expose_secret();
+    let child = prepared.run_streaming_with_plugin_environment(
+        variables,
+        granted_env,
+        token,
+        output,
+        &SystemProcessRunner,
+        cancel.clone(),
+    );
+    tokio::pin!(child);
+    let (result, deadline_hit) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => { let expired = Instant::now() >= deadline; (child.await, expired) }
+        _ = tokio::time::sleep_until(deadline) => { cancel.cancel(); (child.await, true) }
+        result = &mut child => (result, Instant::now() >= deadline),
+    };
+    if failed.load(Ordering::Relaxed) {
+        return Err(PluginLaunchError::InvalidInput);
+    }
+    if deadline_hit {
+        if let Err(error) = &result
+            && !matches!(
+                error,
+                ProcrunError::Cancelled | ProcrunError::Timeout | ProcrunError::Launch(_)
+            )
+        {
+            return Err(PluginLaunchError::CleanupFailed);
+        }
+        let (exit_code, signaled, discarded_oversized) = result.map_or((-1, true, 0), |r| {
+            (r.exit_code, r.signaled, r.discarded_oversized_lines)
+        });
+        let records = accepted.load(Ordering::Relaxed);
+        return Ok(super::StreamExit {
+            exit_code,
+            signaled,
+            records,
+            discarded_oversized,
+            end: super::StreamEnd::Deadline,
+        });
+    }
+    if cancel.is_cancelled() {
+        return Err(PluginLaunchError::Cancelled);
+    }
+    let result = result.map_err(|error| match error {
+        ProcrunError::Timeout => PluginLaunchError::Timeout,
+        ProcrunError::Cancelled => PluginLaunchError::Cancelled,
+        ProcrunError::Cleanup(_) | ProcrunError::OwnershipLost => PluginLaunchError::CleanupFailed,
+        ProcrunError::InvalidCommand(_) | ProcrunError::Launch(_) => {
+            PluginLaunchError::sandbox_blocked("sandbox process launch failed")
+        }
+        _ => PluginLaunchError::ProcessFailed,
+    })?;
+    Ok(super::StreamExit {
+        exit_code: result.exit_code,
+        signaled: result.signaled,
+        records: accepted.load(Ordering::Relaxed),
+        discarded_oversized: result.discarded_oversized_lines,
+        end: super::StreamEnd::Exited,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::scrub_stream;
+    use super::{LeaseGuard, scrub_stream};
+
+    #[tokio::test]
+    async fn stream_lease_guard_revokes_on_task_panic() {
+        use crate::{
+            auth::HttpBearerDispatch,
+            invocation::{
+                InvocationEntry, InvocationRegistration, ManifestEntry, PluginInvocationRegistry,
+                ScopeSet,
+            },
+            manifest::PluginManifest,
+        };
+        use std::time::{Duration, Instant};
+        use zeroize::Zeroizing;
+
+        let manifest = PluginManifest::parse("id='fixture'\nname='Fixture'\nversion='1.0.0'\n[[events]]\nname='relay'\non=['source.stream']\nexecutable='bin/run'\nmode='stream'\n").unwrap();
+        let registry = PluginInvocationRegistry::new();
+        let now = Instant::now();
+        let lease = registry
+            .issue(
+                InvocationRegistration {
+                    entry: InvocationEntry::for_manifest(&manifest, ManifestEntry::Event("relay"))
+                        .unwrap(),
+                    workflow_session_id: None,
+                    caller_ceiling: ScopeSet::default(),
+                    confinement_established: true,
+                    expires_at: now + Duration::from_secs(30),
+                },
+                now,
+            )
+            .unwrap();
+        let token = Zeroizing::new(lease.token().expose_secret().to_owned());
+        let task_registry = registry.clone();
+        let task = tokio::spawn(async move {
+            let _guard = LeaseGuard {
+                registry: task_registry,
+                lease,
+            };
+            panic!("synthetic stream task panic");
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(matches!(
+            registry.dispatch_http_bearer(Some(&token), Instant::now()),
+            HttpBearerDispatch::Unauthorized
+        ));
+    }
 
     #[test]
     fn scrubs_bearer_bytes_and_incomplete_retained_tail() {

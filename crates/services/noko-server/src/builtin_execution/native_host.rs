@@ -16,6 +16,8 @@ pub struct ServerNativeHost {
     nodes: BTreeMap<NodeId, NativeInputs>,
     #[cfg(target_os = "linux")]
     brokers: BTreeMap<NodeId, Arc<LinuxNodeBroker>>,
+    #[cfg(target_os = "macos")]
+    apple: Option<Arc<noko_sandbox::AppleContainerAdmission>>,
 }
 
 impl ServerNativeHost {
@@ -25,6 +27,8 @@ impl ServerNativeHost {
             nodes,
             #[cfg(target_os = "linux")]
             brokers: BTreeMap::new(),
+            #[cfg(target_os = "macos")]
+            apple: None,
         }
     }
 
@@ -52,6 +56,17 @@ impl ServerNativeHost {
                 .collect(),
         )
     }
+    /// Install the host-provisioned Apple Container admission.
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn with_apple_admission(
+        mut self,
+        admission: Arc<noko_sandbox::AppleContainerAdmission>,
+    ) -> Self {
+        self.apple = Some(admission);
+        self
+    }
+
     /// Install only host-provisioned, node-specific Linux broker authorities.
     #[cfg(target_os = "linux")]
     pub fn with_linux_brokers(
@@ -92,11 +107,26 @@ impl NativeHost for ServerNativeHost {
             .transpose()
     }
 
+    #[cfg(target_os = "macos")]
+    fn apple_admission(
+        &self,
+        node: &NodeId,
+    ) -> Result<Option<Arc<noko_sandbox::AppleContainerAdmission>>, ExecutionRejection> {
+        if !self.nodes.contains_key(node) {
+            return Err(invalid());
+        }
+        Ok(self.apple.clone())
+    }
+
     fn inputs(&self, node: &NodeId) -> Result<NativeInputs, ExecutionRejection> {
         let input = self.nodes.get(node).ok_or_else(invalid)?;
         let config = &input.config;
         let policy = &config.policy;
         let host = &config.host;
+        let lifecycle = Arc::new(NativeLifecycle::default());
+        // Keep provisioning resources alive through execution and quarantine,
+        // without sharing execution admission or custody state between launches.
+        lifecycle.retain_resource(Arc::clone(&config.lifecycle));
         Ok(NativeInputs {
             inventory: input.inventory.clone(),
             environment: input.environment.clone(),
@@ -125,8 +155,11 @@ impl NativeHost for ServerNativeHost {
                 runner: Arc::clone(&config.runner),
                 redactor: config.redactor.clone(),
                 progress_event: Arc::clone(&config.progress_event),
-                lifecycle: Arc::new(NativeLifecycle::default()),
+                lifecycle,
             },
         })
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod apple_tests;

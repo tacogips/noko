@@ -142,6 +142,35 @@ fn egress_and_plugin_socket_are_independently_granted() {
     assert!(!egress.contains("(allow mach-lookup)"));
 }
 
+#[cfg(unix)]
+#[test]
+fn plugin_egress_preserves_socket_and_owner_denies() {
+    let mut fixture = Fixture::new();
+    let (socket, _listener) = fixture.plugin_socket();
+    let socket_rule = format!(
+        "(allow network-outbound (local unix-socket (literal {})))",
+        literal(&socket).unwrap()
+    );
+    fixture.policy.network = NetworkPolicy::EgressAllowed;
+    let profile = fixture.profile();
+    let allow = profile
+        .find("(allow network-outbound (remote ip))")
+        .unwrap();
+    assert!(profile.contains(&socket_rule));
+    let admitted = validate_sandbox_policy(&fixture.policy, &fixture.host).unwrap();
+    for owner in admitted.reserved_owner_paths() {
+        let path = literal(owner).unwrap();
+        let deny = format!("(deny network-outbound (local unix-socket (literal {path})))");
+        assert!(profile.find(&deny).unwrap() > allow);
+        let deny_file = format!("(deny file* (subpath {path}))");
+        assert!(profile.find(&deny_file).unwrap() > allow);
+    }
+    fixture.policy.network = NetworkPolicy::Denied;
+    let denied = fixture.profile();
+    assert!(denied.contains(&socket_rule));
+    assert!(!denied.contains("(remote ip)"));
+}
+
 struct NoSpawn(AtomicUsize);
 
 impl ProcessRunner for NoSpawn {
@@ -334,4 +363,25 @@ fn read_only_working_directory_has_no_write_rule() {
     let working = literal(&fixture.policy.working_dir).unwrap();
     assert!(profile.contains(&format!("(allow file-read* (subpath {working}))")));
     assert!(!profile.contains(&format!("(allow file-write* (subpath {working}))")));
+}
+
+#[test]
+fn general_command_denies_ipc_and_network_and_retains_owner_denies() {
+    let fixture = Fixture::new();
+    let profile = fixture.profile();
+    assert!(
+        !profile
+            .lines()
+            .any(|line| line.starts_with("(allow ") && line.contains("unix-socket"))
+    );
+    assert!(!profile.contains("(allow network-outbound (remote"));
+    assert!(!profile.contains("mach-lookup"));
+    let admitted = validate_sandbox_policy(&fixture.policy, &fixture.host).unwrap();
+    for owner in admitted.reserved_owner_paths() {
+        let path = literal(owner).unwrap();
+        assert!(profile.contains(&format!("(deny file* (subpath {path}))")));
+        assert!(profile.contains(&format!(
+            "(deny network-outbound (local unix-socket (literal {path})))"
+        )));
+    }
 }

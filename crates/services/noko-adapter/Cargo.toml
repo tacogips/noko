@@ -9,6 +9,9 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 base64.workspace = true
 noko-publicweb = { path = "../noko-publicweb" }
@@ -43,7 +46,8 @@ tokio-util.workspace = true
 noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
+noko-adapter = { path = ".", features = ["test-support"] }
 rustix = { workspace = true, features = ["fs", "net"] }
 tempfile.workspace = true
 rusqlite.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "test-util"] }

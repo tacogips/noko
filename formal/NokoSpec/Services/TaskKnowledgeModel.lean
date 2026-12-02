@@ -22,34 +22,53 @@ def maxLocations : Nat := 20
 /-- Atomic checked edge insertion using state-derived fuel `edges.length` (eliminates insufficient-fuel cycle bypass). -/
 def addWorkEdge (edges : List Edge) (parent child : Nat) : Option (List Edge) :=
   if parent == child then none
-  else if edges.contains { parent := parent, child := child } then none
+  else if edges.contains { parent := parent, child := child } then some edges
   else if reachable edges edges.length child parent then none
   else if parentCount edges child ≥ maxLocations then none
   else some ({ parent := parent, child := child } :: edges)
+
+example : addWorkEdge [] 1 1 = none := by decide
+
+-- The second existing edge represents a secondary location, which participates in cycles.
+example : addWorkEdge [{ parent := 4, child := 3 }, { parent := 1, child := 2 },
+    { parent := 2, child := 3 }] 3 1 = none := by
+  decide
+
+example : addWorkEdge ((List.range 20).map (fun n => { parent := n + 1, child := 100 })) 21 100 = none := by
+  decide
+
+example : addWorkEdge [{ parent := 1, child := 2 }] 2 3 =
+    some [{ parent := 2, child := 3 }, { parent := 1, child := 2 }] := by
+  decide
+
+-- Like SqliteTaskStore, duplicate insertion succeeds without changing the graph.
+example : addWorkEdge [{ parent := 1, child := 2 }] 1 2 =
+    some [{ parent := 1, child := 2 }] := by decide
 
 theorem add_work_edge_rejects_self_loop (edges : List Edge) (x : Nat) :
     addWorkEdge edges x x = none := by
   simp [addWorkEdge]
 
 theorem add_work_edge_rejects_state_bounded_cycle (edges : List Edge) (p c : Nat) :
+    edges.contains { parent := p, child := c } = false →
     reachable edges edges.length c p = true → addWorkEdge edges p c = none := by
-  intro hReach
+  intro hDuplicate hReach
   unfold addWorkEdge
   split
   · rfl
-  · split
-    · rfl
-    · rfl
+  · simp only [hDuplicate, Bool.false_eq_true, ↓reduceIte]
 
 theorem add_work_edge_enforces_location_cap (edges edges' : List Edge) (p c : Nat) :
+    parentCount edges c ≤ maxLocations →
     addWorkEdge edges p c = some edges' →
     parentCount edges' c ≤ maxLocations := by
-  intro h
+  intro hExisting h
   unfold addWorkEdge at h
   split at h
   · cases h
   · split at h
     · cases h
+      exact hExisting
     · split at h
       · cases h
       · split at h
@@ -96,6 +115,22 @@ def allowNoteMutation (existing : KnowledgeNote) (actor : Provenance) (expectedR
     && existing.category != .chatLog
     && existing.revision == expectedRev
     && (existing.provenance != .human || actor == .human)
+
+example : allowNoteMutation
+    ⟨1, 1, .chatLog, .human, false, 1⟩ .human 1 .updateBody = false := by decide
+
+-- Archived chat logs are system-provenance and read-only in the store.
+example : allowNoteMutation
+    ⟨1, 1, .chatLog, .system, true, 1⟩ .human 1 .upsertReplace = false := by decide
+
+example : allowNoteMutation
+    ⟨1, 1, .knowledge 1, .human, false, 1⟩ .human 1 .upsertReplace = true := by decide
+
+example : allowNoteMutation
+    ⟨1, 1, .knowledge 1, .human, false, 1⟩ .ai 1 .updateBody = false := by decide
+
+example : allowNoteMutation
+    ⟨1, 1, .knowledge 1, .human, false, 2⟩ .human 1 .updateBody = false := by decide
 
 theorem chat_log_immutable_across_all_mutations
     (n : KnowledgeNote) (actor : Provenance) (rev : Nat) (k : NoteMutationKind) :
@@ -149,6 +184,12 @@ def filterValidatedJev (authorizedIds : List Nat) (minScoreMilli : Nat)
     authorizedIds.contains item.docId
       && item.scoreMilli ≤ maxJevScoreMilli
       && minScoreMilli ≤ item.scoreMilli)
+
+example : filterValidatedJev [1, 2] 500
+    [⟨1, 500⟩, ⟨2, 1000⟩, ⟨1, 499⟩, ⟨2, 1001⟩, ⟨3, 750⟩] =
+    [⟨1, 500⟩, ⟨2, 1000⟩] := by decide
+
+example : filterValidatedJev [] 0 [⟨1, 0⟩] = [] := by decide
 
 theorem jev_output_rejects_out_of_range_and_injected_ids
     (authIds : List Nat) (minScore : Nat) (jevOut : List JevScoredItem) (item : JevScoredItem) :

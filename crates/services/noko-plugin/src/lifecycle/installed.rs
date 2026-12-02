@@ -83,6 +83,12 @@ pub trait ConfinedBuildRunner {
     }
 }
 
+/// A catalog archive's verified source and manifest digest.
+pub struct CatalogInstall<'a> {
+    pub source_uri: &'a Url,
+    pub expected_manifest_digest: ManifestDigest,
+}
+
 /// Owner options for install and update. Without a supervisor, declared builds fail closed.
 #[derive(Default)]
 pub struct InstallOptions<'a> {
@@ -98,7 +104,31 @@ impl PluginLifecycle<'_> {
         when: DateTime<Utc>,
         options: InstallOptions<'_>,
     ) -> Result<PluginRecord, LifecycleError> {
-        self.replace_local(source, None, when, options)
+        self.replace_local(source, None, when, options, None)
+    }
+
+    /// Install a verified, prebuilt catalog release.
+    pub fn install_catalog(
+        &self,
+        source: &Path,
+        release: CatalogInstall<'_>,
+        when: DateTime<Utc>,
+    ) -> Result<PluginRecord, LifecycleError> {
+        if release.source_uri.scheme() != "https" {
+            return Err(LifecycleError::InvalidSource);
+        }
+        let record = self.replace_local(
+            source,
+            None,
+            when,
+            InstallOptions {
+                no_build: true,
+                build_runner: None,
+            },
+            Some(release),
+        )?;
+        self.store.clear_auto_install_suppression(record.id())?;
+        Ok(record)
     }
 
     /// Update an installed copy from an admitted local source, preserving enabled state and data.
@@ -109,7 +139,7 @@ impl PluginLifecycle<'_> {
         when: DateTime<Utc>,
         options: InstallOptions<'_>,
     ) -> Result<PluginRecord, LifecycleError> {
-        self.replace_local(source, Some(id), when, options)
+        self.replace_local(source, Some(id), when, options, None)
     }
 
     /// Uninstall an installed plugin while retaining its config, state, and logs.
@@ -145,7 +175,11 @@ impl PluginLifecycle<'_> {
             operation.publish(scope, &installed)?;
             snapshot.remove(id).ok_or(LifecycleError::NotRegistered)
         });
-        self.complete(result)
+        let record = self.complete(result)?;
+        if record.source_uri().scheme() == "https" {
+            self.store.suppress_auto_install(id)?;
+        }
+        Ok(record)
     }
 
     /// Repair an interrupted installed operation under the persistent registry lock.
@@ -162,6 +196,7 @@ impl PluginLifecycle<'_> {
         update_id: Option<&PluginId>,
         when: DateTime<Utc>,
         options: InstallOptions<'_>,
+        catalog: Option<CatalogInstall<'_>>,
     ) -> Result<PluginRecord, LifecycleError> {
         self.recover_installed()?;
         if source.starts_with(self.store.path()) || self.store.path().starts_with(source) {
@@ -172,6 +207,17 @@ impl PluginLifecycle<'_> {
             .manifest
             .validate_for(self.admission.platform, &self.admission.version)?;
         let id = header.manifest.id();
+        if let Some(release) = &catalog {
+            if self.store.read()?.get(id).is_some() {
+                return Err(LifecycleError::AlreadyRegistered);
+            }
+            if !header.manifest.build().is_empty() {
+                return Err(LifecycleError::InvalidSource);
+            }
+            if header.digest != release.expected_manifest_digest {
+                return Err(LifecycleError::RegistrationChanged);
+            }
+        }
         if update_id.is_some_and(|expected| expected != id) {
             return Err(LifecycleError::RegistrationChanged);
         }
@@ -181,7 +227,13 @@ impl PluginLifecycle<'_> {
         {
             return Err(LifecycleError::BuildSupervisorRequired);
         }
-        self.replace_admitted(&header, update_id, when, options)
+        self.replace_admitted(
+            &header,
+            update_id,
+            when,
+            options,
+            catalog.map(|release| release.source_uri),
+        )
     }
 
     fn replace_admitted(
@@ -190,10 +242,14 @@ impl PluginLifecycle<'_> {
         update_id: Option<&PluginId>,
         when: DateTime<Utc>,
         options: InstallOptions<'_>,
+        catalog_uri: Option<&Url>,
     ) -> Result<PluginRecord, LifecycleError> {
         let id = header.manifest.id();
-        let source_uri =
-            Url::from_file_path(header.root.path()).map_err(|_| LifecycleError::InvalidSource)?;
+        let source_uri = match catalog_uri {
+            Some(uri) => uri.clone(),
+            None => Url::from_file_path(header.root.path())
+                .map_err(|_| LifecycleError::InvalidSource)?,
+        };
 
         let result = self.store.update_installed(|scope, snapshot| {
             let installed = open_installed(scope)?;

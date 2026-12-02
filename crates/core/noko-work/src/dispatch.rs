@@ -5,6 +5,29 @@ use noko_store_sqlite::Tx;
 use rusqlite::OptionalExtension;
 use std::path::{Path, PathBuf};
 
+/// Read-only initialization of a local task execution.
+///
+/// This does not acquire locks or open the store for writing; callers may use
+/// the resulting task to describe an execution without creating any files.
+pub struct LocalExecutionPreview {
+    task: Option<Task>,
+}
+
+impl LocalExecutionPreview {
+    /// Initialize an execution preview using only the existing read-only store.
+    pub fn initialize(root: impl Into<PathBuf>, task_id: &TaskId) -> Result<Self, WorkStoreError> {
+        Ok(Self {
+            task: TaskDispatcher::new(root).preview(task_id)?,
+        })
+    }
+
+    /// Return the task resolved during initialization, if it exists.
+    #[must_use]
+    pub fn into_task(self) -> Option<Task> {
+        self.task
+    }
+}
+
 /// Dispatch operations against the unified runtime database root.
 pub struct TaskDispatcher {
     root: PathBuf,

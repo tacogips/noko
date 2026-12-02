@@ -40,6 +40,44 @@ pub trait AttemptEventSink: Send + Sync {
 /// Durable receipt boundary for backend events.
 pub trait BackendEventReceipt: Send + Sync {
     fn persist<'a>(&'a self, event: &'a ObservedBackendEvent) -> AdapterFuture<'a, ()>;
+
+    /// Persist an event associated with a specific attempt.
+    fn persist_attempt<'a>(
+        &'a self,
+        _session: &'a noko_session::SessionId,
+        _execution: &'a noko_session::ExecutionId,
+        event: &'a ObservedBackendEvent,
+    ) -> AdapterFuture<'a, ()> {
+        self.persist(event)
+    }
+}
+
+/// Binds a receipt to the identity of one execution attempt.
+pub struct AttemptBoundReceipt {
+    inner: Arc<dyn BackendEventReceipt>,
+    session: noko_session::SessionId,
+    execution: noko_session::ExecutionId,
+}
+
+impl AttemptBoundReceipt {
+    pub fn new(
+        inner: Arc<dyn BackendEventReceipt>,
+        session: noko_session::SessionId,
+        execution: noko_session::ExecutionId,
+    ) -> Self {
+        Self {
+            inner,
+            session,
+            execution,
+        }
+    }
+}
+
+impl BackendEventReceipt for AttemptBoundReceipt {
+    fn persist<'a>(&'a self, event: &'a ObservedBackendEvent) -> AdapterFuture<'a, ()> {
+        self.inner
+            .persist_attempt(&self.session, &self.execution, event)
+    }
 }
 
 /// Observer called only after receipt persistence succeeds.

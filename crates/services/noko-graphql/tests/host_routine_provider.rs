@@ -265,3 +265,109 @@ async fn restricted_transport_admits_only_authenticated_server_owned_create() {
     }
     assert_eq!(fixture.row(id), Some(before));
 }
+
+#[tokio::test]
+async fn routine_completion_uses_durable_authenticated_owner() {
+    use noko_graphql::{console::ConsolePrincipal, registry::RegistryPrincipal};
+    use noko_registry::routine::Activator;
+    struct OwnerActivator;
+    impl Activator for OwnerActivator {
+        fn deactivate(&self, _: &str) -> Result<(), String> {
+            Err("missing request identity".into())
+        }
+        fn authorize_owned_deactivation(
+            &self,
+            _: &str,
+            principal: &str,
+            owner: Option<&str>,
+        ) -> Result<(), String> {
+            if owner == Some(principal) {
+                Ok(())
+            } else {
+                Err("foreign owner".into())
+            }
+        }
+        fn deactivate_owned(
+            &self,
+            workflow: &str,
+            principal: &str,
+            owner: Option<&str>,
+        ) -> Result<(), String> {
+            self.authorize_owned_deactivation(workflow, principal, owner)
+        }
+    }
+    let fixture = Fixture::new();
+    let provider = Arc::new(RoutineProvider::new(
+        Arc::new(fixture.store()),
+        fixture.root.join("events"),
+        fixture.root.to_str().unwrap().into(),
+        Some(Arc::new(OwnerActivator)),
+        None,
+    ));
+    let schema = Schema::build(
+        RoutineQuery(provider.clone()),
+        RoutineMutation(provider),
+        EmptySubscription,
+    )
+    .finish();
+    let authenticated = |query: &str, id: &str| {
+        request(query, "", Scope::Operate, false, true)
+            .data(RegistryPrincipal {
+                id: id.into(),
+                locally_trusted: false,
+                authoring: false,
+            })
+            .data(ConsolePrincipal {
+                authenticated: true,
+                scope: Scope::Operate,
+            })
+    };
+    let create = r#"mutation { createRoutine(input: {name: "Owned", task: "Task", every: "1h", workflowName: "flow", deactivateWorkflowOnCompletion: true}) { routine { routineId } } }"#;
+    let response = success(&schema, authenticated(create, "alice")).await;
+    let id = response["createRoutine"]["routine"]["routineId"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        fixture
+            .store()
+            .transaction(|tx| routine::owner(tx, id))
+            .unwrap()
+            .as_deref(),
+        Some("alice")
+    );
+    fixture.store().immediate_transaction(|tx| {
+        tx.connection().execute("UPDATE routines SET record = json_set(record, '$.origin', json_object('source', 'fixture')) WHERE id = ?1", [id]).unwrap();
+        Ok(())
+    }).unwrap();
+    let complete = format!(
+        "mutation {{ completeRoutine(input: {{routineId: \"{id}\"}}) {{ accepted diagnostics }} }}"
+    );
+    let denied = schema.execute(authenticated(&complete, "bob")).await;
+    assert!(!denied.errors.is_empty());
+    assert_eq!(
+        fixture.row(id).unwrap().status,
+        noko_routine::RoutineStatus::Active
+    );
+    let accepted = success(&schema, authenticated(&complete, "alice")).await;
+    assert_eq!(accepted["completeRoutine"]["accepted"], true);
+    assert!(
+        accepted["completeRoutine"]["diagnostics"]
+            .to_string()
+            .contains("deactivated")
+    );
+    assert_eq!(
+        fixture
+            .store()
+            .transaction(|tx| routine::origin(tx, id))
+            .unwrap(),
+        Some(json!({"source": "fixture"}))
+    );
+    assert_eq!(
+        fixture
+            .store()
+            .transaction(|tx| routine::owner(tx, id))
+            .unwrap()
+            .as_deref(),
+        Some("alice")
+    );
+}

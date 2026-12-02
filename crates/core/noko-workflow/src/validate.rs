@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod authored;
+mod fanout_refs;
 mod node_validation;
 mod payload_fields;
 mod payload_semantics;
@@ -575,13 +576,7 @@ impl DefaultValidator {
                     fanout_decl,
                     ..
                 } => {
-                    if let Err(error) = crate::fanout::validate_declaration(fanout_decl) {
-                        issues.push(issue(
-                            &format!("/transitions/{index}/fanoutDecl"),
-                            "invalidFanout",
-                            &error.to_string(),
-                        ));
-                    }
+                    fanout_refs::check_fanout_refs(&definition, index, fanout_decl, &mut issues);
                     (condition, label)
                 }
             };

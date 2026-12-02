@@ -40,7 +40,6 @@ name = "run"
 executable = "bin/run"
 args = ["action"]
 workflow_ids = ["noko/fixture-launch"]
-sandbox = "seatbelt"
 
 [[events]]
 name = "completed"
@@ -173,6 +172,36 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn ipc_action_accepts_explicit_seatbelt_sandbox() {
+    let fixture = Fixture::new();
+    let manifest = RUNTIME.replace(
+        "args = [\"action\"]",
+        "args = [\"action\"]\nsandbox = \"seatbelt\"",
+    );
+    let source = fixture.source(&manifest, "run", SCRIPT);
+    PluginLifecycle::new(&fixture.store, &fixture.admission)
+        .link(&source, "2025-01-02T03:04:05Z".parse().unwrap())
+        .unwrap();
+    let scopes = [&fixture.store];
+    let launcher = PluginLauncher::new(
+        &fixture.registry,
+        &scopes,
+        &fixture.admission,
+        &fixture.host,
+    );
+    let output = launcher
+        .run_action(
+            "noko/fixture-launch",
+            PluginLaunchOptions::isolated(Duration::from_secs(5)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.exit_code, 0);
+    assert!(output.stdout.starts_with(b"action\n"));
+}
+
+#[tokio::test]
 async fn actual_seatbelt_launches_readonly_actions_events_and_startups_and_redacts() {
     let fixture = Fixture::new();
     let source = fixture.source(RUNTIME, "run", SCRIPT);
@@ -272,7 +301,9 @@ async fn pre_cancelled_or_oversized_requests_and_disabled_plugins_fail_closed() 
         launcher
             .run_action("noko/fixture-launch", writable, CancellationToken::new())
             .await,
-        Err(PluginLaunchError::SandboxUnavailable)
+        Err(PluginLaunchError::SandboxPreparation(
+            noko_sandbox::SandboxError::PolicyBlocked(_)
+        ))
     ));
     assert!(!source.join("unwritable").exists());
     lifecycle.disable(record.id(), record.updated_at()).unwrap();
@@ -652,4 +683,51 @@ exec /bin/cat
         Err(PluginLaunchError::InvalidInput)
     ));
     assert!(!state.join("started").exists());
+}
+
+#[tokio::test]
+async fn confined_command_uses_pinned_argv_and_preserves_exit_code() {
+    let fixture = Fixture::new();
+    let manifest = r#"
+id = "fixture"
+name = "Fictional command"
+version = "1.0.0"
+[[commands]]
+name = "fixture-cmd"
+executable = "bin/run"
+args = ["fixed"]
+flags = []
+"#;
+    let script = r#"#!/bin/sh
+set -eu
+[ "$1" = fixed ]
+[ "$2" = caller ]
+[ -S "$NOKO_SOCKET_PATH" ]
+if ( : > "$NOKO_PLUGIN_ROOT/unwritable" ) 2>/dev/null; then exit 72; fi
+printf 'confined command\n'
+exit 37
+"#;
+    let source = fixture.source(manifest, "run", script);
+    PluginLifecycle::new(&fixture.store, &fixture.admission)
+        .link(&source, "2025-01-02T03:04:05Z".parse().unwrap())
+        .unwrap();
+    let stores = [&fixture.store];
+    let command = noko_plugin::resolution::PluginResolver::new(&stores, &fixture.admission)
+        .resolve_command("fixture-cmd")
+        .unwrap();
+    let launcher = PluginLauncher::new(
+        &fixture.registry,
+        &stores,
+        &fixture.admission,
+        &fixture.host,
+    );
+    let arguments = vec!["caller".to_owned()];
+    let mut options = PluginLaunchOptions::isolated(Duration::from_secs(30));
+    options.arguments = &arguments;
+    let output = launcher
+        .run_command(&command, options, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(output.exit_code, 37);
+    assert_eq!(output.stdout, b"confined command\n");
 }

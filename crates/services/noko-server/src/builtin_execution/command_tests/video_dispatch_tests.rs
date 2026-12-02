@@ -18,40 +18,25 @@ struct VideoRunner {
     mode: AtomicUsize,
     processing: AtomicUsize,
 }
-impl ProcessRunner for VideoRunner {
-    fn run<'a>(
-        &'a self,
-        _: CommandSpec,
-        _: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<RunResult, ProcrunError>> + Send + 'a>> {
-        unreachable!()
-    }
-    fn run_with_shutdown<'a>(
-        &'a self,
-        spec: CommandSpec,
+impl media::container::MediaContainerRunner for VideoRunner {
+    fn run(
+        &self,
+        spec: noko_sandbox::ToolInvocation,
         cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = ProcessReport> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<RunResult, noko_sandbox::OciRunError>> + Send + '_>>
+    {
         Box::pin(async move {
-            assert_eq!(spec.path, std::path::Path::new("/usr/bin/true"));
-            assert_eq!(spec.extra_files.len(), 1);
-            assert!(!spec.inherit_env);
-            assert!(spec.stdin.is_none());
-            assert!(
-                spec.args
-                    .windows(2)
-                    .any(|w| w == ["-protocol_whitelist", "fd,pipe"])
-            );
-            assert!(spec.args.windows(2).any(|w| w == ["-fd", "3"]));
-            assert!(spec.args.iter().any(|s| s == "fd:"));
-            assert!(!spec.args.iter().any(|s| s.contains("/dev/fd")));
-            let admission = spec
-                .dir
-                .as_ref()
-                .unwrap()
-                .to_string_lossy()
-                .contains(".media-tool-test-");
-            self.processing.fetch_add(1, Ordering::SeqCst);
-            let probe = spec.args.iter().any(|s| s == "-show_streams");
+            if let Some(stdout) = super::media_container_fixture::admission(&spec) {
+                return Ok(RunResult {
+                    stdout,
+                    ..Default::default()
+                });
+            }
+            let probe = super::media_container_fixture::validate_media(&spec);
+            let admission = spec.read_only_files[0].1 == std::path::Path::new("/input/audio.wav");
+            if !admission {
+                self.processing.fetch_add(1, Ordering::SeqCst);
+            }
             let gray = spec.args.iter().any(|s| s == "rawvideo");
             let jpeg = spec.args.iter().any(|s| s == "mjpeg");
             if jpeg && self.mode.load(Ordering::SeqCst) == 2 {
@@ -65,6 +50,8 @@ impl ProcessRunner for VideoRunner {
                 } else {
                     br#"{"streams":[{"codec_type":"video"}],"format":{"duration":"30"}}"#.to_vec()
                 }
+            } else if admission {
+                b"ID3invented-audio".to_vec()
             } else if gray {
                 let mut samples = vec![10u8; 544];
                 samples.extend((0..272).map(|i| if i % 2 == 0 { 10 } else { 20 }));
@@ -72,24 +59,20 @@ impl ProcessRunner for VideoRunner {
             } else if jpeg {
                 b"\xff\xd8invented".to_vec()
             } else {
-                panic!("unexpected process")
+                panic!("unexpected operation")
             };
-            ProcessReport {
-                result: Ok(RunResult {
-                    stdout,
-                    exit_code: if jpeg
-                        && self.mode.load(Ordering::SeqCst) == 3
-                        && !spec.args.iter().any(|arg| arg == "-sseof")
-                    {
-                        1
-                    } else {
-                        0
-                    },
-                    ..Default::default()
-                }),
-                shutdown: ShutdownProof::ConfirmedStopped,
-                owner: None,
-            }
+            Ok(RunResult {
+                stdout,
+                exit_code: if jpeg
+                    && self.mode.load(Ordering::SeqCst) == 3
+                    && !spec.args.iter().any(|arg| arg == "-sseof")
+                {
+                    1
+                } else {
+                    0
+                },
+                ..Default::default()
+            })
         })
     }
 }
@@ -130,7 +113,7 @@ async fn catalog_video_frames_publication_reopen_empty_and_cancel() {
         processing: AtomicUsize::new(0),
     });
     let ports = host.ports.command.as_mut().unwrap();
-    ports.runner = runner.clone();
+    ports.media_runner = Some(runner.clone());
     ports.pool = Arc::new(
         noko_sandbox::AdmissionPool::new(
             &root.join("audio-admission"),
@@ -167,10 +150,7 @@ async fn catalog_video_frames_publication_reopen_empty_and_cancel() {
         max_input_bytes: 25_000_000,
         apple: None,
         command: None,
-        tools: Some(MediaToolGrant {
-            ffmpeg: "/usr/bin/true".into(),
-            ffprobe: "/usr/bin/true".into(),
-        }),
+        tools: Some(super::media_container_fixture::grant(&root, 'b')),
         artifacts: [
             (NodeId::new("audio").unwrap(), vec![reference.clone()]),
             (NodeId::new("other").unwrap(), vec![reference.clone()]),

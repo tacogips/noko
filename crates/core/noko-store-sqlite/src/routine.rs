@@ -182,6 +182,44 @@ pub fn create(tx: &Tx<'_>, record: &RoutineRecord) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Insert a routine and its immutable authenticated owner atomically.
+pub fn create_with_owner(
+    tx: &Tx<'_>,
+    record: &RoutineRecord,
+    owner: &str,
+) -> Result<(), StoreError> {
+    validate(record)?;
+    if owner.trim().is_empty() {
+        return Err(backend("routine owner is required"));
+    }
+    let mut value = serde_json::to_value(record).map_err(backend)?;
+    value
+        .as_object_mut()
+        .ok_or_else(|| backend("invalid routine"))?
+        .insert("owner".into(), owner.into());
+    let json = serde_json::to_string(&value).map_err(backend)?;
+    tx.connection()
+        .execute(
+            "INSERT INTO routines (id, record) VALUES (?1, ?2)",
+            params![record.id, json],
+        )
+        .map_err(backend)?;
+    Ok(())
+}
+
+/// Read the immutable owner attached by the host at creation.
+pub fn owner(tx: &Tx<'_>, id: &str) -> Result<Option<String>, StoreError> {
+    tx.connection()
+        .query_row(
+            "SELECT json_extract(record, '$.owner') FROM routines WHERE id = ?1",
+            [id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(|value| value.flatten())
+        .map_err(backend)
+}
+
 /// Insert a routine with bounded, host-validated origin metadata.
 pub fn create_with_origin(
     tx: &Tx<'_>,
@@ -237,7 +275,13 @@ pub fn update(tx: &Tx<'_>, record: &RoutineRecord) -> Result<bool, StoreError> {
     let json = serde_json::to_string(record).map_err(backend)?;
     tx.connection()
         .execute(
-            "UPDATE routines SET record = CASE WHEN json_type(record, '$.origin') IS NULL THEN ?2 ELSE json_set(?2, '$.origin', json_extract(record, '$.origin')) END WHERE id = ?1",
+            "UPDATE routines SET record = CASE WHEN json_type(record, '$.owner') IS NOT NULL
+                THEN json_set(CASE WHEN json_type(record, '$.origin') IS NOT NULL
+                    THEN json_set(?2, '$.origin', json_extract(record, '$.origin')) ELSE ?2 END,
+                    '$.owner', json_extract(record, '$.owner'))
+                ELSE CASE WHEN json_type(record, '$.origin') IS NOT NULL
+                    THEN json_set(?2, '$.origin', json_extract(record, '$.origin')) ELSE ?2 END END
+             WHERE id = ?1",
             params![record.id, json],
         )
         .map(|count| count != 0)
@@ -273,5 +317,92 @@ impl SqliteStore {
             }
             Ok(Some(record))
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn record(id: &str) -> RoutineRecord {
+        let now = Utc.timestamp_opt(1_700_000_000, 0).single().unwrap();
+        RoutineRecord {
+            id: id.into(),
+            name: "Example".into(),
+            task: "Task".into(),
+            schedule: "0 * * * *".into(),
+            workflow: "example".into(),
+            bot_id: None,
+            remote: None,
+            completion_criteria: None,
+            timezone: None,
+            deactivate_workflow_on_completion: false,
+            overlap: None,
+            instruction: None,
+            status: RoutineStatus::Active,
+            completed_at: None,
+            completion_note: None,
+            last_run_at: None,
+            run_count: 0,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn update_preserves_owner_and_legacy_owner_is_absent() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = SqliteStore::from_database(
+            crate::schema::open(&root.path().canonicalize().unwrap()).unwrap(),
+        );
+        let mut owned = record("owned");
+        store
+            .immediate_transaction(|tx| {
+                create_with_owner(tx, &owned, "alice")?;
+                create(tx, &record("legacy"))?;
+                Ok(())
+            })
+            .unwrap();
+        owned.status = RoutineStatus::Completed;
+        store
+            .immediate_transaction(|tx| update(tx, &owned))
+            .unwrap();
+        assert_eq!(
+            store
+                .transaction(|tx| owner(tx, "owned"))
+                .unwrap()
+                .as_deref(),
+            Some("alice")
+        );
+        assert_eq!(store.transaction(|tx| owner(tx, "legacy")).unwrap(), None);
+        assert_eq!(
+            store.transaction(|tx| get(tx, "owned")).unwrap(),
+            Some(owned)
+        );
+    }
+
+    #[test]
+    fn update_preserves_origin_with_nested_null() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = SqliteStore::from_database(
+            crate::schema::open(&root.path().canonicalize().unwrap()).unwrap(),
+        );
+        let origin_value = serde_json::json!({"nested": {"null": null}});
+        let mut value = record("origin");
+        store
+            .immediate_transaction(|tx| create_with_origin(tx, &value, Some(&origin_value)))
+            .unwrap();
+        value.status = RoutineStatus::Disabled;
+        store
+            .immediate_transaction(|tx| update(tx, &value))
+            .unwrap();
+        assert_eq!(
+            store.transaction(|tx| origin(tx, "origin")).unwrap(),
+            Some(origin_value)
+        );
     }
 }

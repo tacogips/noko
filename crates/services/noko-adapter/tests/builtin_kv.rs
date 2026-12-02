@@ -110,8 +110,11 @@ fn adapter(root: &Path, workflow: &str, grants: &[&str]) -> Arc<WorkflowPluginAd
     let ports = Box::leak(Box::new(Ports));
     let builtin = Box::leak(Box::new(KvBuiltinWorkflow {
         store: noko_adapter::workflow_plugin::composition::OwnerKvStore::new(
-            &noko_adapter::workflow_plugin::composition::OwnerRoot::new(root, "test-owner")
-                .unwrap(),
+            &noko_adapter::workflow_plugin::composition::OwnerRoot::new(
+                root,
+                &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("test-owner"),
+            )
+            .unwrap(),
             "state",
         )
         .unwrap(),
@@ -353,8 +356,11 @@ async fn adapter_cancels_set_while_sqlite_write_lock_is_held() {
     let root = std::env::temp_dir().join(format!("noko-kv-cancel-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let root = root.canonicalize().unwrap();
-    let owner_root =
-        noko_adapter::workflow_plugin::composition::OwnerRoot::new(&root, "test-owner").unwrap();
+    let owner_root = noko_adapter::workflow_plugin::composition::OwnerRoot::new(
+        &root,
+        &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("test-owner"),
+    )
+    .unwrap();
     let store = KvStore::new(owner_root.as_path(), "state").unwrap();
     store.set("flow", "key", &json!(1), "first").unwrap();
     let lock = rusqlite::Connection::open(owner_root.as_path().join("state.sqlite")).unwrap();

@@ -20,6 +20,8 @@ pub struct Requirement {
 pub struct Candidate<'a> {
     pub inspection: &'a PackageInspection,
     pub source: LockSource,
+    /// Registry identity independently established during acquisition.
+    pub registry: Option<String>,
     /// Branch independently established by acquisition, if any.
     pub branch: Option<String>,
     /// Trusted externally supplied framed digest, never taken from package metadata.
@@ -167,11 +169,21 @@ fn entry(candidate: &Candidate<'_>) -> Result<(LockEntry, Vec<Requirement>), Pla
     let requirements = requirements(candidate.inspection)?;
     let mut plugins: Vec<LockPlugin> = plugins;
     plugins.sort();
+    let source = candidate.source.clone();
+    if !matches!(
+        source.kind.as_str(),
+        "Archive" | "Source" | "Registry" | "Installed" | "GitHub"
+    ) {
+        return Err(PlanError::Invalid(format!(
+            "unsupported lock source kind: {}",
+            source.kind
+        )));
+    }
     let lock = LockEntry {
         name,
         version,
         kind,
-        registry,
+        registry: candidate.registry.clone().or(registry),
         integrity: Some(ManifestIntegrity {
             algorithm: "sha256".into(),
             format: Some(INTEGRITY_FORMAT.into()),
@@ -180,7 +192,7 @@ fn entry(candidate: &Candidate<'_>) -> Result<(LockEntry, Vec<Requirement>), Pla
         }),
         checksum,
         checksum_algorithm,
-        source: candidate.source.clone(),
+        source,
         dependencies: requirements.iter().map(|r| r.package_id.clone()).collect(),
         plugins,
     };
@@ -353,8 +365,37 @@ pub fn plan_ci(
     trusted_bytes: &[u8],
     candidates: &[Candidate<'_>],
 ) -> Result<InstallPlan, PlanError> {
+    plan_ci_selection(trusted_bytes, candidates, None)
+}
+
+/// Replay one lock entry while retaining the entire trusted lock byte-for-byte.
+pub fn plan_ci_selected(
+    trusted_bytes: &[u8],
+    candidates: &[Candidate<'_>],
+    name: &str,
+) -> Result<InstallPlan, PlanError> {
+    plan_ci_selection(trusted_bytes, candidates, Some(&[name.to_owned()]))
+}
+
+/// Replay a specified set of lock entries in a single transaction.
+pub fn plan_ci_selected_set(
+    trusted_bytes: &[u8],
+    candidates: &[Candidate<'_>],
+    names: &[String],
+) -> Result<InstallPlan, PlanError> {
+    plan_ci_selection(trusted_bytes, candidates, Some(names))
+}
+
+fn plan_ci_selection(
+    trusted_bytes: &[u8],
+    candidates: &[Candidate<'_>],
+    selected: Option<&[String]>,
+) -> Result<InstallPlan, PlanError> {
     require_lock_size(trusted_bytes)?;
     let lock = LockFile::decode(trusted_bytes).map_err(|e| PlanError::Invalid(e.to_string()))?;
+    if selected.is_some_and(|names| names.iter().any(|name| !lock.packages.contains_key(name))) {
+        return Err(PlanError::Invalid("unknown selected package".into()));
+    }
     let mut seen = BTreeSet::new();
     for candidate in candidates {
         // Derive the id from typed inspection before looking up the trusted pin.
@@ -375,6 +416,7 @@ pub fn plan_ci(
         let checked = Candidate {
             inspection: candidate.inspection,
             source: candidate.source.clone(),
+            registry: candidate.registry.clone(),
             branch: candidate.branch.clone(),
             expected_digest: digest,
         };
@@ -385,17 +427,27 @@ pub fn plan_ci(
             || actual.name != trusted.name
             || actual.version != trusted.version
             || actual.kind != trusted.kind
+            || actual.registry != trusted.registry
             || actual.source != trusted.source
             || actual.dependencies != expected_dependencies
         {
             return Err(PlanError::LockMismatch(name.into()));
         }
     }
-    if seen.len() != lock.packages.len() {
+    if let Some(names) = selected {
+        if seen.len() != names.len() || names.iter().any(|name| !seen.contains(name)) {
+            return Err(PlanError::Invalid("locked candidate set incomplete".into()));
+        }
+    } else if seen.len() != lock.packages.len() {
         return Err(PlanError::Invalid("locked candidate set incomplete".into()));
     }
     let (dependencies, order) = topology(&lock)?;
-    let changes = order.iter().cloned().map(Change::Upsert).collect();
+    let changes = order
+        .iter()
+        .filter(|name| selected.is_none_or(|names| names.contains(name)))
+        .cloned()
+        .map(Change::Upsert)
+        .collect();
     Ok(InstallPlan {
         lock,
         lock_bytes: trusted_bytes.to_vec(),

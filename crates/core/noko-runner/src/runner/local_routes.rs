@@ -94,11 +94,19 @@ impl LocalRoutePublisher {
             if let TransitionTarget::Fanout {
                 fanout_decl,
                 external_workflow_id,
+                target_step_id,
+                join_step_id,
                 ..
             } = &transition.target
                 && let Some(reason) = super::fanout_support::unsupported_local_fanout(
                     fanout_decl,
-                    external_workflow_id.is_some(),
+                    external_workflow_id.is_some()
+                        || super::fanout_support::read_only_chain(
+                            &workflow,
+                            payloads,
+                            target_step_id,
+                            Some(join_step_id),
+                        ),
                 )
             {
                 return Err(LocalRouteError::UnsupportedFanout {
@@ -357,7 +365,12 @@ impl MonitoredOutput for LocalRoutePublisher {
                 } => Some(FanoutPublication {
                     declaration: (**fanout_decl).clone(),
                     target_step_id: target_step_id.clone(),
-                    external: external_workflow_id.is_some(),
+                    external: external_workflow_id.clone(),
+                    // Binding checked read-only metadata for every declaration with
+                    // concurrency above one. The publisher owns the same immutable
+                    // validated workflow throughout its lifetime; serial waves do
+                    // not require a read-only chain.
+                    read_only: external_workflow_id.is_none(),
                 }),
                 _ => None,
             });

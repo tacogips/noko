@@ -116,6 +116,22 @@ impl LockFile {
             ));
         }
         let mut current = self.clone();
+        for entry in current.packages.values_mut() {
+            entry.source.kind = match entry.source.kind.as_str() {
+                "Archive" | "archive" => "Archive",
+                "Source" | "source" => "Source",
+                "Registry" | "registry" => "Registry",
+                "Installed" | "installed" => "Installed",
+                "GitHub" | "github" => "GitHub",
+                _ => {
+                    return Err(LockfileError::Invalid(format!(
+                        "unsupported lock source kind for {}: {}",
+                        entry.name, entry.source.kind
+                    )));
+                }
+            }
+            .into();
+        }
         current.generated_by = "noko".into();
         for entry in current.packages.values_mut() {
             entry.dependencies.sort();

@@ -1,0 +1,4 @@
+{
+  "mode": "strict",
+  "nodes": {"one": [{"output": {"value": 1}}]}
+}

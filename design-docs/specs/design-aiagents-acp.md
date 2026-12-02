@@ -903,6 +903,12 @@ The December 2026 owner decision selects ACP for Cursor and defers OpenCode. The
 
 An active Cursor ACP turn takes cancellation through its token. Noko sends `session/cancel` and then closes the owned process group without waiting for a peer stop reason. The separate session interrupt method requires exclusive access to the session and cannot interrupt a concurrently borrowed turn. The default server requires an embedding host to provision a workflow-bound Cursor ACP grant. Standalone CLI provisioning uses the operator-configured confined launcher and working directory.
 
+The Cursor ACP catalog entry `cursor` denotes the agent default, not a model ID to select. Noko sends `session/set_model` only for an explicitly requested model when the agent advertises model selection in its capabilities or session response; otherwise it uses the agent default. Explicit model requests remain subject to catalog membership authorization.
+
 Direct model API keys use Noko's native provider and HTTP layers. Rig is a reference for provider/transport boundaries and typed evaluation. TypeSafe AI is the provider and Jev is its structured decision model. Accept named typed questions over a shared state, validate exact answer names and kinds, and preserve the reported scores, confidence and distributions. Decision thresholds belong to the caller. Defaults use synthetic loopback fixtures, with explicit credential-gated live checks.
 
 References. [Cursor ACP](https://prod.cursor.com/docs/cli/acp), [OpenCode ACP](https://opencode.ai/docs/cli/acp/), [Rig typed evaluation](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-typesafeai), [TypeSafe API](https://docs.typesafe.ai/introduction/quickstart).
+
+## Phase 7 ACP model selection
+
+Cursor and AWS Kiro use the shared external ACP driver; Kiro launches `kiro-cli acp`. Operator configuration supplies the verified launcher and catalog grant, including authorized models and a default. The placeholder selects the agent default; a requested non-placeholder model is checked against the grant and selected only if the agent advertises selection. OpenCode is not exposed.

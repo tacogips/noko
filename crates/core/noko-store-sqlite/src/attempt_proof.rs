@@ -505,6 +505,20 @@ impl<'a> ClaimedStore<'a> {
 }
 
 impl noko_session::ClaimedSessionStore for ClaimedStore<'_> {
+    fn is_local_fanout_child(
+        &self,
+        expected: &noko_session::SessionSnapshot,
+    ) -> Result<bool, StoreError> {
+        self.check_session(expected)?;
+        self.store.immediate_transaction(|tx| {
+            check_claim(tx, expected, &self.owner, &self.generation)?;
+            tx.connection().query_row(
+                "SELECT EXISTS(SELECT 1 FROM workflow_local_fanout_child_claims WHERE child_session_id=?1 AND child_generation=?2)",
+                params![self.session.as_str(), self.generation],
+                |row| row.get(0),
+            ).map_err(backend)
+        })
+    }
     fn record_route(
         &self,
         expected: &noko_session::SessionSnapshot,
@@ -637,6 +651,60 @@ impl noko_session::ClaimedSessionStore for ClaimedStore<'_> {
         self.check_session(expected)?;
         self.store
             .recover_local(expected, execution, group, &self.owner, &self.generation)
+    }
+    fn verify_local_fanout_wave(
+        &self,
+        expected: &noko_session::SessionSnapshot,
+        wave: &noko_session::LocalFanoutWave,
+    ) -> Result<(), StoreError> {
+        self.check_session(expected)?;
+        self.store
+            .verify_local_wave(expected, wave, &self.owner, &self.generation)
+    }
+    fn read_local_fanout_receipts(
+        &self,
+        expected: &noko_session::SessionSnapshot,
+        wave: &noko_session::LocalFanoutWave,
+    ) -> Result<
+        Vec<(
+            noko_session::InvocationKey,
+            noko_session::LocalFanoutReceipt,
+        )>,
+        StoreError,
+    > {
+        self.check_session(expected)?;
+        self.store
+            .read_local_receipts(expected, wave, &self.owner, &self.generation)
+    }
+    fn skip_local_fanout_branch(
+        &self,
+        expected: &noko_session::SessionSnapshot,
+        wave: &noko_session::LocalFanoutWave,
+        key: &noko_session::InvocationKey,
+        receipt: &noko_session::LocalFanoutReceipt,
+    ) -> Result<noko_session::NestedInvocation, StoreError> {
+        self.check_session(expected)?;
+        self.store
+            .skip_local(expected, wave, key, receipt, &self.owner, &self.generation)
+    }
+    fn fence_local_fanout(
+        &self,
+        expected: &noko_session::SessionSnapshot,
+        wave: &noko_session::LocalFanoutWave,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        self.check_session(expected)?;
+        self.store
+            .fence_local(expected, wave, reason, &self.owner, &self.generation)
+    }
+    fn hold_local_fanout(
+        &self,
+        expected: &noko_session::SessionSnapshot,
+        wave: &noko_session::LocalFanoutWave,
+    ) -> Result<(), StoreError> {
+        self.check_session(expected)?;
+        self.store
+            .hold_local(expected, wave, &self.owner, &self.generation)
     }
     fn reserve_local_fanout(
         &self,

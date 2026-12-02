@@ -26,8 +26,18 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 
+mod controls;
+pub use controls::LaunchControls;
+
 #[path = "launch/inbound.rs"]
 mod inbound;
+#[path = "launch/linked.rs"]
+mod linked;
+pub use linked::LaunchLineage;
+#[path = "continuation.rs"]
+mod continuation;
+#[path = "launch_overrides.rs"]
+pub(super) mod launch_overrides;
 #[path = "overrides.rs"]
 mod overrides;
 #[path = "recovery.rs"]
@@ -75,7 +85,7 @@ pub trait ExecutionFactory: Send + Sync + 'static {
         &self,
         workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
-        _owner: &str,
+        _owner: &AuthenticatedOwner,
     ) -> Result<DispatchDriver, ExecutionRejection> {
         self.driver(workflow, payloads)
     }
@@ -84,7 +94,7 @@ pub trait ExecutionFactory: Send + Sync + 'static {
         &self,
         workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
-        owner: &str,
+        owner: &AuthenticatedOwner,
         _event: &super::TrustedInboundEvent,
         _session: &SessionId,
     ) -> Result<DispatchDriver, ExecutionRejection> {
@@ -133,6 +143,7 @@ struct OwnedStore<'a> {
     created: Mutex<bool>,
     inbound: Option<&'a super::TrustedInboundEvent>,
     receipt_error: Mutex<Option<&'static str>>,
+    lineage: Option<(SessionId, SessionId)>,
 }
 impl noko_session::GitFinalizationStore for OwnedStore<'_> {
     fn stage_git_attempt(
@@ -177,6 +188,9 @@ impl noko_session::GitFinalizationStore for OwnedStore<'_> {
     }
 }
 impl SessionStore for OwnedStore<'_> {
+    fn is_fanout_child(&self, snapshot: &SessionSnapshot) -> Result<bool, StoreError> {
+        self.store.is_fanout_child(snapshot)
+    }
     fn git_finalization_store(&self) -> Option<&dyn noko_session::GitFinalizationStore> {
         Some(self)
     }
@@ -219,6 +233,18 @@ impl SessionStore for OwnedStore<'_> {
         if snapshot.session_id != self.id {
             return Err(StoreError::InvalidId);
         }
+        let adjusted;
+        let snapshot = if let Some((root, parent)) = &self.lineage {
+            adjusted = {
+                let mut value = snapshot.clone();
+                value.root_session_id = root.clone();
+                value.parent_session_id = Some(parent.clone());
+                value
+            };
+            &adjusted
+        } else {
+            snapshot
+        };
         let mut created = self
             .created
             .lock()
@@ -282,6 +308,12 @@ impl OwnedStore<'_> {
                 )
             }
         });
+        if matches!(result, Err(StoreError::InvocationConflict))
+            && self.inbound.is_none()
+            && let Ok(mut failure) = self.receipt_error.lock()
+        {
+            *failure = Some("SESSION_CONFLICT");
+        }
         if result.is_err() && self.inbound.is_some() {
             // No initial session committed, so a storage failure is safe to retry.
             if let Ok(mut failure) = self.receipt_error.lock() {
@@ -308,7 +340,32 @@ impl OwnedStore<'_> {
                 "first snapshot must be created".into(),
             ));
         }
-        self.store.save_review_publication(snapshot, publication)
+        if let Some((root, parent)) = &self.lineage {
+            let mut adjusted = snapshot.clone();
+            adjusted.root_session_id = root.clone();
+            adjusted.parent_session_id = Some(parent.clone());
+            let adjusted_publication = match publication {
+                noko_store_sqlite::session::ReviewPublication::Stage { execution, .. } => {
+                    noko_store_sqlite::session::ReviewPublication::Stage {
+                        snapshot: &adjusted,
+                        execution,
+                    }
+                }
+                noko_store_sqlite::session::ReviewPublication::Receipt {
+                    execution,
+                    receipt,
+                    ..
+                } => noko_store_sqlite::session::ReviewPublication::Receipt {
+                    snapshot: &adjusted,
+                    execution,
+                    receipt,
+                },
+            };
+            self.store
+                .save_review_publication(&adjusted, &adjusted_publication)
+        } else {
+            self.store.save_review_publication(snapshot, publication)
+        }
     }
 }
 
@@ -421,7 +478,7 @@ impl SqliteExecutionProvider {
         &self,
         workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
-        owner: &str,
+        owner: &AuthenticatedOwner,
     ) -> Result<DispatchDriver, ExecutionRejection> {
         let driver = self.factory.driver_for_owner(workflow, payloads, owner)?;
         if *driver.workflow != *workflow {
@@ -450,7 +507,7 @@ impl SqliteExecutionProvider {
         &self,
         workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
-        owner: &str,
+        owner: &AuthenticatedOwner,
         event: Option<&super::TrustedInboundEvent>,
         session: &SessionId,
     ) -> Result<DispatchDriver, ExecutionRejection> {
@@ -602,6 +659,9 @@ fn source_pin_json(pin: &noko_workflow::model::WorkflowSourcePin) -> serde_json:
 
 fn admission_without_source(admission: &serde_json::Value) -> Option<serde_json::Value> {
     let mut result = admission.clone();
+    let object = result.as_object_mut()?;
+    object.remove("launchOverrides");
+    object.remove("launchOverridesSha256");
     if result.get("version")?.as_u64()? == 3 {
         let source = result.get("workflowSource")?.as_object()?;
         if source.len() != 3
@@ -707,12 +767,37 @@ impl ExecutionProvider for SqliteExecutionProvider {
     ) -> Result<ExecuteWorkflowPayload, ExecutionRejection> {
         self.execute_inbound_workflow(principal, input, None).await
     }
+    async fn execute_workflow_with_options(
+        &self,
+        principal: &ExecutionPrincipal,
+        input: ExecuteWorkflowInput,
+        options: ExecuteWorkflowOptionsInput,
+    ) -> Result<ExecuteWorkflowPayload, ExecutionRejection> {
+        self.execute_with_lineage(
+            principal,
+            input,
+            None,
+            LaunchControls::default(),
+            LaunchLineage::root(),
+            options,
+        )
+        .await
+    }
     async fn rerun_session(
         &self,
         principal: &ExecutionPrincipal,
         input: RerunSessionInput,
     ) -> Result<SessionMutationPayload, ExecutionRejection> {
-        self.rerun_owned(principal, input).await
+        self.rerun_owned(principal, input, RerunSessionOptionsInput::default())
+            .await
+    }
+    async fn rerun_session_with_options(
+        &self,
+        principal: &ExecutionPrincipal,
+        input: RerunSessionInput,
+        options: RerunSessionOptionsInput,
+    ) -> Result<SessionMutationPayload, ExecutionRejection> {
+        self.rerun_owned(principal, input, options).await
     }
     async fn resume_session(
         &self,
@@ -726,18 +811,7 @@ impl ExecutionProvider for SqliteExecutionProvider {
         principal: &ExecutionPrincipal,
         input: ContinueSessionInput,
     ) -> Result<ControlPlaneResult, ExecutionRejection> {
-        // Upstream continuation delegates to resume; input is not applied to session state.
-        let result = self
-            .resume_owned(
-                principal,
-                ResumeSessionInput {
-                    workflow_id: input.workflow_id,
-                    session_id: input.session_id,
-                    manager_session_id: None,
-                },
-            )
-            .await?;
-        Ok(result.result)
+        self.continue_owned(principal, input).await
     }
     async fn stop_session(
         &self,
@@ -754,7 +828,7 @@ impl ExecutionProvider for SqliteExecutionProvider {
             .map_err(|_| reject("SESSION_NOT_RUNNING", "Session is not running"))?;
         let owned = self
             .store
-            .try_load_owned_snapshot(&id, &principal.id)
+            .try_load_owned_snapshot(&id, principal.id())
             .map_err(|_| reject("EXECUTION_READ_FAILED", "Unable to read workflow execution"))?;
         let Some((_, snapshot)) = owned else {
             return Err(reject("SESSION_NOT_RUNNING", "Session is not running"));
@@ -769,7 +843,7 @@ impl ExecutionProvider for SqliteExecutionProvider {
                 .map_err(|_| reject("EXECUTION_FAILED", "Execution registry unavailable"))?;
             let run = runs
                 .get(&input.session_id)
-                .filter(|run| run.owner == principal.id && run.workflow == input.workflow_id)
+                .filter(|run| run.owner == principal.id() && run.workflow == input.workflow_id)
                 .ok_or_else(|| reject("SESSION_NOT_RUNNING", "Session is not running"))?;
             if run.cancel.is_cancelled() {
                 return Err(reject("SESSION_NOT_RUNNING", "Session is not running"));
@@ -795,7 +869,7 @@ impl ExecutionProvider for SqliteExecutionProvider {
             .map_err(|_| reject("EXECUTION_FAILED", "Workflow execution failed"))?;
         let (_, snapshot) = self
             .store
-            .try_load_owned_snapshot(&destination_id, &principal.id)
+            .try_load_owned_snapshot(&destination_id, principal.id())
             .map_err(|_| reject("EXECUTION_FAILED", "Workflow execution failed"))?
             .filter(|(_, snapshot)| {
                 snapshot.workflow_id.as_str() == input.workflow_id && snapshot.status.is_terminal()
@@ -831,84 +905,4 @@ impl ExecutionProvider for SqliteExecutionProvider {
 mod tests;
 
 #[cfg(test)]
-mod loop_override_tests {
-    use super::*;
-
-    #[test]
-    fn durable_loop_config_checks_both_markers_and_trusted_default() {
-        let config = json!({"version": 1, "input": 2, "trusted": 3});
-        let metadata = json!({"_nokoLoopOverrideVersion": config});
-        let witness = json!({"loopOverride": config, "maxLoopIterations": 2});
-        let admission = loop_admission(Some(2), 3, Some(5));
-        let check = |metadata: &_, witness: &_, trusted, steps, admission| {
-            recover_loop_iterations(metadata, witness, trusted, steps, admission)
-        };
-        assert_eq!(
-            check(&metadata, &witness, 3, Some(5), Some(&admission))
-                .unwrap()
-                .0,
-            2
-        );
-        assert!(check(&json!({}), &witness, 3, Some(5), Some(&admission)).is_err());
-        assert!(check(&metadata, &json!({}), 3, Some(5), Some(&admission)).is_err());
-        assert!(check(&metadata, &witness, 4, Some(5), Some(&admission)).is_err());
-        assert!(check(&metadata, &witness, 3, Some(6), Some(&admission)).is_err());
-        assert!(check(&metadata, &witness, 3, Some(5), None).is_err());
-        assert_eq!(check(&json!({}), &json!({}), 0, None, None).unwrap().0, 0);
-        assert!(check(&json!({}), &json!({}), 3, Some(5), Some(&admission)).is_err());
-        let edited = json!({"version": 1, "input": 1, "trusted": 3});
-        let metadata = json!({"_nokoLoopOverrideVersion": edited});
-        let witness = json!({"loopOverride": edited, "maxLoopIterations": 1});
-        assert!(check(&metadata, &witness, 3, Some(5), Some(&admission)).is_err());
-    }
-    #[test]
-    fn durable_timeout_admission_rejects_coordinated_metadata_changes() {
-        let admission = timeout_admission(None, 3, Some(5), Some(45));
-        let metadata = json!({"_nokoDefaultTimeoutVersion": 1});
-        let witness = json!({"defaultTimeoutMs": 45});
-        assert_eq!(
-            recover_default_timeout(&metadata, &witness, Some(&admission)).unwrap(),
-            Some(45)
-        );
-        assert!(recover_default_timeout(&json!({}), &json!({}), Some(&admission)).is_err());
-        assert!(
-            recover_default_timeout(
-                &metadata,
-                &json!({"defaultTimeoutMs": 46}),
-                Some(&admission)
-            )
-            .is_err()
-        );
-        assert_eq!(
-            recover_default_timeout(
-                &json!({}),
-                &json!({}),
-                Some(&loop_admission(None, 3, Some(5)))
-            )
-            .unwrap(),
-            None
-        );
-        assert_eq!(
-            recover_default_timeout(&json!({}), &json!({}), None).unwrap(),
-            None
-        );
-        let empty = timeout_admission(None, 3, Some(5), None);
-        assert_eq!(
-            recover_default_timeout(&metadata, &json!({"defaultTimeoutMs": null}), Some(&empty))
-                .unwrap(),
-            None
-        );
-        for invalid in [json!(0), json!(2147483648_i64), json!(-1), json!("45")] {
-            let mut altered = admission.clone();
-            altered["defaultTimeoutMs"] = invalid.clone();
-            assert!(
-                recover_default_timeout(
-                    &metadata,
-                    &json!({"defaultTimeoutMs": invalid}),
-                    Some(&altered)
-                )
-                .is_err()
-            );
-        }
-    }
-}
+mod loop_override_tests;

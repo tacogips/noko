@@ -156,7 +156,7 @@ async fn apple_container_entry_rejects_unbound_artifacts_without_spawning() {
     assert!(
         error
             .to_string()
-            .contains("artifact binding unavailable or changed")
+            .contains("Apple Container is not admitted on this host")
     );
 }
 

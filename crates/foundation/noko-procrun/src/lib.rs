@@ -9,7 +9,7 @@ mod runner_other;
 #[cfg(unix)]
 mod runner_unix;
 
-pub use command::{CommandSpec, RunResult, StreamKind, TerminationProfile};
+pub use command::{CommandSpec, OutputCallback, RunResult, StreamKind, TerminationProfile};
 pub use error::ProcrunError;
 pub use interactive::InteractiveChild;
 use std::{future::Future, pin::Pin, sync::Arc};

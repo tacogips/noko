@@ -3,6 +3,7 @@
 mod backends;
 mod destination;
 mod local;
+mod local_git;
 mod projections;
 mod synthesize;
 mod transport;
@@ -181,6 +182,17 @@ pub async fn publish(
     publish_with_registry(request, clock, runner, environment, pr, None).await
 }
 
+/// Publish into a local registry checkout without contacting a remote host.
+pub async fn publish_local_registry(
+    request: &PublishRequest,
+    clock: &dyn Clock,
+    runner: &dyn ProcessRunner,
+    environment: &GitEnvironment,
+    pr: &dyn PullRequestTransport,
+) -> Result<PublishRecord, PublishError> {
+    publish_with_registry_mode(request, clock, runner, environment, pr, None, true).await
+}
+
 async fn publish_with_registry(
     request: &PublishRequest,
     clock: &dyn Clock,
@@ -188,6 +200,18 @@ async fn publish_with_registry(
     environment: &GitEnvironment,
     pr: &dyn PullRequestTransport,
     registry: Option<PinnedRoot>,
+) -> Result<PublishRecord, PublishError> {
+    publish_with_registry_mode(request, clock, runner, environment, pr, registry, false).await
+}
+
+async fn publish_with_registry_mode(
+    request: &PublishRequest,
+    clock: &dyn Clock,
+    runner: &dyn ProcessRunner,
+    environment: &GitEnvironment,
+    pr: &dyn PullRequestTransport,
+    registry: Option<PinnedRoot>,
+    local_only: bool,
 ) -> Result<PublishRecord, PublishError> {
     if !request.dry_run && !request.yes && !request.force {
         return Err(PublishError::ConfirmationRequired);
@@ -258,7 +282,12 @@ async fn publish_with_registry(
             Some(info) if info.info.kind == noko_fsafe::FileKind::Directory => true,
             Some(_) => return Err(noko_fsafe::FsafeError::NotDirectory.into()),
         };
-        let git = if has_git {
+        let local_git = if has_git && local_only {
+            Some(local_git::prepare(request, runner, environment).await?)
+        } else {
+            None
+        };
+        let git = if has_git && !local_only {
             Some(transport::prepare(request, runner, environment).await?)
         } else {
             None
@@ -326,6 +355,10 @@ async fn publish_with_registry(
             Some(revision)
         } else {
             local.finish()?;
+            if let Some(executable) = local_git {
+                commit_sha =
+                    Some(local_git::finish(request, runner, &executable, &publication).await?);
+            }
             request.source_revision.clone()
         }
     };

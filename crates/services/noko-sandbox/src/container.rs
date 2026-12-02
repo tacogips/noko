@@ -248,6 +248,7 @@ impl Eq for ResolvedContainer {}
 
 impl ResolvedContainer {
     #[cfg(unix)]
+    #[allow(dead_code)]
     pub(crate) fn apple_artifacts(&self) -> std::io::Result<&crate::AppleArtifactSet> {
         let artifacts = self.apple_artifacts.as_ref().ok_or_else(|| {
             std::io::Error::new(
@@ -308,6 +309,9 @@ pub(crate) fn valid_profile(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        && !matches!(name, "default" | "auto")
-        && ContainerRuntime::parse(name).is_none()
+        && !reserved_profile_name(name)
+}
+
+pub(crate) fn reserved_profile_name(name: &str) -> bool {
+    matches!(name, "default" | "auto") || ContainerRuntime::parse(name).is_some()
 }

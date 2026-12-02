@@ -71,7 +71,7 @@ const NODE_QUERY: &str = "
     FROM memory_record_lookup l INDEXED BY memory_record_lookup_node
     CROSS JOIN memory_entries e ON e.id=l.entry_id
     CROSS JOIN memory_record_details d ON d.entry_id=l.entry_id
-    WHERE l.workflow_id=?1 AND l.node_id=?2
+    WHERE l.workflow_id=?1 AND l.node_id=?2 AND (?4 IS NULL OR l.entry_id=?4)
     ORDER BY l.registered_at DESC,l.entry_id DESC LIMIT ?3";
 const WORKFLOW_QUERY: &str = "
     SELECT e.id,octet_length(e.data),octet_length(d.tags),octet_length(d.related_ids),
@@ -79,7 +79,7 @@ const WORKFLOW_QUERY: &str = "
     FROM memory_record_lookup l INDEXED BY memory_record_lookup_workflow
     CROSS JOIN memory_entries e ON e.id=l.entry_id
     CROSS JOIN memory_record_details d ON d.entry_id=l.entry_id
-    WHERE l.workflow_id=?1
+    WHERE l.workflow_id=?1 AND (?4 IS NULL OR l.entry_id=?4)
     ORDER BY l.registered_at DESC,l.entry_id DESC LIMIT ?3";
 
 pub(super) fn schema(tx: &Transaction<'_>) -> Result<(), MemoryError> {
@@ -150,8 +150,7 @@ impl MemoryStore<'_> {
             "INSERT INTO memory_record_lookup(entry_id,workflow_id,node_id,registered_at) VALUES(?1,?2,?3,?4)",
             params![record_id, workflow, input.node_id, timestamp],
         )?;
-        tx.commit()?;
-        Ok(MemoryRecord {
+        let record = MemoryRecord {
             record_id,
             memory_id: id.as_str().into(),
             workflow_id: workflow.into(),
@@ -161,7 +160,10 @@ impl MemoryStore<'_> {
             related_record_ids: input.related_record_ids.clone(),
             files,
             payload: input.payload.clone(),
-        })
+        };
+        super::history::append(&tx, &record)?;
+        tx.commit()?;
+        Ok(record)
     }
 
     /// Atomically update an existing record owned by the specified workflow and node.
@@ -206,8 +208,7 @@ impl MemoryStore<'_> {
             &serde_json::to_string(&input.payload)?,
             metadata_changed,
         )?;
-        tx.commit()?;
-        Ok(MemoryRecord {
+        let record = MemoryRecord {
             record_id,
             memory_id: id.as_str().into(),
             workflow_id: workflow.into(),
@@ -217,7 +218,10 @@ impl MemoryStore<'_> {
             related_record_ids: input.related_record_ids.clone(),
             files,
             payload: input.payload.clone(),
-        })
+        };
+        super::history::append(&tx, &record)?;
+        tx.commit()?;
+        Ok(record)
     }
 
     /// Read at most the supplied limits, restricted to one workflow.
@@ -225,6 +229,28 @@ impl MemoryStore<'_> {
         &self,
         id: &MemoryId,
         query: &RecordQuery<'_>,
+    ) -> Result<Vec<MemoryRecord>, MemoryError> {
+        self.query_records_inner(id, query, None)
+    }
+
+    /// Query one record while applying all normal workflow and content filters.
+    pub fn query_record_by_id(
+        &self,
+        id: &MemoryId,
+        query: &RecordQuery<'_>,
+        record_id: i64,
+    ) -> Result<Vec<MemoryRecord>, MemoryError> {
+        if record_id <= 0 {
+            return Err(MemoryError::InvalidId);
+        }
+        self.query_records_inner(id, query, Some(record_id))
+    }
+
+    fn query_records_inner(
+        &self,
+        id: &MemoryId,
+        query: &RecordQuery<'_>,
+        record_id: Option<i64>,
     ) -> Result<Vec<MemoryRecord>, MemoryError> {
         if query.limit == 0
             || query.limit > 100
@@ -294,6 +320,7 @@ impl MemoryStore<'_> {
                 stmt.raw_bind_parameter(2, node_id)?;
             }
             stmt.raw_bind_parameter(3, limits.max_scan_rows as i64 + 1)?;
+            stmt.raw_bind_parameter(4, record_id)?;
             let mut rows = stmt.raw_query();
             // Keep oversized values out of the result rows by fetching contents separately
             // after the length-only query admits them. Both statements share the snapshot.
@@ -402,10 +429,16 @@ mod tests {
             let explain = format!("EXPLAIN QUERY PLAN {sql}");
             let mut stmt = tx.prepare(&explain).unwrap();
             let mut rows = if sql == NODE_QUERY {
-                stmt.query(params!["workflow", "node", 1001]).unwrap()
-            } else {
-                stmt.query(params!["workflow", rusqlite::types::Null, 1001])
+                stmt.query(params!["workflow", "node", 1001, rusqlite::types::Null])
                     .unwrap()
+            } else {
+                stmt.query(params![
+                    "workflow",
+                    rusqlite::types::Null,
+                    1001,
+                    rusqlite::types::Null
+                ])
+                .unwrap()
             };
             let mut details = Vec::new();
             while let Some(row) = rows.next().unwrap() {

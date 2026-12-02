@@ -22,6 +22,7 @@ fn setup() -> Connection {
         conn.execute_batch(schema).unwrap();
     }
     inbound_receipts::migrate(&conn).unwrap();
+    crate::loop_baseline::migrate(&conn).unwrap();
     conn
 }
 fn snapshot() -> SessionSnapshot {

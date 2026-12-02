@@ -52,12 +52,42 @@ pub struct ReplayRequests {
     scope_identity: Identity,
     packages_identity: Identity,
     lock_identity: Identity,
+    selected: Option<Vec<String>>,
 }
 
 impl ReplayRequests {
     #[must_use]
     pub fn entries(&self) -> &[LockEntry] {
         &self.entries
+    }
+
+    /// Restrict materialization and replay to one package while retaining the full lock snapshot.
+    pub fn select(mut self, name: &str) -> Result<Self, StoreError> {
+        if !self.entries.iter().any(|entry| entry.name == name) {
+            return Err(StoreError::NotInstalled(name.into()));
+        }
+        self.entries.retain(|entry| entry.name == name);
+        self.selected = Some(vec![name.into()]);
+        Ok(self)
+    }
+    /// Select a package and all transitive dependencies from the same snapshot.
+    pub fn select_with_dependencies(mut self, name: &str) -> Result<Self, StoreError> {
+        let mut selected = std::collections::BTreeSet::new();
+        let mut pending = vec![name.to_owned()];
+        while let Some(id) = pending.pop() {
+            if !selected.insert(id.clone()) {
+                continue;
+            }
+            let entry = self
+                .entries
+                .iter()
+                .find(|entry| entry.name == id)
+                .ok_or_else(|| StoreError::NotInstalled(id.clone()))?;
+            pending.extend(entry.dependencies.iter().cloned());
+        }
+        self.entries.retain(|entry| selected.contains(&entry.name));
+        self.selected = Some(selected.into_iter().collect());
+        Ok(self)
     }
 }
 
@@ -109,6 +139,7 @@ impl<'a> PackageStore<'a> {
                 scope_identity: scope.identity(),
                 packages_identity: guard.root().identity(),
                 lock_identity: guard.lock_identity(),
+                selected: None,
             })
         })
     }
@@ -148,6 +179,7 @@ impl<'a> PackageStore<'a> {
             .map(|source| Candidate {
                 inspection: source.materialized.inspection(),
                 source: source.materialized.source().clone(),
+                registry: source.materialized.registry_id().map(str::to_owned),
                 branch: source.branch.map(str::to_owned),
                 expected_digest: source.expected_digest,
             })
@@ -215,19 +247,36 @@ impl<'a> PackageStore<'a> {
             .map(|materialized| Candidate {
                 inspection: materialized.inspection(),
                 source: materialized.source().clone(),
+                registry: materialized.registry_id().map(str::to_owned),
                 branch: None,
                 // plan_ci overrides this field with the exact locked digest from
                 // the selected entry. It never trusts the source self-reference.
                 expected_digest: "",
             })
             .collect();
-        let plan = mutation.before.plan_ci(&candidates)?;
+        let plan = if let Some(names) = request.selected.as_deref() {
+            crate::install_plan::plan_ci_selected_set(
+                mutation
+                    .before
+                    .selected_bytes
+                    .as_deref()
+                    .ok_or(StoreError::InvalidLock)?,
+                &candidates,
+                names,
+            )?
+        } else {
+            mutation.before.plan_ci(&candidates)?
+        };
         let input = StageInput {
             snapshot: &mutation.before,
             plan: &plan,
             candidates: &candidates,
             sources,
-            mode: StageMode::LockedReplay,
+            mode: if request.selected.is_some() {
+                StageMode::SelectedLockedReplay
+            } else {
+                StageMode::LockedReplay
+            },
         };
         let scans = self.commit_upserts(&mutation, &input, options, available)?;
         Ok(outcome(plan, scans))
@@ -689,7 +738,7 @@ fn execute_upserts(
     skill_scope: SkillScope<'_>,
 ) -> Result<(), StoreError> {
     let selector = match mode {
-        StageMode::LockedReplay
+        StageMode::LockedReplay | StageMode::SelectedLockedReplay
             if mutation.before.selected_name == Some(crate::lockfile::LOCKFILE_NAMES[1]) =>
         {
             LockSelector::Legacy

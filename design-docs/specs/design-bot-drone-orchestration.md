@@ -49,7 +49,7 @@ Every `noko` control-plane machine separates **orchestration**, **knowledge/rese
    - Organizes all state, memory partitions, tasks, and active Drones by **Topic** (e.g., `topic:noko`).
 2. **Knowledge / Research Bot (`KnowledgeBot` / `ResearchBot`, Human-Facing — 1 active per control-plane machine)**:
    - Dedicated knowledge manager and research lead. Takes conversational initiative (主導権) whenever the user asks a question or requests investigation (either handed off from the Main Bot or invoked directly).
-   - Performs RAG over **`kaiba`-model knowledge** (notes, ontology tags, FTS5 + personalized PageRank graph expansion) and **`monja`-model hierarchical tasks**, and spawns read-only **Research Drones** when deeper codebase/web investigation is required.
+   - Performs RAG over **`kaiba`-model knowledge** (notes, ontology tags, tantivy + personalized PageRank graph expansion) and **`monja`-model hierarchical tasks**, and spawns read-only **Research Drones** when deeper codebase/web investigation is required.
    - Archives raw research chat transcripts into `kaiba`'s **`chat-log` category** and distills/organizes findings into structured **knowledge categories**.
 3. **Node Bot (`MeshBot` / `SubBot`, Machine-to-Machine — 1 active per node)**:
    - Built directly on the epoch-fenced **Representative Bot** protocol in [design-distributed-tailcat-p2p.md](design-distributed-tailcat-p2p.md).
@@ -70,7 +70,7 @@ flowchart TD
         MB["Main Bot (Orchestrator Workflow + Persona + Memory)"]
         KB["Knowledge / Research Bot (RAG + Research + Distillation)"]
         MONJA["Task Store (monja Hierarchical Kanban Tree)"]
-        KAIBA["Knowledge Store (kaiba Notes + Ontology + chat-log + FTS5/Graph)"]
+        KAIBA["Knowledge Store (kaiba Notes + Ontology + chat-log + tantivy/Graph)"]
         T1["Topic: topic:noko (Git Repo)"]
         D_RES["Research Drone (Read-Only)"]
         M1["Async DroneMonitorTask"]
@@ -170,6 +170,8 @@ Key flags for `noko send`:
 
 ### 3.3 Management Commands (`noko topic`, `noko drone`, `noko mesh`)
 
+The store CLI uses `noko board`; `noko task` remains the Work Runtime command (AMB-02 ratified). These management and store surfaces ship in the Phase 7 extension waves.
+
 ```bash
 # Topic management
 noko topic list
@@ -190,7 +192,7 @@ noko mesh delegate-policy set <node-id> --allow-tags rust-dev,heavy-compile
 # Unified Rust-native search across kaiba knowledge & monja tasks (usable by humans, Bots, and Drones)
 noko search <query> [--scope all|knowledge|tasks] [--topic <slug>] [--class <tag-class>] [--jev-filter] [--jev-threshold 0.65] [--limit <n>] [--output json|text]
 noko knowledge search|show|add|list ...
-noko task search|show|list|create|comment ...
+noko board search|show|list|create|comment ...
 ```
 
 ---
@@ -285,11 +287,12 @@ While `D1`-`D13` excluded legacy `riela`'s external `kaiba/*` plugin shims and `
    - Links work items directly to active/completed **Drones** and supporting **`kaiba` knowledge notes**.
 2. **Knowledge Store (`kaiba` Ontology-Oriented Note & RAG Model)**:
    - Organizes durable knowledge as Libraries -> Notebooks -> Markdown Notes (first `# ` heading as title) with **ontology-oriented tags and classes** (`topic`, `person`, `event`, `decision`, `chat-log`, domain categories), tag hierarchies, explicit **provenance** (`human`, `ai`, `system`), note-to-note links, and content-addressed attachments.
-   - **Persistent Pure-Rust Search Engine (`tantivy` + `lindera`) + Agentic Search + Optional Jev Filter/Reranker**:
-     1. **Stage 1 — Local Candidate Recall (`tantivy` + `lindera`)**: Because both `kaiba` and `monja` are ported natively into Rust, `noko` uses an embedded **`tantivy` + `lindera`** (Japanese morphological tokenization) search engine, persisting index segments on disk via `MmapDirectory` (`~/.noko/search-index/`, `0700`, with an incremental SQLite sync watermark so restarts open instantaneously with zero re-indexing; SQLite remains the source of truth for delta catch-up or schema-upgrade rebuilds) — fused with ontology tag/class filtering and personalized PageRank graph expansion (`note-retrieval-fusion`).
+   - **Persistent Pure-Rust Search Engine (`tantivy` + CJK bigram analyzer) + Agentic Search + Optional Jev Filter/Reranker**:
+     1. **Stage 1 — Local Candidate Recall (`tantivy` + CJK bigram analyzer)**: Because both `kaiba` and `monja` are ported natively into Rust, `noko` uses an embedded **`tantivy` + CJK bigram analyzer** (in-crate CJK bigram tokenization behind a Tokenizer seam; lindera deferred pending an approved vendored dictionary) search engine, persisting index segments on disk via `MmapDirectory` (`~/.noko/search-index/`, `0700`, with an incremental SQLite sync watermark so restarts open instantaneously with zero re-indexing; SQLite remains the source of truth for delta catch-up or schema-upgrade rebuilds) — fused with ontology tag/class filtering and personalized PageRank graph expansion (`note-retrieval-fusion`).
+        Topicless documents have no topic facet and cannot satisfy the topic authorization clause, so topic-scoped retrieval never returns them. LocalOwner access requires the explicit topicless scope defined by P7-E18/E26.
      2. **Stage 2 — Optional Jev Relevance Filter & Reranker (TypeSafe AI)**: An opt-in `RelevanceFilter` stage (`--jev-filter` / `retrieval.jev.enabled = true`) calls TypeSafe AI's **Jev** classification/decision engine (`Noul` binary relevance probability `[0, 1]` or `Score` rubric over `noko-httpx` with credentials via `kinko` / composition-root `EnvMap`, redacted snippets, bounded candidate cap `<= 50`, and explicit timeout) to discard irrelevant false positives and rerank hits by calibrated utility before passing context to the generative LLM. Offline or when disabled, retrieval runs purely locally on Stage 1.
      3. **Stage 3 — Agentic Search Loop**: `KnowledgeBot` and Research Drones perform bounded multi-step agentic search (issuing `noko search` / `retrieve` calls, following `kaiba` note links and `monja` work-item hierarchies, refining queries, and compressing results via optional Jev filtering) under strict round and byte budgets.
-   - **Unified CLI & Tool Access for Bots and Drones**: Search and read/write operations over `kaiba` knowledge and `monja` tasks are exposed both as `noko` CLI commands (`noko search`, `noko knowledge ...`, `noko task ...`) and as structured tools available to `MainBot`, `KnowledgeBot`, and **each Drone** (gated by capability/sandbox policy — read-only Drones receive read-only search/show access; authorized Bots/Drones may create tasks, comments, or distilled notes).
+   - **Unified CLI & Tool Access for Bots and Drones**: Search and read/write operations over `kaiba` knowledge and `monja` tasks are exposed both as `noko` CLI commands (`noko search`, `noko knowledge ...`, `noko board ...`) and as structured tools available to `MainBot`, `KnowledgeBot`, and **each Drone** (gated by capability/sandbox policy — read-only Drones receive read-only search/show access; authorized Bots/Drones may create tasks, comments, or distilled notes).
    - **Boundary with `noko-memory`**: `noko-memory` holds short-to-medium-term operational Bot state (Persona directives, rolling `BotSessionEpoch` handover snapshots, active Drone receipts). The `kaiba`-model Knowledge Store holds durable, searchable, category-organized long-term knowledge and archived chat transcripts.
 
 #### Research Handoff, Embedded Portal UI (小窓), and Knowledge Distillation
@@ -307,7 +310,7 @@ sequenceDiagram
     U->>MB: Question / research request
     MB->>KB: Handoff (topic, query) -> ResearchThreadRef
     MB-->>U: Reply with compact Embedded Portal Card (小窓) bound to ResearchThreadRef
-    KB->>STORE: Hybrid RAG (tantivy + lindera + PageRank over kaiba & monja)
+    KB->>STORE: Hybrid RAG (tantivy + CJK bigram analyzer + PageRank over kaiba & monja)
     opt Deeper codebase or web investigation needed
         KB->>DR: Spawn read-only Research Drone
         DR-->>KB: Findings + DroneOutputRef
@@ -508,7 +511,7 @@ For code-modifying or compilation-heavy Topics (such as `topic:noko`), each Topi
 
 ## 9. Open Questions for Owner Confirmation
 
-Before moving this design into a binding Decision (`D26+`) and formal Lean 4 specification (`formal/NokoSpec/`), the following points should be confirmed:
+Before moving remaining open parts of this design into a binding decision and formal Lean 4 specification (`formal/NokoSpec/`), the following points should be confirmed:
 
 1. **Approval Gate for Dynamically Generated Workflows**: Should Main Bot auto-run generated **read-only** Drones while always requiring user confirmation for generated **mutating** Drones (default proposed above), or should Topics support an opt-in `auto_approve_generated_mutations` flag?
 2. **Default Workspace Sync Mode**: For `topic:<git-repo>` delegated to a Rust build Sub-Node, should `PreSyncedCheckout` (warm worktree + `git diff` delta over Yamux) be the default, or `GitRemoteRef`?
@@ -522,7 +525,7 @@ Before moving this design into a binding Decision (`D26+`) and formal Lean 4 spe
 The following concerns were identified during architectural review and must be resolved before finalizing the formal specification and implementation plans:
 
 - [ ] **Follow-up UX with invisible `DroneOutputRef` (Execution Drones)**: While Q&A/research follow-ups are now handled directly by the **Knowledge / Research Bot** via the Embedded Portal Card (Section 4.4), execution Drones spawned by the Main Bot still hide full payloads from the Main Bot. Design a Drone-to-Drone handoff mechanism (`previous_output_refs: Vec<DroneOutputRef>`) so follow-up execution Drones can read prior Drone artifacts directly without polluting the Main Bot's context.
-- [ ] **`kaiba` knowledge distillation deduplication and `kaiba`/`monja` native Rust schema alignment**: Define the exact native `noko-store` SQLite schema subset ported from `kaiba` (`note-store.erd.jsonl`: libraries, notebooks, notes, ontology tags, links, FTS5/PageRank index, `chat-log` vs. knowledge categories) and `monja` (unified hierarchical work-item tree, multi-location, kanban views, threaded comments), plus deduplication rules so automatic distillation from `chat-log` into knowledge categories updates existing notes rather than creating noisy duplicates.
+- [ ] **`kaiba` knowledge distillation deduplication and `kaiba`/`monja` native Rust schema alignment**: Define the exact native `noko-store` SQLite schema subset ported from `kaiba` (`note-store.erd.jsonl`: libraries, notebooks, notes, ontology tags, links, tantivy/PageRank index, `chat-log` vs. knowledge categories) and `monja` (unified hierarchical work-item tree, multi-location, kanban views, threaded comments), plus deduplication rules so automatic distillation from `chat-log` into knowledge categories updates existing notes rather than creating noisy duplicates.
 - [ ] **Main Bot concurrency bottleneck and laptop sleep/wake SPOF**: A single Main Bot LLM session risks head-of-line blocking urgent `drone answer` / `drone cancel` / status actions behind slow workflow-generation turns, and remote Sub-Nodes lose their escalation target if the Main machine sleeps. Split the Main Bot into a deterministic non-LLM Rust control plane + async LLM routing queue, and define Sub-Node durable outbox buffering (`design-distributed-tailcat-p2p.md`) and offline escalation timeouts.
 - [ ] **Dynamic workflow generation latency and brittleness**: Generating a full `workflow.json` DAG from scratch for every unmatched ad-hoc instruction adds latency and validation-retry risk. Specify a 3-tier resolution order: (1) registered workflow match, (2) pre-validated built-in parameterized archetype Drones (`drone/readonly-qa`, `drone/code-task`, `drone/web-research`), and (3) full dynamic DAG generation only for novel multi-stage pipelines.
 - [ ] **Concurrent git mutations within the same Topic**: Multiple mutating Drones running concurrently on the same `GitRepo` Topic (local or remote) can conflict or corrupt uncommitted local files. Require isolated git worktrees and dedicated branches (`noko/drone-<id>`) per mutating Drone, returning reviewable patches/branches (or optional per-Topic single-writer locking).

@@ -123,6 +123,10 @@ pub enum Requirement {
 }
 
 /// Report unsupported workflow capabilities in deterministic order.
+///
+/// External fanout admission is enforced before session creation by
+/// noko-runner's trusted callee resolver gate, which fails closed when no
+/// resolver is installed.
 #[must_use]
 pub fn unsupported_features(
     def: &WorkflowDefinition,
@@ -134,12 +138,7 @@ pub fn unsupported_features(
     if def.transitions().iter().any(|transition| {
         matches!(
             &transition.target,
-            TransitionTarget::CrossWorkflow { .. }
-                | TransitionTarget::DynamicWorkflow { .. }
-                | TransitionTarget::Fanout {
-                    external_workflow_id: Some(_),
-                    ..
-                }
+            TransitionTarget::CrossWorkflow { .. } | TransitionTarget::DynamicWorkflow { .. }
         )
     }) {
         vec![Requirement::LiveCrossWorkflow]
@@ -171,6 +170,20 @@ mod tests {
             vec![Requirement::LiveCrossWorkflow]
         );
         assert!(unsupported_features(&def, true).is_empty());
+    }
+    #[test]
+    fn external_fanout_is_not_live_cross_workflow() {
+        let authored = serde_json::from_value(json!({"id":"demo","nodes":[{"id":"n","kind":"agent"}],"transitions":[{"fromStepId":"n","target":{"kind":"fanout","targetStepId":"entry","joinStepId":"n","externalWorkflowId":"other","fanoutDecl":{"groupId":"g","itemsFrom":"/items","branches":[]}}}]})).unwrap();
+        let def = WorkflowDefinition::materialize(authored).unwrap();
+        assert!(unsupported_features(&def, false).is_empty());
+        assert!(unsupported_features(&def, true).is_empty());
+
+        let authored = serde_json::from_value(json!({"id":"demo","nodes":[{"id":"n","kind":"agent"}],"transitions":[{"fromStepId":"n","target":{"kind":"crossWorkflow","workflowId":"other"}}]})).unwrap();
+        let def = WorkflowDefinition::materialize(authored).unwrap();
+        assert_eq!(
+            unsupported_features(&def, false),
+            vec![Requirement::LiveCrossWorkflow]
+        );
     }
     #[test]
     fn environment_names_include_selected_registry_and_payload_sources() {

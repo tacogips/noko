@@ -58,3 +58,6 @@ mise.local.toml
 formal/.lake/
 *.llbc
 .mise/cache/
+
+# Local Noko runtime state created by tests run from the repository root
+/.noko/

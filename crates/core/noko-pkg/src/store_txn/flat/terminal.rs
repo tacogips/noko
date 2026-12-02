@@ -387,6 +387,7 @@ mod tests {
         let selected_inode = fs::metadata(&selected).unwrap().ino();
         let materialized = source(&working_source, &project, None).unwrap();
         let candidates = [Candidate {
+            registry: None,
             inspection: materialized.inspection(),
             source: materialized.source().clone(),
             branch: None,

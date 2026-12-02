@@ -471,11 +471,7 @@ async fn cancellation_fixture(unverified: bool) {
     let result = tokio::time::timeout(
         Duration::from_secs(10),
         control.stop_session(
-            &ExecutionPrincipal {
-                id: "fixture".into(),
-                locally_trusted: true,
-                scope: Scope::Operate,
-            },
+            &ExecutionPrincipal::for_test("fixture", Scope::Operate, true),
             StopSessionInput {
                 workflow_id: "default".into(),
                 session_id: session.clone(),

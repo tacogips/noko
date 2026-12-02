@@ -377,11 +377,7 @@ impl CatalogFixture {
         let provider =
             SqliteExecutionProvider::new(self.store.clone(), factory, Arc::new(SystemClock))
                 .with_local_routes();
-        let principal = ExecutionPrincipal {
-            id: self.principal_id.clone(),
-            locally_trusted: true,
-            scope: Scope::Operate,
-        };
+        let principal = ExecutionPrincipal::for_test(&self.principal_id, Scope::Operate, true);
         let result = provider
             .execute_workflow(
                 &principal,
@@ -418,11 +414,7 @@ impl CatalogFixture {
         let provider =
             SqliteExecutionProvider::new(self.store.clone(), factory, Arc::new(SystemClock))
                 .with_local_routes();
-        let principal = ExecutionPrincipal {
-            id: self.principal_id.clone(),
-            locally_trusted: true,
-            scope: Scope::Operate,
-        };
+        let principal = ExecutionPrincipal::for_test(&self.principal_id, Scope::Operate, true);
         let result = provider
             .execute_workflow(
                 &principal,

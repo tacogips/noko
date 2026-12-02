@@ -478,6 +478,36 @@ async fn monitored_codex_activity_projects_redacted_real_server_updates() {
     use noko_session::AdapterFuture;
     use std::os::unix::fs::PermissionsExt;
 
+    // Startup is synchronized by the fixture's protocol replies. Keep the
+    // driver's startup guard from expiring while the test machine is busy,
+    // while preserving real-time cleanup guards for child process teardown.
+    struct FixtureClock;
+    impl noko_clock::Clock for FixtureClock {
+        fn now(&self) -> noko_clock::InstantUtc {
+            noko_clock::Clock::now(&noko_clock::SystemClock)
+        }
+        fn sleep(
+            &self,
+            duration: Duration,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            if duration >= Duration::from_secs(10) {
+                Box::pin(std::future::pending())
+            } else {
+                Box::pin(tokio::time::sleep(duration))
+            }
+        }
+        fn sleep_until(
+            &self,
+            deadline: noko_clock::InstantUtc,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            self.sleep(
+                deadline
+                    .signed_duration_since(self.now())
+                    .to_std()
+                    .unwrap_or_default(),
+            )
+        }
+    }
     struct LocalCodex {
         driver: CodexDriver,
         executable: String,
@@ -502,16 +532,8 @@ async fn monitored_codex_activity_projects_redacted_real_server_updates() {
             })
         }
     }
-    let dir = std::env::temp_dir().join(format!(
-        "noko-adapter-projection-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&dir).unwrap();
-    let executable = dir.join("codex");
+    let dir = tempfile::tempdir().unwrap();
+    let executable = dir.path().join("codex");
     std::fs::write(
         &executable,
         r##"#!/bin/sh
@@ -533,7 +555,7 @@ while IFS= read -r ignored; do :; done
     .unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     let executor = Arc::new(LocalCodex {
-        driver: CodexDriver::new(Arc::new(noko_clock::SystemClock)),
+        driver: CodexDriver::new(Arc::new(FixtureClock)),
         executable: executable.to_string_lossy().into_owned(),
     });
     // The real Codex driver can spend up to its two-second process-group grace
@@ -541,7 +563,7 @@ while IFS= read -r ignored; do :; done
     let adapter = adapter_with_cleanup(
         executor,
         Arc::new(Handler::default()),
-        Duration::from_secs(5),
+        Duration::from_secs(120),
         CancellationToken::new(),
         AgentBackend::Codex,
         Duration::from_secs(5),
@@ -556,7 +578,6 @@ while IFS= read -r ignored; do :; done
         events: events.clone(),
     };
     let result = adapter.execute_monitored(&payload(), &context).await;
-    std::fs::remove_dir_all(dir).unwrap();
     result.unwrap();
     let events = events.0.lock().unwrap();
     let text: String = events

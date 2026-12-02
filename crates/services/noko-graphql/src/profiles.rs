@@ -21,7 +21,7 @@ impl HostSurfaceProfile {
         match self {
             Self::ServeMachine => !matches!(domain, Console | Configuration),
             Self::ServeBrowser => !matches!(domain, Routine),
-            Self::CliLibrary => !matches!(domain, WorkflowExecution | Console | Configuration),
+            Self::CliLibrary => !matches!(domain, Console | Configuration),
             Self::NokoApp => !matches!(domain, TaskHandover),
         }
     }
@@ -31,12 +31,27 @@ impl HostSurfaceProfile {
         root_fields()
             .iter()
             .filter(move |field| self.mounts(field.domain))
+            .chain(
+                CLI_SESSION_ROOTS
+                    .iter()
+                    .filter(move |_| self == Self::CliLibrary),
+            )
     }
 
     /// Look up a root visible on this host.
     #[must_use]
     pub fn root(self, kind: RootKind, name: &str) -> Option<&'static RootField> {
-        root_field(kind, name).filter(|field| self.mounts(field.domain))
+        root_field(kind, name)
+            .filter(|field| self.mounts(field.domain))
+            .or_else(|| {
+                (self == Self::CliLibrary)
+                    .then(|| {
+                        CLI_SESSION_ROOTS
+                            .iter()
+                            .find(|field| field.kind == kind && field.name == name)
+                    })
+                    .flatten()
+            })
     }
 }
 
@@ -48,3 +63,24 @@ impl ScopePolicy for HostSurfaceProfile {
         self.root(root, field).map(|field| field.scope)
     }
 }
+
+const CLI_SESSION_ROOTS: [RootField; 3] = [
+    RootField {
+        kind: RootKind::Query,
+        name: "workflowSession",
+        domain: Domain::SessionControl,
+        scope: Scope::Read,
+    },
+    RootField {
+        kind: RootKind::Query,
+        name: "sessionHealth",
+        domain: Domain::SessionControl,
+        scope: Scope::Read,
+    },
+    RootField {
+        kind: RootKind::Query,
+        name: "sessionProgress",
+        domain: Domain::SessionControl,
+        scope: Scope::Read,
+    },
+];

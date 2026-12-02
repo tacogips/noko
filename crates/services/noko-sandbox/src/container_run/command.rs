@@ -57,7 +57,7 @@ pub(crate) fn mounts(policy: &ValidatedPolicy) -> Result<Vec<Mount>, SandboxErro
     Ok(mounts)
 }
 
-fn valid_destination(path: &Path) -> bool {
+pub(super) fn valid_destination(path: &Path) -> bool {
     let Some(text) = path.to_str() else {
         return false;
     };
@@ -154,6 +154,43 @@ pub(super) struct Launch<'a> {
     pub image_id: &'a str,
 }
 
+fn run_flags(runtime: ContainerRuntime, limits: ContainerLimits, name: &str) -> Vec<String> {
+    let mut args = prefix(runtime);
+    args.extend([
+        "run".into(),
+        "--rm".into(),
+        "--pull=never".into(),
+        "--read-only".into(),
+        "--privileged=false".into(),
+        "--cap-drop=ALL".into(),
+        "--security-opt=no-new-privileges".into(),
+        "--no-healthcheck".into(),
+        "--restart=no".into(),
+        "--log-driver=none".into(),
+        format!("--name={name}"),
+        format!("--cpus={}", limits.cpus),
+        format!("--memory={}m", limits.memory_mib),
+        format!("--memory-swap={}m", limits.memory_mib),
+        format!("--pids-limit={}", limits.pids),
+        "--env-file=/proc/self/fd/3".into(),
+    ]);
+    args
+}
+
+fn podman_flags(args: &mut Vec<String>, runtime: ContainerRuntime, limits: ContainerLimits) {
+    if runtime == ContainerRuntime::Podman {
+        args.extend([
+            "--image-volume=ignore".into(),
+            "--read-only-tmpfs=false".into(),
+            "--http-proxy=false".into(),
+            "--env-host=false".into(),
+            "--systemd=false".into(),
+            "--cgroups=enabled".into(),
+            format!("--timeout={}", limits.timeout.as_secs()),
+        ]);
+    }
+}
+
 pub(super) fn command(
     mut command: CommandSpec,
     launch: Launch<'_>,
@@ -173,24 +210,8 @@ pub(super) fn command(
         .path
         .to_str()
         .ok_or_else(|| blocked("invalid OCI executable path"))?;
-    let mut args = prefix(runtime);
+    let mut args = run_flags(runtime, limits, name);
     args.extend([
-        "run".into(),
-        "--rm".into(),
-        "--pull=never".into(),
-        "--read-only".into(),
-        "--privileged=false".into(),
-        "--cap-drop=ALL".into(),
-        "--security-opt=no-new-privileges".into(),
-        "--no-healthcheck".into(),
-        "--restart=no".into(),
-        "--log-driver=none".into(),
-        format!("--name={name}"),
-        format!("--cpus={}", limits.cpus),
-        format!("--memory={}m", limits.memory_mib),
-        format!("--memory-swap={}m", limits.memory_mib),
-        format!("--pids-limit={}", limits.pids),
-        "--env-file=/proc/self/fd/3".into(),
         format!("--workdir={}", policy.working_dir().display()),
         format!("--entrypoint={guest}"),
     ]);
@@ -208,17 +229,7 @@ pub(super) fn command(
         }
         .into(),
     );
-    if runtime == ContainerRuntime::Podman {
-        args.extend([
-            "--image-volume=ignore".into(),
-            "--read-only-tmpfs=false".into(),
-            "--http-proxy=false".into(),
-            "--env-host=false".into(),
-            "--systemd=false".into(),
-            "--cgroups=enabled".into(),
-            format!("--timeout={}", limits.timeout.as_secs()),
-        ]);
-    }
+    podman_flags(&mut args, runtime, limits);
     for (mount, source) in pinned_mounts {
         let recursion = match runtime {
             ContainerRuntime::Docker => "bind-recursive=disabled",
@@ -294,4 +305,52 @@ pub(super) fn local_store(output: &[u8], runtime: ContainerRuntime) -> Option<Pa
         ContainerRuntime::AppleContainer => false,
     };
     supported.then_some(store)
+}
+
+pub(super) fn tool_command(
+    invocation: super::tool::ToolInvocation,
+    runtime: ContainerRuntime,
+    runner: &Path,
+    limits: ContainerLimits,
+    name: &str,
+    image_id: &str,
+    mounts: Vec<(PathBuf, String)>,
+) -> Result<CommandSpec, SandboxError> {
+    super::require_local(runtime, true)?;
+    let mut spec = CommandSpec::new(runner);
+    let mut args = run_flags(runtime, limits, name);
+    args.extend([
+        "--network=none".into(),
+        "--user=65534:65534".into(),
+        "--workdir=/".into(),
+        format!("--entrypoint={}", invocation.program.display()),
+    ]);
+    podman_flags(&mut args, runtime, limits);
+    for (path, source) in mounts {
+        let recursion = if runtime == ContainerRuntime::Docker {
+            "bind-recursive=disabled"
+        } else {
+            "bind-nonrecursive"
+        };
+        args.push(format!(
+            "--mount=type=bind,src={source},dst={},bind-propagation=private,{recursion},readonly",
+            path.display()
+        ));
+    }
+    args.extend(["--".into(), image_id.into()]);
+    args.extend(invocation.args);
+    spec.args = args;
+    spec.inherit_env = false;
+    spec.stdout_limit = Some(invocation.stdout_limit);
+    spec.stderr_limit = Some(invocation.stderr_limit);
+    spec.output_limit = Some(
+        invocation
+            .stdout_limit
+            .saturating_add(invocation.stderr_limit)
+            .min(MAX_OUTPUT_BYTES),
+    );
+    spec.deadline = Some(invocation.deadline.into());
+    spec.validate()
+        .map_err(|_| blocked("invalid OCI command"))?;
+    Ok(spec)
 }

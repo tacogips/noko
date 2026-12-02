@@ -122,7 +122,8 @@ async fn run_catalog_gather(
     std::fs::create_dir_all(&dir).unwrap();
     let mut definition = json!({"id":"fixture","nodes":[{"id":"src","kind":"agent"},{"id":"work","kind":"agent"},{"id":"join","kind":"plugin","pluginId":"noko/array-gather","config":{"groupId":"g"}}],"transitions":[{"fromStepId":"src","target":{"kind":"fanout","targetStepId":"work","joinStepId":"join","fanoutDecl":{"groupId":"g","itemsFrom":"/items","contextFrom":"/receipt"}}},{"fromStepId":"work","target":{"kind":"local","toStepId":"join"}}]});
     if unsupported {
-        definition["transitions"][0]["target"]["fanoutDecl"]["failurePolicy"] = json!("fail-fast");
+        definition["transitions"][0]["target"]["fanoutDecl"]["changeTracking"] =
+            json!({"pathsFrom":"/paths"});
     }
     std::fs::write(
         dir.join("workflow.json"),
@@ -247,7 +248,11 @@ async fn run_catalog_gather(
             )
             .unwrap();
         let mut driver = composed
-            .driver_for_owner(&workflow, &trusted.payloads, "owner")
+            .driver_for_owner(
+                &workflow,
+                &trusted.payloads,
+                &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("owner"),
+            )
             .unwrap();
         assert!(composed.gather_route_witness(&driver).is_some());
         let original = driver.plugin_executor.take();
@@ -284,11 +289,7 @@ async fn run_catalog_gather(
         EmptySubscription,
     )
     .finish();
-    let principal = ExecutionPrincipal {
-        id: "owner".into(),
-        locally_trusted: true,
-        scope: Scope::Operate,
-    };
+    let principal = ExecutionPrincipal::for_test("owner", Scope::Operate, true);
     let response = schema.execute(Request::new("mutation { executeWorkflow(input: {workflowName: \"fixture\", maxSteps: 5}) { sessionId status } }").data(principal)).await;
     if unsupported {
         assert!(
@@ -382,11 +383,7 @@ async fn run_catalog_gather(
             EmptySubscription,
         )
         .finish();
-        let principal = ExecutionPrincipal {
-            id: "owner".into(),
-            locally_trusted: true,
-            scope: Scope::Operate,
-        };
+        let principal = ExecutionPrincipal::for_test("owner", Scope::Operate, true);
         let query = format!(
             "mutation {{ resumeSession(input: {{workflowId: \"fixture\", sessionId: \"{}\"}}) {{ sessionId status }} }}",
             parent_id.as_str()

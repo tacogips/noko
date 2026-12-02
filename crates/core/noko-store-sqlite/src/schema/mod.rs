@@ -370,9 +370,12 @@ pub fn open_with_authority(
     tx.execute_batch(crate::inbound_receipts::SCHEMA)
         .map_err(backend)?;
     crate::inbound_receipts::migrate(&tx)?;
+    crate::loop_baseline::migrate(&tx)?;
     tx.execute_batch(crate::definition_history::SCHEMA)
         .map_err(backend)?;
     tx.execute_batch(crate::routine::SCHEMA).map_err(backend)?;
+    tx.execute_batch(crate::backend_events::SCHEMA)
+        .map_err(backend)?;
     tx.pragma_update(None, "user_version", CURRENT_GENERATION)
         .map_err(backend)?;
     tx.commit().map_err(backend)?;

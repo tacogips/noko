@@ -47,6 +47,7 @@ fn source() -> LockSource {
 }
 fn candidate(inspection: &integrity::PackageInspection) -> Candidate<'_> {
     Candidate {
+        registry: None,
         inspection,
         source: source(),
         branch: None,

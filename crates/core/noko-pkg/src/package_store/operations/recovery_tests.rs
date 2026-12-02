@@ -19,6 +19,7 @@ fn public_writable_read_recovers_a_prepared_install_without_materializations() {
     .unwrap();
     let materialized = crate::materialize::source(&source, &project, None).unwrap();
     let candidate = Candidate {
+        registry: None,
         inspection: materialized.inspection(),
         source: materialized.source().clone(),
         branch: None,

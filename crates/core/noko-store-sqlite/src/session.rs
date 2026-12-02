@@ -1,11 +1,14 @@
 //! SQLite-backed snapshots and transaction facade.
 pub(crate) mod admission;
+mod budget;
+mod continuation;
 mod rerun;
 use crate::{
     journal,
     policy::{SnapshotMeta, TerminalWriteInput, decide_terminal_write},
     tx::Tx,
 };
+pub use continuation::ContinuationAppend;
 use noko_memory::digest::{canonical_json, sha256_hex};
 use noko_session::{
     model::{
@@ -297,6 +300,19 @@ pub(crate) fn load_owned(
 }
 
 impl SessionStore for SqliteStore {
+    fn is_fanout_child(&self, snapshot: &SessionSnapshot) -> Result<bool, StoreError> {
+        let Some(parent) = &snapshot.parent_session_id else {
+            return Ok(false);
+        };
+        self.transaction(|tx| {
+            Ok(crate::journal::list_by_parent(tx, parent)?
+                .iter()
+                .any(|entry| {
+                    entry.reservation.child_session_id == snapshot.session_id
+                        && entry.reservation.kind == noko_session::NestedInvocationKind::Fanout
+                }))
+        })
+    }
     fn load(&self, id: &SessionId) -> Result<SessionSnapshot, StoreError> {
         self.transaction(|tx| tx.load_snapshot_tx(id))
     }
@@ -378,7 +394,7 @@ fn read_review_receipt(
 }
 impl RerunStore for SqliteStore {
     fn commit_rerun(&self, commit: &RerunCommit) -> Result<(), StoreError> {
-        self.commit_owned_rerun(commit, ExpectedAdmission::Unchecked)
+        self.commit_owned_rerun(commit, ExpectedAdmission::Unchecked, None)
     }
 }
 
@@ -394,13 +410,28 @@ impl SqliteStore {
         commit: &RerunCommit,
         expected_admission: Option<&Value>,
     ) -> Result<(), StoreError> {
-        self.commit_owned_rerun(commit, ExpectedAdmission::Exact(expected_admission))
+        self.commit_owned_rerun(commit, ExpectedAdmission::Exact(expected_admission), None)
+    }
+
+    /// Commit a rerun with a separately supplied destination admission.
+    pub fn commit_rerun_with_destination_admission(
+        &self,
+        commit: &RerunCommit,
+        expected_source_admission: Option<&Value>,
+        destination_admission: Option<&Value>,
+    ) -> Result<(), StoreError> {
+        self.commit_owned_rerun(
+            commit,
+            ExpectedAdmission::Exact(expected_source_admission),
+            Some(destination_admission),
+        )
     }
 
     fn commit_owned_rerun(
         &self,
         commit: &RerunCommit,
         expected_admission: ExpectedAdmission<'_>,
+        destination_admission: Option<Option<&Value>>,
     ) -> Result<(), StoreError> {
         if commit.owner.is_empty() || commit.workflow_name.is_empty() {
             return Err(StoreError::InvalidId);
@@ -445,14 +476,27 @@ impl SqliteStore {
             {
                 return Err(StoreError::InvocationConflict);
             }
-            rerun::validate_read_set(tx, commit, &source)?;
+            rerun::validate_read_set(tx, commit, &source).map_err(|error| match error {
+                StoreError::InvocationConflict if commit.preserve_history => {
+                    StoreError::InvalidHistory("rerun history changed or cannot be verified".into())
+                }
+                other => other,
+            })?;
             create_owned(
                 tx,
                 &commit.destination,
                 &commit.owner,
                 &commit.workflow_name,
             )?;
-            admission::copy(tx, &source.session_id, &commit.destination.session_id)
+            match destination_admission {
+                None => admission::copy(tx, &source.session_id, &commit.destination.session_id),
+                Some(Some(value)) => admission::insert(
+                    tx,
+                    &commit.destination.session_id,
+                    &admission::encode(value)?,
+                ),
+                Some(None) => Ok(()),
+            }
         })
     }
 }

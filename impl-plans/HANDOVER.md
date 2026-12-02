@@ -1,3 +1,5 @@
+> **2026-12-02 update:** Phase 7 is complete pending commit (core gate accepted); Phase 8 is skipped. W8-REC-06 is resolved by reproof of all three WebPublicIpGuard theorems without `bv_decide`. Phase 9 O1/O2 reached 818/818 oracle coverage and green `formal:verify`. Extension plan acceptance remains subject to task-specific evidence. See `target/IMPL-07/evidence/P7-90/` and `P7-90-FIX1/`. The historical handover below is superseded where inconsistent.
+
 # noko CLI + D20 Official Plugins — Session Handover
 
 **Updated**: 2026-11-30 (JST)

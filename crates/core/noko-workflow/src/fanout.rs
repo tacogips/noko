@@ -160,6 +160,12 @@ pub enum FanoutError {
     UnknownDependency(String),
     #[error("branch dependencies contain a cycle")]
     CyclicDependencies,
+    #[error("fanout dependencies and branches are mutually exclusive")]
+    AmbiguousBranches,
+    #[error("invalid fanout item variable {name:?}: {reason}")]
+    InvalidItemVariable { name: String, reason: String },
+    #[error("duplicate included step output: {0}")]
+    DuplicateStepOutput(String),
     #[error("unsupported fanout field")]
     UnsupportedField,
     #[error("fanout concurrency must be positive")]
@@ -201,7 +207,38 @@ pub fn validate_declaration(decl: &FanoutDeclaration) -> Result<(), FanoutError>
         }
         validate_pointer(pointer)?;
     }
+    if let Some(variable) = &decl.item_variable {
+        let mut bytes = variable.bytes();
+        let reason = if variable.len() > 64 {
+            Some("must be at most 64 bytes")
+        } else if !bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            Some("must be an ASCII identifier")
+        } else if matches!(variable.as_str(), "fanout" | "stepOutputs") {
+            Some("name is reserved")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(FanoutError::InvalidItemVariable {
+                name: variable.clone(),
+                reason: reason.into(),
+            });
+        }
+    }
+    let mut outputs = BTreeSet::new();
+    for id in &decl.include_step_outputs {
+        if !outputs.insert(id) {
+            return Err(FanoutError::DuplicateStepOutput(id.to_string()));
+        }
+    }
     if let Some(dependencies) = &decl.dependencies {
+        if !decl.branches.is_empty() {
+            return Err(FanoutError::AmbiguousBranches);
+        }
         validate_pointer(&dependencies.branch_id_from)?;
         validate_pointer(&dependencies.depends_on_from)?;
         if let Some(pointer) = &dependencies.completed_branch_ids_from {
@@ -355,6 +392,73 @@ pub fn select_wave(
 mod tests {
     use super::*;
     use serde_json::json;
+    fn declaration() -> FanoutDeclaration {
+        FanoutDeclaration {
+            group_id: Some("group".into()),
+            items_from: Some("/items".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dependencies_and_branches_are_exclusive() {
+        let mut decl = declaration();
+        decl.dependencies = Some(FanoutDependencies {
+            branch_id_from: "/id".into(),
+            depends_on_from: "/deps".into(),
+            completed_branch_ids_from: None,
+        });
+        assert!(validate_declaration(&decl).is_ok());
+        decl.branches.push(Branch {
+            id: "a".into(),
+            depends_on: vec![],
+        });
+        assert_eq!(
+            validate_declaration(&decl),
+            Err(FanoutError::AmbiguousBranches)
+        );
+    }
+
+    #[test]
+    fn item_variable_requires_safe_identifier() {
+        let mut decl = declaration();
+        for variable in [
+            "",
+            "1item",
+            "with-dash",
+            "é",
+            "fanout",
+            "stepOutputs",
+            &"a".repeat(65),
+        ] {
+            decl.item_variable = Some(variable.into());
+            let Err(FanoutError::InvalidItemVariable { name, reason }) =
+                validate_declaration(&decl)
+            else {
+                panic!("expected invalid item variable: {variable}");
+            };
+            assert_eq!(name, variable);
+            assert!(!reason.is_empty());
+        }
+        for variable in ["_", "item2", &"a".repeat(64)] {
+            decl.item_variable = Some(variable.into());
+            assert!(validate_declaration(&decl).is_ok(), "{variable}");
+        }
+    }
+
+    #[test]
+    fn duplicate_step_outputs_are_rejected() {
+        let mut decl = declaration();
+        decl.include_step_outputs = vec![
+            crate::model::StepId::new("one").unwrap(),
+            crate::model::StepId::new("one").unwrap(),
+        ];
+        assert_eq!(
+            validate_declaration(&decl),
+            Err(FanoutError::DuplicateStepOutput("one".into()))
+        );
+    }
+
     #[test]
     fn ownership_rejects_unsafe_and_overlapping_paths() {
         let declaration = |paths: Vec<&str>| FanoutDeclaration {

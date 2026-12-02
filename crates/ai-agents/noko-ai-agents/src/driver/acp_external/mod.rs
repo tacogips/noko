@@ -36,10 +36,11 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Clone, Copy)]
 pub enum AcpBackend {
     Cursor,
+    Kiro,
 }
 
 /// A host-provisioned executable which confines and launches the chosen backend.
-/// It receives exactly the argument `acp` and an empty environment. The host is
+/// It receives `acp` and an optional validated Kiro agent name, with an empty environment. The host is
 /// responsible for providing a launcher that enforces the required isolation.
 pub struct ConfinedAcpExecutor {
     backend: AcpBackend,
@@ -194,7 +195,14 @@ impl Executor for ConfinedAcpExecutor {
         _: Arc<dyn ClientHandle>,
     ) -> BoxFuture<'_, Result<Box<dyn Session>, AgentError>> {
         Box::pin(async move {
-            if !config.arguments.is_empty()
+            let agent_args_allowed = matches!(self.backend, AcpBackend::Kiro)
+                && config.arguments.len() == 2
+                && config.arguments[0] == "--agent"
+                && !config.arguments[1].trim().is_empty()
+                && !config.arguments[1].starts_with('-')
+                && !config.arguments[1].contains('\0')
+                && config.arguments[1].len() <= 1024;
+            if (!config.arguments.is_empty() && !agent_args_allowed)
                 || !config
                     .extra_env
                     .iter_exposed()
@@ -206,7 +214,6 @@ impl Executor for ConfinedAcpExecutor {
                 || config.api_key_env.is_some()
                 || config.web_search
                 || config.vendor_session_id.is_some()
-                || config.model.is_some()
                 || config.effort.is_some()
                 || config.system_prompt.is_some()
                 || config
@@ -232,6 +239,7 @@ impl Executor for ConfinedAcpExecutor {
             if !matches!(
                 (self.backend, config.vendor),
                 (AcpBackend::Cursor, crate::core::Vendor::CursorAcp)
+                    | (AcpBackend::Kiro, crate::core::Vendor::KiroAcp)
             ) || config.protocol_version != crate::core::AGENT_PROTOCOL_VERSION
             {
                 return Err(AgentError::InvalidParams("ACP backend mismatch".into()));
@@ -240,9 +248,11 @@ impl Executor for ConfinedAcpExecutor {
                 .launcher
                 .to_str()
                 .ok_or_else(|| AgentError::InvalidParams("invalid launcher path".into()))?;
+            let mut argv = vec!["acp".into()];
+            argv.extend(config.arguments.iter().cloned());
             let (mut child, pgid) = spawn_piped_group(
                 executable,
-                &["acp".into()],
+                &argv,
                 Some(&self.cwd),
                 &EnvMap::new(),
                 &ChildEnvironment::new(),
@@ -322,6 +332,30 @@ impl Executor for ConfinedAcpExecutor {
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty() && id.len() <= 1024)
                     .ok_or_else(|| AgentError::Process("invalid ACP session id".into()))?;
+                if let Some(model) = &config.model {
+                    if model.trim().is_empty() {
+                        return Err(AgentError::InvalidParams("invalid ACP model".into()));
+                    }
+                    let backend = match self.backend {
+                        AcpBackend::Cursor => noko_modelcatalog::ExecutionBackend::CursorAcp,
+                        AcpBackend::Kiro => noko_modelcatalog::ExecutionBackend::KiroAcp,
+                    };
+                    let model_selection = result.get("models").is_some_and(Value::is_object);
+                    if Some(model.as_str()) != backend.acp_default_model() && model_selection {
+                        let response = session
+                            .conn
+                            .call(
+                                &token,
+                                "session/set_model",
+                                json!({"sessionId": id, "modelId": model}),
+                            )
+                            .await
+                            .map_err(rpc_error)?;
+                        if !response.is_object() {
+                            return Err(AgentError::Process("invalid ACP model response".into()));
+                        }
+                    }
+                }
                 Ok::<_, AgentError>(id.to_owned())
             };
             let setup_result = tokio::select! {
@@ -378,7 +412,15 @@ impl Session for AcpSession {
                 let mut text = String::new();
                 let deadline = tokio::time::sleep(TIMEOUT);
                 tokio::pin!(deadline);
+                let mut prompt_reply = None;
                 let result = loop {
+                    // Notifications are queued before the response by the connection reader,
+                    // but the response may become ready after recv was polled. Drain them first.
+                    if self.updates.is_empty()
+                        && let Some(reply) = prompt_reply.take()
+                    {
+                        break reply;
+                    }
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => break Err(AgentError::Cancelled),
@@ -398,7 +440,7 @@ impl Session for AcpSession {
                                     }
                             }
                         }
-                        reply = &mut call => break reply.map_err(rpc_error),
+                        reply = &mut call, if prompt_reply.is_none() => prompt_reply = Some(reply.map_err(rpc_error)),
                     }
                 };
                 if result.is_err() {

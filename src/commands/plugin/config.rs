@@ -1,0 +1,302 @@
+//! Owner-managed execution policy. Unsupported release approval fails closed.
+use std::path::Path;
+
+use noko_flock::{LockFile, LockMode};
+use noko_fsafe::{OwnerCheck, PrivateDirOptions, ensure_private_dir, read_private, write_private};
+use toml::{Value, map::Map};
+
+use crate::composition::Composition;
+
+pub(super) fn valid_args(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("show") => args.len() == 1,
+        Some("deny" | "allow") => args.len() == 2,
+        Some("set-auto-install") => args.len() == 2 && matches!(args[1].as_str(), "on" | "off"),
+        Some("set-sandbox") => args.len() == 3 && matches!(args[2].as_str(), "on" | "off"),
+        _ => false,
+    }
+}
+
+pub(super) fn run(
+    ctx: &Composition,
+    project: bool,
+    working_dir: &Path,
+    args: &[String],
+) -> Result<(), String> {
+    let path = if project {
+        working_dir.join(".noko/config.toml")
+    } else {
+        ctx.home.join(".noko/config.toml")
+    };
+    let op = args[0].as_str();
+    if project
+        && (op == "allow" || (op == "set-auto-install" && args[1] == "on") || op == "set-sandbox")
+    {
+        return Err("project configuration cannot relax execution policy".into());
+    }
+    if op == "set-sandbox" && !valid_release_id(&args[1]) {
+        return Err("invalid release ID".into());
+    }
+    if op == "set-sandbox" && args[2] == "off" {
+        return Err("sandbox opt-out requires an approved immutable release".into());
+    }
+    if op == "show" {
+        let user = read(&ctx.home.join(".noko/config.toml"))?;
+        let local = read(&working_dir.join(".noko/config.toml"))?;
+        println!("{}", render(&effective(user, &local)?)?);
+        return Ok(());
+    }
+    if matches!(op, "deny" | "allow") && !valid_rule(&args[1]) {
+        return Err("invalid denied command rule".into());
+    }
+    let parent = path.parent().ok_or("invalid configuration path")?;
+    ensure_private_dir(parent, &PrivateDirOptions::default()).map_err(|e| e.to_string())?;
+    let lock = LockFile::open(&parent.join(".plugin-config.lock")).map_err(|e| e.to_string())?;
+    lock.lock(LockMode::Exclusive).map_err(|e| e.to_string())?;
+    let mut root = read(&path)?;
+    let exec = table(table(&mut root, "plugin")?, "exec")?;
+    match op {
+        "deny" | "allow" => {
+            let rules = exec
+                .entry("denied_commands")
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+                .ok_or("invalid denied_commands")?;
+            if rules
+                .iter()
+                .any(|v| !v.is_str() || !valid_rule(v.as_str().unwrap_or("")))
+            {
+                return Err("invalid denied_commands".into());
+            }
+            if op == "deny" && !rules.iter().any(|v| v.as_str() == Some(&args[1])) {
+                rules.push(Value::String(args[1].clone()));
+            }
+            if op == "allow" {
+                rules.retain(|v| v.as_str() != Some(&args[1]));
+            }
+        }
+        "set-auto-install" => {
+            exec.insert("auto_install".into(), Value::Boolean(args[1] == "on"));
+        }
+        "set-sandbox" => {
+            let releases = exec
+                .entry("unsandboxed_releases")
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+                .ok_or("invalid unsandboxed_releases")?;
+            if releases.iter().any(|v| !v.is_str()) {
+                return Err("invalid unsandboxed_releases".into());
+            }
+            releases.retain(|v| v.as_str() != Some(&args[1]));
+        }
+        _ => return Err("invalid plugin config operation".into()),
+    }
+    write_private(&path, render(&root)?.as_bytes()).map_err(|e| e.to_string())
+}
+
+fn valid_release_id(value: &str) -> bool {
+    let Some((identity, digest)) = value.rsplit_once("+sha256:") else {
+        return false;
+    };
+    let Some((plugin, version)) = identity.split_once('@') else {
+        return false;
+    };
+    noko_plugin::manifest::PluginId::parse(plugin).is_ok()
+        && semver::Version::parse(version).is_ok()
+        && digest.len() == 64
+        && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn effective(
+    mut user: Map<String, Value>,
+    project: &Map<String, Value>,
+) -> Result<Map<String, Value>, String> {
+    let local = project
+        .get("plugin")
+        .and_then(Value::as_table)
+        .and_then(|p| p.get("exec"))
+        .and_then(Value::as_table);
+    let exec = table(table(&mut user, "plugin")?, "exec")?;
+    if let Some(local) = local {
+        if let Some(value) = local.get("denied_commands") {
+            let project_rules = value.as_array().ok_or("invalid denied_commands")?;
+            let rules = exec
+                .entry("denied_commands")
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+                .ok_or("invalid denied_commands")?;
+            for rule in project_rules {
+                let text = rule
+                    .as_str()
+                    .filter(|s| valid_rule(s))
+                    .ok_or("invalid denied_commands")?;
+                if !rules.iter().any(|existing| existing.as_str() == Some(text)) {
+                    rules.push(Value::String(text.to_owned()));
+                }
+            }
+        }
+        if let Some(value) = local.get("auto_install") {
+            let enabled = value.as_bool().ok_or("invalid auto_install")?;
+            if !enabled {
+                exec.insert("auto_install".into(), Value::Boolean(false));
+            }
+        }
+    }
+    if exec
+        .get("auto_install")
+        .is_some_and(|value| !value.is_bool())
+    {
+        return Err("invalid auto_install".into());
+    }
+    Ok(user)
+}
+
+pub(super) fn denials(ctx: &Composition, working_dir: &Path) -> Result<Vec<String>, String> {
+    let user = read(&ctx.home.join(".noko/config.toml"))?;
+    let local = read(&working_dir.join(".noko/config.toml"))?;
+    let merged = effective(user, &local)?;
+    let value = merged
+        .get("plugin")
+        .and_then(Value::as_table)
+        .and_then(|p| p.get("exec"))
+        .and_then(Value::as_table)
+        .and_then(|e| e.get("denied_commands"));
+    value.map_or(Ok(Vec::new()), |v| {
+        v.as_array()
+            .ok_or("invalid denied_commands".to_owned())?
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| valid_rule(s))
+                    .map(str::to_owned)
+                    .ok_or("invalid denied_commands".to_owned())
+            })
+            .collect()
+    })
+}
+
+fn valid_rule(rule: &str) -> bool {
+    !rule.is_empty()
+        && rule.split(' ').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+fn table<'a>(
+    parent: &'a mut Map<String, Value>,
+    name: &str,
+) -> Result<&'a mut Map<String, Value>, String> {
+    parent
+        .entry(name)
+        .or_insert_with(|| Value::Table(Map::new()))
+        .as_table_mut()
+        .ok_or_else(|| format!("invalid {name} configuration"))
+}
+
+fn read(path: &Path) -> Result<Map<String, Value>, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) => return Err(e.to_string()),
+        Ok(_) => {}
+    }
+    let check = OwnerCheck {
+        want_dir: false,
+        require_single_link: true,
+        allowed_perm: Some(0o600),
+    };
+    let bytes = read_private(path, 1024 * 1024, &check).map_err(|e| e.to_string())?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+    text.parse::<Value>()
+        .map_err(|e| e.to_string())?
+        .as_table()
+        .cloned()
+        .ok_or_else(|| "invalid configuration".into())
+}
+
+fn render(root: &Map<String, Value>) -> Result<String, String> {
+    toml::to_string(&Value::Table(root.clone())).map_err(|e| e.to_string())
+}
+
+pub(super) struct CatalogConfig {
+    pub registry_id: String,
+    pub url: String,
+    pub keys: Vec<noko_pkg::plugin_release::PublisherKey>,
+}
+
+pub(super) fn catalog_trust(
+    ctx: &Composition,
+    work: &Path,
+) -> Result<Option<CatalogConfig>, super::exec::CliError> {
+    let local = read(&work.join(".noko/config.toml"))?;
+    if local
+        .get("plugin")
+        .and_then(Value::as_table)
+        .is_some_and(|p| p.contains_key("catalog"))
+    {
+        return Err("plugin catalog enrollment is user-only".into());
+    }
+    let user = read(&ctx.home.join(".noko/config.toml"))?;
+    let Some(value) = user
+        .get("plugin")
+        .and_then(Value::as_table)
+        .and_then(|p| p.get("catalog"))
+    else {
+        return Ok(None);
+    };
+    let table = value.as_table().ok_or("invalid plugin catalog")?;
+    let registry_id = table
+        .get("registry_id")
+        .and_then(Value::as_str)
+        .ok_or("invalid catalog registry_id")?
+        .to_owned();
+    let url = ctx
+        .env
+        .get("NOKO_PLUGIN_REGISTRY_URL")
+        .cloned()
+        .or_else(|| table.get("url").and_then(Value::as_str).map(str::to_owned))
+        .ok_or("invalid catalog url")?;
+    let keys = table
+        .get("keys")
+        .and_then(Value::as_array)
+        .ok_or("invalid catalog keys")?
+        .iter()
+        .map(|key| {
+            noko_pkg::plugin_release::PublisherKey::parse(
+                key.as_str().ok_or("invalid catalog key")?,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if keys.is_empty() {
+        return Err("catalog requires publisher keys".into());
+    }
+    Ok(Some(CatalogConfig {
+        registry_id,
+        url,
+        keys,
+    }))
+}
+
+pub(super) fn auto_install(
+    ctx: &Composition,
+    work: &Path,
+    offline: bool,
+) -> Result<bool, super::exec::CliError> {
+    if offline {
+        return Ok(false);
+    }
+    let user = read(&ctx.home.join(".noko/config.toml"))?;
+    let local = read(&work.join(".noko/config.toml"))?;
+    let merged = effective(user, &local)?;
+    Ok(merged
+        .get("plugin")
+        .and_then(Value::as_table)
+        .and_then(|p| p.get("exec"))
+        .and_then(Value::as_table)
+        .and_then(|e| e.get("auto_install"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true))
+}

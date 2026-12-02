@@ -1,0 +1,224 @@
+use super::Command;
+use crate::{
+    cli::exit::ExitStatus,
+    composition::{Composition, session_store::LocalSessionStore},
+};
+use noko_loop::GateDecision;
+use noko_session::{FailureKind, SessionId, SessionStore};
+use std::path::Path;
+
+pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, String> {
+    if command.action == "promote" {
+        use crate::composition::execution::resolve;
+        use noko_registry::catalog::{WorkflowQuery, WorkflowScope};
+        let reference = command.positional.first().ok_or("missing workflow")?;
+        let scope = match command.value("scope") {
+            None => WorkflowScope::Auto,
+            Some("project") => WorkflowScope::Project,
+            Some("user") => WorkflowScope::User,
+            Some(_) => return Err("invalid scope".into()),
+        };
+        let reference = resolve::classify(
+            reference,
+            command.value("workflow-definition-dir").map(Path::new),
+            &ctx.cwd,
+        );
+        let selected = resolve::resolve(reference, &ctx.cwd, &ctx.app_root, scope)
+            .map_err(|e| e.to_string())?;
+        let (_, bundle) = selected
+            .catalog
+            .load_resolved(&WorkflowQuery {
+                scope: WorkflowScope::Auto,
+                name: selected.name,
+                origin_id: Some(selected.origin),
+                include_deactivated: false,
+            })
+            .map_err(|e| e.to_string())?;
+        let document = noko_registry::definition::document::Document::from_bundle(&bundle)
+            .map_err(|e| e.to_string())?;
+        let raw = document
+            .authored_files
+            .get("workflow.json")
+            .ok_or("workflow source unavailable")?;
+        let metadata = noko_pkg::loop_readiness::decode_workflow_loop(raw.as_bytes())
+            .map_err(|e| e.to_string())?
+            .ok_or("workflow defines no loop")?;
+        let issues = noko_pkg::loop_readiness::evaluate_loop_readiness(&metadata);
+        let warnings = noko_pkg::loop_readiness::loop_notification_warnings(Some(&metadata));
+        println!(
+            "{}",
+            serde_json::json!({"ready": issues.is_empty(), "issues": issues, "warnings": warnings})
+        );
+        return Ok(if issues.is_empty() {
+            ExitStatus::Success
+        } else {
+            ExitStatus::Failure
+        });
+    }
+    let store = LocalSessionStore::open(command.value("session-store").map(Path::new), ctx)
+        .map_err(|e| e.to_string())?;
+    match command.action.as_str() {
+        "status" | "evidence" | "gates" => {
+            let id = SessionId::new(
+                command
+                    .positional
+                    .first()
+                    .ok_or("missing session id")?
+                    .clone(),
+            )
+            .map_err(|e| e.to_string())?;
+            let snapshot = store.store.load(&id).map_err(|e| e.to_string())?;
+            if command.action == "status" {
+                println!(
+                    "{}",
+                    serde_json::to_string(&snapshot).map_err(|e| e.to_string())?
+                );
+                return Ok(ExitStatus::Success);
+            }
+            if command.action == "evidence" {
+                let evidence = noko_loop::supporting::project_evidence(&snapshot, &[]);
+                println!(
+                    "{}",
+                    serde_json::to_string(&evidence).map_err(|e| e.to_string())?
+                );
+                return Ok(ExitStatus::Success);
+            }
+            let policy = match super::gates::policy(&store, ctx, &snapshot) {
+                Ok(policy) => policy,
+                Err(error) if error == super::gates::POLICY_PENDING => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status": "pending", "reason": error})
+                    );
+                    return Ok(ExitStatus::Failure);
+                }
+                Err(error) => return Err(error),
+            };
+            let mut evidence = noko_loop::supporting::project_evidence(
+                &snapshot,
+                policy
+                    .as_ref()
+                    .map_or(&[], |p| p.evidence_requirements.as_slice()),
+            );
+            evidence.gates = super::gates::decisions(&store, &snapshot, policy.as_ref())?;
+            if let Some(gate) = command.value("gate") {
+                evidence.gates.retain(|result| result.gate_id == gate);
+            }
+            println!(
+                "{}",
+                serde_json::to_string(&evidence.gates).map_err(|e| e.to_string())?
+            );
+            if command.action == "gates" && command.options.contains_key("check") {
+                if evidence.gates.iter().any(|gate| {
+                    matches!(
+                        gate.decision,
+                        GateDecision::Rejected | GateDecision::NeedsWork
+                    )
+                }) {
+                    return Ok(ExitStatus::LoopGate);
+                }
+                if policy.as_ref().is_none_or(|p| p.gates.is_empty()) {
+                    return Ok(ExitStatus::NoEvidence);
+                }
+                if policy.as_ref().is_some_and(|p| {
+                    p.gates
+                        .iter()
+                        .filter(|g| {
+                            command
+                                .value("gate")
+                                .is_none_or(|requested| requested == g.id)
+                        })
+                        .any(|g| {
+                            !evidence
+                                .gates
+                                .iter()
+                                .any(|decision| decision.gate_id == g.id)
+                        })
+                }) {
+                    eprintln!("gate decisions pending");
+                    return Ok(ExitStatus::Failure);
+                }
+                if snapshot.failure_kind == Some(FailureKind::LoopNotConverging) {
+                    return Ok(ExitStatus::LoopGate);
+                }
+            }
+            Ok(ExitStatus::Success)
+        }
+        "list" | "history" | "stats" => {
+            let mut entries = Vec::new();
+            for snapshot in super::inspect::snapshots(&store)? {
+                let policy = match super::gates::policy(&store, ctx, &snapshot) {
+                    Ok(policy) => policy,
+                    Err(error) if error == super::gates::POLICY_PENDING => {
+                        eprintln!("{}: {error}", snapshot.session_id);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if policy.as_ref().is_none_or(|p| p.gates.is_empty()) {
+                    continue;
+                }
+                let gates = super::gates::decisions(&store, &snapshot, policy.as_ref())?;
+                let workflow = command
+                    .value("workflow")
+                    .or_else(|| command.positional.first().map(String::as_str));
+                if workflow.is_some_and(|v| v != snapshot.workflow_id.as_str()) {
+                    continue;
+                }
+                let status = serde_json::to_value(snapshot.status).map_err(|e| e.to_string())?;
+                if command
+                    .value("status")
+                    .is_some_and(|v| status.as_str() != Some(v))
+                {
+                    continue;
+                }
+                if command.value("gate-decision").is_some_and(|v| {
+                    !gates.iter().any(|gate| {
+                        serde_json::to_value(gate.decision)
+                            .ok()
+                            .and_then(|d| d.as_str().map(str::to_owned))
+                            .as_deref()
+                            == Some(v)
+                    })
+                }) {
+                    continue;
+                }
+                entries.push((snapshot, gates));
+            }
+            entries.sort_by_key(|(snapshot, _)| std::cmp::Reverse(snapshot.created_at));
+            let limit = command
+                .value("limit")
+                .map(str::parse::<usize>)
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .unwrap_or(50);
+            entries.truncate(limit);
+            if command.action == "stats" {
+                println!(
+                    "{}",
+                    serde_json::json!({"sessions": entries.len(), "gates": entries.iter().map(|(_, gates)| gates.len()).sum::<usize>()})
+                );
+            } else if command.value("output") == Some("table") {
+                println!("SESSION\tWORKFLOW\tSTATUS\tGATES");
+                for (snapshot, gates) in &entries {
+                    println!(
+                        "{}\t{}\t{:?}\t{}",
+                        snapshot.session_id,
+                        snapshot.workflow_id,
+                        snapshot.status,
+                        gates.len()
+                    );
+                }
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string(&entries).map_err(|e| e.to_string())?
+                );
+            }
+            Ok(ExitStatus::Success)
+        }
+        "baseline" | "baseline set" | "baseline show" | "baseline clear" | "regress" | "diff"
+        | "findings" => super::baseline::run(command, &store),
+        _ => Err(format!("loop {} is not yet available", command.action)),
+    }
+}

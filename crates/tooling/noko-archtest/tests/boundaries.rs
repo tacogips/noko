@@ -434,7 +434,11 @@ fn workspace_root_paths_remain_relative() {
                 .any(|p| p.name == "noko-httpx"
                     && p.path == Path::new("crates/foundation/noko-httpx"))
         );
-        assert!(check_workspace(&root).unwrap().is_empty());
+        let violations = check_workspace(&root).unwrap();
+        assert!(
+            violations.is_empty(),
+            "workspace violations: {violations:#?}"
+        );
         graph
             .packages
             .iter_mut()

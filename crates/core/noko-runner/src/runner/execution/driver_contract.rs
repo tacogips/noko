@@ -48,6 +48,21 @@ impl From<String> for StepFailure {
 /// Host-owned dispatch, validation and publication seam. Implementations must validate
 /// output before returning it from `execute_and_validate` and make publication idempotent.
 pub trait StepExecutionDriver: Send + Sync {
+    /// Trusted external callee resolution capability.
+    fn external_callees(
+        &self,
+    ) -> Option<&dyn crate::runner::fanout::external::ExternalCalleeResolver> {
+        None
+    }
+
+    /// Maximum simultaneous child runs; hosts may override the default bound of 16.
+    /// The effective limit is pinned at publication as the minimum of this bound,
+    /// the declared concurrency (defaulting to one), and the branch count. A zero
+    /// host bound is treated as one. Changes to the host bound affect new waves only.
+    fn max_fanout_concurrency(&self) -> usize {
+        16
+    }
+
     /// Exact input consumed by this driver, including its ordered inbox; absent when unknown.
     fn history_input(&self, _step: &ValidatedStep, _snapshot: &SessionSnapshot) -> Option<Value> {
         None

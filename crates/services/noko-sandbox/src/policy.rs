@@ -186,7 +186,16 @@ pub(crate) fn validate_with_working_access(
     paths: &HostPaths,
     access: PluginRootAccess,
 ) -> Result<ValidatedPolicy, SandboxError> {
-    let app = admit(&paths.app_root, Requirement::Directory)?;
+    // A command can run before the host application has created its IPC root.
+    // Still reserve its prospective control paths even when it does not exist.
+    let app_requirement = if policy.ipc == SandboxIpcProfile::GeneralCommand
+        && access == PluginRootAccess::ReadOnly
+    {
+        Requirement::DirectoryOrMissing
+    } else {
+        Requirement::Directory
+    };
+    let app = admit(&paths.app_root, app_requirement)?;
     let owner_home = admit(&paths.owner_home, Requirement::Directory)?;
     let state = admit(&paths.state_dir, Requirement::Directory)?;
     let working = admit(&policy.working_dir, Requirement::Directory)?;
@@ -344,6 +353,8 @@ fn child_environment(
     }
     Ok(environment)
 }
+
+pub use crate::grant_name::granted_environment_name_allowed;
 
 fn valid_environment_key(name: &str) -> bool {
     name.bytes()

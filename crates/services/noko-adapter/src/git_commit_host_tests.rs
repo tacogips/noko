@@ -52,16 +52,16 @@ impl ProcessRunner for Fake {
             let args = &spec.args;
             let has = |needle: &str| args.iter().any(|a| a == needle);
             let mut output = RunResult::default();
-            if spec.stdout_limit == Some(4096) {
-                let value = match last {
-                    "--show-toplevel" => self.top.clone(),
-                    "--absolute-git-dir" | "--git-common-dir" => git.clone(),
-                    "objects" => git.join("objects"),
-                    "index" => git.join("index"),
-                    "--show-object-format" => PathBuf::from("sha1"),
-                    _ => panic!("unexpected discovery {args:?}"),
-                };
-                output.stdout = format!("{}\n", value.display()).into_bytes();
+            if has("rev-parse") && has("--show-object-format") {
+                output.stdout = format!(
+                    "{}\n{}\n{}\n{}\n{}\nsha1\n",
+                    self.top.display(),
+                    git.display(),
+                    git.display(),
+                    git.join("objects").display(),
+                    git.join("index").display()
+                )
+                .into_bytes();
             } else if has("symbolic-ref") {
                 if last == "HEAD" {
                     output.stdout = b"refs/heads/main\n".to_vec();

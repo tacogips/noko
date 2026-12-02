@@ -42,17 +42,16 @@ fn mock(
 {
     move |spec| {
         assert!(!spec.inherit_env);
-        assert_eq!(spec.stdout_limit, Some(4096));
-        let arg = spec.args.last().unwrap().as_str();
-        let value = match arg {
-            "--show-toplevel" => paths.top_level.to_str().unwrap(),
-            "--absolute-git-dir" => paths.git_dir.to_str().unwrap(),
-            "--git-common-dir" => paths.common_dir.to_str().unwrap(),
-            "objects" => paths.objects.to_str().unwrap(),
-            "index" => paths.index.to_str().unwrap(),
-            "--show-object-format" => &paths.object_format,
-            _ => panic!("unexpected discovery"),
-        };
+        assert_eq!(spec.stdout_limit, Some(24576));
+        let value = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}",
+            paths.top_level.display(),
+            paths.git_dir.display(),
+            paths.common_dir.display(),
+            paths.objects.display(),
+            paths.index.display(),
+            paths.object_format
+        );
         Ok(noko_procrun::RunResult {
             stdout: format!("{value}\n").into_bytes(),
             ..Default::default()
@@ -145,7 +144,12 @@ fn host_identity_is_exact_and_never_resolves_git_identity() {
         let mut commands = Vec::new();
         let mut diff_count = 0;
         let mut run = |spec: noko_procrun::CommandSpec| {
-            if spec.stdout_limit == Some(4096) {
+            if spec.args.iter().any(|arg| arg == "rev-parse")
+                && spec
+                    .args
+                    .last()
+                    .is_some_and(|arg| arg == "--show-object-format")
+            {
                 return discovery(spec);
             }
             assert!(!spec.inherit_env);

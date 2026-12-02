@@ -8,6 +8,7 @@ pub mod gc_refs;
 pub mod logplan;
 pub mod triggers;
 
+pub mod compact;
 pub mod config;
 
 pub mod exec_lock;

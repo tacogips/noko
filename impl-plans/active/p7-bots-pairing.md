@@ -1,25 +1,27 @@
 # Phase 7 Bot Primitives, Model Catalog and Scope Policy
 
-**Status**: Ready (D25-Trimmed — B3, B4, B6 superseded by Tailcat Node Bot mesh; retain B1, B2, B5, B7)
+**Status**: In Progress (D25-Trimmed — B3, B4, B6 superseded by Tailcat Node Bot mesh; retain B2, B5 and B7 for B2/B5; B1 deferred to extension waves)
 **Design Reference**: [Server and CLI design §§6–7, 9, 11–12](../../design-docs/specs/design-server-cli-bots-ask.md), [decisions D1–D25](../../design-docs/specs/decisions.md), [bot-drone orchestration](../../design-docs/specs/design-bot-drone-orchestration.md), [Tailcat P2P mesh](../../design-docs/specs/design-distributed-tailcat-p2p.md)
 **Created**: 2026-11-28  
-**Last Updated**: 2026-12-01
+**Last Updated**: 2026-12-02
 
-> **D25 Scope Trim**: Under binding ruling **D25**, legacy `riela` `rp1.` pairing (`noko-pairing` B3/B4) and paired-remote GraphQL forwarding (`noko-remote` B6) are **superseded and pruned** in favor of Tailcat peer authentication and unidirectional Main-to-Sub delegation (`design-distributed-tailcat-p2p.md` + `design-bot-drone-orchestration.md`). Implement ONLY the reusable building blocks: `noko-bot` activity/memory/permission primitives (`B1`), `noko-modelcatalog` (`B2`), `ScopePolicy` (`B5`), and tests for retained modules (`B7`).
+> **D25 Scope Trim**: Under binding ruling **D25**, legacy `riela` `rp1.` pairing (`noko-pairing` B3/B4) and paired-remote GraphQL forwarding (`noko-remote` B6) are **superseded and pruned** in favor of Tailcat peer authentication and unidirectional Main-to-Sub delegation (`design-distributed-tailcat-p2p.md` + `design-bot-drone-orchestration.md`). Implement ONLY the reusable building blocks: `noko-modelcatalog` (`B2`), `ScopePolicy` (`B5`), and their tests (`B7`). B1 belongs to the Phase 7 extension waves (formerly IMPL-12), not core.
 
-Implement reusable activity, memory, permission and job primitives, the model catalog and exhaustive scope policy over the retained Phase 6 schema. Topic and Drone persistence and public orchestration routes belong to the D25 design.
+Implement the model catalog and exhaustive scope policy over the retained Phase 6 schema. Topic and Drone persistence and public orchestration routes belong to the D25 design.
 
 ## Tasks and dependencies
 
 | ID | Deliverable | Depends on | Parallelizable | Status |
 |---|---|---|---|---|
-| B1 | Bot store, journal, board and memory (reusable primitives for Main Bot / Topics / Drones) | Foundation, session store | Yes | Not started |
-| B2 | Bot jobs, suggestions and catalog (`noko-modelcatalog`) | B1 for jobs | Yes, catalog independent | Not started |
+| B1 | Bot store, journal, board and memory (reusable primitives for Main Bot / Topics / Drones) | Foundation, session store | Yes | Deferred to Phase 7 extension waves |
+| B2 | Model catalog (`noko-modelcatalog`) | Independent of B1 | Yes | Complete |
 | B3 | ~~Pairing address, identity and code lifecycle~~ | — | — | **SUPERSEDED (D25)** |
 | B4 | ~~Audit, activation and recovery (`rp1.` pairing)~~ | — | — | **SUPERSEDED (D25)** |
-| B5 | Scope policy and SDL bijection (over retained in-scope roots) | Phase 6 executable schema | Yes | Not started |
+| B5 | Scope policy and SDL bijection (over retained in-scope roots) | Phase 6 executable schema | Yes | Complete |
 | B6 | ~~Remote registry, routing and identity (`noko-remote`)~~ | — | — | **SUPERSEDED (D25)** |
-| B7 | Cross-process fault tests and integration (for retained B1, B2, B5) | B1, B2, B5 | No | Not started |
+| B7 | Cross-process fault tests and integration (for B2 and B5 only) | B2, B5 | No | Catalog and retained scope covered; remaining fault tests unverified |
+
+B1, bot jobs, suggestions, and bot-specific interfaces and tests below belong to the extension waves and are retained as reference, not core B7 acceptance. AMB-01 is not ratified as written; the owner scope override supersedes it; B1 is in Phase 7 extension waves.
 
 ## Modules and interfaces
 
@@ -85,11 +87,17 @@ cd formal && lake env lean -DwarningAsError=true NokoSpec/Services/ServerAuthSan
 
 ## Completion criteria
 
-- [ ] B1, B2 and B5 satisfy the retained interfaces. B7 verifies the retained behavior.
+- [x] B2 catalog and B5 retained scope policy are implemented and tested (P7-04, P7-09 and P7-11g evidence below).
+- [ ] Verify remaining B7 fault-test coverage and B1 extension delivery.
 - [ ] Test matrix, SDL bijection, cross-process fault and crash tests pass.
-- [ ] Cargo checks and applicable Lean traceability verification pass; update progress and archive after review.
+- [x] Workspace clippy and nextest pass (`target/IMPL-07/evidence/P7-90-FIX1/workspace-clippy.log` and `workspace-nextest-retry.log`; 65 tests skipped); retained scope Lean evidence is in `target/IMPL-07/evidence/P7-09/`.
+- [ ] Archive after remaining criteria are established.
 
 ## Progress log
 
 ### Session: 2026-11-28
 Plan authored; Rust implementation has not started. Dependencies and subsequent integration remain future work.
+
+## 2026-12-02 evidence reconciliation
+
+B2: `target/IMPL-07/evidence/P7-04/nextest.log` records 16 passing catalog tests. B5 and the retained-scope portion of B7: `target/IMPL-07/evidence/P7-09/lean.log`, `P7-09/axioms.log`, `crates/services/noko-graphql/tests/retained_scope_policy.rs`, and `P7-11g/nextest.log` cover the retained policy. The broader fault-test criterion remains open pending specific evidence. Phase 7 core gates are in `P7-90/` and `P7-90-FIX1/`. Deferred to IMPL-11: GitRemoteRef synchronization, remote multi-client Main Bot access, non-CLI escalation channels, and declarative Sub tool setup. Lindera awaits an approved vendored dictionary.

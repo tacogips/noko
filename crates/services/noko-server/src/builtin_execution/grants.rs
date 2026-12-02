@@ -35,6 +35,8 @@ pub struct WorkflowGrants {
     pub home_assistant: Option<HomeAssistantGrant>,
     /// Exact vendor grants provisioned by the host.
     pub sdk_workers: BTreeMap<sdk_worker::SdkWorkerKind, sdk_worker::SdkWorkerGrant>,
+    /// Host-owned TypeSafe decision authority.
+    pub typesafe: Option<typesafe_binding::TypeSafeGrant>,
 }
 
 /// Explicit host-provisioned transport resources for one owner and catalog revision.
@@ -61,6 +63,8 @@ pub struct CommandGrant {
 
 /// Shared host-owned command execution and admission resources.
 pub struct CommandPorts {
+    #[cfg(all(test, unix))]
+    pub(super) media_runner: Option<Arc<dyn super::media::container::MediaContainerRunner>>,
     pub runner: Arc<dyn noko_procrun::ProcessRunner>,
     pub pool: Arc<noko_sandbox::AdmissionPool>,
     pub lifecycle: Arc<CommandLifecycle>,

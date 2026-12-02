@@ -21,7 +21,7 @@ pub(super) fn start_running(
                 cancelled.updated_at = runtime.clock.now();
                 claim.release_claimed(&previous, &cancelled)?;
                 for observer in runtime.observers {
-                    observer.on_end(&RunEvent::SessionCompleted);
+                    observer.on_end(&RunEvent::SessionCancelled);
                 }
                 return Ok(Some(cancelled));
             }
@@ -193,7 +193,19 @@ pub(super) fn cancel_claimed_race(
         claim.publish_claimed(&cancelled, &cancelled, execution, true, None)?;
     }
     for observer in runtime.observers {
-        observer.on_end(&RunEvent::SessionCompleted);
+        observer.on_end(&RunEvent::SessionCancelled);
     }
     Ok(cancelled)
+}
+
+/// Notify observers of the terminal state persisted in the session snapshot.
+pub(super) fn notify_terminal(snapshot: &SessionSnapshot, runtime: &SequentialRun<'_>) {
+    let event = match snapshot.status {
+        SessionStatus::Failed => RunEvent::SessionFailed,
+        SessionStatus::Cancelled => RunEvent::SessionCancelled,
+        _ => RunEvent::SessionCompleted,
+    };
+    for observer in runtime.observers {
+        observer.on_end(&event);
+    }
 }

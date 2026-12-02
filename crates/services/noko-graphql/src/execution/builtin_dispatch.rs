@@ -1,5 +1,5 @@
 //! Per-validated-workflow built-in plugin dispatch composition.
-use super::{ExecutionFactory, ExecutionRejection, TrustedWorkflow};
+use super::{AuthenticatedOwner, ExecutionFactory, ExecutionRejection, TrustedWorkflow};
 use noko_adapter::workflow_plugin::owned::OwnedWorkflowPluginAdapter;
 use noko_runner::{
     dispatch::driver::{DispatchDriver, DispatchNode},
@@ -28,7 +28,7 @@ pub trait BuiltinDispatchHost: Send + Sync + 'static {
     fn bind_for_owner(
         &self,
         workflow: &ValidatedWorkflow,
-        _owner: &str,
+        _owner: &AuthenticatedOwner,
     ) -> Result<OwnedWorkflowPluginAdapter, ExecutionRejection> {
         self.bind(workflow)
     }
@@ -37,7 +37,7 @@ pub trait BuiltinDispatchHost: Send + Sync + 'static {
     fn bind_for_inbound(
         &self,
         _workflow: &ValidatedWorkflow,
-        _owner: &str,
+        _owner: &AuthenticatedOwner,
         _event: &super::TrustedInboundEvent,
         _session: &noko_session::SessionId,
     ) -> Result<OwnedWorkflowPluginAdapter, ExecutionRejection> {
@@ -332,7 +332,7 @@ impl ExecutionFactory for BuiltinDispatchFactory {
         &self,
         workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
-        owner: &str,
+        owner: &AuthenticatedOwner,
     ) -> Result<DispatchDriver, ExecutionRejection> {
         self.build_driver(workflow, payloads, Some(owner), None, None)
     }
@@ -340,7 +340,7 @@ impl ExecutionFactory for BuiltinDispatchFactory {
         &self,
         workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
-        owner: &str,
+        owner: &AuthenticatedOwner,
         event: &super::TrustedInboundEvent,
         session: &noko_session::SessionId,
     ) -> Result<DispatchDriver, ExecutionRejection> {
@@ -397,7 +397,7 @@ impl BuiltinDispatchFactory {
         &self,
         workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
-        owner: Option<&str>,
+        owner: Option<&AuthenticatedOwner>,
         event: Option<&super::TrustedInboundEvent>,
         session: Option<&noko_session::SessionId>,
     ) -> Result<DispatchDriver, ExecutionRejection> {
@@ -464,7 +464,7 @@ impl BuiltinDispatchFactory {
             executor: driver.plugin_executor.take(),
         });
         if let (Some(owner), Some(source)) = (owner, workflow.definition.source_pin())
-            && let Some(identity) = self.host.gather_identity(workflow, owner)
+            && let Some(identity) = self.host.gather_identity(workflow, owner.as_str())
         {
             self.gathers
                 .lock()

@@ -51,7 +51,7 @@ fn local_source_is_private_and_locked_replay_is_checked() {
         .digest()
         .to_owned();
     let mut entry = lock(&digest);
-    entry.source.reference = Some(original.to_string_lossy().into_owned());
+    entry.source.reference = Some("original".into());
     assert!(materialize::source(&original, &base, Some(&lock(&digest))).is_err());
     let tree = materialize::source(&original, &base, Some(&entry)).unwrap();
     assert_ne!(tree.root(), original);
@@ -63,6 +63,59 @@ fn local_source_is_private_and_locked_replay_is_checked() {
     assert!(materialize::source(&original, &base, Some(&entry)).is_err());
     assert_eq!(fs::read(original.join("payload")).unwrap(), b"modified");
 }
+
+#[test]
+fn source_lock_replays_after_checkout_moves() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let checkout = base.join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let original = checkout.join("original");
+    fixture(&original);
+    use noko_pkg::{
+        package_store::{InstallSource, OperationOptions, PackageStore, StoreConfig},
+        skills::SkillScope,
+    };
+    let store = PackageStore::new(
+        StoreConfig::new(checkout.clone()),
+        SkillScope::Project {
+            working_directory: &checkout,
+        },
+    );
+    let tree = materialize::source(&original, &checkout, None).unwrap();
+    assert_eq!(tree.source().reference.as_deref(), Some("original"));
+    let input = [InstallSource {
+        materialized: &tree,
+        expected_digest: tree.inspection().digest(),
+        branch: None,
+    }];
+    store
+        .install(&input, OperationOptions::default(), |_| false)
+        .unwrap();
+    drop(tree);
+    let moved = base.join("moved");
+    fs::rename(&checkout, &moved).unwrap();
+    let store = PackageStore::new(
+        StoreConfig::new(moved.clone()),
+        SkillScope::Project {
+            working_directory: &moved,
+        },
+    );
+    let requests = store.replay_requests(false).unwrap();
+    let entry = &requests.entries()[0];
+    let replay = materialize::source(
+        &moved.join(entry.source.reference.as_ref().unwrap()),
+        &moved,
+        Some(entry),
+    )
+    .unwrap();
+    store
+        .ci(&requests, &[&replay], OperationOptions::default(), |_| {
+            false
+        })
+        .unwrap();
+}
+
 #[test]
 fn archive_digest_and_tree_digest_are_distinct() {
     let temp = tempfile::tempdir().unwrap();
@@ -690,4 +743,76 @@ async fn registry_rejects_same_bytes_at_replaced_staging_leaf() {
         ))
     ));
     assert_eq!(fs::read_dir(stage).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn selected_registry_archive_install_and_update_keep_identity() {
+    use noko_pkg::{
+        package_store::{InstallSource, OperationOptions, PackageStore, StoreConfig},
+        skills::SkillScope,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let source = base.join("original");
+    fixture(&source);
+    let store = PackageStore::new(
+        StoreConfig::new(base.clone()),
+        SkillScope::Project {
+            working_directory: &base,
+        },
+    );
+    for version in ["1.0.0", "2.0.0"] {
+        fs::write(
+            source.join("noko-plugin.toml"),
+            format!("id = \"fixture\"\nname = \"Fixture\"\nversion = \"{version}\"\n"),
+        )
+        .unwrap();
+        let file = base.join(format!("{version}.zip"));
+        archive::pack_archive(&source, &file).unwrap();
+        let archive = materialize::archive(&file, &base, None, None).unwrap();
+        let digest = archive.source().archive_digest.as_ref().unwrap();
+        let index = serde_json::json!({"packages":[{"name":"fixture", "directory":"fixture", "archiveURL":"https://example.org/fixture.zip", "archiveSHA256":digest}]}).to_string();
+        let tree = materialize::registry(
+            index.as_bytes(),
+            "fixture",
+            &base,
+            &FixtureDownload(fs::read(&file).unwrap()),
+            &tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap()
+        .with_registry_id("selected")
+        .unwrap();
+        let input = [InstallSource {
+            materialized: &tree,
+            expected_digest: tree.inspection().digest(),
+            branch: None,
+        }];
+        let result = if version == "1.0.0" {
+            store.install(&input, OperationOptions::default(), |_| false)
+        } else {
+            store.update("fixture", &input, OperationOptions::default(), |_| false)
+        }
+        .unwrap();
+        assert_eq!(
+            result.lock.packages["fixture"].registry.as_deref(),
+            Some("selected")
+        );
+        assert_eq!(
+            result.lock.packages["fixture"].version.as_deref(),
+            Some(version)
+        );
+        let replay = materialize::registry(
+            index.as_bytes(),
+            "fixture",
+            &base,
+            &FixtureDownload(fs::read(&file).unwrap()),
+            &tokio_util::sync::CancellationToken::new(),
+            Some(&result.lock.packages["fixture"]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay.registry_id(), Some("selected"));
+    }
 }

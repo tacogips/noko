@@ -11,7 +11,7 @@ fn supported(preset: &ToolPreset, backend: &Backend) -> bool {
         | Backend::Anthropic
         | Backend::Gemini => true,
         Backend::Cursor => *preset == ToolPreset::None,
-        Backend::CursorCliAgent => false,
+        Backend::CursorCliAgent | Backend::KiroAcpAgent => false,
     }
 }
 pub(super) fn resolved_registry_payload(payload: Option<&Value>) -> bool {

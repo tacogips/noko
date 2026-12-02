@@ -163,7 +163,7 @@ impl BuiltinDispatchHost for Host {
             data_config: Arc::new(Config),
             owner_root: noko_adapter::workflow_plugin::composition::OwnerRoot::new(
                 &self.root,
-                "test-owner",
+                &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("test-owner"),
             )
             .unwrap(),
             kv_store_id: "state".into(),
@@ -327,11 +327,7 @@ async fn service_executes_owned_builtin_host() {
     });
     let factory = Arc::new(BuiltinDispatchFactory::new(Arc::new(Base), host));
     let provider = SqliteExecutionProvider::new(store.clone(), factory, Arc::new(SystemClock));
-    let principal = ExecutionPrincipal {
-        id: "owner".into(),
-        locally_trusted: true,
-        scope: Scope::Operate,
-    };
+    let principal = ExecutionPrincipal::for_test("owner", Scope::Operate, true);
     let chain = provider
         .execute_workflow(&principal, input("chain"))
         .await

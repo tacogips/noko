@@ -469,6 +469,8 @@ pub(super) async fn run(
         let selected = client.version().unwrap_or(1);
         let cwd_key = if options.agent.is_none() && vendor == Vendor::CursorAcp {
             super::CURSOR_ACP_WORKING_DIR
+        } else if options.agent.is_none() && vendor == Vendor::KiroAcp {
+            super::KIRO_ACP_WORKING_DIR
         } else {
             "PWD"
         };

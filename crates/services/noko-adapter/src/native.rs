@@ -71,6 +71,8 @@ struct State {
     proof: Option<ShutdownProof>,
     lease: Option<AdmissionLease>,
     process_owners: Vec<UnverifiedProcess>,
+    // Retained with quarantined process owners if shutdown cannot be verified.
+    resources_guard: Vec<Box<dyn Send + Sync>>,
     #[cfg(unix)]
     resources: Vec<noko_procrun::ProcessResources>,
     #[cfg(not(target_os = "linux"))]
@@ -84,6 +86,15 @@ pub struct NativeLifecycle {
 }
 
 impl NativeLifecycle {
+    /// Retain a host resource until all native execution owners have stopped.
+    pub fn retain_resource(&self, resource: impl Send + Sync + 'static) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resources_guard
+            .push(Box::new(resource));
+    }
+
     /// Whether this lifecycle has entered a fail-stop state.
     #[must_use]
     pub fn is_fenced(&self) -> bool {
@@ -204,6 +215,8 @@ pub struct NativeAdapter {
     config: NativeHostConfig,
     #[cfg(target_os = "linux")]
     broker: Option<Arc<crate::LinuxBroker>>,
+    #[cfg(target_os = "macos")]
+    apple: Option<Arc<noko_sandbox::AppleContainerAdmission>>,
 }
 impl NativeAdapter {
     #[must_use]
@@ -212,6 +225,8 @@ impl NativeAdapter {
             config,
             #[cfg(target_os = "linux")]
             broker: None,
+            #[cfg(target_os = "macos")]
+            apple: None,
         }
     }
 
@@ -220,6 +235,17 @@ impl NativeAdapter {
     #[must_use]
     pub fn with_linux_broker(mut self, broker: Arc<crate::LinuxBroker>) -> Self {
         self.broker = Some(broker);
+        self
+    }
+
+    /// Configure the trusted Apple Container admission.
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn with_apple_admission(
+        mut self,
+        admission: Arc<noko_sandbox::AppleContainerAdmission>,
+    ) -> Self {
+        self.apple = Some(admission);
         self
     }
 
@@ -419,6 +445,10 @@ impl NativeAdapter {
                     Some(resolved) => {
                         #[cfg(target_os = "linux")]
                         {
+                            if resolved.runtime() == noko_sandbox::ContainerRuntime::AppleContainer
+                            {
+                                return Err(AdapterError("container execution failed".into()));
+                            }
                             self.run_linux_broker(
                                 resolved,
                                 spec,
@@ -430,7 +460,11 @@ impl NativeAdapter {
                         #[cfg(not(target_os = "linux"))]
                         {
                             let decision = WorkflowContainer::Resolved(resolved.clone());
-                            match noko_sandbox::run_workflow_container(
+                            #[cfg(target_os = "macos")]
+                            let apple_admission = self.apple.as_deref();
+                            #[cfg(not(target_os = "macos"))]
+                            let apple_admission = None;
+                            match noko_sandbox::run_workflow_container_admitted(
                                 &decision,
                                 &self.config.policy,
                                 &self.config.host,
@@ -438,6 +472,7 @@ impl NativeAdapter {
                                 spec,
                                 &runner,
                                 ctx.cancel.clone(),
+                                apple_admission,
                             )
                             .await
                             {

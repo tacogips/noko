@@ -26,6 +26,7 @@ pub struct CliIo {
     pub stderr: Box<dyn AsyncWrite + Send + Unpin>,
 }
 
+const KIRO_ACP_WORKING_DIR: &str = "NOKO_KIRO_ACP_WORKING_DIR";
 const CURSOR_ACP_WORKING_DIR: &str = "NOKO_CURSOR_ACP_WORKING_DIR";
 
 pub async fn run(args: Vec<String>, env: EnvMap, io: CliIo, cancel: CancellationToken) -> i32 {
@@ -60,6 +61,36 @@ pub async fn run(args: Vec<String>, env: EnvMap, io: CliIo, cancel: Cancellation
             let mut stderr = io.stderr;
             let _ = stderr
                 .write_all(b"UsageError: incomplete trusted Cursor ACP configuration\n")
+                .await;
+            return 2;
+        }
+    }
+    match (
+        env.get("NOKO_KIRO_ACP_CONFINED_LAUNCHER"),
+        env.get(KIRO_ACP_WORKING_DIR),
+    ) {
+        (None, None) => {}
+        (Some(launcher), Some(cwd)) => {
+            match ConfinedAcpExecutor::new(
+                AcpBackend::Kiro,
+                launcher.into(),
+                cwd.into(),
+                clock.clone(),
+            ) {
+                Ok(kiro) => executor = executor.with_kiro_acp_launcher(kiro),
+                Err(_) => {
+                    let mut stderr = io.stderr;
+                    let _ = stderr
+                        .write_all(b"UsageError: invalid trusted Kiro ACP configuration\n")
+                        .await;
+                    return 2;
+                }
+            }
+        }
+        _ => {
+            let mut stderr = io.stderr;
+            let _ = stderr
+                .write_all(b"UsageError: incomplete trusted Kiro ACP configuration\n")
                 .await;
             return 2;
         }

@@ -580,6 +580,18 @@ impl CacheStore {
             Ok(CacheResult { results, deleted_count: 0, stats: stats(tx,policy,expired,evicted)? })
         })
     }
+    /// Enumerate keys in a scope without changing access order.
+    pub fn keys(&self, id: &str, scope: &str, limit: usize) -> Result<Vec<String>, CacheError> {
+        validate(scope, std::iter::empty::<&str>(), true)?;
+        if limit == 0 || limit > 1000 {
+            return Err(CacheError::Invalid("key limit"));
+        }
+        self.transaction_inner(id, true, None, |tx| {
+            let mut statement = tx.prepare("SELECT key FROM cache_entries WHERE cache_nfc(scope)=cache_nfc(?1) ORDER BY key LIMIT ?2")?;
+            let keys = statement.query_map(params![scope, limit as i64], |row| row.get(0))?.collect::<Result<Vec<String>, _>>()?;
+            Ok(keys)
+        })
+    }
     /// Read a batch and optionally update its LRU order; TTL is never extended.
     pub fn get(
         &self,

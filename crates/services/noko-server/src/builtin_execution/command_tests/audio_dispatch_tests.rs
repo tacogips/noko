@@ -18,42 +18,25 @@ struct AudioRunner {
     mode: AtomicUsize,
     processing: AtomicUsize,
 }
-impl ProcessRunner for AudioRunner {
-    fn run<'a>(
-        &'a self,
-        _: CommandSpec,
-        _: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<RunResult, ProcrunError>> + Send + 'a>> {
-        unreachable!()
-    }
-    fn run_with_shutdown<'a>(
-        &'a self,
-        spec: CommandSpec,
+impl media::container::MediaContainerRunner for AudioRunner {
+    fn run(
+        &self,
+        spec: noko_sandbox::ToolInvocation,
         cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = ProcessReport> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<RunResult, noko_sandbox::OciRunError>> + Send + '_>>
+    {
         Box::pin(async move {
-            assert_eq!(spec.path, std::path::Path::new("/usr/bin/true"));
-            assert_eq!(spec.extra_files.len(), 1);
-            assert!(!spec.inherit_env);
-            assert!(spec.stdin.is_none());
-            assert!(
-                spec.args
-                    .windows(2)
-                    .any(|w| w == ["-protocol_whitelist", "fd,pipe"])
-            );
-            assert!(spec.args.windows(2).any(|w| w == ["-fd", "3"]));
-            assert!(spec.args.iter().any(|s| s == "fd:"));
-            assert!(!spec.args.iter().any(|s| s.contains("/dev/fd")));
-            let admission = spec
-                .dir
-                .as_ref()
-                .unwrap()
-                .to_string_lossy()
-                .contains(".media-tool-test-");
+            if let Some(stdout) = super::media_container_fixture::admission(&spec) {
+                return Ok(RunResult {
+                    stdout,
+                    ..Default::default()
+                });
+            }
+            let probe = super::media_container_fixture::validate_media(&spec);
+            let admission = spec.read_only_files[0].1 == std::path::Path::new("/input/audio.wav");
             if !admission {
                 self.processing.fetch_add(1, Ordering::SeqCst);
             }
-            let probe = spec.args.iter().any(|s| s == "-show_streams");
             let silence = spec.args.iter().any(|s| s.starts_with("silencedetect="));
             let cut = spec.args.iter().any(|s| s == "-ss");
             if cut && self.mode.load(Ordering::SeqCst) == 2 {
@@ -67,19 +50,15 @@ impl ProcessRunner for AudioRunner {
                 }
             } else if silence {
                 Vec::new()
-            } else if self.mode.load(Ordering::SeqCst) == 1 {
+            } else if !admission && self.mode.load(Ordering::SeqCst) == 1 {
                 b"invalid".to_vec()
             } else {
                 b"ID3invented-audio".to_vec()
             };
-            ProcessReport {
-                result: Ok(RunResult {
-                    stdout,
-                    ..Default::default()
-                }),
-                shutdown: ShutdownProof::ConfirmedStopped,
-                owner: None,
-            }
+            Ok(RunResult {
+                stdout,
+                ..Default::default()
+            })
         })
     }
 }
@@ -120,7 +99,7 @@ async fn catalog_audio_segments_publication_reopen_failure_and_cancel() {
         processing: AtomicUsize::new(0),
     });
     let ports = host.ports.command.as_mut().unwrap();
-    ports.runner = runner.clone();
+    ports.media_runner = Some(runner.clone());
     ports.pool = Arc::new(
         noko_sandbox::AdmissionPool::new(
             &root.join("audio-admission"),
@@ -157,10 +136,7 @@ async fn catalog_audio_segments_publication_reopen_failure_and_cancel() {
         max_input_bytes: 25_000_000,
         apple: None,
         command: None,
-        tools: Some(MediaToolGrant {
-            ffmpeg: "/usr/bin/true".into(),
-            ffprobe: "/usr/bin/true".into(),
-        }),
+        tools: Some(super::media_container_fixture::grant(&root, 'a')),
         artifacts: [(NodeId::new("audio").unwrap(), vec![reference])].into(),
         output_root: output_root.clone(),
         providers: Default::default(),

@@ -59,6 +59,7 @@ pub struct StageOptions<'a> {
 pub enum StageMode {
     Upsert,
     LockedReplay,
+    SelectedLockedReplay,
 }
 
 /// The captured lock, independently verified candidate provenance, and matching materializations.
@@ -74,6 +75,26 @@ pub(super) fn validate_plan(input: &StageInput<'_>) -> Result<(), StoreError> {
     let actual = match input.mode {
         StageMode::Upsert => input.snapshot.plan_upsert(input.candidates)?,
         StageMode::LockedReplay => input.snapshot.plan_ci(input.candidates)?,
+        StageMode::SelectedLockedReplay => {
+            let names: Vec<_> = input
+                .plan
+                .changes
+                .iter()
+                .map(|change| match change {
+                    crate::install_plan::Change::Upsert(name) => Ok(name.clone()),
+                    _ => Err(StoreError::InvalidLock),
+                })
+                .collect::<Result<_, _>>()?;
+            crate::install_plan::plan_ci_selected_set(
+                input
+                    .snapshot
+                    .selected_bytes
+                    .as_deref()
+                    .ok_or(StoreError::InvalidLock)?,
+                input.candidates,
+                &names,
+            )?
+        }
     };
     let proposed = input.plan;
     if actual.lock != proposed.lock
@@ -342,6 +363,9 @@ pub(super) fn stage_owned(
         if !expected.contains(name)
             || !seen.insert(name.to_owned())
             || entry.source != *source.source()
+            || source
+                .registry_id()
+                .is_some_and(|id| entry.registry.as_deref() != Some(id))
             || entry.trusted_digest()? != inspection.digest()
             || source.inspection().digest() != inspection.digest()
             || inspection.declared_checksum_matches() == Some(false)

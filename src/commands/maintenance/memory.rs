@@ -1,0 +1,247 @@
+//! Workflow memory commands backed by the memory store.
+use super::Command;
+use crate::composition::Composition;
+use noko_clock::SystemClock;
+use noko_memory::store::{
+    MemoryId, MemoryStore,
+    records::{RecordInput, RecordQuery, RecordQueryLimits},
+};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, path::PathBuf};
+
+fn required<'a>(cmd: &'a Command, key: &str) -> Result<&'a str, String> {
+    cmd.value(key).ok_or_else(|| format!("--{key} is required"))
+}
+fn number<T: std::str::FromStr>(cmd: &Command, key: &str, default: T) -> Result<T, String> {
+    cmd.value(key).map_or(Ok(default), |v| {
+        v.parse().map_err(|_| format!("invalid --{key}"))
+    })
+}
+fn values(cmd: &Command, key: &str) -> Vec<String> {
+    cmd.options.get(key).cloned().unwrap_or_default()
+}
+fn related(cmd: &Command) -> Result<Vec<i64>, String> {
+    values(cmd, "related-id")
+        .iter()
+        .map(|s| s.parse().map_err(|_| "invalid --related-id".into()))
+        .collect()
+}
+fn payload(cmd: &Command) -> Result<Value, String> {
+    let text = match (cmd.value("payload-json"), cmd.value("payload-file")) {
+        (Some(text), None) => text.to_owned(),
+        (None, Some(path)) => std::fs::read_to_string(path).map_err(super::runtime_error)?,
+        _ => return Err("specify exactly one of --payload-json or --payload-file".into()),
+    };
+    serde_json::from_str(&text).map_err(|e| e.to_string())
+}
+fn emit(value: &impl serde::Serialize) -> Result<(), String> {
+    println!(
+        "{}",
+        serde_json::to_string(value).map_err(super::runtime_error)?
+    );
+    Ok(())
+}
+pub(super) fn run(cmd: &Command, ctx: &Composition) -> Result<(), String> {
+    let id = MemoryId::new(cmd.positional.first().ok_or("memory ID required")?)
+        .map_err(|e| e.to_string())?;
+    if cmd.positional.len() != 1 {
+        return Err("expected one memory ID".into());
+    }
+    let root = cmd
+        .value("memory-root")
+        .map_or_else(|| ctx.app_root.join("memory"), PathBuf::from);
+    let clock = SystemClock;
+    let store = MemoryStore::new(&root, &clock);
+    match cmd.operation.as_str() {
+        "save" | "update" => {
+            for key in ["record-id", "all-workflows"] {
+                if cmd.operation == "save" && cmd.value(key).is_some() {
+                    return Err(format!("--{key} is not supported for save"));
+                }
+            }
+            if cmd.options.contains_key("all-workflows") {
+                return Err("--all-workflows is not supported for update".into());
+            }
+            if cmd.value("registered-at").is_some() || cmd.value("history-retention").is_some() {
+                return Err(
+                    "registered-at and history retention are not supported by the memory store"
+                        .into(),
+                );
+            }
+            if cmd.options.contains_key("clear-files") && cmd.options.contains_key("file") {
+                return Err("--file and --clear-files are mutually exclusive".into());
+            }
+            let files = if cmd.options.contains_key("clear-files") {
+                Some(Vec::new())
+            } else if cmd.options.contains_key("file") {
+                Some(values(cmd, "file").into_iter().map(Value::String).collect())
+            } else {
+                None
+            };
+            let input = RecordInput {
+                node_id: cmd.value("node-id").map(str::to_owned),
+                tags: values(cmd, "tag"),
+                related_record_ids: related(cmd)?,
+                files,
+                payload: payload(cmd)?,
+            };
+            let workflow = required(cmd, "workflow-id")?;
+            let record = if cmd.operation == "save" {
+                store.save_record(&id, workflow, &input)
+            } else {
+                store.update_record(
+                    &id,
+                    workflow,
+                    None,
+                    required(cmd, "record-id")?
+                        .parse()
+                        .map_err(|_| "invalid --record-id")?,
+                    &input,
+                )
+            }
+            .map_err(super::runtime_error)?;
+            emit(&record)
+        }
+        "load" | "search" | "metadata" | "tags" | "related-ids" => {
+            if cmd.value("payload-json").is_some() || cmd.value("payload-file").is_some() {
+                return Err("payload filters are not supported for queries".into());
+            }
+            if cmd.options.contains_key("all-workflows") {
+                return Err(
+                    "all-workflow record queries are not supported by the memory store".into(),
+                );
+            }
+            if cmd.value("offset").is_some() || cmd.value("sort").is_some() {
+                return Err("offset and sort are not supported by the memory store".into());
+            }
+            let workflow = required(cmd, "workflow-id")?;
+            let patterns = values(cmd, "match");
+            let tags = values(cmd, "tag");
+            let related = related(cmd)?;
+            let query = RecordQuery {
+                workflow_id: workflow,
+                node_id: None,
+                patterns: &patterns,
+                tags: &tags,
+                related_record_ids: &related,
+                limit: number(cmd, "limit", 30)?,
+                max_payload_bytes: number(cmd, "max-payload-bytes", 1_000_000)?,
+                limits: RecordQueryLimits::default(),
+            };
+            let records = if let Some(record_id) = cmd.value("record-id") {
+                let record_id = record_id.parse().map_err(|_| "invalid --record-id")?;
+                store.query_record_by_id(&id, &query, record_id)
+            } else {
+                store.query_records(&id, &query)
+            }
+            .map_err(super::runtime_error)?;
+            match cmd.operation.as_str() {
+                "tags" => emit(&records.into_iter().flat_map(|r| r.tags).collect::<BTreeSet<_>>()),
+                "related-ids" => emit(&records.into_iter().flat_map(|r| r.related_record_ids).collect::<BTreeSet<_>>()),
+                "metadata" => emit(&records.into_iter().map(|r| json!({"recordId":r.record_id,"workflowId":r.workflow_id,"nodeId":r.node_id,"registeredAt":r.registered_at,"tags":r.tags,"relatedRecordIds":r.related_record_ids,"files":r.files})).collect::<Vec<_>>()),
+                _ => emit(&records),
+            }
+        }
+        "history" | "show-version" | "restore-version" | "retire-history" | "undo" | "redo" => {
+            for key in [
+                "diff-against",
+                "history-retention",
+                "workflow-id",
+                "node-id",
+                "tag",
+            ] {
+                if cmd.value(key).is_some() {
+                    return Err(format!(
+                        "--{key} is not supported by this history operation"
+                    ));
+                }
+            }
+            if cmd
+                .value("output")
+                .is_some_and(|v| !matches!(v, "json" | "text"))
+            {
+                return Err("output must be text or json".into());
+            }
+            let record_id: i64 = required(cmd, "record-id")?
+                .parse()
+                .map_err(|_| "invalid --record-id")?;
+            match cmd.operation.as_str() {
+                "history" => {
+                    let limit = number(cmd, "limit", 30_usize)?;
+                    let before = cmd
+                        .value("before-version")
+                        .map(|v| v.parse::<i64>().map_err(|_| "invalid --before-version"))
+                        .transpose()?;
+                    let versions = store
+                        .list_history_before(&id, record_id, limit, before)
+                        .map_err(super::runtime_error)?;
+                    emit(&versions)
+                }
+                "show-version" => emit(
+                    &store
+                        .show_version(
+                            &id,
+                            record_id,
+                            required(cmd, "version")?
+                                .parse()
+                                .map_err(|_| "invalid --version")?,
+                        )
+                        .map_err(super::runtime_error)?,
+                ),
+                "restore-version" => emit(
+                    &store
+                        .restore_version(
+                            &id,
+                            record_id,
+                            required(cmd, "version")?
+                                .parse()
+                                .map_err(|_| "invalid --version")?,
+                            required(cmd, "expected-head-version")?
+                                .parse()
+                                .map_err(|_| "invalid --expected-head-version")?,
+                        )
+                        .map_err(super::runtime_error)?,
+                ),
+                "undo" => emit(
+                    &store
+                        .undo(
+                            &id,
+                            record_id,
+                            required(cmd, "expected-head-version")?
+                                .parse()
+                                .map_err(|_| "invalid --expected-head-version")?,
+                        )
+                        .map_err(super::runtime_error)?,
+                ),
+                "redo" => emit(
+                    &store
+                        .redo(
+                            &id,
+                            record_id,
+                            required(cmd, "expected-head-version")?
+                                .parse()
+                                .map_err(|_| "invalid --expected-head-version")?,
+                        )
+                        .map_err(super::runtime_error)?,
+                ),
+                "retire-history" => emit(
+                    &store
+                        .retire_through(
+                            &id,
+                            record_id,
+                            required(cmd, "through-version")?
+                                .parse()
+                                .map_err(|_| "invalid --through-version")?,
+                            required(cmd, "expected-head-version")?
+                                .parse()
+                                .map_err(|_| "invalid --expected-head-version")?,
+                            cmd.options.contains_key("dry-run"),
+                        )
+                        .map_err(super::runtime_error)?,
+                ),
+                _ => unreachable!(),
+            }
+        }
+        _ => Err("unknown memory operation".into()),
+    }
+}

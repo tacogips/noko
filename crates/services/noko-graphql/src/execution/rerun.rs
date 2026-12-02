@@ -7,17 +7,28 @@ use noko_workflow::{
     model::{StepId, TransitionTarget},
 };
 
+fn rerun_history_error(error: StoreError) -> ExecutionRejection {
+    match error {
+        StoreError::InvalidHistory(_) => reject(
+            "RERUN_HISTORY_UNVERIFIABLE",
+            "Rerun history cannot be verified",
+        ),
+        _ => unavailable(),
+    }
+}
+
 impl SqliteExecutionProvider {
     pub(super) async fn rerun_owned(
         &self,
         principal: &ExecutionPrincipal,
         input: RerunSessionInput,
+        options: RerunSessionOptionsInput,
     ) -> Result<SessionMutationPayload, ExecutionRejection> {
         let source_id = SessionId::new(&input.session_id).map_err(|_| unavailable())?;
         let source_lock = self.acquire_lock(source_id.as_str()).await?;
         let loaded = self
             .store
-            .load_owned_snapshot_with_admission(&source_id, &principal.id)
+            .load_owned_snapshot_with_admission(&source_id, principal.id())
             .map_err(|_| unavailable())?
             .ok_or_else(unavailable)?;
         let name = loaded.workflow_name;
@@ -43,7 +54,7 @@ impl SqliteExecutionProvider {
             Some(serde_json::Value::String(s)) => Some(s.as_str()),
             _ => return Err(unavailable()),
         };
-        let max_steps = match witness.get("maxSteps") {
+        let source_max_steps = match witness.get("maxSteps") {
             Some(serde_json::Value::Null) => None,
             Some(v) => Some(v.as_u64().filter(|v| *v > 0).ok_or_else(unavailable)?),
             None => return Err(unavailable()),
@@ -58,22 +69,44 @@ impl SqliteExecutionProvider {
                     .and_then(|v| serde_json::from_value(v).map_err(|_| unavailable()))
             })
             .transpose()?;
-        let trusted = self
+        let mut trusted = self
             .factory
             .resolve(&name, instance)
             .map_err(|_| unavailable())?;
         validate_source_admission(admission.as_ref(), &trusted)?;
+        let launch_overrides =
+            launch_overrides::recover(&source.metadata, witness, admission.as_ref())?;
+        if let Some(overrides) = &launch_overrides {
+            trusted.payloads = overrides
+                .apply_payloads(&trusted.payloads)
+                .map_err(|_| unavailable())?;
+        }
         let (effective_loop_iterations, loop_config) = recover_loop_iterations(
             &source.metadata,
             witness,
             trusted.max_loop_iterations,
-            max_steps,
+            source_max_steps,
             admission.as_ref(),
         )?;
         let default_timeout_ms =
             recover_default_timeout(&source.metadata, witness, admission.as_ref())?;
+        if default_timeout_ms.is_some()
+            && admission
+                .as_ref()
+                .and_then(|value| value.get("version"))
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|version| matches!(version, 2 | 3))
+        {
+            return Err(reject(
+                "RERUN_TIMEOUT_UNSAFE",
+                "Rerun is unavailable for this session because its defaultTimeoutMs lacks a durable worker shutdown proof",
+            ));
+        }
         let mut expected = json!({"definition":trusted.definition.authored(), "payloads":trusted.payloads,
-            "instance":instance, "maxSteps":max_steps, "maxLoopIterations":effective_loop_iterations});
+            "instance":instance, "maxSteps":source_max_steps, "maxLoopIterations":effective_loop_iterations});
+        if let Some(overrides) = &launch_overrides {
+            expected["launchOverrides"] = overrides.to_json();
+        }
         if admission
             .as_ref()
             .and_then(|v| v.get("version"))
@@ -98,7 +131,7 @@ impl SqliteExecutionProvider {
             fresh: false,
             resume: false,
             rerun: true,
-            max_steps,
+            max_steps: source_max_steps,
             max_loop_iterations: effective_loop_iterations,
             stall_recovery: stall.as_ref(),
             supports_live_cross_workflow: false,
@@ -122,8 +155,9 @@ impl SqliteExecutionProvider {
         }
         let target = StepId::new(&input.step_id).map_err(|_| unavailable())?;
         let reachable = reachable_steps(&validated.workflow, &target).ok_or_else(unavailable)?;
+        let owner = principal.owner().map_err(|_| unavailable())?;
         let mut driver = self
-            .admitted_driver(&validated.workflow, &trusted.payloads, &principal.id)
+            .admitted_driver(&validated.workflow, &trusted.payloads, &owner)
             .map_err(|_| unavailable())?;
         if let Some(policy) = &stall {
             let effective = self
@@ -178,6 +212,25 @@ impl SqliteExecutionProvider {
                 }
             }
         }
+        let max_steps = options
+            .max_steps
+            .map(|n| {
+                u64::try_from(n)
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| reject("INVALID_EXECUTION", "maxSteps must be positive"))
+            })
+            .transpose()?
+            .or(source_max_steps);
+        let mut destination_admission = admission.clone();
+        if options.max_steps.is_some() {
+            let dest = destination_admission
+                .as_mut()
+                .and_then(|v| v.as_object_mut())
+                .ok_or_else(unavailable)?;
+            dest.insert("maxSteps".into(), json!(max_steps));
+        }
+        let preserve_history = options.preserve_history.unwrap_or(false);
         let destination_id =
             SessionId::new(uuid::Uuid::new_v4().to_string()).map_err(|_| unavailable())?;
         let destination_lock = self.acquire_lock(destination_id.as_str()).await?;
@@ -224,18 +277,33 @@ impl SqliteExecutionProvider {
         let mut metadata = source.metadata.clone();
         history::apply_review_overlay(&mut variables, &mut metadata, review.variables)
             .map_err(|_| unavailable())?;
-        let destination = SessionSnapshot {
+        if options.max_steps.is_some() {
+            metadata["_nokoRecoveryWitness"]["maxSteps"] = json!(max_steps);
+        }
+        let mut destination = SessionSnapshot {
             session_id: destination_id.clone(),
-            root_session_id: family_root,
-            parent_session_id: source.parent_session_id.clone(),
+            root_session_id: if preserve_history {
+                source.root_session_id.clone()
+            } else {
+                family_root
+            },
+            parent_session_id: if preserve_history {
+                Some(source_id.clone())
+            } else {
+                source.parent_session_id.clone()
+            },
             workflow_id: source.workflow_id.clone(),
             status: SessionStatus::Created,
             failure_kind: None,
-            current_step_id: Some(target),
+            current_step_id: Some(target.clone()),
             created_at: now,
             updated_at: now,
             executions: Vec::new(),
-            messages,
+            messages: if preserve_history {
+                Vec::new()
+            } else {
+                messages
+            },
             variables,
             recovery_lineage: Some(lineage),
             metadata,
@@ -248,27 +316,55 @@ impl SqliteExecutionProvider {
                 return Err(unavailable());
             }
             let mut destinations = self.rerun_destinations.lock().map_err(|_| unavailable())?;
-            self.store
-                .commit_rerun_with_admission(
-                    &RerunCommit {
-                        expected_source: source,
-                        expected_ancestors: review.ancestors,
-                        selected_execution_ids: vec![],
-                        review_execution_ids: review.execution_ids,
-                        expected_review_receipts: review.receipt_bindings,
-                        preserve_history: false,
-                        destination: destination.clone(),
-                        owner: principal.id.clone(),
-                        workflow_name: name,
-                    },
-                    admission.as_ref(),
+            let commit = if preserve_history {
+                let mut commit = history::prepare_preserved(
+                    self.store.as_ref(),
+                    &source,
+                    destination.clone(),
+                    &validated.workflow,
+                    &serde_json::to_value(&trusted.payloads).map_err(|_| unavailable())?,
+                    &target,
+                    (principal.id(), &name),
                 )
-                .map_err(|_| unavailable())?;
+                .map_err(rerun_history_error)?;
+                commit.review_execution_ids = review.execution_ids;
+                commit.expected_review_receipts = review.receipt_bindings;
+                for ancestor in review.ancestors {
+                    if !commit
+                        .expected_ancestors
+                        .iter()
+                        .any(|v| v.session_id == ancestor.session_id)
+                    {
+                        commit.expected_ancestors.push(ancestor);
+                    }
+                }
+                commit
+            } else {
+                RerunCommit {
+                    expected_source: source,
+                    expected_ancestors: review.ancestors,
+                    selected_execution_ids: vec![],
+                    review_execution_ids: review.execution_ids,
+                    expected_review_receipts: review.receipt_bindings,
+                    preserve_history: false,
+                    destination: destination.clone(),
+                    owner: principal.id().to_owned(),
+                    workflow_name: name,
+                }
+            };
+            self.store
+                .commit_rerun_with_destination_admission(
+                    &commit,
+                    admission.as_ref(),
+                    destination_admission.as_ref(),
+                )
+                .map_err(rerun_history_error)?;
+            destination = commit.destination;
             destinations.insert(input.session_id.clone(), destination_id.as_str().into());
             runs.insert(
                 input.session_id.clone(),
                 LiveRun {
-                    owner: principal.id.clone(),
+                    owner: principal.id().to_owned(),
                     workflow: input.workflow_id.clone(),
                     cancel: cancel.clone(),
                     completion,
@@ -302,11 +398,18 @@ impl SqliteExecutionProvider {
                 stall_recovery: stall.as_ref(),
                 supports_live_cross_workflow: false,
             };
+            let capped = launch_overrides::CappedDriver {
+                inner: &driver,
+                cap: launch_overrides
+                    .as_ref()
+                    .and_then(|o| o.max_concurrency)
+                    .map_or(usize::MAX, |n| n as usize),
+            };
             let runtime = SequentialRun {
                 default_step_timeout_ms: default_timeout_ms,
                 store: store.as_ref(),
                 clock,
-                driver: &driver,
+                driver: &capped,
                 observers: &[],
                 cancel,
             };

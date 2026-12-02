@@ -10,8 +10,8 @@ Implement the dev/CI oracle and differential harness after GATE-0 and incrementa
 
 | Task | Deliverable | Depends on | Status |
 |---|---|---|---|
-| O1 | `formal/Oracle/Main.lean`, Lake executable | model modules | NOT_STARTED |
-| O2 | `formal/Audit.lean`, audit fixture, `formal:verify` | GATE-0, O1 | NOT_STARTED |
+| O1 | `formal/Oracle/Main.lean`, Lake executable | model modules | Complete: 818/818 coverage |
+| O2 | `formal/Audit.lean`, audit fixture, `formal:verify` | GATE-0, O1 | Complete: formal:verify green |
 | O3 | `crates/tooling/noko-formal-harness`, `testdata/formal/` | O1 and Rust decision/store APIs | NOT_STARTED |
 | O4 | opt-in `formal:aeneas` bridge | pure kernels | NOT_STARTED |
 | O5 | `testdata/golden/interop/`, Rust replay tests | upstream captures and stores | NOT_STARTED |
@@ -28,11 +28,11 @@ pub fn encode_request(request: &OracleRequest) -> Result<String, OracleError>;
 pub fn decode_reply(line: &str) -> Result<OracleReply, OracleError>;
 ```
 
-Wire `function` as JSON `fn`; replies use `{ "id": 1, "ok": true, "result": ... }` or `{ "id": 1, "ok": false, "error": "..." }`. Keep codecs and function registry exhaustive, with a coverage check against models rather than a hand-selected sample.
+Wire `function` as JSON `fn`; replies use `{ "id": 1, "ok": true, "result": ... }` or `{ "id": 1, "ok": false, "error": "..." }`. Arguments are named objects, with `argN` for anonymous binders; `--registry` lists argument names. Keep codecs and function registry exhaustive, with a Lean environment coverage check against models rather than a hand-selected sample.
 
 ## O2: formal integrity promotion
 
-Promote the pre-Phase-0 inline GATE-0 verifier to `formal/Audit.lean` and `mise run formal:verify`, retaining the independently runnable GATE-0 check. Enumerate `env.constants.map₁.toList ++ env.constants.map₂.toList` for both `NokoSpec.*` and `Oracle.*`.
+Normalize private declaration names and include them in the audit; exercise private axioms and theorems with a separate negative fixture. Promote the pre-Phase-0 inline GATE-0 verifier to `formal/Audit.lean` and `mise run formal:verify`, retaining the independently runnable GATE-0 check. Enumerate `env.constants.map₁.toList ++ env.constants.map₂.toList` for both `NokoSpec.*` and `Oracle.*`.
 
 - Check A uses `Lean.collectAxioms` on each user theorem; allow only `{propext, Classical.choice, Quot.sound}`. W8-REC-06 remains an owner-scope GATE-0 prerequisite; never expand the allowlist to conceal its three preexisting `bv_decide` dependencies.
 - Check B checks `Lean.Compiler.getImplementedBy?`, `Lean.isExtern`, `Lean.ConstantInfo.isUnsafe`, and `.axiomInfo` for non-internal declarations, excluding only compiler tag helpers `.ctorIdx` and `.ctorIdx._impl`; source scans reject `@[implemented_by]`, `@[extern]`, custom `axiom`, and `unsafe` declarations. Include a separate audited `NokoSpec.AuditFixture` negative regression: `model_zero` has `[]` Check A axioms, but Check B must exit nonzero and report `implemented_by: NokoSpec.AuditFixture.model -> NokoSpec.AuditFixture.implementation`. Isolate the intentionally prohibited fixture from the normal passing audit and assert both its exit and diagnostic.
@@ -89,5 +89,24 @@ NOKO_FORMAL_AENEAS=1 mise run formal:aeneas
 
 ## Progress Log
 
+### 2026-12-02: P9-O1-INFRA evaluator migration
+Moved the proved bounded retry evaluator to `Oracle/Groups/Foundation/Eval.lean` and reused it in saturation dispatch. The strict request parser, codec derivation, registration and coverage infrastructure remain incomplete; O1 and O2 are not complete.
+
+### 2026-12-02: P9-O1-INFRA partial repair
+A proved bounded backoff evaluator removes the large-exponent rejection, but the requested registry migration, strict parser, codec classes and deriving, coverage framework and exclusions remain incomplete. The verification summary now identifies missing modules. The obsolete Python coverage script was removed.
+
+### 2026-12-02: P9-O1-INFRA partial
+Private-name audit and negative fixture implemented; the protocol specification and verification wrapper were updated. The Lean coverage command, strict parser, codec derivation, registry and examples remain outstanding. The initial model build encountered a concurrent WebPublicIpGuard edit; a subsequent formal verification build passed. Coverage inventory remains unavailable until Oracle.Coverage exists.
+
 ### 2026-11-28
 Plan authored for Phase 9; implementation and its verification remain future work after GATE-0.
+
+### 2026-12-02: P9-O1-INFRA-4 partial progress
+Added group registry skeletons, initial explicit Common codecs, and a preliminary environment-based coverage checker. The smoke checks examples and registry and uses a dedicated line reader with a 120-second timeout. O1 and O2 remain in progress: complete Common codecs and registrations, exclusions, coverage classification tests and validation, and registry JSONL metadata before treating coverage as authoritative.
+
+### 2026-12-02: P9-O1-INFRA-4 review repair
+Wired group registries into the table, validated exclusion metadata and targets, filtered additional generated declarations, and wrote the sorted coverage inventory. O1/O2 remain in progress: Common codecs and 28 eligible Common registrations are still missing; `formal:verify` therefore fails. Registry JSONL and protocol replay for every example remain outstanding.
+
+### 2026-12-02: O1/O2 closeout
+
+Oracle coverage is 818/818 and `formal:verify` passes; the three W8-REC-06 proofs were reproved without `bv_decide`, preserving the axiom allowlist. Evidence: `target/IMPL-07/evidence/P7-90/coverage.log` and `formal-verify.log`. Earlier partial-progress entries are historical. O3–O6 remain separate.

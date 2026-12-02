@@ -309,7 +309,11 @@ async fn create_catalog_native_and_authority_denial() {
     let workflow = runner.prepare(request(), &validation).unwrap().workflow;
     assert!(
         factory
-            .driver_for_owner(&workflow, &trusted.payloads, "wrong")
+            .driver_for_owner(
+                &workflow,
+                &trusted.payloads,
+                &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("wrong")
+            )
             .is_err()
     );
     assert_eq!(process.0.load(Ordering::SeqCst), 0);
@@ -318,7 +322,11 @@ async fn create_catalog_native_and_authority_denial() {
         admission: json!({"version":3,"workflowSource":{"originId":pin.origin_id,"mutableRegistryDigest":pin.mutable_registry_digest,"definitionRevision":pin.definition_revision}}),
     };
     let mut denied = factory
-        .driver_for_owner(&workflow, &trusted.payloads, "owner")
+        .driver_for_owner(
+            &workflow,
+            &trusted.payloads,
+            &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("owner"),
+        )
         .unwrap();
     if let noko_runner::dispatch::driver::DispatchNode::Plugin { input, .. } = denied
         .nodes
@@ -358,7 +366,11 @@ async fn create_catalog_native_and_authority_denial() {
     }));
     bad_route.store(true, Ordering::SeqCst);
     let invalid_driver = factory
-        .driver_for_owner(&workflow, &trusted.payloads, "owner")
+        .driver_for_owner(
+            &workflow,
+            &trusted.payloads,
+            &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("owner"),
+        )
         .unwrap();
     let invalid_runtime = SequentialRun {
         store: &owned,
@@ -388,7 +400,11 @@ async fn create_catalog_native_and_authority_denial() {
     }));
     bad_route.store(false, Ordering::SeqCst);
     let driver = factory
-        .driver_for_owner(&workflow, &trusted.payloads, "owner")
+        .driver_for_owner(
+            &workflow,
+            &trusted.payloads,
+            &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("owner"),
+        )
         .unwrap();
     let runtime = SequentialRun {
         store: &owned,

@@ -1,0 +1,210 @@
+use noko_clock::SystemClock;
+use noko_fsafe::Root;
+use noko_knowledge::{
+    ChatLogArchive, DistillOutcome, DistillRequest, KnowledgeError, KnowledgeStore, NoteCategory,
+    NoteId, Provenance, SqliteKnowledgeStore, TagClass, UpsertNote,
+};
+use noko_redact::Redactor;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+fn setup() -> (TempDir, SqliteKnowledgeStore) {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = dir.path().canonicalize().unwrap();
+    let root = Root::open(&path, true, None).unwrap();
+    let store = SqliteKnowledgeStore::open(
+        path.join("knowledge.sqlite"),
+        root,
+        Redactor::new(),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    (dir, store)
+}
+fn archive(store: &SqliteKnowledgeStore) -> NoteId {
+    store
+        .archive_chat_log(ChatLogArchive {
+            library: "lib".into(),
+            notebook: "book".into(),
+            thread_ref: "thread-1".into(),
+            topic: Some("topic".into()),
+            transcript: vec!["human: hello".into()],
+            linked_artifact_refs: vec!["artifact:one".into()],
+        })
+        .unwrap()
+}
+fn request(source: NoteId) -> DistillRequest {
+    DistillRequest {
+        source_chat_log: source,
+        library: "lib".into(),
+        notebook: "book".into(),
+        title: "Useful Insight".into(),
+        body_markdown: "# Useful Insight\nDistilled".into(),
+        topic: Some("topic".into()),
+        tags: vec![],
+        expected_revision: None,
+    }
+}
+fn note(provenance: Provenance) -> UpsertNote {
+    UpsertNote {
+        id: None,
+        library: "lib".into(),
+        notebook: "book".into(),
+        body_markdown: "# Useful Insight\nExisting".into(),
+        provenance,
+        tags: vec![],
+        topic: Some("topic".into()),
+        expected_revision: None,
+        actor: provenance,
+        human_override: false,
+    }
+}
+#[test]
+fn chat_log_is_immutable_via_api() {
+    let (_dir, store) = setup();
+    let id = archive(&store);
+    let record = store.get_note(id).unwrap().unwrap();
+    assert!(record.read_only);
+    assert_eq!(record.category, NoteCategory::ChatLog);
+    assert_eq!(record.provenance, Provenance::System);
+    let mut update = note(Provenance::Human);
+    update.id = Some(id);
+    update.expected_revision = Some(record.revision);
+    update.human_override = true;
+    update.tags.push((TagClass::Topic, "changed".into()));
+    assert!(matches!(
+        store.upsert_note(update),
+        Err(KnowledgeError::Protected)
+    ));
+    assert!(matches!(
+        store.delete_note(id, Some(record.revision), Provenance::Human, true),
+        Err(KnowledgeError::Protected)
+    ));
+    assert_eq!(store.get_note(id).unwrap(), Some(record));
+}
+#[test]
+fn chat_log_is_immutable_via_raw_sql() {
+    let (dir, store) = setup();
+    let id = archive(&store);
+    let before = store.get_note(id).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite")).unwrap();
+    assert!(db.execute("INSERT OR REPLACE INTO notes SELECT id,library,notebook,title,slug,'changed',provenance,0,category,revision,topic FROM notes WHERE id=?1", [id.0.to_string()]).is_err());
+    assert_eq!(store.get_note(id).unwrap(), before);
+    assert!(
+        db.execute(
+            "UPDATE notes SET body_markdown='changed' WHERE id=?1",
+            [id.0.to_string()]
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute("DELETE FROM notes WHERE id=?1", [id.0.to_string()])
+            .is_err()
+    );
+    assert!(
+        db.execute(
+            "INSERT INTO note_tags(note_id,class,value) VALUES(?1,'x','x')",
+            [id.0.to_string()]
+        )
+        .is_err()
+    );
+}
+#[test]
+fn distill_updates_existing_ai_note() {
+    let (dir, store) = setup();
+    let source = archive(&store);
+    let original = store.upsert_note(note(Provenance::Ai)).unwrap();
+    let mut req = request(source);
+    req.expected_revision = Some(original.revision);
+    assert_eq!(
+        store.distill_into_category(req).unwrap(),
+        DistillOutcome::Updated(original.id, original.revision + 1)
+    );
+    assert_eq!(
+        store.get_note(original.id).unwrap().unwrap().body_markdown,
+        "# Useful Insight\nDistilled"
+    );
+    let mut stale = request(source);
+    stale.expected_revision = Some(original.revision);
+    assert!(matches!(
+        store.distill_into_category(stale),
+        Err(KnowledgeError::StaleRevision)
+    ));
+    assert_link(&dir, original.id, source);
+}
+#[test]
+fn distill_skips_human_note() {
+    let (dir, store) = setup();
+    let source = archive(&store);
+    let original = store.upsert_note(note(Provenance::Human)).unwrap();
+    assert_eq!(
+        store.distill_into_category(request(source)).unwrap(),
+        DistillOutcome::SkippedProtected(original.id)
+    );
+    assert_link(&dir, original.id, source);
+    assert_eq!(store.get_note(original.id).unwrap(), Some(original));
+}
+#[test]
+fn distill_creates_with_derived_from_link() {
+    let (dir, store) = setup();
+    let source = archive(&store);
+    let DistillOutcome::Created(id) = store.distill_into_category(request(source)).unwrap() else {
+        panic!("expected creation")
+    };
+    let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite")).unwrap();
+    let count: u32 = db
+        .query_row(
+            "SELECT count(*) FROM note_links WHERE src=?1 AND dst=?2 AND kind='derived-from'",
+            [id.0.to_string(), source.0.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+fn assert_link(dir: &TempDir, id: NoteId, source: NoteId) {
+    let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite")).unwrap();
+    let count: u32 = db
+        .query_row(
+            "SELECT count(*) FROM note_links WHERE src=?1 AND dst=?2 AND kind='derived-from'",
+            [id.0.to_string(), source.0.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
+#[test]
+fn distill_skips_system_and_read_only_notes() {
+    for read_only in [false, true] {
+        let (dir, store) = setup();
+        let source = archive(&store);
+        let original = store.upsert_note(note(Provenance::Ai)).unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite")).unwrap();
+        db.execute(
+            "UPDATE notes SET provenance=?1, read_only=?2 WHERE id=?3",
+            rusqlite::params!["\"System\"", read_only, original.id.0.to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            store.distill_into_category(request(source)).unwrap(),
+            DistillOutcome::SkippedProtected(original.id)
+        );
+        assert_link(&dir, original.id, source);
+    }
+}
+#[test]
+fn distill_title_is_capped_on_character_boundary() {
+    let (_dir, store) = setup();
+    let source = archive(&store);
+    let mut req = request(source);
+    req.title = format!("{}é", "a".repeat(199));
+    let DistillOutcome::Created(id) = store.distill_into_category(req).unwrap() else {
+        panic!("expected creation")
+    };
+    assert_eq!(store.get_note(id).unwrap().unwrap().title, "a".repeat(199));
+}

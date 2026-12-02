@@ -72,6 +72,7 @@ impl User {
         PasskeyUser {
             id: self.id,
             name: self.name.clone(),
+            enabled: self.enabled,
         }
     }
 }

@@ -18,7 +18,7 @@ use noko_plugin::{
 use semver::Version;
 
 // Expected identifiers from the Phase 6 catalog contract.
-const EXPECTED_BUILTINS: [&str; 66] = [
+const EXPECTED_BUILTINS: [&str; 68] = [
     "noko/private-workflow",
     "noko/workflow-create-register-run",
     "noko/chat-reply-worker",
@@ -36,6 +36,7 @@ const EXPECTED_BUILTINS: [&str; 66] = [
     "noko/codex-sdk-worker",
     "noko/claude-sdk-worker",
     "noko/cursor-sdk-worker",
+    "noko/typesafe-decision",
     "noko/time-signal",
     "noko/utterance-match",
     "noko/home-assistant-read",
@@ -66,6 +67,7 @@ const EXPECTED_BUILTINS: [&str; 66] = [
     "noko/array-gather",
     "noko/kv-set",
     "noko/kv-get",
+    "noko/kiro-sdk-worker",
     "noko/kv-delete",
     "noko/kv-list",
     "noko/cache-configure",
@@ -224,6 +226,7 @@ impl Fixture {
             .actions()
             .iter()
             .map(|hook| &hook.executable)
+            .chain(typed.commands().iter().map(|hook| &hook.executable))
             .chain(typed.events().iter().map(|hook| &hook.executable))
             .chain(typed.startup().iter().map(|hook| &hook.executable))
         {
@@ -695,4 +698,93 @@ fn command_resolution_is_unambiguous_and_pinned() {
         ),
         Ok(())
     );
+}
+
+#[test]
+fn command_resolution_disabled_unavailable_and_approved_binary() {
+    let fixture = Fixture::new();
+    let input = format!(
+        "{}[[commands]]\nname='reader'\nexecutable='noko-reader'\n",
+        manifest("reader-plugin", "reader")
+    );
+    let root = fixture.link(&fixture.user, "reader-plugin", &input);
+    let stores = fixture.stores();
+    let resolver = PluginResolver::new(&stores, &fixture.admission);
+    let resolved = resolver.resolve_command("reader").unwrap();
+    assert_eq!(
+        resolved.pinned_executable(),
+        fixture.approved.join("noko-reader")
+    );
+    assert_eq!(
+        resolved.storage_paths(),
+        &fixture.user.paths(&id("reader-plugin"))
+    );
+    fixture.disable(&fixture.user, "reader-plugin");
+    assert!(matches!(
+        resolver.resolve_command("reader"),
+        Err(PluginResolutionError::Disabled)
+    ));
+    PluginLifecycle::new(&fixture.user, &fixture.admission)
+        .enable(&id("reader-plugin"), now())
+        .unwrap();
+    fs::write(root.join(MANIFEST_FILE), "changed").unwrap();
+    assert!(matches!(
+        resolver.resolve_command("reader"),
+        Err(PluginResolutionError::RegistrationUnavailable)
+    ));
+}
+
+/// Covers PluginSystem.lean `resolveExecTarget` active and ambiguous selection.
+#[test]
+fn available_command_candidates_are_scoped_suppressed_and_ambiguous() {
+    use noko_plugin::resolution::{AvailableCommandPackage, ResolvedExecTarget};
+    let fixture = Fixture::new();
+    let text = |id| {
+        format!(
+            "{}[[commands]]\nname='reader'\nexecutable='bin/inspect'\n",
+            manifest(id, id)
+        )
+    };
+    let first = PluginManifest::parse(&text("available-one")).unwrap();
+    let second = PluginManifest::parse(&text("available-two")).unwrap();
+    let stores = fixture.stores();
+    let resolver = PluginResolver::new(&stores, &fixture.admission);
+    let one = AvailableCommandPackage {
+        store: &fixture.user,
+        manifest: &first,
+        auto_install_suppressed: false,
+    };
+    let two = AvailableCommandPackage {
+        store: &fixture.project,
+        manifest: &second,
+        auto_install_suppressed: false,
+    };
+    let candidates = [one, two];
+    assert!(matches!(
+        resolver.resolve_command_with_available("reader", &candidates),
+        Err(PluginResolutionError::AmbiguousBinding)
+    ));
+    assert!(matches!(
+        resolver.resolve_command_with_available("reader", &candidates[..1]),
+        Ok(ResolvedExecTarget::Available { .. })
+    ));
+    fixture.link(&fixture.user, "available-one", &text("available-one"));
+    assert!(matches!(
+        resolver.resolve_command_with_available("reader", &candidates),
+        Err(PluginResolutionError::AmbiguousBinding)
+    ));
+    fixture.disable(&fixture.user, "available-one");
+    assert!(matches!(
+        resolver.resolve_command_with_available("reader", &candidates[..1]),
+        Err(PluginResolutionError::Disabled)
+    ));
+    let suppressed = [AvailableCommandPackage {
+        store: &fixture.project,
+        manifest: &second,
+        auto_install_suppressed: true,
+    }];
+    assert!(matches!(
+        resolver.resolve_command_with_available("reader", &suppressed),
+        Err(PluginResolutionError::Disabled)
+    ));
 }

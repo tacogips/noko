@@ -274,7 +274,7 @@ fn reinstall_prepares_data_after_recovering_a_committed_purge() {
         Err(RegistryError::PendingInstalledTransaction)
     ));
     let reinstalled = lifecycle
-        .replace_admitted(&header, None, when, InstallOptions::default())
+        .replace_admitted(&header, None, when, InstallOptions::default(), None)
         .unwrap();
 
     for path in [

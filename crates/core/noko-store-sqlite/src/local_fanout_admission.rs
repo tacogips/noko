@@ -93,11 +93,20 @@ impl SqliteStore {
             local_fanout::guard(tx, expected, wave, owner, generation)?;
             local_fanout::pinned(tx, expected, wave)?;
             let branch = wave.branches.iter().find(|branch| &branch.reservation.key == key).ok_or_else(invalid)?;
+            if branch.reservation.metadata.get("dispatchVersion").is_some() {
+                let dispatch = crate::local_fanout_deps::dispatch(branch)?;
+                if crate::local_fanout_deps::receipt(tx, key)?.is_some_and(|r| r.status == noko_session::LocalFanoutStatus::Skipped) { return Err(invalid()); }
+                for dependency in &dispatch.depends_on {
+                    let other = wave.branches.iter().find(|b| crate::local_fanout_deps::dispatch(b).is_ok_and(|d| d.branch_id == *dependency)).ok_or_else(invalid)?;
+                    if !crate::local_fanout_deps::receipt(tx, &other.reservation.key)?.is_some_and(|r| r.status == noko_session::LocalFanoutStatus::Completed) { return Err(invalid()); }
+                }
+            }
+            let callee = local_fanout::wave_callee(wave)?;
             if child_generation.is_empty() || initial.session_id != branch.reservation.child_session_id
                 || initial.parent_session_id.as_ref() != Some(&expected.session_id)
-                || initial.root_session_id != expected.root_session_id || initial.workflow_id != expected.workflow_id
+                || initial.root_session_id != expected.root_session_id || initial.workflow_id != *callee.as_ref().map_or(&expected.workflow_id, |pin| &pin.workflow_id)
                 || initial.status != SessionStatus::Created || initial.failure_kind.is_some()
-                || initial.current_step_id.as_ref() != Some(&wave.entry) || wave.entry == wave.join
+                || initial.current_step_id.as_ref() != Some(callee.as_ref().map_or(&wave.entry, |pin| &pin.entry_step_id)) || (callee.is_none() && wave.entry == wave.join)
                 || !initial.executions.is_empty() || !initial.messages.is_empty() || initial.recovery_lineage.is_some()
             { return Err(invalid()); }
             let bytes = serde_json::to_string(initial).map_err(backend)?;
@@ -105,7 +114,11 @@ impl SqliteStore {
             let stored: Option<String> = tx.connection().query_row("SELECT initial_json FROM workflow_local_fanout_children WHERE invocation_key=?1 AND parent_session_id=?2", params![key.0, expected.session_id.as_str()], |row| row.get(0)).optional().map_err(backend)?;
             let entry = journal::reserve(tx, &branch.reservation)?;
             if entry.is_fenced() { return Err(invalid()); }
-            let admission = serde_json::json!({"entry":wave.entry,"input":wave.input,"item":branch.item,"context":wave.context});
+            let mut admission = serde_json::json!({"entry":wave.entry,"input":wave.input,"item":branch.item,"context":wave.context});
+            if let Some(pin) = &callee {
+                admission["calleeDigest"] = serde_json::json!(pin.definition_digest);
+                admission["calleeAuthority"] = serde_json::json!(pin.authority);
+            }
             if let Some(stored) = stored {
                 let stored: SessionSnapshot = serde_json::from_str(&stored).map_err(backend)?;
                 if stored != *initial || session::admission::read(tx, &initial.session_id)?.as_ref() != Some(&admission) { return Err(invalid()); }
@@ -122,7 +135,7 @@ impl SqliteStore {
             }
             if entry.phase != NestedInvocationPhase::Prepared { return Err(invalid()); }
             let (workflow, _) = session::load_owned(tx, &expected.session_id, owner)?.ok_or_else(invalid)?;
-            attempt_proof::create_claimed_in(tx, initial, owner, &workflow, &admission, child_generation)?;
+            attempt_proof::create_claimed_in(tx, initial, owner, callee.as_ref().map_or(workflow.as_str(), |pin| pin.workflow_id.as_str()), &admission, child_generation)?;
             tx.connection().execute("INSERT INTO workflow_local_fanout_children VALUES (?1,?2,?3)", params![key.0,expected.session_id.as_str(),bytes]).map_err(backend)?;
             tx.connection().execute("INSERT INTO workflow_local_fanout_child_claims VALUES (?1,?2,?3,?4,?5,?6)", params![initial.session_id.as_str(),expected.session_id.as_str(),owner,generation,wave.execution.as_str(),child_generation]).map_err(backend)?;
             Ok(initial.clone())

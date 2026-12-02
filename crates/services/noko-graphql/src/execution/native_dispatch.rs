@@ -47,6 +47,14 @@ pub trait NativeHost: Send + Sync + 'static {
     ) -> Result<Option<Arc<noko_adapter::LinuxBroker>>, ExecutionRejection> {
         Ok(None)
     }
+    /// Explicit host provision for Apple Container dispatch.
+    #[cfg(target_os = "macos")]
+    fn apple_admission(
+        &self,
+        _node: &NodeId,
+    ) -> Result<Option<Arc<noko_sandbox::AppleContainerAdmission>>, ExecutionRejection> {
+        Ok(None)
+    }
 }
 
 /// Adds native routes while retaining the host factory's catalog and other routes.
@@ -83,13 +91,32 @@ impl NativeDispatchFactory {
                 return Err(invalid());
             };
             let inputs = self.host.inputs(node_id)?;
-            let adapter = bind_native_node(
+            #[cfg(target_os = "macos")]
+            let admission = self.host.apple_admission(node_id)?;
+            #[cfg(target_os = "macos")]
+            let result = match admission {
+                Some(admission) => noko_adapter::bind_native_node_with_apple_admission(
+                    payload,
+                    inputs.config,
+                    &inputs.environment,
+                    &inputs.inventory,
+                    admission,
+                ),
+                None => bind_native_node(
+                    payload,
+                    inputs.config,
+                    &inputs.environment,
+                    &inputs.inventory,
+                ),
+            };
+            #[cfg(not(target_os = "macos"))]
+            let result = bind_native_node(
                 payload,
                 inputs.config,
                 &inputs.environment,
                 &inputs.inventory,
-            )
-            .map_err(|error| match error {
+            );
+            let adapter = result.map_err(|error| match error {
                 NativeBindError::AppleContainerUnsupported => ExecutionRejection {
                     code: "INVALID_EXECUTION".into(),
                     message: "Apple Container is not admitted".into(),
@@ -190,6 +217,16 @@ impl NativeMonitoredRoutes {
 }
 
 impl StepExecutionDriver for NativeMonitoredRoutes {
+    fn external_callees(
+        &self,
+    ) -> Option<&dyn noko_runner::runner::fanout::external::ExternalCalleeResolver> {
+        self.base.external_callees()
+    }
+
+    fn max_fanout_concurrency(&self) -> usize {
+        self.base.max_fanout_concurrency()
+    }
+
     fn requires_step_teardown_proof(&self, step: &ValidatedStep) -> bool {
         self.driver(step).requires_step_teardown_proof(step)
     }
@@ -442,6 +479,112 @@ mod tests {
 
     struct Unused;
 
+    impl noko_runner::dispatch::BackendEventReceipt for Unused {
+        fn persist<'a>(
+            &'a self,
+            _: &'a noko_runner::dispatch::ObservedBackendEvent,
+        ) -> noko_session::AdapterFuture<'a, ()> {
+            unreachable!()
+        }
+    }
+
+    impl noko_runner::runner::fanout::external::ExternalCalleeResolver for Unused {
+        fn resolve(
+            &self,
+            _: &noko_runner::runner::fanout::external::CalleeRequest<'_>,
+        ) -> Result<
+            noko_runner::runner::fanout::external::CalleeDefinition,
+            noko_runner::runner::fanout::external::CalleeResolutionError,
+        > {
+            unreachable!()
+        }
+        fn validation_context(&self) -> noko_workflow::validate::ValidationContext<'_> {
+            unreachable!()
+        }
+        fn driver(
+            &self,
+            _: &noko_runner::preflight::ValidatedRun,
+            _: &NodePayloads,
+        ) -> Result<
+            Arc<dyn StepExecutionDriver>,
+            noko_runner::runner::fanout::external::CalleeResolutionError,
+        > {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn max_concurrency_caps_fanout_wave() {
+        use std::os::unix::fs::PermissionsExt;
+        let leaf = || MonitoredDriver {
+            nodes: Default::default(),
+            clock: Arc::new(SystemClock),
+            receipt: Arc::new(Unused),
+            observer: None,
+            follow_up: None,
+            workspace_probe: None,
+            output: Arc::new(Unused),
+        };
+        static BASE: std::sync::OnceLock<
+            noko_runner::runner::fanout::external::WithExternalCallees<MonitoredDriver>,
+        > = std::sync::OnceLock::new();
+        let base =
+            BASE.get_or_init(
+                || noko_runner::runner::fanout::external::WithExternalCallees {
+                    inner: leaf(),
+                    resolver: Arc::new(Unused),
+                },
+            );
+        assert!(base.external_callees().is_some());
+        let routes = NativeMonitoredRoutes {
+            nodes: Default::default(),
+            base: Arc::new(super::super::launch::launch_overrides::CappedDriver {
+                inner: base,
+                cap: 4,
+            }),
+            native: leaf(),
+        };
+        let workflow = workflow(json!({"id":"test","nodes":[{"id":"n","kind":"projection"}]}));
+        let dispatch = BaseFactory(Arc::new(routes))
+            .driver(&workflow, &NodePayloads::new())
+            .unwrap();
+        let root = std::env::temp_dir().join(format!("noko-wrapper-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = noko_store_sqlite::SqliteStore::from_database(
+            noko_store_sqlite::schema::open(&root.canonicalize().unwrap()).unwrap(),
+        );
+        let witness = super::super::route_witness::WitnessDriver {
+            driver: &dispatch,
+            registration: None,
+            factory: &Unused,
+            store: &store,
+            owner: "test",
+            gather: None,
+            fanout_cap: None,
+        };
+        assert!(witness.external_callees().is_some());
+        assert_eq!(witness.max_fanout_concurrency(), 4);
+        let capped_witness = super::super::route_witness::WitnessDriver {
+            fanout_cap: Some(1),
+            ..witness
+        };
+        assert_eq!(capped_witness.max_fanout_concurrency(), 1);
+        let capped = super::super::launch::launch_overrides::CappedDriver {
+            inner: &dispatch,
+            cap: 1,
+        };
+        assert!(capped.external_callees().is_some());
+        assert_eq!(capped.max_fanout_concurrency(), 1);
+        let uncapped = super::super::launch::launch_overrides::CappedDriver {
+            inner: &dispatch,
+            cap: usize::MAX,
+        };
+        assert_eq!(uncapped.max_fanout_concurrency(), 4);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     impl NativeHost for Unused {
         fn inputs(&self, _: &NodeId) -> Result<NativeInputs, ExecutionRejection> {
             unreachable!("no native node may be bound")
@@ -530,6 +673,14 @@ mod tests {
     }
 
     impl StepExecutionDriver for Unused {
+        fn external_callees(
+            &self,
+        ) -> Option<&dyn noko_runner::runner::fanout::external::ExternalCalleeResolver> {
+            Some(self)
+        }
+        fn max_fanout_concurrency(&self) -> usize {
+            3
+        }
         fn execute_and_validate<'a>(
             &'a self,
             _: &'a ValidatedStep,

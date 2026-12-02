@@ -13,6 +13,8 @@ pub enum Backend {
     CodexAgent,
     ClaudeCodeAgent,
     CursorCliAgent,
+    #[serde(alias = "kiroAcpAgent")]
+    KiroAcpAgent,
     #[serde(rename = "official/openai-sdk")]
     OpenAi,
     #[serde(rename = "official/anthropic-sdk")]
@@ -26,7 +28,7 @@ impl Backend {
     fn cli(&self) -> bool {
         matches!(
             self,
-            Self::CodexAgent | Self::ClaudeCodeAgent | Self::CursorCliAgent
+            Self::CodexAgent | Self::ClaudeCodeAgent | Self::CursorCliAgent | Self::KiroAcpAgent
         )
     }
 }

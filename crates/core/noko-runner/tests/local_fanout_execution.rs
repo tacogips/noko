@@ -108,7 +108,8 @@ impl StepExecutionDriver for Driver {
                     ..Default::default()
                 },
                 target_step_id: StepId::new("work").unwrap(),
-                external: false,
+                external: None,
+                read_only: false,
             }),
         })
     }
@@ -153,6 +154,51 @@ impl ClaimedSessionStore for DefaultClaim {
 
 struct Interrupt<'a>(&'a dyn ClaimedSessionStore, bool);
 impl ClaimedSessionStore for Interrupt<'_> {
+    fn verify_local_fanout_wave(
+        &self,
+        a: &SessionSnapshot,
+        w: &noko_session::LocalFanoutWave,
+    ) -> Result<(), StoreError> {
+        self.0.verify_local_fanout_wave(a, w)
+    }
+    fn read_local_fanout_receipts(
+        &self,
+        a: &SessionSnapshot,
+        w: &noko_session::LocalFanoutWave,
+    ) -> Result<
+        Vec<(
+            noko_session::InvocationKey,
+            noko_session::LocalFanoutReceipt,
+        )>,
+        StoreError,
+    > {
+        self.0.read_local_fanout_receipts(a, w)
+    }
+    fn skip_local_fanout_branch(
+        &self,
+        a: &SessionSnapshot,
+        w: &noko_session::LocalFanoutWave,
+        k: &noko_session::InvocationKey,
+        r: &noko_session::LocalFanoutReceipt,
+    ) -> Result<noko_session::NestedInvocation, StoreError> {
+        self.0.skip_local_fanout_branch(a, w, k, r)
+    }
+    fn fence_local_fanout(
+        &self,
+        a: &SessionSnapshot,
+        w: &noko_session::LocalFanoutWave,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        self.0.fence_local_fanout(a, w, reason)
+    }
+    fn hold_local_fanout(
+        &self,
+        a: &SessionSnapshot,
+        w: &noko_session::LocalFanoutWave,
+    ) -> Result<(), StoreError> {
+        self.0.hold_local_fanout(a, w)
+    }
+
     fn save_claimed(&self, a: &SessionSnapshot, b: &SessionSnapshot) -> Result<(), StoreError> {
         self.0.save_claimed(a, b)
     }
@@ -272,11 +318,11 @@ async fn admitted_child_relinks_after_bind_failure() {
 }
 
 #[tokio::test]
-async fn failing_child_leaves_parent_staged_without_receipt() {
+async fn failing_child_leaves_parent_staged_with_receipt() {
     reopen_scenario(false, true).await;
 }
 
-async fn reopen_scenario(fail_bind: bool, fail_child: bool) {
+pub(crate) async fn reopen_scenario(fail_bind: bool, fail_child: bool) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -361,7 +407,7 @@ async fn reopen_scenario(fail_bind: bool, fail_child: bool) {
             let invocation = claim
                 .reserve_local_fanout(&staged, &wave, &branch.reservation.key)
                 .unwrap();
-            assert!(invocation.terminal_receipt_digest.is_none());
+            assert!(invocation.terminal_receipt_digest.is_some());
             return;
         }
         assert_eq!(

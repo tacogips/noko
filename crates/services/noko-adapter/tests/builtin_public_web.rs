@@ -367,7 +367,7 @@ async fn response_result_is_typed_sanitized_and_distinguishes_cancellation() {
     assert_eq!(fetcher.0.load(Ordering::SeqCst), 8);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn authored_page_and_response_timing_honor_host_ceiling() {
     let fetcher = Fake::default();
     let small = Duration::from_millis(15);

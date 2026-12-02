@@ -224,7 +224,8 @@ All SQLite-backed stores (`session`, `routine`, `bot`, `ask`, `work`, `specialis
 
 ### 6.2 Differential Testing Flow (`noko-formal-harness`)
 
-1. **Oracle protocol**: `formal/Oracle/Main.lean` reads JSONL `{"module": "...", "fn": "...", "args": [...]}` and outputs `{"ok": true, "result": ...}` (exact integers serialized as strings where 64-bit precision requires it).
+1. **Oracle protocol**: `formal/Oracle/Main.lean` reads JSONL `{"id": 1, "module": "...", "fn": "...", "args": {"name": ...}}` and outputs `{"id": 1, "ok": true, "result": ...}` or an error reply. Arguments use binder names; anonymous binders use `argN` (zero-based). Exact integers are serialized as strings where 64-bit precision requires it. `noko-oracle --registry` lists registered entries; `--examples` checks the registered examples. The strict input scanner delegates parsing to Lean core `Json.parse`, which is partial and belongs to the trusted runtime boundary.
+   The architectural decision for an `Except` value inside `result` is the uniform wire shape `{"ok": v}` for success or `{"error": e}` for failure; this is distinct from the outer protocol reply. All oracle boundary codecs use this uniform representation.
 2. **Two-tier CI execution**:
    - **Always-on (`cargo nextest run`)**: Differential tests compare Rust functions against committed boundary/property vectors in `testdata/formal/*.jsonl` (runs even where Lean is not installed).
    - **Live oracle (`NOKO_FORMAL_ORACLE=1 cargo nextest run`)**: Streams `proptest`-generated inputs directly through `formal/Oracle` and asserts exact agreement with Rust.
@@ -249,3 +250,9 @@ The following concerns are tested empirically via `cargo nextest` unit, integrat
 - [architecture.md](architecture.md) — Crate boundaries and module ownership
 - [decisions.md](decisions.md) — Binding owner decisions `D15`, `D17`, `D18`, `D19`, `D20`, `D21`
 - [dependencies.md](dependencies.md) — Lean 4.36.0 and Rust verification toolchain
+
+Coverage is invoked with `bash formal/scripts/coverage.sh Common` or `bash formal/scripts/coverage.sh all`; the latter writes `formal/.lake/oracle-coverage-inventory.tsv` in sorted order. A nonzero status means coverage is incomplete.
+
+### Recursive oracle registrations
+
+Recursive registrations carry `-- oracle-recursion: <kind>; bound; proof` and a named theorem. The shared `Oracle.Fuel` kernel supplies saturation and clamp lemmas. Bounds include watchdog traces at 65,536, Cron window and search fuel at 1,048,576, and recursive value nesting at 4,096. Full-horizon Cron relies on proofs and small-window oracle cases. Coverage reached 818/818; `formal:verify` is green.

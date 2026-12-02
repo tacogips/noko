@@ -11,7 +11,8 @@ use axum::{Extension, Router};
 use hyper::server::conn::http1;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use tokio::{
-    net::{TcpListener, TcpStream},
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
     task::JoinSet,
     time::{Instant, timeout, timeout_at},
 };
@@ -19,7 +20,29 @@ use tokio_util::sync::CancellationToken;
 
 use crate::application::{Connection, HttpApplication};
 
+#[cfg(unix)]
+mod unix;
 mod wire;
+#[cfg(unix)]
+pub use unix::{bind_private_unix, serve_unix};
+
+enum Peer {
+    Tcp(SocketAddr),
+    #[cfg(unix)]
+    Unix {
+        uid: u32,
+    },
+}
+
+impl Peer {
+    fn address(self) -> SocketAddr {
+        match self {
+            Self::Tcp(address) => address,
+            #[cfg(unix)]
+            Self::Unix { uid: _uid } => SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        }
+    }
+}
 use wire::{Head, PolicyIo, read_head, write_error};
 
 /// Raw request line and headers budget, including their final CRLF separator.
@@ -89,7 +112,7 @@ pub async fn serve(
                     Ok(next) => next,
                     Err(error) => break Err(error),
                 };
-                tasks.spawn(serve_connection(stream, peer, read_timeout, router.clone(), connections.child_token()));
+                tasks.spawn(serve_connection(stream, Peer::Tcp(peer), read_timeout, router.clone(), connections.child_token()));
             }
         }
     };
@@ -106,9 +129,9 @@ pub async fn serve(
     result
 }
 
-async fn serve_connection(
-    mut stream: TcpStream,
-    peer: SocketAddr,
+async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    peer: Peer,
     read_timeout: Duration,
     router: Router,
     cancelled: CancellationToken,
@@ -133,7 +156,7 @@ async fn serve_connection(
     };
     let io = TokioIo::new(PolicyIo::new(stream, prefix));
     let service = TowerToHyperService::new(router.layer(Extension(Connection {
-        peer,
+        peer: peer.address(),
         deadline,
         cancelled,
     })));

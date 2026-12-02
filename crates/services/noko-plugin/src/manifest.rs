@@ -6,10 +6,18 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub(crate) use validate::reserved_name;
 pub use validate::{Executable, PluginId};
 
 /// Manifest filename within each plugin root.
 pub const MANIFEST_FILE: &str = "noko-plugin.toml";
+
+/// Event subscription reserved for long-lived source streams.
+pub const STREAM_EVENT: &str = "source.stream";
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
 
 /// A structurally and semantically validated plugin manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -96,6 +104,13 @@ pub struct Action {
     pub timeout_seconds: Option<u64>,
 }
 
+impl Action {
+    /// The deadline in seconds, defaulting to 120 seconds.
+    pub fn effective_timeout_seconds(&self) -> u64 {
+        self.timeout_seconds.unwrap_or(120)
+    }
+}
+
 /// A CLI command with a fixed executable and argument prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +125,54 @@ pub struct Command {
     pub host_scopes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
+    /// Global flag grammar used to authorize subcommand paths.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_flags"
+    )]
+    pub flags: Option<Vec<CommandFlag>>,
+}
+
+fn deserialize_flags<'de, D>(deserializer: D) -> Result<Option<Vec<CommandFlag>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct EmptyFlag {}
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum FlagEntry {
+        Flag(CommandFlag),
+        Empty(EmptyFlag),
+    }
+
+    let entries = Vec::<FlagEntry>::deserialize(deserializer)?;
+    if matches!(entries.as_slice(), [FlagEntry::Empty(_)]) {
+        return Ok(Some(Vec::new()));
+    }
+    entries
+        .into_iter()
+        .map(|entry| match entry {
+            FlagEntry::Flag(flag) => Ok(flag),
+            FlagEntry::Empty(_) => Err(serde::de::Error::custom(
+                "an empty flags table must be the only entry",
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// A declared global flag, without the leading `--`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandFlag {
+    pub name: String,
+    pub takes_value: bool,
+    #[serde(default)]
+    pub repeatable: bool,
 }
 
 impl Command {
@@ -117,6 +180,24 @@ impl Command {
     pub fn effective_timeout_seconds(&self) -> u64 {
         self.timeout_seconds.unwrap_or(120)
     }
+}
+
+/// Execution lifecycle for an event handler.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EventMode {
+    #[default]
+    Oneshot,
+    Stream,
+}
+
+/// Network permission granted to an event handler.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NetworkGrant {
+    #[default]
+    None,
+    Egress,
 }
 
 /// A handler for one or more declared host events.
@@ -132,6 +213,22 @@ pub struct EventHook {
     pub host_scopes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub mode: EventMode,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub network: NetworkGrant,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
+}
+
+impl EventHook {
+    /// The deadline in seconds, defaulting according to the execution mode.
+    pub fn effective_timeout_seconds(&self) -> u64 {
+        self.timeout_seconds.unwrap_or(match self.mode {
+            EventMode::Oneshot => 120,
+            EventMode::Stream => 3600,
+        })
+    }
 }
 
 /// A supervised background process declared by a plugin.
@@ -271,4 +368,75 @@ impl PluginManifest {
     pub fn startup(&self) -> &[StartupHook] {
         &self.0.startup
     }
+}
+
+/// Whether final child arguments are permitted by the configured command denials.
+///
+/// Path rules require a declared global flag grammar; malformed or undeclared
+/// leading flags fail closed. `argv` must include the manifest's fixed argument prefix.
+pub fn command_allowed(command: &Command, argv: &[String], denials: &[String]) -> bool {
+    let mut paths = Vec::new();
+    for rule in denials {
+        let parts: Vec<_> = rule.split_whitespace().collect();
+        if parts.is_empty()
+            || parts.join(" ") != *rule
+            || parts.iter().any(|part| !validate::valid_slug(part))
+        {
+            return false;
+        }
+        if parts[0] == command.name {
+            if parts.len() == 1 {
+                return false;
+            }
+            paths.push(parts);
+        }
+    }
+    if paths.is_empty() {
+        return true;
+    }
+    let Some(flags) = &command.flags else {
+        return false;
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut index = 0;
+    while let Some(arg) = argv.get(index) {
+        if !arg.starts_with('-') {
+            break;
+        }
+        let Some(raw) = arg.strip_prefix("--") else {
+            return false;
+        };
+        let (name, inline) = raw
+            .split_once('=')
+            .map_or((raw, None), |(n, v)| (n, Some(v)));
+        let Some(flag) = flags.iter().find(|flag| flag.name == name) else {
+            return false;
+        };
+        if (!flag.repeatable && !seen.insert(name)) || (!flag.takes_value && inline.is_some()) {
+            return false;
+        }
+        if flag.takes_value {
+            if inline.is_some_and(str::is_empty) {
+                return false;
+            }
+            if inline.is_none() {
+                index += 1;
+                if argv
+                    .get(index)
+                    .is_none_or(|v| v.is_empty() || v.starts_with('-'))
+                {
+                    return false;
+                }
+            }
+        }
+        index += 1;
+    }
+    let operation = &argv[index..];
+    !paths.iter().any(|rule| {
+        operation.len() >= rule.len() - 1
+            && operation
+                .iter()
+                .zip(&rule[1..])
+                .all(|(arg, part)| arg == part)
+    })
 }

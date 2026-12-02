@@ -9,6 +9,7 @@ repository.workspace = true
 # This feature is for explicit test invocations only; no production crate enables it.
 [features]
 test-hooks = []
+test-support = []
 
 [lints]
 workspace = true
@@ -43,6 +44,8 @@ tokio = { workspace = true, features = ["rt", "sync"] }
 tokio-util = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
+noko-graphql = { path = ".", features = ["test-support"] }
+noko-adapter = { path = "../noko-adapter", features = ["test-support"] }
 noko-procrun = { path = "../../foundation/noko-procrun" }
 tokio = { workspace = true, features = ["macros", "rt"] }
 noko-surface = { path = "../../core/noko-surface" }

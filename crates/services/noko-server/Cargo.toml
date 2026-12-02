@@ -54,6 +54,9 @@ noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+wiremock.workspace = true
+noko-graphql = { path = "../noko-graphql", features = ["test-support"] }
+noko-adapter = { path = "../noko-adapter", features = ["test-support"] }
 noko-gitexec = { path = "../../core/noko-gitexec" }
 tempfile.workspace = true
 

@@ -1,0 +1,38 @@
+import Oracle.Entry
+namespace Oracle.Groups.ServicesPlatform.BotDroneLifecycle
+open Lean Oracle NokoSpec.Services.BotDroneLifecycle
+
+def stateCodec : Codec.ObjectCodec DroneState := Codec.variant
+  (fun x => (match x with | .queued => "queued" | .starting => "starting" | .running => "running" | .stalled => "stalled" | .waitingUser => "waitingUser" | .disconnected => "disconnected" | .cancelling => "cancelling" | .completed => "completed" | .failedStalled => "failedStalled" | .failedError => "failedError" | .cancelled => "cancelled", Json.mkObj []))
+  [{kind := "queued", keys := [], decode := fun _ => pure .queued}, {kind := "starting", keys := [], decode := fun _ => pure .starting}, {kind := "running", keys := [], decode := fun _ => pure .running}, {kind := "stalled", keys := [], decode := fun _ => pure .stalled}, {kind := "waitingUser", keys := [], decode := fun _ => pure .waitingUser}, {kind := "disconnected", keys := [], decode := fun _ => pure .disconnected}, {kind := "cancelling", keys := [], decode := fun _ => pure .cancelling}, {kind := "completed", keys := [], decode := fun _ => pure .completed}, {kind := "failedStalled", keys := [], decode := fun _ => pure .failedStalled}, {kind := "failedError", keys := [], decode := fun _ => pure .failedError}, {kind := "cancelled", keys := [], decode := fun _ => pure .cancelled}]
+def budgetCodec : Codec.ObjectCodec WatchdogBudget := Codec.struct
+  [{name := "nudgesUsed", encode := fun x => Codec.encodeU64 x.nudgesUsed}, {name := "maxNudges", encode := fun x => Codec.encodeU64 x.maxNudges}, {name := "restartsUsed", encode := fun x => Codec.encodeU64 x.restartsUsed}, {name := "maxRestarts", encode := fun x => Codec.encodeU64 x.maxRestarts}]
+  (fun j => do return ⟨← Codec.u64 (← j.getObjVal? "nudgesUsed"), ← Codec.u64 (← j.getObjVal? "maxNudges"), ← Codec.u64 (← j.getObjVal? "restartsUsed"), ← Codec.u64 (← j.getObjVal? "maxRestarts")⟩)
+def capsCodec : Codec.ObjectCodec WorkflowCaps := Codec.struct
+  [{name := "writesWorkspace", encode := fun x => toJson x.writesWorkspace}, {name := "runsMutatingCommand", encode := fun x => toJson x.runsMutatingCommand}, {name := "mutatingPlugin", encode := fun x => toJson x.mutatingPlugin}]
+  (fun j => do return ⟨← j.getObjValAs? Bool "writesWorkspace", ← j.getObjValAs? Bool "runsMutatingCommand", ← j.getObjValAs? Bool "mutatingPlugin"⟩)
+def outputCodec : Codec.ObjectCodec StoredOutput := Codec.struct
+  [{name := "outputRefId", encode := fun x => Codec.encodeU64 x.outputRefId}, {name := "canonicalTopicId", encode := fun x => Codec.encodeU64 x.canonicalTopicId}]
+  (fun j => do return ⟨← Codec.u64 (← j.getObjVal? "outputRefId"), ← Codec.u64 (← j.getObjVal? "canonicalTopicId")⟩)
+def eventCodec : Codec.ObjectCodec DroneEvent := Codec.variant
+  (fun x => match x with | .placed => ("placed", Json.mkObj []) | .firstProgress => ("firstProgress", Json.mkObj []) | .stallDetected => ("stallDetected", Json.mkObj []) | .stallRecovered => ("stallRecovered", Json.mkObj []) | .escalationOpened => ("escalationOpened", Json.mkObj []) | .escalationAnswered => ("escalationAnswered", Json.mkObj []) | .nodeLost => ("nodeLost", Json.mkObj []) | .nodeReconnected => ("nodeReconnected", Json.mkObj []) | .cancelRequested => ("cancelRequested", Json.mkObj []) | .cancelTeardownConfirmed => ("cancelTeardownConfirmed", Json.mkObj []) | .completeOk => ("completeOk", Json.mkObj []) | .failError => ("failError", Json.mkObj []) | .watchdogTick w => ("watchdogTick", Json.mkObj [("budget", budgetCodec.encode w)]))
+  [{kind := "placed", keys := [], decode := fun _ => pure .placed}, {kind := "firstProgress", keys := [], decode := fun _ => pure .firstProgress}, {kind := "stallDetected", keys := [], decode := fun _ => pure .stallDetected}, {kind := "stallRecovered", keys := [], decode := fun _ => pure .stallRecovered}, {kind := "escalationOpened", keys := [], decode := fun _ => pure .escalationOpened}, {kind := "escalationAnswered", keys := [], decode := fun _ => pure .escalationAnswered}, {kind := "nodeLost", keys := [], decode := fun _ => pure .nodeLost}, {kind := "nodeReconnected", keys := [], decode := fun _ => pure .nodeReconnected}, {kind := "cancelRequested", keys := [], decode := fun _ => pure .cancelRequested}, {kind := "cancelTeardownConfirmed", keys := [], decode := fun _ => pure .cancelTeardownConfirmed}, {kind := "completeOk", keys := [], decode := fun _ => pure .completeOk}, {kind := "failError", keys := [], decode := fun _ => pure .failError}, {kind := "watchdogTick", keys := ["budget"], decode := fun j => do return .watchdogTick (← budgetCodec.decode (← j.getObjVal? "budget"))}]
+def statusCodec : Codec.ObjectCodec EscalationStatus := Codec.variant
+  (fun x => match x with | .pending => ("pending", Json.mkObj []) | .cancelled => ("cancelled", Json.mkObj []) | .answered id => ("answered", Json.mkObj [("optionId", Codec.encodeU64 id)]))
+  [{kind := "pending", keys := [], decode := fun _ => pure .pending}, {kind := "cancelled", keys := [], decode := fun _ => pure .cancelled}, {kind := "answered", keys := ["optionId"], decode := fun j => do return .answered (← Codec.u64 (← j.getObjVal? "optionId"))}]
+def recordCodec : Codec.ObjectCodec EscalationRecord := Codec.struct
+  [{name := "attemptId", encode := fun x => Codec.encodeU64 x.attemptId}, {name := "requestId", encode := fun x => Codec.encodeU64 x.requestId}, {name := "status", encode := fun x => statusCodec.encode x.status}]
+  (fun j => do return ⟨← Codec.u64 (← j.getObjVal? "attemptId"), ← Codec.u64 (← j.getObjVal? "requestId"), ← statusCodec.decode (← j.getObjVal? "status")⟩)
+def originCodec : Codec.ObjectCodec WorkflowOrigin := Codec.variant
+  (fun x => (match x with | .registered => "registered" | .archetype => "archetype" | .generated => "generated", Json.mkObj []))
+  [{kind := "registered", keys := [], decode := fun _ => pure .registered}, {kind := "archetype", keys := [], decode := fun _ => pure .archetype}, {kind := "generated", keys := [], decode := fun _ => pure .generated}]
+def digestCodec : Codec.ObjectCodec LaunchDigest := Codec.struct
+  [{name := "workflowDigest", encode := fun x => Codec.encodeU64 x.workflowDigest}, {name := "paramsDigest", encode := fun x => Codec.encodeU64 x.paramsDigest}, {name := "workspaceDigest", encode := fun x => Codec.encodeU64 x.workspaceDigest}, {name := "executorId", encode := fun x => Codec.encodeU64 x.executorId}, {name := "policyDigest", encode := fun x => Codec.encodeU64 x.policyDigest}]
+  (fun j => do return ⟨← Codec.u64 (← j.getObjVal? "workflowDigest"), ← Codec.u64 (← j.getObjVal? "paramsDigest"), ← Codec.u64 (← j.getObjVal? "workspaceDigest"), ← Codec.u64 (← j.getObjVal? "executorId"), ← Codec.u64 (← j.getObjVal? "policyDigest")⟩)
+def launchCodec : Codec.ObjectCodec ResolvedLaunch := Codec.struct
+  [{name := "origin", encode := fun x => originCodec.encode x.origin}, {name := "caps", encode := fun x => capsCodec.encode x.caps}, {name := "staticValid", encode := fun x => toJson x.staticValid}, {name := "policySatisfied", encode := fun x => toJson x.policySatisfied}, {name := "digest", encode := fun x => digestCodec.encode x.digest}]
+  (fun j => do return ⟨← originCodec.decode (← j.getObjVal? "origin"), ← capsCodec.decode (← j.getObjVal? "caps"), ← j.getObjValAs? Bool "staticValid", ← j.getObjValAs? Bool "policySatisfied", ← digestCodec.decode (← j.getObjVal? "digest")⟩)
+def approvalCodec : Codec.ObjectCodec ApprovalToken := Codec.struct
+  [{name := "approvedDigest", encode := fun x => digestCodec.encode x.approvedDigest}, {name := "revoked", encode := fun x => toJson x.revoked}]
+  (fun j => do return ⟨← digestCodec.decode (← j.getObjVal? "approvedDigest"), ← j.getObjValAs? Bool "revoked"⟩)
+end Oracle.Groups.ServicesPlatform.BotDroneLifecycle

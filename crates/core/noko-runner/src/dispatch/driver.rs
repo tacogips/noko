@@ -195,6 +195,16 @@ impl DispatchDriver {
 }
 
 impl StepExecutionDriver for DispatchDriver {
+    fn external_callees(
+        &self,
+    ) -> Option<&dyn crate::runner::fanout::external::ExternalCalleeResolver> {
+        self.monitored.external_callees()
+    }
+
+    fn max_fanout_concurrency(&self) -> usize {
+        self.monitored.max_fanout_concurrency()
+    }
+
     fn requires_step_teardown_proof(&self, step: &ValidatedStep) -> bool {
         self.timeout_plugin(step)
             || matches!(
@@ -237,6 +247,7 @@ impl StepExecutionDriver for DispatchDriver {
         validate_route(&self.workflow, step, snapshot, node).ok()?;
         match node {
             DispatchNode::Projection => noko_session::resolve_inbox(snapshot, &step.step.id).ok(),
+            DispatchNode::Monitored => self.monitored.history_input(step, snapshot),
             _ => None,
         }
     }

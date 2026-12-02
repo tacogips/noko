@@ -140,6 +140,7 @@ fn fixture() -> (
         )]
         .into(),
         command: Some(CommandPorts {
+            media_runner: None,
             runner: runner.clone(),
             pool: Arc::new(
                 noko_sandbox::AdmissionPool::new(
@@ -408,7 +409,11 @@ pub(crate) fn apply_driver(
         )
         .unwrap();
     let driver = composed
-        .driver_for_owner(&workflow, &trusted.payloads, owner)
+        .driver_for_owner(
+            &workflow,
+            &trusted.payloads,
+            &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test(owner),
+        )
         .unwrap();
     (temp, driver)
 }

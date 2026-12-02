@@ -52,7 +52,7 @@ pub(super) fn bind(
         || authority.tenant != event.tenant
         || authority.scope != event.scope
         || !identifier(&event.receipt)
-        || !identifier(&event.caller)
+        || !(identifier(&event.caller) || event.caller == noko_workflow::LOCAL_OWNER)
         || !identifier(&event.tenant)
         || !identifier(&event.scope)
         || event.personas.is_empty()

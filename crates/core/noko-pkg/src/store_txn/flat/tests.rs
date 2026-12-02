@@ -632,6 +632,7 @@ fn build_mixed_batch(f: &Fixture) -> (crate::package_store::StagedBatch, Vec<u8>
     fs::write(&manifest, serde_json::to_vec(&metadata).unwrap()).unwrap();
     let materialized = materialize::source(&source, &f.project, None).unwrap();
     let candidates = [Candidate {
+        registry: None,
         inspection: materialized.inspection(),
         source: materialized.source().clone(),
         branch: None,

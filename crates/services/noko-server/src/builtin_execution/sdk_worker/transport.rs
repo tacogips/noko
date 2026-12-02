@@ -29,6 +29,13 @@ const CLEANUP: Duration = Duration::from_secs(1);
 fn failure() -> AdapterError {
     AdapterError("SDK worker execution failed".into())
 }
+fn agent_failure(error: AgentError) -> AdapterError {
+    #[cfg(test)]
+    eprintln!("SDK worker agent error: {error:?}");
+    #[cfg(not(test))]
+    let _ = error;
+    failure()
+}
 struct NoPermissions;
 impl ClientHandle for NoPermissions {
     fn request_permission(
@@ -64,7 +71,7 @@ pub async fn execute(
     host_timeout: Duration,
 ) -> Result<Value, AdapterError> {
     let grant = authorized.0;
-    if cancel.is_cancelled() || host_timeout.is_zero() || (grant.kind != SdkWorkerKind::Cursor && !grant.models.contains(&config.model))
+    if cancel.is_cancelled() || host_timeout.is_zero() || !grant.models.contains(&config.model)
         || config.prompt.len().checked_add(config.system_prompt.as_ref().map_or(0, String::len)).is_none_or(|n| n > grant.max_prompt_bytes)
         || config.prompt.trim().is_empty()
         || config.max_tokens.is_some_and(|n| n == 0 || n > grant.max_tokens_ceiling)
@@ -87,20 +94,27 @@ pub async fn execute(
             Vendor::Gemini,
             Box::new(GeminiDriver::for_text_worker(transport, clock, max)),
         ),
-        SdkWorkerKind::Cursor => {
+        SdkWorkerKind::Cursor | SdkWorkerKind::Kiro => {
             if config.system_prompt.is_some()
                 || config.max_tokens.is_some()
-                || !config.model.is_empty()
                 || grant.base_url.is_some()
             {
                 return Err(failure());
             }
-            let (launcher, cwd) = grant.cursor_launcher.as_ref().ok_or_else(failure)?;
+            let (launcher, cwd) = grant.acp_launcher.as_ref().ok_or_else(failure)?;
             (
-                Vendor::CursorAcp,
+                if grant.kind == SdkWorkerKind::Cursor {
+                    Vendor::CursorAcp
+                } else {
+                    Vendor::KiroAcp
+                },
                 Box::new(
                     ConfinedAcpExecutor::new(
-                        AcpBackend::Cursor,
+                        if grant.kind == SdkWorkerKind::Cursor {
+                            AcpBackend::Cursor
+                        } else {
+                            AcpBackend::Kiro
+                        },
                         launcher.clone(),
                         cwd.clone(),
                         clock,
@@ -111,13 +125,13 @@ pub async fn execute(
         }
     };
     let mut env = EnvMap::new();
-    if vendor != Vendor::CursorAcp {
+    if !matches!(vendor, Vendor::CursorAcp | Vendor::KiroAcp) {
         env.insert(KEY.into(), grant.credential.expose_secret().into());
     }
     let session_config = SessionConfig {
         vendor,
         protocol_version: AGENT_PROTOCOL_VERSION.into(),
-        model: (vendor != Vendor::CursorAcp).then(|| config.model.clone()),
+        model: Some(config.model.clone()),
         system_prompt: config.system_prompt,
         working_dir: None,
         executable: None,
@@ -126,12 +140,13 @@ pub async fn execute(
         extra_env: Default::default(),
         base_url: grant.base_url.as_ref().map(ToString::to_string),
         provider_name: None,
-        api_key_env: (vendor != Vendor::CursorAcp).then(|| KEY.into()),
+        api_key_env: (!matches!(vendor, Vendor::CursorAcp | Vendor::KiroAcp)).then(|| KEY.into()),
         effort: None,
         web_search: false,
         // ACP denies permission requests, but only the trusted launcher can
         // confine tools that do not request permission.
-        tool_policy_preset: (vendor != Vendor::CursorAcp).then_some(ToolPolicyPreset::NoTools),
+        tool_policy_preset: (!matches!(vendor, Vendor::CursorAcp | Vendor::KiroAcp))
+            .then_some(ToolPolicyPreset::NoTools),
         permissions: PermissionMode::None,
         mcp_servers: vec![],
         vendor_session_id: None,
@@ -146,8 +161,12 @@ pub async fn execute(
     let deadline = tokio::time::Instant::now() + grant.timeout.min(host_timeout);
     let mut session = tokio::select! { biased;
         () = cancel.cancelled() => return Err(failure()),
-        _ = tokio::time::sleep_until(deadline) => return Err(failure()),
-        result = driver.open_session(session_config, Arc::new(NoPermissions)) => result.map_err(|_| failure())?,
+        _ = tokio::time::sleep_until(deadline) => {
+            #[cfg(test)]
+            eprintln!("SDK worker session setup exceeded host/grant deadline");
+            return Err(failure());
+        },
+        result = driver.open_session(session_config, Arc::new(NoPermissions)) => result.map_err(agent_failure)?,
     };
     let turn_cancel = cancel.child_token();
     let sink = BoundedSink(Mutex::new(TextAccumulator::new(grant.max_output_bytes)));
@@ -160,12 +179,18 @@ pub async fn execute(
     };
     let result = tokio::select! { biased;
         () = cancel.cancelled() => Err(failure()),
-        _ = tokio::time::sleep_until(deadline) => Err(failure()),
-        result = session.prompt(turn_cancel.clone(), input, &sink) => result.map_err(|_| failure()),
+        _ = tokio::time::sleep_until(deadline) => {
+            #[cfg(test)]
+            eprintln!("SDK worker prompt exceeded host/grant deadline");
+            Err(failure())
+        },
+        result = session.prompt(turn_cancel.clone(), input, &sink) => result.map_err(agent_failure),
     };
     turn_cancel.cancel();
     let cleanup = tokio::time::timeout(CLEANUP, session.close()).await;
     if !matches!(cleanup, Ok(Ok(()))) || cancel.is_cancelled() {
+        #[cfg(test)]
+        eprintln!("SDK worker cleanup failed or request was cancelled: {cleanup:?}");
         return Err(failure());
     }
     let result = result?;

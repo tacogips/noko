@@ -19,6 +19,7 @@ use crate::{
     providers::{ProvidersMutation, ProvidersProvider, ProvidersQuery},
     registry::WorkflowRegistryProvider,
     routine::{RoutineMutation, RoutineProvider, RoutineQuery},
+    session_views::{CliExecutionMutation, SessionViewQuery},
 };
 
 /// Host-provided executable services for the complete GraphQL profile inventory.
@@ -90,6 +91,8 @@ struct BrowserMutation(
 
 #[derive(MergedObject)]
 struct CliQuery(
+    SessionViewQuery,
+    ExecutionQuery,
     QueryRoot,
     PluginQuery,
     RoutineQuery,
@@ -104,6 +107,7 @@ struct CliMutation(
     DefinitionMutation,
     HandoverMutation,
     SessionMutation,
+    CliExecutionMutation,
 );
 
 #[derive(MergedObject)]
@@ -255,6 +259,8 @@ impl ProfileSchema {
             ),
             HostSurfaceProfile::CliLibrary => build_profile(
                 CliQuery(
+                    SessionViewQuery,
+                    ExecutionQuery(Arc::clone(&execution)),
                     QueryRoot(Arc::clone(&registry)),
                     PluginQuery(Arc::clone(&plugins)),
                     RoutineQuery(Arc::clone(&routines)),
@@ -268,6 +274,7 @@ impl ProfileSchema {
                     DefinitionMutation(Arc::clone(&definition)),
                     HandoverMutation(Arc::clone(&handover)),
                     SessionMutation(Arc::clone(&execution)),
+                    CliExecutionMutation(Arc::clone(&execution)),
                 ),
                 extra,
             ),

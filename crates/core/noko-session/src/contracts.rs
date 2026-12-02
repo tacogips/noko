@@ -240,7 +240,12 @@ pub enum RunEvent {
     LoopStall,
     BudgetExceeded,
     StepCompleted,
+    /// The session completed successfully.
     SessionCompleted,
+    /// The session reached a failed terminal state.
+    SessionFailed,
+    /// The session was cancelled.
+    SessionCancelled,
     StallDetected {
         idle_seconds: u64,
         consecutive_nudges: u32,

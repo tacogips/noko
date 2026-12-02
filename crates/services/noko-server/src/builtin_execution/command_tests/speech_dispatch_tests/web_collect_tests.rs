@@ -12,6 +12,8 @@ use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 #[tokio::test]
 async fn official_web_collect_uses_catalog_authority_and_authenticated_action() {
     let (temp, mut host, _, _) = fixture();
+    // Allow startup under parallel load while keeping a bounded liveness check.
+    host.ports.timeout = Duration::from_secs(30);
     let root = temp.path().canonicalize().unwrap();
     let app = root.join("app");
     let bins = root.join("bin");

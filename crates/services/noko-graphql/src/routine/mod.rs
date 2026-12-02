@@ -1,5 +1,5 @@
 //! Isolated routine GraphQL domain with host-owned persistence and event authority.
-use crate::Scope;
+use crate::{Scope, registry::RegistryPrincipal};
 use async_graphql::{Context, Enum, ErrorExtensions, InputObject, Object, SimpleObject};
 use noko_clock::{Clock, SystemClock};
 use noko_registry::routine::{
@@ -54,18 +54,42 @@ impl RoutineProvider {
         self: &Arc<Self>,
         operation: impl FnOnce(&mut RoutineService<'_>) -> async_graphql::Result<T> + Send + 'static,
     ) -> async_graphql::Result<T> {
+        self.with_service_as(None, operation).await
+    }
+    async fn with_service_as<T: Send + 'static>(
+        self: &Arc<Self>,
+        principal: Option<RegistryPrincipal>,
+        operation: impl FnOnce(&mut RoutineService<'_>) -> async_graphql::Result<T> + Send + 'static,
+    ) -> async_graphql::Result<T> {
         let provider = Arc::clone(self);
         run_bounded(&self.operations, move || {
             let mut store = Adapter {
                 store: &provider.store,
                 root: &provider.store_root,
+                owner: principal
+                    .as_ref()
+                    .filter(|p| !p.id.trim().is_empty())
+                    .map(|p| p.id.as_str()),
             };
+            let request_activator = provider
+                .activator
+                .as_deref()
+                .zip(principal.as_ref())
+                .filter(|(_, p)| !p.locally_trusted)
+                .map(|(inner, p)| RequestActivator {
+                    inner,
+                    principal: &p.id,
+                });
+            let activator = request_activator
+                .as_ref()
+                .map(|a| a as &dyn Activator)
+                .or_else(|| provider.activator.as_deref().map(|a| a as &dyn Activator));
             let clock = SystemClock;
             let mut service = RoutineService::new(
                 &mut store,
                 &provider.event_root,
                 &clock,
-                provider.activator.as_deref().map(|v| v as &dyn Activator),
+                activator,
                 provider
                     .bot_exists
                     .as_deref()
@@ -110,6 +134,7 @@ mod offload_tests;
 struct Adapter<'a> {
     store: &'a SqliteStore,
     root: &'a str,
+    owner: Option<&'a str>,
 }
 impl RoutineStore for Adapter<'_> {
     fn routine_store_root(&self) -> &str {
@@ -125,6 +150,11 @@ impl RoutineStore for Adapter<'_> {
             .transaction(|tx| db::list(tx, filter))
             .map_err(|e| e.to_string())
     }
+    fn owner(&self, id: &str) -> Result<Option<String>, String> {
+        self.store
+            .transaction(|tx| db::owner(tx, id))
+            .map_err(|e| e.to_string())
+    }
     fn compare_write(
         &mut self,
         id: &str,
@@ -138,7 +168,10 @@ impl RoutineStore for Adapter<'_> {
                     return Ok(false);
                 }
                 match replacement {
-                    Some(record) if expected.is_none() => db::create(tx, record)?,
+                    Some(record) if expected.is_none() => match self.owner {
+                        Some(owner) => db::create_with_owner(tx, record, owner)?,
+                        None => db::create(tx, record)?,
+                    },
                     Some(record) => {
                         if !db::update(tx, record)? {
                             return Ok(false);
@@ -158,6 +191,26 @@ impl RoutineStore for Adapter<'_> {
         } else {
             Err("routine conflict".into())
         }
+    }
+}
+
+struct RequestActivator<'a> {
+    inner: &'a (dyn Activator + Send + Sync),
+    principal: &'a str,
+}
+impl Activator for RequestActivator<'_> {
+    fn deactivate(&self, _workflow: &str) -> Result<(), String> {
+        Err("routine owner required".into())
+    }
+    fn validate_deactivation_target(&self, workflow: &str) -> Result<(), String> {
+        self.inner.validate_deactivation_target(workflow)
+    }
+    fn authorize_routine(&self, workflow: &str, owner: Option<&str>) -> Result<(), String> {
+        self.inner
+            .authorize_owned_deactivation(workflow, self.principal, owner)
+    }
+    fn deactivate_routine(&self, workflow: &str, owner: Option<&str>) -> Result<(), String> {
+        self.inner.deactivate_owned(workflow, self.principal, owner)
     }
 }
 
@@ -553,8 +606,17 @@ impl RoutineMutation {
             created_at: now,
             updated_at: now,
         };
+        let principal = ctx
+            .data_opt::<RegistryPrincipal>()
+            .filter(|p| {
+                p.locally_trusted
+                    || ctx
+                        .data_opt::<crate::console::ConsolePrincipal>()
+                        .is_some_and(|c| c.authenticated)
+            })
+            .cloned();
         self.0
-            .with_service(move |service| result(service.create(record)))
+            .with_service_as(principal, move |service| result(service.create(record)))
             .await
     }
     async fn complete_routine(
@@ -568,8 +630,17 @@ impl RoutineMutation {
             input.routine_store_root.is_some(),
             Scope::Operate,
         )?;
+        let principal = ctx
+            .data_opt::<RegistryPrincipal>()
+            .filter(|p| {
+                p.locally_trusted
+                    || ctx
+                        .data_opt::<crate::console::ConsolePrincipal>()
+                        .is_some_and(|c| c.authenticated)
+            })
+            .cloned();
         self.0
-            .with_service(move |service| {
+            .with_service_as(principal, move |service| {
                 result(service.complete_with_note(&input.routine_id, input.note))
             })
             .await

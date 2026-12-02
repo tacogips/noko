@@ -563,6 +563,29 @@ async fn index_two_schemas_preserve_search_fields_filters_and_archive_selection(
             .ends_with("Next: noko workflow package")
     );
 
+    for filter in [
+        SearchFilter {
+            tags: vec!["absent".into()],
+            ..Default::default()
+        },
+        SearchFilter {
+            backends: vec!["absent".into()],
+            ..Default::default()
+        },
+    ] {
+        let absent = discovery
+            .discover(
+                DiscoveryCommand::Search,
+                &RegistrySelection::default(),
+                &filter,
+                false,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(absent.is_empty());
+    }
+
     let registry = &read_registry_config(&world.cwd).unwrap().registries[0];
     assert!(matches!(
         find_archive(&world.cwd, &world.home, registry, None, "alpha"),

@@ -7,6 +7,27 @@ struct Fixture {
     host: HostPaths,
 }
 
+#[test]
+fn command_allows_missing_app_root_but_reserves_control_paths() {
+    let fixture = Fixture::new();
+    fs::remove_dir(&fixture.host.app_root).unwrap();
+    let mut policy = fixture.policy();
+    let admit = |policy: &SandboxPolicy| {
+        validate_with_working_access(policy, &fixture.host, PluginRootAccess::ReadOnly)
+    };
+    assert!(admit(&policy).is_ok());
+    policy.read_paths.push(fixture.host.app_root.clone());
+    assert!(admit(&policy).is_err());
+    policy.read_paths.clear();
+    policy
+        .write_paths
+        .push(fixture.host.app_root.join("operator"));
+    assert!(admit(&policy).is_err());
+    policy.write_paths.clear();
+    policy.ipc = SandboxIpcProfile::PluginIpc;
+    assert!(admit(&policy).is_err());
+}
+
 impl Fixture {
     fn new() -> Self {
         let directory = tempfile::tempdir_in("/tmp").unwrap();

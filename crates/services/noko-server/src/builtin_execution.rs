@@ -31,9 +31,11 @@ use std::{
 
 mod chat_reply;
 mod compose;
+pub use compose::{HostRoutineAuthority, host_routine_activator};
 mod git_commit;
 mod home_assistant;
 pub(crate) mod inline_catalog;
+mod local_host;
 mod media;
 mod media_projection;
 mod native_host;
@@ -43,14 +45,17 @@ pub mod sdk_worker;
 mod serving;
 mod speech;
 mod speech_binding;
+pub mod typesafe_binding;
 pub use chat_reply::{ChatReplyAuthority, OutboundConnector, OutboundMessage, OutboundResult};
 pub use git_commit::GitCommitGrant;
 pub use home_assistant::HomeAssistantGrant;
 pub use inline_catalog::{InlineCatalogFactory, InlineDispatchPorts, official_web_collect_action};
+pub use local_host::*;
 pub use media::{
     AppleTtsConfig, CommandTtsConfig, MediaArtifactReference, MediaGrant, MediaProviderGrant,
-    MediaToolGrant,
+    MediaToolGrant, MediaToolsConfig,
 };
+pub use media_projection::MediaArtifactProjector;
 #[cfg(target_os = "linux")]
 pub use native_host::LinuxNodeBroker;
 pub use native_host::ServerNativeHost;
@@ -256,14 +261,14 @@ where
     fn bind_for_owner(
         &self,
         workflow: &ValidatedWorkflow,
-        owner: &str,
+        owner: &noko_adapter::workflow_plugin::AuthenticatedOwner,
     ) -> Result<OwnedWorkflowPluginAdapter, ExecutionRejection> {
         self.bind_persona(workflow, Some(owner))
     }
     fn bind_for_inbound(
         &self,
         workflow: &ValidatedWorkflow,
-        owner: &str,
+        owner: &noko_adapter::workflow_plugin::AuthenticatedOwner,
         event: &noko_graphql::execution::TrustedInboundEvent,
         session: &noko_session::SessionId,
     ) -> Result<OwnedWorkflowPluginAdapter, ExecutionRejection> {
@@ -278,22 +283,24 @@ where
         if matches.next().is_some() {
             return Err(invalid());
         }
-        adapter.builtins = persona_router::bind(
-            grants.persona_router.as_ref(),
-            event,
-            owner,
-            origin,
-            self.catalog_origins
-                .as_ref()
-                .and_then(|origins| origins.get(id)),
-            id,
-            adapter.builtins,
-        )?;
+        if grants.persona_memory.is_some() || grants.persona_router.is_some() {
+            adapter.builtins = persona_router::bind(
+                grants.persona_router.as_ref(),
+                event,
+                owner.as_str(),
+                origin,
+                self.catalog_origins
+                    .as_ref()
+                    .and_then(|origins| origins.get(id)),
+                id,
+                adapter.builtins,
+            )?;
+        }
         if let Some(grant) = grants.chat_reply.as_ref() {
             adapter.builtins = chat_reply::bind(
                 grant,
                 event,
-                owner,
+                owner.as_str(),
                 origin,
                 id,
                 adapter.builtins,
@@ -381,6 +388,41 @@ where
     Ok(composed_factory(policy, native, Arc::new(host)))
 }
 
+/// Controls for catalog-backed execution.
+#[derive(Default)]
+pub struct ProviderControls {
+    pub local_routes: bool,
+    pub locks: Option<Arc<noko_graphql::execution::SessionExecutionLockRegistry>>,
+    pub direct_driver: Option<DirectDriverRegistration>,
+}
+
+/// Construct a catalog execution provider with optional host controls.
+pub fn catalog_provider<F, B>(
+    factory: Arc<InlineCatalogFactory>,
+    native: Arc<dyn NativeHost>,
+    ports: BuiltinPorts<F, B>,
+    controls: ProviderControls,
+) -> Result<(Arc<SqliteExecutionProvider>, Arc<dyn ExecutionFactory>), ExecutionRejection>
+where
+    F: GuardedFetch + Clone + Send + Sync + 'static,
+    B: BrowserBridge + Clone + Send + Sync + 'static,
+{
+    let store = ports.store.clone();
+    let clock = ports.clock.clone();
+    let composed = catalog_execution_factory(factory, native, ports)?;
+    let mut provider = SqliteExecutionProvider::new(store, composed.clone(), clock);
+    if controls.local_routes {
+        provider = provider.with_local_routes();
+    }
+    if let Some(locks) = controls.locks {
+        provider = provider.with_execution_locks(locks);
+    }
+    if let Some(driver) = controls.direct_driver {
+        provider = provider.with_direct_driver(driver);
+    }
+    Ok((Arc::new(provider), composed))
+}
+
 /// Install the composed execution provider into the selected server profile.
 #[must_use]
 pub fn http_application(
@@ -427,7 +469,14 @@ impl crate::HttpApplication {
         F: GuardedFetch + Clone + Send + Sync + 'static,
         B: BrowserBridge + Clone + Send + Sync + 'static,
     {
-        Self::inline_builtin_execution(ports, Some(registration)).map(|(app, _, _)| app)
+        Self::inline_builtin_execution(
+            ports,
+            ProviderControls {
+                direct_driver: Some(registration),
+                ..ProviderControls::default()
+            },
+        )
+        .map(|(app, _, _)| app)
     }
 
     /// Construct the HTTP application with trusted, inline catalog execution.
@@ -440,26 +489,19 @@ impl crate::HttpApplication {
         F: GuardedFetch + Clone + Send + Sync + 'static,
         B: BrowserBridge + Clone + Send + Sync + 'static,
     {
-        Self::inline_builtin_execution(ports, None).map(|(app, _, _)| app)
+        Self::inline_builtin_execution(ports, ProviderControls::default()).map(|(app, _, _)| app)
     }
 
     fn inline_builtin_execution<F, B>(
         ports: InlineServerPorts<F, B>,
-        registration: Option<DirectDriverRegistration>,
+        controls: ProviderControls,
     ) -> Result<CatalogExecutionParts, ExecutionRejection>
     where
         F: GuardedFetch + Clone + Send + Sync + 'static,
         B: BrowserBridge + Clone + Send + Sync + 'static,
     {
-        let store = ports.builtins.store.clone();
-        let clock = ports.builtins.clock.clone();
-        let factory = catalog_execution_factory(ports.factory, ports.native, ports.builtins)?;
-        let execution = SqliteExecutionProvider::new(store, factory.clone(), clock);
-        let execution = match registration {
-            Some(registration) => execution.with_direct_driver(registration),
-            None => execution,
-        };
-        let execution = Arc::new(execution);
+        let (execution, factory) =
+            catalog_provider(ports.factory, ports.native, ports.builtins, controls)?;
         let mut providers = ports.providers;
         providers.execution = execution.clone();
         let schema = noko_graphql::GraphqlSchema::with_full_providers(
@@ -521,11 +563,35 @@ impl crate::HttpApplication {
         F: GuardedFetch + Clone + Send + Sync + 'static,
         B: BrowserBridge + Clone + Send + Sync + 'static,
     {
-        Self::catalog_execution_parts(ports).map(|(app, execution, _)| (app, execution))
+        Self::with_catalog_execution_controls(ports, ProviderControls::default())
+    }
+
+    /// Compose catalog execution with host-provided controls.
+    pub fn with_catalog_execution_controls<F, B>(
+        ports: CatalogServerPorts<F, B>,
+        controls: ProviderControls,
+    ) -> Result<(Self, Arc<SqliteExecutionProvider>), ExecutionRejection>
+    where
+        F: GuardedFetch + Clone + Send + Sync + 'static,
+        B: BrowserBridge + Clone + Send + Sync + 'static,
+    {
+        Self::catalog_execution_parts_with_controls(ports, controls)
+            .map(|(app, execution, _)| (app, execution))
     }
 
     fn catalog_execution_parts<F, B>(
         ports: CatalogServerPorts<F, B>,
+    ) -> Result<CatalogExecutionParts, ExecutionRejection>
+    where
+        F: GuardedFetch + Clone + Send + Sync + 'static,
+        B: BrowserBridge + Clone + Send + Sync + 'static,
+    {
+        Self::catalog_execution_parts_with_controls(ports, ProviderControls::default())
+    }
+
+    fn catalog_execution_parts_with_controls<F, B>(
+        ports: CatalogServerPorts<F, B>,
+        controls: ProviderControls,
     ) -> Result<CatalogExecutionParts, ExecutionRejection>
     where
         F: GuardedFetch + Clone + Send + Sync + 'static,
@@ -551,7 +617,7 @@ impl crate::HttpApplication {
                 principals: ports.principals,
                 identity: ports.identity,
             },
-            None,
+            controls,
         )
     }
 }

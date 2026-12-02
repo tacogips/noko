@@ -126,7 +126,7 @@ pub trait KnowledgeBotService: Send + Sync {
 - `MainBot` LLM context NEVER ingests raw `DroneOutputRef` content or untrusted free-text summaries (strictly typed `DroneCompletionReceipt` only); `subscribe_output` enforces `(caller, topic)` authorization; follow-up execution Drones receive `previous_output_refs: Vec<DroneOutputRef>` directly.
 - **Resolved-Launch Approval Binding**: Policy and approval checks run on the fully resolved `ResolvedLaunchPlan` (covering registered, archetype, and generated workflows identically) and bind any required approval to the SHA-256 digest of `(workflow_digest, resolved_params, workspace_snapshot, executor, effective_d24_policy)`.
 - Concurrent mutating `GitRepo` Drones always execute in isolated git worktrees (`noko/drone-<id>`), never touching the user's checked-out working tree.
-- Zero reverse crate dependency: `noko-orchestrator` defines `RemoteDroneExecutor`, implemented by `noko-mesh` and wired at `bins/noko`.
+- Zero reverse crate dependency: `noko-orchestrator` defines `RemoteDroneExecutor`, implemented by `noko-mesh` and wired at the root package.
 
 ---
 
@@ -139,5 +139,9 @@ pub trait KnowledgeBotService: Send + Sync {
 ## Related Plans
 
 - **Previous**: `impl-plans/active/p7-tasks-knowledge-stores.md`
-- **Next**: `impl-plans/active/p7-tailcat-mesh-delegation.md`, `impl-plans/active/p7-cli-noko-root.md`
+- **Next**: `impl-plans/active/p7-tailcat-mesh-delegation.md`, `impl-plans/completed/p7-cli-noko-root.md`
 - **Depends On**: `p7-tasks-knowledge-stores.md`, `p4-runner-core.md`, `p4-node-stall-recovery.md`
+
+## 2026-12-02 evidence reconciliation
+
+Phase 7 core Rust and Lean gates are recorded in `target/IMPL-07/evidence/P7-90/` and `P7-90-FIX1/`. Task-specific extension evidence is not present in those gate logs; unchecked criteria remain open pending attribution. Deferred to IMPL-11: GitRemoteRef synchronization, remote multi-client Main Bot access, non-CLI escalation channels, and declarative Sub tool setup. Lindera awaits an approved vendored dictionary.

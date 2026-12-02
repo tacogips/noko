@@ -497,3 +497,55 @@ async fn real_bubblewrap_only_reads_the_admitted_local_fixture() {
     assert_ne!(denied.exit_code, 0);
     assert_eq!(fs::read(&fixture.credential).unwrap(), b"invented");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn general_command_argv_has_no_network_or_plugin_socket_grant() {
+    let mut fixture = Fixture::new();
+    fixture.policy.credential_paths.clear();
+    let invocation = fixture.build(CommandSpec::new(&fixture.program)).unwrap();
+    for flag in [
+        "--unshare-all",
+        "--unshare-user",
+        "--new-session",
+        "--die-with-parent",
+    ] {
+        assert!(invocation.command.args.iter().any(|arg| arg == flag));
+    }
+    assert!(
+        !invocation
+            .command
+            .args
+            .iter()
+            .any(|arg| arg == "--share-net" || arg.contains("plugin-api.sock"))
+    );
+    assert!(!invocation.mounts.iter().any(|mount| {
+        mount
+            .destination
+            .to_string_lossy()
+            .contains("plugin-api.sock")
+    }));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn plugin_argv_shares_network_only_when_granted() {
+    let mut fixture = Fixture::new();
+    let socket = fixture.host.app_root.join("plugin/plugin-api.sock");
+    fs::create_dir(socket.parent().unwrap()).unwrap();
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    fixture.policy.ipc = SandboxIpcProfile::PluginIpc;
+    fixture.policy.network = NetworkPolicy::EgressAllowed;
+    let allowed = fixture.build(CommandSpec::new(&fixture.program)).unwrap();
+    assert!(allowed.command.args.iter().any(|arg| arg == "--share-net"));
+    assert!(
+        allowed
+            .command
+            .args
+            .windows(3)
+            .any(|args| { args[0] == "--bind-fd" && args[2] == socket.to_str().unwrap() })
+    );
+    fixture.policy.network = NetworkPolicy::Denied;
+    let denied = fixture.build(CommandSpec::new(&fixture.program)).unwrap();
+    assert!(!denied.command.args.iter().any(|arg| arg == "--share-net"));
+}

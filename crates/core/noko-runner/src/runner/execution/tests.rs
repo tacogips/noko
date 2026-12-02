@@ -381,12 +381,20 @@ impl StepExecutionDriver for FailureDriver {
         panic!("failed output must not be published")
     }
 }
+struct FailureCounter(AtomicUsize);
+impl RunEndObserver for FailureCounter {
+    fn on_end(&self, event: &RunEvent) {
+        assert_eq!(*event, RunEvent::SessionFailed);
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 #[tokio::test]
 async fn timeout_and_stall_failure_kinds_are_durable() {
     for kind in [FailureKind::NodeTimeout, FailureKind::Stalled] {
         let store = MemStore::new();
         let driver = FailureDriver(kind.clone());
-        let observer = Arc::new(EndCounter(AtomicUsize::new(0)));
+        let observer = Arc::new(FailureCounter(AtomicUsize::new(0)));
         let observers: Vec<Arc<dyn RunEndObserver>> = vec![observer.clone()];
         let runtime = SequentialRun {
             store: &store,
