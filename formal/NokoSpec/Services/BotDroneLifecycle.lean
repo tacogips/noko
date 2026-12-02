@@ -238,4 +238,334 @@ theorem drift_or_revocation_blocks_mutating_launch
   · have hBeq : (tok.approvedDigest == plan.digest) = false := beq_false_of_ne hNe
     simp [canExecuteLaunch, hMut, hBeq]
 
+/-! ## D27: `serve`-Only Ephemeral Workflow-Instance Monitor & Handover Restart -/
+
+/-- Execution mode distinguishing direct CLI runs (`noko run`) from long-lived daemon (`noko serve`). -/
+inductive ExecutionMode where
+  | directRun
+  | serve
+  deriving DecidableEq, Repr
+
+/-- Role of a workflow instance in the supervision hierarchy. -/
+inductive InstanceRole where
+  | mainBot
+  | knowledgeBot
+  | drone
+  | systemSupervisor
+  deriving DecidableEq, Repr
+
+/-- Configurable policy for an ephemeral Monitor Workflow Instance (default 15m = 900s). -/
+structure MonitorConfig where
+  checkIntervalSeconds : Nat
+  maxInterventions : Nat
+  maxInstanceRestarts : Nat
+  deriving DecidableEq, Repr
+
+/-- Capabilities of a Monitor Workflow Instance (must remain side-effect-free on workspace/external). -/
+structure MonitorCapabilities where
+  writesWorkspace : Bool
+  writesExternal : Bool
+  deriving DecidableEq, Repr
+
+def isSideEffectFreeMonitor (c : MonitorCapabilities) : Bool :=
+  !c.writesWorkspace && !c.writesExternal
+
+/-- Admission predicate for attaching a Monitor Workflow Instance (`serve`-only, non-recursive, non-terminal). -/
+def canAttachMonitorInstance (mode : ExecutionMode) (role : InstanceRole)
+    (targetState : DroneState) (cfg : MonitorConfig) : Bool :=
+  mode == .serve
+    && role != .systemSupervisor
+    && !isTerminal targetState
+    && decide (cfg.checkIntervalSeconds > 0)
+
+theorem direct_run_never_attaches_monitor
+    (role : InstanceRole) (s : DroneState) (cfg : MonitorConfig) :
+    canAttachMonitorInstance .directRun role s cfg = false := by
+  simp [canAttachMonitorInstance]
+
+theorem system_supervisor_never_monitored
+    (mode : ExecutionMode) (s : DroneState) (cfg : MonitorConfig) :
+    canAttachMonitorInstance mode .systemSupervisor s cfg = false := by
+  simp [canAttachMonitorInstance]
+
+theorem terminal_target_never_attaches_monitor
+    (mode : ExecutionMode) (role : InstanceRole) (s : DroneState) (cfg : MonitorConfig) :
+    isTerminal s = true → canAttachMonitorInstance mode role s cfg = false := by
+  intro hTerm
+  simp [canAttachMonitorInstance, hTerm]
+
+/-- Target-owned durable supervision state so monitors hold zero authoritative local state. -/
+structure TargetSupervisionRecord where
+  targetEpoch : Nat
+  state : DroneState
+  teardownConfirmed : Bool
+  interventionsUsed : Nat
+  restartsUsed : Nat
+  monitorEpoch : Nat
+  hasMonitor : Bool
+  deriving DecidableEq, Repr
+
+/-- Redacted handover bundle transferred from a stalled workflow instance to its replacement. -/
+structure HandoverBundle where
+  sourceEpoch : Nat
+  redacted : Bool
+  includesSessionContext : Bool
+  includesWorkflowLogs : Bool
+  deriving DecidableEq, Repr
+
+def isValidHandoverBundle (expectedEpoch : Nat) (b : HandoverBundle) : Bool :=
+  b.redacted
+    && b.sourceEpoch == expectedEpoch
+    && b.includesSessionContext
+    && b.includesWorkflowLogs
+
+def reconcileMonitorOnTerminal (rec : TargetSupervisionRecord) : TargetSupervisionRecord :=
+  if isTerminal rec.state then
+    { rec with hasMonitor := false }
+  else
+    rec
+
+theorem terminal_target_clears_monitor (rec : TargetSupervisionRecord) :
+    isTerminal rec.state = true →
+    (reconcileMonitorOnTerminal rec).hasMonitor = false := by
+  intro hTerm
+  simp [reconcileMonitorOnTerminal, hTerm]
+
+/-- Deleting and recreating a disposable monitor preserves all durable target counters and epochs. -/
+def deleteAndRecreateMonitor (mode : ExecutionMode) (role : InstanceRole) (cfg : MonitorConfig)
+    (rec : TargetSupervisionRecord) : TargetSupervisionRecord :=
+  let deleted := { rec with hasMonitor := false }
+  { deleted with
+    hasMonitor := canAttachMonitorInstance mode role deleted.state cfg
+    monitorEpoch := deleted.monitorEpoch + 1 }
+
+theorem monitor_delete_recreate_preserves_durable_counters
+    (mode : ExecutionMode) (role : InstanceRole) (cfg : MonitorConfig)
+    (rec : TargetSupervisionRecord) :
+    let rec' := deleteAndRecreateMonitor mode role cfg rec
+    rec'.interventionsUsed = rec.interventionsUsed ∧
+    rec'.restartsUsed = rec.restartsUsed ∧
+    rec'.targetEpoch = rec.targetEpoch ∧
+    rec'.monitorEpoch = rec.monitorEpoch + 1 := by
+  simp [deleteAndRecreateMonitor]
+
+/-- Forced resume/continuation of a completed workflow session under `serve` recreates a fresh monitor. -/
+def forcedResumeTarget (mode : ExecutionMode) (role : InstanceRole) (cfg : MonitorConfig)
+    (rec : TargetSupervisionRecord) : TargetSupervisionRecord :=
+  if mode == .serve && isTerminal rec.state then
+    { rec with
+      state := .running
+      targetEpoch := rec.targetEpoch + 1
+      teardownConfirmed := false
+      hasMonitor := canAttachMonitorInstance mode role .running cfg
+      monitorEpoch := rec.monitorEpoch + 1 }
+  else
+    rec
+
+theorem forced_resume_in_serve_reattaches_monitor
+    (role : InstanceRole) (cfg : MonitorConfig) (rec : TargetSupervisionRecord) :
+    role ≠ .systemSupervisor →
+    cfg.checkIntervalSeconds > 0 →
+    isTerminal rec.state = true →
+    let rec' := forcedResumeTarget .serve role cfg rec
+    rec'.state = .running ∧
+    rec'.hasMonitor = true ∧
+    rec'.targetEpoch = rec.targetEpoch + 1 := by
+  intro hRole hInterval hTerm
+  have hRoleNe : (role != .systemSupervisor) = true := by
+    cases role <;> simp at hRole ⊢
+  dsimp only [forcedResumeTarget]
+  rw [hTerm]
+  simp [canAttachMonitorInstance, isTerminal, hRoleNe, hInterval]
+
+inductive MonitorAction where
+  | noop
+  | cleanupMonitor
+  | interveneSession
+  | requestTeardownBeforeRestart
+  | handoverRestart (newEpoch : Nat)
+  | escalateOperator
+  deriving DecidableEq, Repr
+
+/-- Helper: terminal states that never trigger instance-level handover restart. -/
+def isCleanTerminal : DroneState → Bool
+  | .completed => true
+  | .failedError => true
+  | .cancelled => true
+  | _ => false
+
+/-- Admission gate for monitor-driven recovery ticks (`serve`-only, non-recursive, positive interval, side-effect-free). -/
+def isEligibleMonitorTick (mode : ExecutionMode) (role : InstanceRole)
+    (cfg : MonitorConfig) (caps : MonitorCapabilities) : Bool :=
+  mode == .serve
+    && role != .systemSupervisor
+    && decide (cfg.checkIntervalSeconds > 0)
+    && isSideEffectFreeMonitor caps
+
+/-- Deterministic single-tick evaluation for a `serve`-only Monitor Workflow Instance. -/
+def evaluateMonitorTick
+    (mode : ExecutionMode) (role : InstanceRole) (cfg : MonitorConfig)
+    (caps : MonitorCapabilities) (rec : TargetSupervisionRecord)
+    (stalledOrExhausted : Bool) (bundle : HandoverBundle) :
+    MonitorAction × TargetSupervisionRecord :=
+  if isCleanTerminal rec.state then
+    (.cleanupMonitor, { rec with hasMonitor := false })
+  else if !isEligibleMonitorTick mode role cfg caps then
+    (.noop, rec)
+  else if rec.state == .failedStalled then
+    if rec.restartsUsed < cfg.maxInstanceRestarts then
+      if !rec.teardownConfirmed then
+        (.requestTeardownBeforeRestart, rec)
+      else if isValidHandoverBundle rec.targetEpoch bundle then
+        let nextEpoch := rec.targetEpoch + 1
+        (.handoverRestart nextEpoch,
+          { rec with
+            targetEpoch := nextEpoch
+            state := .starting
+            teardownConfirmed := false
+            interventionsUsed := 0
+            restartsUsed := rec.restartsUsed + 1 })
+      else
+        (.escalateOperator, { rec with hasMonitor := false })
+    else
+      (.escalateOperator, { rec with hasMonitor := false })
+  else if !stalledOrExhausted then
+    (.noop, rec)
+  else if rec.interventionsUsed < cfg.maxInterventions then
+    (.interveneSession, { rec with interventionsUsed := rec.interventionsUsed + 1 })
+  else if rec.restartsUsed < cfg.maxInstanceRestarts then
+    if !rec.teardownConfirmed then
+      (.requestTeardownBeforeRestart, { rec with state := .cancelling })
+    else if isValidHandoverBundle rec.targetEpoch bundle then
+      let nextEpoch := rec.targetEpoch + 1
+      (.handoverRestart nextEpoch,
+        { rec with
+          targetEpoch := nextEpoch
+          state := .starting
+          teardownConfirmed := false
+          interventionsUsed := 0
+          restartsUsed := rec.restartsUsed + 1 })
+    else
+      (.escalateOperator, rec)
+  else
+    (.escalateOperator, rec)
+
+theorem completed_target_cleans_up_monitor
+    (mode : ExecutionMode) (role : InstanceRole) (cfg : MonitorConfig)
+    (caps : MonitorCapabilities) (rec : TargetSupervisionRecord)
+    (stalled : Bool) (bundle : HandoverBundle) :
+    rec.state = .completed →
+    evaluateMonitorTick mode role cfg caps rec stalled bundle =
+      (.cleanupMonitor, { rec with hasMonitor := false }) := by
+  intro hComp
+  simp [evaluateMonitorTick, isCleanTerminal, hComp]
+
+theorem failed_stalled_triggers_handover_restart_within_budget
+    (role : InstanceRole) (cfg : MonitorConfig)
+    (caps : MonitorCapabilities) (rec : TargetSupervisionRecord)
+    (bundle : HandoverBundle) :
+    role ≠ .systemSupervisor →
+    cfg.checkIntervalSeconds > 0 →
+    isSideEffectFreeMonitor caps = true →
+    rec.state = .failedStalled →
+    rec.teardownConfirmed = true →
+    rec.restartsUsed < cfg.maxInstanceRestarts →
+    bundle.redacted = true →
+    bundle.sourceEpoch = rec.targetEpoch →
+    bundle.includesSessionContext = true →
+    bundle.includesWorkflowLogs = true →
+    (evaluateMonitorTick .serve role cfg caps rec false bundle).1 =
+      .handoverRestart (rec.targetEpoch + 1) := by
+  intro hRole hInt hFree hStalled hTd hBudget hRed hEp hSess hLogs
+  have hRoleNe : (role != .systemSupervisor) = true := by
+    cases role <;> simp at hRole ⊢
+  simp [evaluateMonitorTick, isCleanTerminal, isEligibleMonitorTick, isValidHandoverBundle,
+        hStalled, hRoleNe, hInt, hFree, hBudget, hTd, hRed, hEp, hSess, hLogs]
+
+theorem handover_restart_requires_teardown_fence_redaction_and_budget
+    (mode : ExecutionMode) (role : InstanceRole) (cfg : MonitorConfig)
+    (caps : MonitorCapabilities) (rec rec' : TargetSupervisionRecord)
+    (stalled : Bool) (bundle : HandoverBundle) (newEpoch : Nat) :
+    evaluateMonitorTick mode role cfg caps rec stalled bundle =
+      (.handoverRestart newEpoch, rec') →
+    mode = .serve ∧
+    role ≠ .systemSupervisor ∧
+    isSideEffectFreeMonitor caps = true ∧
+    rec.teardownConfirmed = true ∧
+    bundle.redacted = true ∧
+    bundle.sourceEpoch = rec.targetEpoch ∧
+    bundle.includesSessionContext = true ∧
+    bundle.includesWorkflowLogs = true ∧
+    rec.restartsUsed < cfg.maxInstanceRestarts ∧
+    newEpoch = rec.targetEpoch + 1 ∧
+    rec'.targetEpoch = rec.targetEpoch + 1 ∧
+    rec'.restartsUsed = rec.restartsUsed + 1 := by
+  intro h
+  unfold evaluateMonitorTick at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · rename_i _ hGuard
+      have hElig : isEligibleMonitorTick mode role cfg caps = true := by
+        cases hE : isEligibleMonitorTick mode role cfg caps <;> simp [hE] at hGuard
+        rfl
+      have hMode : mode = .serve := by
+        cases mode <;> simp [isEligibleMonitorTick] at hElig
+        rfl
+      have hRole : role ≠ .systemSupervisor := by
+        intro hEq
+        subst hEq
+        simp [isEligibleMonitorTick] at hElig
+      have hFree : isSideEffectFreeMonitor caps = true := by
+        cases hF : isSideEffectFreeMonitor caps <;> simp [isEligibleMonitorTick, hF] at hElig
+        rfl
+      split at h
+      · split at h
+        · split at h
+          · cases h
+          · split at h
+            · rename_i _ hBudget hTdNeg hBundle
+              cases h
+              have hTd : rec.teardownConfirmed = true := by
+                cases hT : rec.teardownConfirmed <;> simp [hT] at hTdNeg
+                rfl
+              simp [isValidHandoverBundle] at hBundle
+              rcases hBundle with ⟨⟨⟨hRed, hEp⟩, hSess⟩, hLogs⟩
+              exact ⟨hMode, hRole, hFree, hTd, hRed, hEp, hSess, hLogs, hBudget, rfl, rfl, rfl⟩
+            · cases h
+        · cases h
+      · split at h
+        · cases h
+        · split at h
+          · cases h
+          · split at h
+            · split at h
+              · cases h
+              · split at h
+                · rename_i _ _ _ hBudget hTdNeg hBundle
+                  cases h
+                  have hTd : rec.teardownConfirmed = true := by
+                    cases hT : rec.teardownConfirmed <;> simp [hT] at hTdNeg
+                    rfl
+                  simp [isValidHandoverBundle] at hBundle
+                  rcases hBundle with ⟨⟨⟨hRed, hEp⟩, hSess⟩, hLogs⟩
+                  exact ⟨hMode, hRole, hFree, hTd, hRed, hEp, hSess, hLogs, hBudget, rfl, rfl, rfl⟩
+                · cases h
+            · cases h
+
+theorem exhausted_restarts_never_handover_restart
+    (mode : ExecutionMode) (role : InstanceRole) (cfg : MonitorConfig)
+    (caps : MonitorCapabilities) (rec : TargetSupervisionRecord)
+    (bundle : HandoverBundle) :
+    isCleanTerminal rec.state = false →
+    isEligibleMonitorTick mode role cfg caps = true →
+    rec.interventionsUsed ≥ cfg.maxInterventions →
+    rec.restartsUsed ≥ cfg.maxInstanceRestarts →
+    (evaluateMonitorTick mode role cfg caps rec true bundle).1 = .escalateOperator := by
+  intro hNotClean hElig hInt hRes
+  have hNotInt : ¬ (rec.interventionsUsed < cfg.maxInterventions) := Nat.not_lt.mpr hInt
+  have hNotRes : ¬ (rec.restartsUsed < cfg.maxInstanceRestarts) := Nat.not_lt.mpr hRes
+  cases hSt : rec.state <;> simp [evaluateMonitorTick, isCleanTerminal, hElig, hNotInt, hNotRes, hSt] at hNotClean ⊢
+
 end NokoSpec.Services.BotDroneLifecycle

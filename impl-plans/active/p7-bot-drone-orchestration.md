@@ -1,9 +1,9 @@
 # Phase 7 Bot-Drone Orchestration and Knowledge Bot Implementation Plan
 
 **Status**: Planning (Phase 7 `IMPL-07` extension waves, after core CLI waves and before `IMPL-09`; gated on design closure)
-**Design Reference**: [design-bot-drone-orchestration.md](../../design-docs/specs/design-bot-drone-orchestration.md) (§§1–6, 8, 10), [design-node-stall-recovery.md](../../design-docs/specs/design-node-stall-recovery.md), [decisions.md](../../design-docs/specs/decisions.md) (`D17`, `D18`, `D19`, `D21`, `D24`, `D25`)
+**Design Reference**: [design-bot-drone-orchestration.md](../../design-docs/specs/design-bot-drone-orchestration.md) (§§1–6, 8, 10), [design-node-stall-recovery.md](../../design-docs/specs/design-node-stall-recovery.md), [decisions.md](../../design-docs/specs/decisions.md) (`D17`, `D18`, `D19`, `D21`, `D24`, `D25`, `D26`, `D27`)
 **Created**: 2026-12-01
-**Last Updated**: 2026-12-01
+**Last Updated**: 2026-12-02
 
 ---
 
@@ -34,6 +34,7 @@ Implement the human-facing **Three-Bot** orchestration layer (replacing legacy `
 | BD5 | `KnowledgeBot` RAG/Research Drones, `ResearchThreadRef` Portal handoff & distillation | BD1–BD2, `noko-knowledge`, `noko-tasks` | Yes | NOT_STARTED |
 | BD6 | Isolated git worktree manager for concurrent mutating `GitRepo` Drones | `noko-procrun`, `noko-fsafe` | Yes | NOT_STARTED |
 | BD7 | `noko-modelcatalog` (retained from legacy plan) & end-to-end orchestration tests | BD4–BD6 | No | NOT_STARTED |
+| BD8 | `serve`-only ephemeral Monitor Workflow Instance (`D27`, configurable interval default 15m, session intervention, handover restart with redacted logs, auto-cleanup & recreation on forced resume) — final wave | BD2, BD4 | Yes | NOT_STARTED |
 
 ---
 
@@ -126,6 +127,8 @@ pub trait KnowledgeBotService: Send + Sync {
 - `MainBot` LLM context NEVER ingests raw `DroneOutputRef` content or untrusted free-text summaries (strictly typed `DroneCompletionReceipt` only); `subscribe_output` enforces `(caller, topic)` authorization; follow-up execution Drones receive `previous_output_refs: Vec<DroneOutputRef>` directly.
 - **Resolved-Launch Approval Binding**: Policy and approval checks run on the fully resolved `ResolvedLaunchPlan` (covering registered, archetype, and generated workflows identically) and bind any required approval to the SHA-256 digest of `(workflow_digest, resolved_params, workspace_snapshot, executor, effective_d24_policy)`.
 - Concurrent mutating `GitRepo` Drones always execute in isolated git worktrees (`noko/drone-<id>`), never touching the user's checked-out working tree.
+- **No default live P2P Drone-to-Drone Mailbox (`D26`)**: Cross-Drone handoff uses `previous_output_refs: Vec<DroneOutputRef>` and Topic-scoped `monja`/`kaiba` records.
+- **`serve`-only ephemeral Monitor Workflow Instance (`D27`, final wave `BD8`)**: Only active in `noko serve` (never `noko run`), configurable check interval (default `15m`), read-only / zero workspace side effects with durable counters stored on the target workflow record, auto-deleted on terminal target, recreated on forced resume, non-recursive (`system-supervisor`), and fenced by confirmed teardown + `max_instance_restarts` before handover restart.
 - Zero reverse crate dependency: `noko-orchestrator` defines `RemoteDroneExecutor`, implemented by `noko-mesh` and wired at `bins/noko`.
 
 ---

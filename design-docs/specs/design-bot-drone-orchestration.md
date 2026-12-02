@@ -3,7 +3,7 @@
 This document specifies the future orchestration architecture for **noko**, introducing a clear split between direct workflow execution (`noko run`) and Bot-mediated task orchestration (`noko send`), a per-machine **Main Bot** managing **Topic**-scoped **Drones**, asynchronous per-Drone supervision, direct zero-context-bloat user delivery, native GPUI observability, and unidirectional **Main-to-Sub** multi-node delegation over the Tailcat + Yamux + JSON-RPC 2.0 mesh.
 
 **Related Specifications**:
-- [decisions.md](decisions.md) — Binding owner rulings (`D1`-`D25`), including `D25` Clean-Break Precedence over `riela`
+- [decisions.md](decisions.md) — Binding owner rulings (`D1`-`D27`), including `D25` Clean-Break Precedence over `riela`, `D26` Drone-to-Drone Communication Policy, and `D27` Two-Layer Per-Drone Supervision
 - [architecture.md](architecture.md) — Core workspace crate graph and security invariants
 - [command.md](command.md) — Current CLI command surface
 - [design-distributed-tailcat-p2p.md](design-distributed-tailcat-p2p.md) — Tailcat + Yamux + JSON-RPC 2.0 transport, epoch fencing, and artifact streaming
@@ -365,6 +365,26 @@ stateDiagram-v2
    - `QuotaExhausted` (AI vendor rate limit hit mid-run; offers failover to another node/vendor).
    - `NodeDisconnected` (delegated Sub-Node lost Tailcat heartbeat).
 3. **Alert Coalescing (Anti-Storm)**: If multiple Drones emit escalations within a short window (e.g., 5s), the Main Bot batches them into a prioritized summary notification rather than spamming individual alerts.
+
+### Workflow-Instance Supervision, Intervention & Handover Restart for Bots and Drones (`D27`, `serve`-Only)
+
+Because `Main Bot`, `Knowledge Bot`, and Drones all execute as `noko` workflow instances under `noko serve`, instance-level supervision applies uniformly across **both Bots and Drones** in **`serve` mode only** (direct `noko run` executions NEVER spawn Monitor Workflow Instances and rely solely on built-in `D18` node stall recovery) and prevents mid-flight triage from concentrating on the single `Main Bot` LLM session:
+
+- **Execution Mode Gate**: Active **only** when running under `noko serve` (`ExecutionMode::Serve`). Direct CLI runs (`ExecutionMode::DirectRun` / `noko run`) unconditionally reject or skip monitor-instance attachment.
+- **Lifecycle Loop**: On top of the mandatory zero-LLM Rust baseline (`DroneMonitorTask` / Bot Daemon Watchdog), a heavy or long-running `serve`-managed workflow instance may attach an opt-in **Monitor Workflow Instance** that:
+  1. Periodically inspects the target workflow instance's status and progress on a **configurable check interval** (default `15m` / `900s`).
+  2. **Intervenes** on anomalies or stalls by sending a corrective message to the target's management/control session.
+  3. **Restarts with Handover** if intervention fails or `D18` recovery is exhausted: cancels and drains the stalled instance, then launches a replacement workflow instance seeded with a bounded, `noko-redact`-sanitized handover bundle (stalled session context + workflow execution logs + checkpoint/workspace state, or `BotSessionEpoch` snapshot for Bots).
+  4. **Auto-Cleanup & Recreation on Forced Resume**: When the target workflow instance succeeds (or reaches any terminal state), the monitor instance is no longer needed and terminates/is deleted automatically. If a completed workflow session is ever forcibly resumed or continued under `serve`, `noko` simply creates and attaches a fresh monitor instance.
+- **Ephemeral, Side-Effect-Free Design**:
+  - A Monitor Workflow Instance owns **zero authoritative state** and has **no workspace or external write side effects** (read-only access to target status/logs; limited to idempotent control-plane actions `intervene`, `handover_restart`, and `escalate`).
+  - Supervision counters (`intervention_count`, `instance_restart_count`, `monitor_epoch`) are persisted on the **target workflow's durable record**, so deleting and recreating a monitor instance at any time is safe and preserves restart limits.
+- **Mandatory Safety Invariants**:
+  1. **`serve`-Only Gate**: Monitor workflow instances are never attached under `noko run`.
+  2. **Layered above `D18` (No Watchdog Races)**: `D18` handles fast node-level stalls (`nudge` -> node `HandoverRestart`) inside the runner first; instance-level supervision runs on the coarser cadence (e.g., `15m`) or on `StallExhausted`/workflow-level hangs.
+  3. **Confirmed Teardown & Single-Writer Fence**: The stalled instance MUST be cancelled and drained (or confirmed via remote `CancelAck` + epoch fence) before launching the replacement instance so old and new instances cannot mutate shared workspaces or state concurrently.
+  4. **Finite Supervision Root & Bounded Restarts**: Monitor workflow instances are marked `system-supervisor` (non-monitored), instance restarts are capped (`max_instance_restarts`) before escalating to the operator/parent, and root supervision of `Main Bot` terminates in the deterministic non-LLM Rust daemon/control plane.
+  5. **Prompt-Injection Isolation**: Any monitor workflow inspecting raw Drone logs or outputs is treated as untrusted-data-exposed and MUST obey the `DroneOutputRef` firewall, emitting only strictly typed receipts/escalations to `Main Bot`.
 
 ---
 
