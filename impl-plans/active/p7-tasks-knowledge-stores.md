@@ -1,9 +1,9 @@
 # Phase 7 Native Tasks (`monja`) and Knowledge (`kaiba`) Stores Implementation Plan
 
 **Status**: Planning (Phase 7 `IMPL-07` extension waves, after core CLI waves and before `IMPL-09`; gated on design closure)
-**Design Reference**: [design-bot-drone-orchestration.md](../../design-docs/specs/design-bot-drone-orchestration.md) (§§1.1, 1.3, 4.4, 6.1, 10), [decisions.md](../../design-docs/specs/decisions.md) (`D17`, `D19`, `D21`, `D25`)
+**Design Reference**: [design-bot-drone-orchestration.md](../../design-docs/specs/design-bot-drone-orchestration.md) (§§1.1, 1.3, 4.4, 5, 6.1, 8, 10), [decisions.md](../../design-docs/specs/decisions.md) (`D17`, `D19`, `D21`, `D25`, `D29`)
 **Created**: 2026-12-01
-**Last Updated**: 2026-12-01
+**Last Updated**: 2026-12-05
 
 ---
 
@@ -49,7 +49,9 @@ pub struct TopicId(pub String);      // canonical slug: "topic:noko"
 pub struct WorkItemId(pub String);   // ULID
 
 pub enum WorkItemKind { Topic, Folder, Project, Task }
-pub enum KanbanStatus { Backlog, Todo, InProgress, WaitingUser, Review, Done, Cancelled }
+pub enum KanbanStatus { Proposed, Backlog, Todo, InProgress, WaitingUser, PendingReview, ApprovedForMerge, VerifyingIntegration, Done, Blocked, Cancelled }
+pub enum TaskOrigin { Planned, Discovery { cycle: u32, drone_id: String } }
+pub struct TaskLease { pub drone_id: String, pub attempt_epoch: u64, pub leased_until_ms: i64 }
 pub enum WorkspaceSyncMode { PreSyncedCheckout, GitRemoteRef, GitBundleDelta }
 
 pub enum TopicKind { GitRepo { root_path: PathBuf, default_remote: Option<String>, sync_mode: WorkspaceSyncMode }, Project { root_path: Option<PathBuf> }, General }
@@ -73,6 +75,18 @@ pub trait TaskStore: Send + Sync {
     async fn promote_comment_to_subtask(&self, comment: &CommentId) -> Result<WorkItem, TaskError>;
     async fn link_drone(&self, item: &WorkItemId, drone_id: &str) -> Result<(), TaskError>;
     async fn link_note(&self, item: &WorkItemId, note_id: &str) -> Result<(), TaskError>;
+    // D29 autonomous pull-queue, SHA-bound review gate & two-phase merge primitives (BEGIN IMMEDIATE)
+    async fn claim_next_task(&self, req: ClaimTaskRequest) -> Result<Option<ClaimedWorkItem>, TaskError>;
+    async fn renew_lease(&self, item: &WorkItemId, drone_id: &str, epoch: u64, leased_until_ms: i64) -> Result<(), TaskError>;
+    async fn expire_leases(&self, topic: &TopicId, now_ms: i64, drain: OutboxDrainToken) -> Result<Vec<WorkItemId>, TaskError>;
+    async fn submit_for_review(&self, item: &WorkItemId, drone_id: &str, epoch: u64, head_sha: &str) -> Result<(), TaskError>;
+    async fn claim_next_review(&self, topic: &TopicId, reviewer_id: &str, lease_until_ms: i64) -> Result<Option<ReviewClaim>, TaskError>;
+    async fn record_review_outcome(&self, item: &WorkItemId, epoch: u64, reviewer_id: &str, verdict: ReviewVerdict) -> Result<KanbanStatus, TaskError>;
+    async fn record_merge_intent(&self, intent: MergeIntentRecord) -> Result<(), TaskError>;
+    async fn record_merge_outcome(&self, item: &WorkItemId, epoch: u64, outcome: MergeOutcome) -> Result<KanbanStatus, TaskError>;
+    async fn abort_merge_intent(&self, item: &WorkItemId, epoch: u64) -> Result<(), TaskError>;
+    async fn approve_proposed_item(&self, item: &WorkItemId, conflict_zones: Vec<String>, approval_digest: &str) -> Result<(), TaskError>;
+    async fn file_discovered_item(&self, req: DiscoveredItemRequest) -> Result<Option<WorkItem>, TaskError>; // Proposed, approved = false, structural dedup across all statuses
 }
 ```
 
