@@ -1,5 +1,5 @@
 #![cfg(unix)]
-use chrono::{TimeZone, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use noko_session::model::{FailureKind, SessionId, SessionSnapshot, SessionStatus};
 use noko_store_sqlite::{Tx, session};
 use noko_work::{
@@ -16,13 +16,30 @@ use std::os::unix::fs::PermissionsExt;
 
 #[test]
 fn expired_orphan_fences_prior_owner_and_settles_snapshot_atomically() {
+    let at = |seconds| Utc.timestamp_opt(seconds, 0).unwrap();
+    assert_orphan_fences(at(100), at(200));
+}
+
+#[test]
+fn lease_is_fenceable_at_its_exact_expiry() {
+    let at = |seconds| Utc.timestamp_opt(seconds, 0).unwrap();
+    assert_orphan_fences(at(100), at(150));
+}
+
+#[test]
+fn snapshot_from_a_faster_clock_does_not_block_fencing() {
+    let at = |seconds| Utc.timestamp_opt(seconds, 0).unwrap();
+    assert_orphan_fences(at(900), at(200));
+}
+
+/// The lease expires at second 150.
+fn assert_orphan_fences(updated_at: DateTime<Utc>, now: DateTime<Utc>) {
     let root = tempfile::tempdir().unwrap();
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let path = root.path().canonicalize().unwrap();
     let mut db = noko_store_sqlite::schema::open(&path).unwrap();
     let before = Utc.timestamp_opt(100, 0).unwrap();
     let expires = Utc.timestamp_opt(150, 0).unwrap();
-    let now = Utc.timestamp_opt(200, 0).unwrap();
     let mut task = Task::new(
         TaskId::new("task").unwrap(),
         IntentId::new("intent").unwrap(),
@@ -63,7 +80,7 @@ fn expired_orphan_fences_prior_owner_and_settles_snapshot_atomically() {
         failure_kind: None,
         current_step_id: None,
         created_at: before,
-        updated_at: before,
+        updated_at,
         executions: vec![],
         messages: vec![],
         variables: json!({}),
@@ -86,7 +103,8 @@ fn expired_orphan_fences_prior_owner_and_settles_snapshot_atomically() {
     transaction.execute("INSERT INTO work_tasks(id,intent_id,version,fence,state,payload_json) VALUES ('task','intent',1,3,'running',?1)", [serde_json::to_string(&task).unwrap()]).unwrap();
     transaction.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,launch_phase,payload_json) VALUES ('session','attempt','task','running','nodeStarted',?1)", [serde_json::to_string(&attempt).unwrap()]).unwrap();
     transaction.execute("INSERT INTO work_leases(session_id,fence,state,expires_at) VALUES ('session',4,'active',?1)", [expires.to_rfc3339()]).unwrap();
-    assert!(orphan::fence_orphan(&tx, "session", expires).is_err());
+    let live = expires - chrono::Duration::milliseconds(1);
+    assert!(orphan::fence_orphan(&tx, "session", live).is_err());
     cancel::request(&tx, "session", cancel::CancellationKind::Cancel).unwrap();
     assert!(orphan::fence_orphan(&tx, "session", now).is_err());
     let unchanged: (i64, String) = transaction
@@ -99,6 +117,10 @@ fn expired_orphan_fences_prior_owner_and_settles_snapshot_atomically() {
     assert_eq!(unchanged, (3, "running".into()));
     cancel::acknowledge(&tx, "session").unwrap();
     assert_eq!(orphan::fence_orphan(&tx, "session", now).unwrap(), 5);
+    assert_eq!(
+        session::load(&tx, &id).unwrap().updated_at,
+        now.max(updated_at)
+    );
     assert!(!lease::heartbeat(&tx, "session", 4, now, now + chrono::Duration::minutes(1)).unwrap());
     let updated: (i64, i64, String) = transaction
         .query_row(
@@ -231,7 +253,15 @@ fn exact_handover_reconciliation_is_atomic_and_durable() {
         input("request", "task", "attempt", "wrong", "host", 3, now),
         input("request", "task", "attempt", "session", "wrong", 3, now),
         input("request", "task", "attempt", "session", "host", 4, now),
-        input("request", "task", "attempt", "session", "host", 3, expires),
+        input(
+            "request",
+            "task",
+            "attempt",
+            "session",
+            "host",
+            3,
+            expires - chrono::Duration::milliseconds(1),
+        ),
     ] {
         assert!(orphan::reconcile_expired_owner(&tx, candidate).is_err());
     }

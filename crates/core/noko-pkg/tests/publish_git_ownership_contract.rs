@@ -139,6 +139,7 @@ host_scopes = ["read"]
             runner,
             &environment,
             pr,
+            &CancellationToken::new(),
         )
         .await
     }

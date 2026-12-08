@@ -5,7 +5,11 @@ use crate::github::{GitEnvironment, GitHubError, git_executable, run_git, valid_
 use index::{Invocation, PrivateIndex, Repository, words};
 use noko_dirtxn::pinfs::PinnedRoot;
 use noko_procrun::ProcessRunner;
-use std::path::Path;
+use std::{path::Path, time::Duration};
+use tokio_util::sync::CancellationToken;
+
+/// Bound on the read-only probe that must outlive a cancelled publication.
+const PROBE_LIMIT: Duration = Duration::from_secs(30);
 
 fn output_revision(bytes: &[u8]) -> Result<String, PublishError> {
     let revision = std::str::from_utf8(bytes)
@@ -21,6 +25,7 @@ pub(super) async fn prepare(
     request: &PublishRequest,
     runner: &dyn ProcessRunner,
     environment: &GitEnvironment,
+    cancel: &CancellationToken,
 ) -> Result<(std::path::PathBuf, String), PublishError> {
     if request.branch.is_empty()
         || request.branch.starts_with('-')
@@ -55,6 +60,7 @@ pub(super) async fn prepare(
             "rev-parse".into(),
             "HEAD".into(),
         ],
+        cancel,
     )
     .await?;
     let revision = output_revision(&result.stdout)?;
@@ -69,9 +75,22 @@ pub(super) async fn prepare(
         .registry_url
         .as_deref()
         .ok_or(PublishError::DestinationMismatch)?;
-    super::destination::verify(runner, &executable, cwd, &request.registry_root, configured)
-        .await
-        .map_err(|_| PublishError::DestinationMismatch)?;
+    super::destination::verify(
+        runner,
+        &executable,
+        cwd,
+        &request.registry_root,
+        configured,
+        cancel,
+    )
+    .await
+    .map_err(|_| {
+        if cancel.is_cancelled() {
+            GitHubError::Cancelled.into()
+        } else {
+            PublishError::DestinationMismatch
+        }
+    })?;
     let checkout = request
         .registry_root
         .to_str()
@@ -86,6 +105,7 @@ pub(super) async fn prepare(
             "status".into(),
             "--porcelain".into(),
         ],
+        cancel,
     )
     .await?;
     if !status.stdout.is_empty() {
@@ -105,6 +125,7 @@ pub(super) async fn prepare(
                 "origin".into(),
                 format!("HEAD:{}", request.branch),
             ],
+            cancel,
         )
         .await?;
     }
@@ -118,6 +139,7 @@ pub(super) async fn finish(
     pr: &dyn PullRequestTransport,
     key: &str,
     local: &super::local::LocalPublication,
+    cancel: &CancellationToken,
 ) -> Result<(String, Option<String>), PublishError> {
     let cwd = &request.working_directory;
     let checkout = request
@@ -138,6 +160,7 @@ pub(super) async fn finish(
         checkout,
         root: checkout_root.root(),
         administrative: &administrative,
+        cancel,
     };
     let commit_sha = create_publication_commit(&repo, local, key, &branch).await?;
     let invocation = Invocation::shared(runner);
@@ -150,12 +173,19 @@ pub(super) async fn finish(
                 branch: branch.clone(),
                 commit_sha: commit_sha.clone(),
             })?;
-    super::destination::verify(runner, executable, cwd, &request.registry_root, configured)
-        .await
-        .map_err(|_| PublishError::DestinationChanged {
-            branch: branch.clone(),
-            commit_sha: commit_sha.clone(),
-        })?;
+    super::destination::verify(
+        runner,
+        executable,
+        cwd,
+        &request.registry_root,
+        configured,
+        cancel,
+    )
+    .await
+    .map_err(|_| PublishError::DestinationChanged {
+        branch: branch.clone(),
+        commit_sha: commit_sha.clone(),
+    })?;
     run_git(
         runner,
         executable,
@@ -167,6 +197,7 @@ pub(super) async fn finish(
             "origin".into(),
             format!("{commit_sha}:refs/heads/{branch}"),
         ],
+        cancel,
     )
     .await
     .map_err(|source| PublishError::PushUncertain {
@@ -314,10 +345,18 @@ async fn precommit_error(
     paths: &[String],
     source: GitHubError,
 ) -> PublishError {
-    let unchanged = repo
-        .shared(words(["rev-parse", "HEAD"]))
+    // This read-only probe decides whether the registry can be rolled back, so
+    // it runs even when the caller's cancellation caused the failure. Dropping
+    // it at the limit kills its process group.
+    let uncancelled = CancellationToken::new();
+    let probe = Repository {
+        cancel: &uncancelled,
+        ..*repo
+    };
+    let unchanged = tokio::time::timeout(PROBE_LIMIT, probe.shared(words(["rev-parse", "HEAD"])))
         .await
         .ok()
+        .and_then(Result::ok)
         .and_then(|result| output_revision(&result.stdout).ok())
         .is_some_and(|head| head == base);
     if unchanged

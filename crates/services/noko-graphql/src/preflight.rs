@@ -68,18 +68,22 @@ pub(crate) fn admit_document(
     scope: Scope,
     policy: &dyn ScopePolicy,
 ) -> Result<ExecutableDocument, GraphqlError> {
-    let (parsed, authorized) = admit_document_with_authorization(input, document, scope, policy)?;
+    let (parsed, authorized) =
+        admit_document_with_authorization(input, document, |kind, field| {
+            authorize_roots([(kind, field)], scope, policy).is_ok()
+        })?;
     if !authorized {
         return Err(GraphqlError::ScopeInsufficient);
     }
     Ok(parsed)
 }
 
+/// Apply the structural limits and report whether `allows` accepted every root
+/// of every operation. The caller supplies the authority for its principal.
 pub(crate) fn admit_document_with_authorization(
     input: &GraphqlPreflight,
     document: &str,
-    scope: Scope,
-    policy: &dyn ScopePolicy,
+    allows: impl Fn(RootKind, &str) -> bool,
 ) -> Result<(ExecutableDocument, bool), GraphqlError> {
     let body_bytes = input.raw_body_bytes.max(document.len());
     if body_bytes > GRAPHQL_MAX_REPORT_BODY_BYTES {
@@ -105,18 +109,12 @@ pub(crate) fn admit_document_with_authorization(
         let summaries = summaries_by_kind.entry(kind).or_insert_with(|| {
             let mut summaries = HashMap::new();
             for &(name, selection) in &fragments {
-                let summary = root_summary(selection, kind, scope, policy, &summaries);
+                let summary = root_summary(selection, kind, &allows, &summaries);
                 summaries.insert(name, summary);
             }
             summaries
         });
-        let summary = root_summary(
-            &operation.selection_set.node,
-            kind,
-            scope,
-            policy,
-            summaries,
-        );
+        let summary = root_summary(&operation.selection_set.node, kind, &allows, summaries);
         authorized &= summary.authorized;
         if std::ptr::eq(selected, operation) {
             selected_is_report =
@@ -172,8 +170,7 @@ impl RootSummary {
 fn root_summary(
     root: &SelectionSet,
     kind: RootKind,
-    granted: Scope,
-    policy: &dyn ScopePolicy,
+    allows: &impl Fn(RootKind, &str) -> bool,
     fragments: &HashMap<&str, RootSummary>,
 ) -> RootSummary {
     let mut summary = RootSummary {
@@ -187,11 +184,10 @@ fn root_summary(
             match &item.node {
                 Selection::Field(field) => {
                     let name = field.node.name.node.as_str();
-                    let authorized = authorize_roots([(kind, name)], granted, policy).is_ok();
                     summary.merge(RootSummary {
                         count: 1,
                         only_reports: name == "reportAttempt",
-                        authorized,
+                        authorized: allows(kind, name),
                     });
                 }
                 Selection::InlineFragment(fragment) => {

@@ -11,6 +11,7 @@ pub mod handover;
 mod inventory;
 pub mod plugin;
 mod preflight;
+mod principal;
 mod profiles;
 pub mod providers;
 pub mod registry;
@@ -26,5 +27,6 @@ pub use preflight::{
     GRAPHQL_MAX_BODY_BYTES, GRAPHQL_MAX_DECODED_REPORT_BYTES, GRAPHQL_MAX_REPORT_BODY_BYTES,
     GraphqlError, GraphqlPreflight, validate_decoded_report_size, validate_document,
 };
+pub use principal::{GraphqlPrincipal, HostPrincipal};
 pub use profiles::HostSurfaceProfile;
 pub use schema::{GraphqlProviderBundle, GraphqlSchema};

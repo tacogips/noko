@@ -14,9 +14,10 @@ use noko_clock::{Clock, InstantUtc};
 use noko_dirtxn::pinfs::PinnedRoot;
 use noko_procrun::ProcessRunner;
 use noko_registry::IntegrityStatus;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
-    github::{GitEnvironment, valid_revision},
+    github::{GitEnvironment, GitHubError, valid_revision},
     index::{IndexError, PublicationRecord},
     integrity::{IntegrityError, inspect_pinned_package},
     loop_readiness::{decode_workflow_loop, loop_notification_warnings, loop_readiness_issues},
@@ -172,17 +173,24 @@ pub enum PublishError {
 
 /// Validate the publication and return a concrete record. Dry runs neither
 /// mutate the checkout nor invoke a process or remote transport.
+///
+/// `cancel` terminates running git commands and prevents later ones. It is not
+/// forwarded to the pull-request transport.
 pub async fn publish(
     request: &PublishRequest,
     clock: &dyn Clock,
     runner: &dyn ProcessRunner,
     environment: &GitEnvironment,
     pr: &dyn PullRequestTransport,
+    cancel: &CancellationToken,
 ) -> Result<PublishRecord, PublishError> {
-    publish_with_registry(request, clock, runner, environment, pr, None).await
+    publish_with_registry(request, clock, runner, environment, pr, None, cancel).await
 }
 
 /// Publish into a local registry checkout without contacting a remote host.
+///
+/// This function is not cancellable. Callers holding a cancellation token must
+/// use [`publish_local_registry_cancellable`].
 pub async fn publish_local_registry(
     request: &PublishRequest,
     clock: &dyn Clock,
@@ -190,7 +198,44 @@ pub async fn publish_local_registry(
     environment: &GitEnvironment,
     pr: &dyn PullRequestTransport,
 ) -> Result<PublishRecord, PublishError> {
-    publish_with_registry_mode(request, clock, runner, environment, pr, None, true).await
+    publish_local_registry_cancellable(
+        request,
+        clock,
+        runner,
+        environment,
+        pr,
+        &CancellationToken::new(),
+    )
+    .await
+}
+
+/// Like [`publish_local_registry`], but `cancel` terminates running git
+/// commands and prevents later ones.
+pub async fn publish_local_registry_cancellable(
+    request: &PublishRequest,
+    clock: &dyn Clock,
+    runner: &dyn ProcessRunner,
+    environment: &GitEnvironment,
+    pr: &dyn PullRequestTransport,
+    cancel: &CancellationToken,
+) -> Result<PublishRecord, PublishError> {
+    let ports = Ports {
+        clock,
+        runner,
+        environment,
+        pr,
+        cancel,
+    };
+    publish_with_registry_mode(request, &ports, None, true).await
+}
+
+/// The injected effects and cancellation scope of one publication attempt.
+struct Ports<'a> {
+    clock: &'a dyn Clock,
+    runner: &'a dyn ProcessRunner,
+    environment: &'a GitEnvironment,
+    pr: &'a dyn PullRequestTransport,
+    cancel: &'a CancellationToken,
 }
 
 async fn publish_with_registry(
@@ -200,19 +245,31 @@ async fn publish_with_registry(
     environment: &GitEnvironment,
     pr: &dyn PullRequestTransport,
     registry: Option<PinnedRoot>,
+    cancel: &CancellationToken,
 ) -> Result<PublishRecord, PublishError> {
-    publish_with_registry_mode(request, clock, runner, environment, pr, registry, false).await
+    let ports = Ports {
+        clock,
+        runner,
+        environment,
+        pr,
+        cancel,
+    };
+    publish_with_registry_mode(request, &ports, registry, false).await
 }
 
 async fn publish_with_registry_mode(
     request: &PublishRequest,
-    clock: &dyn Clock,
-    runner: &dyn ProcessRunner,
-    environment: &GitEnvironment,
-    pr: &dyn PullRequestTransport,
+    ports: &Ports<'_>,
     registry: Option<PinnedRoot>,
     local_only: bool,
 ) -> Result<PublishRecord, PublishError> {
+    let Ports {
+        clock,
+        runner,
+        environment,
+        pr,
+        cancel,
+    } = *ports;
     if !request.dry_run && !request.yes && !request.force {
         return Err(PublishError::ConfirmationRequired);
     }
@@ -283,15 +340,19 @@ async fn publish_with_registry_mode(
             Some(_) => return Err(noko_fsafe::FsafeError::NotDirectory.into()),
         };
         let local_git = if has_git && local_only {
-            Some(local_git::prepare(request, runner, environment).await?)
+            Some(local_git::prepare(request, runner, environment, cancel).await?)
         } else {
             None
         };
         let git = if has_git && !local_only {
-            Some(transport::prepare(request, runner, environment).await?)
+            Some(transport::prepare(request, runner, environment, cancel).await?)
         } else {
             None
         };
+        // Do not start mutating the registry for an already cancelled caller.
+        if cancel.is_cancelled() {
+            return Err(GitHubError::Cancelled.into());
+        }
         let local = local::publish_local(
             request,
             &source,
@@ -308,6 +369,7 @@ async fn publish_with_registry_mode(
                 pr,
                 &crate::index::package_filesystem_key(&publication.package_name),
                 &local,
+                cancel,
             )
             .await;
             let (committed, pull_request) = match outcome {
@@ -356,8 +418,9 @@ async fn publish_with_registry_mode(
         } else {
             local.finish()?;
             if let Some(executable) = local_git {
-                commit_sha =
-                    Some(local_git::finish(request, runner, &executable, &publication).await?);
+                commit_sha = Some(
+                    local_git::finish(request, runner, &executable, &publication, cancel).await?,
+                );
             }
             request.source_revision.clone()
         }

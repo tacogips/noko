@@ -71,7 +71,13 @@ pub fn summarize_snapshot(snapshot: &SessionSnapshot, now: DateTime<Utc>) -> Pro
             }
         }
     } else {
-        for execution in &snapshot.executions {
+        // Failed and cancelled attempts, including stall-replaced ones, are not visits.
+        for execution in snapshot.executions.iter().filter(|execution| {
+            !matches!(
+                execution.status,
+                ExecutionStatus::Failed | ExecutionStatus::Cancelled
+            )
+        }) {
             if let Some(id) = execution.metadata.get("gateId").and_then(Value::as_str) {
                 *gate_visit_counts.entry(id.to_owned()).or_insert(0) += 1;
             }

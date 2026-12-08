@@ -3,9 +3,10 @@
 use std::{
     collections::HashMap,
     future::Future,
+    ops::{Deref, DerefMut},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex as SyncMutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU16, Ordering},
     },
 };
@@ -62,10 +63,70 @@ pub enum UpdateVersion {
     V2,
 }
 
+type Subscribers = HashMap<String, Vec<mpsc::UnboundedSender<Value>>>;
+
+/// Never held across an await, and never while another lock is acquired.
+fn lock_subscribers(subscribers: &SyncMutex<Subscribers>) -> MutexGuard<'_, Subscribers> {
+    subscribers.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Drop closed senders for one session, and the session entry once it is empty.
+fn retain_session(
+    subscribers: &mut Subscribers,
+    session_id: &str,
+    keep: impl FnMut(&mpsc::UnboundedSender<Value>) -> bool,
+) {
+    if let Some(senders) = subscribers.get_mut(session_id) {
+        senders.retain(keep);
+        if senders.is_empty() {
+            subscribers.remove(session_id);
+        }
+    }
+}
+
+/// Updates for one subscribed session; dropping it unregisters the subscription.
+///
+/// Dereferences to the underlying channel receiver.
+#[derive(Debug)]
+pub struct UpdateReceiver {
+    receiver: mpsc::UnboundedReceiver<Value>,
+    session_id: String,
+    // Weak, so a live receiver does not keep the senders of a dropped hub open.
+    subscribers: Weak<SyncMutex<Subscribers>>,
+}
+
+impl Deref for UpdateReceiver {
+    type Target = mpsc::UnboundedReceiver<Value>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.receiver
+    }
+}
+
+impl DerefMut for UpdateReceiver {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.receiver
+    }
+}
+
+impl Drop for UpdateReceiver {
+    fn drop(&mut self) {
+        // Closing first marks our own sender as removable.
+        self.receiver.close();
+        if let Some(subscribers) = self.subscribers.upgrade() {
+            retain_session(
+                &mut lock_subscribers(&subscribers),
+                &self.session_id,
+                |sender| !sender.is_closed(),
+            );
+        }
+    }
+}
+
 /// Delivers the global handler before subscribers for each session update.
 pub struct UpdateHub {
     handler: Arc<dyn ClientHandler>,
-    subscribers: Mutex<HashMap<String, Vec<mpsc::UnboundedSender<Value>>>>,
+    subscribers: Arc<SyncMutex<Subscribers>>,
     dispatch: Mutex<()>,
 }
 
@@ -74,20 +135,23 @@ impl UpdateHub {
     pub fn new(handler: Arc<dyn ClientHandler>) -> Self {
         Self {
             handler,
-            subscribers: Mutex::new(HashMap::new()),
+            subscribers: Arc::default(),
             dispatch: Mutex::new(()),
         }
     }
 
-    pub async fn subscribe(&self, session_id: impl Into<String>) -> mpsc::UnboundedReceiver<Value> {
+    pub async fn subscribe(&self, session_id: impl Into<String>) -> UpdateReceiver {
+        let session_id = session_id.into();
         let (sender, receiver) = mpsc::unbounded_channel();
-        self.subscribers
-            .lock()
-            .await
-            .entry(session_id.into())
+        lock_subscribers(&self.subscribers)
+            .entry(session_id.clone())
             .or_default()
             .push(sender);
-        receiver
+        UpdateReceiver {
+            receiver,
+            session_id,
+            subscribers: Arc::downgrade(&self.subscribers),
+        }
     }
 
     /// Call from the connection ingress loop in wire arrival order.
@@ -97,9 +161,11 @@ impl UpdateHub {
             UpdateVersion::V1 => self.handler.on_session_update_v1(&update).await,
             UpdateVersion::V2 => self.handler.on_session_update_v2(&update).await,
         }
-        if let Some(subscribers) = self.subscribers.lock().await.get_mut(session_id) {
-            subscribers.retain(|sender| sender.send(update.clone()).is_ok());
-        }
+        retain_session(
+            &mut lock_subscribers(&self.subscribers),
+            session_id,
+            |sender| sender.send(update.clone()).is_ok(),
+        );
     }
 }
 
@@ -453,6 +519,69 @@ mod tests {
         hub.publish(UpdateVersion::V2, "session", json!(1)).await;
         assert_eq!(receiver.recv().await, Some(json!(1)));
         assert_eq!(*calls.lock().unwrap(), vec!["handler"]);
+    }
+
+    fn session_count(hub: &UpdateHub) -> usize {
+        lock_subscribers(&hub.subscribers).len()
+    }
+
+    fn quiet_hub() -> UpdateHub {
+        UpdateHub::new(Arc::new(Handler(Arc::new(StdMutex::new(Vec::new())))))
+    }
+
+    #[tokio::test]
+    async fn dropping_last_subscriber_removes_session_without_publish() {
+        let hub = quiet_hub();
+        let first = hub.subscribe("session").await;
+        let mut second = hub.subscribe("session").await;
+        let other = hub.subscribe("other").await;
+        assert_eq!(session_count(&hub), 2);
+        drop(first);
+        assert_eq!(lock_subscribers(&hub.subscribers)["session"].len(), 1);
+        hub.publish(UpdateVersion::V2, "session", json!(1)).await;
+        assert_eq!(second.recv().await, Some(json!(1)));
+        drop(second);
+        assert_eq!(session_count(&hub), 1);
+        drop(other);
+        assert_eq!(session_count(&hub), 0);
+        let mut again = hub.subscribe("session").await;
+        hub.publish(UpdateVersion::V2, "session", json!(2)).await;
+        assert_eq!(again.recv().await, Some(json!(2)));
+    }
+
+    #[tokio::test]
+    async fn publish_removes_session_of_explicitly_closed_receiver() {
+        let hub = quiet_hub();
+        let mut receiver = hub.subscribe("session").await;
+        receiver.close();
+        hub.publish(UpdateVersion::V2, "session", json!(1)).await;
+        assert_eq!(session_count(&hub), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_hub_ends_subscriber_streams() {
+        let hub = quiet_hub();
+        let mut receiver = hub.subscribe("session").await;
+        drop(hub);
+        assert_eq!(receiver.recv().await, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_drop_never_removes_a_new_subscriber() {
+        let hub = Arc::new(quiet_hub());
+        for round in 0..500 {
+            let leaving = hub.subscribe("session").await;
+            let joining = Arc::clone(&hub);
+            let join = tokio::spawn(async move { joining.subscribe("session").await });
+            let drop_task = tokio::spawn(async move { drop(leaving) });
+            let mut joined = join.await.unwrap();
+            drop_task.await.unwrap();
+            hub.publish(UpdateVersion::V2, "session", json!(round))
+                .await;
+            assert_eq!(joined.try_recv().ok(), Some(json!(round)));
+            drop(joined);
+            assert_eq!(session_count(&hub), 0);
+        }
     }
 
     struct Initializer {

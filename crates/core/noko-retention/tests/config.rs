@@ -27,8 +27,9 @@ fn defaults_project_and_environment_precedence() {
         r#"{"logs":{"maxAgeDays":3}}"#.into(),
     )]);
     let policy = load_effective_policy(home.path(), project.path(), &env).unwrap();
-    assert!(policy.automatic);
-    assert_eq!(policy.results.max_age_days, Some(30));
+    // The override replaces only what it names.
+    assert!(!policy.automatic);
+    assert_eq!(policy.results.max_age_days, Some(5));
     assert_eq!(policy.logs.max_age_days, Some(3));
 }
 

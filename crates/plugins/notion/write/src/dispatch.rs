@@ -35,6 +35,17 @@ pub(crate) struct Destination {
     pub(crate) loopback: Option<String>,
 }
 
+impl Destination {
+    /// The public-only transport, except for a test-build loopback fixture.
+    fn transport(&self) -> Transport {
+        #[cfg(test)]
+        if self.loopback.is_some() {
+            return Transport::loopback_fixture();
+        }
+        Transport::new()
+    }
+}
+
 pub(crate) async fn execute_mutation_with(
     name: &str,
     arguments: &Map<String, Value>,
@@ -85,9 +96,8 @@ pub(crate) async fn execute_request_with(
         .parse()
         .unwrap();
     }
-    #[cfg(not(test))]
-    let _ = destination;
-    let response = Transport::new()
+    let response = destination
+        .transport()
         .execute(request, cancel, DEFAULT_MAX_BODY_BYTES)
         .await
         .map_err(|error| DispatchError {
@@ -141,6 +151,17 @@ pub(crate) async fn execute_request_with(
 mod tests {
     use super::*;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    async fn patch_fixture(server: &MockServer) -> DispatchError {
+        let request = Request::patch("https://api.notion.com/v1/pages/fixture")
+            .body(Bytes::new())
+            .unwrap();
+        let destination = Destination {
+            loopback: Some(server.uri()),
+        };
+        execute_request_with(request, &CancellationToken::new(), &destination)
+            .await
+            .unwrap_err()
+    }
     #[tokio::test]
     async fn rejected_rate_limit_is_retryable_and_bounded() {
         let server = MockServer::start().await;
@@ -152,10 +173,7 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let request = Request::patch(server.uri()).body(Bytes::new()).unwrap();
-        let error = execute_request(request, &CancellationToken::new())
-            .await
-            .unwrap_err();
+        let error = patch_fixture(&server).await;
         assert_eq!(error.outcome, Outcome::Rejected);
         assert!(error.retryable);
         assert_eq!(error.retry_after, None);
@@ -167,10 +185,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(500))
             .mount(&server)
             .await;
-        let request = Request::patch(server.uri()).body(Bytes::new()).unwrap();
-        let error = execute_request(request, &CancellationToken::new())
-            .await
-            .unwrap_err();
+        let error = patch_fixture(&server).await;
         assert_eq!(error.outcome, Outcome::Unknown);
         assert!(!error.retryable);
     }

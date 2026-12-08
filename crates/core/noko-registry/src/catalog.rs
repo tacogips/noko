@@ -59,7 +59,11 @@ pub enum ResolveError {
     AmbiguousBinding,
 }
 
-/// Select a workflow without falling through an invalid winning digest.
+/// Select a workflow without falling through an invalid or deactivated winner.
+///
+/// The best matching rank is fixed before activation is considered, so a
+/// deactivated source never exposes a lower-ranked shadow. Only peers of that
+/// same rank remain eligible.
 pub fn resolve_workflow<'a>(
     query: &WorkflowQuery,
     entries: &'a [WorkflowCandidate],
@@ -86,17 +90,17 @@ pub fn resolve_workflow<'a>(
                 .is_none_or(|id| id == &entry.origin_id)
         })
         .collect();
-    if matching.is_empty() {
+    let Some(best) = matching.iter().map(|entry| entry.rank).min() else {
         return Err(if query.origin_id.is_some() {
             ResolveError::InvalidOrigin
         } else {
             ResolveError::NotFound
         });
-    }
+    };
     let winner = matching
         .into_iter()
-        .filter(|entry| query.include_deactivated || entry.active)
-        .min_by(|a, b| (a.rank, &a.origin_id).cmp(&(b.rank, &b.origin_id)))
+        .filter(|entry| entry.rank == best && (query.include_deactivated || entry.active))
+        .min_by(|a, b| a.origin_id.cmp(&b.origin_id))
         .ok_or(ResolveError::WorkflowDeactivated)?;
     if winner.integrity != IntegrityStatus::Verified {
         return Err(ResolveError::DigestMismatch);

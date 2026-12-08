@@ -1,5 +1,7 @@
 //! Confined subprocess handoff for admitted plugin entries.
 
+#[cfg(all(test, unix))]
+mod authorized_scope_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod authorized_tests;
 mod command;
@@ -345,6 +347,9 @@ impl<'a> PluginLauncher<'a> {
             || authorized.resolved.pinned_executable() != authorized.executable
             || action.executable_identity() != authorized.resolved.executable_identity()
             || action.plugin_root() != authorized.resolved.plugin_root()
+            // Storage paths identify the winning store: another scope linking
+            // the same source must not inherit this authorization.
+            || action.storage_paths() != authorized.resolved.storage_paths()
             || action.workflow_id() != authorized.workflow
             || action.plugin_id() != authorized.plugin
             || action.action_name() != authorized.action
@@ -355,40 +360,39 @@ impl<'a> PluginLauncher<'a> {
         let digest =
             crate::registry::ManifestDigest::try_from(authorized.manifest_digest.to_owned())
                 .map_err(|_| PluginLaunchError::EntryUnavailable)?;
-        let mut matched = false;
-        for store in self.stores {
-            let snapshot = store
-                .read()
-                .map_err(|_| PluginLaunchError::EntryUnavailable)?;
-            let Some(record) = snapshot.get(authorized.plugin) else {
-                continue;
-            };
-            if record.root_path() != action.plugin_root() {
-                continue;
-            }
-            if matched || !record.enabled() || record.manifest_digest() != digest {
-                return Err(PluginLaunchError::EntryUnavailable);
-            }
-            let admitted = PluginLifecycle::new(store, self.admission)
-                .admit_enabled(authorized.plugin)
-                .map_err(|_| PluginLaunchError::EntryUnavailable)?;
-            if admitted.manifest().version().to_string() != authorized.version
-                || admitted.manifest_digest() != digest
-                || admitted
-                    .action(authorized.action)
-                    .is_none_or(|entry| entry.path() != authorized.executable)
-            {
-                return Err(PluginLaunchError::EntryUnavailable);
-            }
-            admitted
-                .require_current()
-                .map_err(|_| PluginLaunchError::EntryUnavailable)?;
-            matched = true;
-        }
-        if !matched {
+        // Only the winning store is consulted. Like the resolver, this takes
+        // the first handle listed for its path.
+        let store = self
+            .stores
+            .iter()
+            .find(|store| store.paths(authorized.plugin) == *action.storage_paths())
+            .ok_or(PluginLaunchError::EntryUnavailable)?;
+        let snapshot = store
+            .read()
+            .map_err(|_| PluginLaunchError::EntryUnavailable)?;
+        let record = snapshot
+            .get(authorized.plugin)
+            .ok_or(PluginLaunchError::EntryUnavailable)?;
+        if record.root_path() != action.plugin_root()
+            || !record.enabled()
+            || record.manifest_digest() != digest
+        {
             return Err(PluginLaunchError::EntryUnavailable);
         }
-        Ok(())
+        let admitted = PluginLifecycle::new(store, self.admission)
+            .admit_enabled(authorized.plugin)
+            .map_err(|_| PluginLaunchError::EntryUnavailable)?;
+        if admitted.manifest().version().to_string() != authorized.version
+            || admitted.manifest_digest() != digest
+            || admitted
+                .action(authorized.action)
+                .is_none_or(|entry| entry.path() != authorized.executable)
+        {
+            return Err(PluginLaunchError::EntryUnavailable);
+        }
+        admitted
+            .require_current()
+            .map_err(|_| PluginLaunchError::EntryUnavailable)
     }
 
     async fn run_action_matching(

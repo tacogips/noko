@@ -3,7 +3,9 @@ use async_graphql::parser::{
     parse_schema,
     types::{TypeKind, TypeSystemDefinition},
 };
-use noko_graphql::{GraphqlProviderBundle, ScopePolicy, providers::*};
+use noko_graphql::{
+    GraphqlPrincipal, GraphqlProviderBundle, HostPrincipal, ScopePolicy, providers::*,
+};
 
 #[derive(Default)]
 pub(super) struct Domains(Mutex<Vec<DomainCall>>);
@@ -181,22 +183,10 @@ async fn assert_executable_policy(graph: &GraphqlSchema, profile: HostSurfacePro
             field.name
         );
         let execute = |scope| {
-            graph.execute_authenticated(
+            graph.execute_as(
                 query.len(),
                 Request::new(query.as_str()),
-                scope,
-                RegistryPrincipal {
-                    id: "fixture".into(),
-                    locally_trusted: false,
-                    authoring: false,
-                },
-                PluginPrincipal::Host,
-                RoutinePrincipal {
-                    scope,
-                    machine: false,
-                    authenticated: true,
-                },
-                true,
+                host_caller(scope, "fixture", false),
             )
         };
         let result = execute(field.scope).await.unwrap_or_else(|error| {
@@ -226,6 +216,19 @@ async fn assert_executable_policy(graph: &GraphqlSchema, profile: HostSurfacePro
     }
 }
 
+fn host_caller(scope: Scope, id: &str, locally_trusted: bool) -> GraphqlPrincipal {
+    GraphqlPrincipal::Host(HostPrincipal {
+        scope,
+        registry: RegistryPrincipal {
+            id: id.into(),
+            locally_trusted,
+            authoring: false,
+        },
+        authenticated: true,
+        client_credential: true,
+    })
+}
+
 struct FullSources(noko_server::plugin_ingress::PluginIngress);
 
 #[async_trait]
@@ -234,18 +237,24 @@ impl PrincipalSources for FullSources {
         self.0.dispatch_http(token)
     }
 
-    async fn client_token(&self, token: &str) -> Option<AuthenticatedPrincipal> {
+    async fn client_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError> {
         if token == "admin" {
-            return Some(AuthenticatedPrincipal {
+            return Ok(Some(AuthenticatedPrincipal {
                 id: "administrator".into(),
                 scope: Scope::Admin,
                 authoring: false,
-            });
+            }));
         }
         Sources.client_token(token).await
     }
 
-    async fn browser_session(&self, headers: &HeaderMap) -> Option<AuthenticatedPrincipal> {
+    async fn browser_session(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError> {
         Sources.browser_session(headers).await
     }
 }
@@ -393,22 +402,10 @@ async fn full_profiles_match_policy_and_dispatch_authenticated_domains_over_http
             };
             let query = format!("{operation} {{ {name} {{ __typename }} }}");
             let result = graph
-                .execute_authenticated(
+                .execute_as(
                     query.len(),
                     Request::new(query),
-                    Scope::Admin,
-                    RegistryPrincipal {
-                        id: "owner".into(),
-                        locally_trusted: true,
-                        authoring: false,
-                    },
-                    PluginPrincipal::Host,
-                    RoutinePrincipal {
-                        scope: Scope::Admin,
-                        machine: false,
-                        authenticated: true,
-                    },
-                    true,
+                    host_caller(Scope::Admin, "owner", true),
                 )
                 .await;
             assert!(
@@ -477,6 +474,25 @@ async fn full_profiles_match_policy_and_dispatch_authenticated_domains_over_http
         let (status, allowed) = post(address, &plugin, r#"{ plugin(id:"fixture") { id } }"#).await;
         assert_eq!(status, 200);
         assert_eq!(allowed["data"]["plugin"]["id"], "fixture");
+        // Every mounted host root, in every domain, is forbidden to the plugin
+        // token. The fixture providers panic if one is dispatched anyway.
+        for field in profile.roots().filter(|field| field.name != "plugin") {
+            let operation = match field.kind {
+                RootKind::Query => "query",
+                RootKind::Mutation => "mutation",
+            };
+            let query = format!("{operation} {{ {} }}", field.name);
+            let (status, _) = post(address, &plugin, &query).await;
+            assert_eq!(status, 403, "{profile:?}: {query}");
+        }
+        let (status, _) = post(
+            address,
+            &plugin,
+            r#"subscription { plugin(id:"fixture") { id } }"#,
+        )
+        .await;
+        assert_eq!(status, 403, "{profile:?}: subscription");
+        assert_eq!(domains.0.lock().unwrap().len(), 1);
         stop.cancel();
         server.await.unwrap().unwrap();
     }

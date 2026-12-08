@@ -1,64 +1,31 @@
 use crate::error::KitError;
+use regex::{Regex, RegexBuilder};
 
-pub fn validate_search_pattern(pattern: &str) -> Result<(), KitError> {
+/// Longest accepted search pattern, in bytes.
+pub const MAX_SEARCH_PATTERN_BYTES: usize = 256;
+/// Largest compiled program, and lazy DFA cache, a search pattern may use, in bytes.
+const MAX_SEARCH_REGEX_BYTES: usize = 1 << 20;
+
+/// Matching is linear in the input, so only the pattern length and compiled size are bounded.
+fn compile_search_pattern(pattern: &str) -> Result<Regex, KitError> {
     let invalid = || KitError::InvalidSearchPattern(pattern.to_owned());
-    if pattern.len() > 256 {
+    if pattern.len() > MAX_SEARCH_PATTERN_BYTES {
         return Err(invalid());
     }
-    let mut stack = 0_usize;
-    let mut class = false;
-    let mut escaped = false;
-    let mut questions = 0;
-    let mut prior_close = false;
-    let mut prior_open = false;
-    for ch in pattern.chars() {
-        if escaped {
-            if ch.is_ascii_digit() || ch == 'k' || ch == 'g' {
-                return Err(invalid());
-            }
-            escaped = false;
-            prior_close = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if class {
-            if ch == ']' {
-                class = false;
-            }
-            continue;
-        }
-        match ch {
-            '[' => class = true,
-            ']' => return Err(invalid()),
-            '(' => {
-                stack += 1;
-            }
-            ')' => {
-                if stack == 0 {
-                    return Err(invalid());
-                }
-                stack -= 1;
-            }
-            '|' if stack > 0 => return Err(invalid()),
-            '*' | '+' | '{' | '}' => return Err(invalid()),
-            '?' => {
-                questions += 1;
-                if questions > 1 || prior_close || prior_open {
-                    return Err(invalid());
-                }
-            }
-            _ => {}
-        }
-        prior_close = ch == ')';
-        prior_open = ch == '(';
-    }
-    if escaped || class || stack > 0 || regex::Regex::new(pattern).is_err() {
-        return Err(invalid());
-    }
-    Ok(())
+    RegexBuilder::new(pattern)
+        .size_limit(MAX_SEARCH_REGEX_BYTES)
+        .dfa_size_limit(MAX_SEARCH_REGEX_BYTES)
+        .build()
+        .map_err(|_| invalid())
+}
+
+/// Check that a pattern is a Rust `regex` expression within the search limits.
+///
+/// # Errors
+/// [`KitError::InvalidSearchPattern`] for a pattern that is too long, does not parse, or
+/// compiles to an oversized program.
+pub fn validate_search_pattern(pattern: &str) -> Result<(), KitError> {
+    compile_search_pattern(pattern).map(drop)
 }
 
 use crate::catalog::{Catalog, DefinitionKind, NamedTypeKind, OperationKind};
@@ -123,9 +90,7 @@ pub fn search_schema(
     pattern: &str,
     options: &SearchOptions,
 ) -> Result<Vec<SearchResult>, KitError> {
-    validate_search_pattern(pattern)?;
-    let re = regex::Regex::new(pattern)
-        .map_err(|_| KitError::InvalidSearchPattern(pattern.to_owned()))?;
+    let re = compile_search_pattern(pattern)?;
     let mut direct = Vec::new();
     for op in &catalog.operations {
         let kind = match op.kind {

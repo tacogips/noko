@@ -8,6 +8,7 @@ pub mod replay;
 pub mod runtime_env;
 pub mod serve;
 pub mod sources;
+mod supervise;
 pub mod validate;
 pub use contract::*;
 pub use error::EventError;

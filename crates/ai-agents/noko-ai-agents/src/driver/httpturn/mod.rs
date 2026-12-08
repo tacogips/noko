@@ -3,6 +3,7 @@ mod retry;
 mod sse;
 mod transport;
 use crate::core::RetryPolicy;
+use http::HeaderMap;
 use noko_clock::Clock;
 use noko_redact::Redactor;
 pub use retry::*;
@@ -11,6 +12,8 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 pub use transport::*;
 
+/// Send with bounded replay of verified pre-dispatch failures of a retry-safe
+/// method. A received response is never replayed.
 pub async fn execute_buffered_with_retry(
     transport: &dyn StreamingHttpTransport,
     req: HttpRequest,
@@ -33,13 +36,16 @@ pub async fn execute_buffered_with_retry(
         }
         match result {
             Err(ref error) if attempt < policy.max_attempts && retryable(error, safe_method) => {
-                wait(&policy, attempt, clock, cancel).await?
+                wait(backoff(&policy, attempt), clock, cancel).await?
             }
             other => return other,
         }
     }
     unreachable!()
 }
+/// Streaming send used by vendor generation turns. Beyond the pre-dispatch
+/// replay of [`execute_buffered_with_retry`], a retry-safe request refused with
+/// a [`RetryableStatus`] is sent again, before any body has been consumed.
 pub async fn execute_streaming_with_retry(
     transport: &dyn StreamingHttpTransport,
     req: HttpRequest,
@@ -59,7 +65,13 @@ pub async fn execute_streaming_with_retry(
         }
         match result {
             Err(ref error) if attempt < policy.max_attempts && retryable(error, safe_method) => {
-                wait(&policy, attempt, clock, cancel).await?
+                wait(backoff(&policy, attempt), clock, cancel).await?
+            }
+            Ok(response) if attempt < policy.max_attempts && safe_method => {
+                match refusal_delay(&policy, attempt, response.status, &response.headers, clock) {
+                    Some(delay) => wait(delay, clock, cancel).await?,
+                    None => return Ok(response),
+                }
             }
             other => return other,
         }
@@ -69,13 +81,28 @@ pub async fn execute_streaming_with_retry(
 fn retryable(error: &TransportFailure, safe: bool) -> bool {
     matches!(error, TransportFailure::Transport { stage, bytes_written, .. } if decide(*stage, *bytes_written, safe) == RetryDecision::Retry)
 }
-async fn wait(
+fn backoff(policy: &RetryPolicy, attempt: u32) -> Duration {
+    Duration::from_millis(backoff_delay_ms(policy, attempt))
+}
+fn refusal_delay(
     policy: &RetryPolicy,
     attempt: u32,
+    status: u16,
+    headers: &HeaderMap,
+    clock: &dyn Clock,
+) -> Option<Duration> {
+    RetryableStatus::from_status(status)?;
+    // The low 32 bits of a v4 UUID are random.
+    let random = uuid::Uuid::new_v4().as_u128() as u32;
+    let sample = f64::from(random) / f64::from(u32::MAX);
+    status_retry_delay(policy, attempt, headers, clock.now(), sample)
+}
+async fn wait(
+    delay: Duration,
     clock: &dyn Clock,
     cancel: &CancellationToken,
 ) -> Result<(), TransportFailure> {
-    tokio::select! { biased; () = cancel.cancelled() => Err(TransportFailure::Cancelled), () = clock.sleep(Duration::from_millis(backoff_delay_ms(policy, attempt))) => Ok(()) }
+    tokio::select! { biased; () = cancel.cancelled() => Err(TransportFailure::Cancelled), () = clock.sleep(delay) => Ok(()) }
 }
 pub async fn read_error_excerpt(
     mut body: HttpBodyStream,

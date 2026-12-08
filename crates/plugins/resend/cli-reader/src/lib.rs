@@ -1,7 +1,17 @@
 #![forbid(unsafe_code)]
 
+use noko_plugin_resend_core::transport::Network;
+
 /// Execute commands permitted by this tier.
 pub async fn run(
+    args: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+) -> noko_plugin_resend_cli::Output {
+    run_on(Network::Public, args, env).await
+}
+
+async fn run_on(
+    network: Network,
     args: &[String],
     env: &std::collections::BTreeMap<String, String>,
 ) -> noko_plugin_resend_cli::Output {
@@ -13,7 +23,7 @@ pub async fn run(
             path: op.path,
         })
         .collect::<Vec<_>>();
-    noko_plugin_resend_cli::run(args, env, &operations).await
+    noko_plugin_resend_cli::run_on(network, args, env, &operations, None).await
 }
 
 #[cfg(test)]
@@ -61,7 +71,8 @@ mod tests {
                 "re_offline_fixture_reader_key".into(),
             ),
         ]);
-        let response = run(
+        let response = run_on(
+            Network::LoopbackFixture,
             &[
                 "contacts".into(),
                 "list".into(),
@@ -72,7 +83,12 @@ mod tests {
         )
         .await;
         assert_eq!(response.code, 0);
-        let denied = run(&["emails".into(), "send".into()], &env).await;
+        let denied = run_on(
+            Network::LoopbackFixture,
+            &["emails".into(), "send".into()],
+            &env,
+        )
+        .await;
         assert_ne!(denied.code, 0);
     }
 }

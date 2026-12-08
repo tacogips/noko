@@ -1,4 +1,5 @@
 //! SQLite connection, admission, and migration utilities.
+mod cancel;
 mod conn;
 mod error;
 mod migrate;

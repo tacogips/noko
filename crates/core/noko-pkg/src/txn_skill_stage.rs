@@ -718,10 +718,10 @@ mod tests {
     fn transfer_rejects_invalid_source_and_cleans_an_interrupted_capture() {
         let f = fixture();
         let work = f.base.join("project");
-        fs::create_dir(&work).unwrap();
+        fs::create_dir_all(work.join(".agents/skills/rules")).unwrap();
         let target = layout(
             &f.store,
-            ".txn-skill/agents/AGENTS.md",
+            ".txn-skill/agents/rules",
             SkillScope::Project {
                 working_directory: &work,
             },
@@ -759,10 +759,10 @@ mod tests {
     fn late_unrelated_stage_is_preserved_and_only_owned_scratch_is_removed() {
         let f = fixture();
         let work = f.base.join("project");
-        fs::create_dir(&work).unwrap();
+        fs::create_dir_all(work.join(".agents/skills/rules")).unwrap();
         let target = layout(
             &f.store,
-            ".txn-skill/agents/AGENTS.md",
+            ".txn-skill/agents/rules",
             SkillScope::Project {
                 working_directory: &work,
             },

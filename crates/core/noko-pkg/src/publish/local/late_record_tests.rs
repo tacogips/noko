@@ -95,6 +95,7 @@ async fn public_publish_rollback_preserves_late_independent_child() {
         &runner,
         &fixture.environment,
         &PreflightOnly::default(),
+        &CancellationToken::new(),
     )
     .await
     .unwrap_err();
@@ -301,6 +302,7 @@ impl Fixture {
             &self.environment,
             &read_only,
             Some(registry),
+            &CancellationToken::new(),
         )
         .await
         .unwrap_err();
@@ -457,6 +459,7 @@ async fn late_projection_conflict_restores_independent_registry_outputs() {
         &f.environment,
         &read_only,
         Some(pinned),
+        &CancellationToken::new(),
     )
     .await
     .unwrap_err();

@@ -213,7 +213,7 @@ mod mock_cli {
             serde_json::json!({"type":"stream_event","event":{"delta":{"thinking":"reason"}}}),
             serde_json::json!({"type":"assistant","parent_tool_use_id":null,"message":{"usage":{"input_tokens":10,"cache_read_input_tokens":20,"cache_creation_input_tokens":5},"content":[{"type":"tool_use","id":"a","name":title,"input":{}},{"type":"tool_use","id":"b","name":"TodoWrite","input":{"todos":[{"content":"do","status":"pending","priority":"high"}]}}]}}),
             serde_json::json!({"type":"assistant","parent_tool_use_id":"nested","message":{"usage":{"input_tokens":999},"content":[]}}),
-            serde_json::json!({"type":"result","result":"done","usage":{"input_tokens":12,"output_tokens":4},"modelUsage":{"model":{"contextWindow":200000}}}),
+            serde_json::json!({"type":"result","result":"done","total_cost_usd":0.5,"usage":{"input_tokens":12,"output_tokens":4,"cache_read_input_tokens":3,"cache_creation_input_tokens":2},"modelUsage":{"model":{"contextWindow":200000}}}),
         ];
         let body = lines
             .iter()
@@ -238,7 +238,9 @@ mod mock_cli {
             .await
             .unwrap();
         let usage = result.usage.unwrap();
-        assert_eq!(usage.input_tokens, Some(12));
+        assert_eq!(usage.input_tokens, Some(17));
+        assert_eq!(usage.cached_input_tokens, Some(3));
+        assert_eq!(usage.cost_usd, Some(0.5));
         assert_eq!(usage.context_used, Some(35));
         assert_eq!(usage.context_window, Some(200000));
         {
@@ -475,5 +477,55 @@ mod mock_cli {
             .to_string();
         assert!(!error.contains("test-secret-value-123"));
         assert!(error.contains("[REDACTED]"));
+    }
+    #[tokio::test]
+    async fn antigravity_keeps_extra_environment_and_redacts_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock");
+        // Echo both an extra variable and a base-environment credential into
+        // decoded output first, then fail with the same values on stderr.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '{\"event\":\"result\",\"result\":\"%s %s %s\"}\\n' \"$EXTRA_VALUE\" \"$GEMINI_API_KEY\" \"$PLAIN_ID\"\nif [ \"$FAIL\" = 1 ]; then printf '%s %s\\n' \"$EXTRA_VALUE\" \"$GEMINI_API_KEY\" >&2; exit 9; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for fail in [false, true] {
+            let mut cfg = config(
+                Vendor::Antigravity,
+                script.to_string_lossy().into_owned(),
+                String::new(),
+            );
+            cfg.env
+                .insert("GEMINI_API_KEY".into(), "base-credential-456".into());
+            cfg.env.insert("PLAIN_ID".into(), "visible-id".into());
+            cfg.env
+                .insert("FAIL".into(), if fail { "1" } else { "0" }.into());
+            cfg.extra_env
+                .insert("EXTRA_VALUE", "extra-credential-123_TOKEN");
+            let mut session = AntigravityDriver
+                .open_session(cfg, Arc::new(Client))
+                .await
+                .unwrap();
+            let sink = Sink::default();
+            let result = session
+                .prompt(CancellationToken::new(), input(), &sink)
+                .await;
+            let events = format!("{:?}", sink.0.lock().unwrap());
+            assert!(!events.contains("base-credential-456"), "{events}");
+            if fail {
+                let error = result.unwrap_err().to_string();
+                // The extra variable reached the child and was scrubbed.
+                assert_eq!(error.matches("[REDACTED]").count(), 2, "{error}");
+                assert!(!error.contains("extra-credential-123"), "{error}");
+                assert!(!error.contains("base-credential-456"), "{error}");
+            } else {
+                // EXTRA_VALUE is not credential-named, so a reply may quote it.
+                assert_eq!(
+                    result.unwrap().result_text,
+                    "extra-credential-123_TOKEN [REDACTED] visible-id"
+                );
+            }
+        }
     }
 }

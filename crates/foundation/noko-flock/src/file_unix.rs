@@ -1,4 +1,4 @@
-use crate::{FlockError, LockMode};
+use crate::{FlockError, LockMode, registry::FileId};
 use rustix::{
     fs::{self, FlockOperation, Mode, OFlags},
     io::Errno,
@@ -9,6 +9,12 @@ use std::{
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
+
+// `Stat` field widths and signedness differ between supported Unix platforms.
+#[allow(clippy::unnecessary_cast)]
+fn file_id(stat: &fs::Stat) -> FileId {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
 
 /// An owned file descriptor used for advisory locking.
 #[derive(Debug)]
@@ -40,6 +46,19 @@ impl LockFile {
     /// Use an existing file as a lock file.
     pub fn from_file(file: std::fs::File) -> Self {
         Self { fd: file.into() }
+    }
+    /// Device and inode of the open file.
+    pub(crate) fn identity(&self) -> Result<FileId, FlockError> {
+        let stat = fs::fstat(&self.fd).map_err(std::io::Error::from)?;
+        Ok(file_id(&stat))
+    }
+    /// Device and inode currently named by `path`, without following a leaf symlink.
+    pub(crate) fn path_identity(path: &Path) -> Result<Option<FileId>, FlockError> {
+        match fs::lstat(path) {
+            Ok(stat) => Ok(Some(file_id(&stat))),
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(std::io::Error::from(error).into()),
+        }
     }
     fn operation(&self, op: FlockOperation) -> Result<bool, FlockError> {
         loop {

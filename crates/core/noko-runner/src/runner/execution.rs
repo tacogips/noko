@@ -10,6 +10,7 @@ mod git_predecessor;
 mod identity;
 mod local_fanout_rounds;
 mod local_fanout_settlement;
+mod recovery;
 pub use driver_contract::{GitAttemptFuture, StagedStepOutput, StepExecutionDriver, StepFailure};
 pub use entry::{ENTRY_STEP_METADATA_KEY, resolve_entry_step};
 pub use fanout_publication::{FanoutPublication, PublishedStepRoute, StepPublication};
@@ -257,14 +258,7 @@ impl WorkflowRunner {
             if let Some(cancelled) = support::start_running(&mut snapshot, runtime, claim)? {
                 return Ok(cancelled);
             }
-            let recovery_count = snapshot
-                .executions
-                .iter()
-                .filter(|execution| crate::stall::resume::settlement(execution).is_some())
-                .count();
-            let mut charged =
-                u64::try_from(snapshot.executions.len().saturating_sub(recovery_count))
-                    .unwrap_or(u64::MAX);
+            let mut charged = recovery::charged_executions(&snapshot.executions);
             while snapshot.status != SessionStatus::Failed {
                 if runtime.cancel.is_cancelled() {
                     snapshot.status = SessionStatus::Cancelled;
@@ -299,28 +293,17 @@ impl WorkflowRunner {
                 if runtime.cancel.is_cancelled() {
                     continue;
                 }
-                let is_review = validated
+                let gate = validated
                     .workflow
                     .definition
                     .authored()
                     .loop_metadata
                     .iter()
                     .flat_map(|metadata| &metadata.gates)
-                    .any(|gate| gate.step_id == step_id.as_str());
-                let pending_rerun = match crate::stall::resume::select_resume_action(
-                    &snapshot.executions,
-                    &step_id,
-                ) {
-                    crate::stall::resume::ResumeAction::PendingReplacement {
-                        execution,
-                        settlement: crate::stall::resume::Settlement::Rerun { restart_index },
-                    } => Some((execution.execution_id.clone(), restart_index)),
-                    crate::stall::resume::ResumeAction::PendingReplacement {
-                        settlement: crate::stall::resume::Settlement::Handover { .. },
-                        ..
-                    } => return Err(SequentialRunError::AmbiguousAttempt),
-                    _ => None,
-                };
+                    .find(|gate| gate.step_id == step_id.as_str());
+                let is_review = gate.is_some();
+                let recovery =
+                    recovery::plan(&snapshot.executions, &step_id, running, claim.is_some());
                 if let Some(index) = running {
                     let execution = &snapshot.executions[index];
                     if execution.accepted_output.is_some()
@@ -356,7 +339,7 @@ impl WorkflowRunner {
                     index
                 } else {
                     if running.is_none()
-                        && pending_rerun.is_none()
+                        && recovery.pending.is_none()
                         && charged
                             >= fanout_budget::effective_maximum(validated.budget.maximum, &snapshot)
                     {
@@ -368,7 +351,7 @@ impl WorkflowRunner {
                         fanout_budget::on_budget_exhausted(&mut snapshot, local_child);
                         break;
                     }
-                    if running.is_none() && pending_rerun.is_none() {
+                    if running.is_none() && recovery.pending.is_none() {
                         charged += 1;
                     }
                     let execution_id = if let Some(index) = running {
@@ -379,26 +362,31 @@ impl WorkflowRunner {
                     };
                     if running.is_none() {
                         let mut execution = StepExecution {
-                    execution_id: execution_id.clone(),
-                    step_id: step.step.id.clone(),
-                    node_id: step.step.node_id.clone(),
-                    attempt: 1,
-                    status: ExecutionStatus::Running,
-                    failure_kind: None,
-                    failure_reason: None,
-                    input_snapshot: pending_rerun.as_ref().map_or(Value::Null, |(previous, restart)| {
-                        serde_json::json!({"stallRecovery": {"action": "rerun", "restartIndex": restart, "previousExecutionId": previous.as_str()}})
-                    }),
-                    accepted_output: None,
-                    output_digest: None,
-                    started_at: runtime.clock.now(),
-                    completed_at: None,
-                    tokens: 0,
-                    cost: 0,
-                    duration_ms: 0,
-                    backend: None,
-                    metadata: Value::Object(Default::default()),
-                };
+                            execution_id: execution_id.clone(),
+                            step_id: step.step.id.clone(),
+                            node_id: step.step.node_id.clone(),
+                            attempt: 1,
+                            status: ExecutionStatus::Running,
+                            failure_kind: None,
+                            failure_reason: None,
+                            input_snapshot: recovery
+                                .pending
+                                .as_ref()
+                                .map_or(Value::Null, recovery::PendingReplacement::input_snapshot),
+                            accepted_output: None,
+                            output_digest: None,
+                            started_at: runtime.clock.now(),
+                            completed_at: None,
+                            tokens: 0,
+                            cost: 0,
+                            duration_ms: 0,
+                            backend: None,
+                            // Recorded at creation so later publication comparisons see it.
+                            metadata: gate.map_or_else(
+                                || Value::Object(Default::default()),
+                                |gate| serde_json::json!({"gateId": gate.id}),
+                            ),
+                        };
                         if let (Some((workflow, payloads)), Some(input)) = (
                             history_context.as_ref(),
                             runtime.driver.history_input(step, &snapshot),
@@ -472,7 +460,7 @@ impl WorkflowRunner {
                     } else {
                         None
                     };
-                    if running.is_some() && git_record.is_none() {
+                    if running.is_some() && git_record.is_none() && !recovery.redispatch_handover {
                         return Err(SequentialRunError::AmbiguousAttempt);
                     }
                     if git_record.is_none()
@@ -499,7 +487,7 @@ impl WorkflowRunner {
                             &snapshot,
                             step,
                             &execution_id,
-                            pending_rerun.is_some(),
+                            recovery.pending.is_some(),
                         );
                         let operation = async {
                             if let Some(record) = git_record.as_ref() {
@@ -635,76 +623,25 @@ impl WorkflowRunner {
                             snapshot.executions[index].failure_kind = Some(error.kind.clone());
                             snapshot.executions[index].completed_at = Some(runtime.clock.now());
                             if error.kind == FailureKind::Stalled
-                                && let Some(restart) = error.rerun_restart
+                                && let Some(replacement) = &error.rerun_restart
                             {
-                                snapshot.executions[index].failure_reason = Some(format!(
-                                    "stall_recovery:rerun:restart={restart}; attempt stalled; triggering rerun"
-                                ));
+                                recovery::record_replacement(
+                                    &mut snapshot.executions[index],
+                                    replacement,
+                                );
                                 snapshot.updated_at = runtime.clock.now();
-                                if git_record.is_none()
-                                    && let Some(claim) = claim
-                                {
-                                    match claim.settle_claimed(
-                                        &before_settlement,
-                                        &snapshot,
-                                        &execution_id,
-                                        false,
-                                    ) {
-                                        Err(StoreError::CancellationPending)
-                                            if runtime.cancel.is_cancelled() =>
-                                        {
-                                            return cancel_claimed_race(
-                                                claim,
-                                                &before_settlement,
-                                                &execution_id,
-                                                false,
-                                                runtime,
-                                            );
-                                        }
-                                        result => result?,
-                                    }
-                                    match claim.publish_claimed(
-                                        &snapshot,
-                                        &snapshot,
-                                        &execution_id,
-                                        false,
-                                        None,
-                                    ) {
-                                        Err(StoreError::CancellationPending)
-                                            if runtime.cancel.is_cancelled() =>
-                                        {
-                                            return cancel_claimed_race(
-                                                claim,
-                                                &snapshot,
-                                                &execution_id,
-                                                true,
-                                                runtime,
-                                            );
-                                        }
-                                        result => result?,
-                                    }
-                                } else if let Some(record) = &git_record {
-                                    git_store
-                                        .ok_or(noko_session::GitLineageError::Unsupported)?
-                                        .settle_git_attempt(
-                                            record,
-                                            &before_settlement,
-                                            &snapshot,
-                                            git_failure_disposition.as_ref().unwrap_or(
-                                                &noko_session::GitDisposition::StoppedUnknown,
-                                            ),
-                                        )?;
-                                    if let Some(claim) = claim {
-                                        claim.publish_claimed(
-                                            &snapshot,
-                                            &snapshot,
-                                            &execution_id,
-                                            false,
-                                            None,
-                                        )?;
-                                    }
-                                } else {
-                                    runtime.store.save(&snapshot)?;
+                                let settlement = recovery::ReplacementSettlement {
+                                    runtime,
+                                    claim,
+                                    git_record: git_record.as_ref(),
+                                    git_disposition: git_failure_disposition.as_ref(),
+                                };
+                                if let Some(cancelled) = settlement.persist(
+                                    &before_settlement,
+                                    &snapshot,
+                                    &execution_id,
+                                )? {
+                                    return Ok(cancelled);
                                 }
                                 continue;
                             }

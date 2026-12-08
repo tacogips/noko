@@ -13,6 +13,9 @@ use std::{
     },
 };
 
+/// Namespaced parent of the fixture's projected agents skill.
+const SKILL_DIRECTORY: &str = ".agents/skills/rules";
+
 struct Fixture {
     _temporary: Option<tempfile::TempDir>,
     scope: PathBuf,
@@ -32,6 +35,7 @@ impl Fixture {
         root.mkdir_at("packages/.pkg-admissions", 0o700).unwrap();
         fs::create_dir(&admin).unwrap();
         fs::create_dir(&project).unwrap();
+        fs::create_dir_all(project.join(SKILL_DIRECTORY)).unwrap();
         Self {
             _temporary: Some(temporary),
             scope,
@@ -48,12 +52,20 @@ impl Fixture {
         )
     }
 
+    fn skill_dir(&self) -> PathBuf {
+        self.project.join(SKILL_DIRECTORY)
+    }
+
+    fn live_skill(&self) -> PathBuf {
+        self.skill_dir().join("AGENTS.md")
+    }
+
     fn assert_result(&self, payload: &[u8], lock: &[u8]) {
         assert_eq!(
             fs::read(self.scope.join("packages/fixture/data")).unwrap(),
             payload
         );
-        assert_eq!(fs::read(self.project.join("AGENTS.md")).unwrap(), payload);
+        assert_eq!(fs::read(self.live_skill()).unwrap(), payload);
         assert_eq!(
             fs::read(self.scope.join("packages/.pkg-admissions/fixture.json")).unwrap(),
             payload
@@ -61,7 +73,7 @@ impl Fixture {
         assert_eq!(fs::read(self.admin.join("noko-lock.json")).unwrap(), lock);
         let packages = self.scope.join("packages");
         assert!(!packages.join(JOURNAL_NAME).exists());
-        for parent in [&packages, &self.project, &self.admin] {
+        for parent in [&packages, &self.project, &self.skill_dir(), &self.admin] {
             assert!(fs::read_dir(parent).unwrap().all(|entry| {
                 let entry = entry.unwrap().file_name();
                 !entry.to_str().unwrap().starts_with(".noko-")
@@ -93,8 +105,8 @@ fn prepare(roots: &TransactionRoots<'_>, before: &[u8], after: &[u8]) -> (Record
         },
         Target {
             kind: TargetKind::Skill,
-            live_path: ".txn-skill/agents/AGENTS.md".into(),
-            backup_path: format!(".txn-skill/agents/.noko-skill-backup-{id}/AGENTS.md"),
+            live_path: ".txn-skill/agents/rules".into(),
+            backup_path: format!(".txn-skill/agents/.noko-skill-backup-{id}/rules"),
             before_digest: None,
             after_digest: None,
         },
@@ -740,7 +752,7 @@ fn public_recovery_rejects_substituted_assembly_and_retires_exact_sources() {
         ));
         assert_eq!(fs::read(packages.join(JOURNAL_NAME)).unwrap(), journal);
         assert!(before.iter().all(|name| packages.join(name).exists()));
-        assert!(!f.project.join("AGENTS.md").exists());
+        assert!(!f.live_skill().exists());
         assert!(!packages.join("fixture").exists());
         root.remove_sealed_tree(source).unwrap();
         fs::rename(retained, original).unwrap();
@@ -772,14 +784,14 @@ fn public_recovery_rejects_substituted_assembly_and_retires_exact_sources() {
     );
     assert!(!packages.join(JOURNAL_NAME).exists());
     assert!(!packages.join("fixture").exists());
-    assert!(!f.project.join("AGENTS.md").exists());
+    assert!(!f.live_skill().exists());
     assert_eq!(fs::read_dir(&f.admin).unwrap().count(), 0);
 }
 
 #[test]
 fn public_reopen_finishes_partially_retired_assembly_without_live_recipe() {
     let f = Fixture::new();
-    let live_skill = f.project.join("AGENTS.md");
+    let live_skill = f.live_skill();
     fs::write(&live_skill, b"user's original skill").unwrap();
     let inode = fs::metadata(&live_skill).unwrap().ino();
     let (record, allowed) = real_mixed_assembly(&f, 1);

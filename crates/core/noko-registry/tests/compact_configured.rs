@@ -131,10 +131,13 @@ fn authoritative_compact_select_uses_live_precedence_across_aliases() {
             ResolveError::WorkflowDeactivated
         )))
     ));
-    assert_eq!(
-        SpecialistCatalog::select(&catalog, &project, "shared", None).unwrap(),
-        user_card
-    );
+    // The active lower-ranked card must not replace the deactivated winner.
+    assert!(matches!(
+        SpecialistCatalog::select(&catalog, &project, "shared", None),
+        Err(CompactStorageError::Registry(CatalogError::Resolve(
+            ResolveError::WorkflowDeactivated
+        )))
+    ));
     let inactive = SpecialistCatalog::refresh(&catalog, &project).unwrap();
     assert!(
         !inactive
@@ -708,12 +711,13 @@ fn compact_missing_package_preserves_observed_origin_and_unrelated_ids() {
                 ResolveError::WorkflowDeactivated
             )))
         ));
-        assert_eq!(
-            SpecialistCatalog::select(known, &project, "shared", None)
-                .unwrap()
-                .workflow_name,
-            "direct"
-        );
+        // The lower-ranked direct source stays shadowed by the inactive package.
+        assert!(matches!(
+            SpecialistCatalog::select(known, &project, "shared", None),
+            Err(CompactStorageError::Registry(CatalogError::Resolve(
+                ResolveError::WorkflowDeactivated
+            )))
+        ));
         assert!(matches!(
             SpecialistCatalog::select(known, &project, "shared", Some("unrelated")),
             Err(CompactStorageError::Registry(CatalogError::Resolve(

@@ -76,7 +76,7 @@ fn external_alias_and_path_isolation() {
 proptest! {
     #[test]
     fn profile_validation_matches_ascii(value in ".{0,160}") {
-        let valid = !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let valid = !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
         prop_assert_eq!(ProfileName::parse(&value).is_ok(), valid);
     }
     #[test]
@@ -269,9 +269,11 @@ fn product_and_marketing_role_matrix_matches_formal_model() {
             matches!(role, R::Reader | R::Writer),
             "{role:?}"
         );
+        let ads = matches!(role, R::Reader | R::Writer | R::Deleter | R::Admin);
         assert_eq!(
-            scopes_for(P::Marketing, role, Some(M::GoogleAds)).unwrap(),
-            ["https://www.googleapis.com/auth/adwords"]
+            scopes_for(P::Marketing, role, Some(M::GoogleAds)),
+            ads.then(|| vec!["https://www.googleapis.com/auth/adwords".to_owned()]),
+            "{role:?}"
         );
     }
     assert_eq!(
@@ -320,4 +322,61 @@ fn product_policies_and_cloud_scope_match_matrix() {
     );
     add_cloud_platform_scope(&mut scopes);
     assert_eq!(scopes.len(), 2);
+}
+
+#[test]
+fn only_listed_product_role_pairs_have_scopes() {
+    let valid: &[(P, &[R])] = &[
+        (P::Calendar, &[R::Reader, R::Writer]),
+        (
+            P::Gmail,
+            &[R::Reader, R::Draft, R::Sender, R::Threads, R::MessageBox],
+        ),
+        (P::Docs, &[R::Reader, R::Writer]),
+        (P::Sheets, &[R::Reader, R::Writer]),
+        (P::Drive, &[R::Reader, R::Writer]),
+        (P::Analytics, &[R::Reader, R::Writer, R::Admin]),
+        (P::Marketing, &[]),
+        (P::Ocr, &[R::Reader, R::Writer, R::Deleter]),
+        (
+            P::Service,
+            &[R::Reader, R::Writer, R::Deleter, R::Admin, R::Auth],
+        ),
+        (P::Youtube, &[R::Reader, R::Writer]),
+    ];
+    let roles = [
+        R::Reader,
+        R::Draft,
+        R::Sender,
+        R::Threads,
+        R::MessageBox,
+        R::Writer,
+        R::Deleter,
+        R::Admin,
+        R::Auth,
+    ];
+    for &(product, allowed) in valid {
+        for role in roles {
+            assert_eq!(
+                scopes_for(product, role, None).is_some(),
+                allowed.contains(&role),
+                "{product:?} {role:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn profile_names_cannot_collide_in_variables_or_directories() {
+    for name in ["team-prod", "work2", "a"] {
+        assert_eq!(ProfileName::parse(name).unwrap().as_str(), name);
+    }
+    // Each of these would share a variable or a directory with a name accepted above.
+    for name in ["team_prod", "Team-Prod", "TEAM-PROD", "Work2", "A"] {
+        assert_eq!(
+            ProfileName::parse(name),
+            Err(EnvError::InvalidProfile),
+            "{name}"
+        );
+    }
 }

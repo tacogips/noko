@@ -239,9 +239,6 @@ fn execution_append_and_changed_prefix_safe_save() {
         .unwrap();
     assert_ne!(first, changed);
     assert_eq!(tx.load_snapshot_tx(&snap.session_id).unwrap(), snap);
-    tx.connection().execute("UPDATE workflow_runtime_snapshots SET header_json=json_set(header_json, '$._rielaExecutionWitness', 'incorrect')", []).unwrap();
-    tx.save_snapshot_tx(&snap).unwrap();
-    assert_eq!(tx.load_snapshot_tx(&snap.session_id).unwrap(), snap);
 }
 #[test]
 fn journal_delivery_once_and_family_vetoes() {
@@ -321,4 +318,35 @@ fn pinned_family_is_not_deleted() {
         Err(StoreError::FamilyDeletionBlocked { .. })
     ));
     assert_eq!(tx.load_snapshot_tx(&snap.session_id).unwrap(), snap);
+}
+
+#[test]
+fn corrupted_session_is_never_silently_overwritten() {
+    let mut conn = setup();
+    let dbtx = conn.transaction().unwrap();
+    let tx = Tx::new(&dbtx);
+    let mut snap = snapshot();
+    session::save(&tx, &snap).unwrap();
+    tx.connection()
+        .execute(
+            "UPDATE workflow_runtime_snapshots SET header_json=json_set(header_json,'$._rielaExecutionWitness','bad')",
+            [],
+        )
+        .unwrap();
+    let header = |tx: &Tx<'_>| -> String {
+        tx.connection()
+            .query_row(
+                "SELECT header_json FROM workflow_runtime_snapshots",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let corrupted = header(&tx);
+    snap.status = SessionStatus::Running;
+    assert!(matches!(
+        session::save(&tx, &snap),
+        Err(StoreError::DigestMismatch)
+    ));
+    assert_eq!(header(&tx), corrupted);
 }

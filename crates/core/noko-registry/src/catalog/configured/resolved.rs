@@ -10,7 +10,10 @@ use crate::bundle::{
 use crate::mutable::PinnedExecutionRoot;
 use noko_workflow::model::{NodeKind, WorkflowId};
 use serde_json::Value;
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 
 const LIMIT: u64 = 16 * 1024 * 1024;
 
@@ -19,16 +22,31 @@ struct Shared<'a, 's> {
     session: Option<&'a CatalogSession<'s>>,
     snapshot: Option<&'a crate::mutable::PinnedExecutionRoot>,
     packages: &'a RefCell<Vec<Arc<PinnedExecutionRoot>>>,
+    /// Set when a dependency was refused because its winning source is inactive.
+    deactivated: Cell<bool>,
 }
 impl Shared<'_, '_> {
+    /// Resolve a dependency with catalog precedence, remembering deactivation so
+    /// it survives the string-only bundle error boundary.
+    fn resolve_dependency(&self, workflow_id: &str) -> Result<CatalogEntry, CatalogError> {
+        let resolved = self
+            .catalog
+            .resolve_id_locked(self.session, workflow_id, None);
+        if matches!(
+            resolved,
+            Err(CatalogError::Resolve(ResolveError::WorkflowDeactivated))
+        ) {
+            self.deactivated.set(true);
+        }
+        resolved
+    }
     fn with_root<T>(
         &self,
         workflow_id: &str,
         f: impl FnOnce(&Root) -> Result<T, NodeRefError>,
     ) -> Result<T, NodeRefError> {
         let entry = self
-            .catalog
-            .resolve_id_locked(self.session, workflow_id, None)
+            .resolve_dependency(workflow_id)
             .map_err(|_| NodeRefError::Source("shared workflow unavailable".into()))?;
         if entry.mutable {
             let snapshot = self
@@ -53,10 +71,11 @@ impl Shared<'_, '_> {
         }
     }
     fn package_root(&self, entry: &CatalogEntry) -> Result<Root, CatalogError> {
+        let scratch = self.catalog.capture_directory();
         let capture = self
             .catalog
             .with_verified_package_workflow(entry, |_, root| {
-                PinnedExecutionRoot::capture_verified(root, &self.catalog.home)
+                PinnedExecutionRoot::capture_verified(root, &scratch)
             })??;
         let root = capture.capture_root()?;
         self.packages.borrow_mut().push(capture);
@@ -65,8 +84,7 @@ impl Shared<'_, '_> {
 }
 impl SharedNodeSource for Shared<'_, '_> {
     fn check_activation(&self, workflow_id: &str) -> Result<(), NodeRefError> {
-        self.catalog
-            .resolve_id_locked(self.session, workflow_id, None)
+        self.resolve_dependency(workflow_id)
             .map(|_| ())
             .map_err(|_| NodeRefError::Source("shared workflow unavailable".into()))
     }
@@ -144,6 +162,22 @@ impl SharedNodeSource for Shared<'_, '_> {
 }
 
 impl Catalog {
+    /// Scratch space for package snapshots. Resolution is read-only with respect
+    /// to the workflow home, so it never captures into or creates that tree.
+    fn capture_directory(&self) -> PathBuf {
+        // Compare resolved paths so a symlink alias cannot lead into the home,
+        // and capture through the resolved path that was checked.
+        let outside_home = |scratch: &PathBuf| match std::fs::canonicalize(&self.home) {
+            Ok(home) => !scratch.starts_with(home),
+            // A home that does not exist cannot contain the directory.
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        std::fs::canonicalize(self.registry.temporary_directory())
+            .ok()
+            .filter(|scratch| scratch.is_dir() && outside_home(scratch))
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
     /// Reopen a mutable source only when its admitted identity is still exact and active.
     pub fn open_pinned_definition(
         &self,
@@ -191,18 +225,18 @@ impl Catalog {
             session: session.as_ref(),
             snapshot: snapshot.as_deref(),
             packages: &packages,
+            deactivated: Cell::new(false),
         };
         let load = |source: BundleSource, manifest| {
             let parent = |id: &WorkflowId| {
-                let parent = self
-                    .resolve_id_locked(session.as_ref(), id.as_str(), None)
-                    .map_err(|_| {
-                        BundleError::Shared(NodeRefError::Source("parent unavailable".into()))
-                    })?;
+                let parent = shared.resolve_dependency(id.as_str()).map_err(|_| {
+                    BundleError::Shared(NodeRefError::Source("parent unavailable".into()))
+                })?;
                 if !activation
                     .is_active(&OriginId(parent.candidate.origin_id.clone()))
                     .unwrap_or(false)
                 {
+                    shared.deactivated.set(true);
                     return Err(BundleError::Shared(NodeRefError::Source(
                         "parent inactive".into(),
                     )));
@@ -240,25 +274,34 @@ impl Catalog {
                 load_bundle(source, Some(&expected), manifest, LIMIT, &shared, parent)
             }
         };
+        // A refused dependency is reported as deactivation, not as a load error.
+        let classify = |error: BundleError| {
+            if shared.deactivated.get() {
+                CatalogError::Resolve(ResolveError::WorkflowDeactivated)
+            } else {
+                CatalogError::from(error)
+            }
+        };
         let mut bundle = if entry.mutable {
             let root = snapshot
                 .as_deref()
                 .ok_or(CatalogError::InvalidSource)?
                 .open_dir(&entry.workflow_id)?;
-            load(BundleSource::opened(root).map_err(BundleError::from)?, None)?
+            load(BundleSource::opened(root).map_err(BundleError::from)?, None).map_err(classify)?
         } else if let Some(location) = &entry.package {
             let package = &self.packages[location.package_index];
             let root = shared.package_root(&entry)?;
             load(
                 BundleSource::opened(root).map_err(BundleError::from)?,
                 Some(package.manifest.clone()),
-            )?
+            )
+            .map_err(classify)?
         } else {
             let root = Root::open(&entry.locator, true, None)?;
             if root.identity() != entry.identity {
                 return Err(CatalogError::InvalidSource);
             }
-            load(BundleSource::opened(root).map_err(BundleError::from)?, None)?
+            load(BundleSource::opened(root).map_err(BundleError::from)?, None).map_err(classify)?
         };
         if entry.mutable || entry.package.is_some() {
             bundle.configured_workflow_directory = entry.locator.clone();

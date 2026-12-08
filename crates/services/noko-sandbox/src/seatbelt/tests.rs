@@ -108,7 +108,7 @@ fn routes_rules_to_exact_roots_and_safe_literals() {
         literal(&fixture.host.app_root.join("operator")).unwrap()
     )));
     assert!(profile.contains(&format!(
-        "(deny network-outbound (local unix-socket (literal {})))",
+        "(deny network-outbound (local unix-socket (subpath {})))",
         literal(&fixture.host.app_root.join("control.sock")).unwrap()
     )));
     assert!(!profile.contains("(allow file-read*)"));
@@ -160,7 +160,7 @@ fn plugin_egress_preserves_socket_and_owner_denies() {
     let admitted = validate_sandbox_policy(&fixture.policy, &fixture.host).unwrap();
     for owner in admitted.reserved_owner_paths() {
         let path = literal(owner).unwrap();
-        let deny = format!("(deny network-outbound (local unix-socket (literal {path})))");
+        let deny = format!("(deny network-outbound (local unix-socket (subpath {path})))");
         assert!(profile.find(&deny).unwrap() > allow);
         let deny_file = format!("(deny file* (subpath {path}))");
         assert!(profile.find(&deny_file).unwrap() > allow);
@@ -381,7 +381,56 @@ fn general_command_denies_ipc_and_network_and_retains_owner_denies() {
         let path = literal(owner).unwrap();
         assert!(profile.contains(&format!("(deny file* (subpath {path}))")));
         assert!(profile.contains(&format!(
-            "(deny network-outbound (local unix-socket (literal {path})))"
+            "(deny network-outbound (local unix-socket (subpath {path})))"
         )));
+    }
+}
+
+/// The production profile has no broad socket allow, so default deny would hide
+/// an ineffective owner rule. Apply the emitted owner rules on top of an
+/// allow-all profile to prove that they block connects by themselves.
+#[cfg(target_os = "macos")]
+#[test]
+fn real_seatbelt_owner_socket_denies_cover_the_whole_subtree() {
+    use std::{io::ErrorKind, os::unix::net::UnixListener, process::Command};
+
+    let fixture = Fixture::new();
+    let nested = fixture.host.app_root.join("operator/nested");
+    fs::create_dir_all(&nested).unwrap();
+    let denies = fixture
+        .profile()
+        .lines()
+        .filter(|line| line.starts_with("(deny network-outbound (local unix-socket"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!denies.is_empty());
+    let profile = format!("(version 1)\n(allow default)\n{denies}\n");
+    let connect = |path: &Path| {
+        let listener = UnixListener::bind(path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let output = Command::new(BACKEND)
+            .args(["-p", &profile, "/usr/bin/nc", "-U", "-w", "1"])
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let accepted = match listener.accept() {
+            Ok(_) => true,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+            Err(error) => panic!("fixture listener failed: {error}"),
+        };
+        (accepted, output.status.success())
+    };
+    // Control: the harness itself connects outside the reserved owner paths.
+    assert_eq!(
+        connect(&fixture.policy.working_dir.join("w.sock")),
+        (true, true)
+    );
+    for path in [
+        fixture.host.app_root.join("control.sock"),
+        fixture.host.app_root.join("operator/o.sock"),
+        nested.join("n.sock"),
+    ] {
+        assert_eq!(connect(&path), (false, false), "{}", path.display());
     }
 }

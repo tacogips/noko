@@ -148,6 +148,17 @@ struct DownloadDestination {
     loopback: Option<String>,
 }
 
+impl DownloadDestination {
+    /// The public-only transport, except for a test-build loopback fixture.
+    fn transport(&self) -> Transport {
+        #[cfg(test)]
+        if self.loopback.is_some() {
+            return Transport::loopback_fixture();
+        }
+        Transport::new()
+    }
+}
+
 async fn download_block_with(
     block: &Value,
     id: &str,
@@ -172,12 +183,11 @@ async fn download_block_with(
     } else {
         url.to_owned()
     };
-    #[cfg(not(test))]
-    let _ = destination;
     let request = Request::get(url)
         .body(Bytes::new())
         .map_err(|_| ResolveError::Invalid)?;
-    let response = Transport::new()
+    let response = destination
+        .transport()
         .execute(request, cancel, MAX_TRANSFER_BYTES)
         .await
         .map_err(|_| ResolveError::Download)?;

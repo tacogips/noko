@@ -281,11 +281,19 @@ impl noko_server::PrincipalSources for Sources {
     async fn plugin_token(&self, _: &str) -> noko_server::PluginAuthentication {
         noko_server::PluginAuthentication::Unrecognized
     }
-    async fn client_token(&self, _: &str) -> Option<noko_server::AuthenticatedPrincipal> {
-        None
+    async fn client_token(
+        &self,
+        _: &str,
+    ) -> Result<Option<noko_server::AuthenticatedPrincipal>, noko_server::PrincipalSourceError>
+    {
+        Ok(None)
     }
-    async fn browser_session(&self, _: &HeaderMap) -> Option<noko_server::AuthenticatedPrincipal> {
-        None
+    async fn browser_session(
+        &self,
+        _: &HeaderMap,
+    ) -> Result<Option<noko_server::AuthenticatedPrincipal>, noko_server::PrincipalSourceError>
+    {
+        Ok(None)
     }
 }
 

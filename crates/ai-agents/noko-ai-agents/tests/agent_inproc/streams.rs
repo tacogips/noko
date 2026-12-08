@@ -170,7 +170,7 @@ async fn stream_bridge_scopes_deduplicates_and_gates_usage() {
         .await
         .unwrap();
     let mut updates = Vec::new();
-    for _ in 0..7 {
+    for _ in 0..8 {
         let line = tokio::time::timeout(Duration::from_secs(1), peer.read_line())
             .await
             .unwrap()
@@ -187,13 +187,108 @@ async fn stream_bridge_scopes_deduplicates_and_gates_usage() {
     assert_eq!(updates[4]["entries"][0]["id"], "t4-0");
     assert_eq!(updates[5]["toolCallId"], "t4-call");
     assert_eq!(updates[5]["status"], "failed");
-    assert_eq!(updates[6]["sessionUpdate"], "usage_update");
-    assert_eq!(updates[6]["used"], 5);
-    assert_eq!(updates[6]["size"], 10);
+    assert_eq!(
+        updates[6],
+        serde_json::json!({"sessionUpdate":"usage_update","used":5})
+    );
+    assert_eq!(updates[7]["sessionUpdate"], "usage_update");
+    assert_eq!(updates[7]["used"], 5);
+    assert_eq!(updates[7]["size"], 10);
     assert!(
         tokio::time::timeout(Duration::from_millis(20), peer.read_line())
             .await
             .is_err()
     );
     conn.close().await;
+}
+
+#[tokio::test]
+async fn usage_update_reports_whichever_fields_exist() {
+    use noko_acp::{
+        conn::Conn,
+        transport::{Transport, new_memory_pipe},
+        wire::Dialect,
+    };
+    use noko_ai_agents::{
+        agent::StreamBridge,
+        core::{AgentEvent, Usage},
+        executor::EventSink,
+    };
+    let (ours, peer) = new_memory_pipe(32);
+    let conn = Conn::new(
+        Arc::new(ours),
+        Dialect::acp(),
+        Arc::new(EmptyConnHandler),
+        None,
+    );
+    let bridge = StreamBridge::new(conn.clone(), "s".into(), 1);
+    // An empty record stays silent; the token and cost record is the first frame.
+    bridge
+        .emit(AgentEvent::Usage(Usage::default()))
+        .await
+        .unwrap();
+    bridge
+        .emit(AgentEvent::Usage(Usage {
+            input_tokens: Some(3),
+            output_tokens: Some(4),
+            cached_input_tokens: Some(1),
+            cost_usd: Some(0.5),
+            ..Usage::default()
+        }))
+        .await
+        .unwrap();
+    let line = tokio::time::timeout(Duration::from_secs(1), peer.read_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let frame: serde_json::Value = serde_json::from_slice(&line).unwrap();
+    assert_eq!(
+        frame["params"]["update"],
+        serde_json::json!({
+            "sessionUpdate": "usage_update",
+            "inputTokens": 3,
+            "outputTokens": 4,
+            "cachedInputTokens": 1,
+            "costUsd": 0.5
+        })
+    );
+    conn.close().await;
+}
+
+#[tokio::test]
+async fn warnings_never_become_message_chunks() {
+    use noko_acp::{
+        conn::Conn,
+        transport::{Transport, new_memory_pipe},
+        wire::Dialect,
+    };
+    use noko_ai_agents::{agent::StreamBridge, core::AgentEvent, executor::EventSink};
+    for v2 in [false, true] {
+        let (ours, peer) = new_memory_pipe(32);
+        let conn = Conn::new(
+            Arc::new(ours),
+            Dialect::acp(),
+            Arc::new(EmptyConnHandler),
+            None,
+        );
+        let bridge = StreamBridge::new(conn.clone(), "s".into(), 1).with_version(v2);
+        bridge
+            .emit(AgentEvent::Warning("careful".into()))
+            .await
+            .unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(1), peer.read_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let frame: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        let expected = if v2 {
+            serde_json::json!({"sessionUpdate":"notice","severity":"warning","message":"careful"})
+        } else {
+            serde_json::json!({"sessionUpdate":"session_info_update","_meta":{"noko/warning":"careful"}})
+        };
+        assert_eq!(frame["params"]["update"], expected);
+        conn.close().await;
+    }
 }

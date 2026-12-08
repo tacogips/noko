@@ -15,7 +15,7 @@ use noko_graphql::{
 };
 use noko_server::{
     AuthenticatedPrincipal, ConnectionLimits, HttpApplication, PluginAuthentication,
-    PrincipalSources, ServerAdmission, ServerIdentity,
+    PrincipalSourceError, PrincipalSources, ServerAdmission, ServerIdentity,
     passkey_http::PasskeyRoutes,
     passkeys::{
         CreationChallengeResponse, PasskeyService, PublicKeyCredential, RequestChallengeResponse,
@@ -232,11 +232,17 @@ impl PrincipalSources for Sources {
     async fn plugin_token(&self, _: &str) -> PluginAuthentication {
         PluginAuthentication::Unrecognized
     }
-    async fn client_token(&self, _: &str) -> Option<AuthenticatedPrincipal> {
-        None
+    async fn client_token(
+        &self,
+        _: &str,
+    ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError> {
+        Ok(None)
     }
-    async fn browser_session(&self, _: &HeaderMap) -> Option<AuthenticatedPrincipal> {
-        None
+    async fn browser_session(
+        &self,
+        _: &HeaderMap,
+    ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError> {
+        Ok(None)
     }
 }
 async fn call(

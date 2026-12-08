@@ -464,7 +464,7 @@ mod tests {
             );
             assert!(!packages.join("fixture").exists());
             assert!(!base.join(".noko/noko-lock.json").exists());
-            assert!(!base.join("AGENTS.md").exists());
+            assert!(!base.join(".agents/skills/rules/AGENTS.md").exists());
         }
     }
 

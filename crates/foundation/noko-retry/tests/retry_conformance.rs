@@ -54,7 +54,9 @@ fn decisions_and_boundaries() {
     p.max_delay = None;
     p.base_delay = Duration::from_secs(1_000_000);
     assert_eq!(p.backoff_ms(u32::MAX), MAX_DURATION_MS);
+    // A limit beyond the formal duration cap is compared without being clamped.
     p.max_elapsed = Some(Duration::from_millis(MAX_DURATION_MS + 100));
+    p.base_delay = Duration::from_millis(100);
     assert_eq!(
         p.next(
             0,
@@ -241,4 +243,51 @@ fn uniform_jitter_clamps_samples_and_policy_caps() {
         sample: Arc::new(|| 1.0),
     };
     assert_eq!(p.backoff_ms(0), 120);
+}
+
+#[test]
+fn backoff_never_overshoots_max_elapsed() {
+    let mut p = policy();
+    p.max_attempts = 10;
+    p.max_elapsed = Some(Duration::from_millis(250));
+    let at = |p: &RetryPolicy, attempt, elapsed| p.next_ms(attempt, true, &verdict(true), elapsed);
+    // Ending exactly on the limit is allowed; one millisecond past it is not.
+    assert_eq!(at(&p, 0, 150), (100, StopReason::Succeeded));
+    assert_eq!(at(&p, 0, 151), (0, StopReason::RetryExhausted));
+    assert_eq!(at(&p, 1, 50), (200, StopReason::Succeeded));
+    assert_eq!(at(&p, 2, 0), (0, StopReason::RetryExhausted));
+    assert_eq!(
+        p.next(1, true, &verdict(true), Duration::from_millis(51)),
+        (Duration::ZERO, StopReason::RetryExhausted)
+    );
+    // A zero limit still means unlimited.
+    p.max_elapsed = Some(Duration::ZERO);
+    assert_eq!(at(&p, 2, 1_000), (400, StopReason::Succeeded));
+}
+
+#[tokio::test]
+async fn execution_stops_instead_of_sleeping_past_max_elapsed() {
+    let clock = FakeClock::new(Utc::now());
+    let mut p = policy();
+    p.max_attempts = 5;
+    p.max_elapsed = Some(Duration::from_millis(150));
+    let future = execute(
+        &clock,
+        CancellationToken::new(),
+        &p,
+        true,
+        |_| verdict(true),
+        |_| async { Err::<(), _>("failed") },
+    );
+    tokio::pin!(future);
+    tokio::select! { biased; result = &mut future => panic!("unexpected completion: {result:?}"), _ = tokio::task::yield_now() => {} }
+    clock.advance(Duration::from_millis(100));
+    // The next 200 ms backoff would end at 300 ms, so no further sleep may start.
+    let (result, stats) = tokio::time::timeout(Duration::from_secs(5), future)
+        .await
+        .expect("must not sleep past max_elapsed");
+    assert_eq!(result, Err(RetryError::Operation("failed")));
+    assert_eq!(stats.stop_reason, StopReason::RetryExhausted);
+    assert_eq!(stats.request_attempts, 2);
+    assert_eq!(stats.backoff_total, Duration::from_millis(100));
 }

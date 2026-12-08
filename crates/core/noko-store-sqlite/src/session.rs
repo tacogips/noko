@@ -711,34 +711,16 @@ pub(crate) fn save_claimed_authorized(
         .optional()
         .map_err(backend)?
         .unwrap_or((false, false));
+    // Only an absent session may be written fresh. A stored session that fails
+    // verification is evidence of corruption and must never be overwritten.
     let stored = match load(tx, &snap.session_id) {
         Ok(s) => Some(s),
-        Err(StoreError::NotFound | StoreError::DigestMismatch) => None,
+        Err(StoreError::NotFound) => None,
         Err(e) => return Err(e),
-    };
-    let stored_meta = match &stored {
-        Some(snapshot) => Some(meta(snapshot)),
-        None => {
-            let header: Option<String> = conn
-                .query_row(
-                    "SELECT header_json FROM workflow_runtime_snapshots WHERE session_id=?1",
-                    [snap.session_id.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(backend)?;
-            header
-                .map(|json| {
-                    serde_json::from_str::<SessionSnapshot>(&json)
-                        .map(|snapshot| meta(&snapshot))
-                        .map_err(backend)
-                })
-                .transpose()?
-        }
     };
     decide_terminal_write(&TerminalWriteInput {
         has_attempt,
-        stored: stored_meta,
+        stored: stored.as_ref().map(meta),
         incoming: meta(snap),
         pending_cancel,
         pending_handover,

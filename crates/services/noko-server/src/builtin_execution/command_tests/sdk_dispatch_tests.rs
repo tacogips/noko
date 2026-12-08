@@ -146,6 +146,9 @@ async fn sdk_worker_catalog_dispatch_three_vendors() {
             grant.sdk_workers.clear();
         }
         host.ports.sdk_allow_loopback_http = true;
+        // The driver admits loopback only when the transport itself does.
+        host.ports.sdk_transport =
+            Arc::new(noko_ai_agents::driver::httpturn::LoopbackHttpxTransport);
         host.ports.grants.insert(
             (
                 if scenario == "origin" {

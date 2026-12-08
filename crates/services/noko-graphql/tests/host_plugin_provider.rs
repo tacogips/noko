@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "host_plugin_provider/principal_isolation.rs"]
+mod principal_isolation;
+
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -14,8 +17,8 @@ use async_graphql_parser::{
     types::{TypeKind, TypeSystemDefinition},
 };
 use noko_graphql::{
-    Domain, GraphqlSchema, HostSurfaceProfile, RootKind, Scope,
-    plugin::{HostPluginProvider, PluginPrincipal},
+    Domain, GraphqlPrincipal, GraphqlSchema, HostPrincipal, HostSurfaceProfile, RootKind, Scope,
+    plugin::HostPluginProvider,
     registry::{HostWorkflowRegistryProvider, RegistryPrincipal},
 };
 use noko_plugin::{
@@ -167,6 +170,15 @@ fn principal() -> RegistryPrincipal {
     }
 }
 
+fn host(scope: Scope) -> GraphqlPrincipal {
+    GraphqlPrincipal::Host(HostPrincipal {
+        scope,
+        registry: principal(),
+        authenticated: false,
+        client_credential: false,
+    })
+}
+
 #[test]
 fn actual_schema_sdl_matches_mounted_inventory_on_each_profile() {
     use std::collections::BTreeSet;
@@ -219,7 +231,7 @@ async fn real_plugin_query_and_lifecycle_obey_scope_before_side_effects() {
             .await
             .is_err()
     );
-    let introspection = schema.execute_as(1024, Request::new(r#"{ __schema { queryType { fields { name } } mutationType { fields { name } } } }"#), Scope::Read, principal(), PluginPrincipal::Host).await.unwrap();
+    let introspection = schema.execute_as(1024, Request::new(r#"{ __schema { queryType { fields { name } } mutationType { fields { name } } } }"#), host(Scope::Read),).await.unwrap();
     assert!(
         introspection.errors.is_empty(),
         "{:?}",
@@ -259,9 +271,7 @@ async fn real_plugin_query_and_lifecycle_obey_scope_before_side_effects() {
             Request::new(
                 r#"{ plugins { id enabled actions } plugin(id:"fixture") { id enabled actions logs { level message } } }"#,
             ),
-            Scope::Read,
-            principal(),
-            PluginPrincipal::Host,
+            host(Scope::Read),
         )
         .await
         .unwrap();
@@ -278,13 +288,7 @@ async fn real_plugin_query_and_lifecycle_obey_scope_before_side_effects() {
     assert!(!data.to_string().contains("synthetic secret"));
     let mismatch = r#"mutation { runPluginAction(id:"fixture", action:"wrong", workflow:"noko/fixture-read") { accepted } }"#;
     let rejected = schema
-        .execute_as(
-            1024,
-            Request::new(mismatch),
-            Scope::Operate,
-            principal(),
-            PluginPrincipal::Host,
-        )
+        .execute_as(1024, Request::new(mismatch), host(Scope::Operate))
         .await
         .unwrap();
     assert!(rejected.errors.is_empty(), "{:?}", rejected.errors);
@@ -297,13 +301,7 @@ async fn real_plugin_query_and_lifecycle_obey_scope_before_side_effects() {
         r#"mutation { disablePlugin(id:"fixture") { accepted plugin { enabled } error } }"#;
     assert!(
         schema
-            .execute_as(
-                1024,
-                Request::new(disable),
-                Scope::Operate,
-                principal(),
-                PluginPrincipal::Host
-            )
+            .execute_as(1024, Request::new(disable), host(Scope::Operate),)
             .await
             .is_err()
     );
@@ -320,25 +318,13 @@ async fn real_plugin_query_and_lifecycle_obey_scope_before_side_effects() {
     let denied_run = r#"mutation { runPluginAction(id:"fixture", action:"read", workflow:"noko/fixture-read") { accepted } }"#;
     assert!(
         schema
-            .execute_as(
-                1024,
-                Request::new(denied_run),
-                Scope::Read,
-                principal(),
-                PluginPrincipal::Host
-            )
+            .execute_as(1024, Request::new(denied_run), host(Scope::Read),)
             .await
             .is_err()
     );
     assert!(!fixture.root.join("launched").exists());
     let changed = schema
-        .execute_as(
-            1024,
-            Request::new(disable),
-            Scope::Admin,
-            principal(),
-            PluginPrincipal::Host,
-        )
+        .execute_as(1024, Request::new(disable), host(Scope::Admin))
         .await
         .unwrap();
     assert!(changed.errors.is_empty(), "{:?}", changed.errors);
@@ -358,13 +344,7 @@ async fn real_plugin_query_and_lifecycle_obey_scope_before_side_effects() {
     );
     let enable = r#"mutation { enablePlugin(id:"fixture") { accepted plugin { enabled } error } }"#;
     let changed = schema
-        .execute_as(
-            1024,
-            Request::new(enable),
-            Scope::Admin,
-            principal(),
-            PluginPrincipal::Host,
-        )
+        .execute_as(1024, Request::new(enable), host(Scope::Admin))
         .await
         .unwrap();
     assert!(changed.errors.is_empty(), "{:?}", changed.errors);
@@ -412,13 +392,11 @@ async fn live_and_revoked_plugin_credentials_never_gain_owner_authority() {
         if !live {
             invocations.revoke(lease.invocation_id());
         }
-        let plugin_identity = PluginPrincipal::Invocation(invocation.clone());
+        let plugin_identity = GraphqlPrincipal::Plugin(invocation.clone());
         let query = schema
             .execute_as(
                 1024,
                 Request::new(r#"{ plugin(id:"fixture") { id } }"#),
-                Scope::Admin,
-                principal(),
                 plugin_identity.clone(),
             )
             .await;
@@ -428,9 +406,7 @@ async fn live_and_revoked_plugin_credentials_never_gain_owner_authority() {
                 .execute_as(
                     1024,
                     Request::new("{ workflows { workflows { workflowId } } }"),
-                    Scope::Admin,
-                    principal(),
-                    plugin_identity.clone()
+                    plugin_identity.clone(),
                 )
                 .await
                 .is_err()
@@ -439,8 +415,6 @@ async fn live_and_revoked_plugin_credentials_never_gain_owner_authority() {
             .execute_as(
                 1024,
                 Request::new(r#"mutation { disablePlugin(id:"fixture") { accepted } }"#),
-                Scope::Admin,
-                principal(),
                 plugin_identity,
             )
             .await;
@@ -495,7 +469,7 @@ async fn harmless_action_runs_through_actual_sandbox() {
         fixture.registry.clone(),
         Arc::new(provider),
     );
-    let result = schema.execute_as(1024, Request::new(r#"mutation { runPluginAction(id:"fixture",action:"read",workflow:"noko/fixture-read") { accepted exitCode error } }"#), Scope::Operate, principal(), PluginPrincipal::Host).await.unwrap();
+    let result = schema.execute_as(1024, Request::new(r#"mutation { runPluginAction(id:"fixture",action:"read",workflow:"noko/fixture-read") { accepted exitCode error } }"#), host(Scope::Operate),).await.unwrap();
     assert!(result.errors.is_empty(), "{:?}", result.errors);
     let result = result.data.into_json().unwrap();
     assert_eq!(result["runPluginAction"]["accepted"], true, "{result}");
@@ -586,7 +560,7 @@ host_scopes = ["plugin:run", "kv:read"]
         .store
         .paths(&PluginId::parse("fixture").unwrap())
         .state;
-    let launch = schema.execute_as(1024, Request::new(r#"mutation { runPluginAction(id:"fixture",action:"read",workflow:"noko/fixture-read") { accepted exitCode } }"#), Scope::Operate, principal(), PluginPrincipal::Invocation(parent));
+    let launch = schema.execute_as(1024, Request::new(r#"mutation { runPluginAction(id:"fixture",action:"read",workflow:"noko/fixture-read") { accepted exitCode } }"#), GraphqlPrincipal::Plugin(parent));
     let inspect = async {
         let token = tokio::time::timeout(Duration::from_secs(5), async {
             loop {

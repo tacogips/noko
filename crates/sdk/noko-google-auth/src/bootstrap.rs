@@ -303,10 +303,7 @@ where
             match self.storage.read(&path) {
                 Ok(_) => {
                     let infix = if explicit_profile {
-                        format!(
-                            "CREDENTIAL_{}_",
-                            self.profile.as_str().to_ascii_uppercase().replace('-', "_")
-                        )
+                        self.profile.env_infix()
                     } else {
                         String::new()
                     };
@@ -798,7 +795,7 @@ where
         }
         let mut prepared = prepared;
         let infix = explicit_profile
-            .map(|p| format!("CREDENTIAL_{}_", p.to_ascii_uppercase().replace('-', "_")))
+            .map(|_| self.profile.env_infix())
             .unwrap_or_default();
         prepared.insert(
             format!(

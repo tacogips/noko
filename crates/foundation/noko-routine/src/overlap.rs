@@ -38,19 +38,41 @@ pub struct ResolvedOverlap {
     pub max_concurrent_runs: Option<u32>,
 }
 
-/// Select a complete configuration layer and validate its policy and limits.
+/// The settings in force and the layer that supplied their policy.
+///
+/// A binding with a policy replaces the workflow layer entirely. A binding without one
+/// keeps the workflow (or default) policy and overrides each limit it does specify.
+fn effective_settings(
+    binding: Option<&OverlapSettings>,
+    workflow: Option<&OverlapSettings>,
+) -> (OverlapSettings, OverlapSource) {
+    if let Some(b) = binding.filter(|s| s.policy.is_some()) {
+        return (b.clone(), OverlapSource::Binding);
+    }
+    let mut settings = workflow.cloned().unwrap_or_default();
+    let source = if settings.policy.is_some() {
+        OverlapSource::Workflow
+    } else {
+        OverlapSource::Default
+    };
+    if let Some(b) = binding {
+        settings.max_queued_runs = b.max_queued_runs.or(settings.max_queued_runs);
+        settings.max_concurrent_runs = b.max_concurrent_runs.or(settings.max_concurrent_runs);
+    }
+    (settings, source)
+}
+
+/// Resolve the policy and limits across layers and validate them.
+///
+/// Every limit that takes part is validated, even one the selected policy ignores.
+///
+/// # Errors
+/// An unknown policy, or a limit outside `1..=u32::MAX`.
 pub fn resolve_overlap(
     binding: Option<&OverlapSettings>,
     workflow: Option<&OverlapSettings>,
 ) -> Result<ResolvedOverlap, RoutineError> {
-    let default = OverlapSettings::default();
-    let (settings, source) = if let Some(b) = binding.filter(|s| s.policy.is_some()) {
-        (b, OverlapSource::Binding)
-    } else if let Some(w) = workflow.filter(|s| s.policy.is_some()) {
-        (w, OverlapSource::Workflow)
-    } else {
-        (&default, OverlapSource::Default)
-    };
+    let (settings, source) = effective_settings(binding, workflow);
     let policy = match settings.policy.as_deref() {
         None | Some("skip") => OverlapPolicy::Skip,
         Some("cancelRunning") => OverlapPolicy::CancelRunning,

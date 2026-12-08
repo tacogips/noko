@@ -162,7 +162,8 @@ fn fence_inner(tx: &Tx<'_>, session_id: &str, now: DateTime<Utc>) -> Result<u64,
     let expires = DateTime::parse_from_rfc3339(&expires)
         .map_err(backend)?
         .to_utc();
-    if expires >= now {
+    // A lease is live strictly before `expires_at`, matching `lease::heartbeat`.
+    if expires > now {
         return Err(WorkStoreError::Backend("lease has not expired".into()));
     }
     let mut task: Task = serde_json::from_str(&task_json).map_err(backend)?;
@@ -213,15 +214,16 @@ fn fence_inner(tx: &Tx<'_>, session_id: &str, now: DateTime<Utc>) -> Result<u64,
         .as_mut()
         .ok_or_else(|| WorkStoreError::Backend("missing launch metadata".into()))?;
     launch.phase = LaunchPhase::Fenced;
-    launch.updated_at = now;
+    launch.updated_at = now.max(launch.updated_at);
     let id = SessionId::new(session_id.to_owned()).map_err(backend)?;
     let mut snapshot = session::load(tx, &id).map_err(backend)?;
-    if snapshot.status.is_terminal() || now < snapshot.updated_at {
+    if snapshot.status.is_terminal() {
         return Err(WorkStoreError::Backend("session cannot be fenced".into()));
     }
     snapshot.status = SessionStatus::Failed;
     snapshot.failure_kind = Some(FailureKind::Unknown("leaseLost".into()));
-    snapshot.updated_at = now;
+    // A snapshot stamped by a faster clock must remain fenceable; never move it back.
+    snapshot.updated_at = now.max(snapshot.updated_at);
     session::save(tx, &snapshot).map_err(backend)?;
     attempt_proof::fence_claims_in(tx, &id).map_err(backend)?;
     attempt.outcome = Some(

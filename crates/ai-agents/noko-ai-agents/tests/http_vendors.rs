@@ -506,7 +506,7 @@ async fn gemini_url_error_and_postwrite_are_safe() {
     ));
     assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     let m = mock(
-        "URL https://generativelanguage.googleapis.com/v1beta/models/model:streamGenerateContent?alt=sse&key=secret-token",
+        "URL https://generativelanguage.googleapis.com/v1beta/models/model:streamGenerateContent key secret-token",
         500,
         false,
     );
@@ -518,24 +518,24 @@ async fn gemini_url_error_and_postwrite_are_safe() {
     assert!(!err.to_string().contains("secret-token"));
 }
 #[tokio::test]
-async fn gemini_redacts_form_encoded_credentials_in_transport_errors() {
-    let transport = Arc::new(UrlFailure {
-        calls: std::sync::atomic::AtomicUsize::new(0),
-        written: true,
-    });
-    let mut cfg = config(Vendor::Gemini);
-    cfg.env
-        .insert("GEMINI_API_KEY".into(), "space secret+token".into());
-    let driver = GeminiDriver::new(transport, Arc::new(SystemClock));
-    let mut session = driver.open_session(cfg, Arc::new(Client)).await.unwrap();
-    let err = session
-        .prompt(CancellationToken::new(), input(), &Sink::default())
+async fn gemini_key_travels_in_a_sensitive_header_not_the_url() {
+    let m = mock(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\n\n",
+        200,
+        false,
+    );
+    let mut s = session(Vendor::Gemini, m.clone(), config(Vendor::Gemini)).await;
+    s.prompt(CancellationToken::new(), input(), &Sink::default())
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(!err.contains("space secret+token"));
-    assert!(!err.contains("space+secret%2Btoken"));
-    assert!(err.contains("key=[REDACTED]"));
+        .unwrap();
+    let reqs = m.requests.lock().unwrap();
+    assert_eq!(
+        reqs[0].url,
+        "https://generativelanguage.googleapis.com/v1beta/models/model:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(reqs[0].headers["x-goog-api-key"], "secret-token");
+    assert!(reqs[0].headers["x-goog-api-key"].is_sensitive());
+    assert!(!format!("{:?}", reqs[0]).contains("secret-token"));
 }
 #[tokio::test]
 async fn cursor_env_fallback_snapshot_and_no_reuse() {

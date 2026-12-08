@@ -35,11 +35,7 @@ fn serde_policies_and_selection() {
         (result.policy, result.source, result.max_queued_runs),
         (P::Skip, S::Binding, None)
     );
-    let empty = OverlapSettings {
-        policy: None,
-        max_queued_runs: Some(-1),
-        max_concurrent_runs: None,
-    };
+    let empty = OverlapSettings::default();
     assert_eq!(
         resolve_overlap(Some(&empty), Some(&workflow))
             .unwrap()
@@ -199,4 +195,60 @@ fn record_and_filter() {
         );
     }
     assert!(RoutineFilter::default().validate().is_ok());
+}
+
+fn caps(queue: Option<i64>, concurrent: Option<i64>) -> OverlapSettings {
+    OverlapSettings {
+        policy: None,
+        max_queued_runs: queue,
+        max_concurrent_runs: concurrent,
+    }
+}
+
+#[test]
+fn binding_caps_without_a_policy_override_the_workflow_caps() {
+    let queue = settings("queue", Some(9), None);
+    let r = resolve_overlap(Some(&caps(Some(3), None)), Some(&queue)).unwrap();
+    assert_eq!(
+        (r.policy, r.source, r.max_queued_runs),
+        (P::Queue, S::Workflow, Some(3))
+    );
+    let concurrent = settings("concurrent", None, None);
+    let r = resolve_overlap(Some(&caps(None, Some(2))), Some(&concurrent)).unwrap();
+    assert_eq!(
+        (r.policy, r.source, r.max_concurrent_runs),
+        (P::Concurrent, S::Workflow, Some(2))
+    );
+    // A limit the binding leaves unset still comes from the workflow.
+    let r = resolve_overlap(Some(&caps(None, Some(2))), Some(&queue)).unwrap();
+    assert_eq!(r.max_queued_runs, Some(9));
+    // With no policy anywhere the default skips, where limits do not apply.
+    let r = resolve_overlap(Some(&caps(Some(3), Some(2))), None).unwrap();
+    assert_eq!(
+        (r.policy, r.source, r.max_queued_runs, r.max_concurrent_runs),
+        (P::Skip, S::Default, None, None)
+    );
+}
+
+#[test]
+fn binding_caps_without_a_policy_are_validated() {
+    let queue = settings("queue", Some(9), None);
+    for workflow in [Some(&queue), None] {
+        assert_eq!(
+            resolve_overlap(Some(&caps(Some(-1), None)), workflow),
+            Err(RoutineError::InvalidMaxQueuedRuns(-1))
+        );
+        assert_eq!(
+            resolve_overlap(Some(&caps(None, Some(0))), workflow),
+            Err(RoutineError::InvalidMaxConcurrentRuns(0))
+        );
+    }
+}
+
+#[test]
+fn binding_with_a_policy_does_not_inherit_workflow_caps() {
+    let binding = settings("queue", None, None);
+    let workflow = settings("queue", Some(9), None);
+    let r = resolve_overlap(Some(&binding), Some(&workflow)).unwrap();
+    assert_eq!((r.source, r.max_queued_runs), (S::Binding, Some(1)));
 }

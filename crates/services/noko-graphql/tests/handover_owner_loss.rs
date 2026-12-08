@@ -78,9 +78,10 @@ async fn authenticated_expired_owner_reconciliation_survives_reopen() {
             NonZeroUsize::new(1).unwrap(),
         )
     };
-    let at_expiry = provider(fixture::now());
+    // A lease is live strictly before `expires_at` (`fixture::now()` above).
+    let before_expiry = provider("2026-12-01T03:59:59.999Z".parse().unwrap());
     assert!(
-        at_expiry
+        before_expiry
             .reconcile_expired_owner(&fixture::actor(), binding.clone(), "request".into())
             .await
             .is_err()
@@ -227,7 +228,7 @@ async fn authenticated_expired_owner_reconciliation_survives_reopen() {
             .await
             .is_err()
     );
-    drop(at_expiry);
+    drop(before_expiry);
     drop(expired);
     drop(schema);
     drop(store);

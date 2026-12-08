@@ -1,6 +1,6 @@
 use crate::{
     CommandSpec, ProcessReport, ProcrunError, RunResult, ShutdownProof, StreamKind,
-    TerminationProfile, UnverifiedProcess, command::OutputCallback, proctree,
+    TerminationProfile, UnverifiedProcess, command::OutputCallback, lines::LineAssembler, proctree,
 };
 use rustix::process::{Pid, Signal};
 use std::{
@@ -94,6 +94,34 @@ pub(crate) async fn stop_owner(owner: &UnverifiedProcess) -> Result<(), ProcrunE
     proctree::barrier(pid).await
 }
 
+/// SIGKILLs a child's process group on drop unless disarmed, so that dropping the
+/// run future, or returning early from it, cannot orphan the child's process tree.
+///
+/// A process group id stays reserved while its leader is unreaped or any member is
+/// alive. The guard is therefore disarmed as soon as the group is confirmed gone,
+/// or another handle has already reaped the leader.
+struct ProcessGroupGuard {
+    pgid: Pid,
+    armed: bool,
+}
+impl ProcessGroupGuard {
+    /// Returns `None` for ids that must never be signaled as a group.
+    fn new(leader: u32) -> Option<Self> {
+        let pgid = Pid::from_raw(i32::try_from(leader).ok()?)?;
+        proctree::signalable(pgid).then(|| Self { pgid, armed: true })
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            proctree::signal(self.pgid, true, Signal::KILL);
+        }
+    }
+}
+
 struct AbortTasks(Vec<tokio::task::AbortHandle>);
 impl Drop for AbortTasks {
     fn drop(&mut self) {
@@ -127,32 +155,30 @@ async fn drain<R: AsyncRead + Unpin>(mut pipe: R, state: DrainState) -> Result<(
         retained,
         capped,
     } = state;
-    let mut pending = Vec::new();
+    let mut lines = LineAssembler::default();
     let mut buf = [0; 16384];
     loop {
         let n = pipe.read(&mut buf).await?;
         if n == 0 {
             break;
         }
-        if let Some(cb) = &chunk {
-            cb(kind, &buf[..n]);
-        }
         let prev = total.fetch_add(n as u64, Ordering::Relaxed);
         let count = prev.saturating_add(n as u64);
         let within_limit = limit
             .map_or(n as u64, |l| l.saturating_sub(prev))
             .min(n as u64);
+        // Callbacks never see bytes past the combined output limit.
+        let allowed = &buf[..within_limit as usize];
+        if !allowed.is_empty()
+            && let Some(cb) = &chunk
+        {
+            cb(kind, allowed);
+        }
         if limit.is_some_and(|l| count > l) {
             notify.notify_one();
         }
         if let Some(cb) = &line {
-            for b in &buf[..within_limit as usize] {
-                pending.push(*b);
-                if *b == b'\n' {
-                    cb(kind, &pending);
-                    pending.clear();
-                }
-            }
+            lines.push(allowed, |data| cb(kind, data));
         }
         let mut out = retained.lock().unwrap_or_else(|e| e.into_inner());
         let keep = cap
@@ -164,10 +190,8 @@ async fn drain<R: AsyncRead + Unpin>(mut pipe: R, state: DrainState) -> Result<(
         }
         out.extend_from_slice(&buf[..keep]);
     }
-    if !pending.is_empty()
-        && let Some(cb) = &line
-    {
-        cb(kind, &pending);
+    if let Some(cb) = &line {
+        lines.finish(|data| cb(kind, data));
     }
     Ok(())
 }
@@ -225,10 +249,18 @@ async fn run_tracked(
     };
     *owner = Some(shared.clone());
     *shutdown = ShutdownProof::Unverified;
+    // Declared after `shared` so that it drops first, while the child is still held.
+    let mut group = process_group
+        .and_then(ProcessGroupGuard::new)
+        .ok_or(ProcrunError::OwnershipLost)?;
+    let pid = group.pgid;
     observer(shared.clone());
     let mut child = shared.child.lock().await;
-    let pid = Pid::from_raw(child.id().ok_or(ProcrunError::OwnershipLost)? as i32)
-        .ok_or(ProcrunError::OwnershipLost)?;
+    if child.id().is_none() {
+        // Another handle already stopped and reaped the leader.
+        group.disarm();
+        return Err(ProcrunError::OwnershipLost);
+    }
     let stdin = child.stdin.take();
     let input = spec.stdin.clone();
     let writer = tokio::spawn(async move {
@@ -295,15 +327,18 @@ async fn run_tracked(
     };
     let status = tokio::select! {
         status = child.wait() => status.map_err(ProcrunError::Io)?,
-        _ = cancel.cancelled() => { failure = Some(ProcrunError::Cancelled); proctree::terminate(pid, cancellation_profile, Duration::from_millis(200)).await; child.wait().await.map_err(ProcrunError::Io)? },
-        _ = &mut timeout => { failure = Some(ProcrunError::Timeout); proctree::terminate(pid, cancellation_profile, Duration::from_millis(200)).await; child.wait().await.map_err(ProcrunError::Io)? },
-        _ = notify.notified() => { truncated = true; proctree::terminate(pid, spec.termination, Duration::from_millis(200)).await; child.wait().await.map_err(ProcrunError::Io)? },
+        _ = cancel.cancelled() => { failure = Some(ProcrunError::Cancelled); proctree::terminate(&mut child, pid, cancellation_profile, Duration::from_millis(200)).await; child.wait().await.map_err(ProcrunError::Io)? },
+        _ = &mut timeout => { failure = Some(ProcrunError::Timeout); proctree::terminate(&mut child, pid, cancellation_profile, Duration::from_millis(200)).await; child.wait().await.map_err(ProcrunError::Io)? },
+        _ = notify.notified() => { truncated = true; proctree::terminate(&mut child, pid, spec.termination, Duration::from_millis(200)).await; child.wait().await.map_err(ProcrunError::Io)? },
     };
     if failure.is_some() || spec.termination != TerminationProfile::AwaitOwner {
         proctree::signal(pid, true, Signal::KILL);
         proctree::barrier(pid).await?;
         *shutdown = ShutdownProof::ConfirmedStopped;
     }
+    // Either the group is confirmed gone, or `AwaitOwner` completed normally and
+    // leaves any remaining members to the external owner.
+    group.disarm();
     writer.abort();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
     match tokio::time::timeout_at(deadline, &mut stdout).await {
@@ -337,4 +372,18 @@ async fn run_tracked(
         truncated,
         survivors: 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProcessGroupGuard;
+
+    #[test]
+    fn guard_refuses_ids_that_would_signal_broadly() {
+        for id in [0, 1, u32::MAX] {
+            // Disarm anything wrongly constructed before it can be dropped.
+            let accepted = ProcessGroupGuard::new(id).map(|mut guard| guard.disarm());
+            assert!(accepted.is_none(), "{id}");
+        }
+    }
 }

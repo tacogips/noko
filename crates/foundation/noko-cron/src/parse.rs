@@ -1,5 +1,10 @@
 use crate::{CronError, Schedule};
 
+/// Every day of the month: bits 1 through 31.
+const ALL_DAYS_OF_MONTH: u32 = 0xFFFF_FFFE;
+/// Every weekday: bits 0 (Sunday) through 6; 7 is folded onto 0 while parsing.
+const ALL_DAYS_OF_WEEK: u8 = 0x7F;
+
 fn number(s: &str) -> Result<u32, CronError> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return Err(CronError::InvalidFieldValue);
@@ -53,15 +58,22 @@ impl Schedule {
         if fields.len() != 6 {
             return Err(CronError::InvalidFieldCount);
         }
+        let seconds = field(fields[0], 0, 59, false)?;
+        let minutes = field(fields[1], 0, 59, false)?;
+        let hours = field(fields[2], 0, 23, false)? as u32;
+        let days_of_month = field(fields[3], 1, 31, false)? as u32;
+        let months = field(fields[4], 1, 12, false)? as u16;
+        let days_of_week = field(fields[5], 0, 7, true)? as u8;
         Ok(Self {
-            seconds: field(fields[0], 0, 59, false)?,
-            minutes: field(fields[1], 0, 59, false)?,
-            hours: field(fields[2], 0, 23, false)? as u32,
-            days_of_month: field(fields[3], 1, 31, false)? as u32,
-            months: field(fields[4], 1, 12, false)? as u16,
-            days_of_week: field(fields[5], 0, 7, true)? as u8,
-            dom_restricted: fields[3] != "*",
-            dow_restricted: fields[5] != "*",
+            seconds,
+            minutes,
+            hours,
+            days_of_month,
+            months,
+            days_of_week,
+            // A field is restricted only if it excludes a value, however it is spelled.
+            dom_restricted: days_of_month != ALL_DAYS_OF_MONTH,
+            dow_restricted: days_of_week != ALL_DAYS_OF_WEEK,
         })
     }
 }

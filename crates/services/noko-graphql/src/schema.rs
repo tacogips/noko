@@ -1,39 +1,34 @@
 //! Executable GraphQL schema with mandatory request admission.
 
+mod execution;
 mod profile_schema;
 
 pub use profile_schema::GraphqlProviderBundle;
 use profile_schema::{CompatibilityProviders, ProfileSchema};
 use std::sync::Arc;
 
-use async_graphql::{
-    Context, EmptySubscription, ErrorExtensions, MergedObject, Object, Request, Response, Schema,
-};
+use async_graphql::{Context, EmptySubscription, ErrorExtensions, MergedObject, Object, Schema};
 
 use crate::{
-    Domain, GraphqlError, GraphqlPreflight, HostSurfaceProfile, RootKind, Scope, ScopePolicy,
+    Domain, HostSurfaceProfile, RootKind, Scope, ScopePolicy,
     authorization::introspection,
-    configuration::{ConfigurationPrincipal, ConfigurationProvider},
-    console::{ConsolePrincipal, ConsoleProvider},
-    definition::{DefinitionPrincipal, DefinitionProvider},
+    configuration::ConfigurationProvider,
+    console::ConsoleProvider,
+    definition::DefinitionProvider,
     execution::{
         ContinueSessionInput, ControlPlaneResult, ExecutionPrincipal, ExecutionProvider,
         ExecutionRejection, RerunSessionInput, ResumeSessionInput, SessionMutationPayload,
         StopSessionInput,
     },
     handover::TaskHandoverProvider,
-    plugin::{PluginMutation, PluginPrincipal, PluginProvider, PluginQuery},
-    preflight::{
-        admit_document_with_authorization, authorize_plugin_document, authorize_routine_document,
-    },
-    providers::BotPrincipal,
+    plugin::{PluginMutation, PluginProvider, PluginQuery},
     registry::{
         ConsolidateWorkflowsInput, DeleteMutableWorkflowInput, RegisterMutableWorkflowInput,
         RegistryPrincipal, SetWorkflowActivationInput, UpdateMutableWorkflowInput,
         WorkflowActivationState, WorkflowFilter, WorkflowListPayload, WorkflowMutationPayload,
         WorkflowQueryPayload, WorkflowRegistryProvider, WorkflowTargetInput,
     },
-    routine::{RoutineMutation, RoutinePrincipal, RoutineProvider, RoutineQuery},
+    routine::{RoutineMutation, RoutineProvider, RoutineQuery},
 };
 
 /// An executable, profile-bound schema with an injected workflow registry.
@@ -205,201 +200,6 @@ impl GraphqlSchema {
             MountedSchema::Profiled(schema) => schema.sdl(),
         }
     }
-
-    /// Execute only after admitting the exact request and all its operation roots.
-    ///
-    /// Caller scope and registry identity come from the authenticated host.
-    pub async fn execute(
-        &self,
-        raw_body_bytes: usize,
-        request: Request,
-        scope: Scope,
-        principal: RegistryPrincipal,
-    ) -> Result<Response, GraphqlError> {
-        if !matches!(self.schema, MountedSchema::Registry(_)) {
-            return Err(GraphqlError::ScopeInsufficient);
-        }
-        self.execute_as(
-            raw_body_bytes,
-            request,
-            scope,
-            principal,
-            PluginPrincipal::Host,
-        )
-        .await
-    }
-
-    /// Execute with the authenticated host's plugin transport identity.
-    pub async fn execute_as(
-        &self,
-        raw_body_bytes: usize,
-        request: Request,
-        scope: Scope,
-        principal: RegistryPrincipal,
-        plugin_principal: PluginPrincipal,
-    ) -> Result<Response, GraphqlError> {
-        if !matches!(
-            self.schema,
-            MountedSchema::Registry(_) | MountedSchema::Plugins(_)
-        ) {
-            return Err(GraphqlError::ScopeInsufficient);
-        }
-        self.execute_as_routine(
-            raw_body_bytes,
-            request,
-            scope,
-            principal,
-            plugin_principal,
-            RoutinePrincipal {
-                scope,
-                machine: false,
-                authenticated: false,
-            },
-        )
-        .await
-    }
-
-    /// Execute with host-supplied registry, plugin and routine authority.
-    pub async fn execute_as_routine(
-        &self,
-        raw_body_bytes: usize,
-        request: Request,
-        scope: Scope,
-        principal: RegistryPrincipal,
-        plugin_principal: PluginPrincipal,
-        routine_principal: RoutinePrincipal,
-    ) -> Result<Response, GraphqlError> {
-        self.execute_authenticated(
-            raw_body_bytes,
-            request,
-            scope,
-            principal,
-            plugin_principal,
-            routine_principal,
-            false,
-        )
-        .await
-    }
-
-    /// Execute with authentication supplied by the transport.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn execute_authenticated(
-        &self,
-        raw_body_bytes: usize,
-        mut request: Request,
-        scope: Scope,
-        principal: RegistryPrincipal,
-        plugin_principal: PluginPrincipal,
-        mut routine_principal: RoutinePrincipal,
-        authenticated: bool,
-    ) -> Result<Response, GraphqlError> {
-        routine_principal.machine = self.restricted_machine;
-        if let PluginPrincipal::Invocation(invocation) = &plugin_principal {
-            invocation
-                .context(std::time::Instant::now())
-                .map_err(|_| GraphqlError::AuthenticationRequired)?;
-        }
-        let plugin_invocation = matches!(plugin_principal, PluginPrincipal::Invocation(_));
-        let full = matches!(&self.schema, MountedSchema::Profiled(schema) if schema.full);
-        let new_domain_identity = full
-            && !plugin_invocation
-            && (authenticated || principal.locally_trusted)
-            && !principal.id.trim().is_empty();
-        let preflight = GraphqlPreflight {
-            raw_body_bytes,
-            operation_name: request.operation_name.clone(),
-        };
-        let (admitted, authorized) = admit_document_with_authorization(
-            &preflight,
-            &request.query,
-            scope,
-            &MountedPolicy {
-                profile: self.profile,
-                plugins: !matches!(self.schema, MountedSchema::Registry(_)),
-                routines: matches!(
-                    self.schema,
-                    MountedSchema::Routines(_) | MountedSchema::Profiled(_)
-                ),
-                profile_domains: matches!(self.schema, MountedSchema::Profiled(_)),
-                plugin_invocation,
-                new_domain_identity,
-            },
-        )?;
-        if let PluginPrincipal::Invocation(invocation) = &plugin_principal {
-            authorize_plugin_document(&admitted, &request.variables, |required_scope, id| {
-                let id = noko_plugin::manifest::PluginId::parse(id)
-                    .map_err(|_| GraphqlError::ScopeInsufficient)?;
-                invocation
-                    .authorize(
-                        noko_plugin::auth::PluginHostOperation::Scoped {
-                            required_scope,
-                            target_plugin: Some(&id),
-                        },
-                        std::time::Instant::now(),
-                    )
-                    .map(|_| ())
-                    .map_err(|error| match error {
-                        noko_plugin::auth::PluginAuthorizationError::Unauthorized => {
-                            GraphqlError::AuthenticationRequired
-                        }
-                        noko_plugin::auth::PluginAuthorizationError::Forbidden => {
-                            GraphqlError::ScopeInsufficient
-                        }
-                    })
-            })?;
-        }
-        if self.restricted_machine
-            && let Err(error) =
-                authorize_routine_document(&admitted, &request.variables, &routine_principal)
-        {
-            return Ok(Response::from_errors(vec![error]));
-        }
-        if !authorized {
-            return Err(GraphqlError::ScopeInsufficient);
-        }
-        request.set_parsed_query(admitted);
-        let definition_principal = DefinitionPrincipal {
-            id: principal.id.clone(),
-            scope,
-        };
-        let execution_principal = ExecutionPrincipal::from_registry(&principal, scope);
-        if new_domain_identity {
-            request = request.data(BotPrincipal {
-                id: principal.id.clone(),
-                scope,
-                locally_trusted: principal.locally_trusted,
-            });
-        }
-        let request = request
-            .data(definition_principal)
-            .data(execution_principal)
-            .data(ConsolePrincipal {
-                authenticated,
-                scope,
-            })
-            .data(ConfigurationPrincipal {
-                authenticated,
-                scope,
-            })
-            .data(principal)
-            .data(plugin_principal)
-            .data(routine_principal);
-        let response = match &self.schema {
-            MountedSchema::Registry(schema) => schema.execute(request).await,
-            MountedSchema::Plugins(schema) => schema.execute(request).await,
-            MountedSchema::Routines(schema) => schema.execute(request).await,
-            MountedSchema::Profiled(schema) => schema.execute(request).await,
-        };
-        if response.errors.iter().any(|error| {
-            error
-                .source
-                .as_ref()
-                .is_some_and(|source| source.is::<crate::plugin::InvocationDispatchExpired>())
-        }) {
-            return Err(GraphqlError::AuthenticationRequired);
-        }
-        Ok(response)
-    }
 }
 
 struct MountedPolicy {
@@ -407,7 +207,6 @@ struct MountedPolicy {
     plugins: bool,
     routines: bool,
     profile_domains: bool,
-    plugin_invocation: bool,
     new_domain_identity: bool,
 }
 
@@ -420,7 +219,6 @@ impl ScopePolicy for MountedPolicy {
             .root(root, field)
             .filter(|field| match field.domain {
                 Domain::Plugins => self.plugins,
-                _ if self.plugin_invocation => false,
                 Domain::WorkflowRegistry => true,
                 Domain::Routine => self.routines,
                 Domain::Ask | Domain::BotsCatalogPairingRemotes => self.new_domain_identity,

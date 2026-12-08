@@ -158,7 +158,7 @@ pub fn load_effective_policy(
     let mut config = discover(home)?;
     merge(&mut config, discover(project)?);
     if let Some(value) = alias(env, "NOKO_RETENTION", "RIELA_RETENTION")? {
-        config = serde_json::from_str(value)?;
+        merge(&mut config, serde_json::from_str(value)?);
     }
     if let Some(value) = alias(env, "NOKO_RETENTION_AUTOMATIC", "RIELA_RETENTION_AUTOMATIC")? {
         config.automatic = Some(match value {

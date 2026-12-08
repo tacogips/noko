@@ -20,7 +20,7 @@ pub mod workflow_ops;
 
 pub use application::{
     AdditionalRequest, AdditionalRoutes, AuthenticatedPrincipal, HttpApplication,
-    PluginAuthentication, PrincipalSources, ServerAdmission,
+    PluginAuthentication, PrincipalSourceError, PrincipalSources, ServerAdmission,
 };
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 pub use identity::{SERVER_ID_HEADER, ServerIdentity, ServerIdentityError};

@@ -18,7 +18,7 @@ use noko_session::{
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::stall::progress::ProgressTracker;
+use crate::stall::{handover::HandoverEnvironment, progress::ProgressTracker};
 
 /// Event observed directly from an executing backend.
 #[derive(Debug, Clone, PartialEq)]
@@ -92,10 +92,15 @@ pub struct ReceiptedAttemptEventSink {
     pub observer: Option<Arc<dyn BackendEventObserver>>,
 }
 
-impl AttemptEventSink for ReceiptedAttemptEventSink {
-    fn on_event(&self, event: ObservedBackendEvent) -> AdapterFuture<'_, ()> {
+impl ReceiptedAttemptEventSink {
+    /// Synchronous liveness publication which precedes all other event work.
+    pub(crate) fn publish_ingress(&self, event: &ObservedBackendEvent) {
         self.progress
             .observe_backend_event(event.is_heartbeat, event.backend_session_id.clone());
+    }
+
+    /// Receipt persistence followed by observer forwarding.
+    pub(crate) fn deliver(&self, event: ObservedBackendEvent) -> AdapterFuture<'_, ()> {
         Box::pin(async move {
             self.receipt.persist(&event).await?;
             if let Some(observer) = &self.observer {
@@ -103,6 +108,13 @@ impl AttemptEventSink for ReceiptedAttemptEventSink {
             }
             Ok(())
         })
+    }
+}
+
+impl AttemptEventSink for ReceiptedAttemptEventSink {
+    fn on_event(&self, event: ObservedBackendEvent) -> AdapterFuture<'_, ()> {
+        self.publish_ingress(&event);
+        self.deliver(event)
     }
 }
 
@@ -145,6 +157,10 @@ pub trait MonitoredNodeAdapter: Send + Sync {
     ) -> AdapterFuture<'a, NodeOutcome>;
     fn teardown_policy(&self) -> LegacyTeardownPolicy {
         LegacyTeardownPolicy::Monitored
+    }
+    /// Redaction and workspace context used when a stalled attempt is handed over.
+    fn handover_environment(&self) -> HandoverEnvironment {
+        HandoverEnvironment::default()
     }
 }
 

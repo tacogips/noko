@@ -1,14 +1,44 @@
-//! Fail-closed redirect policy for Resend operations.
+//! Fail-closed redirect and destination policy for Resend operations.
 use http::{Method, header::REFERER};
-use noko_httpx::{RedirectPolicy, RedirectRules};
+use noko_httpx::{IpGuard, PublicIpGuard, RedirectPolicy, RedirectRules};
+use std::{net::IpAddr, sync::Arc};
 
-/// Mutations never redirect; authenticated reads use origin-aware stripping.
+/// The only authority an authenticated redirect may name.
+const API_HOST: &str = "api.resend.com";
+
+/// Addresses a dispatch may connect to.
+///
+/// Only code selects this: no environment variable, argument or configuration
+/// file reaches it, and the shipped binaries always use [`Network::Public`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Network {
+    /// Publicly routable addresses only.
+    #[default]
+    Public,
+    /// Loopback only, for offline provider fixtures.
+    LoopbackFixture,
+}
+
+struct LoopbackOnly;
+impl IpGuard for LoopbackOnly {
+    fn validate_ip(&self, ip: IpAddr) -> Result<(), HttpxError> {
+        if ip.is_loopback() {
+            Ok(())
+        } else {
+            Err(HttpxError::SsrfBlocked { ip })
+        }
+    }
+}
+
+/// Mutations never redirect; authenticated reads stay on the Resend origin.
 #[must_use]
 pub fn redirect_policy(method: &Method) -> RedirectPolicy {
     if *method != Method::GET {
         return RedirectPolicy::RefuseRedirects;
     }
     RedirectPolicy::Follow(RedirectRules {
+        hosts: vec![API_HOST.to_owned()],
+        same_host_only: true,
         keep_credentials_on_same_host: true,
         sensitive_headers: vec![REFERER],
         max_redirects: 10,
@@ -47,13 +77,24 @@ pub async fn execute(
     cancel: &CancellationToken,
     max_body: u64,
 ) -> Result<Response, ExecuteError> {
+    execute_on(Network::Public, request, cancel, max_body).await
+}
+
+/// [`execute`] with a code-selected destination class.
+#[doc(hidden)]
+pub async fn execute_on(
+    network: Network,
+    request: Request<Bytes>,
+    cancel: &CancellationToken,
+    max_body: u64,
+) -> Result<Response, ExecuteError> {
     let retry = crate::retry::allows_retry(
         request.method(),
         request.headers().contains_key("idempotency-key"),
     );
     let attempts = if retry { crate::retry::MAX_ATTEMPTS } else { 1 };
     let redirect = redirect_policy(request.method());
-    dispatch(request, cancel, max_body, attempts, redirect).await
+    dispatch(network, request, cancel, max_body, attempts, redirect).await
 }
 
 /// Execute a bodyless GET exactly once, refusing redirects.
@@ -65,10 +106,22 @@ pub async fn execute_read_once(
     cancel: &CancellationToken,
     max_body: u64,
 ) -> Result<Response, ExecuteError> {
+    execute_read_once_on(Network::Public, request, cancel, max_body).await
+}
+
+/// [`execute_read_once`] with a code-selected destination class.
+#[doc(hidden)]
+pub async fn execute_read_once_on(
+    network: Network,
+    request: Request<Bytes>,
+    cancel: &CancellationToken,
+    max_body: u64,
+) -> Result<Response, ExecuteError> {
     if request.method() != Method::GET || !request.body().is_empty() {
         return Err(ExecuteError::InvalidRequest);
     }
     dispatch(
+        network,
         request,
         cancel,
         max_body,
@@ -79,6 +132,7 @@ pub async fn execute_read_once(
 }
 
 async fn dispatch(
+    network: Network,
     request: Request<Bytes>,
     cancel: &CancellationToken,
     max_body: u64,
@@ -95,8 +149,13 @@ async fn dispatch(
         return Err(ExecuteError::InvalidRequest);
     }
     let (parts, body) = request.into_parts();
+    let ip_guard: Arc<dyn IpGuard> = match network {
+        Network::Public => Arc::new(PublicIpGuard),
+        Network::LoopbackFixture => Arc::new(LoopbackOnly),
+    };
     let client = HttpxClient::new(ClientOptions {
         redirect,
+        ip_guard: Some(ip_guard),
         ..ClientOptions::default()
     });
     for attempt in 0..attempts {

@@ -73,6 +73,10 @@ impl RetryPolicy {
         cap_delay_ms(self.max_delay.map(millis), ra_ms)
     }
     /// Decide whether to retry, with integer millisecond inputs.
+    ///
+    /// A retry whose delay (backoff or Retry-After) would end after a positive
+    /// `max_elapsed` is refused as [`StopReason::RetryExhausted`]; delays are never
+    /// shortened to fit.
     pub fn next_ms(
         &self,
         attempt: u32,
@@ -106,14 +110,14 @@ impl RetryPolicy {
         if limit.is_some_and(|v| elapsed_ms >= v) {
             return (0, exhausted);
         }
-        if let Some(ra) = verdict.retry_after {
-            let delay = self.retry_after_delay_ms(millis(ra));
-            if limit.is_some_and(|v| elapsed_ms + u128::from(delay) > v) {
-                return (0, exhausted);
-            }
-            return (delay, StopReason::Succeeded);
+        let delay = match verdict.retry_after {
+            Some(ra) => self.retry_after_delay_ms(millis(ra)),
+            None => self.backoff_ms(attempt),
+        };
+        if limit.is_some_and(|v| elapsed_ms + u128::from(delay) > v) {
+            return (0, exhausted);
         }
-        (self.backoff_ms(attempt), StopReason::Succeeded)
+        (delay, StopReason::Succeeded)
     }
     /// Decide whether to retry, returning a duration and stop reason.
     pub fn next(

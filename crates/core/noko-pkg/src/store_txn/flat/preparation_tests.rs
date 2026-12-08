@@ -101,10 +101,10 @@ fn assert_writer_reclaims_scratch(boundary: StopBoundary) {
     let packages = fixture.scope.join("packages");
     let live_package = packages.join("fixture");
     let live_payload = live_package.join("before");
-    let live_skill = fixture.project.join("AGENTS.md");
+    let live_skill = fixture.live_skill();
     let selected_lock = fixture.admin.join("noko-lock.json");
     let foreign = fixture
-        .project
+        .skill_dir()
         .join(".noko-target-transfer-00000000-0000-4000-8000-000000000001");
     let lock_bytes = b" {\n\"lockfileVersion\":1,\"generatedBy\":\"noko\",\"packages\":{}}\n";
     fs::create_dir(&live_package).unwrap();
@@ -209,7 +209,7 @@ fn spawn_stopped_before_journal_write(fixture: &Fixture) -> Vec<PathBuf> {
             &packages.join(".pkg-admissions"),
             format!(".noko-receipt-stage-{id}-"),
         ),
-        (&fixture.project, format!(".noko-skill-stage-{id}-")),
+        (&fixture.skill_dir(), format!(".noko-skill-stage-{id}-")),
     ] {
         let root = Root::open(parent, true, None).unwrap();
         let names = root.names_at("").unwrap();
@@ -280,7 +280,7 @@ fn seed_live_preimages(fixture: &Fixture) -> [PathBuf; 3] {
     fs::create_dir(&package).unwrap();
     let paths = [
         package.join("before"),
-        fixture.project.join("AGENTS.md"),
+        fixture.live_skill(),
         fixture.admin.join("noko-lock.json"),
     ];
     for (path, bytes) in paths.iter().zip([
@@ -390,7 +390,7 @@ fn writer_rejects_preparing_stage_replaced_by_same_content_inode() {
     let scratch = spawn_stopped_before_preparing(&fixture);
     let staged_skill = scratch
         .iter()
-        .find(|path| path.parent() == Some(fixture.project.as_path()))
+        .find(|path| path.parent() == Some(fixture.skill_dir().as_path()))
         .unwrap();
     let bytes = fs::read(staged_skill).unwrap();
     let original = fs::metadata(staged_skill).unwrap();
@@ -428,7 +428,7 @@ fn tampered_preparing_candidate_fails_closed_without_promoting_journal() {
     let packages = fixture.scope.join("packages");
     let live_package = packages.join("fixture");
     let live_payload = live_package.join("before");
-    let live_skill = fixture.project.join("AGENTS.md");
+    let live_skill = fixture.live_skill();
     let selected_lock = fixture.admin.join("noko-lock.json");
     let lock_bytes = b" {\n\"lockfileVersion\":1,\"generatedBy\":\"noko\",\"packages\":{}}\n";
     fs::create_dir(&live_package).unwrap();

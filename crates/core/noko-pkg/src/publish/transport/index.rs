@@ -132,7 +132,14 @@ impl PrivateIndex {
             input,
             index_output,
         };
-        let result = run_git(&invocation, repo.executable, repo.cwd, repo.args(args)).await?;
+        let result = run_git(
+            &invocation,
+            repo.executable,
+            repo.cwd,
+            repo.args(args),
+            repo.cancel,
+        )
+        .await?;
         repo.require_current()?;
         self.require_current(repo.administrative)
             .map_err(filesystem)?;
@@ -148,6 +155,7 @@ impl Drop for PrivateIndex {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Repository<'a> {
     pub(super) runner: &'a dyn ProcessRunner,
     pub(super) executable: &'a Path,
@@ -155,6 +163,7 @@ pub(super) struct Repository<'a> {
     pub(super) checkout: &'a str,
     pub(super) root: &'a Root,
     pub(super) administrative: &'a Root,
+    pub(super) cancel: &'a CancellationToken,
 }
 
 impl Repository<'_> {
@@ -178,7 +187,14 @@ impl Repository<'_> {
     pub(super) async fn shared(&self, tail: Vec<String>) -> Result<RunResult, GitHubError> {
         self.require_current()?;
         let invocation = Invocation::shared(self.runner);
-        run_git(&invocation, self.executable, self.cwd, self.args(tail)).await
+        run_git(
+            &invocation,
+            self.executable,
+            self.cwd,
+            self.args(tail),
+            self.cancel,
+        )
+        .await
     }
 }
 

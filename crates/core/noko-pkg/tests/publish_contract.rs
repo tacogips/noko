@@ -95,6 +95,7 @@ async fn dry_run_returns_plugin_record_without_mutating_registry_or_workdir() {
         &NoTransport,
         &GitEnvironment::default(),
         &NoTransport,
+        &CancellationToken::new(),
     )
     .await
     .unwrap();
@@ -152,7 +153,8 @@ async fn stale_digest_and_invalid_source_revision_are_rejected_without_mutation(
             &clock,
             &NoTransport,
             &GitEnvironment::default(),
-            &NoTransport
+            &NoTransport,
+            &CancellationToken::new()
         )
         .await
         .is_err()
@@ -170,7 +172,8 @@ async fn stale_digest_and_invalid_source_revision_are_rejected_without_mutation(
             &clock,
             &NoTransport,
             &GitEnvironment::default(),
-            &NoTransport
+            &NoTransport,
+            &CancellationToken::new()
         )
         .await
         .is_err()
@@ -279,6 +282,7 @@ async fn private_index_seed_failure_restores_previous_publication() {
         &NoTransport,
         &GitEnvironment::default(),
         &NoTransport,
+        &CancellationToken::new(),
     )
     .await
     .unwrap();
@@ -300,6 +304,7 @@ async fn private_index_seed_failure_restores_previous_publication() {
         &FailingGit("read-tree"),
         &environment,
         &FailingPr,
+        &CancellationToken::new(),
     )
     .await
     .unwrap_err();
@@ -341,6 +346,7 @@ async fn failed_add_restores_previous_publication() {
         &NoTransport,
         &GitEnvironment::default(),
         &NoTransport,
+        &CancellationToken::new(),
     )
     .await
     .unwrap();
@@ -356,9 +362,16 @@ async fn failed_add_restores_previous_publication() {
     };
     input.force = true;
     input.mode = PublishMode::PullRequest;
-    let error = publish(&input, &clock, &FailingGit("add"), &environment, &FailingPr)
-        .await
-        .unwrap_err();
+    let error = publish(
+        &input,
+        &clock,
+        &FailingGit("add"),
+        &environment,
+        &FailingPr,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(error, PublishError::BeforeAdd(_)));
     assert_eq!(
         std::fs::read(root.join("registry/registry-index.json")).unwrap(),
@@ -404,6 +417,7 @@ async fn private_index_seed_failure_removes_created_empty_directories() {
         &FailingGit("read-tree"),
         &environment,
         &FailingPr,
+        &CancellationToken::new(),
     )
     .await
     .unwrap_err();
@@ -441,6 +455,7 @@ async fn transport_failures_report_confirmed_state() {
             &FailingGit(failure),
             &environment,
             &FailingPr,
+            &CancellationToken::new(),
         )
         .await
         .unwrap_err();
@@ -523,9 +538,16 @@ async fn direct_publication_writes_plugin_record_and_uses_injected_git() {
     input.dry_run = false;
     input.yes = true;
     let clock = FakeClock::new("2020-01-02T03:04:05Z".parse().unwrap());
-    let result = publish(&input, &clock, &git, &environment, &NoTransport)
-        .await
-        .unwrap();
+    let result = publish(
+        &input,
+        &clock,
+        &git,
+        &environment,
+        &NoTransport,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(result.git_revision.as_deref(), Some(REVISION));
     assert!(root.join("registry/.git/.packages.lock").is_file());
     assert!(!root.join("registry/packages/.packages.lock").exists());
@@ -593,7 +615,8 @@ async fn local_publication_rolls_back_when_index_generation_fails() {
             &clock,
             &NoTransport,
             &GitEnvironment::default(),
-            &NoTransport
+            &NoTransport,
+            &CancellationToken::new()
         )
         .await
         .is_err()
@@ -635,6 +658,7 @@ async fn local_publication_writes_checked_plugin_tree() {
         &NoTransport,
         &GitEnvironment::default(),
         &NoTransport,
+        &CancellationToken::new(),
     )
     .await
     .unwrap();
@@ -674,9 +698,16 @@ async fn pull_request_publication_uses_injected_transport() {
     input.yes = true;
     input.mode = PublishMode::PullRequest;
     let clock = FakeClock::new("2020-01-02T03:04:05Z".parse().unwrap());
-    publish(&input, &clock, &git, &environment, &pr)
-        .await
-        .unwrap();
+    publish(
+        &input,
+        &clock,
+        &git,
+        &environment,
+        &pr,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let calls = git.0.lock().unwrap();
     let verbs: Vec<&str> = calls.iter().map(|args| args[2].as_str()).collect();
     assert_eq!(
@@ -742,7 +773,8 @@ async fn projection_collision_preserves_existing_record_and_registry_index() {
             &clock,
             &NoTransport,
             &GitEnvironment::default(),
-            &NoTransport
+            &NoTransport,
+            &CancellationToken::new()
         )
         .await
         .is_err()
@@ -802,6 +834,7 @@ async fn dry_run_projects_backend_from_resolved_node_payload() {
         &NoTransport,
         &GitEnvironment::default(),
         &NoTransport,
+        &CancellationToken::new(),
     )
     .await
     .unwrap();
@@ -874,7 +907,8 @@ async fn failed_git_preflight_does_not_mutate_local_registry() {
             &clock,
             &FailingPreflight,
             &environment,
-            &NoTransport
+            &NoTransport,
+            &CancellationToken::new()
         )
         .await
         .is_err()
@@ -909,6 +943,7 @@ async fn projection_failure_after_push_reports_confirmed_state() {
         &FailingGit("late"),
         &environment,
         &NoTransport,
+        &CancellationToken::new(),
     )
     .await
     .unwrap_err();

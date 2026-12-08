@@ -116,6 +116,7 @@ pub fn render_seatbelt_profile(policy: &ValidatedPolicy) -> Result<String, Sandb
         socket_rule(
             &mut profile,
             "allow",
+            "literal",
             Path::new("/private/var/run/mDNSResponder"),
         )?;
     }
@@ -123,12 +124,13 @@ pub fn render_seatbelt_profile(policy: &ValidatedPolicy) -> Result<String, Sandb
         let socket = policy
             .plugin_socket()
             .ok_or_else(|| denied("plugin IPC socket is unavailable"))?;
-        socket_rule(&mut profile, "allow", socket)?;
+        socket_rule(&mut profile, "allow", "literal", socket)?;
     }
     // Retain explicit owner denies even if an allowlisted system path is an ancestor.
     for owner in policy.reserved_owner_paths() {
         rule(&mut profile, "deny file*", "subpath", owner)?;
-        socket_rule(&mut profile, "deny", owner)?;
+        // An owner path may be a directory: deny every socket beneath it too.
+        socket_rule(&mut profile, "deny", "subpath", owner)?;
     }
     Ok(profile)
 }
@@ -143,9 +145,14 @@ fn rule(
     Ok(())
 }
 
-fn socket_rule(profile: &mut String, access: &str, path: &Path) -> Result<(), SandboxError> {
+fn socket_rule(
+    profile: &mut String,
+    access: &str,
+    filter: &str,
+    path: &Path,
+) -> Result<(), SandboxError> {
     profile.push_str(&format!(
-        "({access} network-outbound (local unix-socket (literal {})))\n",
+        "({access} network-outbound (local unix-socket ({filter} {})))\n",
         literal(path)?
     ));
     Ok(())

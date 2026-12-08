@@ -20,7 +20,8 @@ pub fn credential_digest(credential: &[u8]) -> String {
 
 /// Extend an active lease only while its attempt and task still hold the fence.
 /// All times are supplied by the caller's clock; an already expired lease cannot
-/// be revived by a delayed heartbeat.
+/// be revived by a delayed heartbeat. A lease is live strictly before its expiry;
+/// from that instant on it is eligible for orphan fencing.
 pub fn heartbeat(
     tx: &Tx<'_>,
     session_id: &str,

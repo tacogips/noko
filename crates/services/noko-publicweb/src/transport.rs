@@ -4,7 +4,12 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, StatusCode, header};
 use hyper_util::rt::TokioIo;
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tokio::{net::TcpStream, time::Instant};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
@@ -113,6 +118,32 @@ struct DirectTransport {
     #[cfg(test)]
     config: Option<Arc<rustls::ClientConfig>>,
 }
+/// Process-wide client configuration trusting the public web roots.
+fn shared_tls_config() -> Arc<rustls::ClientConfig> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    Arc::clone(CONFIG.get_or_init(|| {
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        // Sharing the configuration must not link separate fetches through
+        // session resumption: every connection performs a full handshake.
+        config.resumption = rustls::client::Resumption::disabled();
+        Arc::new(config)
+    }))
+}
+
+/// `Host` value for one hop: the serialized host (IPv6 literals keep their
+/// brackets), with the port only when it differs from the scheme default.
+fn host_header(url: &::url::Url) -> Option<String> {
+    let host = url.host_str()?;
+    Some(
+        url.port()
+            .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}")),
+    )
+}
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -130,6 +161,15 @@ impl Transport for DirectTransport {
     }
 }
 impl DirectTransport {
+    /// Configurations injected by tests bypass, and never populate, the shared cache.
+    fn tls_config(&self) -> Arc<rustls::ClientConfig> {
+        #[cfg(test)]
+        if let Some(config) = &self.config {
+            return Arc::clone(config);
+        }
+        shared_tls_config()
+    }
+
     async fn send_exa(
         &self,
         destination: &AdmittedDestination,
@@ -182,16 +222,7 @@ impl DirectTransport {
             .trim_matches(['[', ']']);
         let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
             .map_err(|_| FetchError::Tls)?;
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        #[cfg(test)]
-        let config = self.config.clone().unwrap_or_else(|| Arc::new(config));
-        #[cfg(not(test))]
-        let config = Arc::new(config);
-        let connector = TlsConnector::from(config);
+        let connector = TlsConnector::from(self.tls_config());
         let tls = tokio::time::timeout_at(connect_deadline, connector.connect(server_name, socket))
             .await
             .map_err(|_| FetchError::Deadline)?
@@ -221,7 +252,7 @@ impl DirectTransport {
             .uri(path)
             .header(
                 header::HOST,
-                destination.url.host_str().ok_or(FetchError::Http)?,
+                host_header(&destination.url).ok_or(FetchError::Http)?,
             );
         if let Some(value) = opts.if_none_match {
             request = request.header(header::IF_NONE_MATCH, value);

@@ -86,11 +86,10 @@ async fn reentry_invalid_and_cancellation() {
         .try_acquire(key.clone(), LockMode::Shared, Some(&token))
         .unwrap()
         .unwrap();
-    assert!(
-        reg.try_acquire(key.clone(), LockMode::Exclusive, Some(&token))
-            .unwrap()
-            .is_none()
-    );
+    assert!(matches!(
+        reg.try_acquire(key.clone(), LockMode::Exclusive, Some(&token)),
+        Err(FlockError::ModeConflict)
+    ));
     drop(first);
     let observer = LockFile::open(key.path()).unwrap();
     assert!(!observer.try_lock(LockMode::Exclusive).unwrap());

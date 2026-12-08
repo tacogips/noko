@@ -3,7 +3,7 @@ use super::{
     OwnedPluginExecution,
     fanout_publication::{PublishedStepRoute, StepPublication},
 };
-use crate::runner::dispatch::MonitoredOutput;
+use crate::{runner::dispatch::MonitoredOutput, stall::replacement::StallReplacement};
 use noko_session::{ExecutionId, FailureKind, SessionSnapshot, StepExecution};
 use noko_workflow::{model::StepId, validate::ValidatedStep};
 use serde_json::Value;
@@ -30,8 +30,8 @@ pub struct StagedStepOutput {
 pub struct StepFailure {
     pub kind: FailureKind,
     pub message: String,
-    /// A verified, drained watchdog rerun with its shared one-based restart index.
-    pub rerun_restart: Option<u32>,
+    /// Replacement for a verified, drained watchdog claim (rerun or handover).
+    pub rerun_restart: Option<StallReplacement>,
     /// Trusted teardown assessment for an interrupted supervised attempt.
     pub teardown: Option<crate::attempt::TeardownResult>,
 }

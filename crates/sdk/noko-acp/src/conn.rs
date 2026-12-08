@@ -8,6 +8,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicI64, Ordering},
     },
+    time::Duration,
 };
 
 use serde_json::{Value, json};
@@ -60,6 +61,10 @@ pub trait LineObserver: Send + Sync {
     fn on_line(&self, line: &[u8]);
 }
 
+/// How long a cancelled call whose request already reached the writer waits for
+/// the peer to settle it before giving up.
+pub const CANCEL_SETTLE_GRACE: Duration = Duration::from_secs(5);
+
 type Reply = Result<Value, AcpError>;
 #[derive(Default)]
 struct State {
@@ -97,6 +102,7 @@ struct Inner {
     writer: Writer,
     closed: CancellationToken,
     done: watch::Sender<bool>,
+    cancel_grace: Duration,
 }
 
 /// Concurrent connection; use [`Conn::close`] to wait for shutdown.
@@ -150,6 +156,16 @@ impl Conn {
         handler: Arc<dyn ConnHandler>,
         observer: Option<Arc<dyn LineObserver>>,
     ) -> Self {
+        Self::with_cancel_grace(transport, dialect, handler, observer, CANCEL_SETTLE_GRACE)
+    }
+
+    fn with_cancel_grace(
+        transport: Arc<dyn Transport>,
+        dialect: Dialect,
+        handler: Arc<dyn ConnHandler>,
+        observer: Option<Arc<dyn LineObserver>>,
+        cancel_grace: Duration,
+    ) -> Self {
         let (writer, rx) = mpsc::unbounded_channel();
         let (done, _) = watch::channel(false);
         let inner = Arc::new(Inner {
@@ -159,6 +175,7 @@ impl Conn {
             writer: Writer(writer),
             closed: CancellationToken::new(),
             done,
+            cancel_grace,
         });
         let writer_task = tokio::spawn(write_loop(Arc::clone(&inner), Arc::clone(&transport), rx));
         tokio::spawn(read_loop(
@@ -171,6 +188,13 @@ impl Conn {
         Self(inner)
     }
 
+    /// Send a request and wait for its response.
+    ///
+    /// Cancelling `cancel` drops a request that has not been written yet. For a
+    /// written request the peer is asked to cancel (if the dialect supports it)
+    /// and has [`CANCEL_SETTLE_GRACE`] to answer; after that the call returns a
+    /// request-cancelled error, the outcome on the peer is unknown, and a late
+    /// response is discarded.
     pub async fn call(&self, cancel: &CancellationToken, method: &str, params: Value) -> Reply {
         self.call_with_admission_cancel(cancel, cancel, method, params)
             .await
@@ -245,7 +269,16 @@ impl Conn {
                         None => false,
                     }
                 };
-                if queued { Err(cancelled_error()) } else { receiver.await.unwrap_or_else(|_| Err(closed_error())) }
+                if queued {
+                    return Err(cancelled_error());
+                }
+                // The notification above is only queued, so a stuck peer cannot
+                // block here; this bounds the wait for it to settle the request.
+                // `_guard` removes the pending entry if we give up.
+                match tokio::time::timeout(self.0.cancel_grace, &mut receiver).await {
+                    Ok(result) => result.unwrap_or_else(|_| Err(closed_error())),
+                    Err(_) => Err(cancelled_error()),
+                }
             }
         }
     }
@@ -578,6 +611,123 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    const TEST_GRACE: Duration = Duration::from_millis(100);
+    const TEST_DEADLINE: Duration = Duration::from_secs(5);
+
+    fn short_grace_conn(transport: Arc<dyn Transport>, dialect: Dialect) -> Conn {
+        Conn::with_cancel_grace(transport, dialect, Arc::new(Echo), None, TEST_GRACE)
+    }
+
+    #[tokio::test]
+    async fn unanswered_cancel_gives_up_and_ignores_late_response() {
+        for dialect in [Dialect::acp(), Dialect::codex_app_server()] {
+            let (a, b) = new_memory_pipe(4);
+            let conn = short_grace_conn(Arc::new(a), dialect);
+            let cancel = CancellationToken::new();
+            let c = conn.clone();
+            let token = cancel.clone();
+            let call = tokio::spawn(async move { c.call(&token, "stuck", json!({})).await });
+            let request: Value =
+                serde_json::from_slice(&b.read_line().await.unwrap().unwrap()).unwrap();
+            cancel.cancel();
+            let error = tokio::time::timeout(TEST_DEADLINE, call)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.code, -32800);
+            assert!(conn.0.state.lock().unwrap().pending.is_empty());
+
+            if dialect.supports_cancel {
+                let notice: Value =
+                    serde_json::from_slice(&b.read_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(notice["method"], "$/cancel_request");
+            }
+            let late = json!({"jsonrpc":"2.0", "id":request["id"], "result":"late"});
+            b.write_line(&serde_json::to_vec(&late).unwrap())
+                .await
+                .unwrap();
+            let c = conn.clone();
+            let next =
+                tokio::spawn(
+                    async move { c.call(&CancellationToken::new(), "next", json!({})).await },
+                );
+            // The first frame after any cancel notice is the next request, so
+            // the late response provoked no traffic.
+            let request: Value =
+                serde_json::from_slice(&b.read_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["method"], "next");
+            let reply = json!({"jsonrpc":"2.0", "id":request["id"], "result":"fresh"});
+            b.write_line(&serde_json::to_vec(&reply).unwrap())
+                .await
+                .unwrap();
+            let result = tokio::time::timeout(TEST_DEADLINE, next).await.unwrap();
+            assert_eq!(result.unwrap().unwrap(), json!("fresh"));
+            conn.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_returns_while_the_writer_is_stuck_on_the_peer() {
+        use crate::transport::StreamTransport;
+        use tokio::io::AsyncReadExt;
+
+        let (client, mut peer) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(client);
+        let conn = short_grace_conn(
+            Arc::new(StreamTransport::new(reader, writer, 16384)),
+            Dialect::acp(),
+        );
+        let cancel = CancellationToken::new();
+        let c = conn.clone();
+        let token = cancel.clone();
+        let call = tokio::spawn(async move {
+            c.call(&token, "huge", json!({"text": "x".repeat(4096)}))
+                .await
+        });
+        // Read one byte, then never again: the request frame stays half written
+        // and the cancel notification can never reach the wire.
+        let mut prefix = [0];
+        peer.read_exact(&mut prefix).await.unwrap();
+        cancel.cancel();
+        let error = tokio::time::timeout(TEST_DEADLINE, call)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code, -32800);
+        assert!(conn.0.state.lock().unwrap().pending.is_empty());
+        tokio::time::timeout(TEST_DEADLINE, conn.close())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn prompt_response_after_cancel_is_kept_without_cancel_support() {
+        let (a, b) = new_memory_pipe(4);
+        let conn = Conn::new(
+            Arc::new(a),
+            Dialect::codex_app_server(),
+            Arc::new(Echo),
+            None,
+        );
+        let cancel = CancellationToken::new();
+        let c = conn.clone();
+        let token = cancel.clone();
+        let call = tokio::spawn(async move { c.call(&token, "slow", json!({})).await });
+        let request: Value =
+            serde_json::from_slice(&b.read_line().await.unwrap().unwrap()).unwrap();
+        cancel.cancel();
+        tokio::task::yield_now().await;
+        let reply = json!({"id":request["id"], "result":"settled"});
+        b.write_line(&serde_json::to_vec(&reply).unwrap())
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(TEST_DEADLINE, call).await.unwrap();
+        assert_eq!(result.unwrap().unwrap(), json!("settled"));
+        conn.close().await;
     }
 
     #[tokio::test]

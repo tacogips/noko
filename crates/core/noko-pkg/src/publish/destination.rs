@@ -1,6 +1,7 @@
 use crate::{github::run_git, registries::github_repository};
 use noko_procrun::ProcessRunner;
 use std::path::Path;
+use tokio_util::sync::CancellationToken;
 
 /// A configured registry does not have exactly one matching fetch and push destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -13,6 +14,7 @@ pub(super) async fn verify(
     cwd: &Path,
     checkout: &Path,
     configured: &str,
+    cancel: &CancellationToken,
 ) -> Result<(), DestinationMismatch> {
     let configured = github_repository(configured).ok_or(DestinationMismatch)?;
     let checkout = checkout.to_str().ok_or(DestinationMismatch)?;
@@ -29,7 +31,7 @@ pub(super) async fn verify(
         args.extend(["--all".into(), "origin".into()]);
         // Git resolves insteadOf and pushInsteadOf to report effective URLs.
         // Its diagnostics and stdout may contain credentials from the checkout.
-        let result = run_git(runner, executable, cwd, args)
+        let result = run_git(runner, executable, cwd, args, cancel)
             .await
             .map_err(|_| DestinationMismatch)?;
         let observed = reported_repository(&result.stdout).ok_or(DestinationMismatch)?;
@@ -94,6 +96,7 @@ mod tests {
             Path::new("/fixture/working"),
             Path::new("/fixture/checkout with spaces"),
             configured,
+            &CancellationToken::new(),
         )
         .await
     }

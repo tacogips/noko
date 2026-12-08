@@ -116,6 +116,10 @@ impl Redactor {
 }
 
 /// Identifies a sensitive key independently of ASCII case, hyphens, and underscores.
+///
+/// The whole normalized name must match. Usage counters and token metadata such
+/// as `max_tokens`, `token_count`, and `token_type` are therefore preserved, as
+/// are pagination fields such as `next_page_token`.
 #[must_use]
 pub fn is_sensitive_key(key: &str) -> bool {
     let normalized: String = key
@@ -135,5 +139,15 @@ pub fn is_sensitive_key(key: &str) -> bool {
             | "privatekey"
             | "clientsecret"
             | "pairingcode"
+            | "accesstoken"
+            | "refreshtoken"
+            | "idtoken"
+            | "xapikey"
+            | "setcookie"
+            | "jwt"
+            | "credentials"
+            | "secretkey"
+            | "passphrase"
+            | "assertion"
     )
 }

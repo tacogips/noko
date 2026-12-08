@@ -114,6 +114,9 @@ impl Mapper {
                     input_tokens: usage.get("inputTokens").and_then(Value::as_u64),
                     output_tokens: usage.get("outputTokens").and_then(Value::as_u64),
                     cached_input_tokens: usage.get("cachedInputTokens").and_then(Value::as_u64),
+                    reasoning_output_tokens: usage
+                        .get("reasoningOutputTokens")
+                        .and_then(Value::as_u64),
                     context_window: params
                         .pointer("/tokenUsage/modelContextWindow")
                         .and_then(Value::as_u64),

@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use noko_acp::{
     conn::{AdmissionFuture, Conn, ConnHandler, Disposition, HandlerError, NotificationFuture},
-    transport::new_memory_pipe,
+    transport::{Transport, new_memory_pipe},
     wire::{AcpError, Dialect, ErrorCode, RequestId},
 };
 use serde_json::{Value, json};
@@ -104,4 +104,31 @@ async fn close_fails_pending_call() {
     assert_eq!(error.code, -32603);
     assert_eq!(error.message, "connection closed");
     peer.close().await;
+}
+
+/// Exercises the production grace period through the public constructor: a peer
+/// that never answers (and ignores any cancel request) cannot hang the caller.
+#[tokio::test]
+async fn cancelled_call_returns_when_peer_never_answers() {
+    async fn run(dialect: Dialect) {
+        let (a, b) = new_memory_pipe(4);
+        let handler = Arc::new(Handler {
+            admitted: Arc::new(Notify::new()),
+            protocol_error: false,
+        });
+        let caller = Conn::new(Arc::new(a), dialect, handler, None);
+        let cancel = CancellationToken::new();
+        let call = caller.call(&cancel, "wait", json!({}));
+        let drive = async {
+            b.read_line().await.unwrap().unwrap();
+            cancel.cancel();
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(call, drive) })
+                .await
+                .expect("cancelled call hung");
+        assert_eq!(result.unwrap_err().code, -32800);
+        caller.close().await;
+    }
+    tokio::join!(run(Dialect::acp()), run(Dialect::codex_app_server()));
 }

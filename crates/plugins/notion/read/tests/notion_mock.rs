@@ -62,7 +62,7 @@ async fn read_plan_sends_auth_version_and_pagination_to_loopback() {
         .mount(&server)
         .await;
 
-    let response = Transport::new()
+    let response = Transport::loopback_fixture()
         .execute(request_to_mock(&server), &CancellationToken::new(), 4096)
         .await
         .expect("Notion list response");
@@ -90,7 +90,7 @@ async fn rate_limited_read_preserves_retry_hint_without_retrying() {
         .expect(1)
         .mount(&server)
         .await;
-    let response = Transport::new()
+    let response = Transport::loopback_fixture()
         .execute(request_to_mock(&server), &CancellationToken::new(), 4096)
         .await
         .expect("Notion failure response");

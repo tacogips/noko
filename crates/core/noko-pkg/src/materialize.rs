@@ -528,6 +528,9 @@ impl Write for BoundedWriter<'_> {
 }
 
 /// Checkout through an injected process runner; a supplied revision is replayed exactly.
+///
+/// This function is not cancellable. Callers holding a cancellation token must
+/// use [`github_cancellable`].
 pub async fn github(
     source_ref: &GitHubSource,
     staging_parent: &Path,
@@ -535,6 +538,29 @@ pub async fn github(
     runner: &dyn ProcessRunner,
     executable: &Path,
     expected: Option<&LockEntry>,
+) -> Result<Materialized, MaterializeError> {
+    github_cancellable(
+        source_ref,
+        staging_parent,
+        revision,
+        runner,
+        executable,
+        expected,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+}
+
+/// Like [`github`], but `cancel` terminates a running git command and prevents
+/// later ones.
+pub async fn github_cancellable(
+    source_ref: &GitHubSource,
+    staging_parent: &Path,
+    revision: Option<&str>,
+    runner: &dyn ProcessRunner,
+    executable: &Path,
+    expected: Option<&LockEntry>,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Materialized, MaterializeError> {
     let reference = match (&source_ref.branch, &source_ref.package_path) {
         (Some(branch), Some(path)) => format!("{}/tree/{branch}/{path}", source_ref.clone_url()),
@@ -549,7 +575,15 @@ pub async fn github(
         return Err(MaterializeError::LockMismatch);
     }
     let stage = Stage::new(staging_parent)?;
-    let checkout = github::checkout(source_ref, stage.path(), revision, runner, executable).await?;
+    let checkout = github::checkout(
+        source_ref,
+        stage.path(),
+        revision,
+        runner,
+        executable,
+        cancel,
+    )
+    .await?;
     let root = checkout.package_directory;
     let mut provenance = provenance("GitHub", Some(reference));
     provenance.git_revision = Some(checkout.revision);

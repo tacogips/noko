@@ -88,6 +88,12 @@ fn skills_plan_all_five_vendors_and_only_stage_the_chosen_targets() {
             .collect::<Vec<_>>(),
         [
             (
+                SkillVendor::Agents,
+                ProjectionKind::File,
+                ".agents/skills/agents/AGENTS.md",
+                "skills/agents/AGENTS.md"
+            ),
+            (
                 SkillVendor::Claude,
                 ProjectionKind::Directory,
                 ".claude/skills/review",
@@ -106,15 +112,9 @@ fn skills_plan_all_five_vendors_and_only_stage_the_chosen_targets() {
                 "skills/cursor/lint.mdc"
             ),
             (
-                SkillVendor::Agents,
-                ProjectionKind::File,
-                "AGENTS.md",
-                "skills/agents/AGENTS.md"
-            ),
-            (
                 SkillVendor::Gemini,
                 ProjectionKind::File,
-                "GEMINI.md",
+                ".gemini/skills/gemini/GEMINI.md",
                 "skills/gemini/GEMINI.md"
             ),
         ]
@@ -141,10 +141,10 @@ fn skills_plan_all_five_vendors_and_only_stage_the_chosen_targets() {
         assert_eq!(fs::read(marker).unwrap(), expected.as_bytes());
     }
     assert_eq!(
-        fs::read(stage_path.join("slot-1/projection/examples/one.md")).unwrap(),
+        fs::read(stage_path.join("slot-2/projection/examples/one.md")).unwrap(),
         b"explicit/examples/one.md"
     );
-    assert!(!stage_path.join("slot-1/projection/.git").exists());
+    assert!(!stage_path.join("slot-2/projection/.git").exists());
     for target in &targets {
         target.require_unchanged().unwrap();
     }
@@ -192,8 +192,8 @@ fn skill_overwrite_is_explicit_exact_and_leaves_live_changes_for_the_transaction
     let project = base.join("project");
     let stage_base = base.join(".noko-skill-stage-fixture");
     write(&source, "rules/AGENTS.md", b"new rules");
-    write(&project, "AGENTS.md", b"existing");
-    write(&project, "GEMINI.md", b"untouched");
+    write(&project, ".agents/skills/rules/AGENTS.md", b"existing");
+    write(&project, "AGENTS.md", b"untouched");
     let manifest = manifest(json!({
         "name":"fixture","skills":[{"vendor":"agents","name":"rules","sourcePath":"rules"}]
     }));
@@ -206,7 +206,7 @@ fn skill_overwrite_is_explicit_exact_and_leaves_live_changes_for_the_transaction
         },
     )
     .unwrap();
-    let target = project.join("AGENTS.md");
+    let target = project.join(".agents/skills/rules/AGENTS.md");
     assert!(
         matches!(preflight_skill_projections(&plans, false), Err(SkillError::DestinationExists(path)) if path == target)
     );
@@ -218,7 +218,7 @@ fn skill_overwrite_is_explicit_exact_and_leaves_live_changes_for_the_transaction
     let slot = stage_skill_projection(&plans[0], &package, &stage, "agents").unwrap();
     assert_eq!(fs::read(stage_base.join(slot)).unwrap(), b"new rules");
     assert_eq!(fs::read(&target).unwrap(), b"existing");
-    assert_eq!(fs::read(project.join("GEMINI.md")).unwrap(), b"untouched");
+    assert_eq!(fs::read(project.join("AGENTS.md")).unwrap(), b"untouched");
     snapshots[0].require_unchanged().unwrap();
     fs::write(&target, b"new unrelated editor change").unwrap();
     assert!(
@@ -337,4 +337,88 @@ fn skill_targets_cannot_nest_through_a_configured_vendor_home() {
         Err(SkillError::ConflictingTarget(path)) if path == codex
     ));
     assert!(!codex.exists());
+}
+
+#[test]
+fn instruction_file_skills_never_target_the_project_root_documents() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let source = base.join("package");
+    let project = base.join("project");
+    write(&source, "a/AGENTS.md", b"package agents");
+    write(&source, "g/GEMINI.md", b"package gemini");
+    write(&project, "AGENTS.md", b"user agents");
+    write(&project, "GEMINI.md", b"user gemini");
+    // Names chosen to look like the root documents must still be namespaced.
+    let manifest = manifest(json!({
+        "name":"fixture","skills":[
+            {"vendor":"agents","name":"AGENTS.md","sourcePath":"a"},
+            {"vendor":"agents","name":"review","sourcePath":"a"},
+            {"vendor":"gemini","name":"review","sourcePath":"g"}
+        ]
+    }));
+    let plans = plan_skill_projections(
+        &open(&source),
+        &manifest,
+        SkillScope::Project {
+            working_directory: &project,
+        },
+    )
+    .unwrap();
+    let mut destinations: Vec<_> = plans
+        .iter()
+        .map(|plan| plan.destination().strip_prefix(&project).unwrap())
+        .collect();
+    destinations.sort();
+    assert_eq!(
+        destinations,
+        [
+            Path::new(".agents/skills/AGENTS.md/AGENTS.md"),
+            Path::new(".agents/skills/review/AGENTS.md"),
+            Path::new(".gemini/skills/review/GEMINI.md"),
+        ]
+    );
+    // No overwrite authority is needed because the root documents are not targets.
+    assert!(
+        preflight_skill_projections(&plans, false)
+            .unwrap()
+            .iter()
+            .all(|target| target.entry().is_none())
+    );
+}
+
+#[test]
+fn repeated_explicit_vendor_and_name_declarations_are_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let source = base.join("package");
+    let project = base.join("project");
+    fs::create_dir(&project).unwrap();
+    write(&source, "first.mdc", b"first");
+    write(&source, "second.mdc", b"second");
+    let package = open(&source);
+    for second in ["first.mdc", "second.mdc"] {
+        let declared = manifest(json!({
+            "name":"fixture","skills":[
+                {"vendor":"cursor","name":"lint","sourcePath":"first.mdc"},
+                {"vendor":"cursor","name":"lint","sourcePath":second}
+            ]
+        }));
+        // User scope projects no cursor rules, but the manifest is still invalid.
+        for scope in [
+            SkillScope::Project {
+                working_directory: &project,
+            },
+            SkillScope::User {
+                home_directory: &project,
+                codex_home: None,
+            },
+        ] {
+            assert!(matches!(
+                plan_skill_projections(&package, &declared, scope),
+                Err(SkillError::DuplicateDeclaration { vendor: SkillVendor::Cursor, name })
+                    if name == "lint"
+            ));
+        }
+    }
 }

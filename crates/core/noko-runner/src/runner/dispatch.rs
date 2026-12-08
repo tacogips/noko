@@ -2,6 +2,8 @@
 //! `MonitoredDriver` is a concrete leaf; external callee resolution is injected at
 //! the `DispatchDriver` layer above monitoring.
 
+mod handover;
+
 use chrono::{DateTime, Utc};
 use noko_clock::Clock;
 use noko_loop::{Policies, policy::StepPolicyInput};
@@ -34,7 +36,9 @@ use crate::{
         PublishedStepRoute, StagedStepOutput, StepExecutionDriver, StepFailure, StepPublication,
     },
     stall::{
+        handover::HandoverEnvironment,
         progress::{ProgressTracker, WorkspaceFingerprintProbe},
+        replacement::{CapturingEventSink, EvidenceCapture, StallReplacement},
         watchdog::{Watchdog, WatchdogOutcome},
     },
     supervisor::RaceOutcome,
@@ -277,15 +281,43 @@ impl MonitoredDriver {
                 .nodes
                 .get(&step.step.node_id)
                 .ok_or_else(|| "monitored node is not configured".to_owned())?;
+            let policy = policy.unwrap_or(&config.stall);
+            let (environment, payload) = match &config.kind {
+                MonitoredKind::Agent { adapter, .. } => {
+                    let environment = adapter.handover_environment();
+                    let payload = handover::attempt_payload(handover::PayloadRequest {
+                        step,
+                        snapshot,
+                        execution_id,
+                        payload: &config.payload,
+                        template: &policy.handover_prompt_template,
+                        environment: &environment,
+                        clock: self.clock.as_ref(),
+                        cancel: &cancel,
+                        deadline: config.deadline,
+                    })
+                    .await?;
+                    (environment, payload)
+                }
+                MonitoredKind::Stdio { .. } => {
+                    (HandoverEnvironment::default(), config.payload.clone())
+                }
+            };
+            let capture = policy
+                .enabled
+                .then(|| Arc::new(EvidenceCapture::new(environment.redactor)));
             let progress = Arc::new(ProgressTracker::new(self.clock.clone()));
-            let events = Arc::new(ReceiptedAttemptEventSink {
-                progress: progress.clone(),
-                receipt: Arc::new(crate::dispatch::AttemptBoundReceipt::new(
-                    self.receipt.clone(),
-                    snapshot.session_id.clone(),
-                    execution_id.clone(),
-                )),
-                observer: self.observer.clone(),
+            let events = Arc::new(CapturingEventSink {
+                inner: ReceiptedAttemptEventSink {
+                    progress: progress.clone(),
+                    receipt: Arc::new(crate::dispatch::AttemptBoundReceipt::new(
+                        self.receipt.clone(),
+                        snapshot.session_id.clone(),
+                        execution_id.clone(),
+                    )),
+                    observer: self.observer.clone(),
+                },
+                capture: capture.clone(),
             });
             let ctx = AttemptExecutionContext {
                 session_envelope: SessionEnvelope {
@@ -307,7 +339,7 @@ impl MonitoredDriver {
             ))
             .unwrap_or(u32::MAX);
             let monitor = Watchdog {
-                policy: policy.unwrap_or(&config.stall),
+                policy,
                 clock: self.clock.clone(),
                 progress,
                 follow_up: self.follow_up.as_deref(),
@@ -321,7 +353,7 @@ impl MonitoredDriver {
                 if matches!(
                     outcome,
                     WatchdogOutcome::Rerun
-                        | WatchdogOutcome::HandoverRestart
+                        | WatchdogOutcome::HandoverRestart { .. }
                         | WatchdogOutcome::FailStalled
                 ) {
                     monitor_claim.cancel();
@@ -336,7 +368,7 @@ impl MonitoredDriver {
                     } => {
                         execute_agent(AgentAttempt {
                             adapter: adapter.clone(),
-                            payload: config.payload.clone(),
+                            payload,
                             context: ctx,
                             clock: self.clock.clone(),
                             parent_cancel: cancel,
@@ -356,7 +388,7 @@ impl MonitoredDriver {
                         policy_input,
                         StdioAttempt {
                             executor: executor.clone(),
-                            payload: config.payload.clone(),
+                            payload,
                             context: ctx,
                             clock: self.clock.clone(),
                             parent_cancel: cancel,
@@ -419,15 +451,41 @@ impl MonitoredDriver {
                     teardown: Some(result.teardown),
                     kind: FailureKind::Stalled,
                     message: "attempt stalled".into(),
-                    rerun_restart: (watchdog_outcome == WatchdogOutcome::Rerun
-                        && result.replacement_allowed)
-                        .then(|| restart_count.saturating_add(1)),
+                    // Only proved teardown may authorize a replacement.
+                    rerun_restart: result
+                        .replacement_allowed
+                        .then(|| {
+                            replacement(
+                                watchdog_outcome,
+                                restart_count.saturating_add(1),
+                                capture.as_deref(),
+                            )
+                        })
+                        .flatten(),
                 }),
                 RaceOutcome::Pending => Err(StepFailure::from(
                     "attempt returned without an outcome".to_owned(),
                 )),
             }
         })
+    }
+}
+
+fn replacement(
+    outcome: WatchdogOutcome,
+    restart_index: u32,
+    capture: Option<&EvidenceCapture>,
+) -> Option<StallReplacement> {
+    match outcome {
+        WatchdogOutcome::Rerun => Some(StallReplacement::Rerun { restart_index }),
+        WatchdogOutcome::HandoverRestart { nudges } => Some(StallReplacement::Handover {
+            restart_index,
+            nudges,
+            evidence: Box::new(capture.map(EvidenceCapture::finish).unwrap_or_default()),
+        }),
+        WatchdogOutcome::Disabled | WatchdogOutcome::Cancelled | WatchdogOutcome::FailStalled => {
+            None
+        }
     }
 }
 

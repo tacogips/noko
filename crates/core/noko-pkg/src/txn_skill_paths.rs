@@ -24,7 +24,8 @@ pub(crate) enum SkillPathError {
 enum Layout {
     Directory,
     CursorRule,
-    Fixed(&'static str),
+    /// A fixed file name inside a directory named after the skill.
+    NamedFile(&'static str),
 }
 
 struct Family {
@@ -38,7 +39,7 @@ impl Layout {
         match self {
             Self::Directory if valid_name(name) => Some(name.into()),
             Self::CursorRule if valid_name(name) => Some(format!("{name}.mdc")),
-            Self::Fixed(expected) if name == expected => Some(expected.into()),
+            Self::NamedFile(file) if valid_name(name) => Some(format!("{name}/{file}")),
             _ => None,
         }
     }
@@ -47,7 +48,10 @@ impl Layout {
         match self {
             Self::Directory if valid_name(leaf) => Some(leaf),
             Self::CursorRule => leaf.strip_suffix(".mdc").filter(|name| valid_name(name)),
-            Self::Fixed(expected) if leaf == expected => Some(leaf),
+            Self::NamedFile(expected) => leaf
+                .split_once('/')
+                .filter(|(name, file)| *file == expected && valid_name(name))
+                .map(|(name, _)| name),
             _ => None,
         }
     }
@@ -55,7 +59,7 @@ impl Layout {
     fn kind(self) -> ProjectionKind {
         match self {
             Self::Directory => ProjectionKind::Directory,
-            Self::CursorRule | Self::Fixed(_) => ProjectionKind::File,
+            Self::CursorRule | Self::NamedFile(_) => ProjectionKind::File,
         }
     }
 }
@@ -155,13 +159,13 @@ fn families(scope: SkillScope<'_>) -> Result<Vec<Family>, SkillPathError> {
             },
             Family {
                 vendor: "agents",
-                base: base.into(),
-                layout: Layout::Fixed("AGENTS.md"),
+                base: base.join(".agents/skills"),
+                layout: Layout::NamedFile("AGENTS.md"),
             },
             Family {
                 vendor: "gemini",
-                base: base.into(),
-                layout: Layout::Fixed("GEMINI.md"),
+                base: base.join(".gemini/skills"),
+                layout: Layout::NamedFile("GEMINI.md"),
             },
         ]);
     }
@@ -219,13 +223,13 @@ mod tests {
                 ProjectionKind::File,
             ),
             (
-                "AGENTS.md",
-                ".txn-skill/agents/AGENTS.md",
+                ".agents/skills/rules/AGENTS.md",
+                ".txn-skill/agents/rules",
                 ProjectionKind::File,
             ),
             (
-                "GEMINI.md",
-                ".txn-skill/gemini/GEMINI.md",
+                ".gemini/skills/rules/GEMINI.md",
+                ".txn-skill/gemini/rules",
                 ProjectionKind::File,
             ),
         ] {
@@ -272,8 +276,8 @@ mod tests {
                 assert_eq!(resolve_skill_path(scope, name).unwrap().0, destination);
             }
             for (path, logical) in [
-                ("AGENTS.md", ".txn-skill/agents/AGENTS.md"),
-                ("GEMINI.md", ".txn-skill/gemini/GEMINI.md"),
+                (".agents/skills/one/AGENTS.md", ".txn-skill/agents/one"),
+                (".gemini/skills/one/GEMINI.md", ".txn-skill/gemini/one"),
                 (".cursor/rules/one.mdc", ".txn-skill/cursor/one"),
             ] {
                 assert!(logical_skill_path(scope, &home.join(path)).is_err());
@@ -344,8 +348,8 @@ mod tests {
             ".txn-skill/codex/C:one",
             ".txn-skill/codex/one\\x",
             ".txn-skill/codex/a\0b",
-            ".txn-skill/agents/agents.md",
-            ".txn-skill/gemini/GEMINI.md/extra",
+            ".txn-skill/agents/.hidden",
+            ".txn-skill/gemini/rules/GEMINI.md",
             "/.txn-skill/codex/one",
         ] {
             assert!(resolve_skill_path(scope, logical).is_err(), "{logical:?}");
@@ -358,7 +362,11 @@ mod tests {
             "/home/user/.codex/skills/./one",
             "/home/user/.CODEX/skills/one",
             "/home/user/.cursor/rules/one.MDC",
-            "/home/user/agents.md",
+            "/home/user/AGENTS.md",
+            "/home/user/GEMINI.md",
+            "/home/user/.agents/skills/AGENTS.md",
+            "/home/user/.agents/skills/one/agents.md",
+            "/home/user/.agents/skills/one/two/AGENTS.md",
             "/home/user/.codex/skills/nested/one",
             "/other/.codex/skills/one",
         ] {

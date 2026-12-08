@@ -1,18 +1,17 @@
-use crate::{OpenMode, SqliteOptions, SqlitexError, probe_features};
+use crate::{OpenMode, SqliteOptions, SqlitexError, cancel::CancelWatcher, probe_features};
 use rusqlite::{Connection, OpenFlags, Params, Row, Statement, Transaction, TransactionBehavior};
 use std::{
     path::Path,
-    sync::{Arc, Condvar, Mutex},
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
 pub struct Database {
+    // Declared before `conn` so the watcher is unregistered before the close.
+    watcher: CancelWatcher,
     conn: Connection,
     cancel: CancellationToken,
-    stop: Arc<(Mutex<bool>, Condvar)>,
-    watcher: Option<JoinHandle<()>>,
 }
 pub struct Txn<'conn> {
     pub(crate) inner: Transaction<'conn>,
@@ -88,21 +87,13 @@ impl Database {
         if writable && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = match mode {
+        let mut conn = match mode {
             OpenMode::ReadWriteCreate => {
                 Connection::open_with_flags(path, rw | OpenFlags::SQLITE_OPEN_CREATE)?
             }
-            OpenMode::StrictReadOnly => read_checked(path, ro, opts, &cancel)?,
+            // Read-only modes fail closed: never retry with write access.
+            OpenMode::ReadOnly | OpenMode::StrictReadOnly => read_checked(path, ro, opts, &cancel)?,
             OpenMode::ImmutableReadOnly => immutable_read_checked(path, ro, opts, &cancel, false)?,
-            OpenMode::ReadOnly => match read_checked(path, ro, opts, &cancel) {
-                Ok(c) => c,
-                Err(SqlitexError::Sqlite(rusqlite::Error::SqliteFailure(e, _)))
-                    if existing && e.code == rusqlite::ErrorCode::CannotOpen =>
-                {
-                    Connection::open_with_flags(path, rw)?
-                }
-                Err(e) => return Err(e),
-            },
             OpenMode::StrictReadOnlyImmutableFallback => {
                 match read_checked(path, ro, opts, &cancel) {
                     Ok(c) => c,
@@ -123,30 +114,11 @@ impl Database {
         if !writable && let Some(max) = opts.max_supported_version {
             admit(&conn, max, &cancel)?;
         }
-        let stop = Arc::new((Mutex::new(false), Condvar::new()));
-        let watcher_stop = Arc::clone(&stop);
-        let watcher_cancel = cancel.clone();
-        let interrupt = conn.get_interrupt_handle();
-        let watcher = thread::spawn(move || {
-            let (lock, cv) = &*watcher_stop;
-            let Ok(mut done) = lock.lock() else {
-                return;
-            };
-            while !*done {
-                if watcher_cancel.is_cancelled() {
-                    interrupt.interrupt();
-                }
-                let Ok((next, _)) = cv.wait_timeout(done, Duration::from_millis(10)) else {
-                    return;
-                };
-                done = next;
-            }
-        });
+        let watcher = CancelWatcher::install(&mut conn, &cancel)?;
         let mut db = Self {
+            watcher,
             conn,
             cancel,
-            stop,
-            watcher: Some(watcher),
         };
         db.initialize(opts, writable, !existing)?;
         Ok(db)
@@ -185,6 +157,7 @@ impl Database {
                     },
                 }
             }
+            self.conn.pragma_update(None, "synchronous", "NORMAL")?;
         }
         install_busy_handler(&mut self.conn, opts, &self.cancel)?;
         probe_features(&self.conn, opts.require_jsonb, opts.require_fts5)?;
@@ -208,17 +181,15 @@ impl Database {
             cancel: self.cancel.clone(),
         };
         let result = f(&mut wrapper);
-        // Hold the same mutex used by the watcher so no interrupt can overlap rollback.
-        let guard = self.stop.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Cancellation must not interrupt the commit or rollback below.
+        let _gate = self.watcher.hold();
         match result {
             Err(error) => {
                 let _ = wrapper.inner.rollback();
-                drop(guard);
                 Err(error)
             }
             Ok(_value) if self.cancel.is_cancelled() => {
                 let _ = wrapper.inner.rollback();
-                drop(guard);
                 Err(SqlitexError::Cancelled.into())
             }
             Ok(value) => {
@@ -226,7 +197,6 @@ impl Database {
                     .inner
                     .commit()
                     .map_err(|e| E::from(map_error(e, &self.cancel)))?;
-                drop(guard);
                 Ok(value)
             }
         }
@@ -264,19 +234,6 @@ impl Database {
         self.conn.get_interrupt_handle()
     }
 }
-impl Drop for Database {
-    fn drop(&mut self) {
-        let (lock, cv) = &*self.stop;
-        if let Ok(mut done) = lock.lock() {
-            *done = true;
-            cv.notify_one();
-        }
-        if let Some(handle) = self.watcher.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
 fn map_error(error: rusqlite::Error, cancel: &CancellationToken) -> SqlitexError {
     if cancel.is_cancelled() {
         SqlitexError::Cancelled

@@ -171,11 +171,14 @@ pub struct TurnInput {
     pub model_override: Option<String>,
     pub effort_override: Option<Effort>,
 }
+/// Token accounting normalized across vendors. `input_tokens` includes
+/// `cached_input_tokens`, and `output_tokens` includes `reasoning_output_tokens`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Usage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
+    pub reasoning_output_tokens: Option<u64>,
     pub context_used: Option<u64>,
     pub context_window: Option<u64>,
     pub cost_usd: Option<f64>,

@@ -1,12 +1,42 @@
 #![forbid(unsafe_code)]
 
 use http::Method;
-use noko_plugin_resend_cli::{Operation, run};
+use noko_plugin_resend_cli::{Operation, Output, run, run_on};
+use noko_plugin_resend_core::transport::Network;
 use std::{collections::BTreeMap, future::Future};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{header, method, path, query_param},
 };
+
+async fn run_fixture(
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    operations: &[Operation],
+) -> Output {
+    run_on(Network::LoopbackFixture, args, env, operations, None).await
+}
+
+#[tokio::test]
+async fn environment_base_url_cannot_send_the_key_to_loopback() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
+        .mount(&server)
+        .await;
+    let env = BTreeMap::from([
+        ("RESEND_BASE_URL".into(), server.uri()),
+        ("RESEND_API_KEY".into(), "placeholder-test-key".into()),
+    ]);
+    let ops = [Operation {
+        name: "domains list",
+        method: Method::GET,
+        path: "domains",
+    }];
+    let result = run(&["domains".into(), "list".into()], &env, &ops).await;
+    assert_ne!(result.code, 0);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
 
 #[tokio::test]
 async fn executes_operation_and_scrubs_input_key() {
@@ -30,7 +60,7 @@ async fn executes_operation_and_scrubs_input_key() {
         method: Method::GET,
         path: "domains/{id}",
     }];
-    let result = run(
+    let result = run_fixture(
         &[
             "domains".into(),
             "get".into(),
@@ -122,7 +152,7 @@ async fn domains_list_sends_authorized_bounded_request() {
         "--no-kinko",
     ]
     .map(String::from);
-    let result = run(&args, &env, &ops).await;
+    let result = run_fixture(&args, &env, &ops).await;
     assert_eq!(result.code, 0);
     let response: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
     assert_eq!(response["object"], "list");

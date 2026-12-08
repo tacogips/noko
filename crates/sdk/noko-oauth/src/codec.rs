@@ -67,7 +67,8 @@ pub fn build_refresh_token_grant(
     }
     encode_form(&fields)
 }
-fn decode(input: &str) -> Result<String, RequestError> {
+/// Decode one `application/x-www-form-urlencoded` key or value.
+fn decode_form_component(input: &str) -> Result<String, RequestError> {
     let bytes = input.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -85,7 +86,8 @@ fn decode(input: &str) -> Result<String, RequestError> {
             out.push((h * 16 + l) as u8);
             i += 3;
         } else {
-            out.push(bytes[i]);
+            // Only a literal `+` means space; `%2B` is handled above.
+            out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
             i += 1;
         }
     }
@@ -112,8 +114,8 @@ pub fn parse_query(target: &str) -> Result<Vec<QueryItem>, RequestError> {
                 None => (part, None),
             };
             Ok(QueryItem {
-                key: decode(key)?,
-                value: value.map(decode).transpose()?,
+                key: decode_form_component(key)?,
+                value: value.map(decode_form_component).transpose()?,
             })
         })
         .collect()

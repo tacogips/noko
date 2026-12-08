@@ -37,6 +37,12 @@ fn digest_uses_persisted_data_and_execution_evidence() {
             .get("ignored"),
         Some(&1)
     );
+    for status in ["failed", "cancelled"] {
+        s.executions[1] =
+            serde_json::from_value(execution("two", status, None, json!({"gateId":"ignored"})))
+                .unwrap();
+        assert!(summarize_snapshot(&s, now()).gate_visit_counts.is_empty());
+    }
 }
 #[derive(Default)]
 struct Graph {

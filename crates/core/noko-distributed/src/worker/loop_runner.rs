@@ -24,6 +24,8 @@ pub struct WorkerLoop {
 
 impl WorkerLoop {
     /// Register once and process claims until cancellation.
+    ///
+    /// Losing the lease on one job does not end the loop.
     pub async fn run(&self, cancel: CancellationToken) -> Result<(), ControllerError> {
         self.run_with_groups(cancel, Vec::new()).await
     }
@@ -52,7 +54,13 @@ impl WorkerLoop {
                 .claim(&self.worker_id, &incarnation, lease)
                 .await?
             {
-                Some(job) => self.run_claim(job, &cancel, lease).await?,
+                // A stale lease is scoped to one job: it was cancelled, expired or
+                // fenced. `run_claim` has already stopped execution, so keep serving.
+                // Every other failure, including a superseded worker, stays fatal.
+                Some(job) => match self.run_claim(job, &cancel, lease).await {
+                    Ok(()) | Err(ControllerError::StaleLease) => {}
+                    Err(error) => return Err(error),
+                },
                 None => tokio::select! {
                     () = cancel.cancelled() => return Ok(()),
                     () = self.clock.sleep(Duration::from_millis(100)) => {},

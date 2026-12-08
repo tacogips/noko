@@ -12,9 +12,10 @@ use tokio_util::task::AbortOnDropHandle;
 use zeroize::Zeroizing;
 
 use crate::{
-    AuthenticatedPrincipal, PLUGIN_TOKEN_PREFIX, PluginAuthentication, PrincipalSources,
+    AuthenticatedPrincipal, PLUGIN_TOKEN_PREFIX, PluginAuthentication, PrincipalSourceError,
+    PrincipalSources,
     api_keys::{ApiKeyStore, KeyPurpose},
-    passkeys::PasskeyService,
+    passkeys::{PasskeyError, PasskeyService},
     plugin_ingress::PluginIngress,
 };
 
@@ -84,63 +85,90 @@ impl PrincipalSources for HostPrincipalSources {
         self.ingress.dispatch_http(bearer)
     }
 
-    async fn client_token(&self, bearer: &str) -> Option<AuthenticatedPrincipal> {
+    async fn client_token(
+        &self,
+        bearer: &str,
+    ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError> {
         if bearer.starts_with(PLUGIN_TOKEN_PREFIX) {
-            return None;
+            return Ok(None);
         }
         let token = Zeroizing::new(bearer.to_owned());
         let keys = Arc::clone(&self.keys);
         let clock = Arc::clone(&self.clock);
-        let key = check_credential(&self.client_checks, move || {
+        let unavailable = PrincipalSourceError::ClientCredentials;
+        let Some(key) = check_credential(&self.client_checks, unavailable, move || {
+            // Every store failure (corrupt, unavailable, over capacity) leaves
+            // the credential unchecked. Only `Ok(None)` means it is invalid.
             keys.verify(&token, KeyPurpose::Client, None, clock.now())
-                .ok()
-                .flatten()
+                .map_err(|_| unavailable)
         })
-        .await?;
+        .await?
+        else {
+            return Ok(None);
+        };
         // Waiting on the store lock can outlast the expiry in this snapshot.
         if key
             .expires_at
             .is_some_and(|expiry| self.clock.now() >= expiry)
         {
-            return None;
+            return Ok(None);
         }
-        Some(AuthenticatedPrincipal {
+        Ok(Some(AuthenticatedPrincipal {
             id: key.id,
             scope: key.scope,
             authoring: false,
-        })
+        }))
     }
 
-    async fn browser_session(&self, headers: &HeaderMap) -> Option<AuthenticatedPrincipal> {
-        let (passkeys, policy) = self.browser.as_ref()?;
-        let token = Zeroizing::new(browser_token(headers)?.to_owned());
+    async fn browser_session(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError> {
+        let Some((passkeys, policy)) = self.browser.as_ref() else {
+            return Ok(None);
+        };
+        let Some(token) = browser_token(headers) else {
+            return Ok(None);
+        };
+        let token = Zeroizing::new(token.to_owned());
         let passkeys = Arc::clone(passkeys);
         let policy = *policy;
         let clock = Arc::clone(&self.clock);
-        check_credential(&self.browser_checks, move || {
-            let user = passkeys.is_authenticated(&token, clock.now()).ok()??;
-            Some(AuthenticatedPrincipal {
-                id: user.id.to_string(),
-                scope: policy.scope,
-                authoring: policy.authoring,
-            })
+        let unavailable = PrincipalSourceError::BrowserSessions;
+        check_credential(&self.browser_checks, unavailable, move || {
+            match passkeys.is_authenticated(&token, clock.now()) {
+                Ok(user) => Ok(user.map(|user| AuthenticatedPrincipal {
+                    id: user.id.to_string(),
+                    scope: policy.scope,
+                    authoring: policy.authoring,
+                })),
+                Err(PasskeyError::Unauthorized | PasskeyError::NotFound) => Ok(None),
+                Err(_) => Err(unavailable),
+            }
         })
         .await
     }
 }
 
+/// Run one blocking store check. A saturated or failed worker reports
+/// `unavailable`, never an invalid credential.
 async fn check_credential<T: Send + 'static>(
     slots: &Arc<Semaphore>,
-    check: impl FnOnce() -> Option<T> + Send + 'static,
-) -> Option<T> {
-    let permit = Arc::clone(slots).try_acquire_owned().ok()?;
+    unavailable: PrincipalSourceError,
+    check: impl FnOnce() -> Result<Option<T>, PrincipalSourceError> + Send + 'static,
+) -> Result<Option<T>, PrincipalSourceError> {
+    let permit = Arc::clone(slots)
+        .try_acquire_owned()
+        .map_err(|_| unavailable)?;
     let work = tokio::task::spawn_blocking(move || {
         // Blocking work that has started keeps its slot even after the
         // request is cancelled. A queued task may be aborted on drop.
         let _permit = permit;
         check()
     });
-    AbortOnDropHandle::new(work).await.ok().flatten()
+    AbortOnDropHandle::new(work)
+        .await
+        .map_err(|_| unavailable)?
 }
 
 fn browser_token(headers: &HeaderMap) -> Option<&str> {
@@ -259,12 +287,12 @@ mod tests {
             "authentication completed while the durable store was still locked"
         );
         drop(check);
-        assert!(
+        assert!(matches!(
             timeout(WAIT, sources.client_token(&issued.token))
                 .await
-                .unwrap()
-                .is_none()
-        );
+                .unwrap(),
+            Err(PrincipalSourceError::ClientCredentials)
+        ));
         assert_eq!(clock.calls(), 1);
 
         let mut headers = HeaderMap::new();
@@ -277,12 +305,12 @@ mod tests {
             .parse()
             .unwrap(),
         );
-        assert!(
+        assert!(matches!(
             timeout(WAIT, sources.browser_session(&headers))
                 .await
-                .unwrap()
-                .is_none()
-        );
+                .unwrap(),
+            Ok(None)
+        ));
         assert_eq!(clock.calls(), 2);
 
         lock.unlock().unwrap();
@@ -293,6 +321,7 @@ mod tests {
         drop(returned);
         let authenticated = timeout(WAIT, sources.client_token(&issued.token))
             .await
+            .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(authenticated.id, issued.record.id);
@@ -352,10 +381,11 @@ mod tests {
         assert!(timeout(Duration::from_millis(5), &mut check).await.is_err());
         clock.set(expiry);
         drop(lock);
-        assert!(timeout(WAIT, check).await.unwrap().is_none());
+        assert!(matches!(timeout(WAIT, check).await.unwrap(), Ok(None)));
 
         let authenticated = timeout(WAIT, sources.client_token(&fresh.token))
             .await
+            .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(authenticated.id, fresh.record.id);

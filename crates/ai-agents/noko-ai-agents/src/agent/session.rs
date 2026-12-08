@@ -374,7 +374,7 @@ impl Agent {
                     .await
                     .map_err(map_error)?;
                 let config = entry.config.lock().await;
-                let usage = result.usage.as_ref().map(|usage| json!({"inputTokens":usage.input_tokens,"outputTokens":usage.output_tokens,"cachedInputTokens":usage.cached_input_tokens,"contextUsed":usage.context_used,"contextWindow":usage.context_window,"costUsd":usage.cost_usd}));
+                let usage = result.usage.as_ref().map(|usage| json!({"inputTokens":usage.input_tokens,"outputTokens":usage.output_tokens,"cachedInputTokens":usage.cached_input_tokens,"reasoningOutputTokens":usage.reasoning_output_tokens,"contextUsed":usage.context_used,"contextWindow":usage.context_window,"costUsd":usage.cost_usd}));
                 Ok(
                     json!({"stopReason":result.stop_reason,"_meta":{(V1_META_KEY):{"vendor":config.vendor.as_str(),"model":config.model,"resultText":result.result_text,"vendorSessionId":result.vendor_session_id,"usage":usage}}}),
                 )
@@ -562,7 +562,7 @@ impl Agent {
             let update = if cancelled {
                 json!({"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"})
             } else if let Ok(result) = &result {
-                let meta = json!({"vendor":config.vendor.as_str(),"model":config.model,"resultText":result.result_text,"vendorSessionId":result.vendor_session_id,"usage":result.usage.as_ref().map(|u|json!({"inputTokens":u.input_tokens,"outputTokens":u.output_tokens,"cachedInputTokens":u.cached_input_tokens,"contextUsed":u.context_used,"contextWindow":u.context_window,"costUsd":u.cost_usd}))});
+                let meta = json!({"vendor":config.vendor.as_str(),"model":config.model,"resultText":result.result_text,"vendorSessionId":result.vendor_session_id,"usage":result.usage.as_ref().map(|u|json!({"inputTokens":u.input_tokens,"outputTokens":u.output_tokens,"cachedInputTokens":u.cached_input_tokens,"reasoningOutputTokens":u.reasoning_output_tokens,"contextUsed":u.context_used,"contextWindow":u.context_window,"costUsd":u.cost_usd}))});
                 json!({"sessionUpdate":"state_update","state":"idle","stopReason":result.stop_reason,"_meta":{(V2_META_KEY):meta}})
             } else if let Err(error) = &result {
                 json!({"sessionUpdate":"state_update","state":"idle","stopReason":"error","error":map_error_ref(error)})

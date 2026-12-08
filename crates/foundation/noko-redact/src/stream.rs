@@ -1,5 +1,8 @@
 use crate::{REDACTED_MARKER, Redactor};
 
+/// Shortest partial secret, in bytes, that is masked at end of stream.
+const MIN_MASKED_PREFIX_LEN: usize = 2;
+
 /// Incrementally redacts one logical UTF-8 stream.
 ///
 /// Unlike whole-value redaction, overlapping matches are merged, even when a
@@ -41,12 +44,17 @@ impl StreamingRedactor {
         self.emit(end)
     }
 
-    /// Finishes a stream, masking a final suffix that could be a secret prefix.
+    /// Finishes a stream at a clean end of input.
+    ///
+    /// A final suffix of two or more bytes that begins a registered secret is
+    /// masked. A single trailing byte is not: masking it would corrupt ordinary
+    /// output and reveal the first byte of a secret. Bytes that belong to a
+    /// complete match stay masked.
     #[must_use]
     pub fn finish(mut self) -> String {
         for secret in &self.redactor.secrets {
             let max = self.pending.len().min(secret.len().saturating_sub(1));
-            for len in 1..=max {
+            for len in MIN_MASKED_PREFIX_LEN..=max {
                 let start = self.pending.len() - len;
                 if self.pending.as_bytes()[start..] == secret.as_bytes()[..len] {
                     self.masked[start..].fill(true);

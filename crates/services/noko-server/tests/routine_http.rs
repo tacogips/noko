@@ -2,7 +2,7 @@
 use async_graphql::{Request, async_trait::async_trait};
 use http::HeaderMap;
 use noko_graphql::{
-    GraphqlSchema, HostSurfaceProfile, Scope,
+    GraphqlPrincipal, GraphqlSchema, HostPrincipal, HostSurfaceProfile, Scope,
     plugin::{Plugin, PluginActionResult, PluginError, PluginPrincipal, PluginProvider},
     registry::{
         ConsolidateWorkflowsInput, DeleteMutableWorkflowInput, RegisterWorkflow, RegistryPrincipal,
@@ -10,12 +10,12 @@ use noko_graphql::{
         WorkflowMutationPayload, WorkflowRegistryEntry, WorkflowRegistryErrorCode,
         WorkflowRegistryProvider, WorkflowTargetInput,
     },
-    routine::{RoutinePrincipal, RoutineProvider},
+    routine::RoutineProvider,
 };
 use noko_plugin::invocation::{InvocationId, PluginInvocationRegistry};
 use noko_server::{
     AuthenticatedPrincipal, ConnectionLimits, HttpApplication, PluginAuthentication,
-    PrincipalSources, ServerAdmission, ServerIdentity, serve,
+    PrincipalSourceError, PrincipalSources, ServerAdmission, ServerIdentity, serve,
 };
 use noko_store_sqlite::{SqliteStore, routine, schema};
 use serde_json::{Value, json};
@@ -152,19 +152,36 @@ impl WorkflowRegistryProvider for Registry {
     }
 }
 
+/// A verified read-scoped machine client calling the schema directly.
+fn read_caller() -> GraphqlPrincipal {
+    GraphqlPrincipal::Host(HostPrincipal {
+        scope: Scope::Read,
+        registry: RegistryPrincipal {
+            id: "fixture".into(),
+            locally_trusted: false,
+            authoring: false,
+        },
+        authenticated: false,
+        client_credential: true,
+    })
+}
+
 struct Sources;
 #[async_trait]
 impl PrincipalSources for Sources {
     async fn plugin_token(&self, _: &str) -> PluginAuthentication {
         PluginAuthentication::Unrecognized
     }
-    async fn client_token(&self, token: &str) -> Option<AuthenticatedPrincipal> {
+    async fn client_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError> {
         let scope = match token {
             "operate" | "foreign" => Scope::Operate,
             "read" => Scope::Read,
-            _ => return None,
+            _ => return Ok(None),
         };
-        Some(AuthenticatedPrincipal {
+        Ok(Some(AuthenticatedPrincipal {
             id: if token == "foreign" {
                 "foreign"
             } else {
@@ -173,14 +190,17 @@ impl PrincipalSources for Sources {
             .into(),
             scope,
             authoring: false,
-        })
+        }))
     }
-    async fn browser_session(&self, _: &HeaderMap) -> Option<AuthenticatedPrincipal> {
-        Some(AuthenticatedPrincipal {
+    async fn browser_session(
+        &self,
+        _: &HeaderMap,
+    ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError> {
+        Ok(Some(AuthenticatedPrincipal {
             id: "browser".into(),
             scope: Scope::Operate,
             authoring: false,
-        })
+        }))
     }
 }
 
@@ -230,22 +250,7 @@ async fn routine_profiles_and_loopback_admission() {
             );
         }
         let response = schema
-            .execute_as_routine(
-                0,
-                Request::new("{ query: __type(name: \"Query\") { fields { name } } mutation: __type(name: \"Mutation\") { fields { name } } }"),
-                Scope::Read,
-                RegistryPrincipal {
-                    id: "fixture".into(),
-                    locally_trusted: false,
-                    authoring: false,
-                },
-                PluginPrincipal::Host,
-                RoutinePrincipal {
-                    scope: Scope::Read,
-                    machine: false,
-                    authenticated: true,
-                },
-            )
+            .execute_as(0, Request::new("{ query: __type(name: \"Query\") { fields { name } } mutation: __type(name: \"Mutation\") { fields { name } } }"), read_caller())
             .await
             .unwrap();
         assert!(response.errors.is_empty(), "{:?}", response.errors);
@@ -267,21 +272,10 @@ async fn routine_profiles_and_loopback_admission() {
         }
         if !present {
             let denied = schema
-                .execute_as_routine(
+                .execute_as(
                     0,
                     Request::new("{ routines { errors { code } } }"),
-                    Scope::Read,
-                    RegistryPrincipal {
-                        id: "fixture".into(),
-                        locally_trusted: false,
-                        authoring: false,
-                    },
-                    PluginPrincipal::Host,
-                    RoutinePrincipal {
-                        scope: Scope::Read,
-                        machine: false,
-                        authenticated: true,
-                    },
+                    read_caller(),
                 )
                 .await;
             assert!(matches!(

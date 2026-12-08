@@ -96,6 +96,7 @@ async fn pinned_sparse_checkout_argv_and_separate_stderr() {
         Some(REV),
         &runner,
         Path::new("/fake/git"),
+        &CancellationToken::new(),
     )
     .await
     .unwrap();
@@ -155,7 +156,8 @@ async fn pinned_revision_mismatch_fails_closed() {
             tmp.path(),
             Some(requested),
             &Fake::default(),
-            Path::new("/fake/git")
+            Path::new("/fake/git"),
+            &CancellationToken::new()
         )
         .await
         .is_err()
@@ -168,9 +170,16 @@ async fn unpinned_branch_checkout_argv() {
     let tmp = tempfile::tempdir().unwrap();
     let runner = Fake::default();
     let source = GitHubSource::parse("https://github.com/owner/repo/tree/main/pkg/sub").unwrap();
-    let checkout = checkout(&source, tmp.path(), None, &runner, Path::new("/fake/git"))
-        .await
-        .unwrap();
+    let checkout = checkout(
+        &source,
+        tmp.path(),
+        None,
+        &runner,
+        Path::new("/fake/git"),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let repo = checkout
         .temporary_root
         .join("repository")
@@ -231,7 +240,8 @@ async fn selected_symlink_is_rejected() {
             tmp.path(),
             None,
             &SymlinkRunner,
-            Path::new("/fake/git")
+            Path::new("/fake/git"),
+            &CancellationToken::new()
         )
         .await
         .is_err()
@@ -249,7 +259,8 @@ async fn environment_checkout_rejects_missing_working_directory() {
             &temp.path().join("absent"),
             None,
             &Fake::default(),
-            &github::GitEnvironment::default()
+            &github::GitEnvironment::default(),
+            &CancellationToken::new()
         )
         .await
         .is_err()
@@ -290,6 +301,7 @@ async fn plugin_only_package_is_selected() {
         None,
         &PluginRunner,
         Path::new("/fake/git"),
+        &CancellationToken::new(),
     )
     .await
     .unwrap();
@@ -315,9 +327,16 @@ async fn checkout_uses_injected_git_override() {
     };
     let source = GitHubSource::parse("https://github.com/owner/repo/tree/main/pkg/sub").unwrap();
     let runner = Fake::default();
-    github::checkout_from_env(&source, tmp.path(), None, &runner, &config)
-        .await
-        .unwrap();
+    github::checkout_from_env(
+        &source,
+        tmp.path(),
+        None,
+        &runner,
+        &config,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     assert!(
         runner
             .executable

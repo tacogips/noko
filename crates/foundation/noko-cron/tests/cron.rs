@@ -269,3 +269,45 @@ proptest! {
         prop_assert_eq!(schedule.previous_occurrence(before, zone), reference);
     }
 }
+
+fn matches_on(expr: &str, day: &str) -> bool {
+    Schedule::parse(expr)
+        .unwrap()
+        .matches(utc(&format!("{day}T00:00:00Z")).with_timezone(&UTC))
+}
+
+#[test]
+fn complete_day_of_month_spellings_do_not_widen_the_weekday() {
+    // 2026-11-02 is a Monday; 2026-11-03 is a Tuesday.
+    for dom in ["*", "*/1", "1-31", "1/1", "1-15,16-31"] {
+        let expr = format!("0 0 0 {dom} * 1");
+        assert!(matches_on(&expr, "2026-11-02"), "{expr}");
+        assert!(!matches_on(&expr, "2026-11-03"), "{expr}");
+        assert_eq!(
+            prev(&expr, "2026-11-08T00:00:00Z", UTC),
+            Some(utc("2026-11-02T00:00:00Z")),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn complete_weekday_spellings_do_not_widen_the_day_of_month() {
+    for dow in ["*", "*/1", "0-6", "0-7", "1-7", "0/1", "0-3,4-7"] {
+        let expr = format!("0 0 0 15 * {dow}");
+        assert!(matches_on(&expr, "2026-11-15"), "{expr}");
+        assert!(!matches_on(&expr, "2026-11-16"), "{expr}");
+    }
+}
+
+#[test]
+fn partial_day_fields_still_combine_with_or() {
+    // Excluding even one value keeps a field restricted.
+    for expr in ["0 0 0 1-30 * 1", "0 0 0 */2 * 1"] {
+        assert!(matches_on(expr, "2026-11-03"), "{expr}");
+    }
+    for expr in ["0 0 0 15 * 1-6", "0 0 0 15 * */2"] {
+        // 2026-11-17 is a Tuesday matched only through the weekday.
+        assert!(matches_on(expr, "2026-11-17"), "{expr}");
+    }
+}
