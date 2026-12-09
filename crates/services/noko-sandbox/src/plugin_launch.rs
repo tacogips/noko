@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     HostPaths, NetworkPolicy, SandboxBackend, SandboxError, SandboxIpcProfile, SandboxPolicy,
-    ValidatedPolicy, policy::validate_with_working_access,
+    ValidatedPolicy, policy::validate_with_working_access, seatbelt::PinnedBuildHook,
 };
 
 const TOKEN: &str = "NOKO_PLUGIN_AUTH_TOKEN";
@@ -161,7 +161,8 @@ pub(crate) async fn prepare_confined(
     if let Some(deadline) = command.deadline {
         probe.deadline = Some(probe.deadline.map_or(deadline, |probe| probe.min(deadline)));
     }
-    let (mut probe, probed_policy) = prepare_backend(policy, host, probe, access)?;
+    // The inert probe runs a system binary and never needs the build exception.
+    let (mut probe, probed_policy) = prepare_backend(policy, host, probe, access, None)?;
     let backend = probe.path.clone();
     let backend_info = path_info(&backend)?;
     probe.env.clear();
@@ -182,7 +183,8 @@ pub(crate) async fn prepare_confined(
     // returned. A live output callback would bypass that sanitation.
     command.on_line = None;
     command.on_chunk = None;
-    let (command, admitted) = prepare_backend(policy, host, command, access)?;
+    let build_hook = pinned_build_hook(access, expected_ipc, &executable, executable_identity);
+    let (command, admitted) = prepare_backend(policy, host, command, access, build_hook)?;
     let paths = binding_paths(&admitted);
     if paths != binding_paths(&probed_policy)
         || command.path != backend
@@ -214,23 +216,39 @@ pub(crate) async fn prepare_confined(
     Ok((command, bindings, executable, executable_identity))
 }
 
+/// Only a plugin IPC launch into writable staging, whose working directory
+/// [`prepare_confined`] requires to be private, may run its pinned executable
+/// from a writable path.
+fn pinned_build_hook(
+    access: PluginRootAccess,
+    ipc: SandboxIpcProfile,
+    path: &Path,
+    identity: Identity,
+) -> Option<PinnedBuildHook<'_>> {
+    (access == PluginRootAccess::Writable && ipc == SandboxIpcProfile::PluginIpc)
+        .then_some(PinnedBuildHook { path, identity })
+}
+
 fn prepare_backend(
     policy: &SandboxPolicy,
     host: &HostPaths,
     command: CommandSpec,
     access: PluginRootAccess,
+    build_hook: Option<PinnedBuildHook<'_>>,
 ) -> Result<(CommandSpec, ValidatedPolicy), SandboxError> {
     #[cfg(target_os = "macos")]
     {
-        crate::seatbelt::prepare_invocation(policy, host, command, access)
+        crate::seatbelt::prepare_with_build_hook(policy, host, command, access, build_hook)
     }
     #[cfg(target_os = "linux")]
     {
+        // Bubblewrap mounts need no per-executable exception.
+        let _ = build_hook;
         crate::bubblewrap::prepare_invocation(policy, host, command, access)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (policy, host, command, access);
+        let _ = (policy, host, command, access, build_hook);
         Err(blocked("no supported local backend for plugin isolation"))
     }
 }

@@ -27,8 +27,8 @@ use std::{
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 
-pub const V1_META_KEY: &str = "agentGateway";
-pub const V2_META_KEY: &str = "io.github.tacogips/agentGateway";
+pub const V1_META_KEY: &str = "noko";
+pub const V2_META_KEY: &str = "io.github.tacogips/noko";
 
 #[derive(Clone)]
 pub struct AgentConfig {

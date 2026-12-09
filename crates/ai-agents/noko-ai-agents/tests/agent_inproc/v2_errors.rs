@@ -210,6 +210,11 @@ async fn v2_outcomes_settle_pending_tools_before_idle() {
                 idle.get("_meta").is_some(),
                 stop == "end_turn" || stop == "max_tokens"
             );
+            if let Some(meta) = idle.get("_meta") {
+                let keys: Vec<_> = meta.as_object().unwrap().keys().collect();
+                assert_eq!(keys, ["io.github.tacogips/noko"]);
+                assert_eq!(meta["io.github.tacogips/noko"]["resultText"], "done");
+            }
         }
     }
 }
@@ -264,7 +269,9 @@ async fn v1_success_and_cancelled_result_keep_rpc_stop_reason() {
             .await
             .unwrap();
         assert_eq!(result["stopReason"], expected);
-        assert!(result["_meta"].is_object());
+        let keys: Vec<_> = result["_meta"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["noko"]);
+        assert_eq!(result["_meta"]["noko"]["resultText"], "done");
         host.close(Duration::from_secs(2)).await.unwrap();
     }
 }

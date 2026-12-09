@@ -5,7 +5,7 @@ use noko_registry::gqlprovider::{
 use serde_json::json;
 
 #[test]
-fn retain_handles_bind_context_and_accept_legacy_name() {
+fn retain_handles_bind_context_and_reject_legacy_name() {
     let context = RetainContext {
         principal_id: "user",
         origin_id: "origin",
@@ -19,7 +19,7 @@ fn retain_handles_bind_context_and_accept_legacy_name() {
     );
     assert!(verify(b"key", &context, "/nodes/0/secret", &value, &handle).is_ok());
     let legacy = json!({"$rielaRetain": handle["$nokoRetain"]});
-    assert!(verify(b"key", &context, "/nodes/0/secret", &value, &legacy).is_ok());
+    assert!(verify(b"key", &context, "/nodes/0/secret", &value, &legacy).is_err());
     assert!(verify(b"key", &context, "/nodes/1/secret", &value, &handle).is_err());
     assert!(verify(b"other", &context, "/nodes/0/secret", &value, &handle).is_err());
     assert!(

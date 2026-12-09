@@ -31,7 +31,6 @@ fn config_uses_injected_precedence_and_defaults() {
         assert_eq!(c.service_name, expected);
         assert_eq!(c.max_buffer_records, 2048);
     }
-    env.insert("RIELA_OTEL_SERVICE_NAME".into(), "legacy".into());
     env.insert("NOKO_OTEL_SERVICE_NAME".into(), "preferred".into());
     env.insert("OTEL_SDK_DISABLED".into(), "true".into());
     env.insert(
@@ -44,6 +43,30 @@ fn config_uses_injected_precedence_and_defaults() {
     assert_eq!(c.endpoint.as_deref(), Some("https://example.invalid"));
     env.insert("NOKO_OTEL_MAX_BUFFER_RECORDS".into(), "0".into());
     assert!(Config::from_env(&env, ServiceScope::Cli).is_err());
+}
+#[test]
+fn legacy_riela_values_are_ignored() {
+    let mut env = EnvMap::new();
+    env.insert(
+        "RIELA_OTEL_ENDPOINT".into(),
+        "https://legacy.example.invalid".into(),
+    );
+    env.insert("RIELA_OTEL_SERVICE_NAME".into(), "legacy".into());
+    env.insert("RIELA_OTEL_MAX_BUFFER_RECORDS".into(), "0".into());
+    let c = Config::from_env(&env, ServiceScope::Cli).unwrap();
+    assert_eq!(
+        c,
+        Config::from_env(&EnvMap::new(), ServiceScope::Cli).unwrap()
+    );
+    assert_eq!(c.endpoint, None);
+    assert_eq!(c.service_name, "noko-cli");
+    assert_eq!(c.max_buffer_records, 2048);
+    env.insert(
+        "OTEL_EXPORTER_OTLP_ENDPOINT".into(),
+        "https://example.invalid".into(),
+    );
+    let c = Config::from_env(&env, ServiceScope::Cli).unwrap();
+    assert_eq!(c.endpoint.as_deref(), Some("https://example.invalid"));
 }
 #[test]
 fn admission_scrubs_and_evicts_oldest() {

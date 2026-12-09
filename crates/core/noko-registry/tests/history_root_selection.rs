@@ -31,7 +31,7 @@ fn history_root_selection_scopes_defaults_and_precedence() {
     fs::create_dir(&ownership).unwrap();
     fs::create_dir_all(home.join(".riela/workflow-history/workflow-1")).unwrap();
     let user = target(HistoryScope::User, &ownership);
-    assert!(open_history_root(&user, &work, &home, None, None).is_ok());
+    assert!(open_history_root(&user, &work, &home, None, None).is_err());
     fs::create_dir_all(home.join(".noko/workflow-history/workflow-1")).unwrap();
     assert!(open_history_root(&user, &work, &home, None, None).is_ok());
     fs::create_dir_all(work.join("custom/workflow-1")).unwrap();

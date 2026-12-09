@@ -12,7 +12,7 @@ use std::{
 };
 
 use serde_json::Value;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, mpsc::error::TrySendError};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -63,7 +63,35 @@ pub enum UpdateVersion {
     V2,
 }
 
-type Subscribers = HashMap<String, Vec<mpsc::UnboundedSender<Value>>>;
+/// Updates one subscriber may leave unread before it is disconnected.
+pub const UPDATE_QUEUE_CAPACITY: usize = 8192;
+
+#[derive(Debug)]
+struct Subscriber {
+    sender: mpsc::Sender<Value>,
+    lagged: Arc<AtomicBool>,
+}
+
+impl Subscriber {
+    /// Queue an update without waiting; returns whether to keep the subscriber.
+    ///
+    /// Publishing runs on the connection ingress task, which also delivers call
+    /// responses, so waiting here could deadlock a caller that reads updates
+    /// only after its call returns. Skipping one update would leave a silent
+    /// gap, so a full subscriber is disconnected instead.
+    fn offer(&self, update: &Value) -> bool {
+        match self.sender.try_send(update.clone()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.lagged.store(true, Ordering::Release);
+                false
+            }
+            Err(TrySendError::Closed(_)) => false,
+        }
+    }
+}
+
+type Subscribers = HashMap<String, Vec<Subscriber>>;
 
 /// Never held across an await, and never while another lock is acquired.
 fn lock_subscribers(subscribers: &SyncMutex<Subscribers>) -> MutexGuard<'_, Subscribers> {
@@ -74,7 +102,7 @@ fn lock_subscribers(subscribers: &SyncMutex<Subscribers>) -> MutexGuard<'_, Subs
 fn retain_session(
     subscribers: &mut Subscribers,
     session_id: &str,
-    keep: impl FnMut(&mpsc::UnboundedSender<Value>) -> bool,
+    keep: impl FnMut(&Subscriber) -> bool,
 ) {
     if let Some(senders) = subscribers.get_mut(session_id) {
         senders.retain(keep);
@@ -86,17 +114,30 @@ fn retain_session(
 
 /// Updates for one subscribed session; dropping it unregisters the subscription.
 ///
-/// Dereferences to the underlying channel receiver.
+/// Dereferences to the underlying channel receiver. The stream ends early if
+/// more than [`UPDATE_QUEUE_CAPACITY`] updates go unread; see
+/// [`UpdateReceiver::lagged`].
 #[derive(Debug)]
 pub struct UpdateReceiver {
-    receiver: mpsc::UnboundedReceiver<Value>,
+    receiver: mpsc::Receiver<Value>,
+    lagged: Arc<AtomicBool>,
     session_id: String,
     // Weak, so a live receiver does not keep the senders of a dropped hub open.
     subscribers: Weak<SyncMutex<Subscribers>>,
 }
 
+impl UpdateReceiver {
+    /// Whether this subscription was disconnected for reading too slowly.
+    ///
+    /// Updates queued before the disconnect remain readable.
+    #[must_use]
+    pub fn lagged(&self) -> bool {
+        self.lagged.load(Ordering::Acquire)
+    }
+}
+
 impl Deref for UpdateReceiver {
-    type Target = mpsc::UnboundedReceiver<Value>;
+    type Target = mpsc::Receiver<Value>;
 
     fn deref(&self) -> &Self::Target {
         &self.receiver
@@ -117,7 +158,7 @@ impl Drop for UpdateReceiver {
             retain_session(
                 &mut lock_subscribers(&subscribers),
                 &self.session_id,
-                |sender| !sender.is_closed(),
+                |subscriber| !subscriber.sender.is_closed(),
             );
         }
     }
@@ -142,13 +183,18 @@ impl UpdateHub {
 
     pub async fn subscribe(&self, session_id: impl Into<String>) -> UpdateReceiver {
         let session_id = session_id.into();
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::channel(UPDATE_QUEUE_CAPACITY);
+        let lagged = Arc::new(AtomicBool::new(false));
         lock_subscribers(&self.subscribers)
             .entry(session_id.clone())
             .or_default()
-            .push(sender);
+            .push(Subscriber {
+                sender,
+                lagged: Arc::clone(&lagged),
+            });
         UpdateReceiver {
             receiver,
+            lagged,
             session_id,
             subscribers: Arc::downgrade(&self.subscribers),
         }
@@ -164,7 +210,7 @@ impl UpdateHub {
         retain_session(
             &mut lock_subscribers(&self.subscribers),
             session_id,
-            |sender| sender.send(update.clone()).is_ok(),
+            |subscriber| subscriber.offer(&update),
         );
     }
 }
@@ -556,6 +602,26 @@ mod tests {
         receiver.close();
         hub.publish(UpdateVersion::V2, "session", json!(1)).await;
         assert_eq!(session_count(&hub), 0);
+    }
+
+    #[tokio::test]
+    async fn unread_subscriber_is_disconnected_without_blocking_publish() {
+        let hub = quiet_hub();
+        let mut slow = hub.subscribe("session").await;
+        let mut fast = hub.subscribe("session").await;
+        for index in 0..=UPDATE_QUEUE_CAPACITY {
+            hub.publish(UpdateVersion::V2, "session", json!(index))
+                .await;
+            assert_eq!(fast.recv().await, Some(json!(index)));
+        }
+        assert!(slow.lagged());
+        assert!(!fast.lagged());
+        assert_eq!(lock_subscribers(&hub.subscribers)["session"].len(), 1);
+        // The queued prefix is delivered without gaps, then the stream ends.
+        for index in 0..UPDATE_QUEUE_CAPACITY {
+            assert_eq!(slow.recv().await, Some(json!(index)));
+        }
+        assert_eq!(slow.recv().await, None);
     }
 
     #[tokio::test]

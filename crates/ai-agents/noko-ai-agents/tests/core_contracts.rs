@@ -1,10 +1,7 @@
-use noko_ai_agents::{
-    core::{
-        AgentError, ChildEnvironment, EnvMap, PermissionDecision, PermissionOption,
-        PermissionOptionKind, PermissionPolicy, RetryPolicy, SecretString, Vendor,
-        select_permission_option,
-    },
-    env::resolve_with_legacy,
+use noko_ai_agents::core::{
+    AgentError, ChildEnvironment, EnvMap, PermissionDecision, PermissionOption,
+    PermissionOptionKind, PermissionPolicy, RetryPolicy, SecretString, Vendor,
+    select_permission_option,
 };
 use proptest::prelude::*;
 use std::str::FromStr;
@@ -90,27 +87,6 @@ fn secrets_are_redacted_from_every_representation() {
     assert_eq!(
         env.iter_exposed().collect::<Vec<_>>(),
         vec![("TOKEN", "sample-sensitive-value")]
-    );
-}
-
-#[test]
-fn legacy_env_conflicts_fail_closed() {
-    let mut env = EnvMap::new();
-    env.insert("CANONICAL".into(), "same".into());
-    env.insert("LEGACY".into(), "same".into());
-    assert_eq!(
-        resolve_with_legacy(&env, "CANONICAL", "LEGACY").expect("matching values"),
-        Some("same")
-    );
-    env.insert("LEGACY".into(), "different".into());
-    assert!(matches!(
-        resolve_with_legacy(&env, "CANONICAL", "LEGACY"),
-        Err(AgentError::EnvConflict { .. })
-    ));
-    env.insert("CANONICAL".into(), String::new());
-    assert_eq!(
-        resolve_with_legacy(&env, "CANONICAL", "LEGACY").expect("legacy fallback"),
-        Some("different")
     );
 }
 
@@ -362,22 +338,6 @@ async fn scripted_executor_delivers_events_permissions_and_home_kept() {
     );
 }
 
-#[test]
-fn executable_alias_conflicts_are_rejected() {
-    use noko_ai_agents::env::resolve_vendor_executable;
-    let mut env = EnvMap::new();
-    env.insert("NOKO_ANTIGRAVITY_AGENT_EXECUTABLE".into(), "one".into());
-    env.insert("RIELA_ANTIGRAVITY_AGENT_EXECUTABLE".into(), "two".into());
-    assert!(matches!(
-        resolve_vendor_executable(Vendor::Antigravity, None, &env),
-        Err(AgentError::EnvConflict { .. })
-    ));
-    assert_eq!(
-        resolve_vendor_executable(Vendor::Antigravity, Some("explicit"), &env).unwrap(),
-        "explicit"
-    );
-}
-
 #[tokio::test]
 async fn scripted_session_honors_cancellation() {
     use noko_ai_agents::{
@@ -416,51 +376,35 @@ async fn scripted_session_honors_cancellation() {
 }
 
 #[test]
-fn executable_aliases_resolve_for_all_cli_vendors() {
+fn executable_variables_resolve_for_all_cli_vendors_and_ignore_legacy_names() {
     use noko_ai_agents::env::resolve_vendor_executable;
-    for (vendor, canonical, legacy) in [
-        (
-            Vendor::ClaudeCode,
-            "NOKO_CLAUDE_CODE_AGENT_EXECUTABLE",
-            "RIELA_CLAUDE_CODE_AGENT_EXECUTABLE",
-        ),
-        (
-            Vendor::Codex,
-            "NOKO_CODEX_AGENT_EXECUTABLE",
-            "RIELA_CODEX_AGENT_EXECUTABLE",
-        ),
-        (
-            Vendor::Cursor,
-            "NOKO_CURSOR_CLI_AGENT_EXECUTABLE",
-            "RIELA_CURSOR_CLI_AGENT_EXECUTABLE",
-        ),
-        (
-            Vendor::Antigravity,
-            "NOKO_ANTIGRAVITY_AGENT_EXECUTABLE",
-            "RIELA_ANTIGRAVITY_AGENT_EXECUTABLE",
-        ),
+    for (vendor, suffix) in [
+        (Vendor::ClaudeCode, "CLAUDE_CODE_AGENT_EXECUTABLE"),
+        (Vendor::Codex, "CODEX_AGENT_EXECUTABLE"),
+        (Vendor::Cursor, "CURSOR_CLI_AGENT_EXECUTABLE"),
+        (Vendor::Antigravity, "ANTIGRAVITY_AGENT_EXECUTABLE"),
     ] {
+        let canonical = format!("NOKO_{suffix}");
+        let default = vendor.default_executable().unwrap();
         let mut env = EnvMap::new();
-        env.insert(canonical.into(), "canonical".into());
+        env.insert(format!("RIELA_{suffix}"), "riela".into());
+        env.insert(format!("VEMNA_{suffix}"), "vemna".into());
         assert_eq!(
             resolve_vendor_executable(vendor, None, &env).unwrap(),
-            "canonical"
+            default
         );
-        env.remove(canonical);
-        env.insert(legacy.into(), "legacy".into());
+        env.insert(canonical.clone(), String::new());
         assert_eq!(
             resolve_vendor_executable(vendor, None, &env).unwrap(),
-            "legacy"
+            default
         );
-        env.insert(canonical.into(), String::new());
-        assert_eq!(
-            resolve_vendor_executable(vendor, None, &env).unwrap(),
-            "legacy"
-        );
-        env.insert(canonical.into(), "canonical".into());
-        assert!(
-            matches!(resolve_vendor_executable(vendor, None, &env), Err(AgentError::EnvConflict { canonical: ref c, legacy: ref l }) if c == canonical && l == legacy)
-        );
+        env.insert(canonical, "canonical".into());
+        for explicit in [None, Some("")] {
+            assert_eq!(
+                resolve_vendor_executable(vendor, explicit, &env).unwrap(),
+                "canonical"
+            );
+        }
         assert_eq!(
             resolve_vendor_executable(vendor, Some("explicit"), &env).unwrap(),
             "explicit"

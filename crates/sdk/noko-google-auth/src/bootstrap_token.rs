@@ -9,7 +9,7 @@ use crate::{
 };
 use std::sync::Arc;
 
-/// Resolve an explicit product/profile access token and otherwise use the stored or unrevoked legacy token.
+/// Resolve an explicit product/profile access token and otherwise use the stored token.
 /// Other external credential types fail closed until their provider is available.
 pub async fn select_google_token_provider(
     env: &noko_tool_kit::EnvMap,
@@ -70,8 +70,6 @@ pub async fn select_google_token_provider(
 /// Explicit credential locations supplied by the composing application.
 pub struct GoogleTokenPaths {
     pub stored: std::path::PathBuf,
-    pub legacy: std::path::PathBuf,
-    pub revocation_sentinel: std::path::PathBuf,
 }
 
 /// Construct a production refresh codec and select the configured token source.
@@ -107,8 +105,6 @@ pub async fn production_token_provider(
         ProviderSelection {
             explicit: None,
             stored_path: paths.stored,
-            legacy_path: paths.legacy,
-            revocation_sentinel: paths.revocation_sentinel,
             storage,
             codec: Arc::new(codec),
             clock,

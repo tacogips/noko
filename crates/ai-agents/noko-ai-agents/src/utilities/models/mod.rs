@@ -126,14 +126,12 @@ pub async fn list_models(
         .collect();
     if req.pricing_mode != PricingMode::Off {
         let mut tables = Vec::new();
-        if let Some((current, legacy)) = crate::env::resolve_pricing_cache_dirs(&req.env) {
-            for dir in [current, legacy] {
-                if let Ok(bytes) = std::fs::read(dir.join("model-prices.json"))
-                    && let Ok(table) = serde_json::from_slice::<Value>(&bytes)
-                {
-                    tables.push((table, "cache"));
-                }
-            }
+        let cache_dir = crate::env::resolve_pricing_cache_dir(&req.env);
+        if let Some(dir) = &cache_dir
+            && let Ok(bytes) = std::fs::read(dir.join("model-prices.json"))
+            && let Ok(table) = serde_json::from_slice::<Value>(&bytes)
+        {
+            tables.push((table, "cache"));
         }
         if req.pricing_mode == PricingMode::Auto
             && models.iter().any(|model| {
@@ -150,8 +148,8 @@ pub async fn list_models(
                 && (200..300).contains(&response.status)
                 && let Ok(table) = serde_json::from_slice::<Value>(&response.body)
             {
-                if let Some((current, _)) = crate::env::resolve_pricing_cache_dirs(&req.env) {
-                    cache_table(&current, &response.body);
+                if let Some(dir) = &cache_dir {
+                    cache_table(dir, &response.body);
                 }
                 tables.push((table, "litellm"));
             }

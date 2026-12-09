@@ -35,6 +35,13 @@ fn explicit_environment_isolated_and_override_validated() {
     assert_eq!(child["CLOUDSDK_CONFIG"], "/tmp/profile/gcloud");
 }
 
+#[test]
+fn legacy_gateway_executable_override_is_ignored() {
+    let (dir, mut env) = mock("printf token");
+    env.insert("GOOGLE_GATEWAY_GCLOUD_PATH".into(), "relative".into());
+    assert_eq!(resolve_executable(&env).unwrap(), dir.path().join("gcloud"));
+}
+
 #[tokio::test]
 async fn captures_output_and_refuses_excess() {
     let (_dir, env) = mock("printf token");

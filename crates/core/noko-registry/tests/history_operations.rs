@@ -75,8 +75,6 @@ fn history_operations_pagination_and_restore() {
     let (mut manifest, _) = store.read_bundle("virtual", &identity).unwrap();
     let mut virtual_file = manifest.files[0].clone();
     virtual_file.relative_path = ".noko-shared-nodes/external/file".into();
-    manifest.files.push(virtual_file.clone());
-    virtual_file.relative_path = ".riela-shared-nodes/external/file".into();
     manifest.files.push(virtual_file);
     manifest
         .files
@@ -101,7 +99,6 @@ fn history_operations_pagination_and_restore() {
         .restore_bundle("virtual", &identity, &virtual_output)
         .unwrap();
     assert!(!virtual_output.join(".noko-shared-nodes").exists());
-    assert!(!virtual_output.join(".riela-shared-nodes").exists());
     let output = scope.join("restored");
     store.restore_bundle("a", &identity, &output).unwrap();
     assert_eq!(fs::read(output.join("nested/run")).unwrap(), b"script");

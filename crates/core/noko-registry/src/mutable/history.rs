@@ -11,6 +11,9 @@ use noko_fsafe::{FileKind, FsafeError, Root, SyncMode, current_euid};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
 
+/// History root, relative to the history home, used when none is requested or recorded.
+const DEFAULT_HISTORY_ROOT: &str = ".noko/workflow-history";
+
 /// Mutable workflow history capture failure.
 #[derive(Debug, thiserror::Error)]
 pub enum HistoryError {
@@ -269,21 +272,6 @@ fn read_location(
     Ok(Some(value))
 }
 
-fn select_location(home: &Root, requested: Option<&str>) -> Result<String, HistoryError> {
-    if let Some(value) = requested {
-        return Ok(value.to_owned());
-    }
-    match home.open_dir(".noko/workflow-history") {
-        Ok(_) => Ok(".noko/workflow-history".into()),
-        Err(error) if missing(&error) => match home.open_dir(".riela/workflow-history") {
-            Ok(_) => Ok(".riela/workflow-history".into()),
-            Err(error) if missing(&error) => Ok(".noko/workflow-history".into()),
-            Err(error) => Err(error.into()),
-        },
-        Err(error) => Err(error.into()),
-    }
-}
-
 fn requested_location<'a>(
     definition: &'a serde_json::Map<String, serde_json::Value>,
     home: &Path,
@@ -356,22 +344,6 @@ fn fixed_location(
     Ok(fixed)
 }
 
-pub(super) fn fixed_stage_location(
-    history_home: &Path,
-    registry_directory: &Path,
-    state: &Root,
-    workflow_id: &str,
-    staged: &Root,
-) -> Result<Option<String>, HistoryError> {
-    fixed_location(
-        history_home,
-        registry_directory,
-        state,
-        workflow_id,
-        &read_definition(staged)?,
-    )
-}
-
 fn stage_location(
     history_home: &Path,
     registry_directory: &Path,
@@ -387,10 +359,7 @@ fn stage_location(
         definition,
     )?;
     let home = Root::open(history_home, true, None)?;
-    let selected = match fixed {
-        Some(relative) => relative,
-        None => select_location(&home, None)?,
-    };
+    let selected = fixed.unwrap_or_else(|| DEFAULT_HISTORY_ROOT.to_owned());
     if !safe_location(
         history_home,
         &registry_directory.join(workflow_id),
@@ -400,47 +369,6 @@ fn stage_location(
         return Err(HistoryError::Invalid);
     }
     Ok((home, selected))
-}
-
-/// An implicit default from a predecessor can only be reselected if its own
-/// possible writes cannot move the default between the current and legacy roots.
-pub(super) fn predecessor_default_is_proven(
-    history_home: &Path,
-    destinations: &[(String, Option<String>)],
-) -> Result<bool, HistoryError> {
-    const CURRENT: &str = ".noko/workflow-history";
-    const LEGACY: &str = ".riela/workflow-history";
-    let home = Root::open(history_home, true, None)?;
-    let optional_directory = |parent: &Root, name| match parent.open_dir(name) {
-        Ok(root) => Ok(Some(root)),
-        Err(error) if missing(&error) => Ok(None),
-        Err(error) => Err(HistoryError::from(error)),
-    };
-    let legacy = optional_directory(&home, LEGACY)?;
-    let current = optional_directory(&home, CURRENT)?;
-    let Some(legacy) = legacy else {
-        return Ok(true);
-    };
-    let observed_default = current.as_ref().unwrap_or(&legacy).identity();
-    for (workflow, relative) in destinations {
-        let Some(relative) = relative else {
-            continue;
-        };
-        let mut prefix = home.open_dir("")?;
-        for part in relative
-            .split('/')
-            .chain(std::iter::once(workflow.as_str()))
-        {
-            let Some(next) = optional_directory(&prefix, part)? else {
-                break;
-            };
-            if next.identity() == observed_default {
-                return Ok(false);
-            }
-            prefix = next;
-        }
-    }
-    Ok(true)
 }
 
 /// Resolve the actual first-writer destination again before the live rename.
@@ -595,7 +523,7 @@ pub(super) fn capture_checked(
             }
             preferred.to_owned()
         } else {
-            select_location(&home, requested)?
+            requested.unwrap_or(DEFAULT_HISTORY_ROOT).to_owned()
         };
         if !safe_location(history_home, &ownership, &relative, workflow_id) {
             return Err(HistoryError::Invalid);

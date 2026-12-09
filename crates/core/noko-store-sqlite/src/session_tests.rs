@@ -10,7 +10,7 @@ use noko_session::{
 use noko_workflow::model::WorkflowId;
 use rusqlite::{Connection, params};
 
-fn setup() -> Connection {
+pub(crate) fn setup() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     for schema in [
         session::SCHEMA,
@@ -25,7 +25,7 @@ fn setup() -> Connection {
     crate::loop_baseline::migrate(&conn).unwrap();
     conn
 }
-fn snapshot() -> SessionSnapshot {
+pub(crate) fn snapshot() -> SessionSnapshot {
     let id = SessionId::new("s1").unwrap();
     let now = Utc::now();
     SessionSnapshot {
@@ -177,7 +177,7 @@ fn cancellation_requires_explicit_settlement_and_deletion_preserves_external_pay
     assert_eq!(remains, 1);
 }
 
-fn execution(id: &str) -> noko_session::model::StepExecution {
+pub(crate) fn execution(id: &str) -> noko_session::model::StepExecution {
     use noko_session::model::ExecutionStatus;
     use noko_workflow::model::ids::{NodeId, StepId};
     noko_session::model::StepExecution {

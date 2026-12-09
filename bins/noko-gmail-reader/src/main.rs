@@ -47,10 +47,6 @@ async fn token(env: &noko_tool_kit::EnvMap, cancel: CancellationToken) -> Result
     let client = validate_full_client(&bytes).map_err(|_| ())?;
     let paths = GoogleTokenPaths {
         stored: bootstrap.profile_dir.join("token.json"),
-        legacy: env::legacy_xdg_directory(env, GoogleProduct::Gmail, true)
-            .map_err(|_| ())?
-            .join("token.json"),
-        revocation_sentinel: bootstrap.profile_dir.join("token.revoked"),
     };
     let (_, provider) = production_token_provider(
         env,

@@ -40,7 +40,7 @@ fn plugin_selection_is_fail_closed_and_scopes_are_bounded() {
         resolve_plugin("noko/test", &[], &[good.clone(), good.clone()]),
         Err(ResolveError::AmbiguousBinding)
     );
-    for id in ["noko/apple-mail", "riela/apple-notes"] {
+    for id in ["noko/apple-mail", "noko/apple-notes"] {
         assert_eq!(
             resolve_plugin(id, &[], &[]),
             Err(ResolveError::ExcludedStandaloneOnly)
@@ -224,7 +224,7 @@ fn manifest_plugin(scope: PluginScope, id: &str) -> PluginEntry {
     entry.manifest_digest = manifest.as_ref().try_into().unwrap();
     let action = &mut entry.actions[0];
     action.plugin_id = id.into();
-    action.workflow_ids.push("riela/test".into());
+    action.workflow_ids.push("alias/test".into());
     action.pinned_executable = format!("/manifest/{id}/run").into();
     entry
 }
@@ -248,17 +248,17 @@ fn each_plugin_rank_wins_and_both_declared_aliases_share_its_pinned_binding() {
                 ),
             ] {
                 let current = resolve_plugin("noko/test", &ceiling, entries).unwrap();
-                let legacy = resolve_plugin("riela/test", &ceiling, entries).unwrap();
+                let alias = resolve_plugin("alias/test", &ceiling, entries).unwrap();
                 assert_eq!(current.plugin_id, winner.id);
                 assert_eq!(current.action, &winner.actions[0]);
                 assert_eq!(current.manifest_digest, winner.manifest_digest);
-                assert!(std::ptr::eq(current.action, legacy.action));
+                assert!(std::ptr::eq(current.action, alias.action));
                 assert_eq!(
                     current.action.pinned_executable,
                     winner.actions[0].pinned_executable
                 );
                 assert_eq!(current.effective_scopes, scopes);
-                assert_eq!(current, legacy);
+                assert_eq!(current, alias);
             }
         });
     }
@@ -268,7 +268,7 @@ fn each_plugin_rank_wins_and_both_declared_aliases_share_its_pinned_binding() {
 fn unavailable_unverified_disabled_and_ambiguous_plugins_do_not_select_a_binding() {
     let mut unrelated = manifest_plugin(PluginScope::Project, "unrelated");
     unrelated.actions[0].workflow_ids = vec!["noko/other".into()];
-    for alias in ["noko/test", "riela/test"] {
+    for alias in ["noko/test", "alias/test"] {
         assert_eq!(
             resolve_plugin(alias, &[], &[unrelated.clone()]),
             Err(ResolveError::NotFound)
@@ -299,13 +299,13 @@ fn unavailable_unverified_disabled_and_ambiguous_plugins_do_not_select_a_binding
             entries.push(manifest_plugin(PluginScope::Project, "other-project"));
         }
         for_each_permutation(&mut entries, |entries| {
-            for alias in ["noko/test", "riela/test"] {
+            for alias in ["noko/test", "alias/test"] {
                 assert_eq!(resolve_plugin(alias, &[], entries), Err(error));
             }
         });
     }
 
-    for excluded in ["noko/apple-mail", "riela/apple-notes"] {
+    for excluded in ["noko/apple-mail", "noko/apple-notes"] {
         let mut project = manifest_plugin(PluginScope::Project, "apple");
         project.actions[0].workflow_ids = vec![excluded.into()];
         assert_eq!(
@@ -316,7 +316,7 @@ fn unavailable_unverified_disabled_and_ambiguous_plugins_do_not_select_a_binding
 }
 
 #[test]
-fn an_undeclared_legacy_alias_has_no_binding() {
+fn an_undeclared_alias_has_no_binding() {
     let entries = [plugin(
         PluginScope::Project,
         true,
@@ -325,7 +325,7 @@ fn an_undeclared_legacy_alias_has_no_binding() {
     let canonical = resolve_plugin("noko/test", &["read".into()], &entries).unwrap();
     assert_eq!(canonical.manifest_digest, entries[0].manifest_digest);
     assert_eq!(
-        resolve_plugin("riela/test", &["read".into()], &entries),
+        resolve_plugin("alias/test", &["read".into()], &entries),
         Err(ResolveError::NotFound)
     );
 }

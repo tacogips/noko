@@ -44,10 +44,10 @@ async fn symlinked_scope_ancestor_does_not_delete_outside_store() {
 }
 
 #[tokio::test]
-async fn user_scope_protects_live_task_in_legacy_store() {
+async fn user_scope_protects_live_task_and_ignores_legacy_store() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().canonicalize().unwrap();
-    for (store, state) in [(".noko", "succeeded"), (".riela", "running")] {
+    for (store, state) in [(".noko", "running"), (".riela", "succeeded")] {
         let root = home.join(store);
         std::fs::create_dir_all(root.join("sessions/handovers/live")).unwrap();
         std::fs::create_dir_all(root.join("sessions/handovers/orphan")).unwrap();
@@ -71,11 +71,21 @@ async fn user_scope_protects_live_task_in_legacy_store() {
     };
     let report = collector.collect(CancellationToken::new()).await;
     assert_eq!(report.removed_session_count, 0);
-    for store in [".noko", ".riela"] {
-        assert!(home.join(store).join("sessions/handovers/live").exists());
-        assert!(!home.join(store).join("sessions/handovers/orphan").exists());
-        assert!(home.join(store).join("sessions/payloads").exists());
-    }
+    let store = home.join(".noko");
+    assert!(store.join("sessions/handovers/live").exists());
+    assert!(!store.join("sessions/handovers/orphan").exists());
+    assert!(store.join("sessions/payloads").exists());
+    let legacy = home.join(".riela");
+    assert!(legacy.join("sessions/handovers/live").exists());
+    assert!(legacy.join("sessions/handovers/orphan").exists());
+    assert!(legacy.join("sessions/payloads").exists());
+    assert!(
+        report
+            .removed
+            .iter()
+            .chain(&report.skipped)
+            .all(|entry| !entry.contains(".riela"))
+    );
 }
 
 #[tokio::test]
@@ -111,6 +121,7 @@ async fn project_scope_handles_real_git_refs_and_corrupt_task_database() {
     assert!(out.status.success());
     let object = String::from_utf8(out.stdout).unwrap().trim().to_owned();
     run(&["update-ref", "refs/noko/handovers/live/h", &object]);
+    run(&["update-ref", "refs/noko/handovers/orphan/h", &object]);
     run(&["update-ref", "refs/riela/handovers/orphan/h", &object]);
     let store = project.join(".noko");
     std::fs::create_dir_all(store.join("sessions/handovers/orphan")).unwrap();
@@ -132,7 +143,7 @@ async fn project_scope_handles_real_git_refs_and_corrupt_task_database() {
         !run(&[
             "for-each-ref",
             "--format=%(refname)",
-            "refs/riela/handovers/"
+            "refs/noko/handovers/orphan/"
         ])
         .is_empty()
     );
@@ -145,16 +156,23 @@ async fn project_scope_handles_real_git_refs_and_corrupt_task_database() {
         report
             .removed
             .iter()
-            .any(|r| r == "refs/riela/handovers/orphan/h")
+            .any(|r| r == "refs/noko/handovers/orphan/h")
+    );
+    assert!(
+        report
+            .removed
+            .iter()
+            .chain(&report.skipped)
+            .all(|entry| !entry.starts_with("refs/riela/"))
     );
     assert!(!store.join("sessions/handovers/orphan").exists());
-    assert!(
+    assert_eq!(
         run(&[
             "for-each-ref",
             "--format=%(refname)",
             "refs/riela/handovers/"
-        ])
-        .is_empty()
+        ]),
+        "refs/riela/handovers/orphan/h"
     );
     assert_eq!(
         run(&[

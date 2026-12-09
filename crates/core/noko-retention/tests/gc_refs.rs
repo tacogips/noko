@@ -19,7 +19,7 @@ impl ProcessRunner for FakeRunner {
             self.0.lock().unwrap().push(spec.args.clone());
             let stdout = if spec.args[0] == "for-each-ref" {
                 format!(
-                    "refs/noko/handovers/live/h\0{}\nrefs/riela/handovers/orphan/h\0{}\n",
+                    "refs/noko/handovers/live/h\0{}\nrefs/noko/handovers/orphan/h\0{}\n",
                     "a".repeat(40),
                     "b".repeat(40)
                 )
@@ -54,16 +54,24 @@ async fn refs_use_all_task_databases_and_expected_object_ids() {
         CancellationToken::new(),
     )
     .await;
-    assert_eq!(result.removed, ["refs/riela/handovers/orphan/h"]);
+    assert_eq!(result.removed, ["refs/noko/handovers/orphan/h"]);
     assert_eq!(result.skipped, ["refs/noko/handovers/live/h"]);
     let calls = runner.0.lock().unwrap();
     assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0],
+        [
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)",
+            "refs/noko/handovers/"
+        ]
+    );
     assert_eq!(
         calls[1],
         [
             "update-ref",
             "-d",
-            "refs/riela/handovers/orphan/h",
+            "refs/noko/handovers/orphan/h",
             &"b".repeat(40)
         ]
     );

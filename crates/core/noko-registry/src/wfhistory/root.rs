@@ -1,8 +1,6 @@
 //! Selection of the pinned history store for a workflow.
 use std::path::{Component, Path};
 
-use noko_fsafe::{FsafeError, Root};
-
 use super::{
     identity::{BundleIdentity, HistoryScope},
     snapshots::{SnapshotError, SnapshotStore},
@@ -22,7 +20,7 @@ fn valid_relative(path: &str) -> bool {
 /// Opens the existing selected history directory under the pinned scope.
 /// `home` is the user's home directory, independently of any workflow-home override.
 /// A recorded root takes precedence over a configured root. When neither exists,
-/// the legacy default is selected only if the current default is absent.
+/// the default `.noko/workflow-history` is selected.
 pub fn open_history_root(
     target: &BundleIdentity,
     working_directory: &Path,
@@ -50,24 +48,7 @@ pub fn open_history_root(
         }
         path
     } else {
-        let pinned = Root::open(scope, true, None)?;
-        match pinned.open_dir(".noko/workflow-history") {
-            Ok(_) => ".noko/workflow-history",
-            Err(FsafeError::Io { ref source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                match pinned.open_dir(".riela/workflow-history") {
-                    Ok(_) => ".riela/workflow-history",
-                    Err(FsafeError::Io { ref source, .. })
-                        if source.kind() == std::io::ErrorKind::NotFound =>
-                    {
-                        ".noko/workflow-history"
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            Err(error) => return Err(error.into()),
-        }
+        ".noko/workflow-history"
     };
     SnapshotStore::open(
         scope,

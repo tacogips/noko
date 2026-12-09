@@ -7,18 +7,15 @@ use std::collections::{HashSet, VecDeque};
 /// Maximum serialized handover packet size in bytes.
 pub const PACKET_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// Remove internal handover variables and return the preferred history contract.
+/// Remove internal handover variables and return the history contract.
 /// The caller must redact the returned values before persisting or publishing them.
 #[must_use]
 pub fn prepare_variables(variables: &Map<String, Value>) -> (Map<String, Value>, Option<Value>) {
     let mut clean = variables.clone();
-    for name in ["handover", "nokoTask", "rielaTask"] {
+    for name in ["handover", "nokoTask"] {
         clean.remove(name);
     }
-    let history = variables
-        .get("_nokoHistoryContract")
-        .or_else(|| variables.get("_rielaHistoryContract"))
-        .cloned();
+    let history = variables.get("_nokoHistoryContract").cloned();
     (clean, history)
 }
 

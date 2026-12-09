@@ -167,9 +167,7 @@ async fn explicit_profile_token_takes_precedence_without_reading_storage() {
         Some(&ProfileName::parse("work").expect("profile")),
         CredentialSelection {
             storage: Arc::new(FsafePrivateStorage::default()),
-            canonical: "/missing/canonical".into(),
-            legacy: "/missing/legacy".into(),
-            revoked: false,
+            stored: "/missing/token.json".into(),
             client_id: "client".into(),
             client_secret: SecretString::new("client-secret"),
             scope: "scope".into(),
@@ -242,53 +240,60 @@ async fn service_account_signs_claims_in_process_and_caches_token() {
     assert_eq!(claims["exp"], 3700);
 }
 
-#[tokio::test]
-async fn canonical_credential_precedes_legacy_credential() {
-    use crate::credentials::CredentialSelection;
+fn select_stored(
+    stored: std::path::PathBuf,
+    transport: Arc<FakeTransport>,
+) -> Result<ServiceCredentialProvider, ServiceError> {
+    ServiceCredentialProvider::select(
+        &noko_tool_kit::EnvMap::new(),
+        None,
+        crate::credentials::CredentialSelection {
+            storage: Arc::new(FsafePrivateStorage::default()),
+            stored,
+            client_id: "client".into(),
+            client_secret: SecretString::new("client-secret"),
+            scope: "scope".into(),
+            oauth: oauth(transport),
+        },
+    )
+}
+
+fn private_tempdir() -> (tempfile::TempDir, std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
     let root = std::fs::canonicalize(dir.path()).expect("canonical path");
-    let storage = Arc::new(FsafePrivateStorage::default());
-    let canonical = root.join("canonical");
-    let legacy = root.join("legacy");
-    storage
+    (dir, root)
+}
+
+#[tokio::test]
+async fn stored_token_is_selected_without_explicit_credential() {
+    let (_dir, root) = private_tempdir();
+    let path = root.join("token.json");
+    FsafePrivateStorage::default()
         .write(
-            &canonical,
-            br#"{"access_token":"canonical-token","expires_at":10000}"#,
+            &path,
+            br#"{"access_token":"stored-token","expires_at":10000}"#,
         )
-        .expect("canonical");
-    storage
-        .write(
-            &legacy,
-            br#"{"access_token":"legacy-token","expires_at":10000}"#,
-        )
-        .expect("legacy");
+        .expect("write token");
     let transport = failure_transport();
-    let provider = ServiceCredentialProvider::select(
-        &noko_tool_kit::EnvMap::new(),
-        None,
-        CredentialSelection {
-            storage,
-            canonical,
-            legacy,
-            revoked: false,
-            client_id: "client".into(),
-            client_secret: SecretString::new("client-secret"),
-            scope: "scope".into(),
-            oauth: oauth(transport.clone()),
-        },
-    )
-    .expect("provider");
+    let provider = select_stored(path, transport.clone()).expect("provider");
     assert_eq!(
         provider
             .token(false, 100, CancellationToken::new())
             .await
             .expect("token")
             .expose_secret(),
-        "canonical-token"
+        "stored-token"
     );
     assert_eq!(transport.count.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn missing_stored_token_is_an_invalid_credential() {
+    let (_dir, root) = private_tempdir();
+    let result = select_stored(root.join("token.json"), failure_transport());
+    assert!(matches!(result, Err(ServiceError::InvalidCredential)));
 }
 
 // These tests use the production HTTP transport against a synthetic loopback token endpoint.

@@ -144,7 +144,7 @@ pub fn resolve_plugin<'a>(
     policy_ceiling: &[String],
     entries: &'a [PluginEntry],
 ) -> Result<ResolvedPlugin<'a>, ResolveError> {
-    if workflow_id.starts_with("noko/apple-") || workflow_id.starts_with("riela/apple-") {
+    if workflow_id.starts_with("noko/apple-") {
         return Err(ResolveError::ExcludedStandaloneOnly);
     }
     let bindings: Vec<_> = entries

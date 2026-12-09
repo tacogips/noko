@@ -48,3 +48,18 @@ fn detached_record_roundtrip_and_marker_preservation() {
     detached.close().unwrap();
     assert!(path.exists());
 }
+
+#[test]
+fn detached_open_rejects_legacy_container_name() {
+    use noko_dirtxn::pinfs::Detached;
+    let temp = tempfile::tempdir().unwrap();
+    let detached = Detached::create(temp.path()).unwrap();
+    let path = detached.path().to_owned();
+    drop(detached);
+    assert!(Detached::open(&path).is_ok());
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let suffix = name.strip_prefix("noko-temporary-snapshot-").unwrap();
+    let legacy = path.with_file_name(format!("riela-temporary-snapshot-{suffix}"));
+    std::fs::rename(&path, &legacy).unwrap();
+    assert!(Detached::open(&legacy).is_err());
+}

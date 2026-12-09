@@ -107,7 +107,7 @@ pub fn placeholder(
     Ok(json!({"$nokoRetain": encode(hmac::sign(&key, &message).as_ref())}))
 }
 
-/// Verify either placeholder spelling against the original value and context.
+/// Verify a placeholder against the original value and context.
 pub fn verify(
     key: &[u8],
     context: &RetainContext<'_>,
@@ -122,7 +122,6 @@ pub fn verify(
     }
     let supplied = object
         .get("$nokoRetain")
-        .or_else(|| object.get("$rielaRetain"))
         .and_then(Value::as_str)
         .ok_or(InvalidRetain)?;
     let message = binding(context, pointer, value)?;

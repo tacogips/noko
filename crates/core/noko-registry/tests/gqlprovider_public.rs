@@ -163,8 +163,6 @@ fn ask_public_update_retains_values_and_rejects_cross_context() {
     assert_eq!(fs::read(&file).unwrap(), original);
     let mut edit = projection.definition;
     edit["description"] = "edited".into();
-    let handle = edit["nodes"][0]["prompt"]["$nokoRetain"].clone();
-    edit["nodes"][0]["prompt"] = serde_json::json!({"$rielaRetain": handle});
     edit["nodes"].as_array_mut().unwrap().swap(0, 1);
     edit["steps"].as_array_mut().unwrap().swap(0, 1);
     ask.update(
@@ -303,7 +301,6 @@ fn opaque_id_roundtrip(items: &str, node_id: &str, step_id: &str) {
 
     let mut duplicate = reordered.clone();
     duplicate[items][0] = duplicate[items][1].clone();
-    duplicate[items][0]["id"] = json!({"$rielaRetain":retained_id["$nokoRetain"]});
     assert!(projection::expand(key, &context, &original, &duplicate).is_err());
     assert!(matches!(
         submit(&ask, &duplicate),
@@ -334,9 +331,6 @@ fn opaque_id_roundtrip(items: &str, node_id: &str, step_id: &str) {
     ));
     unchanged();
 
-    if items == "steps" {
-        reordered[items][1]["id"] = json!({"$rielaRetain":retained_id["$nokoRetain"]});
-    }
     let restored_revision = submit(&ask, &reordered).unwrap();
     let stored = fs::read(&path).unwrap();
     assert_eq!(

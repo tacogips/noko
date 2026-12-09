@@ -82,10 +82,7 @@ impl Drop for PinnedExecutionRoot {
             !names.iter().any(|name| {
                 matches!(
                     name.as_str(),
-                    "active.json"
-                        | "active.json.sha256"
-                        | ".noko-transaction"
-                        | ".riela-transaction"
+                    "active.json" | "active.json.sha256" | ".noko-transaction"
                 )
             })
         });

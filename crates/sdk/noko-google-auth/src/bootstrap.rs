@@ -78,7 +78,7 @@ pub enum RevokeError {
     Storage(#[from] crate::storage::StorageError),
 }
 
-/// Revoke the selected isolated gcloud profile, marking it revoked before removing its binding.
+/// Revoke the selected isolated gcloud profile, removing its binding only after the revoke succeeds.
 /// The caller must establish that the selected profile matches `profile_dir` and has a valid binding.
 pub async fn revoke_bound_profile(
     product: GoogleProduct,
@@ -100,7 +100,6 @@ pub async fn revoke_bound_profile(
     if result.exit_code != 0 {
         return Err(RevokeError::Rejected);
     }
-    storage.write(&profile_dir.join(".migration-complete"), b"revoked\n")?;
     storage.delete(&profile_dir.join("provider.json"))?;
     Ok(())
 }
@@ -111,7 +110,6 @@ pub enum Preparation {
     Invoke {
         env: noko_tool_kit::EnvMap,
         cleanup: Vec<std::path::PathBuf>,
-        revoke_sentinel: Option<std::path::PathBuf>,
     },
 }
 
@@ -188,26 +186,22 @@ where
     ) -> Result<(), BootstrapError> {
         let names = crate::env::product_names(self.product);
         let stored = self.stored_callback(env, explicit_profile)?;
-        let lookup = |suffix: &str| -> Result<Option<&str>, BootstrapError> {
-            let canonical = format!("{}{}", names.canonical_prefix, suffix);
-            let legacy = format!("{}{}", names.legacy_prefix, suffix);
-            Ok(
-                crate::env::resolve_alias(env, &canonical, &[legacy.as_str()])
-                    .map_err(|_| BootstrapError)?
-                    .or_else(|| stored.get(suffix).map(String::as_str)),
-            )
+        let lookup = |suffix: &str| -> Option<&str> {
+            env.get(&format!("{}{}", names.canonical_prefix, suffix))
+                .or_else(|| stored.get(suffix))
+                .map(String::as_str)
         };
-        if let Some(uri) = lookup("OAUTH_REDIRECT_URI")? {
+        if let Some(uri) = lookup("OAUTH_REDIRECT_URI") {
             crate::client_config::ValidatedRedirectUri::parse(uri).map_err(|_| BootstrapError)?;
         }
-        if let Some(host) = lookup("OAUTH_LISTEN_HOST")?
+        if let Some(host) = lookup("OAUTH_LISTEN_HOST")
             && !host
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
         {
             return Err(BootstrapError);
         }
-        if let Some(port) = lookup("OAUTH_LISTEN_PORT")?
+        if let Some(port) = lookup("OAUTH_LISTEN_PORT")
             && port.parse::<u16>().map_err(|_| BootstrapError)? == 0
         {
             return Err(BootstrapError);
@@ -223,47 +217,24 @@ where
             return Ok(Default::default());
         }
         let product_dir = config_directory(env, self.product)?;
-        let legacy_product = crate::env::legacy_xdg_directory(env, self.product, false)
-            .map_err(|_| BootstrapError)?;
         let env_client = crate::env::oauth_client_source(env, self.product, explicit_profile)
             .map_err(|_| BootstrapError)?
             .is_some();
-        let canonical_client = self
+        let product_client = self
             .storage
             .exists(&product_dir.join("oauth-client.json"))
             .map_err(|_| BootstrapError)?;
-        let legacy_client = if canonical_client {
-            false
+        // The shared callback applies only when the shared client would be used.
+        let directory = if product_client || env_client {
+            product_dir
         } else {
-            self.storage
-                .exists(&legacy_product.join("oauth-client.json"))
-                .map_err(|_| BootstrapError)?
+            config_directory(env, GoogleProduct::Service)?
         };
-        let paths = if canonical_client || env_client {
-            vec![product_dir.join("oauth-callback.json")]
-        } else if legacy_client {
-            vec![legacy_product.join("oauth-callback.json")]
-        } else if self.product != GoogleProduct::Service {
-            vec![
-                config_directory(env, GoogleProduct::Service)?.join("oauth-callback.json"),
-                crate::env::legacy_xdg_directory(env, GoogleProduct::Service, false)
-                    .map_err(|_| BootstrapError)?
-                    .join("oauth-callback.json"),
-            ]
-        } else {
-            vec![
-                product_dir.join("oauth-callback.json"),
-                legacy_product.join("oauth-callback.json"),
-            ]
-        };
-        for path in paths {
-            match self.storage.read(&path) {
-                Ok(data) => return serde_json::from_slice(&data).map_err(|_| BootstrapError),
-                Err(crate::storage::StorageError::NotFound) => {}
-                Err(_) => return Err(BootstrapError),
-            }
+        match self.storage.read(&directory.join("oauth-callback.json")) {
+            Ok(data) => serde_json::from_slice(&data).map_err(|_| BootstrapError),
+            Err(crate::storage::StorageError::NotFound) => Ok(Default::default()),
+            Err(_) => Err(BootstrapError),
         }
-        Ok(Default::default())
     }
     fn default_client_environment(
         &self,
@@ -284,20 +255,10 @@ where
         if !env.contains_key("HOME") && !env.contains_key("XDG_CONFIG_HOME") {
             return Ok(out);
         }
-        let mut candidates = vec![
-            config_directory(env, self.product)?.join("oauth-client.json"),
-            crate::env::legacy_xdg_directory(env, self.product, false)
-                .map_err(|_| BootstrapError)?
-                .join("oauth-client.json"),
-        ];
+        let mut candidates = vec![config_directory(env, self.product)?.join("oauth-client.json")];
         if self.product != GoogleProduct::Service {
             candidates
                 .push(config_directory(env, GoogleProduct::Service)?.join("oauth-client.json"));
-            candidates.push(
-                crate::env::legacy_xdg_directory(env, GoogleProduct::Service, false)
-                    .map_err(|_| BootstrapError)?
-                    .join("oauth-client.json"),
-            );
         }
         for path in candidates {
             match self.storage.read(&path) {
@@ -580,7 +541,6 @@ where
         let pass = || Preparation::Invoke {
             env: env.clone(),
             cleanup: vec![],
-            revoke_sentinel: None,
         };
         if args.len() >= 2
             && self.product == GoogleProduct::Service
@@ -662,7 +622,6 @@ where
                         .join("gcloud/application_default_credentials.json"),
                     binding_path,
                 ],
-                revoke_sentinel: Some(self.profile_dir.join(".migration-complete")),
             });
         }
         let explicit =
@@ -672,53 +631,15 @@ where
             return Ok(Preparation::Invoke {
                 env: prepared,
                 cleanup: vec![],
-                revoke_sentinel: None,
             });
         }
-        let mut active_dir = self.profile_dir.clone();
-        let mut active_binding = binding_path;
-        let binding = match self.storage.read(&active_binding) {
+        let binding = match self.storage.read(&binding_path) {
             Ok(bytes) => bytes,
             Err(StorageError::NotFound) => {
-                if self
-                    .storage
-                    .exists(&self.profile_dir.join(".migration-complete"))
-                    .map_err(|_| BootstrapError)?
-                {
-                    return Ok(Preparation::Invoke {
-                        env: prepared,
-                        cleanup: vec![],
-                        revoke_sentinel: None,
-                    });
-                }
-                if !env.contains_key("HOME") && !env.contains_key("XDG_STATE_HOME") {
-                    return Ok(Preparation::Invoke {
-                        env: prepared,
-                        cleanup: vec![],
-                        revoke_sentinel: None,
-                    });
-                }
-                active_dir = crate::env::legacy_xdg_directory(env, self.product, true)
-                    .map_err(|_| BootstrapError)?
-                    .join("providers")
-                    .join(if self.product == GoogleProduct::Service {
-                        "cloud"
-                    } else {
-                        &self.role
-                    })
-                    .join(self.profile.as_str());
-                active_binding = active_dir.join("provider.json");
-                match self.storage.read(&active_binding) {
-                    Ok(bytes) => bytes,
-                    Err(StorageError::NotFound) => {
-                        return Ok(Preparation::Invoke {
-                            env: prepared,
-                            cleanup: vec![],
-                            revoke_sentinel: None,
-                        });
-                    }
-                    Err(_) => return Err(BootstrapError),
-                }
+                return Ok(Preparation::Invoke {
+                    env: prepared,
+                    cleanup: vec![],
+                });
             }
             Err(_) => return Err(BootstrapError),
         };
@@ -740,17 +661,14 @@ where
                 .collect();
             let result = self
                 .process
-                .run(&command, env, &active_dir, false, cancel)
+                .run(&command, env, &self.profile_dir, false, cancel)
                 .await
                 .map_err(|_| BootstrapError)?;
             if result.exit_code != 0 {
                 return Err(BootstrapError);
             }
             self.storage
-                .write(&self.profile_dir.join(".migration-complete"), b"revoked\n")
-                .map_err(|_| BootstrapError)?;
-            self.storage
-                .delete(&active_binding)
+                .delete(&binding_path)
                 .map_err(|_| BootstrapError)?;
             return Ok(Preparation::Handled(metadata(
                 self.product,
@@ -762,8 +680,7 @@ where
         if auth && args[1] == "login" {
             return Ok(Preparation::Invoke {
                 env: prepared.clone(),
-                cleanup: vec![active_binding],
-                revoke_sentinel: Some(self.profile_dir.join(".migration-complete")),
+                cleanup: vec![binding_path],
             });
         }
         let command: Vec<String> = ["auth", "application-default", "print-access-token"]
@@ -772,7 +689,7 @@ where
             .collect();
         let result = self
             .process
-            .run(&command, env, &active_dir, false, cancel)
+            .run(&command, env, &self.profile_dir, false, cancel)
             .await
             .map_err(|_| BootstrapError)?;
         let token = std::str::from_utf8(&result.stdout)
@@ -807,7 +724,6 @@ where
         Ok(Preparation::Invoke {
             env: prepared,
             cleanup: vec![],
-            revoke_sentinel: None,
         })
     }
 }
@@ -848,11 +764,7 @@ where
         Box::pin(async move {
             match self.bootstrap.prepare(args, env, cancel.clone()).await {
                 Ok(Preparation::Handled(result)) => result,
-                Ok(Preparation::Invoke {
-                    env,
-                    cleanup,
-                    revoke_sentinel,
-                }) => {
+                Ok(Preparation::Invoke { env, cleanup }) => {
                     let result = self
                         .next
                         .run(
@@ -865,15 +777,6 @@ where
                         )
                         .await;
                     if result.exit_code == 0 {
-                        if let Some(sentinel) = revoke_sentinel
-                            && self
-                                .bootstrap
-                                .storage
-                                .write(&sentinel, b"revoked\n")
-                                .is_err()
-                        {
-                            return bootstrap_failure();
-                        }
                         for path in cleanup {
                             match self.bootstrap.storage.delete(&path) {
                                 Ok(()) | Err(crate::storage::StorageError::NotFound) => {}

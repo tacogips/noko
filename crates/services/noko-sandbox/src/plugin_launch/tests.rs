@@ -1,3 +1,6 @@
+#[cfg(target_os = "macos")]
+mod build_hook;
+
 use super::*;
 
 use std::{fs, path::PathBuf};

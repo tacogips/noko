@@ -146,10 +146,7 @@ async fn revoke_requires_confirmation_and_commits_only_after_success() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        *store.0.lock().unwrap(),
-        ["write:.migration-complete", "delete:provider.json"]
-    );
+    assert_eq!(*store.0.lock().unwrap(), ["delete:provider.json"]);
 }
 
 struct Next(i32);
@@ -179,7 +176,11 @@ async fn logout_cleanup_only_follows_successful_downstream() {
     };
     use noko_tool_kit::Runner;
     use std::sync::atomic::AtomicUsize;
-    for (exit, expected_changes) in [(0, 3), (1, 0)] {
+    let cleanup = [
+        "delete:application_default_credentials.json",
+        "delete:provider.json",
+    ];
+    for (exit, expected_changes) in [(0, &cleanup[..]), (1, &[][..])] {
         let middleware = BootstrapMiddleware {
             bootstrap: Bootstrap {
                 product: GoogleProduct::Gmail,
@@ -204,7 +205,7 @@ async fn logout_cleanup_only_follows_successful_downstream() {
             .await;
         assert_eq!(result.exit_code, exit);
         assert_eq!(
-            middleware.bootstrap.storage.0.lock().unwrap().len(),
+            *middleware.bootstrap.storage.0.lock().unwrap(),
             expected_changes
         );
     }
@@ -489,19 +490,19 @@ async fn login_refuses_hostname_and_zero_callback_port() {
     assert_eq!(bootstrap.process.0.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
-async fn legacy_product_client_precedes_shared_client() {
+async fn product_client_precedes_shared_client() {
     use noko_google_auth::{
         bootstrap::{Bootstrap, Preparation},
-        env::{ProfileName, legacy_xdg_directory},
+        env::ProfileName,
     };
     use std::sync::atomic::AtomicUsize;
     let mut env = noko_tool_kit::EnvMap::new();
     env.insert("XDG_CONFIG_HOME".into(), "/config".into());
-    let legacy = legacy_xdg_directory(&env, GoogleProduct::Gmail, false)
-        .unwrap()
-        .join("oauth-client.json");
     let mut files = std::collections::BTreeMap::new();
-    files.insert(legacy.clone(), b"client".to_vec());
+    files.insert(
+        "/config/noko-gmail/oauth-client.json".into(),
+        b"client".to_vec(),
+    );
     files.insert(
         "/config/noko-google-service/oauth-client.json".into(),
         b"service".to_vec(),
@@ -525,7 +526,7 @@ async fn legacy_product_client_precedes_shared_client() {
     {
         Preparation::Invoke { env, .. } => assert_eq!(
             env.get("NOKO_GMAIL_OAUTH_CLIENT_PATH").map(String::as_str),
-            legacy.to_str()
+            Some("/config/noko-gmail/oauth-client.json")
         ),
         Preparation::Handled(_) => panic!("expected downstream invocation"),
     }
@@ -727,55 +728,38 @@ impl noko_google_auth::gcloud::ProcessRunner for CaptureDirectory {
     }
 }
 #[tokio::test]
-async fn legacy_binding_uses_legacy_profile_and_respects_revocation() {
+async fn stored_binding_runs_in_its_canonical_profile_directory() {
     use noko_google_auth::{
         bootstrap::{Bootstrap, Preparation},
-        env::{ProfileName, legacy_xdg_directory},
+        env::ProfileName,
     };
-    let mut env = noko_tool_kit::EnvMap::new();
-    env.insert("XDG_STATE_HOME".into(), "/state".into());
-    let legacy = legacy_xdg_directory(&env, GoogleProduct::Gmail, true)
-        .unwrap()
-        .join("providers/reader/dev");
-    for revoked in [false, true] {
-        let mut files = std::collections::BTreeMap::new();
-        files.insert(
-            legacy.join("provider.json"),
-            br#"{"provider":"gcloud","scopes":[]}"#.to_vec(),
-        );
-        if revoked {
-            files.insert(
-                "/state/noko-gmail/providers/reader/dev/.migration-complete".into(),
-                b"revoked".to_vec(),
-            );
-        }
-        let bootstrap = Bootstrap {
-            product: GoogleProduct::Gmail,
-            role: "reader".into(),
-            profile: ProfileName::parse("dev").unwrap(),
-            profile_dir: "/state/noko-gmail/providers/reader/dev".into(),
-            storage: FixtureStore(files),
-            process: CaptureDirectory(std::sync::Mutex::new(vec![])),
-        };
-        let result = bootstrap
-            .prepare(
-                &args(&["auth", "status"]),
-                &env,
-                tokio_util::sync::CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        if revoked {
-            assert!(matches!(result, Preparation::Invoke { .. }));
-            assert!(bootstrap.process.0.lock().unwrap().is_empty());
-        } else {
-            assert!(matches!(result, Preparation::Handled(_)));
-            assert_eq!(
-                bootstrap.process.0.lock().unwrap().as_slice(),
-                std::slice::from_ref(&legacy)
-            );
-        }
-    }
+    let directory = std::path::PathBuf::from("/state/noko-gmail/providers/reader/dev");
+    let mut files = std::collections::BTreeMap::new();
+    files.insert(
+        directory.join("provider.json"),
+        br#"{"provider":"gcloud","scopes":[]}"#.to_vec(),
+    );
+    let bootstrap = Bootstrap {
+        product: GoogleProduct::Gmail,
+        role: "reader".into(),
+        profile: ProfileName::parse("dev").unwrap(),
+        profile_dir: directory.clone(),
+        storage: FixtureStore(files),
+        process: CaptureDirectory(std::sync::Mutex::new(vec![])),
+    };
+    let result = bootstrap
+        .prepare(
+            &args(&["auth", "status"]),
+            &noko_tool_kit::EnvMap::new(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result, Preparation::Handled(_)));
+    assert_eq!(
+        bootstrap.process.0.lock().unwrap().as_slice(),
+        std::slice::from_ref(&directory)
+    );
 }
 
 #[tokio::test]

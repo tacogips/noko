@@ -81,8 +81,8 @@ async fn worker_relays_adapter_events_before_completing() {
     };
     let worker = WorkerLoop {
         controller: controller.clone(),
-        executor,
-        workspace_root: WorkerExecutor::open_workspace(&path).unwrap(),
+        executor: Arc::new(executor),
+        workspace_root: Arc::new(WorkerExecutor::open_workspace(&path).unwrap()),
         clock,
         worker_id: "worker".into(),
         capacity: 1,
@@ -196,8 +196,8 @@ async fn plugin_events_relay_and_denial_emits_none() {
     executor.executor = Some(plugin.clone());
     let worker = WorkerLoop {
         controller: controller.clone(),
-        executor,
-        workspace_root: WorkerExecutor::open_workspace(&path).unwrap(),
+        executor: Arc::new(executor),
+        workspace_root: Arc::new(WorkerExecutor::open_workspace(&path).unwrap()),
         clock,
         worker_id: "worker".into(),
         capacity: 1,

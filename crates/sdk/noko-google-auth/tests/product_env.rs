@@ -1,6 +1,6 @@
 use noko_google_auth::env::{
     EnvError, EnvGroup, ExternalSource, ProfileName, TokenSource, callback_config, refresh_due,
-    resolve_alias, select_external, select_token_source, xdg_root,
+    select_external, select_token_source, xdg_root,
 };
 use noko_google_auth::product::{
     GoogleProduct as P, GoogleRole as R, MarketingSubProduct as M, add_cloud_platform_scope,
@@ -35,7 +35,7 @@ fn scope_matrix_and_product_policy() {
 }
 
 #[test]
-fn external_alias_and_path_isolation() {
+fn external_selection_and_path_isolation() {
     let profile = EnvGroup {
         access_token: true,
         ..Default::default()
@@ -54,12 +54,6 @@ fn external_alias_and_path_isolation() {
         Err(EnvError::Conflict)
     );
     let mut env = EnvMap::new();
-    env.insert("NOKO_TEST".into(), "one".into());
-    env.insert("LEGACY_TEST".into(), "two".into());
-    assert_eq!(
-        resolve_alias(&env, "NOKO_TEST", &["LEGACY_TEST"]),
-        Err(EnvError::Conflict)
-    );
     env.insert("HOME".into(), "/home/user".into());
     assert_eq!(
         xdg_root(&env, "XDG_CONFIG_HOME", ".config").unwrap(),
@@ -80,9 +74,9 @@ proptest! {
         prop_assert_eq!(ProfileName::parse(&value).is_ok(), valid);
     }
     #[test]
-    fn token_precedence_and_margin(explicit: bool, stored: bool, legacy: bool, revoked: bool, now: u64, expiry: u64) {
-        let expected = if explicit { TokenSource::Explicit } else if stored { TokenSource::Stored } else if legacy && !revoked { TokenSource::Legacy } else { TokenSource::None };
-        prop_assert_eq!(select_token_source(explicit, stored, legacy, revoked), expected);
+    fn token_precedence_and_margin(explicit: bool, stored: bool, now: u64, expiry: u64) {
+        let expected = if explicit { TokenSource::Explicit } else if stored { TokenSource::Stored } else { TokenSource::None };
+        prop_assert_eq!(select_token_source(explicit, stored), expected);
         prop_assert_eq!(refresh_due(now, expiry, 60), expiry <= now.saturating_add(60));
     }
 }
@@ -90,30 +84,27 @@ proptest! {
 #[test]
 fn product_environment_bindings_and_client_selection() {
     use noko_google_auth::env::{
-        ClientSource, external_source, oauth_client_source, select_config_paths,
+        ClientSource, explicit_access_token, external_source, oauth_client_source,
+        select_config_paths,
     };
     let mut env = EnvMap::new();
     let profile = ProfileName::parse("work-profile").unwrap();
     env.insert(
-        "GOOGLE_DOCUMENTS_GATEWAY_CREDENTIAL_WORK_PROFILE_ACCESS_TOKEN".into(),
+        "NOKO_GOOGLE_DOCS_CREDENTIAL_WORK_PROFILE_ACCESS_TOKEN".into(),
         String::new(),
     );
-    env.insert("GOOGLE_DOCS_GATEWAY_TOKEN_STORE_PATH".into(), "file".into());
+    env.insert("NOKO_GOOGLE_DOCS_TOKEN_STORE_PATH".into(), "file".into());
     assert_eq!(
         external_source(&env, P::Docs, Some(&profile)),
         Ok(Some(ExternalSource::AccessToken))
     );
-    env.insert(
-        "NOKO_GOOGLE_DOCS_CREDENTIAL_WORK_PROFILE_ACCESS_TOKEN".into(),
-        "different".into(),
-    );
     assert_eq!(
-        external_source(&env, P::Docs, Some(&profile)),
-        Ok(Some(ExternalSource::AccessToken))
+        explicit_access_token(&env, P::Docs, Some(&profile)),
+        Ok(Some(""))
     );
     env.insert(
-        "GOOGLE_DOCUMENTS_GATEWAY_CREDENTIAL_WORK_PROFILE_ACCESS_TOKEN".into(),
-        "other".into(),
+        "NOKO_GOOGLE_DOCS_CREDENTIAL_WORK_PROFILE_TOKEN_STORE_JSON".into(),
+        "{}".into(),
     );
     assert_eq!(
         external_source(&env, P::Docs, Some(&profile)),
@@ -124,12 +115,16 @@ fn product_environment_bindings_and_client_selection() {
         "{}".into(),
     );
     env.insert(
-        "GOOGLE_DOCS_GATEWAY_OAUTH_CLIENT_PATH".into(),
+        "NOKO_GOOGLE_DOCS_OAUTH_CLIENT_PATH".into(),
         "/shared".into(),
     );
     assert_eq!(
         oauth_client_source(&env, P::Docs, Some(&profile)),
         Ok(Some(ClientSource::Json("{}")))
+    );
+    assert_eq!(
+        oauth_client_source(&env, P::Docs, None),
+        Ok(Some(ClientSource::Path("/shared")))
     );
     let paths = select_config_paths(
         Some(Path::new("product-client")),
@@ -143,24 +138,81 @@ fn product_environment_bindings_and_client_selection() {
 }
 
 #[test]
-fn legacy_xdg_fallback_obeys_revocation() {
-    use noko_google_auth::env::{legacy_xdg_directory, select_xdg_location};
+fn legacy_gateway_variables_are_never_read() {
+    use noko_google_auth::env::{
+        ClientSource, explicit_access_token, explicit_credential, external_source,
+        gcloud_executable_override, oauth_client_source, product_names,
+    };
+    let cases: &[(P, &[&str])] = &[
+        (
+            P::Calendar,
+            &["GOOGLE_CALENDAR_GATEWAY_", "CALENDAR_GATEWAY_"],
+        ),
+        (P::Gmail, &["GMAIL_GATEWAY_"]),
+        (
+            P::Docs,
+            &["GOOGLE_DOCS_GATEWAY_", "GOOGLE_DOCUMENTS_GATEWAY_"],
+        ),
+        (
+            P::Sheets,
+            &["GOOGLE_SHEETS_GATEWAY_", "GOOGLE_DOCUMENTS_GATEWAY_"],
+        ),
+        (
+            P::Drive,
+            &["GOOGLE_DRIVE_GATEWAY_", "GOOGLE_DOCUMENTS_GATEWAY_"],
+        ),
+        (P::Analytics, &["GOOGLE_ANALYTICS_GATEWAY_"]),
+        (P::Marketing, &["GOOGLE_MARKETING_GATEWAY_"]),
+        (P::Ocr, &["GOOGLE_DOCUMENT_OCR_GATEWAY_"]),
+        (P::Service, &["GOOGLE_SERVICE_GATEWAY_"]),
+        (P::Youtube, &["YOUTUBE_GATEWAY_"]),
+    ];
+    let profile = ProfileName::parse("dev").unwrap();
+    for &(product, prefixes) in cases {
+        let mut env = EnvMap::new();
+        for prefix in prefixes {
+            for infix in ["", "CREDENTIAL_DEV_"] {
+                for suffix in [
+                    "ACCESS_TOKEN",
+                    "TOKEN_STORE_JSON",
+                    "TOKEN_STORE_PATH",
+                    "SERVICE_ACCOUNT_JSON",
+                    "SERVICE_ACCOUNT_PATH",
+                    "OAUTH_CLIENT_JSON",
+                    "OAUTH_CLIENT_PATH",
+                ] {
+                    env.insert(format!("{prefix}{infix}{suffix}"), "old".into());
+                }
+            }
+        }
+        for selected in [None, Some(&profile)] {
+            assert_eq!(external_source(&env, product, selected), Ok(None));
+            assert_eq!(explicit_credential(&env, product, selected), Ok(None));
+            assert_eq!(explicit_access_token(&env, product, selected), Ok(None));
+            assert_eq!(oauth_client_source(&env, product, selected), Ok(None));
+        }
+        // A differing old value neither wins nor conflicts with the canonical one.
+        let canonical = product_names(product).canonical_prefix;
+        env.insert(format!("{canonical}ACCESS_TOKEN"), "new".into());
+        env.insert(format!("{canonical}OAUTH_CLIENT_PATH"), "/new".into());
+        assert_eq!(
+            explicit_access_token(&env, product, None),
+            Ok(Some("new")),
+            "{product:?}"
+        );
+        assert_eq!(
+            oauth_client_source(&env, product, None),
+            Ok(Some(ClientSource::Path("/new"))),
+            "{product:?}"
+        );
+    }
     let mut env = EnvMap::new();
-    env.insert("HOME".into(), "/home/user".into());
-    let legacy = legacy_xdg_directory(&env, P::Gmail, true).unwrap();
-    assert_eq!(legacy, Path::new("/home/user/.local/state/gmail-gateway"));
-    let canonical = Path::new("/home/user/.local/state/noko/gmail");
-    let selected =
-        select_xdg_location(canonical, &legacy, false, |p| Ok::<_, ()>(p == legacy)).unwrap();
-    assert_eq!(selected.as_deref(), Some(legacy.as_path()));
-    let mut calls = 0;
-    let selected = select_xdg_location(canonical, &legacy, true, |_| {
-        calls += 1;
-        Ok::<_, ()>(false)
-    })
-    .unwrap();
-    assert_eq!(selected, None);
-    assert_eq!(calls, 1);
+    env.insert("GOOGLE_GATEWAY_GCLOUD_PATH".into(), "/old/gcloud".into());
+    assert_eq!(gcloud_executable_override(&env), None);
+    env.insert("NOKO_GOOGLE_GCLOUD_PATH".into(), String::new());
+    assert_eq!(gcloud_executable_override(&env), Some(""));
+    env.insert("NOKO_GOOGLE_GCLOUD_PATH".into(), "/new/gcloud".into());
+    assert_eq!(gcloud_executable_override(&env), Some("/new/gcloud"));
 }
 
 proptest! {

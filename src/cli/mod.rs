@@ -116,6 +116,26 @@ mod tests {
         line.split_whitespace().map(str::to_owned).collect()
     }
 
+    #[tokio::test]
+    async fn unknown_routine_options_are_usage_errors() {
+        for line in [
+            "noko routine list --bogus",
+            "noko routine list --limit=1",
+            "noko routine list --bogus=value",
+            "noko routine inspect fixture-id --bogus",
+            "noko routine delete fixture-id --routine-store=fixture",
+            "noko routine create --name=fixture",
+        ] {
+            let argv = args(line);
+            // Guard the premise: nothing here may reach command execution.
+            assert!(
+                crate::commands::parse(TopLevel::Routine, &argv[2..]).is_err(),
+                "{line}"
+            );
+            assert_eq!(main_entry(argv).await, ExitStatus::Usage, "{line}");
+        }
+    }
+
     #[test]
     fn serve_probes_are_one_shot_and_hosts_are_servers() {
         for line in [

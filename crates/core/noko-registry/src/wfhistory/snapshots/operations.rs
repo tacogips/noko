@@ -83,9 +83,7 @@ impl SnapshotStore {
             let stage = parent.open_dir(&temp)?;
             for file in files {
                 let path = &file.metadata.relative_path;
-                if path.starts_with(".noko-shared-nodes/")
-                    || path.starts_with(".riela-shared-nodes/")
-                {
+                if path.starts_with(".noko-shared-nodes/") {
                     continue;
                 }
                 let parts: Vec<_> = path.split('/').collect();

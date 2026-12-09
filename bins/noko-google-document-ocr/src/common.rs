@@ -492,8 +492,6 @@ async fn resolve_token(
     let selection = ProviderSelection {
         explicit: None,
         stored_path: dir.join("token.json"),
-        legacy_path: dir.join("legacy-token.json"),
-        revocation_sentinel: dir.join("token.revoked"),
         storage,
         codec: Arc::new(codec),
         clock,
@@ -745,9 +743,6 @@ async fn native_auth(
             let storage = FsafePrivateStorage::default();
             let path = bootstrap.profile_dir.join("token.json");
             let guard = storage.lock_refresh(&path, cancel).await.map_err(|_| ())?;
-            storage
-                .write(&bootstrap.profile_dir.join("token.revoked"), b"revoked\n")
-                .map_err(|_| ())?;
             match storage.delete(&path) {
                 Ok(()) | Err(noko_google_auth::storage::StorageError::NotFound) => {
                     drop(guard);
@@ -911,11 +906,7 @@ async fn native_login(
     let data = Zeroizing::new(serde_json::to_vec(&serde_json::json!({"access_token":response.access_token.expose_secret(),"refresh_token":refresh.expose_secret(),"expires_at":expires_at})).map_err(|_| ())?);
     let path = dir.join("token.json");
     let guard = storage.lock_refresh(&path, cancel).await.map_err(|_| ())?;
-    guard.write(&data).map_err(|_| ())?;
-    match storage.delete(&dir.join("token.revoked")) {
-        Ok(()) | Err(noko_google_auth::storage::StorageError::NotFound) => Ok(()),
-        Err(_) => Err(()),
-    }
+    guard.write(&data).map_err(|_| ())
 }
 
 #[cfg(test)]

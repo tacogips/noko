@@ -119,31 +119,23 @@ pub struct Controls {
 }
 impl Controls {
     pub fn from_env(env: &EnvMap) -> Result<Self, HookError> {
-        let recording = match get(env, "NOKO_HOOK_RECORDING")
-            .or_else(|| get(env, "RIELA_HOOK_RECORDING"))
-            .unwrap_or("auto")
-        {
+        let recording = match get(env, "NOKO_HOOK_RECORDING").unwrap_or("auto") {
             "auto" => Recording::Auto,
             "off" => Recording::Off,
             "required" => Recording::Required,
             _ => return Err(HookError::InvalidControls),
         };
-        let capture = match get(env, "NOKO_HOOK_CAPTURE_RAW")
-            .or_else(|| get(env, "RIELA_HOOK_CAPTURE_RAW"))
-            .unwrap_or("redacted")
-        {
+        let capture = match get(env, "NOKO_HOOK_CAPTURE_RAW").unwrap_or("redacted") {
             "redacted" => CaptureMode::Redacted,
             "metadata-only" => CaptureMode::MetadataOnly,
             "full" => CaptureMode::Full,
             _ => return Err(HookError::InvalidControls),
         };
-        let strict = get(env, "NOKO_HOOK_STRICT")
-            .or_else(|| get(env, "RIELA_HOOK_STRICT"))
-            .is_some_and(|v| {
-                ["1", "true", "yes"]
-                    .iter()
-                    .any(|s| v.eq_ignore_ascii_case(s))
-            });
+        let strict = get(env, "NOKO_HOOK_STRICT").is_some_and(|v| {
+            ["1", "true", "yes"]
+                .iter()
+                .any(|s| v.eq_ignore_ascii_case(s))
+        });
         Ok(Self {
             recording,
             strict,
@@ -433,18 +425,18 @@ mod tests {
         );
     }
     #[test]
-    fn legacy_controls_affect_capture_and_sink_errors() {
+    fn controls_affect_capture_and_sink_errors() {
         let mut e = env();
         let mut sink = Memory::default();
-        e.insert("RIELA_HOOK_RECORDING".into(), "off".into());
+        e.insert("NOKO_HOOK_RECORDING".into(), "off".into());
         assert_eq!(
             capture(Vendor::Codex, payload(), &e, &Redactor::new(), &mut sink),
             Ok(Outcome::Skipped)
         );
         assert!(sink.0.is_empty());
 
-        e.remove("RIELA_HOOK_RECORDING");
-        e.insert("RIELA_HOOK_CAPTURE_RAW".into(), "metadata-only".into());
+        e.remove("NOKO_HOOK_RECORDING");
+        e.insert("NOKO_HOOK_CAPTURE_RAW".into(), "metadata-only".into());
         assert_eq!(
             capture(Vendor::Codex, payload(), &e, &Redactor::new(), &mut sink),
             Ok(Outcome::Recorded)
@@ -452,7 +444,7 @@ mod tests {
         assert_eq!(sink.0.len(), 1);
         assert!(sink.0[0].payload.is_none());
 
-        e.insert("RIELA_HOOK_STRICT".into(), "true".into());
+        e.insert("NOKO_HOOK_STRICT".into(), "true".into());
         assert_eq!(
             capture(Vendor::Codex, payload(), &e, &Redactor::new(), &mut Fail),
             Err(HookError::Sink)
@@ -464,7 +456,32 @@ mod tests {
         );
     }
     #[test]
-    fn hook_control_precedence_defaults_and_invalid_enums() {
+    fn legacy_riela_controls_are_ignored() {
+        let mut e = env();
+        e.insert("RIELA_HOOK_RECORDING".into(), "off".into());
+        e.insert("RIELA_HOOK_CAPTURE_RAW".into(), "metadata-only".into());
+        e.insert("RIELA_HOOK_STRICT".into(), "true".into());
+        assert_eq!(Controls::from_env(&e), Controls::from_env(&EnvMap::new()));
+        let mut sink = Memory::default();
+        assert_eq!(
+            capture(Vendor::Codex, payload(), &e, &Redactor::new(), &mut sink),
+            Ok(Outcome::Recorded)
+        );
+        assert!(sink.0[0].payload.is_some());
+        assert_eq!(
+            capture(Vendor::Codex, payload(), &e, &Redactor::new(), &mut Fail),
+            Ok(Outcome::Skipped)
+        );
+        // An invalid legacy value is not even parsed, and an empty current
+        // value selects the default rather than the legacy one.
+        for name in ["RECORDING", "CAPTURE_RAW", "STRICT"] {
+            e.insert(format!("NOKO_HOOK_{name}"), String::new());
+            e.insert(format!("RIELA_HOOK_{name}"), "invalid".into());
+        }
+        assert_eq!(Controls::from_env(&e), Controls::from_env(&EnvMap::new()));
+    }
+    #[test]
+    fn hook_control_values_defaults_and_invalid_enums() {
         let mut e = EnvMap::new();
         assert_eq!(
             Controls::from_env(&e),
@@ -472,26 +489,6 @@ mod tests {
                 recording: Recording::Auto,
                 strict: false,
                 capture: CaptureMode::Redacted,
-            })
-        );
-        for (canonical, legacy, value) in [
-            ("NOKO_HOOK_RECORDING", "RIELA_HOOK_RECORDING", "off"),
-            (
-                "NOKO_HOOK_CAPTURE_RAW",
-                "RIELA_HOOK_CAPTURE_RAW",
-                "metadata-only",
-            ),
-            ("NOKO_HOOK_STRICT", "RIELA_HOOK_STRICT", "true"),
-        ] {
-            e.insert(canonical.into(), String::new());
-            e.insert(legacy.into(), value.into());
-        }
-        assert_eq!(
-            Controls::from_env(&e),
-            Ok(Controls {
-                recording: Recording::Off,
-                strict: true,
-                capture: CaptureMode::MetadataOnly,
             })
         );
         e.insert("NOKO_HOOK_RECORDING".into(), "required".into());
@@ -505,29 +502,13 @@ mod tests {
                 capture: CaptureMode::Full,
             })
         );
-        for (canonical, legacy) in [
-            ("NOKO_HOOK_RECORDING", "RIELA_HOOK_RECORDING"),
-            ("NOKO_HOOK_CAPTURE_RAW", "RIELA_HOOK_CAPTURE_RAW"),
-        ] {
+        for name in ["NOKO_HOOK_RECORDING", "NOKO_HOOK_CAPTURE_RAW"] {
             let mut invalid = EnvMap::new();
-            invalid.insert(legacy.into(), "invalid".into());
+            invalid.insert(name.into(), "invalid".into());
             assert_eq!(
                 Controls::from_env(&invalid),
-                Err(HookError::InvalidControls)
-            );
-            invalid.insert(canonical.into(), "invalid".into());
-            invalid.insert(
-                legacy.into(),
-                if legacy.ends_with("RECORDING") {
-                    "auto"
-                } else {
-                    "redacted"
-                }
-                .into(),
-            );
-            assert_eq!(
-                Controls::from_env(&invalid),
-                Err(HookError::InvalidControls)
+                Err(HookError::InvalidControls),
+                "{name}"
             );
         }
     }

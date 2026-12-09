@@ -27,28 +27,6 @@ pub fn is_reserved_runtime_env(name: &str) -> bool {
     RESERVED_RUNTIME_ENV_VARS.contains(&name)
 }
 
-pub fn resolve_with_legacy<'a>(
-    env: &'a EnvMap,
-    canonical: &str,
-    legacy: &str,
-) -> Result<Option<&'a str>, AgentError> {
-    let current = env
-        .get(canonical)
-        .map(String::as_str)
-        .filter(|v| !v.is_empty());
-    let previous = env
-        .get(legacy)
-        .map(String::as_str)
-        .filter(|v| !v.is_empty());
-    match (current, previous) {
-        (Some(a), Some(b)) if a != b => Err(AgentError::EnvConflict {
-            canonical: canonical.to_owned(),
-            legacy: legacy.to_owned(),
-        }),
-        _ => Ok(current.or(previous)),
-    }
-}
-
 pub fn resolve_vendor_executable(
     vendor: Vendor,
     explicit: Option<&str>,
@@ -57,37 +35,23 @@ pub fn resolve_vendor_executable(
     if let Some(value) = explicit.filter(|value| !value.is_empty()) {
         return Ok(value.to_owned());
     }
-    let aliases = match vendor {
-        Vendor::ClaudeCode => Some((
-            "NOKO_CLAUDE_CODE_AGENT_EXECUTABLE",
-            "RIELA_CLAUDE_CODE_AGENT_EXECUTABLE",
-        )),
-        Vendor::Codex => Some((
-            "NOKO_CODEX_AGENT_EXECUTABLE",
-            "RIELA_CODEX_AGENT_EXECUTABLE",
-        )),
-        Vendor::Antigravity => Some((
-            "NOKO_ANTIGRAVITY_AGENT_EXECUTABLE",
-            "RIELA_ANTIGRAVITY_AGENT_EXECUTABLE",
-        )),
-        Vendor::Cursor => Some((
-            "NOKO_CURSOR_CLI_AGENT_EXECUTABLE",
-            "RIELA_CURSOR_CLI_AGENT_EXECUTABLE",
-        )),
+    let variable = match vendor {
+        Vendor::ClaudeCode => Some("NOKO_CLAUDE_CODE_AGENT_EXECUTABLE"),
+        Vendor::Codex => Some("NOKO_CODEX_AGENT_EXECUTABLE"),
+        Vendor::Antigravity => Some("NOKO_ANTIGRAVITY_AGENT_EXECUTABLE"),
+        Vendor::Cursor => Some("NOKO_CURSOR_CLI_AGENT_EXECUTABLE"),
         _ => None,
     };
-    if let Some((canonical, legacy)) = aliases
-        && let Some(value) = resolve_with_legacy(env, canonical, legacy)?
-    {
-        return Ok(value.to_owned());
-    }
-    vendor
-        .default_executable()
+    variable
+        .and_then(|name| env.get(name))
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+        .or_else(|| vendor.default_executable())
         .map(str::to_owned)
         .ok_or_else(|| AgentError::InvalidParams("vendor has no executable".to_owned()))
 }
 
-pub fn resolve_pricing_cache_dirs(env: &EnvMap) -> Option<(PathBuf, PathBuf)> {
+pub fn resolve_pricing_cache_dir(env: &EnvMap) -> Option<PathBuf> {
     let base = env
         .get("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -102,5 +66,5 @@ pub fn resolve_pricing_cache_dirs(env: &EnvMap) -> Option<(PathBuf, PathBuf)> {
                 }
             })
         })?;
-    Some((base.join("noko-ai-agents"), base.join("agent-gateway")))
+    Some(base.join("noko-ai-agents"))
 }

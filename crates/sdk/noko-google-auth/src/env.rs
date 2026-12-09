@@ -54,23 +54,15 @@ impl ProfileName {
 pub enum TokenSource {
     Explicit,
     Stored,
-    Legacy,
     None,
 }
 
 /// Select a source; explicit presence includes an empty value.
-pub fn select_token_source(
-    explicit: bool,
-    stored: bool,
-    legacy: bool,
-    revoked: bool,
-) -> TokenSource {
+pub fn select_token_source(explicit: bool, stored: bool) -> TokenSource {
     if explicit {
         TokenSource::Explicit
     } else if stored {
         TokenSource::Stored
-    } else if legacy && !revoked {
-        TokenSource::Legacy
     } else {
         TokenSource::None
     }
@@ -79,30 +71,6 @@ pub fn select_token_source(
 /// A token becomes due at or before its proactive refresh margin.
 pub fn refresh_due(now: u64, expires_at: u64, margin: u64) -> bool {
     expires_at <= now.saturating_add(margin)
-}
-
-/// Resolve aliases without exposing their values in errors; conflicting nonempty values fail closed.
-pub fn resolve_alias<'a>(
-    env: &'a EnvMap,
-    canonical: &str,
-    legacy: &[&str],
-) -> Result<Option<&'a str>, EnvError> {
-    let mut selected = env.get(canonical).map(String::as_str);
-    for key in legacy {
-        if let Some(candidate) = env.get(*key).map(String::as_str) {
-            if let Some(current) = selected {
-                if !current.is_empty() && !candidate.is_empty() && current != candidate {
-                    return Err(EnvError::Conflict);
-                }
-                if current.is_empty() && !candidate.is_empty() {
-                    selected = Some(candidate);
-                }
-            } else {
-                selected = Some(candidate);
-            }
-        }
-    }
-    Ok(selected)
 }
 
 /// Possible external credential bindings.
@@ -208,65 +176,27 @@ pub fn callback_config<'a>(
 
 use crate::product::GoogleProduct;
 
-/// Product environment prefixes and the previous per-product XDG directory name.
+/// Product environment prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProductNames {
     pub canonical_prefix: &'static str,
-    pub legacy_prefix: &'static str,
-    pub legacy_directory: &'static str,
 }
 
-/// Return compatibility names at the environment boundary.
+/// Return the environment names for a product.
 pub fn product_names(product: GoogleProduct) -> ProductNames {
-    let (canonical_prefix, legacy_prefix, legacy_directory) = match product {
-        GoogleProduct::Calendar => (
-            "NOKO_GOOGLE_CALENDAR_",
-            "GOOGLE_CALENDAR_GATEWAY_",
-            "google-calendar-gateway",
-        ),
-        GoogleProduct::Gmail => ("NOKO_GMAIL_", "GMAIL_GATEWAY_", "gmail-gateway"),
-        GoogleProduct::Docs => (
-            "NOKO_GOOGLE_DOCS_",
-            "GOOGLE_DOCS_GATEWAY_",
-            "google-docs-gateway",
-        ),
-        GoogleProduct::Sheets => (
-            "NOKO_GOOGLE_SHEETS_",
-            "GOOGLE_SHEETS_GATEWAY_",
-            "google-sheets-gateway",
-        ),
-        GoogleProduct::Drive => (
-            "NOKO_GOOGLE_DRIVE_",
-            "GOOGLE_DRIVE_GATEWAY_",
-            "google-drive-gateway",
-        ),
-        GoogleProduct::Analytics => (
-            "NOKO_GOOGLE_ANALYTICS_",
-            "GOOGLE_ANALYTICS_GATEWAY_",
-            "google-analytics-gateway",
-        ),
-        GoogleProduct::Marketing => (
-            "NOKO_GOOGLE_MARKETING_",
-            "GOOGLE_MARKETING_GATEWAY_",
-            "google-marketing-gateway",
-        ),
-        GoogleProduct::Ocr => (
-            "NOKO_GOOGLE_DOCUMENT_OCR_",
-            "GOOGLE_DOCUMENT_OCR_GATEWAY_",
-            "google-document-ocr-gateway",
-        ),
-        GoogleProduct::Service => (
-            "NOKO_GOOGLE_SERVICE_",
-            "GOOGLE_SERVICE_GATEWAY_",
-            "google-service-gateway",
-        ),
-        GoogleProduct::Youtube => ("NOKO_YOUTUBE_", "YOUTUBE_GATEWAY_", "youtube-gateway"),
+    let canonical_prefix = match product {
+        GoogleProduct::Calendar => "NOKO_GOOGLE_CALENDAR_",
+        GoogleProduct::Gmail => "NOKO_GMAIL_",
+        GoogleProduct::Docs => "NOKO_GOOGLE_DOCS_",
+        GoogleProduct::Sheets => "NOKO_GOOGLE_SHEETS_",
+        GoogleProduct::Drive => "NOKO_GOOGLE_DRIVE_",
+        GoogleProduct::Analytics => "NOKO_GOOGLE_ANALYTICS_",
+        GoogleProduct::Marketing => "NOKO_GOOGLE_MARKETING_",
+        GoogleProduct::Ocr => "NOKO_GOOGLE_DOCUMENT_OCR_",
+        GoogleProduct::Service => "NOKO_GOOGLE_SERVICE_",
+        GoogleProduct::Youtube => "NOKO_YOUTUBE_",
     };
-    ProductNames {
-        canonical_prefix,
-        legacy_prefix,
-        legacy_directory,
-    }
+    ProductNames { canonical_prefix }
 }
 
 fn resolve_product_value<'a>(
@@ -274,40 +204,22 @@ fn resolve_product_value<'a>(
     product: GoogleProduct,
     profile: Option<&ProfileName>,
     suffix: &str,
-) -> Result<Option<&'a str>, EnvError> {
-    let names = product_names(product);
+) -> Option<&'a str> {
+    let prefix = product_names(product).canonical_prefix;
     let component = profile.map(ProfileName::env_infix).unwrap_or_default();
-    let canonical = format!("{}{component}{suffix}", names.canonical_prefix);
-    let mut legacy = vec![format!("{}{component}{suffix}", names.legacy_prefix)];
-    if matches!(
-        product,
-        GoogleProduct::Docs | GoogleProduct::Sheets | GoogleProduct::Drive
-    ) {
-        legacy.push(format!("GOOGLE_DOCUMENTS_GATEWAY_{component}{suffix}"));
-    }
-    if product == GoogleProduct::Calendar {
-        legacy.push(format!("CALENDAR_GATEWAY_{component}{suffix}"));
-    }
-    let aliases: Vec<&str> = legacy.iter().map(String::as_str).collect();
-    resolve_alias(env, &canonical, &aliases)
+    env.get(&format!("{prefix}{component}{suffix}"))
+        .map(String::as_str)
 }
 
-fn group_for(
-    env: &EnvMap,
-    product: GoogleProduct,
-    profile: Option<&ProfileName>,
-) -> Result<EnvGroup, EnvError> {
-    Ok(EnvGroup {
-        access_token: resolve_product_value(env, product, profile, "ACCESS_TOKEN")?.is_some(),
-        token_store_json: resolve_product_value(env, product, profile, "TOKEN_STORE_JSON")?
-            .is_some(),
-        token_store_path: resolve_product_value(env, product, profile, "TOKEN_STORE_PATH")?
-            .is_some(),
-        service_account_json: resolve_product_value(env, product, profile, "SERVICE_ACCOUNT_JSON")?
-            .is_some(),
-        service_account_path: resolve_product_value(env, product, profile, "SERVICE_ACCOUNT_PATH")?
-            .is_some(),
-    })
+fn group_for(env: &EnvMap, product: GoogleProduct, profile: Option<&ProfileName>) -> EnvGroup {
+    let present = |suffix| resolve_product_value(env, product, profile, suffix).is_some();
+    EnvGroup {
+        access_token: present("ACCESS_TOKEN"),
+        token_store_json: present("TOKEN_STORE_JSON"),
+        token_store_path: present("TOKEN_STORE_PATH"),
+        service_account_json: present("SERVICE_ACCOUNT_JSON"),
+        service_account_path: present("SERVICE_ACCOUNT_PATH"),
+    }
 }
 
 /// Resolve a product's explicit credential, retaining empty-value presence.
@@ -317,12 +229,12 @@ pub fn external_source(
     profile: Option<&ProfileName>,
 ) -> Result<Option<ExternalSource>, EnvError> {
     if let Some(profile) = profile {
-        let group = group_for(env, product, Some(profile))?;
+        let group = group_for(env, product, Some(profile));
         if group.any() {
             return group.select();
         }
     }
-    group_for(env, product, None)?.select()
+    group_for(env, product, None).select()
 }
 
 /// An explicitly configured OAuth client source.
@@ -344,8 +256,8 @@ pub fn oauth_client_source<'a>(
         profile: Option<&ProfileName>,
     ) -> Result<Option<ClientSource<'a>>, EnvError> {
         match (
-            resolve_product_value(env, product, profile, "OAUTH_CLIENT_JSON")?,
-            resolve_product_value(env, product, profile, "OAUTH_CLIENT_PATH")?,
+            resolve_product_value(env, product, profile, "OAUTH_CLIENT_JSON"),
+            resolve_product_value(env, product, profile, "OAUTH_CLIENT_PATH"),
         ) {
             (Some(_), Some(_)) => Err(EnvError::Conflict),
             (Some(value), None) => Ok(Some(ClientSource::Json(value))),
@@ -390,44 +302,9 @@ pub fn select_config_paths<'a>(
     }
 }
 
-/// Construct the legacy product directory beneath the supplied XDG root.
-pub fn legacy_xdg_directory(
-    env: &EnvMap,
-    product: GoogleProduct,
-    state: bool,
-) -> Result<PathBuf, EnvError> {
-    let (variable, fallback) = if state {
-        ("XDG_STATE_HOME", ".local/state")
-    } else {
-        ("XDG_CONFIG_HOME", ".config")
-    };
-    Ok(xdg_root(env, variable, fallback)?.join(product_names(product).legacy_directory))
-}
-
-/// Choose an existing canonical location first, then a non-revoked legacy location.
-/// The caller supplies the existence check so storage policy and errors remain authoritative.
-pub fn select_xdg_location<E>(
-    canonical: &Path,
-    legacy: &Path,
-    revoked: bool,
-    mut exists: impl FnMut(&Path) -> Result<bool, E>,
-) -> Result<Option<PathBuf>, E> {
-    if exists(canonical)? {
-        return Ok(Some(canonical.to_path_buf()));
-    }
-    if !revoked && exists(legacy)? {
-        return Ok(Some(legacy.to_path_buf()));
-    }
-    Ok(None)
-}
-
-/// Resolve the executable override and reject conflicting compatibility values.
-pub fn gcloud_executable_override(env: &EnvMap) -> Result<Option<&str>, EnvError> {
-    resolve_alias(
-        env,
-        "NOKO_GOOGLE_GCLOUD_PATH",
-        &["GOOGLE_GATEWAY_GCLOUD_PATH"],
-    )
+/// Return the configured executable override, retaining empty-value presence.
+pub fn gcloud_executable_override(env: &EnvMap) -> Option<&str> {
+    env.get("NOKO_GOOGLE_GCLOUD_PATH").map(String::as_str)
 }
 
 /// Resolve an explicitly configured access token, retaining empty-value presence.
@@ -442,11 +319,11 @@ pub fn explicit_access_token<'a>(
         Some(ExternalSource::AccessToken) => {
             if let Some(profile) = profile
                 && let Some(value) =
-                    resolve_product_value(env, product, Some(profile), "ACCESS_TOKEN")?
+                    resolve_product_value(env, product, Some(profile), "ACCESS_TOKEN")
             {
                 return Ok(Some(value));
             }
-            resolve_product_value(env, product, None, "ACCESS_TOKEN")
+            Ok(resolve_product_value(env, product, None, "ACCESS_TOKEN"))
         }
         Some(_) => Err(EnvError::Conflict),
     }
@@ -469,9 +346,9 @@ pub fn explicit_credential<'a>(
         ExternalSource::ServiceAccountPath => "SERVICE_ACCOUNT_PATH",
     };
     if let Some(profile) = profile
-        && let Some(value) = resolve_product_value(env, product, Some(profile), suffix)?
+        && let Some(value) = resolve_product_value(env, product, Some(profile), suffix)
     {
         return Ok(Some((source, value)));
     }
-    Ok(resolve_product_value(env, product, None, suffix)?.map(|value| (source, value)))
+    Ok(resolve_product_value(env, product, None, suffix).map(|value| (source, value)))
 }

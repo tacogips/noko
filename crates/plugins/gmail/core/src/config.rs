@@ -1,4 +1,4 @@
-//! Strict configuration parsing and injected environment aliases.
+//! Strict configuration parsing and canonical injected environment lookup.
 use std::collections::BTreeMap;
 
 use noko_tool_kit::EnvMap;
@@ -97,14 +97,11 @@ pub fn parse_config(input: &str) -> Result<Config, ConfigError> {
     Ok(result)
 }
 
-/// Resolve one Gmail environment suffix without reading the process environment.
-pub fn gmail_env<'a>(
-    env: &'a EnvMap,
-    suffix: &str,
-) -> Result<Option<&'a str>, noko_google_auth::env::EnvError> {
-    let canonical = format!("NOKO_GMAIL_{suffix}");
-    let legacy = format!("GMAIL_GATEWAY_{suffix}");
-    noko_google_auth::env::resolve_alias(env, &canonical, &[&legacy])
+/// Look up `NOKO_GMAIL_{suffix}` without reading the process environment.
+/// An empty value is still present.
+#[must_use]
+pub fn gmail_env<'a>(env: &'a EnvMap, suffix: &str) -> Option<&'a str> {
+    env.get(&format!("NOKO_GMAIL_{suffix}")).map(String::as_str)
 }
 
 #[cfg(test)]
@@ -147,13 +144,13 @@ mod tests {
     }
 
     #[test]
-    fn environment_aliases_prefer_canonical_and_reject_conflicts() {
+    fn environment_lookup_reads_only_canonical_names() {
         let mut env = EnvMap::new();
-        env.insert("GMAIL_GATEWAY_TEST".into(), "legacy".into());
-        assert_eq!(gmail_env(&env, "TEST").unwrap(), Some("legacy"));
-        env.insert("NOKO_GMAIL_TEST".into(), "legacy".into());
-        assert_eq!(gmail_env(&env, "TEST").unwrap(), Some("legacy"));
-        env.insert("NOKO_GMAIL_TEST".into(), "other".into());
-        assert!(gmail_env(&env, "TEST").is_err());
+        env.insert("GMAIL_GATEWAY_TEST".into(), "ignored".into());
+        assert_eq!(gmail_env(&env, "TEST"), None);
+        env.insert("NOKO_GMAIL_TEST".into(), String::new());
+        assert_eq!(gmail_env(&env, "TEST"), Some(""));
+        env.insert("NOKO_GMAIL_TEST".into(), "canonical".into());
+        assert_eq!(gmail_env(&env, "TEST"), Some("canonical"));
     }
 }

@@ -3,6 +3,10 @@ use std::{sync::Arc, time::Duration};
 
 use noko_clock::Clock;
 use noko_fsafe::Root;
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::{JoinError, JoinSet},
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{WorkerEvent, WorkerExecutor};
@@ -11,11 +15,16 @@ use crate::{
     model::{Job, JobEvent, JobOutcome, JobResult, LeaseCredentials},
 };
 
+/// Claim tasks hand their permit back with the result, so a slot is reused only
+/// after the loop has inspected the outcome of the claim that held it.
+type Claims = JoinSet<(OwnedSemaphorePermit, Result<(), ControllerError>)>;
+type Joined = Result<(OwnedSemaphorePermit, Result<(), ControllerError>), JoinError>;
+
 /// Executes claimed jobs while holding and renewing a controller lease.
 pub struct WorkerLoop {
     pub controller: Arc<FileJobController>,
-    pub executor: WorkerExecutor,
-    pub workspace_root: Root,
+    pub executor: Arc<WorkerExecutor>,
+    pub workspace_root: Arc<Root>,
     pub clock: Arc<dyn Clock>,
     pub worker_id: String,
     pub capacity: u32,
@@ -31,6 +40,16 @@ impl WorkerLoop {
     }
 
     /// Register with the supplied operator-controlled placement groups.
+    ///
+    /// Up to `capacity` claims execute concurrently, each on its own task.
+    ///
+    /// Cancelling `cancel` stops claiming, cancels every in-flight job and
+    /// returns once all of them have stopped. A fatal error, whether from a
+    /// claim task (including a panic) or from claiming itself, also stops
+    /// claiming, but sibling jobs are deliberately not cancelled: that would
+    /// record unrelated jobs as cancelled in the controller. They run to
+    /// completion (still honoring `cancel`) before the first fatal error is
+    /// returned. Dropping the returned future aborts in-flight claim tasks.
     pub async fn run_with_groups(
         &self,
         cancel: CancellationToken,
@@ -45,30 +64,101 @@ impl WorkerLoop {
             .controller
             .register_with_groups(&self.worker_id, self.capacity, groups)
             .await?;
-        loop {
-            if cancel.is_cancelled() {
-                return Ok(());
+        let mut claims = Claims::new();
+        let mut fatal = self
+            .claim_until_stopped(&incarnation, &cancel, lease, &mut claims)
+            .await
+            .err();
+        while let Some(joined) = claims.join_next().await {
+            if let Err(error) = claim_outcome(joined) {
+                fatal.get_or_insert(error);
             }
+        }
+        fatal.map_or(Ok(()), Err)
+    }
+
+    /// Spawn claims into `claims` until cancellation or the first fatal error.
+    /// The caller owns draining whatever is still running on return.
+    async fn claim_until_stopped(
+        &self,
+        incarnation: &str,
+        cancel: &CancellationToken,
+        lease: chrono::Duration,
+        claims: &mut Claims,
+    ) -> Result<(), ControllerError> {
+        // Registration has already bounded `capacity`.
+        let slots = Arc::new(Semaphore::new(self.capacity as usize));
+        let runner = ClaimRunner {
+            controller: self.controller.clone(),
+            executor: self.executor.clone(),
+            workspace_root: self.workspace_root.clone(),
+            clock: self.clock.clone(),
+            lease_duration: self.lease_duration,
+        };
+        loop {
+            let permit = loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Ok(()),
+                    Some(joined) = claims.join_next() => claim_outcome(joined)?,
+                    permit = slots.clone().acquire_owned() => {
+                        break permit.map_err(|error| ControllerError::Store(error.to_string()))?;
+                    }
+                }
+            };
+            // Never raced against other events: dropping a claim midway could
+            // abandon a lease that was already persisted.
             match self
                 .controller
-                .claim(&self.worker_id, &incarnation, lease)
+                .claim(&self.worker_id, incarnation, lease)
                 .await?
             {
-                // A stale lease is scoped to one job: it was cancelled, expired or
-                // fenced. `run_claim` has already stopped execution, so keep serving.
-                // Every other failure, including a superseded worker, stays fatal.
-                Some(job) => match self.run_claim(job, &cancel, lease).await {
-                    Ok(()) | Err(ControllerError::StaleLease) => {}
-                    Err(error) => return Err(error),
-                },
-                None => tokio::select! {
-                    () = cancel.cancelled() => return Ok(()),
-                    () = self.clock.sleep(Duration::from_millis(100)) => {},
-                },
+                Some(job) => {
+                    let runner = runner.clone();
+                    let parent = cancel.clone();
+                    claims.spawn(async move {
+                        let result = runner.run_claim(job, &parent, lease).await;
+                        (permit, result)
+                    });
+                }
+                None => {
+                    drop(permit);
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Ok(()),
+                        Some(joined) = claims.join_next() => claim_outcome(joined)?,
+                        () = self.clock.sleep(Duration::from_millis(100)) => {},
+                    }
+                }
             }
         }
     }
+}
 
+/// A stale lease is scoped to one job: it was cancelled, expired or fenced, and
+/// `run_claim` has already stopped execution, so the loop keeps serving. Every
+/// other failure, including a superseded worker or a panic, is fatal.
+fn claim_outcome(joined: Joined) -> Result<(), ControllerError> {
+    match joined {
+        Ok((_, Ok(()) | Err(ControllerError::StaleLease))) => Ok(()),
+        Ok((_, Err(error))) => Err(error),
+        Err(error) => Err(ControllerError::Store(format!(
+            "claim task failed: {error}"
+        ))),
+    }
+}
+
+/// The state one claim task needs, detached from the borrowing `WorkerLoop`.
+#[derive(Clone)]
+struct ClaimRunner {
+    controller: Arc<FileJobController>,
+    executor: Arc<WorkerExecutor>,
+    workspace_root: Arc<Root>,
+    clock: Arc<dyn Clock>,
+    lease_duration: Duration,
+}
+
+impl ClaimRunner {
     async fn run_claim(
         &self,
         job: Job,

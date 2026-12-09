@@ -428,8 +428,7 @@ fn prepare_source_history(
     delete_sources::observe(session, root, record, true)?;
     let selected = match &deletion.selected {
         Some(selected) if !selected.is_empty() => return Ok(selected.clone()),
-        Some(_) => delete_sources::check_live_history(session, record)?,
-        None => delete_sources::recover_predecessor_history(session, record)?,
+        _ => delete_sources::check_live_history(session, record)?,
     };
     let replacement_location = history::recheck_stage_destination(
         &session.owner.history_home,

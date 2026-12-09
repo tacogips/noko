@@ -618,6 +618,57 @@ async fn resume_reuses_vendor_id_from_open_and_successful_turn_only() {
 }
 
 #[tokio::test]
+async fn new_session_reads_vendor_id_from_the_negotiated_metadata_key_only() {
+    for (version, key, other) in [
+        (1, "noko", "io.github.tacogips/noko"),
+        (2, "io.github.tacogips/noko", "noko"),
+    ] {
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let host = Host::new(
+            Arc::new(RecordingExecutor(recorded.clone())),
+            Arc::new(Handler),
+            HostOptions {
+                env: EnvMap::new(),
+                agent_config: AgentConfig {
+                    default_vendor: Vendor::Codex,
+                    default_config: config(),
+                    permission_cancel_grace: Duration::from_millis(250),
+                },
+                pipe_capacity: 32,
+                clock: Arc::new(SystemClock),
+                decorator: None,
+            },
+        );
+        let cancel = CancellationToken::new();
+        host.client()
+            .negotiate(&cancel, json!({"protocolVersion":version}), None)
+            .await
+            .unwrap();
+        let conn = host.client().connection();
+        for name in [
+            "agentGateway",
+            "io.github.tacogips/agentGateway",
+            other,
+            key,
+        ] {
+            conn.call(
+                &cancel,
+                "session/new",
+                json!({"cwd":"/tmp","mcpServers":[],"_meta":{(name):{"vendorSessionId":"saved"}}}),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![None, None, None, Some("saved".to_owned())],
+            "protocol version {version}"
+        );
+        host.close(Duration::from_secs(2)).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn closed_sessions_reject_configuration_until_resumed() {
     for version in [1, 2] {
         let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));

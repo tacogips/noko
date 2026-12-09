@@ -22,8 +22,6 @@ fn selection() -> ProviderSelection {
     ProviderSelection {
         explicit: None,
         stored_path: "/missing/stored".into(),
-        legacy_path: "/missing/legacy".into(),
-        revocation_sentinel: "/missing/sentinel".into(),
         storage: Arc::new(FsafePrivateStorage::default()),
         codec: Arc::new(codec),
         clock,

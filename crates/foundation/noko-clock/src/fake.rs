@@ -1,4 +1,4 @@
-use crate::{Clock, InstantUtc};
+use crate::{Clock, InstantUtc, MonotonicInstant};
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -10,9 +10,14 @@ use tokio::sync::oneshot;
 
 type Key = (InstantUtc, u64);
 
+/// Cap on the simulated monotonic offset (about a century), which keeps
+/// `origin + offset` representable.
+const MAX_MONOTONIC_OFFSET: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+
 #[derive(Debug)]
 struct State {
     now: InstantUtc,
+    monotonic_offset: Duration,
     next_id: u64,
     waiters: BTreeMap<Key, oneshot::Sender<()>>,
 }
@@ -20,6 +25,7 @@ struct State {
 /// A manually advanced clock for deterministic tests.
 #[derive(Debug)]
 pub struct FakeClock {
+    monotonic_origin: tokio::time::Instant,
     state: Mutex<State>,
 }
 
@@ -28,8 +34,10 @@ impl FakeClock {
     #[must_use]
     pub fn new(start: InstantUtc) -> Self {
         Self {
+            monotonic_origin: tokio::time::Instant::now(),
             state: Mutex::new(State {
                 now: start,
+                monotonic_offset: Duration::ZERO,
                 next_id: 0,
                 waiters: BTreeMap::new(),
             }),
@@ -40,10 +48,14 @@ impl FakeClock {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    /// Moves time forward, waking all due sleepers.
+    /// Moves wall and monotonic time forward, waking all due sleepers.
     pub fn advance(&self, delta: Duration) {
         let due = {
             let mut state = self.state();
+            state.monotonic_offset = state
+                .monotonic_offset
+                .saturating_add(delta)
+                .min(MAX_MONOTONIC_OFFSET);
             let delta = chrono::TimeDelta::from_std(delta).unwrap_or(chrono::TimeDelta::MAX);
             state.now = state
                 .now
@@ -56,6 +68,8 @@ impl FakeClock {
         }
     }
     /// Sets the wall clock and wakes all sleepers due at the new instant.
+    ///
+    /// This models a wall-clock adjustment: monotonic time does not change.
     pub fn set(&self, instant: InstantUtc) {
         let due = {
             let mut state = self.state();
@@ -100,6 +114,11 @@ impl Drop for Registration<'_> {
 impl Clock for FakeClock {
     fn now(&self) -> InstantUtc {
         self.state().now
+    }
+    fn monotonic_now(&self) -> MonotonicInstant {
+        let offset = self.state().monotonic_offset;
+        let origin = MonotonicInstant::new(self.monotonic_origin);
+        origin.checked_add(offset).unwrap_or(origin)
     }
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         let delta = chrono::TimeDelta::from_std(duration).unwrap_or(chrono::TimeDelta::MAX);
@@ -276,6 +295,30 @@ mod tests {
             Poll::Ready(())
         );
         assert_eq!(clock.pending_waiters(), 0);
+    }
+
+    #[test]
+    fn monotonic_time_follows_advance_and_ignores_wall_adjustments() {
+        let start = chrono::Utc::now();
+        let clock = FakeClock::new(start);
+        let origin = clock.monotonic_now();
+        assert_eq!(clock.monotonic_now(), origin);
+        clock.advance(Duration::from_secs(7));
+        let advanced = clock.monotonic_now();
+        assert_eq!(
+            advanced.saturating_duration_since(origin),
+            Duration::from_secs(7)
+        );
+        clock.set(start - chrono::TimeDelta::days(1));
+        assert_eq!(clock.monotonic_now(), advanced);
+        clock.set(start + chrono::TimeDelta::days(1));
+        assert_eq!(clock.monotonic_now(), advanced);
+        assert_eq!(origin.saturating_duration_since(advanced), Duration::ZERO);
+        clock.advance(Duration::MAX);
+        assert_eq!(
+            clock.monotonic_now().saturating_duration_since(origin),
+            MAX_MONOTONIC_OFFSET
+        );
     }
 
     #[test]

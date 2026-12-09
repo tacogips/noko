@@ -223,17 +223,10 @@ pub fn parse_message(dialect: Dialect, bytes: &[u8]) -> WireMessage {
         },
     }
 }
-fn sorted(value: Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let entries: std::collections::BTreeMap<_, _> =
-                map.into_iter().map(|(k, v)| (k, sorted(v))).collect();
-            Value::Object(entries.into_iter().collect())
-        }
-        Value::Array(values) => Value::Array(values.into_iter().map(sorted).collect()),
-        other => other,
-    }
-}
+/// Encodes one frame without its newline.
+///
+/// Object keys come out sorted at every depth because `serde_json::Map` is a
+/// `BTreeMap` (the `preserve_order` feature is not enabled).
 pub fn encode_message(
     dialect: Dialect,
     message: &WireMessage,
@@ -271,7 +264,7 @@ pub fn encode_message(
         }
         WireMessage::DropUnaddressedError => return serde_json::to_vec(&Value::Null),
     }
-    serde_json::to_vec(&sorted(Value::Object(obj)))
+    serde_json::to_vec(&Value::Object(obj))
 }
 
 #[cfg(test)]
@@ -303,6 +296,19 @@ mod tests {
                 ..
             }
         ));
+    }
+    #[test]
+    fn encoded_keys_are_sorted_at_every_depth() {
+        let params = serde_json::from_str(r#"{"z":[{"b":1,"a":2}],"a":{"y":1,"x":2}}"#).unwrap();
+        let message = WireMessage::Request {
+            id: RequestId::Int(1),
+            method: "m".into(),
+            params,
+        };
+        assert_eq!(
+            encode_message(Dialect::acp(), &message).unwrap(),
+            br#"{"id":1,"jsonrpc":"2.0","method":"m","params":{"a":{"x":2,"y":1},"z":[{"a":2,"b":1}]}}"#
+        );
     }
     #[test]
     fn lines_are_bounded_and_flush() {

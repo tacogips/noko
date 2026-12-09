@@ -208,19 +208,17 @@ impl StoredTokenCodec for GoogleOAuthTokenCodec {
     }
 }
 
-/// Inputs for resolving explicit, stored and legacy token providers.
+/// Inputs for resolving explicit and stored token providers.
 pub struct ProviderSelection {
     pub explicit: Option<SecretString>,
     pub stored_path: PathBuf,
-    pub legacy_path: PathBuf,
-    pub revocation_sentinel: PathBuf,
     pub storage: Arc<FsafePrivateStorage>,
     pub codec: Arc<dyn StoredTokenCodec>,
     pub clock: Arc<dyn noko_clock::Clock>,
     pub cancel: CancellationToken,
 }
 
-/// Select the first eligible token source, excluding revoked legacy credentials.
+/// Select the explicit token, else the stored token, else require authentication.
 pub async fn select_provider(
     selection: ProviderSelection,
 ) -> Result<(crate::env::TokenSource, Arc<dyn TokenProvider>), AuthError> {
@@ -232,50 +230,15 @@ pub async fn select_provider(
             Arc::new(ExplicitTokenProvider(token)),
         ));
     }
-    let exists = |path: &std::path::Path| {
-        selection
-            .storage
-            .exists(path)
-            .map_err(|_| AuthError::AuthRequired)
-    };
-    let source = if exists(&selection.stored_path)? {
-        TokenSource::Stored
-    } else if !exists(&selection.revocation_sentinel)? && exists(&selection.legacy_path)? {
-        let guard = selection
-            .storage
-            .lock_refresh(&selection.stored_path, selection.cancel.clone())
-            .await
-            .map_err(|_| {
-                if selection.cancel.is_cancelled() {
-                    AuthError::Cancelled
-                } else {
-                    AuthError::AuthRequired
-                }
-            })?;
-        match guard.read() {
-            Ok(_) => TokenSource::Stored,
-            Err(super::StorageError::NotFound) => {
-                if exists(&selection.revocation_sentinel)? {
-                    return Err(AuthError::AuthRequired);
-                }
-                let data = selection
-                    .storage
-                    .read(&selection.legacy_path)
-                    .map_err(|_| AuthError::AuthRequired)?;
-                selection
-                    .storage
-                    .write(&selection.revocation_sentinel, b"migrated\n")
-                    .map_err(|_| AuthError::AuthRequired)?;
-                guard.write(&data).map_err(|_| AuthError::AuthRequired)?;
-                TokenSource::Legacy
-            }
-            Err(_) => return Err(AuthError::AuthRequired),
-        }
-    } else {
+    if !selection
+        .storage
+        .exists(&selection.stored_path)
+        .map_err(|_| AuthError::AuthRequired)?
+    {
         return Err(AuthError::AuthRequired);
-    };
+    }
     Ok((
-        source,
+        TokenSource::Stored,
         Arc::new(StoredTokenProvider::new(
             selection.storage,
             selection.stored_path,

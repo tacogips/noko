@@ -13,8 +13,6 @@ pub type EnvMap = BTreeMap<String, String>;
 pub enum ConfigError {
     #[error("removed retention setting: {0}")]
     RemovedKey(String),
-    #[error("conflicting environment settings: {0}")]
-    Conflict(String),
     #[error("invalid retention configuration: {0}")]
     Invalid(String),
     #[error("configuration read failed: {0}")]
@@ -69,42 +67,28 @@ pub struct EffectiveRetentionPolicy {
     pub definitions: DefinitionRetention,
 }
 
-fn alias<'a>(env: &'a EnvMap, primary: &str, legacy: &str) -> Result<Option<&'a str>, ConfigError> {
-    let a = env
-        .get(primary)
-        .map(String::as_str)
-        .filter(|s| !s.is_empty());
-    let b = env
-        .get(legacy)
-        .map(String::as_str)
-        .filter(|s| !s.is_empty());
-    if a.is_some() && b.is_some() && a != b {
-        return Err(ConfigError::Conflict(primary.into()));
-    }
-    Ok(a.or(b))
+fn non_empty<'a>(env: &'a EnvMap, key: &str) -> Option<&'a str> {
+    env.get(key).map(String::as_str).filter(|s| !s.is_empty())
 }
 
 fn discover(base: &Path) -> Result<RetentionConfig, ConfigError> {
-    for name in [".noko", ".riela"] {
-        let path = base.join(name).join("config.json");
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-                if value.get("gc").is_some() {
-                    return Err(ConfigError::RemovedKey("gc".into()));
-                }
-                return value
-                    .get("retention")
-                    .cloned()
-                    .map_or(Ok(RetentionConfig::default()), |v| {
-                        serde_json::from_value(v).map_err(Into::into)
-                    });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
+    let bytes = match std::fs::read(base.join(".noko").join("config.json")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RetentionConfig::default());
         }
+        Err(e) => return Err(e.into()),
+    };
+    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if value.get("gc").is_some() {
+        return Err(ConfigError::RemovedKey("gc".into()));
     }
-    Ok(RetentionConfig::default())
+    value
+        .get("retention")
+        .cloned()
+        .map_or(Ok(RetentionConfig::default()), |v| {
+            serde_json::from_value(v).map_err(Into::into)
+        })
 }
 
 fn merge(base: &mut RetentionConfig, next: RetentionConfig) {
@@ -150,17 +134,16 @@ pub fn load_effective_policy(
     project: &Path,
     env: &EnvMap,
 ) -> Result<EffectiveRetentionPolicy, ConfigError> {
-    for key in ["NOKO_GC_RETENTION_DAYS", "RIELA_GC_RETENTION_DAYS"] {
-        if env.get(key).is_some_and(|s| !s.is_empty()) {
-            return Err(ConfigError::RemovedKey(key.into()));
-        }
+    const REMOVED: &str = "NOKO_GC_RETENTION_DAYS";
+    if non_empty(env, REMOVED).is_some() {
+        return Err(ConfigError::RemovedKey(REMOVED.into()));
     }
     let mut config = discover(home)?;
     merge(&mut config, discover(project)?);
-    if let Some(value) = alias(env, "NOKO_RETENTION", "RIELA_RETENTION")? {
+    if let Some(value) = non_empty(env, "NOKO_RETENTION") {
         merge(&mut config, serde_json::from_str(value)?);
     }
-    if let Some(value) = alias(env, "NOKO_RETENTION_AUTOMATIC", "RIELA_RETENTION_AUTOMATIC")? {
+    if let Some(value) = non_empty(env, "NOKO_RETENTION_AUTOMATIC") {
         config.automatic = Some(match value {
             "true" | "1" => true,
             "false" | "0" => false,

@@ -40,8 +40,8 @@ async fn access_token_with_oauth(
     let explicit = env::explicit_credential(env, GoogleProduct::Service, None)
         .map_err(|_| "Authentication required")?
         .is_some();
-    let (canonical, legacy, revoked) = if explicit {
-        (PathBuf::new(), PathBuf::new(), false)
+    let stored = if explicit {
+        PathBuf::new()
     } else {
         let bootstrap = Bootstrap::resolve(
             GoogleProduct::Service,
@@ -53,13 +53,7 @@ async fn access_token_with_oauth(
             TokioProcessRunner,
         )
         .map_err(|_| "Authentication required")?;
-        let legacy = env::legacy_xdg_directory(env, GoogleProduct::Service, true)
-            .map_err(|_| "Authentication required")?
-            .join("token.json");
-        let revoked = storage
-            .exists(&bootstrap.profile_dir.join("token.revoked"))
-            .map_err(|_| "Authentication required")?;
-        (bootstrap.profile_dir.join("token.json"), legacy, revoked)
+        bootstrap.profile_dir.join("token.json")
     };
     let (client_id, client_secret) =
         match env::oauth_client_source(env, GoogleProduct::Service, None)
@@ -100,9 +94,7 @@ async fn access_token_with_oauth(
         None,
         CredentialSelection {
             storage,
-            canonical,
-            legacy,
-            revoked,
+            stored,
             client_id,
             client_secret,
             scope,

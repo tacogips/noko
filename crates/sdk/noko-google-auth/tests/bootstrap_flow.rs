@@ -152,21 +152,15 @@ async fn native_login_removes_binding_only_on_downstream_success() {
             code != 0
         );
         assert_eq!(
-            middleware
-                .bootstrap
-                .storage
-                .0
-                .lock()
-                .unwrap()
-                .contains_key(Path::new("/profiles/dev/.migration-complete")),
-            code == 0
+            middleware.bootstrap.storage.0.lock().unwrap().len(),
+            usize::from(code != 0)
         );
         assert!(middleware.bootstrap.process.0.lock().unwrap().is_empty());
     }
 }
 
 #[tokio::test]
-async fn stored_revoke_guards_precede_process_and_success_records_revocation() {
+async fn stored_revoke_guards_precede_process_and_success_removes_binding() {
     use noko_google_auth::bootstrap::Preparation;
     let middleware = middleware(0);
     let env = EnvMap::new();
@@ -226,8 +220,7 @@ async fn stored_revoke_guards_precede_process_and_success_records_revocation() {
         Ok(Preparation::Handled(_))
     ));
     let files = middleware.bootstrap.storage.0.lock().unwrap();
-    assert!(!files.contains_key(Path::new("/profiles/dev/provider.json")));
-    assert!(files.contains_key(Path::new("/profiles/dev/.migration-complete")));
+    assert!(files.is_empty());
     let calls = middleware.bootstrap.process.0.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(
@@ -255,41 +248,107 @@ async fn service_registration_help_is_handled_before_profile_flags() {
 }
 
 #[tokio::test]
-async fn legacy_revoke_marks_canonical_sentinel_after_success() {
-    use noko_google_auth::{bootstrap::Preparation, env::legacy_xdg_directory};
-    let middleware = middleware(0);
+async fn legacy_gateway_state_binding_is_ignored() {
+    use noko_google_auth::bootstrap::Preparation;
     let mut env = EnvMap::new();
     env.insert("XDG_STATE_HOME".into(), "/state".into());
-    let legacy = legacy_xdg_directory(&env, GoogleProduct::Gmail, true)
-        .unwrap()
-        .join("providers/reader/dev");
-    {
-        let mut files = middleware.bootstrap.storage.0.lock().unwrap();
-        files.remove(Path::new("/profiles/dev/provider.json"));
-        files.insert(
-            legacy.join("provider.json"),
-            br#"{"provider":"gcloud","scopes":[]}"#.to_vec(),
-        );
-    }
-    let command = args(&[
-        "auth",
-        "revoke",
-        "--profile",
-        "dev",
-        "--confirm-credential",
-        "dev",
-    ]);
-    assert!(matches!(
-        middleware
+    let old = Path::new("/state/gmail-gateway/providers/reader/dev/provider.json");
+    for command in [
+        args(&["auth", "status"]),
+        args(&["mail", "list"]),
+        args(&[
+            "auth",
+            "revoke",
+            "--profile",
+            "dev",
+            "--confirm-credential",
+            "dev",
+        ]),
+    ] {
+        let middleware = middleware(0);
+        {
+            let mut files = middleware.bootstrap.storage.0.lock().unwrap();
+            files.clear();
+            files.insert(old.into(), br#"{"provider":"gcloud","scopes":[]}"#.to_vec());
+        }
+        let result = middleware
             .bootstrap
             .prepare(&command, &env, CancellationToken::new())
-            .await,
-        Ok(Preparation::Handled(_))
-    ));
-    let files = middleware.bootstrap.storage.0.lock().unwrap();
-    assert!(files.contains_key(Path::new("/profiles/dev/.migration-complete")));
-    assert!(!files.contains_key(&legacy.join("provider.json")));
-    assert_eq!(middleware.bootstrap.process.0.lock().unwrap()[0].1, legacy);
+            .await
+            .unwrap();
+        assert!(matches!(result, Preparation::Invoke { .. }));
+        assert!(middleware.bootstrap.process.0.lock().unwrap().is_empty());
+        let files = middleware.bootstrap.storage.0.lock().unwrap();
+        assert_eq!(files.keys().collect::<Vec<_>>(), [old]);
+    }
+}
+
+#[tokio::test]
+async fn legacy_gateway_client_and_callback_files_are_ignored() {
+    use noko_google_auth::bootstrap::Preparation;
+    let rejected = br#"{"OAUTH_REDIRECT_URI":"http://evil.example/"}"#;
+    for (product, directory, canonical) in [
+        (
+            GoogleProduct::Gmail,
+            "gmail-gateway",
+            "NOKO_GMAIL_OAUTH_CLIENT_PATH",
+        ),
+        (
+            GoogleProduct::Service,
+            "google-service-gateway",
+            "NOKO_GOOGLE_SERVICE_OAUTH_CLIENT_PATH",
+        ),
+    ] {
+        let mut middleware = middleware(0);
+        middleware.bootstrap.product = product;
+        {
+            let mut files = middleware.bootstrap.storage.0.lock().unwrap();
+            for old in [directory, "google-service-gateway"] {
+                files.insert(
+                    format!("/config/{old}/oauth-client.json").into(),
+                    b"client".to_vec(),
+                );
+                files.insert(
+                    format!("/config/{old}/oauth-callback.json").into(),
+                    rejected.to_vec(),
+                );
+            }
+        }
+        let mut env = EnvMap::new();
+        env.insert("XDG_CONFIG_HOME".into(), "/config".into());
+        // Reading any of the old callback files would reject this login.
+        match middleware
+            .bootstrap
+            .prepare(&args(&["auth", "login"]), &env, CancellationToken::new())
+            .await
+            .unwrap()
+        {
+            Preparation::Invoke { env, .. } => assert!(!env.contains_key(canonical)),
+            Preparation::Handled(_) => panic!("expected downstream invocation"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_gateway_callback_and_token_variables_are_ignored() {
+    let middleware = middleware(0);
+    let mut env = EnvMap::new();
+    env.insert("GMAIL_GATEWAY_ACCESS_TOKEN".into(), "old".into());
+    env.insert(
+        "GMAIL_GATEWAY_OAUTH_REDIRECT_URI".into(),
+        "http://evil.example/".into(),
+    );
+    env.insert("GMAIL_GATEWAY_OAUTH_LISTEN_HOST".into(), "localhost".into());
+    env.insert("GMAIL_GATEWAY_OAUTH_LISTEN_PORT".into(), "0".into());
+    for command in [args(&["auth", "login"]), args(&["mail", "list"])] {
+        let result = middleware
+            .bootstrap
+            .prepare(&command, &env, CancellationToken::new())
+            .await;
+        assert!(result.is_ok(), "{command:?}");
+    }
+    // The old access token did not shadow the stored binding.
+    assert_eq!(middleware.bootstrap.process.0.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -340,22 +399,19 @@ async fn logout_uses_selected_isolated_environment_and_preserves_external_file()
         files.get(Path::new("/external/credentials.json")).unwrap(),
         b"external"
     );
-    assert!(files.contains_key(Path::new("/profiles/other/.migration-complete")));
     assert!(!files.contains_key(Path::new("/profiles/other/provider.json")));
     assert!(files.contains_key(Path::new("/profiles/dev/provider.json")));
 }
 
 #[tokio::test]
-async fn native_login_prevents_legacy_binding_resurrection() {
-    use noko_google_auth::{bootstrap::Preparation, env::legacy_xdg_directory};
+async fn native_login_does_not_revive_a_legacy_gateway_binding() {
+    use noko_google_auth::bootstrap::Preparation;
     let middleware = middleware(0);
     let mut env = EnvMap::new();
     env.insert("XDG_STATE_HOME".into(), "/state".into());
-    let legacy = legacy_xdg_directory(&env, GoogleProduct::Gmail, true)
-        .unwrap()
-        .join("providers/reader/dev/provider.json");
+    let old = PathBuf::from("/state/gmail-gateway/providers/reader/dev/provider.json");
     middleware.bootstrap.storage.0.lock().unwrap().insert(
-        legacy.clone(),
+        old.clone(),
         br#"{"provider":"gcloud","scopes":[]}"#.to_vec(),
     );
     let result = middleware
@@ -374,7 +430,7 @@ async fn native_login_prevents_legacy_binding_resurrection() {
             .0
             .lock()
             .unwrap()
-            .contains_key(&legacy)
+            .contains_key(&old)
     );
     let next = middleware
         .bootstrap
@@ -463,7 +519,7 @@ async fn failed_provider_login_does_not_publish_binding() {
     assert_eq!(bootstrap.process.0.lock().unwrap().len(), 1);
 }
 #[tokio::test]
-async fn failed_revoke_preserves_binding_and_never_writes_sentinel() {
+async fn failed_revoke_preserves_binding_and_writes_nothing() {
     use noko_google_auth::bootstrap::Bootstrap;
     let mut files = BTreeMap::new();
     files.insert(
@@ -495,7 +551,7 @@ async fn failed_revoke_preserves_binding_and_never_writes_sentinel() {
     assert!(result.is_err());
     let files = bootstrap.storage.0.lock().unwrap();
     assert!(files.contains_key(Path::new("/profiles/dev/provider.json")));
-    assert!(!files.contains_key(Path::new("/profiles/dev/.migration-complete")));
+    assert_eq!(files.len(), 1);
     assert_eq!(bootstrap.process.0.lock().unwrap().len(), 1);
 }
 #[tokio::test]
@@ -679,15 +735,9 @@ async fn middleware_emits_auth_required_envelope_on_preparation_failure() {
     assert_eq!(result.exit_code, 4);
     assert!(result.stdout.is_empty());
     let envelope: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
-    assert!(
-        !String::from_utf8_lossy(&result.stderr)
-            .to_ascii_lowercase()
-            .contains("gateway")
-    );
-    assert_eq!(envelope["error"]["code"], "AUTH_REQUIRED");
     assert_eq!(
-        envelope["error"]["message"],
-        "Authentication configuration failed"
+        envelope,
+        serde_json::json!({"error":{"code":"AUTH_REQUIRED","message":"Authentication configuration failed"}})
     );
     assert!(middleware.next.captured.lock().unwrap().is_none());
     assert!(middleware.bootstrap.process.0.lock().unwrap().is_empty());

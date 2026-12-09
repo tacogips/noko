@@ -292,21 +292,7 @@ mod mock_cli {
         );
     }
     #[tokio::test]
-    async fn rejects_conflicts_and_unsupported_presets() {
-        let mut antigravity = config(Vendor::Antigravity, String::new(), String::new());
-        antigravity.executable = None;
-        antigravity
-            .env
-            .insert("NOKO_ANTIGRAVITY_AGENT_EXECUTABLE".into(), "a".into());
-        antigravity
-            .env
-            .insert("RIELA_ANTIGRAVITY_AGENT_EXECUTABLE".into(), "b".into());
-        assert!(matches!(
-            AntigravityDriver
-                .open_session(antigravity, Arc::new(Client))
-                .await,
-            Err(AgentError::EnvConflict { .. })
-        ));
+    async fn rejects_unsupported_presets() {
         for preset in [ToolPolicyPreset::NoTools, ToolPolicyPreset::WebSearch] {
             let mut cursor = config(Vendor::Cursor, "unused".into(), String::new());
             cursor.tool_policy_preset = Some(preset);

@@ -24,7 +24,7 @@ impl Drop for Tokens {
     }
 }
 
-/// Revoke the stored OAuth credential once, then persist a revocation sentinel and remove it.
+/// Revoke the stored OAuth credential once, removing it only after the revoke succeeds.
 /// Callers must validate the profile and its confirmation and reject external credentials first.
 pub async fn revoke_stored_token(
     storage: &FsafePrivateStorage,
@@ -69,9 +69,6 @@ pub async fn revoke_stored_token(
     if !(200..300).contains(&response.status) {
         return Err(AuthError::AuthRequired);
     }
-    storage
-        .write(&profile_dir.join("token.revoked"), b"revoked\n")
-        .map_err(|_| AuthError::UnknownOutcome)?;
     match storage.delete(&path) {
         Ok(()) | Err(StorageError::NotFound) => Ok(()),
         Err(_) => Err(AuthError::UnknownOutcome),

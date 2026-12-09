@@ -50,7 +50,7 @@ impl DeliverableCollector {
                 }
             }
         }
-        let local_store = ["noko/memory-", "noko/kv-", "riela/memory-", "riela/kv-"]
+        let local_store = ["noko/memory-", "noko/kv-"]
             .iter()
             .any(|prefix| plugin.starts_with(prefix));
         if local_store {

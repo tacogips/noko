@@ -145,8 +145,8 @@ async fn subprocess_worker_helper() {
     ));
     let worker = noko_distributed::worker::WorkerLoop {
         controller: controller.clone(),
-        executor,
-        workspace_root: WorkerExecutor::open_workspace(&dir).unwrap(),
+        executor: Arc::new(executor),
+        workspace_root: Arc::new(WorkerExecutor::open_workspace(&dir).unwrap()),
         clock,
         worker_id: "worker".into(),
         capacity: 1,
@@ -251,8 +251,8 @@ async fn cancellation_records_stop_after_executor_exits() {
         .unwrap();
     let worker = noko_distributed::worker::WorkerLoop {
         controller: controller.clone(),
-        executor,
-        workspace_root: WorkerExecutor::open_workspace(&dir).unwrap(),
+        executor: Arc::new(executor),
+        workspace_root: Arc::new(WorkerExecutor::open_workspace(&dir).unwrap()),
         clock,
         worker_id: "worker".into(),
         capacity: 1,
@@ -303,8 +303,8 @@ async fn active_worker_renews_lease() {
         .unwrap();
     let worker = noko_distributed::worker::WorkerLoop {
         controller: controller.clone(),
-        executor,
-        workspace_root: WorkerExecutor::open_workspace(&dir).unwrap(),
+        executor: Arc::new(executor),
+        workspace_root: Arc::new(WorkerExecutor::open_workspace(&dir).unwrap()),
         clock,
         worker_id: "worker".into(),
         capacity: 1,

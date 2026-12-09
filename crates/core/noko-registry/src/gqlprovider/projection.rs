@@ -17,7 +17,7 @@ fn escaped(key: &str) -> String {
 }
 
 fn is_handle(object: &Map<String, Value>) -> bool {
-    object.contains_key("$nokoRetain") || object.contains_key("$rielaRetain")
+    object.contains_key("$nokoRetain")
 }
 
 fn contains_handle(value: &Value) -> bool {
@@ -285,7 +285,6 @@ fn retain_index_key(value: &Value) -> Result<[u8; 32], InvalidRetain> {
     }
     let tag = object
         .get("$nokoRetain")
-        .or_else(|| object.get("$rielaRetain"))
         .and_then(Value::as_str)
         .ok_or(InvalidRetain)?;
     digest(&SHA256, tag.as_bytes())
@@ -750,16 +749,13 @@ mod tests {
         for index in 0..COUNT {
             let route_path = format!("/steps/0/transitions/{index}");
             let selector_path = format!("{route_path}/meta/branch~1{index}~0/1");
-            let mut handle = placeholder(
+            let handle = placeholder(
                 key,
                 &context,
                 &selector_path,
                 current.pointer(&selector_path).unwrap(),
             )
             .unwrap();
-            if index == 0 {
-                handle = json!({"$rielaRetain": handle["$nokoRetain"]});
-            }
             *submitted.pointer_mut(&selector_path).unwrap() = handle;
         }
         let mut expected = current.clone();

@@ -130,8 +130,8 @@ fn worker_setup(
     executor.executor = Some(plugin.clone());
     let worker = WorkerLoop {
         controller: controller.clone(),
-        executor,
-        workspace_root: WorkerExecutor::open_workspace(path).unwrap(),
+        executor: Arc::new(executor),
+        workspace_root: Arc::new(WorkerExecutor::open_workspace(path).unwrap()),
         clock,
         worker_id: "worker".into(),
         capacity: 1,

@@ -330,28 +330,14 @@ pub fn admit<'a>(
         one(headers, "origin").map_err(|_| bad(StatusCode::FORBIDDEN, "invalid_origin"))?;
     let csrf =
         one(headers, "x-noko-csrf").map_err(|_| bad(StatusCode::FORBIDDEN, "invalid_csrf"))?;
-    let legacy =
-        one(headers, "x-riela-csrf").map_err(|_| bad(StatusCode::FORBIDDEN, "invalid_csrf"))?;
-    if csrf.is_some() && legacy.is_some() {
-        return Err(bad(StatusCode::FORBIDDEN, "invalid_csrf"));
-    }
     let profile = one(headers, "x-noko-profile")
         .map_err(|_| bad(StatusCode::FORBIDDEN, "invalid_profile"))?;
-    let legacy_profile = one(headers, "x-riela-profile")
-        .map_err(|_| bad(StatusCode::FORBIDDEN, "invalid_profile"))?;
-    if profile.is_some() && legacy_profile.is_some() {
-        return Err(bad(StatusCode::FORBIDDEN, "invalid_profile"));
-    }
-    let browser = origin.is_some()
-        || csrf.is_some()
-        || legacy.is_some()
-        || profile.is_some()
-        || legacy_profile.is_some();
+    let browser = origin.is_some() || csrf.is_some() || profile.is_some();
     if browser && !method.read_only() {
         if origin != Some(config.origin) {
             return Err(bad(StatusCode::FORBIDDEN, "invalid_origin"));
         }
-        let token = csrf.or(legacy).unwrap_or("").as_bytes();
+        let token = csrf.unwrap_or("").as_bytes();
         if config.csrf_token.is_empty() || !bool::from(token.ct_eq(config.csrf_token)) {
             return Err(bad(StatusCode::FORBIDDEN, "invalid_csrf"));
         }

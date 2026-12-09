@@ -85,11 +85,17 @@ fn local(from: &StepId, to: &StepId) -> Transition {
 fn packet_preparation_strips_reserved_variables_and_traverses_breadth_first() {
     let variables = json!({"handover": 1, "nokoTask": 2, "rielaTask": 3, "_nokoHistoryContract": "new", "_rielaHistoryContract": "old", "value": 5});
     let (clean, history) = prepare_variables(variables.as_object().unwrap());
-    for key in ["handover", "nokoTask", "rielaTask"] {
+    for key in ["handover", "nokoTask"] {
         assert!(!clean.contains_key(key));
     }
     assert_eq!(history, Some(json!("new")));
     assert_eq!(clean.get("value"), Some(&json!(5)));
+    assert_eq!(clean.get("rielaTask"), Some(&json!(3)));
+    assert_eq!(clean.get("_rielaHistoryContract"), Some(&json!("old")));
+    let legacy_only = json!({"_rielaHistoryContract": "old"});
+    let (clean, history) = prepare_variables(legacy_only.as_object().unwrap());
+    assert_eq!(history, None);
+    assert_eq!(clean.get("_rielaHistoryContract"), Some(&json!("old")));
     let steps: Vec<_> = ["a", "b", "c", "d"]
         .iter()
         .map(|name| StepId::new(*name).unwrap())

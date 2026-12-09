@@ -42,10 +42,6 @@ async fn stored_revocation_is_single_attempt_and_fail_closed() {
             .is_err()
     );
     assert_eq!(storage.read(&path).unwrap(), data);
-    assert!(matches!(
-        storage.read(&dir.join("token.revoked")),
-        Err(StorageError::NotFound)
-    ));
     let successful = Transport {
         status: 200,
         requests: Mutex::new(Vec::new()),
@@ -62,8 +58,4 @@ async fn stored_revocation_is_single_attempt_and_fail_closed() {
     );
     assert_eq!(failed.requests.lock().unwrap().len(), 1);
     assert!(matches!(storage.read(&path), Err(StorageError::NotFound)));
-    assert_eq!(
-        storage.read(&dir.join("token.revoked")).unwrap(),
-        b"revoked\n"
-    );
 }

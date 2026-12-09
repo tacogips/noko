@@ -59,9 +59,7 @@ enum Source {
 /// Locations and OAuth settings supplied by the composing application.
 pub struct CredentialSelection {
     pub storage: Arc<FsafePrivateStorage>,
-    pub canonical: PathBuf,
-    pub legacy: PathBuf,
-    pub revoked: bool,
+    pub stored: PathBuf,
     pub client_id: String,
     pub client_secret: SecretString,
     pub scope: String,
@@ -77,7 +75,7 @@ pub struct ServiceCredentialProvider {
 }
 
 impl ServiceCredentialProvider {
-    /// Resolve explicit service credentials before a canonical or unrevoked legacy token.
+    /// Resolve explicit service credentials before the stored token.
     pub fn select(
         environment: &noko_tool_kit::EnvMap,
         profile: Option<&ProfileName>,
@@ -118,17 +116,16 @@ impl ServiceCredentialProvider {
                 }
             };
         }
-        let path = env::select_xdg_location(
-            &selection.canonical,
-            &selection.legacy,
-            selection.revoked,
-            |path| selection.storage.exists(path),
-        )
-        .map_err(|_| ServiceError::Storage)?
-        .ok_or(ServiceError::InvalidCredential)?;
+        if !selection
+            .storage
+            .exists(&selection.stored)
+            .map_err(|_| ServiceError::Storage)?
+        {
+            return Err(ServiceError::InvalidCredential);
+        }
         Ok(Self::persisted(
             selection.storage,
-            path,
+            selection.stored,
             selection.client_id,
             selection.client_secret,
             selection.oauth,

@@ -20,9 +20,18 @@ pub fn init_outbox_schema_tx(tx: &mut Tx<'_>) -> rusqlite::Result<()> {
            destination TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL,
            state TEXT NOT NULL DEFAULT 'pending', generation INTEGER NOT NULL DEFAULT 0,
            next_retry_at TEXT, stale_after TEXT
-         );",
+         );
+         CREATE INDEX IF NOT EXISTS specialist_outbox_head
+           ON specialist_outbox(task_id, destination, state, created_at, seq);",
     )
 }
+
+/// Oldest unfinished row of one ordered stream, returned only when it is due.
+const SELECT_OUTBOX_HEAD_SQL: &str =
+    "SELECT seq,task_id,destination,payload,generation FROM specialist_outbox
+     WHERE seq=(SELECT seq FROM specialist_outbox WHERE task_id=?1 AND destination=?2
+                AND state NOT IN ('delivered','permanent_failure') ORDER BY created_at,seq LIMIT 1)
+       AND (state='pending' OR (state='retryable_failure' AND next_retry_at<=?3))";
 
 pub fn enqueue_tx(
     tx: &mut Tx<'_>,
@@ -50,14 +59,21 @@ pub fn select_outbox_head_tx(
     destination: &str,
     now: DateTime<Utc>,
 ) -> rusqlite::Result<Option<OutboxHead>> {
-    tx.connection().query_row(
-        "SELECT seq,task_id,destination,payload,generation FROM specialist_outbox
-         WHERE seq=(SELECT seq FROM specialist_outbox WHERE task_id=?1 AND destination=?2
-                    AND state NOT IN ('delivered','permanent_failure') ORDER BY created_at,seq LIMIT 1)
-           AND (state='pending' OR (state='retryable_failure' AND next_retry_at<=?3))",
-        params![task_id,destination,format_utc_seconds(now)],
-        |r| Ok(OutboxHead { seq:r.get(0)?,task_id:r.get(1)?,destination:r.get(2)?,payload:r.get(3)?,generation:r.get(4)? }),
-    ).optional()
+    tx.connection()
+        .query_row(
+            SELECT_OUTBOX_HEAD_SQL,
+            params![task_id, destination, format_utc_seconds(now)],
+            |r| {
+                Ok(OutboxHead {
+                    seq: r.get(0)?,
+                    task_id: r.get(1)?,
+                    destination: r.get(2)?,
+                    payload: r.get(3)?,
+                    generation: r.get(4)?,
+                })
+            },
+        )
+        .optional()
 }
 
 pub fn begin_delivery_tx(
@@ -122,4 +138,42 @@ pub fn reconcile_uncertain_tx(
         "UPDATE specialist_outbox SET state=?2 WHERE seq=?1 AND state='uncertain'",
         params![seq, state],
     )? == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn head_selection_uses_the_outbox_head_index() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let transaction = conn.transaction().unwrap();
+        let mut tx = Tx::new(&transaction);
+        init_outbox_schema_tx(&mut tx).unwrap();
+        // Initialization runs on every open and must stay repeatable.
+        init_outbox_schema_tx(&mut tx).unwrap();
+        let mut statement = tx
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {SELECT_OUTBOX_HEAD_SQL}"))
+            .unwrap();
+        let plan = statement
+            .query_map(params!["task", "destination", "now"], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("INDEX specialist_outbox_head")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|step| step.contains("SCAN specialist_outbox")),
+            "{plan:?}"
+        );
+    }
 }

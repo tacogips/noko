@@ -113,8 +113,7 @@ async fn root_priority_cache_and_head() {
         (root.join("bundle/Web"), "resources"),
         (root.join("Resources/Web"), "exe"),
         (root.join("bin/Web"), "noko"),
-        (root.join("share/noko/web"), "legacy"),
-        (root.join("share/riela/web"), "dev"),
+        (root.join("share/noko/web"), "dev"),
     ] {
         std::fs::remove_dir_all(removed).unwrap();
         let current = AssetRoutes::new(&locations, None);
@@ -133,6 +132,24 @@ async fn root_priority_cache_and_head() {
         )
         .await
         .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn legacy_riela_share_directory_is_never_selected() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    make_root(&root.join("share/riela/web"), "legacy");
+    let locations = AssetLocations {
+        executable_dir: Some(root.join("bin")),
+        ..AssetLocations::default()
+    };
+    let routes = AssetRoutes::new(&locations, None);
+    assert_eq!(
+        call(&routes, RequestMethod::Get, Route::Static, &[])
+            .await
+            .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
 }

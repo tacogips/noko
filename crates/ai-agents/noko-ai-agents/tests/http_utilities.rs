@@ -372,7 +372,7 @@ async fn decisions_never_replay_written_or_http_failures() {
 }
 
 #[tokio::test]
-async fn pricing_uses_cache_legacy_remote_and_fallback_in_order() {
+async fn pricing_uses_cache_remote_and_fallback_and_ignores_legacy_cache() {
     let root = tempfile::tempdir().unwrap();
     let current = root.path().join("noko-ai-agents");
     let legacy = root.path().join("agent-gateway");
@@ -407,17 +407,8 @@ async fn pricing_uses_cache_legacy_remote_and_fallback_in_order() {
         3.0
     );
     assert_eq!(m.calls.load(Ordering::SeqCst), 1);
+    // The agent-gateway price file stays in place and must never be consulted.
     std::fs::remove_file(current.join("model-prices.json")).unwrap();
-    let m = mock(vec![response(200, r#"{"data":[{"id":"sample"}]}"#)]);
-    let result = list_models(req.clone(), &m, &SystemClock, &CancellationToken::new())
-        .await
-        .unwrap();
-    assert_eq!(
-        result[0].pricing.as_ref().unwrap().input_per_million_usd,
-        4.0
-    );
-    assert_eq!(m.calls.load(Ordering::SeqCst), 1);
-    std::fs::remove_file(legacy.join("model-prices.json")).unwrap();
     let remote = price(0.000005);
     let m = mock(vec![
         response(200, r#"{"data":[{"id":"sample"}]}"#),
@@ -427,6 +418,10 @@ async fn pricing_uses_cache_legacy_remote_and_fallback_in_order() {
         .await
         .unwrap();
     assert_eq!(result[0].pricing.as_ref().unwrap().source, "litellm");
+    assert_eq!(
+        result[0].pricing.as_ref().unwrap().input_per_million_usd,
+        5.0
+    );
     assert_eq!(m.calls.load(Ordering::SeqCst), 2);
     assert!(current.join("model-prices.json").exists());
     std::fs::write(current.join("model-prices.json"), r#"{"gpt-4o":{}}"#).unwrap();

@@ -9,6 +9,9 @@ use tokio_util::sync::CancellationToken;
 /// Maximum encoded snapshot size.
 pub const MAX_SNAPSHOT_BYTES: usize = 512 * 1024 * 1024;
 
+/// Maximum number of simultaneously leased jobs across the whole store.
+pub const MAX_LEASED_JOBS: usize = 32;
+
 /// An explicitly re-entrant, cross-process exclusive lock for a store.
 #[derive(Clone)]
 pub struct StoreLock {
@@ -96,7 +99,7 @@ pub fn validate_capacity(
             .iter()
             .filter(|job| job.status == crate::model::JobStatus::Leased)
             .count()
-            > 32
+            > MAX_LEASED_JOBS
     {
         return Err("store capacity exceeded");
     }

@@ -37,8 +37,6 @@ pub enum AgentError {
     UnsupportedProtocolVersion(String),
     #[error("environment was not provided")]
     EnvNotProvided,
-    #[error("conflicting environment variables {canonical} and {legacy}")]
-    EnvConflict { canonical: String, legacy: String },
     #[error("invalid parameters: {0}")]
     InvalidParams(String),
     #[error("unsupported capability {code}: {message}")]

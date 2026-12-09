@@ -17,7 +17,6 @@ noko-httpx = { path = "../../../foundation/noko-httpx" }
 noko-redact = { path = "../../../foundation/noko-redact" }
 noko-tool-kit = { path = "../../../sdk/noko-tool-kit" }
 noko-oauth = { path = "../../../sdk/noko-oauth" }
-noko-google-auth = { path = "../../../sdk/noko-google-auth" }
 base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
@@ -36,6 +35,7 @@ zeroize = { workspace = true }
 noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
+noko-google-auth = { path = "../../../sdk/noko-google-auth" }
 proptest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

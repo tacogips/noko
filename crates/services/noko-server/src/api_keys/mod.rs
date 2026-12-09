@@ -3,6 +3,7 @@
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -17,6 +18,7 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod cache;
 mod model;
 mod snapshot;
 pub use model::{ApiKeyIssue, ApiKeyRecord, GrantActivation, KeyPurpose, PairingInfo};
@@ -64,10 +66,12 @@ pub enum ApiKeyError {
 /// The current private store and its optional read-only legacy source.
 ///
 /// All mutations take the current store lock and use durable atomic replacement.
+/// Reads reuse the parsed canonical state while its file metadata is unchanged.
 /// These filesystem methods are synchronous. Run them off an async executor.
 pub struct ApiKeyStore {
     current: PathBuf,
     legacy: PathBuf,
+    cache: cache::StateCache,
 }
 
 impl ApiKeyStore {
@@ -84,6 +88,7 @@ impl ApiKeyStore {
         Ok(Self {
             current: home.join(CURRENT_DIR),
             legacy: home.join(LEGACY_DIR),
+            cache: cache::StateCache::default(),
         })
     }
 
@@ -206,13 +211,31 @@ impl ApiKeyStore {
         Ok(self
             .read_state()?
             .keys
-            .into_iter()
-            .map(|key| key.record)
+            .iter()
+            .map(|key| key.record.clone())
             .collect())
     }
 
-    fn read_state(&self) -> Result<State, ApiKeyError> {
-        self.read_state_with(snapshot::read_snapshot)
+    fn read_state(&self) -> Result<Arc<State>, ApiKeyError> {
+        let before = cache::fingerprint(&self.current);
+        if let Some(state) = before.and_then(|version| self.cache.get(version)) {
+            return Ok(state);
+        }
+        let mut canonical = false;
+        let state = Arc::new(self.read_state_with(|path| {
+            let state = snapshot::read_snapshot(path)?;
+            // The last snapshot taken is the one returned, unless it is empty.
+            canonical = path == self.current && state.is_some();
+            Ok(state)
+        })?);
+        // Store only a canonical state whose file did not change while read.
+        if let Some(version) = before
+            && canonical
+            && cache::fingerprint(&self.current) == Some(version)
+        {
+            self.cache.put(version, Arc::clone(&state));
+        }
+        Ok(state)
     }
 
     fn read_state_with(
@@ -413,6 +436,7 @@ mod tests {
         let legacy = ApiKeyStore {
             current: store.legacy.clone(),
             legacy: home.join("absent"),
+            cache: cache::StateCache::default(),
         };
         let now = "2026-05-18T03:04:05Z".parse::<DateTime<Utc>>().unwrap();
         let issued = legacy

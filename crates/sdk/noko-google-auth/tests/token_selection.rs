@@ -29,21 +29,18 @@ impl StoredTokenCodec for Codec {
 }
 
 #[tokio::test]
-async fn selection_honors_precedence_and_revocation() {
+async fn selection_honors_precedence_and_never_migrates_legacy_files() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let base = std::fs::canonicalize(tmp.path()).unwrap();
     let storage = Arc::new(FsafePrivateStorage::default());
-    let stored = base.join("stored");
-    let legacy = base.join("legacy");
-    let sentinel = base.join("revoked");
+    let stored = base.join("noko-gmail/token.json");
+    let legacy = base.join("gmail-gateway/token.json");
     storage.write(&stored, b"stored").unwrap();
     storage.write(&legacy, b"legacy").unwrap();
     let selection = |explicit| ProviderSelection {
         explicit,
         stored_path: stored.clone(),
-        legacy_path: legacy.clone(),
-        revocation_sentinel: sentinel.clone(),
         storage: storage.clone(),
         codec: Arc::new(Codec),
         clock: Arc::new(noko_clock::FakeClock::new(
@@ -63,69 +60,10 @@ async fn selection_honors_precedence_and_revocation() {
         "stored"
     );
     storage.delete(&stored).unwrap();
-    let (source, provider) = select_provider(selection(None)).await.unwrap();
-    assert_eq!(source, TokenSource::Legacy);
-    assert_eq!(
-        provider.token(false).await.unwrap().expose_secret(),
-        "legacy"
-    );
-    assert_eq!(storage.read(&stored).unwrap(), b"legacy");
-    assert_eq!(storage.read(&legacy).unwrap(), b"legacy");
-    assert!(storage.exists(&sentinel).unwrap());
-    storage.delete(&stored).unwrap();
     assert!(matches!(
         select_provider(selection(None)).await,
         Err(AuthError::AuthRequired)
     ));
-}
-
-struct FailSecondWrite(std::sync::atomic::AtomicUsize);
-impl noko_google_auth::storage::StorageHooks for FailSecondWrite {
-    fn before_credential_fchmod(&self) -> std::io::Result<()> {
-        if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-            Err(std::io::Error::other("injected publication failure"))
-        } else {
-            Ok(())
-        }
-    }
-}
-
-#[tokio::test]
-async fn failed_migration_remains_revoked_without_deleting_legacy() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
-    let legacy = base.join("legacy");
-    let stored = base.join("stored");
-    let sentinel = base.join("sentinel");
-    FsafePrivateStorage::default()
-        .write(&legacy, b"legacy")
-        .unwrap();
-    let storage = Arc::new(FsafePrivateStorage::with_hooks(
-        Arc::new(noko_google_auth::storage::FsafeAclProbe),
-        Arc::new(FailSecondWrite(std::sync::atomic::AtomicUsize::new(0))),
-    ));
-    let selection = || ProviderSelection {
-        explicit: None,
-        stored_path: stored.clone(),
-        legacy_path: legacy.clone(),
-        revocation_sentinel: sentinel.clone(),
-        storage: storage.clone(),
-        codec: Arc::new(Codec),
-        clock: Arc::new(noko_clock::FakeClock::new(
-            chrono::DateTime::from_timestamp(1, 0).unwrap(),
-        )),
-        cancel: CancellationToken::new(),
-    };
-    assert!(matches!(
-        select_provider(selection()).await,
-        Err(AuthError::AuthRequired)
-    ));
-    assert_eq!(std::fs::read(&legacy).unwrap(), b"legacy");
-    assert!(sentinel.exists());
-    assert!(!stored.exists());
-    assert!(matches!(
-        select_provider(selection()).await,
-        Err(AuthError::AuthRequired)
-    ));
+    assert!(!storage.exists(&stored).unwrap());
+    assert_eq!(storage.read(&legacy).unwrap(), b"legacy");
 }

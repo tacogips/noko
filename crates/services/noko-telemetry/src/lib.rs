@@ -41,12 +41,9 @@ pub struct Config {
     pub max_buffer_records: usize,
 }
 impl Config {
-    /// Build configuration, preferring NOKO values over legacy RIELA values.
+    /// Build configuration from NOKO values and standard OTEL fallbacks.
     pub fn from_env(env: &EnvMap, scope: ServiceScope) -> Result<Self, &'static str> {
-        let get = |suffix: &str| {
-            env.get(&format!("NOKO_OTEL_{suffix}"))
-                .or_else(|| env.get(&format!("RIELA_OTEL_{suffix}")))
-        };
+        let get = |suffix: &str| env.get(&format!("NOKO_OTEL_{suffix}"));
         let disabled = env
             .get("OTEL_SDK_DISABLED")
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));

@@ -60,7 +60,7 @@ fn executable(path: &Path) -> bool {
 
 /// Resolve only from the supplied environment and validate any override.
 pub fn resolve_executable(env: &EnvMap) -> Result<PathBuf, ProcessError> {
-    if let Some(value) = gcloud_executable_override(env).map_err(|_| ProcessError::Executable)? {
+    if let Some(value) = gcloud_executable_override(env) {
         let path = PathBuf::from(value);
         return if path.is_absolute() && executable(&path) {
             Ok(path)

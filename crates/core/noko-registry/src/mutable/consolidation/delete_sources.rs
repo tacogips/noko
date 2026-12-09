@@ -239,15 +239,7 @@ fn check_history_destination(
 pub(super) fn project_history_bindings(selected: &[String]) -> Vec<history::HistoryBinding> {
     selected
         .iter()
-        .map(|relative| {
-            // Between retries, earlier captures can create the standard default.
-            let largest_default = if relative == ".noko/workflow-history" {
-                ".riela/workflow-history"
-            } else {
-                relative
-            };
-            history::HistoryBinding::maximum_size(largest_default)
-        })
+        .map(|relative| history::HistoryBinding::maximum_size(relative))
         .collect()
 }
 
@@ -272,36 +264,6 @@ pub(super) fn preflight_history(
             )?)
         })
         .collect()
-}
-
-pub(super) fn recover_predecessor_history(
-    session: &CatalogSession<'_>,
-    record: &Record,
-) -> Result<Vec<String>, MutableError> {
-    let fixed = |workflow: &str| -> Result<_, MutableError> {
-        Ok((
-            workflow.to_owned(),
-            history::fixed_stage_location(
-                &session.owner.history_home,
-                &session.owner.directory,
-                &session.state,
-                workflow,
-                &session.registry.open_dir(workflow)?,
-            )?,
-        ))
-    };
-    let mut destinations = record
-        .sources
-        .iter()
-        .map(|source| fixed(workflow_id(source)?))
-        .collect::<Result<Vec<_>, _>>()?;
-    if destinations.iter().any(|(_, relative)| relative.is_none()) {
-        destinations.push(fixed(&record.replacement)?);
-        if !history::predecessor_default_is_proven(&session.owner.history_home, &destinations)? {
-            return Err(MutableError::RecoveryRequired);
-        }
-    }
-    check_live_history(session, record)
 }
 
 pub(super) fn check_live_history(

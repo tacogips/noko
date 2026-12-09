@@ -1,8 +1,5 @@
 #![cfg(unix)]
 
-#[path = "consolidation_delete/predecessor_case.rs"]
-mod predecessor_case;
-
 use noko_flock::LockRegistry;
 use noko_registry::{
     activation::{ActivationRecord, ActivationStore, OriginId},
@@ -613,31 +610,16 @@ fn missing_before_delete_snapshot_stops_retirement_before_source_moves() {
 }
 
 #[test]
-fn delete_preserves_source_history_selection_when_the_replacement_creates_a_default() {
+fn delete_ignores_a_legacy_history_directory() {
     let f = Fixture::new();
     let sources = f.sources();
-    let legacy = f.home.join("history/.riela/workflow-history");
-    fs::create_dir_all(&legacy).unwrap();
-    fs::write(
-        f.candidate.join("workflow.json"),
-        br#"{"id":"replacement","loop":{"selfEvolution":{"historyRoot":".noko/workflow-history"}}}"#,
-    )
-    .unwrap();
+    let ignored = f.home.join("history/.riela/workflow-history");
+    fs::create_dir_all(&ignored).unwrap();
+    let history = activate_history_defaults(&f);
     f.service().consolidate_delete(f.request(&sources)).unwrap();
-    for name in SOURCES {
-        assert_eq!(
-            fs::read_dir(legacy.join(name).join("snapshots"))
-                .unwrap()
-                .count(),
-            1
-        );
-    }
-    assert!(
-        f.home
-            .join("history/.noko/workflow-history/replacement/snapshots")
-            .is_dir()
-    );
-    f.assert_clean();
+    assert_eq!(fs::read_dir(ignored).unwrap().count(), 0);
+    assert!(history.join("replacement/snapshots").is_dir());
+    assert_source_history_default(&f, &history);
 }
 
 #[test]
@@ -701,25 +683,25 @@ fn add_surviving_parent(f: &Fixture) -> PathBuf {
 }
 
 fn activate_history_defaults(f: &Fixture) -> PathBuf {
-    let legacy = f.home.join("history/.riela/workflow-history");
-    fs::create_dir_all(&legacy).unwrap();
+    let history = f.home.join("history/.noko/workflow-history");
+    fs::create_dir_all(&history).unwrap();
     fs::write(
         f.candidate.join("workflow.json"),
         br#"{"id":"replacement","loop":{"selfEvolution":{"historyRoot":".noko/workflow-history"}}}"#,
     )
     .unwrap();
-    legacy
+    history
 }
 
-fn assert_source_history_legacy(f: &Fixture, legacy: &Path) {
+fn assert_source_history_default(f: &Fixture, history: &Path) {
     for name in SOURCES {
         let anchor = f
             .registry
             .join(format!(".registry-state/history-root-{name}.json"));
         let anchor: serde_json::Value = serde_json::from_slice(&fs::read(anchor).unwrap()).unwrap();
-        assert_eq!(anchor["relativeHistoryRoot"], ".riela/workflow-history");
+        assert_eq!(anchor["relativeHistoryRoot"], ".noko/workflow-history");
         assert_eq!(
-            fs::read_dir(legacy.join(name).join("snapshots"))
+            fs::read_dir(history.join(name).join("snapshots"))
                 .unwrap()
                 .count(),
             1
@@ -789,56 +771,27 @@ fn committed_predecessor_requires_surviving_inheritance_to_clean_up() {
 }
 
 #[test]
-fn current_and_proven_legacy_replay_can_begin_source_capture() {
+fn current_and_predecessor_replay_can_begin_source_capture() {
     for predecessor in [false, true] {
         let f = Fixture::new();
-        let legacy = activate_history_defaults(&f);
+        let history = activate_history_defaults(&f);
         let sources = f.sources();
         f.stop_at(f.request(&sources), Event::Phase(Phase::RetiringSources));
         if predecessor {
             remove_durable_selection(&f);
         }
         assert!(f.owner().open("replacement", &|_| true).is_ok());
-        assert_source_history_legacy(&f, &legacy);
+        assert_source_history_default(&f, &history);
     }
 }
 
 #[test]
-fn predecessor_with_possible_default_redirection_preserves_evidence() {
-    let f = Fixture::new();
-    let legacy = activate_history_defaults(&f);
-    let sources = f.sources();
-    let original = SOURCES.map(|name| inode(&f.registry.join(name)));
-    f.stop_at(f.request(&sources), Event::Phase(Phase::RetiringSources));
-    remove_durable_selection(&f);
-    // The predecessor created the directory before writing its first-writer anchor.
-    let redirected = f.home.join("history/.noko/workflow-history/replacement");
-    fs::create_dir_all(&redirected).unwrap();
-    let journal = fs::read(f.journal()).unwrap();
-    for _ in 0..2 {
-        assert!(matches!(
-            f.owner().open("replacement", &|_| true),
-            Err(MutableError::RecoveryRequired)
-        ));
-        assert_eq!(fs::read(f.journal()).unwrap(), journal);
-        assert_eq!(SOURCES.map(|name| inode(&f.registry.join(name))), original);
-        assert_eq!(fs::read_dir(&redirected).unwrap().count(), 0);
-        assert_eq!(fs::read_dir(&legacy).unwrap().count(), 0);
-    }
-    fs::remove_dir(redirected).unwrap();
-    fs::remove_dir(f.home.join("history/.noko/workflow-history")).unwrap();
-    assert!(f.owner().open("replacement", &|_| true).is_ok());
-    assert_source_history_legacy(&f, &legacy);
-}
-
-#[test]
-fn interruption_between_source_captures_requires_a_proven_legacy_binding() {
+fn interruption_between_source_captures_resumes_against_the_default() {
     for predecessor in [false, true] {
         let f = Fixture::new();
-        let legacy = activate_history_defaults(&f);
+        let history = activate_history_defaults(&f);
         let sources = f.sources();
-        let originals = SOURCES.map(|name| inode(&f.registry.join(name)));
-        let beta_history = legacy.join("beta");
+        let beta_history = history.join("beta");
         let blocked_path = beta_history.join("snapshots");
         let result = f
             .service()
@@ -853,30 +806,16 @@ fn interruption_between_source_captures_requires_a_proven_legacy_binding() {
             result,
             Err(CatalogError::Mutable(MutableError::History(_)))
         ));
-        let alpha_snapshots = legacy.join("alpha/snapshots");
+        let alpha_snapshots = history.join("alpha/snapshots");
         assert_eq!(fs::read_dir(&alpha_snapshots).unwrap().count(), 1);
         fs::remove_file(blocked_path).unwrap();
         if predecessor {
             remove_durable_selection(&f);
             let beta_anchor = f.registry.join(".registry-state/history-root-beta.json");
-            let saved_anchor = f.root.join("saved-beta-anchor.json");
-            fs::rename(&beta_anchor, &saved_anchor).unwrap();
-            let journal = fs::read(f.journal()).unwrap();
-            for _ in 0..2 {
-                assert!(matches!(
-                    f.owner().open("replacement", &|_| true),
-                    Err(MutableError::RecoveryRequired)
-                ));
-                assert_eq!(fs::read(f.journal()).unwrap(), journal);
-                assert_eq!(SOURCES.map(|name| inode(&f.registry.join(name))), originals);
-                assert_eq!(fs::read_dir(&alpha_snapshots).unwrap().count(), 1);
-                assert!(!beta_anchor.exists());
-                assert!(fs::read_dir(&beta_history).unwrap().next().is_none());
-            }
-            fs::rename(saved_anchor, beta_anchor).unwrap();
+            fs::remove_file(beta_anchor).unwrap();
         }
         assert!(f.owner().open("replacement", &|_| true).is_ok());
-        assert_source_history_legacy(&f, &legacy);
+        assert_source_history_default(&f, &history);
     }
 }
 

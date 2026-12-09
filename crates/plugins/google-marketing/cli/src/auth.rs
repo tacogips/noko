@@ -81,8 +81,6 @@ async fn token(
     let config = client_config(env, selected.as_ref(), &storage)?;
     let paths = GoogleTokenPaths {
         stored: dir.join("token.json"),
-        legacy: dir.join("legacy-token.json"),
-        revocation_sentinel: dir.join("token.revoked"),
     };
     let (_, provider) = production_token_provider(
         env,
@@ -220,11 +218,7 @@ async fn login(
         .map(PathBuf::from)
         .unwrap_or_else(|| dir.join("token.json"));
     let guard = storage.lock_refresh(&path, cancel).await.map_err(|_| ())?;
-    guard.write(&data).map_err(|_| ())?;
-    match storage.delete(&dir.join("token.revoked")) {
-        Ok(()) | Err(StorageError::NotFound) => Ok(()),
-        Err(_) => Err(()),
-    }
+    guard.write(&data).map_err(|_| ())
 }
 
 async fn logout(
@@ -243,9 +237,6 @@ async fn logout(
     let _guard = storage
         .lock_refresh(&path, CancellationToken::new())
         .await
-        .map_err(|_| ())?;
-    storage
-        .write(&dir.join("token.revoked"), b"revoked\n")
         .map_err(|_| ())?;
     match storage.delete(&path) {
         Ok(()) | Err(StorageError::NotFound) => Ok(()),
