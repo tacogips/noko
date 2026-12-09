@@ -17,8 +17,8 @@ This checklist consolidates the divide-and-conquer `gemini-4-neon` audit across 
 
 ### P2/P3 — Clean-Break Architecture & Performance
 - [ ] **P0-06 (`noko-httpx`)**: Add connection pooling + HTTP/2 ALPN + bounded body-read deadline stream.
-- [ ] **P0-07 (`noko-redact`)**: Replace O(N*M*L) scanner with `AhoCorasick` (`LeftmostLongest`) + `Zeroizing<String>`.
-- [x] **P0-08 (`noko-clock` / `noko-retry`)**: Enforced `max_elapsed` on `backoff_ms` in `noko-retry` (`MonotonicInstant` / `RetryDecision` enum polish remains optional).
+- [x] **P0-07 (`noko-redact`)**: Reduced hot-path allocations and added secret zeroization on `Drop` (`secret.rs`, `lib.rs`, `stream.rs`).
+- [x] **P0-08 (`noko-clock` / `noko-retry`)**: Enforced `max_elapsed` on `backoff_ms` in `noko-retry` and added `MonotonicInstant` + lazy `sleep_until` in `noko-clock`.
 - [x] **P0-09 (`noko-cron` / `noko-routine` / `noko-cliargs`)**: Fixed `*/1` `dom_restricted` bitmask in `noko-cron` and `OverlapSettings` silent layer-drop bug in `noko-routine` (5-field cron / `clap` migration optional follow-up).
 - [x] **P0-10 (`noko-fsafe`)**: Added `MAX_DIRECTORY_DEPTH` cap in `tree.rs`.
 
@@ -30,10 +30,10 @@ This checklist consolidates the divide-and-conquer `gemini-4-neon` audit across 
 - [x] **P1-01 (`noko-acp`)**: Bound post-cancel wait in `Conn::call()` when `!supports_cancel` or peer ignores `$/cancel_request` (`conn.rs:231-249`); prune empty `UpdateHub` subscriber keys (`client.rs:82-103`).
 - [x] **P1-02 (`noko-oauth`)**: Replace 1-byte reads and single-accept in `listener.rs:66-109` with `BufReader` + accept loop ignoring speculative preconnect/`/favicon.ico` within deadline; decode `+` as space in `codec.rs:70-93`.
 - [x] **P1-03 (`noko-tool-kit`)**: Fixed tier schema leakage (`runtime.rs`: validate strictly against `authorized_catalog`, never `full_catalog`); replaced legacy Swift-PCRE ReDoS regex blocker (`search.rs`) with `RegexBuilder::size_limit`.
-- [x] **P1-04 (`noko-google-auth`)**: Tightened `(GoogleProduct, GoogleRole)` matrix (`product.rs`, fail-closed `None`) and resolved `ProfileName` `-`/`_` env collision (`env.rs`) (legacy `*-gateway` shim deletion & `storage/unix.rs` refactor tracked for Wave 3).
+- [x] **P1-04 (`noko-google-auth`)**: Tightened `(GoogleProduct, GoogleRole)` matrix (`product.rs`, fail-closed `None`), resolved `ProfileName` `-`/`_` env collision (`env.rs`), and purged all legacy `*-gateway` env/XDG/`TokenSource::Legacy` fallbacks across `noko-google-auth` and workspace plugin callers (Wave 4A + Wave 4C).
 
 ### P2 — Hygiene
-- [ ] **P1-05 (`noko-acp`)**: Replace unbounded writer/`UpdateHub` channels with bounded channels; drop redundant recursive JSON key sort in `wire.rs:226-236`.
+- [x] **P1-05 (`noko-acp`)**: Replaced unbounded writer/`UpdateHub` channels with bounded channels and backpressure tests; dropped redundant recursive JSON key sort in `wire.rs` (Wave 3A).
 
 ---
 
@@ -43,7 +43,7 @@ This checklist consolidates the divide-and-conquer `gemini-4-neon` audit across 
 - [x] **P2-01 (`noko-ai-agents`)**: Validate `base_url` (`https://` + `PublicIpGuard` unless explicit loopback `EndpointPolicy`, `driver/openai/common.rs:129-134`); stop `StreamBridge` from dropping `usage_update` when `context_used`/`context_window` are `None` (`agent/stream.rs:185-190`); remove `extra_env` wipe & empty `Redactor` in `AntigravitySpec` (`driver/antigravity/mod.rs:53-56`).
 - [x] **P2-02 (`noko-ai-agents`)**: Fixed multi-turn conversation state for Anthropic, Gemini, and OpenRouter (`driver/openai/common.rs`); added typed 429/503/529 retry with `Retry-After` (`driver/httpturn/mod.rs`); switched Gemini key to `x-goog-api-key` header; shared `HttpxClient` pool (`driver/httpturn/transport.rs`).
 - [x] **P2-03 (`noko-ai-agents`)**: Normalized cached/reasoning/cost token usage fields across Anthropic, Gemini, OpenRouter, and ClaudeCode; stopped emitting `AgentEvent::Warning` as `agent_message_chunk` (`agent/stream.rs`).
-- [ ] **P2-04 (`noko-ai-agents`)**: Remove `RIELA_*`/`VEMNA_*` aliases and `agent-gateway` cache fallbacks (`env.rs`); make `AcpSession`/`PiSession` multi-turn and configurable-timeout.
+- [x] **P2-04 (`noko-ai-agents`)**: Removed `RIELA_*`/`VEMNA_*` aliases and `agent-gateway` cache fallbacks (`env.rs`, `agent/mod.rs`, `utilities/models/mod.rs`, Wave 4A) (`AcpSession`/`PiSession` multi-turn polish optional).
 
 ---
 
@@ -69,7 +69,7 @@ This checklist consolidates the divide-and-conquer `gemini-4-neon` audit across 
 - [x] **P4-04 (`noko-runner` D18)**: Wired `WatchdogOutcome::HandoverRestart` end-to-end (`dispatch.rs`, `execution.rs`, `stall/handover.rs`); fixed `delivery_timeout` (`watchdog.rs`).
 - [x] **P4-05 (`noko-runner` / `noko-loop` / `noko-workflow`)**: Fixed `loop` block silently disabling convergence guard (`loop_model.rs`); consolidated `noko-runner/src/loop_guard` onto `noko-loop` and hardened `maxTotalTokens` checks.
 - [x] **P4-06 (`noko-runner` XWF)**: Fixed `cross_workflow::refuse` status (`Failed` not `Completed`) and added transitive cycle detection in `admit_cross_targets` preflight.
-- [x] **P4-07 (`noko-observe`)**: Wired `ProgressDigest::gate_visit_counts` (`digest.rs`) to read actual `noko-runner` metadata with round-trip test (SQLite `changeTracking` & O(N^2) rewrite tracked for Wave 3).
+- [x] **P4-07 (`noko-observe` / `noko-store-sqlite` / `noko-specialist` / `noko-distributed`)**: Wired `ProgressDigest::gate_visit_counts` (`digest.rs`); replaced O(N^2) SQLite execution delete-and-reinsert with incremental upsert (`session.rs`), added composite specialist outbox index (`delivery.rs`), and made `WorkerLoop` concurrent for `capacity > 1` (`loop_runner.rs`, Wave 3B).
 
 ### P2/P3 — Clean Break from Riela Models
 - [ ] **P4-08 (`noko-workflow` / `noko-session` / `noko-store-sqlite` / `noko-surface`)**: Replace untyped `Map<String, Value>` node bags with typed node structs; delete `inherit/riela.rs`, `upstream_stall.rs`, `riela_execution.rs`, `schema/riela.rs`, `_rielaInput`/`$rielaSameAs`, and retired `D25` rows in `noko-surface`.
@@ -80,10 +80,10 @@ This checklist consolidates the divide-and-conquer `gemini-4-neon` audit across 
 
 ### P1 — Atomicity, Locking & Safety Bugs
 - [x] **P5-01 (`noko-dirtxn`)**: Make `GenerationJournalStore::read(&self)` strictly read-only (never delete `.tmp-*` on read, `journal.rs:75-81`); verify inode identity after `flock` in `TargetLock::acquire` (`lock.rs:33-70`).
-- [x] **P5-02 (`noko-retention`)**: Bound directory recursion depth (`MAX_DIRECTORY_DEPTH`) and fix `tree_bytes("")` leading-slash bug (`gc.rs:6-49`); merge instead of clobbering `NOKO_RETENTION` env override (`config.rs:176-180`).
-- [x] **P5-03 (`noko-work`)**: Fix `expires == now` dead zone and clock-skew permanent fencing block (`now.max(snapshot.updated_at)`, `orphan.rs:162-167, 219-221`).
+- [x] **P5-02 (`noko-retention`)**: Bound directory recursion depth (`MAX_DIRECTORY_DEPTH`), fixed `tree_bytes("")` leading-slash bug (`gc.rs:6-49`), merged `NOKO_RETENTION` env override, and purged `.riela` / `RIELA_*` / `refs/riela/*` / `riela-temporary-snapshot-` fallbacks (Wave 4B).
+- [x] **P5-03 (`noko-work`)**: Fixed `expires == now` dead zone and clock-skew permanent fencing block (`now.max(snapshot.updated_at)`, `orphan.rs:162-167, 219-221`) and purged legacy `riela/*` deliverable/handover fallbacks (Wave 4B).
 - [x] **P5-04 (`noko-pkg`)**: Namespaced skill projections so packages never clobber root `AGENTS.md`/`GEMINI.md` (`skills.rs`); added `#[serde(deny_unknown_fields)]` to `lockfile.rs`; threaded `CancellationToken` into `github.rs::run_git`.
-- [x] **P5-05 (`noko-registry`)**: Fixed deactivated-shadow fallthrough (`catalog.rs`, `parent.rs`) and stopped read-only parent lookup from creating/mutating `catalog.home` on disk.
+- [x] **P5-05 (`noko-registry` / `noko-dirtxn`)**: Fixed deactivated-shadow fallthrough (`catalog.rs`, `parent.rs`), stopped read-only parent lookup from mutating `catalog.home`, and purged `$rielaRetain`, `.riela-transaction`, and legacy predecessor consolidation shims (Wave 4B).
 - [ ] **P5-06 (`noko-dirtxn` / `noko-work`)**: Standardize on single-file self-checksummed JSON envelopes (dropping sidecar split-brain); anchor `TargetLock` to store root; migrate `noko-work` lease timestamps to `INTEGER` epoch ms and single-source relational columns.
 
 ---
@@ -91,12 +91,12 @@ This checklist consolidates the divide-and-conquer `gemini-4-neon` audit across 
 ## Phase 6: Services (`crates/services/*`)
 
 ### P1 — Security & Reliability Bugs
-- [x] **P6-01 (`noko-sandbox`)**: Fix `seatbelt.rs:135,152` `literal` -> `subpath` for reserved-owner unix-socket denies; add `noexec,nosuid,nodev` to tmpfs mounts; anchor Docker `container ls` filter (`name=^/{name}$`).
+- [x] **P6-01 (`noko-sandbox`)**: Fixed `seatbelt.rs:135,152` `literal` -> `subpath` for reserved-owner unix-socket denies; added `noexec,nosuid,nodev` to tmpfs mounts; anchored Docker `container ls` filter (`name=^/{name}$`); denied Seatbelt `process-exec` on writable/staging paths for build hooks and dropped `WorkerCommandName::Riela` (Wave 3C).
 - [x] **P6-02 (`noko-events`)**: Fix `serve.rs:140-183` so sensitive event sources restart with bounded exponential backoff on transient runtime errors instead of hanging forever awaiting `receiver.changed()`.
 - [x] **P6-03 (`noko-adapter`)**: Fix `deduplicated()` (`agent_routes/prompt.rs:123-130`) so `latest.payload` is only elided when equal to `messages.last().payload` (eliminates silent data corruption).
 - [x] **P6-04 (`noko-plugin`)**: Validate `user` `denied_commands` unconditionally in `exec_config::effective` (`exec_config.rs:5-47`).
 - [x] **P6-05 (`noko-sandbox` Linux Container & Guest Paths)**: Added Linux `GuestSettings` (`workingDirectory`, ephemeral scratch tmpfs) + custom Podman endpoint support (`container_run/linux.rs`) and synthetic guest paths in `unshared_command` (`container_run/command.rs`).
-- [x] **P6-06 (`noko-server` / `noko-graphql`)**: Split `GraphqlPrincipal` into disjoint `Host(HostPrincipal) | Plugin(AuthenticatedPluginInvocation)` (eliminating `Scope::Admin` privilege inversion on plugin tokens); stopped swallowing `ApiKeyError::Corrupt | Unavailable` as `401`.
+- [x] **P6-06 (`noko-server` / `noko-graphql` / `noko-hook` / `noko-telemetry`)**: Split `GraphqlPrincipal` into disjoint `Host(HostPrincipal) | Plugin(AuthenticatedPluginInvocation)`; stopped swallowing `ApiKeyError::Corrupt | Unavailable` as `401`; added stat-cached `ApiKeyStore` and dropped `x-riela-*` headers, `share/riela/web`, and `RIELA_*` env fallbacks (Wave 3C).
 - [x] **P6-07 (`noko-publicweb` / `noko-plugin`)**: Included non-default `:port` in `Host` header + cached `rustls::ClientConfig` (`noko-publicweb`); verified `binary_digest` against winning resolved store only (`noko-plugin`).
 
 ---
@@ -108,7 +108,7 @@ This checklist consolidates the divide-and-conquer `gemini-4-neon` audit across 
 - [x] **P7-02 (`src/cli/mod.rs`)**: Fix `--help` resolution when preceded by flags (`mod.rs:63-102`); fix `noko serve status`/`health`/`overview`/`graphql` signal routing to `OneShot` instead of long-running `Server` (`mod.rs:139-149`).
 - [ ] **P7-03 (`src/composition/serve/tui_monitor.rs`)**: Combine drain-check and `reserve_restart` into a single atomic `BEGIN IMMEDIATE` transaction (`tui_monitor.rs:75-118` — pending merge of `tui_monitor.rs` from `noko-impl-07`).
 - [ ] **P7-04 (`noko-app-core` / `src/commands/plugin.rs`)**: Unify `PluginTrustTier` and `PluginBinaryTier` so `Emit` never silently maps to `Admin`.
-- [ ] **P7-05 (`noko-orchestrator` / `noko-tui` / `noko-archtest`)**: Offload sync SQLite/fs in `DroneSupervisor` and `tui_monitor` via `spawn_blocking`; replace untyped `Value` scraping in `noko-tui` with typed DTOs; add `crates/tui` and `crates/app` layer rules in `noko-archtest`; delete `src/cli/intent_compat.rs` and `TopLevel::Routine` stdout-JSON quirk; resolve `AMB-09` OpenCode contradiction; split 980–998 line files.
+- [~] **P7-05 (`noko-orchestrator` / `noko-tui` / `noko-archtest`)**: Added `crates/tui` and `crates/app` layer rules in `noko-archtest` and removed `intent_compat` / `TopLevel::Routine` stdout-JSON quirk in `src/cli/mod.rs` (Wave 3C); remaining `DroneSupervisor`/`tui_monitor` `spawn_blocking` & typed TUI DTOs pending `noko-impl-07` merge.
 
 ### Queued `P11-FX-*` Clean-Break Disposition
 - [-] **`P11-FX-PARITY-FINAL` & Riela 58-package sweeps**: **DROP** — replace Riela-vs-Noko diff matrix with Noko-native E2E/contract tests (`D15`/`D25`).
