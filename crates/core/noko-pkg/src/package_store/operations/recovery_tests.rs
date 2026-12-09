@@ -60,15 +60,13 @@ fn public_writable_read_recovers_a_prepared_install_without_materializations() {
         after_lock_digest: raw_digest(&plan.lock_bytes),
         lock_authority: Some(LockAuthority {
             root: admin.to_str().unwrap().into(),
-            selector: LockSelector::Canonical,
-            legacy_source_digest: None,
         }),
         flat_authority: None,
         assembly: None,
         target_retirement: None,
         targets: vec![target],
     };
-    store_txn::TransactionRoots::new(&scope_root, &lock_root, LockSelector::Canonical)
+    store_txn::TransactionRoots::new(&scope_root, &lock_root)
         .with_skill_scope(SkillScope::Project {
             working_directory: &project,
         })
@@ -172,7 +170,7 @@ fn public_removal_reopens_after_the_last_authority_backup_was_retired() {
     let mutation = store.begin(false).unwrap();
     let plan = mutation.before.plan_remove("fixture").unwrap();
     let (mut record, authorized) = removal_record(&mutation, "fixture", &plan.lock_bytes).unwrap();
-    store_txn::TransactionRoots::new(&mutation.scope, &mutation.lockfile, LockSelector::Canonical)
+    store_txn::TransactionRoots::new(&mutation.scope, &mutation.lockfile)
         .with_skill_scope(skill_scope)
         .bind_flat_authority(&mutation.guard, &mut record, &authorized)
         .unwrap();
@@ -249,66 +247,67 @@ fn public_removal_reopens_after_the_last_authority_backup_was_retired() {
     }
 }
 
-#[test]
-fn public_writable_reopen_recovers_interrupted_legacy_removal() {
-    use std::os::unix::fs::MetadataExt;
-    const LEGACY: &[u8] = br#"{"lockfileVersion":1,"generatedBy":"riela","packages":{"alpha":{"name":"alpha","kind":"node-addon","checksum":"old","checksumAlgorithm":"md5","source":{"kind":"github","gitRevision":"0123456789012345678901234567890123456789"},"dependencies":[],"addons":[{"name":"legacy","version":"1"}]}}}"#;
-    const PAYLOAD: &[u8] = b"opaque legacy package bytes";
-    const RECEIPT: &[u8] = b"opaque legacy receipt bytes";
-
-    let temp = tempfile::tempdir().unwrap();
-    let project = temp.path().canonicalize().unwrap();
+/// Install the `fixture` plugin into a fresh project with a separate lock root.
+fn installed_fixture(
+    project: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf, PackageStore<'_>) {
     let scope = project.join(".noko");
     let admin = project.join("admin");
-    fs::create_dir(&scope).unwrap();
+    let source = project.join("source");
     fs::create_dir(&admin).unwrap();
-    let scope_root = Root::open(&scope, true, None).unwrap();
-    let lock_root = Root::open(&admin, true, None).unwrap();
-    scope_root.mkdir_at("packages", 0o700).unwrap();
-    let packages = scope_root.open_dir("packages").unwrap();
-    packages.mkdir_at("alpha", 0o700).unwrap();
-    packages
-        .write_atomic("alpha/payload", PAYLOAD, 0o600)
-        .unwrap();
-    packages.mkdir_at(".pkg-admissions", 0o700).unwrap();
-    packages
-        .write_atomic(".pkg-admissions/alpha.json", RECEIPT, 0o600)
-        .unwrap();
-    lock_root
-        .write_atomic("riela-lock.json", LEGACY, 0o600)
-        .unwrap();
-    let legacy_path = admin.join("riela-lock.json");
-    let legacy_inode = fs::metadata(&legacy_path).unwrap().ino();
-    assert!(
-        LockFile::decode(LEGACY).unwrap().packages["alpha"]
-            .trusted_digest()
-            .is_err()
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        source.join("noko-plugin.toml"),
+        b"id='fixture'\nname='Fixture'\nversion='1.0.0'\n",
+    )
+    .unwrap();
+    fs::write(source.join("payload"), PAYLOAD).unwrap();
+    let package = crate::materialize::source(&source, project, None).unwrap();
+    let store = PackageStore::new(
+        StoreConfig::with_lockfile_root(scope.clone(), admin.clone()),
+        SkillScope::Project {
+            working_directory: project,
+        },
     );
+    store
+        .install(
+            &[InstallSource {
+                materialized: &package,
+                expected_digest: package.inspection().digest(),
+                branch: None,
+            }],
+            OperationOptions::default(),
+            |_| true,
+        )
+        .unwrap();
+    (scope, admin, store)
+}
 
+const PAYLOAD: &[u8] = b"fixture package bytes";
+
+fn bytes_and_inode(path: &std::path::Path) -> (Vec<u8>, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (fs::read(path).unwrap(), fs::metadata(path).unwrap().ino())
+}
+
+#[test]
+fn public_writable_reopen_recovers_an_interrupted_removal() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().canonicalize().unwrap();
+    let (scope, admin, store) = installed_fixture(&project);
     let skills = SkillScope::Project {
         working_directory: &project,
     };
-    let store = PackageStore::new(
-        StoreConfig::with_lockfile_root(scope.clone(), admin.clone()),
-        skills,
-    );
-    drop(StoreGuard::exclusive(packages).unwrap());
+    let lock_path = admin.join("noko-lock.json");
+    let (before, lock_inode) = bytes_and_inode(&lock_path);
+    let receipt_bytes = fs::read(scope.join("packages/.pkg-admissions/fixture.json")).unwrap();
+
     let mutation = store.begin(false).unwrap();
-    assert_eq!(mutation.before.selected_name, Some("riela-lock.json"));
-    let plan = mutation.before.plan_remove("alpha").unwrap();
-    let (mut record, authorized) = removal_record(&mutation, "alpha", &plan.lock_bytes).unwrap();
+    let plan = mutation.before.plan_remove("fixture").unwrap();
+    let (mut record, authorized) = removal_record(&mutation, "fixture", &plan.lock_bytes).unwrap();
     assert_eq!(record.targets.len(), 2);
-    assert_eq!(record.before_lock_digest, None);
-    assert_eq!(
-        record
-            .lock_authority
-            .as_ref()
-            .unwrap()
-            .legacy_source_digest
-            .as_deref(),
-        Some(raw_digest(LEGACY).as_str())
-    );
-    store_txn::TransactionRoots::new(&mutation.scope, &mutation.lockfile, LockSelector::Canonical)
+    assert_eq!(record.before_lock_digest, Some(raw_digest(&before)));
+    store_txn::TransactionRoots::new(&mutation.scope, &mutation.lockfile)
         .with_skill_scope(skills)
         .bind_flat_authority(&mutation.guard, &mut record, &authorized)
         .unwrap();
@@ -331,16 +330,16 @@ fn public_writable_reopen_recovers_interrupted_legacy_removal() {
         .map(|layout| layout.parent.stat_at(&layout.live).unwrap().info.identity)
         .collect();
     let lock_stage = format!(".noko-lock-stage-{}.json", record.transaction_id);
-    mutation
-        .lockfile
-        .write_atomic(&lock_stage, &plan.lock_bytes, 0o600)
-        .unwrap();
+    let lock_backup = format!(".noko-lock-backup-{}.json", record.transaction_id);
+    for (name, bytes) in [(&lock_stage, &plan.lock_bytes), (&lock_backup, &before)] {
+        mutation.lockfile.write_atomic(name, bytes, 0o600).unwrap();
+    }
     mutation.lockfile.sync_dir(SyncMode::FullBarrier).unwrap();
     store_txn::persist_journal(&mutation.guard, &record, &authorized).unwrap();
     record.phase = Phase::ApplyingTrees;
     store_txn::persist_journal(&mutation.guard, &record, &authorized).unwrap();
     // Reproduce the durable engine boundary after the live-to-backup moves,
-    // before publication of the changed canonical lock.
+    // before publication of the changed lock.
     for layout in &layouts {
         layout
             .parent
@@ -352,8 +351,6 @@ fn public_writable_reopen_recovers_interrupted_legacy_removal() {
 
     let journal = scope.join("packages/.pkg-txn.json");
     let staged_lock = admin.join(&lock_stage);
-    let bytes_and_inode =
-        |path: &std::path::Path| (fs::read(path).unwrap(), fs::metadata(path).unwrap().ino());
     let pending = bytes_and_inode(&journal);
     let stage = bytes_and_inode(&staged_lock);
     let payload = layouts[0]
@@ -371,7 +368,7 @@ fn public_writable_reopen_recovers_interrupted_legacy_removal() {
         assert_eq!(bytes_and_inode(&journal), pending);
         assert_eq!(bytes_and_inode(&staged_lock), stage);
         assert_eq!(fs::read(&payload).unwrap(), expected_payload);
-        assert_eq!(fs::read(&receipt).unwrap(), RECEIPT);
+        assert_eq!(fs::read(&receipt).unwrap(), receipt_bytes);
         for (layout, identity) in layouts.iter().zip(&ids) {
             assert!(matches!(layout.parent.stat_at(&layout.live), Err(error) if missing(&error)));
             assert_eq!(
@@ -379,34 +376,28 @@ fn public_writable_reopen_recovers_interrupted_legacy_removal() {
                 *identity
             );
         }
-        assert!(!admin.join("noko-lock.json").exists());
     };
-    let changed_legacy = [LEGACY, b"\n"].concat();
-    fs::write(&legacy_path, &changed_legacy).unwrap();
+    let changed_lock = [before.as_slice(), b"\n"].concat();
+    fs::write(&lock_path, &changed_lock).unwrap();
     assert_rejection_preserves(PAYLOAD);
-    assert_eq!(
-        bytes_and_inode(&legacy_path),
-        (changed_legacy, legacy_inode)
-    );
+    assert_eq!(bytes_and_inode(&lock_path), (changed_lock, lock_inode));
 
-    fs::write(&legacy_path, LEGACY).unwrap();
+    fs::write(&lock_path, &before).unwrap();
     fs::write(&payload, b"changed raw tree").unwrap();
     assert_rejection_preserves(b"changed raw tree");
-    assert_eq!(
-        bytes_and_inode(&legacy_path),
-        (LEGACY.to_vec(), legacy_inode)
-    );
+    assert_eq!(bytes_and_inode(&lock_path), (before.clone(), lock_inode));
     fs::write(&payload, PAYLOAD).unwrap();
 
     for _ in 0..2 {
         store
             .read(true, |_, _, guard, lock| {
-                assert_eq!(lock.selected_name, Some("riela-lock.json"));
-                assert_eq!(lock.selected_bytes.as_deref(), Some(LEGACY));
-                assert_eq!(guard.root().read_file("alpha/payload", 64)?, PAYLOAD);
+                assert_eq!(lock.selected_bytes.as_deref(), Some(before.as_slice()));
+                assert_eq!(guard.root().read_file("fixture/payload", 64)?, PAYLOAD);
                 assert_eq!(
-                    guard.root().read_file(".pkg-admissions/alpha.json", 64)?,
-                    RECEIPT
+                    guard
+                        .root()
+                        .read_file(".pkg-admissions/fixture.json", 64 * 1024)?,
+                    receipt_bytes
                 );
                 Ok(())
             })
@@ -418,12 +409,49 @@ fn public_writable_reopen_recovers_interrupted_legacy_removal() {
             );
             assert!(matches!(layout.parent.stat_at(&layout.backup), Err(error) if missing(&error)));
         }
-        assert_eq!(
-            bytes_and_inode(&legacy_path),
-            (LEGACY.to_vec(), legacy_inode)
-        );
+        assert_eq!(bytes_and_inode(&lock_path), (before.clone(), lock_inode));
         assert!(!journal.exists());
         assert!(!staged_lock.exists());
-        assert!(!admin.join("noko-lock.json").exists());
+        assert!(!admin.join(&lock_backup).exists());
+    }
+}
+
+#[test]
+fn removing_an_unpinned_entry_fails_before_any_journal_or_mutation() {
+    for malformed in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().canonicalize().unwrap();
+        let (scope, admin, store) = installed_fixture(&project);
+        let lock_path = admin.join("noko-lock.json");
+        let mut lock = LockFile::decode(&fs::read(&lock_path).unwrap()).unwrap();
+        let entry = lock.packages.get_mut("fixture").unwrap();
+        if malformed {
+            entry.integrity.as_mut().unwrap().digest = "sha256:short".into();
+        } else {
+            entry.integrity = None;
+        }
+        fs::write(&lock_path, lock.canonical_bytes().unwrap()).unwrap();
+        let before = bytes_and_inode(&lock_path);
+        let names = |path: &std::path::Path| {
+            let mut names: Vec<_> = fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let packages = scope.join("packages");
+        let receipts = packages.join(".pkg-admissions");
+        let state = (names(&packages), names(&receipts), names(&admin));
+
+        assert!(matches!(
+            store.remove("fixture"),
+            Err(StoreError::Lockfile(_))
+        ));
+        assert_eq!((names(&packages), names(&receipts), names(&admin)), state);
+        assert!(!packages.join(".pkg-txn.json").exists());
+        assert_eq!(bytes_and_inode(&lock_path), before);
+        assert_eq!(fs::read(packages.join("fixture/payload")).unwrap(), PAYLOAD);
+        store.read(true, |_, _, _, _| Ok(())).unwrap();
     }
 }

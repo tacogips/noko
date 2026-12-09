@@ -8,25 +8,25 @@ platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
 [[actions]]
 name = "read"
 executable = "noko-x-reader"
-workflow_ids = ["noko/x-read", "riela/x-gateway-read", "riela/x-gateway-reader"]
+workflow_ids = ["noko/x-read"]
 host_scopes = []
 
 [[actions]]
 name = "collect"
 executable = "noko-x-reader"
-workflow_ids = ["noko/x-collect", "riela/x-collect"]
+workflow_ids = ["noko/x-collect"]
 host_scopes = []
 
 [[actions]]
 name = "digest"
 executable = "noko-x-reader"
-workflow_ids = ["noko/x-digest", "riela/x-digest"]
+workflow_ids = ["noko/x-digest"]
 host_scopes = []
 
 [[actions]]
 name = "write"
 executable = "noko-x-writer"
-workflow_ids = ["noko/x-write", "riela/x-gateway-write"]
+workflow_ids = ["noko/x-write"]
 host_scopes = []
 
 [[commands]]

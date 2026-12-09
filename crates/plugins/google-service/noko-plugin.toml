@@ -8,13 +8,13 @@ platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
 [[actions]]
 name = "read"
 executable = "noko-google-service-reader"
-workflow_ids = ["noko/google-service-read", "riela/google-service-gateway-read"]
+workflow_ids = ["noko/google-service-read"]
 host_scopes = []
 
 [[actions]]
 name = "write"
 executable = "noko-google-service-writer"
-workflow_ids = ["noko/google-service-write", "riela/google-service-gateway-write"]
+workflow_ids = ["noko/google-service-write"]
 host_scopes = []
 
 [[actions]]

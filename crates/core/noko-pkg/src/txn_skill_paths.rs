@@ -289,10 +289,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn actual_skill_projections_match_both_journal_mappings() {
-        use crate::{
-            manifest::{ManifestSource, WorkflowManifest},
-            skills::plan_skill_projections,
-        };
+        use crate::{manifest::WorkflowManifest, skills::plan_skill_projections};
         use std::fs;
 
         let temp = tempfile::tempdir().unwrap();
@@ -312,8 +309,9 @@ mod tests {
         }
         let root = noko_fsafe::Root::open(&source, true, None).unwrap();
         let manifest = WorkflowManifest::decode(
-            br#"{"name":"example","skillDirectory":"skills"}"#,
-            ManifestSource::Riela,
+            br#"{"name":"example","version":"1.0.0","skillDirectory":"skills",
+                "integrity":{"algorithm":"sha256","format":"noko-pkg-sha256-v1",
+                "digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}}"#,
         )
         .unwrap();
         let scope = SkillScope::Project {

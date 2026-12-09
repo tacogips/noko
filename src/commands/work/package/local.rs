@@ -439,7 +439,6 @@ impl Command {
                         .map_err(|e| e.to_string())?;
                     let git = noko_pkg::github::git_executable(
                         ctx.env.get("NOKO_GIT_EXECUTABLE").map(Into::into),
-                        ctx.env.get("RIELA_GIT_EXECUTABLE").map(Into::into),
                         ctx.env.get("PATH").map(Into::into),
                         cwd,
                     )
@@ -541,7 +540,6 @@ impl Command {
                         .map_err(|e| e.to_string())?;
                     let git = noko_pkg::github::git_executable(
                         ctx.env.get("NOKO_GIT_EXECUTABLE").map(Into::into),
-                        ctx.env.get("RIELA_GIT_EXECUTABLE").map(Into::into),
                         ctx.env.get("PATH").map(Into::into),
                         cwd,
                     )
@@ -644,7 +642,6 @@ impl Command {
             noko_pkg::github::GitHubSource::parse(self.one()?).map_err(|e| e.to_string())?;
         let git = noko_pkg::github::git_executable(
             ctx.env.get("NOKO_GIT_EXECUTABLE").map(Into::into),
-            ctx.env.get("RIELA_GIT_EXECUTABLE").map(Into::into),
             ctx.env.get("PATH").map(Into::into),
             cwd,
         )
@@ -695,10 +692,7 @@ fn copy_init_tree(source: &Path, destination: &Path) -> Result<(), String> {
     for entry in std::fs::read_dir(source).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
-        if matches!(
-            name.to_str(),
-            Some("noko-package.json" | "riela-package.json")
-        ) {
+        if name.to_str() == Some("noko-package.json") {
             continue;
         }
         let kind = entry.file_type().map_err(|e| e.to_string())?;
@@ -801,7 +795,7 @@ mod tests {
             .mount(&server)
             .await;
         std::fs::create_dir(root.join("registry")).unwrap();
-        std::fs::write(root.join("registry/registry-index.json"), serde_json::to_vec(&serde_json::json!({"packages":[{"name":"fixture","version":"1.0.0","directory":"packages/fixture","archiveURL":"https://example.invalid/fixture.nokopkg","archiveSHA256":hash}]})).unwrap()).unwrap();
+        std::fs::write(root.join("registry/registry-index.json"), serde_json::to_vec(&serde_json::json!({"packages":[{"name":"fixture","version":"1.0.0","directory":"packages/fixture","archiveURL":"https://example.invalid/fixture.nokopkg","archiveSHA256":format!("sha256:{hash}")}]})).unwrap()).unwrap();
         std::fs::create_dir_all(root.join(".noko/workflow-packages")).unwrap();
         std::fs::write(root.join(".noko/workflow-packages/registries.json"), r#"{"registries":[{"id":"local","url":"https://github.com/example/registry","localPath":"registry"}]}"#).unwrap();
         let ctx = Composition {

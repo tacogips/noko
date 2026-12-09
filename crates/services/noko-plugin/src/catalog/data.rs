@@ -72,200 +72,111 @@ pub const BUILTIN_WORKFLOW_IDS: [&str; 68] = [
     "noko/write-intent-store",
 ];
 
-pub(super) const RETAINED: [(&str, OfficialBinding); 29] = [
-    (
-        "gmail-gateway-read",
-        binding("noko/gmail-read", "gmail", "read", "noko-gmail-reader"),
+pub(super) const RETAINED: [OfficialBinding; 27] = [
+    binding("noko/gmail-read", "gmail", "read", "noko-gmail-reader"),
+    binding("noko/gmail-draft", "gmail", "draft", "noko-gmail-draft"),
+    binding("noko/gmail-send", "gmail", "send", "noko-gmail-sender"),
+    binding(
+        "noko/gmail-collect",
+        "gmail",
+        "collect",
+        "noko-gmail-reader",
     ),
-    (
-        "gmail-gateway-reader",
-        binding("noko/gmail-read", "gmail", "read", "noko-gmail-reader"),
+    OfficialBinding {
+        declared_host_scopes: &["kv:read", "kv:write"],
+        ..binding("noko/gmail-digest", "gmail", "digest", "noko-gmail-reader")
+    },
+    binding("noko/x-read", "x", "read", "noko-x-reader"),
+    binding("noko/x-collect", "x", "collect", "noko-x-reader"),
+    binding("noko/x-digest", "x", "digest", "noko-x-reader"),
+    binding(
+        "noko/youtube-read",
+        "youtube",
+        "read",
+        "noko-youtube-reader",
     ),
-    (
-        "gmail-gateway-draft",
-        binding("noko/gmail-draft", "gmail", "draft", "noko-gmail-draft"),
+    binding(
+        "noko/youtube-collect",
+        "youtube",
+        "collect",
+        "noko-youtube-reader",
     ),
-    (
-        "gmail-gateway-sender",
-        binding("noko/gmail-send", "gmail", "send", "noko-gmail-sender"),
+    binding("noko/wrike-read", "wrike", "read", "noko-wrike-reader"),
+    binding("noko/wrike-write", "wrike", "write", "noko-wrike-writer"),
+    binding("noko/wrike-admin", "wrike", "admin", "noko-wrike-admin"),
+    binding(
+        "noko/google-service-read",
+        "google-service",
+        "read",
+        "noko-google-service-reader",
     ),
-    (
-        "gmail-collect",
-        binding(
-            "noko/gmail-collect",
-            "gmail",
-            "collect",
-            "noko-gmail-reader",
-        ),
+    binding(
+        "noko/google-service-write",
+        "google-service",
+        "write",
+        "noko-google-service-writer",
     ),
-    (
-        "gmail-digest",
-        OfficialBinding {
-            declared_host_scopes: &["kv:read", "kv:write"],
-            ..binding("noko/gmail-digest", "gmail", "digest", "noko-gmail-reader")
-        },
+    binding(
+        "noko/google-analytics-read",
+        "google-analytics",
+        "read",
+        "noko-google-analytics-reader",
     ),
-    (
-        "x-gateway-read",
-        binding("noko/x-read", "x", "read", "noko-x-reader"),
+    binding(
+        "noko/google-analytics-write",
+        "google-analytics",
+        "write",
+        "noko-google-analytics-writer",
     ),
-    (
-        "x-gateway-reader",
-        binding("noko/x-read", "x", "read", "noko-x-reader"),
+    binding(
+        "noko/google-analytics-admin",
+        "google-analytics",
+        "admin",
+        "noko-google-analytics-admin",
     ),
-    (
-        "x-collect",
-        binding("noko/x-collect", "x", "collect", "noko-x-reader"),
+    binding(
+        "noko/google-docs-read",
+        "google-documents",
+        "docs-read",
+        "noko-google-docs-reader",
     ),
-    (
-        "x-digest",
-        binding("noko/x-digest", "x", "digest", "noko-x-reader"),
+    binding(
+        "noko/google-docs-write",
+        "google-documents",
+        "docs-write",
+        "noko-google-docs-writer",
     ),
-    (
-        "youtube-gateway-read",
-        binding(
-            "noko/youtube-read",
-            "youtube",
-            "read",
-            "noko-youtube-reader",
-        ),
+    binding(
+        "noko/google-sheet-read",
+        "google-documents",
+        "sheet-read",
+        "noko-google-sheet-reader",
     ),
-    (
-        "youtube-collect",
-        binding(
-            "noko/youtube-collect",
-            "youtube",
-            "collect",
-            "noko-youtube-reader",
-        ),
+    binding(
+        "noko/google-sheet-write",
+        "google-documents",
+        "sheet-write",
+        "noko-google-sheet-writer",
     ),
-    (
-        "wrike-gateway-read",
-        binding("noko/wrike-read", "wrike", "read", "noko-wrike-reader"),
+    binding(
+        "noko/google-drive-read",
+        "google-documents",
+        "drive-read",
+        "noko-google-drive-reader",
     ),
-    (
-        "wrike-gateway-write",
-        binding("noko/wrike-write", "wrike", "write", "noko-wrike-writer"),
+    binding(
+        "noko/google-drive-write",
+        "google-documents",
+        "drive-write",
+        "noko-google-drive-writer",
     ),
-    (
-        "wrike-gateway-admin",
-        binding("noko/wrike-admin", "wrike", "admin", "noko-wrike-admin"),
-    ),
-    (
-        "google-service-gateway-read",
-        binding(
-            "noko/google-service-read",
-            "google-service",
-            "read",
-            "noko-google-service-reader",
-        ),
-    ),
-    (
-        "google-service-gateway-write",
-        binding(
-            "noko/google-service-write",
-            "google-service",
-            "write",
-            "noko-google-service-writer",
-        ),
-    ),
-    (
-        "google-analytics-gateway-read",
-        binding(
-            "noko/google-analytics-read",
-            "google-analytics",
-            "read",
-            "noko-google-analytics-reader",
-        ),
-    ),
-    (
-        "google-analytics-gateway-write",
-        binding(
-            "noko/google-analytics-write",
-            "google-analytics",
-            "write",
-            "noko-google-analytics-writer",
-        ),
-    ),
-    (
-        "google-analytics-gateway-admin",
-        binding(
-            "noko/google-analytics-admin",
-            "google-analytics",
-            "admin",
-            "noko-google-analytics-admin",
-        ),
-    ),
-    (
-        "google-docs-gateway-read",
-        binding(
-            "noko/google-docs-read",
-            "google-documents",
-            "docs-read",
-            "noko-google-docs-reader",
-        ),
-    ),
-    (
-        "google-docs-gateway-write",
-        binding(
-            "noko/google-docs-write",
-            "google-documents",
-            "docs-write",
-            "noko-google-docs-writer",
-        ),
-    ),
-    (
-        "google-sheet-gateway-read",
-        binding(
-            "noko/google-sheet-read",
-            "google-documents",
-            "sheet-read",
-            "noko-google-sheet-reader",
-        ),
-    ),
-    (
-        "google-sheet-gateway-write",
-        binding(
-            "noko/google-sheet-write",
-            "google-documents",
-            "sheet-write",
-            "noko-google-sheet-writer",
-        ),
-    ),
-    (
-        "google-drive-gateway-read",
-        binding(
-            "noko/google-drive-read",
-            "google-documents",
-            "drive-read",
-            "noko-google-drive-reader",
-        ),
-    ),
-    (
-        "google-drive-gateway-write",
-        binding(
-            "noko/google-drive-write",
-            "google-documents",
-            "drive-write",
-            "noko-google-drive-writer",
-        ),
-    ),
-    (
-        "notion-gateway-read",
-        binding("noko/notion-read", "notion", "read", "noko-notion-reader"),
-    ),
-    (
-        "notion-gateway-write",
-        binding("noko/notion-write", "notion", "write", "noko-notion-writer"),
-    ),
-    (
-        "file-markdown-convert",
-        binding(
-            "noko/file-markdown-convert",
-            "anydoc",
-            "workflow-convert",
-            "noko-anydoc",
-        ),
+    binding("noko/notion-read", "notion", "read", "noko-notion-reader"),
+    binding("noko/notion-write", "notion", "write", "noko-notion-writer"),
+    binding(
+        "noko/file-markdown-convert",
+        "anydoc",
+        "workflow-convert",
+        "noko-anydoc",
     ),
 ];
 
@@ -425,19 +336,4 @@ pub(super) const ADDITIONAL: &[OfficialBinding] = &[
     ),
     binding("noko/x-write", "x", "write", "noko-x-writer"),
     binding("noko/youtube-write", "youtube", "write", "noko-youtube"),
-];
-
-pub(super) const ADDITIONAL_ALIASES: &[(&str, &str)] = &[
-    ("instagram-gateway-read", "instagram-read"),
-    ("instagram-gateway-write", "instagram-write"),
-    ("meta-marketing-gateway-delete", "meta-marketing-delete"),
-    ("meta-marketing-gateway-read", "meta-marketing-read"),
-    ("meta-marketing-gateway-write", "meta-marketing-write"),
-    ("resend-gateway-read", "resend-read"),
-    ("resend-gateway-write", "resend-write"),
-    ("thread-gateway-read", "thread-read"),
-    ("thread-gateway-write", "thread-write"),
-    ("tiktok-business-gateway-read", "tiktok-business-read"),
-    ("tiktok-business-gateway-write", "tiktok-business-write"),
-    ("x-gateway-write", "x-write"),
 ];

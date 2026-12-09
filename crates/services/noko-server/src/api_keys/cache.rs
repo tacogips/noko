@@ -2,7 +2,7 @@
 //!
 //! The cache never relaxes admission: every lookup re-applies the directory and
 //! file policies, and any anomaly is a miss so that the uncached read path
-//! reports the error. Errors, absence and legacy fallbacks are never stored.
+//! reports the error. Errors and absence are never stored.
 
 use std::{
     path::Path,

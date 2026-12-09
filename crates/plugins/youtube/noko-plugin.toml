@@ -8,13 +8,13 @@ platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
 [[actions]]
 name = "read"
 executable = "noko-youtube-reader"
-workflow_ids = ["noko/youtube-read", "riela/youtube-gateway-read"]
+workflow_ids = ["noko/youtube-read"]
 host_scopes = []
 
 [[actions]]
 name = "collect"
 executable = "noko-youtube-reader"
-workflow_ids = ["noko/youtube-collect", "riela/youtube-collect"]
+workflow_ids = ["noko/youtube-collect"]
 host_scopes = []
 
 [[actions]]

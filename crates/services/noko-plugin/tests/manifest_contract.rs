@@ -22,7 +22,7 @@ timeout_seconds = 1800
 name = "list"
 executable = "noko-fixture-reader"
 args = ["list", "value with spaces"]
-workflow_ids = ["noko/fixture-list", "riela/fixture-list"]
+workflow_ids = ["noko/fixture-list", "noko/fixture-enumerate"]
 host_scopes = ["kv:read"]
 description = "List fixture items"
 sandbox = "bubblewrap"
@@ -74,7 +74,7 @@ fn admitted_sections_round_trip_and_preserve_entry_pins() {
     assert_eq!(action.args, ["list", "value with spaces"]);
     assert_eq!(
         action.workflow_ids,
-        ["noko/fixture-list", "riela/fixture-list"]
+        ["noko/fixture-list", "noko/fixture-enumerate"]
     );
     assert_eq!(action.host_scopes, ["kv:read"]);
     assert_eq!(action.sandbox, SandboxMode::Bubblewrap);
@@ -195,13 +195,7 @@ fn invalid_ids_paths_and_excluded_workflows_are_rejected() {
         .is_err()
     );
     assert!(parse_fields("[[startup]]\nname = 'run'\nexecutable = 'bin/./run'\n").is_err());
-    for id in [
-        "kaiba/ambient",
-        "noko/apple-contacts",
-        "riela/apple-contacts",
-        "riela/calendar-search",
-        "riela/event-create",
-    ] {
+    for id in ["kaiba/ambient", "noko/apple-contacts"] {
         let fields =
             format!("[[actions]]\nname = 'run'\nexecutable = 'bin/run'\nworkflow_ids = ['{id}']\n");
         assert_eq!(
@@ -226,6 +220,41 @@ fn invalid_ids_paths_and_excluded_workflows_are_rejected() {
                 field: "actions.workflow_ids"
             })
         );
+    }
+}
+
+#[test]
+fn removed_namespaces_and_gateway_spellings_are_rejected() {
+    for id in [
+        "riela/fixture",
+        "vemna/fixture",
+        "riela/apple-contacts",
+        "vemna/apple-contacts",
+        "riela/calendar-search",
+        "riela/event-create",
+        "riela/web-collect",
+        "riela/gmail-gateway-read",
+        "riela/gmail-gateway-reader",
+        "vemna/gmail-gateway-reader",
+        "riela/x-gateway-write",
+        "vemna/mail-gateway-read",
+        "mail-gateway",
+        "mail-gateway-read",
+        "gmail-gateway-reader",
+    ] {
+        // A canonical sibling must not make a removed spelling admissible.
+        for ids in [format!("'{id}'"), format!("'noko/fixture-run', '{id}'")] {
+            let fields = format!(
+                "[[actions]]\nname = 'run'\nexecutable = 'bin/run'\nworkflow_ids = [{ids}]\n"
+            );
+            assert_eq!(
+                parse_fields(&fields),
+                Err(ManifestError::InvalidField {
+                    field: "actions.workflow_ids"
+                }),
+                "{id}"
+            );
+        }
     }
 }
 
@@ -260,7 +289,7 @@ fn duplicate_entries_and_invalid_limits_are_rejected() {
         })
     );
     let cross_action = format!(
-        "{action_prefix}workflow_ids = ['riela/run']\n[[actions]]\nname = 'second'\nexecutable = 'bin/second'\nworkflow_ids = ['noko/run']\n"
+        "{action_prefix}workflow_ids = ['noko/run']\n[[actions]]\nname = 'second'\nexecutable = 'bin/second'\nworkflow_ids = ['noko/run']\n"
     );
     assert_eq!(
         parse_fields(&cross_action),

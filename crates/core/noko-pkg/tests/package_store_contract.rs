@@ -42,7 +42,7 @@ fn install_at_lockfile_size(excess: usize) {
     use noko_pkg::{
         install_plan::PlanError,
         lockfile::{LockEntry, LockSource},
-        manifest::PackageKind,
+        manifest::{INTEGRITY_FORMAT, ManifestIntegrity, PackageKind},
         package_store::{InstallSource, OperationOptions, PackageStore},
     };
     use std::os::unix::fs::MetadataExt;
@@ -74,9 +74,13 @@ fn install_at_lockfile_size(excess: usize) {
             version: Some(String::new()),
             kind: PackageKind::Plugin,
             registry: None,
-            integrity: None,
-            checksum: None,
-            checksum_algorithm: None,
+            // Removal requires a pinned entry.
+            integrity: Some(ManifestIntegrity {
+                algorithm: "sha256".into(),
+                format: Some(INTEGRITY_FORMAT.into()),
+                digest: format!("sha256:{}", "0".repeat(64)),
+                signatures: None,
+            }),
             source: LockSource {
                 kind: "Installed".into(),
                 reference: None,
@@ -186,7 +190,7 @@ fn recovery_holds_the_same_lock_and_then_reads_under_shared() {
 }
 
 #[test]
-fn separate_lock_root_preserves_legacy_and_canonical_bytes() {
+fn separate_lock_root_ignores_riela_lock_and_preserves_canonical_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let scope = dir.path().join(".noko");
     fs::create_dir(&scope).unwrap();
@@ -196,17 +200,20 @@ fn separate_lock_root_preserves_legacy_and_canonical_bytes() {
         scope.canonicalize().unwrap(),
         dir.path().canonicalize().unwrap(),
     );
-    let legacy = b"{\"lockfileVersion\":1,\"generatedBy\":\"riela\",\"packages\":{}}\n";
-    fs::write(dir.path().join("riela-lock.json"), legacy).unwrap();
+    let ignored = b"{\"lockfileVersion\":1,\"generatedBy\":\"riela\",\"packages\":{}}\n";
+    fs::write(dir.path().join("riela-lock.json"), ignored).unwrap();
     read_consistent(
         &config,
         false,
         |_, _| unreachable!(),
         |_, _, snapshot| {
-            assert_eq!(snapshot.selected_name, Some("riela-lock.json"));
-            assert_eq!(snapshot.selected_bytes.as_deref(), Some(legacy.as_slice()));
+            assert_eq!(snapshot.selected_name, None);
+            assert_eq!(snapshot.selected_bytes, None);
             assert_eq!(snapshot.canonical_bytes, None);
-            assert_eq!(snapshot.plan_ci(&[])?.lock_bytes, legacy);
+            assert!(matches!(
+                snapshot.replay_requests(),
+                Err(StoreError::InvalidLock)
+            ));
             Ok(())
         },
     )
@@ -233,7 +240,7 @@ fn separate_lock_root_preserves_legacy_and_canonical_bytes() {
     .unwrap();
     assert_eq!(
         fs::read(dir.path().join("riela-lock.json")).unwrap(),
-        legacy
+        ignored
     );
     assert_eq!(
         fs::read(dir.path().join("noko-lock.json")).unwrap(),
@@ -712,8 +719,10 @@ fn public_external_skill_updates_preserve_healthy_projection_and_require_explici
 }
 
 #[test]
-fn public_legacy_replay_keeps_exact_bytes_then_changed_update_writes_canonical() {
+fn public_replay_keeps_exact_bytes_then_changed_update_rewrites_the_lock() {
+    use noko_pkg::installed::InstalledReader;
     use noko_pkg::package_store::{InstallSource, OperationOptions, PackageStore};
+    use noko_registry::catalog::CatalogScope;
     use std::os::unix::fs::MetadataExt;
 
     let temporary = tempfile::tempdir().unwrap();
@@ -723,9 +732,9 @@ fn public_legacy_replay_keeps_exact_bytes_then_changed_update_writes_canonical()
     let admin = project.join("admin");
     fs::create_dir_all(&packages).unwrap();
     fs::create_dir(&admin).unwrap();
-    fs::write(packages.join(".packages.lock"), b"legacy guard").unwrap();
+    fs::write(packages.join(".packages.lock"), b"persistent guard").unwrap();
     let source = project.join("source");
-    write_plugin(&source, "1.0.0", b"legacy install");
+    write_plugin(&source, "1.0.0", b"first install");
     let first = materialize::source(&source, &project, None).unwrap();
     let plan = plan_upsert(
         &LockFile::default(),
@@ -738,13 +747,15 @@ fn public_legacy_replay_keeps_exact_bytes_then_changed_update_writes_canonical()
         }],
     )
     .unwrap();
-    let legacy_bytes = [b"\n  ".as_slice(), &plan.lock_bytes, b"  \n"].concat();
-    let legacy = admin.join("riela-lock.json");
-    fs::write(&legacy, &legacy_bytes).unwrap();
-    let identity = fs::metadata(&legacy).unwrap().ino();
+    let padded = [b"\n  ".as_slice(), &plan.lock_bytes, b"  \n"].concat();
     let canonical = admin.join("noko-lock.json");
+    fs::write(&canonical, &padded).unwrap();
+    let identity = fs::metadata(&canonical).unwrap().ino();
+    let ignored = admin.join("riela-lock.json");
+    fs::write(&ignored, b"ignored lock").unwrap();
+    let ignored_identity = fs::metadata(&ignored).unwrap().ino();
     let store = PackageStore::new(
-        StoreConfig::with_lockfile_root(scope, admin),
+        StoreConfig::with_lockfile_root(scope, admin.clone()),
         SkillScope::Project {
             working_directory: &project,
         },
@@ -753,12 +764,11 @@ fn public_legacy_replay_keeps_exact_bytes_then_changed_update_writes_canonical()
     store
         .ci(&requests, &[&first], OperationOptions::default(), |_| false)
         .unwrap();
-    assert_eq!(fs::read(&legacy).unwrap(), legacy_bytes);
-    assert_eq!(fs::metadata(&legacy).unwrap().ino(), identity);
-    assert!(!canonical.exists());
+    assert_eq!(fs::read(&canonical).unwrap(), padded);
+    assert_eq!(fs::metadata(&canonical).unwrap().ino(), identity);
     assert_eq!(
         fs::read(packages.join("fixture/payload")).unwrap(),
-        b"legacy install"
+        b"first install"
     );
 
     write_plugin(&source, "2.0.0", b"canonical update");
@@ -776,15 +786,23 @@ fn public_legacy_replay_keeps_exact_bytes_then_changed_update_writes_canonical()
             |_| false,
         )
         .unwrap();
-    assert_eq!(fs::read(&legacy).unwrap(), legacy_bytes);
-    assert_eq!(fs::metadata(&legacy).unwrap().ino(), identity);
+    assert_eq!(fs::read(&ignored).unwrap(), b"ignored lock");
+    assert_eq!(fs::metadata(&ignored).unwrap().ino(), ignored_identity);
     assert_eq!(
         fs::read(packages.join("fixture/payload")).unwrap(),
         b"canonical update"
     );
-    let lock = LockFile::decode(&fs::read(canonical).unwrap()).unwrap();
+    let updated = fs::read(&canonical).unwrap();
+    let lock = LockFile::decode(&updated).unwrap();
     assert_eq!(lock.packages["fixture"].version.as_deref(), Some("2.0.0"));
     assert!(!packages.join(".pkg-txn.json").exists());
+
+    // A trusted lock under the retired name grants no installed admission.
+    let reader = InstalledReader::new(packages, admin);
+    assert!(reader.inspect("fixture", CatalogScope::Project).is_ok());
+    fs::rename(&canonical, &ignored).unwrap();
+    assert!(reader.inspect("fixture", CatalogScope::Project).is_err());
+    assert_eq!(fs::read(&ignored).unwrap(), updated);
 }
 
 #[test]

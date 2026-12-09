@@ -329,7 +329,7 @@ fn multi_chunk_payload() -> Vec<u8> {
 #[test]
 fn ordinary_archives_stream_multichunk_payloads_and_empty_deflate_directories() {
     let bytes = multi_chunk_payload();
-    for extension in ["nokopkg", "rielapkg", "zip"] {
+    for extension in ["nokopkg", "zip"] {
         for method in [Method::Store, Method::Deflate] {
             let temp = tempfile::tempdir().unwrap();
             let mut file = Member::new("package/data", &bytes);

@@ -2,10 +2,8 @@
 
 use noko_pkg::{
     error::DecodeError,
-    integrity::inspect_package,
-    manifest::{
-        INTEGRITY_FORMAT, ManifestError, ManifestSource, PackageKind, WorkflowManifest, read_root,
-    },
+    integrity::{IntegrityError, inspect_package},
+    manifest::{INTEGRITY_FORMAT, ManifestError, ManifestSource, WorkflowManifest, read_root},
     plugin_manifest::PluginManifest,
 };
 use serde_json::{Value, json};
@@ -24,7 +22,7 @@ fn current() -> Value {
 }
 
 fn decode(value: &Value) -> Result<WorkflowManifest, ManifestError> {
-    WorkflowManifest::decode(&serde_json::to_vec(value).unwrap(), ManifestSource::Noko)
+    WorkflowManifest::decode(&serde_json::to_vec(value).unwrap())
 }
 
 #[test]
@@ -38,7 +36,7 @@ fn current_manifest_binds_complete_typed_metadata_and_omits_only_self_referentia
         "homepage": "https://example.invalid/pkg",
         "repository": "https://example.invalid/source",
         "registry": "upstream",
-        "minimumRielaVersion": "0.1.0",
+        "minNokoVersion": "0.1.0",
         "tags": [],
         "authors":["Author"],
         "examples":["sample"],
@@ -82,43 +80,36 @@ fn current_manifest_binds_complete_typed_metadata_and_omits_only_self_referentia
     assert_eq!(metadata["environmentVariables"][1]["secret"], false);
     assert!(metadata.get("integrity").is_none());
     assert_eq!(
-        WorkflowManifest::decode(&manifest.encode_noko().unwrap(), ManifestSource::Noko).unwrap(),
+        WorkflowManifest::decode(&manifest.encode_noko().unwrap()).unwrap(),
         manifest
     );
 }
 
 #[test]
 fn package_and_workflow_tags_distinguish_absence_from_malformed_values() {
-    for source in [ManifestSource::Noko, ManifestSource::Riela] {
-        let mut manifest = match source {
-            ManifestSource::Noko => current(),
-            ManifestSource::Riela => json!({"name": "legacy"}),
-        };
-        manifest["workflow"] = json!({"description": "default workflow"});
-        manifest["workflows"] = json!(["flows/one", {"description": "another workflow"}]);
-        let decode =
-            |wire: &Value| WorkflowManifest::decode(&serde_json::to_vec(wire).unwrap(), source);
-        for path in ["", "/workflow", "/workflows/1"] {
-            let metadata = decode(&manifest).unwrap().canonical_metadata().unwrap();
-            assert!(metadata.pointer(path).unwrap().get("tags").is_none());
+    let mut manifest = current();
+    manifest["workflow"] = json!({"description": "default workflow"});
+    manifest["workflows"] = json!(["flows/one", {"description": "another workflow"}]);
+    for path in ["", "/workflow", "/workflows/1"] {
+        let metadata = decode(&manifest).unwrap().canonical_metadata().unwrap();
+        assert!(metadata.pointer(path).unwrap().get("tags").is_none());
 
-            for tags in [Value::Null, json!("string"), json!(["tag", 7])] {
-                let mut malformed = manifest.clone();
-                malformed.pointer_mut(path).unwrap()["tags"] = tags.clone();
-                assert!(
-                    matches!(
-                        decode(&malformed),
-                        Err(ManifestError::Decode(DecodeError::Invalid(_)))
-                    ),
-                    "{source:?} {path}/tags: {tags}"
-                );
-            }
-            for tags in [json!([]), json!(["tag"])] {
-                let mut explicit = manifest.clone();
-                explicit.pointer_mut(path).unwrap()["tags"] = tags.clone();
-                let canonical = decode(&explicit).unwrap().canonical_metadata().unwrap();
-                assert_eq!(canonical.pointer(path).unwrap()["tags"], tags);
-            }
+        for tags in [Value::Null, json!("string"), json!(["tag", 7])] {
+            let mut malformed = manifest.clone();
+            malformed.pointer_mut(path).unwrap()["tags"] = tags.clone();
+            assert!(
+                matches!(
+                    decode(&malformed),
+                    Err(ManifestError::Decode(DecodeError::Invalid(_)))
+                ),
+                "{path}/tags: {tags}"
+            );
+        }
+        for tags in [json!([]), json!(["tag"])] {
+            let mut explicit = manifest.clone();
+            explicit.pointer_mut(path).unwrap()["tags"] = tags.clone();
+            let canonical = decode(&explicit).unwrap().canonical_metadata().unwrap();
+            assert_eq!(canonical.pointer(path).unwrap()["tags"], tags);
         }
     }
 }
@@ -142,10 +133,7 @@ fn current_manifest_emits_canonical_digest_text_before_decode() {
     assert_eq!(manifest.integrity.as_ref().unwrap().digest, UPPERCASE);
 
     manifest.integrity.as_mut().unwrap().digest = LOWERCASE.into();
-    assert_eq!(
-        WorkflowManifest::decode(&encoded, ManifestSource::Noko).unwrap(),
-        manifest
-    );
+    assert_eq!(WorkflowManifest::decode(&encoded).unwrap(), manifest);
 }
 
 #[test]
@@ -192,67 +180,76 @@ fn malformed_and_duplicate_manifests_keep_typed_decode_errors() {
     ));
     let duplicate = br#"{"name":"first","name":"second"}"#;
     assert!(matches!(
-        WorkflowManifest::decode(duplicate, ManifestSource::Riela),
+        WorkflowManifest::decode(duplicate),
         Err(ManifestError::Decode(DecodeError::Invalid(_)))
-    ));
-
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().canonicalize().unwrap();
-    assert!(read_root(&path).unwrap().is_none());
-    fs::write(path.join("riela-package.json"), br#"{"name":"legacy"}"#).unwrap();
-    assert_eq!(read_root(&path).unwrap().unwrap().0, ManifestSource::Riela);
-    fs::write(path.join("noko-package.json"), b"malformed current file").unwrap();
-    assert!(matches!(
-        read_root(&path),
-        Err(ManifestError::DuplicateManifest)
     ));
 }
 
 #[test]
-fn legacy_native_bundles_are_metadata_only_and_legacy_md5_never_emits() {
-    let raw = br#"{"name":"legacy","version":"1.0.0","kind":"node-addon","checksum":"900150983cd24fb0d6963f7d28e17f72","checksumAlgorithm":"md5","addons":[{"name":"example","version":"1","sourcePath":"bin/example.bundle","execution":{"kind":"native-bundle","abiVersion":1,"bundleIdentifier":"example.bundle","codeSignatureRequirement":"identifier example.bundle"}}]}"#;
-    let parsed = WorkflowManifest::decode(raw, ManifestSource::Riela).unwrap();
-    assert_eq!(parsed.kind, PackageKind::Plugin);
-    assert!(parsed.verify_legacy_payload(ManifestSource::Riela, b"abc"));
-    assert!(!parsed.verify_legacy_payload(ManifestSource::Riela, b"abd"));
-    assert!(!parsed.verify_legacy_payload(ManifestSource::Noko, b"abc"));
-    assert!(parsed.encode_noko().is_err());
-    let inspections = parsed.native_bundle_inspections();
-    assert_eq!(inspections.len(), 1);
-    assert_eq!(inspections[0].cache_status, "unsupported_legacy_dlopen");
-    assert_eq!(
-        inspections[0].source_path.as_deref(),
-        Some("bin/example.bundle")
-    );
-    assert_eq!(inspections[0].abi_version, Some(1));
+fn riela_package_files_are_never_recognized_as_manifests() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap();
+    assert!(read_root(&path).unwrap().is_none());
+    let ignored = serde_json::to_vec(&current()).unwrap();
+    fs::write(path.join("riela-package.json"), &ignored).unwrap();
+    assert!(read_root(&path).unwrap().is_none());
     assert!(matches!(
-        parsed.require_execution_supported(),
-        Err(ManifestError::UnsupportedNativeBundle)
+        inspect_package(&path),
+        Err(IntegrityError::Manifest(ManifestError::InvalidManifest(message)))
+            if message == "package manifest missing"
     ));
+    fs::write(path.join("noko-package.json"), &ignored).unwrap();
+    assert_eq!(read_root(&path).unwrap().unwrap().0, ManifestSource::Noko);
+    assert_eq!(fs::read(path.join("riela-package.json")).unwrap(), ignored);
+}
 
-    let scratch = tempfile::tempdir().unwrap();
-    let path = scratch.path().canonicalize().unwrap();
-    fs::write(path.join("riela-package.json"), raw).unwrap();
-    let inspected = inspect_package(&path).unwrap();
+#[test]
+fn retired_manifest_keys_and_unformatted_integrity_are_rejected() {
+    for (key, value) in [
+        ("minimumRielaVersion", json!("0.1.0")),
+        ("checksum", json!("900150983cd24fb0d6963f7d28e17f72")),
+        ("checksumAlgorithm", json!("md5")),
+    ] {
+        let mut wire = current();
+        wire[key] = value;
+        assert!(
+            matches!(
+                decode(&wire),
+                Err(ManifestError::Decode(DecodeError::UnsupportedKey { path, key: found }))
+                    if path == "/" && found == key
+            ),
+            "{key}"
+        );
+    }
+    let mut wire = current();
+    wire["integrity"].as_object_mut().unwrap().remove("format");
     assert!(matches!(
-        inspected.registry_view(None),
-        Err(ManifestError::UnsupportedNativeBundle)
+        decode(&wire),
+        Err(ManifestError::InvalidManifest(_))
     ));
-    assert_eq!(fs::read(path.join("riela-package.json")).unwrap(), raw);
+}
 
-    let legacy = WorkflowManifest::decode(
-        &serde_json::to_vec(&json!({
-            "name":"legacy",
-            "integrity":{"digestAlgorithm":"sha256","digest":format!("sha256:{}", "a".repeat(64))}
-        }))
-        .unwrap(),
-        ManifestSource::Riela,
-    )
-    .unwrap();
-    assert_eq!(
-        legacy.integrity.unwrap().format.as_deref(),
-        Some(INTEGRITY_FORMAT)
-    );
+#[test]
+fn native_bundle_declarations_are_rejected_at_decode() {
+    for (field, value) in [
+        (
+            "plugins",
+            json!([{"name":"example","version":"1","sourcePath":"bin/example.bundle",
+                "execution":{"kind":"native-bundle","abiVersion":1}}]),
+        ),
+        (
+            "dependencies",
+            json!([{"packageId":"dep",
+                "plugins":[{"name":"native","version":"1","executionKind":"native-bundle"}]}]),
+        ),
+    ] {
+        let mut wire = current();
+        wire[field] = value;
+        assert!(
+            matches!(decode(&wire), Err(ManifestError::UnsupportedNativeBundle)),
+            "{field}"
+        );
+    }
 }
 
 #[test]

@@ -57,8 +57,7 @@ struct Mutation {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Process {
-    #[serde(alias = "nestedNoko")]
-    nested_riela: Option<String>,
+    nested_noko: Option<String>,
     nested_codex: Option<String>,
     allowed_backends: Option<Vec<String>>,
 }
@@ -185,9 +184,9 @@ pub fn evaluate_loop_readiness(metadata: &WorkflowLoop) -> Vec<Issue> {
         ),
         Some(process) => {
             check(
-                present(process.nested_riela.as_deref()),
-                "workflow.loop.policies.process.nestedRiela",
-                "required loop packages must declare nested Riela policy",
+                present(process.nested_noko.as_deref()),
+                "workflow.loop.policies.process.nestedNoko",
+                "required loop packages must declare nested Noko policy",
             );
             check(
                 present(process.nested_codex.as_deref()),

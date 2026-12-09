@@ -58,9 +58,6 @@ pub enum ArchiveError {
     /// The computed v1 digest differs from a declared or supplied digest.
     #[error("staged package integrity digest does not match")]
     DigestMismatch,
-    /// A legacy manifest is available for read-only inspection.
-    #[error("legacy riela packages may be inspected but cannot be emitted by checked pack")]
-    LegacyReadOnly,
     /// A package action references an executable outside the hashed payload.
     #[error("staged package contains an action executable outside its verified payload")]
     UncoveredAction,
@@ -91,8 +88,7 @@ pub fn extract_archive(archive: &Path, destination: &Path) -> Result<(), Archive
 /// Extract a package and return the root-level or single wrapped package root.
 ///
 /// Select and inspect the package's typed manifests and workflow definitions
-/// before publication. A caller can inspect legacy packages through this
-/// path. Trusted-digest comparison belongs to the package consumer.
+/// before publication. Trusted-digest comparison belongs to the package consumer.
 pub fn extract_package_archive(
     archive: &Path,
     destination: &Path,

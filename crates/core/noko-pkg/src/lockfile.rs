@@ -6,8 +6,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// The current and legacy on-disk lockfile names, in precedence order.
-pub const LOCKFILE_NAMES: [&str; 2] = ["noko-lock.json", "riela-lock.json"];
+/// The only on-disk lockfile name.
+pub const LOCKFILE_NAME: &str = "noko-lock.json";
 pub(crate) const LOCK_LIMIT: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,10 +39,6 @@ pub struct LockEntry {
     pub registry: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<ManifestIntegrity>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checksum: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checksum_algorithm: Option<String>,
     pub source: LockSource,
     #[serde(default)]
     pub dependencies: Vec<String>,
@@ -86,7 +82,7 @@ pub enum LockfileError {
 }
 
 impl LockFile {
-    /// Decode either current or legacy v1 data without upgrading its trust.
+    /// Strictly decode v1 data without upgrading its trust.
     pub fn decode(bytes: &[u8]) -> Result<Self, LockfileError> {
         let value = strict_json(bytes).map_err(|e| LockfileError::Invalid(e.to_string()))?;
         let lock: Self = serde_json::from_value(value)?;

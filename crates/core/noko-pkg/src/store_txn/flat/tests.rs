@@ -2,7 +2,7 @@ use super::*;
 
 #[path = "preparation_tests.rs"]
 mod preparation_tests;
-use crate::{pkgtxn::LockSelector, skills::SkillScope};
+use crate::skills::SkillScope;
 use noko_fsafe::{FaultHooks, FaultPoint};
 use std::{
     fs,
@@ -45,11 +45,9 @@ impl Fixture {
     }
 
     fn roots<'a>(&'a self, scope: &'a Root, admin: &'a Root) -> TransactionRoots<'a> {
-        TransactionRoots::new(scope, admin, LockSelector::Canonical).with_skill_scope(
-            SkillScope::Project {
-                working_directory: &self.project,
-            },
-        )
+        TransactionRoots::new(scope, admin).with_skill_scope(SkillScope::Project {
+            working_directory: &self.project,
+        })
     }
 
     fn skill_dir(&self) -> PathBuf {
@@ -305,8 +303,7 @@ fn prepared_mixed_restart_rejects_rebound_codex_and_admin_parents() {
         home_directory: &f.project,
         codex_home: Some(codex_home),
     };
-    let original = TransactionRoots::new(&scope, &admin, LockSelector::Canonical)
-        .with_skill_scope(store(&original_codex));
+    let original = TransactionRoots::new(&scope, &admin).with_skill_scope(store(&original_codex));
     let selected = LockFile::default().canonical_bytes().unwrap();
     admin
         .write_atomic(original.name(), &selected, 0o600)
@@ -366,8 +363,7 @@ fn prepared_mixed_restart_rejects_rebound_codex_and_admin_parents() {
     drop(guard);
 
     let reopen = || StoreGuard::exclusive_existing(scope.open_dir("packages").unwrap()).unwrap();
-    let alternate = TransactionRoots::new(&scope, &admin, LockSelector::Canonical)
-        .with_skill_scope(store(&alternate_codex));
+    let alternate = TransactionRoots::new(&scope, &admin).with_skill_scope(store(&alternate_codex));
     assert!(recover(&reopen(), &alternate, &allowed).is_err());
     assert_eq!(fs::read(packages.join(JOURNAL_NAME)).unwrap(), journal);
     assert_eq!(fs::metadata(&staged[0]).unwrap().ino(), stage_inode);
@@ -398,8 +394,8 @@ fn prepared_mixed_restart_rejects_rebound_codex_and_admin_parents() {
     substitute
         .write_atomic("noko-lock.json", &selected, 0o600)
         .unwrap();
-    let substituted_roots = TransactionRoots::new(&scope, &substitute, LockSelector::Canonical)
-        .with_skill_scope(store(&original_codex));
+    let substituted_roots =
+        TransactionRoots::new(&scope, &substitute).with_skill_scope(store(&original_codex));
     assert!(recover(&reopen(), &substituted_roots, &allowed).is_err());
     assert_eq!(fs::read(packages.join(JOURNAL_NAME)).unwrap(), journal);
     assert_eq!(fs::metadata(&staged[0]).unwrap().ino(), stage_inode);

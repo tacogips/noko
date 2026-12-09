@@ -90,13 +90,11 @@ impl GitHubSource {
 /// Resolve the configured executable using the same precedence for checkout and publish.
 pub fn git_executable(
     noko: Option<OsString>,
-    riela: Option<OsString>,
     path: Option<OsString>,
     cwd: &Path,
 ) -> Result<PathBuf, GitHubError> {
     let executable = noko
         .filter(|v| !v.is_empty())
-        .or_else(|| riela.filter(|v| !v.is_empty()))
         .unwrap_or_else(|| "git".into());
     let p = PathBuf::from(executable);
     if p.components().count() > 1 || p.is_absolute() {
@@ -186,6 +184,9 @@ fn copy_package(src: &Path, dest: &Path, root: bool) -> Result<(), GitHubError> 
 #[derive(Debug, Clone, Default)]
 pub struct GitEnvironment {
     pub noko_git_executable: Option<OsString>,
+    /// Ignored and never consulted. Retained only so that existing struct
+    /// literals keep compiling.
+    #[allow(dead_code)] // Also compiled as a private module by the GitHub contract.
     pub riela_git_executable: Option<OsString>,
     pub path: Option<OsString>,
 }
@@ -202,7 +203,6 @@ pub async fn checkout_from_env(
     let cwd = fs::canonicalize(working_directory)?;
     let executable = git_executable(
         environment.noko_git_executable.clone(),
-        environment.riela_git_executable.clone(),
         environment.path.clone(),
         &cwd,
     )?;
@@ -339,7 +339,6 @@ async fn checkout_inner(
     let package_directory = temporary_root.join("package");
     copy_package(&selected, &package_directory, selected == root)?;
     if !package_directory.join("noko-package.json").is_file()
-        && !package_directory.join("riela-package.json").is_file()
         && !package_directory.join("noko-plugin.toml").is_file()
     {
         return Err(GitHubError::UnsafePackage);

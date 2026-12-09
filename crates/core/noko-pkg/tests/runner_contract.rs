@@ -150,6 +150,21 @@ fn archive_execution_propagates_exit_and_cleans_up_on_success_and_error() {
     assert_eq!(result.exit_code, 1);
     assert_eq!(executor.calls, 2);
     assert!(fs::read_dir(&staging).unwrap().next().is_none());
+
+    let retired = temp.path().join("package.rielapkg");
+    pack_archive(&package, &retired).unwrap();
+    let result = temp_run(
+        PackageSource::Archive(&retired),
+        &options,
+        &environment,
+        &mut executor,
+    );
+    assert_eq!(result.exit_code, 1);
+    assert_eq!(
+        result.error.as_deref(),
+        Some("unsupported archive extension")
+    );
+    assert_eq!(executor.calls, 2);
 }
 
 #[test]

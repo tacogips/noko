@@ -456,7 +456,7 @@ fn run_inner(
         PackageSource::Archive(path) => {
             if !matches!(
                 path.extension().and_then(|v| v.to_str()),
-                Some("nokopkg" | "rielapkg" | "zip")
+                Some("nokopkg" | "zip")
             ) {
                 return Err("unsupported archive extension".into());
             }

@@ -388,9 +388,6 @@ fn error_response(error: PasskeyError) -> Response {
         }
         PasskeyError::StoreUnavailable
         | PasskeyError::OriginMismatch
-        | PasskeyError::MigrationRequired
-        | PasskeyError::MigrationUnsupported
-        | PasskeyError::MigrationConflict
         | PasskeyError::InvalidOrigin => (StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
         _ => (StatusCode::BAD_REQUEST, "invalid_request"),
     };

@@ -4,7 +4,7 @@ use crate::{
     integrity::{IntegrityError, PackageInspection, inspect_pinned_package},
     manifest::{
         EnvironmentVariable, ManifestError, ManifestIntegrity, NOKO_MANIFEST, PLUGIN_MANIFEST,
-        RIELA_MANIFEST, WorkflowSelection, valid_package_name, valid_sha256,
+        WorkflowSelection, valid_package_name, valid_sha256,
     },
     registries::{INDEX_NAME, github_repository, stat_optional, valid_registry_id},
 };
@@ -126,7 +126,6 @@ impl IndexKind {
 #[serde(untagged)]
 pub enum IndexChecksum {
     Text(String),
-    Legacy { algorithm: String, value: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,7 +288,7 @@ fn checked_archive_entry(
         return Err(missing());
     }
     let sha = sha.ok_or_else(missing)?;
-    let hex = sha.strip_prefix("sha256:").unwrap_or(sha);
+    let hex = sha.strip_prefix("sha256:").ok_or_else(missing)?;
     if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(missing());
     }
@@ -531,7 +530,7 @@ fn has_package_markers(root: &Root) -> Result<bool, FsafeError> {
     Ok(root
         .names_at("")?
         .iter()
-        .any(|name| [NOKO_MANIFEST, RIELA_MANIFEST, PLUGIN_MANIFEST].contains(&name.as_str())))
+        .any(|name| [NOKO_MANIFEST, PLUGIN_MANIFEST].contains(&name.as_str())))
 }
 
 fn package_summary(
@@ -614,8 +613,6 @@ fn package_summary(
             .flatten()
             .map(serde_json::to_value)
             .collect::<Result<_, _>>()?;
-        result.checksum = workflow.checksum.clone().map(IndexChecksum::Text);
-        result.checksum_algorithm = workflow.checksum_algorithm.clone();
         result.integrity = workflow
             .integrity
             .as_ref()
@@ -663,22 +660,17 @@ fn package_summary(
         });
     }
     if result.version.is_some() {
-        match package.registry_view(None) {
-            Ok(view) => {
-                result.kind = match view.kind {
-                    PackageKind::Workflow => IndexKind::Workflow,
-                    PackageKind::Combined => IndexKind::Combined,
-                    PackageKind::Plugin => IndexKind::Plugin,
-                };
-                result.workflow_ids = view
-                    .workflows
-                    .into_iter()
-                    .map(|workflow| workflow.id)
-                    .collect();
-            }
-            Err(ManifestError::UnsupportedNativeBundle) => result.kind = IndexKind::Plugin,
-            Err(error) => return Err(error.into()),
-        }
+        let view = package.registry_view(None)?;
+        result.kind = match view.kind {
+            PackageKind::Workflow => IndexKind::Workflow,
+            PackageKind::Combined => IndexKind::Combined,
+            PackageKind::Plugin => IndexKind::Plugin,
+        };
+        result.workflow_ids = view
+            .workflows
+            .into_iter()
+            .map(|workflow| workflow.id)
+            .collect();
     }
     Ok(result)
 }

@@ -3,7 +3,7 @@
 use noko_fsafe::Root;
 use noko_pkg::{
     installed::{InstalledError, InstalledReader},
-    integrity::inspect_package,
+    integrity::{IntegrityError, inspect_package},
     manifest::{INTEGRITY_FORMAT, ManifestError},
     pluginverify::{
         ExpectedPluginDependency, PluginExecutable, PluginStore, PluginVerifyError,
@@ -338,7 +338,7 @@ fn pluginverify_refuses_wrong_pins_ambiguous_stores_and_pending_journals() {
 }
 
 #[test]
-fn pluginverify_distinguishes_shipped_names_and_legacy_metadata_only() {
+fn pluginverify_distinguishes_shipped_names_and_native_bundle_declarations() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
     let shipped = Store::new(&base, "shipped");
@@ -359,47 +359,38 @@ fn pluginverify_distinguishes_shipped_names_and_legacy_metadata_only() {
     );
     assert!(!shipped.tree.join("noko-host-action").exists());
 
-    let legacy = Store::new(&base, "legacy");
-    fs::create_dir(&legacy.tree).unwrap();
-    fs::write(
-        legacy.tree.join("riela-package.json"),
-        br#"{
-        "name":"fixture","version":"1.0.0","kind":"node-addon",
-        "addons":[{"name":"fixture","version":"1.0.0","sourcePath":"legacy.bundle",
-            "execution":{"kind":"native-bundle","abiVersion":1}}]
-    }"#,
-    )
+    let native = Store::new(&base, "native");
+    fs::create_dir(&native.tree).unwrap();
+    let digest = format!("sha256:{}", "0".repeat(64));
+    let manifest = serde_json::to_vec(&json!({
+        "name":"fixture","version":"1.0.0","kind":"plugin",
+        "plugins":[{"name":"fixture","version":"1.0.0","sourcePath":"native.bundle",
+            "execution":{"kind":"native-bundle","abiVersion":1}}],
+        "integrity":{"algorithm":"sha256","format":INTEGRITY_FORMAT,"digest":digest}
+    }))
     .unwrap();
-    fs::write(
-        legacy.tree.join("legacy.bundle"),
-        b"metadata-only inert fixture",
-    )
-    .unwrap();
-    let inspection = inspect_package(&legacy.tree).unwrap();
-    assert_eq!(
-        inspection
-            .manifests()
-            .workflow
-            .as_ref()
-            .unwrap()
-            .1
-            .native_bundle_inspections()
-            .len(),
-        1
-    );
-    legacy.pin(inspection.digest());
+    fs::write(native.tree.join("riela-package.json"), &manifest).unwrap();
+    assert!(inspect_package(&native.tree).is_err());
+    fs::write(native.tree.join("noko-package.json"), &manifest).unwrap();
+    assert!(matches!(
+        inspect_package(&native.tree),
+        Err(IntegrityError::Manifest(
+            ManifestError::UnsupportedNativeBundle
+        ))
+    ));
+    native.pin(&digest);
     let candidates = [
-        legacy.candidate(PluginScope::Project),
+        native.candidate(PluginScope::Project),
         shipped.candidate(PluginScope::User),
     ];
     assert!(matches!(
         with_verified_plugin_dependency(
             &candidates,
             &wanted,
-            |_, _| -> Result<(), PluginVerifyError> { panic!("legacy is read-only") }
+            |_, _| -> Result<(), PluginVerifyError> { panic!("native bundle selected") }
         ),
-        Err(PluginVerifyError::Installed(InstalledError::Manifest(
-            ManifestError::UnsupportedNativeBundle
+        Err(PluginVerifyError::Installed(InstalledError::Inspection(
+            IntegrityError::Manifest(ManifestError::UnsupportedNativeBundle)
         )))
     ));
 }

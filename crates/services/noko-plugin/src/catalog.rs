@@ -1,4 +1,4 @@
-//! Fixed workflow plugin inventory. Compatibility names are input-only.
+//! Fixed workflow plugin inventory, keyed by canonical `noko/` identifiers only.
 
 mod data;
 
@@ -14,10 +14,10 @@ pub struct OfficialBinding {
     pub declared_host_scopes: &'static [&'static str],
 }
 
-/// The 29 retained upstream descriptor mappings, in plan order. Distinct
-/// upstream descriptors can share one canonical action.
+/// The 27 retained external action bindings, in plan order. Each canonical
+/// workflow identifier appears once.
 pub fn retained_external_descriptors() -> impl ExactSizeIterator<Item = OfficialBinding> {
-    data::RETAINED.iter().map(|(_, binding)| *binding)
+    data::RETAINED.iter().copied()
 }
 
 /// Fixed metadata for a canonical official workflow, without opening a plugin.
@@ -25,21 +25,6 @@ pub fn official_binding(workflow_id: &str) -> Option<OfficialBinding> {
     retained_external_descriptors()
         .chain(data::ADDITIONAL.iter().copied())
         .find(|binding| binding.workflow_id == workflow_id)
-}
-
-pub(super) fn legacy_target(slug: &str) -> Option<&'static str> {
-    if matches!(slug, "mail-gateway" | "mail-gateway-read") {
-        return Some("gmail-read");
-    }
-    data::RETAINED
-        .iter()
-        .find(|(legacy, _)| *legacy == slug)
-        .and_then(|(_, binding)| binding.workflow_id.strip_prefix("noko/"))
-        .or_else(|| {
-            data::ADDITIONAL_ALIASES
-                .iter()
-                .find_map(|(legacy, canonical)| (*legacy == slug).then_some(*canonical))
-        })
 }
 
 const fn binding(

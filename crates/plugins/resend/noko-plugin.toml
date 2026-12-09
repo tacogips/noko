@@ -8,13 +8,13 @@ platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
 [[actions]]
 name = "read"
 executable = "noko-resend-reader"
-workflow_ids = ["noko/resend-read", "riela/resend-gateway-read"]
+workflow_ids = ["noko/resend-read"]
 host_scopes = []
 
 [[actions]]
 name = "write"
 executable = "noko-resend-writer"
-workflow_ids = ["noko/resend-write", "riela/resend-gateway-write"]
+workflow_ids = ["noko/resend-write"]
 host_scopes = []
 
 [[commands]]

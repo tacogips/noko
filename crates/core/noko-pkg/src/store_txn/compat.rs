@@ -1,5 +1,4 @@
 use super::*;
-use crate::pkgtxn::LockSelector;
 use noko_fsafe::Root;
 
 type Observer<'a> = dyn FnMut(&Root, &str) -> Result<Option<String>, TransactionError> + 'a;
@@ -13,7 +12,7 @@ macro_rules! observation_wrapper {
             authorized: &HashSet<String>,
             mut observe: impl FnMut(&Root, &str) -> Result<Option<String>, TransactionError>,
         ) -> Result<$result, TransactionError> {
-            let roots = TransactionRoots::new(scope, scope, LockSelector::Canonical);
+            let roots = TransactionRoots::new(scope, scope);
             let observer: &mut Observer<'_> = &mut observe;
             $inner(guard, &roots, record, authorized, observer)
         }
@@ -35,11 +34,7 @@ pub(crate) fn recover(
     scope: &Root,
     authorized: &HashSet<String>,
 ) -> Result<(), TransactionError> {
-    recover_with_roots(
-        guard,
-        &TransactionRoots::new(scope, scope, LockSelector::Canonical),
-        authorized,
-    )
+    recover_with_roots(guard, &TransactionRoots::new(scope, scope), authorized)
 }
 pub(crate) fn execute(
     guard: &StoreGuard,
@@ -48,7 +43,7 @@ pub(crate) fn execute(
     authorized: &HashSet<String>,
     new_lock: &[u8],
 ) -> Result<(), TransactionError> {
-    let roots = TransactionRoots::new(scope, scope, LockSelector::Canonical);
+    let roots = TransactionRoots::new(scope, scope);
     if record.lock_authority.is_none() {
         record.lock_authority = Some(roots.authority()?);
     }
@@ -63,7 +58,7 @@ pub(crate) fn execute_batch(
 ) -> Result<(), TransactionError> {
     execute_batch_with_roots(
         guard,
-        &TransactionRoots::new(scope, scope, LockSelector::Canonical),
+        &TransactionRoots::new(scope, scope),
         batch,
         authorized,
         new_lock,

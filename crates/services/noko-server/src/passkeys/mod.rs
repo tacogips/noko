@@ -20,14 +20,12 @@ use zeroize::Zeroizing;
 mod devices;
 mod discoverable;
 mod invitations;
-mod migration;
 mod storage;
 mod wire;
 
 pub use devices::{DeviceInfo, DevicePoll, DeviceStart};
 pub use discoverable::DiscoverableResult;
 pub use invitations::IssuedInvitation;
-pub use migration::LegacyMigration;
 use storage::{Credential, Store, User};
 pub use webauthn_rs::prelude::{
     CreationChallengeResponse, PublicKeyCredential, RegisterPublicKeyCredential,
@@ -49,12 +47,6 @@ pub enum PasskeyError {
     OriginMismatch,
     #[error("passkey store unavailable")]
     StoreUnavailable,
-    #[error("passkey store requires explicit migration")]
-    MigrationRequired,
-    #[error("legacy passkey store contains unsupported credential data")]
-    MigrationUnsupported,
-    #[error("a current passkey store already exists")]
-    MigrationConflict,
     #[error("invalid passkey request")]
     InvalidRequest,
     #[error("passkey verification failed")]
@@ -116,15 +108,6 @@ impl PasskeyService {
             store,
             runtime: Mutex::new(Runtime::default()),
         })
-    }
-
-    /// Import a trusted Riela V1 store with ES256, ES384, or supported RS256 keys.
-    ///
-    /// Stop the legacy service first so that its later revocations cannot diverge
-    /// from the imported snapshot. Legacy enrollment invitations must be reissued.
-    pub fn migrate_legacy(home: &Path, origin: &str) -> Result<LegacyMigration, PasskeyError> {
-        let origin = validate_origin(origin)?.origin().ascii_serialization();
-        Store::new(home, &origin)?.migrate_legacy()
     }
 
     /// Create or look up an enabled user at the host administration boundary.
@@ -248,7 +231,6 @@ impl PasskeyService {
                 revoked: false,
                 sign_count: flags.counter,
                 backup_eligible: flags.backup_eligible,
-                legacy_user_handle: None,
             });
             Ok(((), true))
         })?;
@@ -351,11 +333,7 @@ impl PasskeyService {
                 .iter_mut()
                 .find(|key| key.id == credential_id && !key.revoked)
                 .ok_or(PasskeyError::Unauthorized)?;
-            let expected_handle = credential
-                .legacy_user_handle
-                .as_ref()
-                .map_or_else(|| user_id.as_bytes().as_slice(), <[u8; 32]>::as_slice);
-            if response.get_user_unique_id() != Some(expected_handle)
+            if response.get_user_unique_id() != Some(user_id.as_bytes().as_slice())
                 || credential.backup_eligible != flags.backup_eligible
                 || ((credential.sign_count != 0 || flags.counter != 0)
                     && flags.counter <= credential.sign_count)

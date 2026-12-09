@@ -1,13 +1,13 @@
 //! Independently reconstruct the authority needed by pending journal recovery.
 
-use super::{JOURNAL, LeafEvidence, LockSnapshot, StoreError, leaf, missing, snapshot};
+use super::{JOURNAL, LockSnapshot, StoreError, leaf, missing, snapshot};
 use crate::{
     index::package_filesystem_key,
     installed::admission_receipt_path,
     integrity::inspect_pinned_package,
-    lockfile::{LOCKFILE_NAMES, LockEntry, LockFile},
+    lockfile::{LockEntry, LockFile},
     manifest::{PackageKind, valid_package_name},
-    pkgtxn::{self, LockSelector, Phase, Record, Target, TargetKind},
+    pkgtxn::{self, Phase, Record, Target, TargetKind},
     skills::{SkillScope, plan_skill_projections},
     store_lock::StoreGuard,
     txn_journal_io,
@@ -28,7 +28,7 @@ pub(super) fn authorize_pending(
     scope: &Root,
     lockfile_root: &Root,
     skill_scope: SkillScope<'_>,
-) -> Result<(LockSelector, HashSet<String>), StoreError> {
+) -> Result<HashSet<String>, StoreError> {
     guard.require_exclusive()?;
     guard.require_current_lock()?;
     let Some(journal) = leaf(guard.root(), JOURNAL)? else {
@@ -38,15 +38,13 @@ pub(super) fn authorize_pending(
             let Some((record, prospective)) = crate::store_txn::early_preparation_input(guard)
                 .map_err(|_| StoreError::AmbiguousPackageTransaction)?
             else {
-                return Ok((LockSelector::Canonical, HashSet::new()));
+                return Ok(HashSet::new());
             };
-            let selector = record
-                .lock_authority
-                .as_ref()
-                .ok_or(StoreError::AmbiguousPackageTransaction)?
-                .selector;
+            if record.lock_authority.is_none() {
+                return Err(StoreError::AmbiguousPackageTransaction);
+            }
             let Some(prospective) = prospective else {
-                return Ok((selector, HashSet::new()));
+                return Ok(HashSet::new());
             };
             let authorization = authorize_record(
                 guard,
@@ -59,7 +57,7 @@ pub(super) fn authorize_pending(
             if record
                 .targets
                 .iter()
-                .any(|target| !authorization.1.contains(&target.live_path))
+                .any(|target| !authorization.contains(&target.live_path))
             {
                 return Err(StoreError::AmbiguousPackageTransaction);
             }
@@ -73,7 +71,7 @@ pub(super) fn authorize_pending(
         {
             return Err(StoreError::AmbiguousPackageTransaction);
         }
-        let (selector, authorized) =
+        let authorized =
             authorize_record(guard, scope, lockfile_root, skill_scope, &pending, None)?;
         if !claimed.is_subset(&authorized) {
             return Err(StoreError::AmbiguousPackageTransaction);
@@ -81,7 +79,7 @@ pub(super) fn authorize_pending(
         txn_journal_io::verify_preparing_candidate(guard, &candidate)
             .map_err(|_| StoreError::Changed)?;
         guard.require_current_lock()?;
-        return Ok((selector, authorized));
+        return Ok(authorized);
     };
     if journal.stat.info.uid != noko_fsafe::current_euid()
         || journal.stat.info.mode & 0o7777 != 0o600
@@ -107,57 +105,32 @@ fn authorize_record(
     skill_scope: SkillScope<'_>,
     pending: &Record,
     prospective: Option<&str>,
-) -> Result<(LockSelector, HashSet<String>), StoreError> {
-    let selector = if let Some(authority) = &pending.lock_authority {
-        if lockfile_root.stable_path()?.to_str() != Some(authority.root.as_str()) {
-            return Err(StoreError::AmbiguousPackageTransaction);
-        }
-        authority.selector
-    } else {
-        LockSelector::Canonical
-    };
+) -> Result<HashSet<String>, StoreError> {
+    if let Some(authority) = &pending.lock_authority
+        && lockfile_root.stable_path()?.to_str() != Some(authority.root.as_str())
+    {
+        return Err(StoreError::AmbiguousPackageTransaction);
+    }
     let authority = pending
         .flat_authority
         .as_ref()
         .ok_or(StoreError::AmbiguousPackageTransaction)?;
-    crate::store_txn::TransactionRoots::new(scope, lockfile_root, selector)
+    crate::store_txn::TransactionRoots::new(scope, lockfile_root)
         .with_skill_scope(skill_scope)
         .require_flat_store(guard, authority)
         .map_err(|_| StoreError::AmbiguousPackageTransaction)?;
     let observed = snapshot(lockfile_root)?;
-    let legacy_source = pending
-        .lock_authority
-        .as_ref()
-        .and_then(|authority| authority.legacy_source_digest.as_ref());
-    let check_legacy = selector == LockSelector::Canonical && pending.before_lock_digest.is_none();
-    let legacy = if check_legacy {
-        leaf(lockfile_root, LOCKFILE_NAMES[1])?
-    } else {
-        None
-    };
-    if legacy_source
-        != legacy
-            .as_ref()
-            .map(|evidence| raw_digest(&evidence.bytes))
-            .as_ref()
-    {
-        return Err(StoreError::AmbiguousPackageTransaction);
-    }
-    let mut locks = proven_locks(lockfile_root, &observed, pending, selector, legacy.as_ref())?;
+    let mut locks = proven_locks(lockfile_root, &observed, pending)?;
     if let Some(prospective) = prospective {
         let bytes = prospective.as_bytes();
         if raw_digest(bytes) != pending.after_lock_digest {
             return Err(StoreError::AmbiguousPackageTransaction);
         }
-        locks.push(ProvenLock {
-            lock: LockFile::decode(bytes)?,
-            preimage: false,
-        });
+        locks.push(LockFile::decode(bytes)?);
     }
-    let legacy_removal = legacy_removal_paths(pending, &locks)?;
     let mut selections = BTreeMap::<String, Vec<LockEntry>>::new();
-    for proven in locks {
-        for entry in proven.lock.packages.into_values() {
+    for lock in locks {
+        for entry in lock.packages.into_values() {
             if !valid_package_name(&entry.name) || entry.trusted_digest().is_err() {
                 continue;
             }
@@ -213,116 +186,38 @@ fn authorize_record(
             .into_iter()
             .filter(|path| skill_paths.contains(path.as_str())),
     );
-    authorized.extend(legacy_removal);
-    if snapshot(lockfile_root)? != observed
-        || (check_legacy && leaf(lockfile_root, LOCKFILE_NAMES[1])? != legacy)
-    {
+    if snapshot(lockfile_root)? != observed {
         return Err(StoreError::Changed);
     }
     guard.require_current_lock()?;
-    Ok((selector, authorized))
-}
-
-/// Legacy lock bytes authorize names to remove, never installation or execution.
-/// The engine still checks exact raw tree and receipt digests in the journal
-/// under the independently bound target parents before moving any evidence.
-fn legacy_removal_paths(pending: &Record, locks: &[ProvenLock]) -> Result<Vec<String>, StoreError> {
-    let [package, receipts @ ..] = pending.targets.as_slice() else {
-        return Ok(Vec::new());
-    };
-    if !pending.lock_changed
-        || receipts.len() > 1
-        || package.kind != TargetKind::Package
-        || pending
-            .targets
-            .iter()
-            .any(|target| target.before_digest.is_none() || target.after_digest.is_some())
-    {
-        return Ok(Vec::new());
-    }
-
-    for proven in locks.iter().filter(|proven| proven.preimage) {
-        let Some(entry) = proven.lock.packages.values().find(|entry| {
-            entry.integrity.is_none()
-                && valid_package_name(&entry.name)
-                && package.live_path == format!("packages/{}", package_filesystem_key(&entry.name))
-        }) else {
-            continue;
-        };
-        if let [receipt] = receipts
-            && (receipt.kind != TargetKind::Receipt
-                || receipt.live_path
-                    != format!("packages/{}", admission_receipt_path(&entry.name)?))
-        {
-            return Ok(Vec::new());
-        }
-        if crate::install_plan::plan_remove(&proven.lock, &entry.name)
-            .is_ok_and(|plan| raw_digest(&plan.lock_bytes) == pending.after_lock_digest)
-        {
-            return Ok(pending
-                .targets
-                .iter()
-                .map(|target| target.live_path.clone())
-                .collect());
-        }
-    }
-    Ok(Vec::new())
-}
-
-struct ProvenLock {
-    lock: LockFile,
-    preimage: bool,
+    Ok(authorized)
 }
 
 fn proven_locks(
     lockfile_root: &Root,
     selected: &LockSnapshot,
     pending: &Record,
-    selector: LockSelector,
-    legacy: Option<&LeafEvidence>,
-) -> Result<Vec<ProvenLock>, StoreError> {
+) -> Result<Vec<LockFile>, StoreError> {
     let before = pending.before_lock_digest.as_deref();
     let after = pending.after_lock_digest.as_str();
     let mut proven = Vec::new();
-    let live = match selector {
-        LockSelector::Canonical => selected.canonical_bytes.as_deref(),
-        LockSelector::Legacy
-            if selected.selected_name == Some(LOCKFILE_NAMES[1]) && before == Some(after) =>
-        {
-            selected.selected_bytes.as_deref()
-        }
-        LockSelector::Legacy => return Err(StoreError::AmbiguousPackageTransaction),
-    };
-    if let Some(bytes) = live {
+    if let Some(bytes) = selected.canonical_bytes.as_deref() {
         let hash = raw_digest(bytes);
         if Some(hash.as_str()) != before && hash != after {
             return Err(StoreError::AmbiguousPackageTransaction);
         }
-        proven.push(ProvenLock {
-            lock: LockFile::decode(bytes)?,
-            preimage: Some(hash.as_str()) == before,
-        });
+        proven.push(LockFile::decode(bytes)?);
     } else if before.is_some() {
         return Err(StoreError::AmbiguousPackageTransaction);
     }
-    if let Some(legacy) = legacy {
-        // The source of a migration remains a separate pinned administrative
-        // input. It is never confused with the absent canonical preimage.
-        proven.push(ProvenLock {
-            lock: LockFile::decode(&legacy.bytes)?,
-            preimage: true,
-        });
-    }
-    for (name, expected, preimage) in [
+    for (name, expected) in [
         (
             format!(".noko-lock-backup-{}.json", pending.transaction_id),
             before,
-            true,
         ),
         (
             format!(".noko-lock-stage-{}.json", pending.transaction_id),
             Some(after),
-            false,
         ),
     ] {
         let Some(evidence) = leaf(lockfile_root, &name)? else {
@@ -334,10 +229,7 @@ fn proven_locks(
         {
             return Err(StoreError::AmbiguousPackageTransaction);
         }
-        proven.push(ProvenLock {
-            lock: LockFile::decode(&evidence.bytes)?,
-            preimage,
-        });
+        proven.push(LockFile::decode(&evidence.bytes)?);
     }
     Ok(proven)
 }

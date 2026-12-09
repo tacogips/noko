@@ -6,10 +6,7 @@ use super::{
     filesystem::{Stage, inspect_staged_archive, open_authored_root},
     path_name,
 };
-use crate::{
-    checked_file::CheckedFile,
-    manifest::{ManifestSource, valid_sha256},
-};
+use crate::{checked_file::CheckedFile, manifest::valid_sha256};
 use miniz_oxide::{
     DataFormat, MZFlush, MZStatus,
     deflate::{core::CompressorOxide, stream},
@@ -63,14 +60,6 @@ pub(super) fn pack_package(
     let expected = stage.verify_file("archive", &output)?;
     let mut input = CheckedFile::open(stage.root(), "archive", expected)?;
     let package = inspect_staged_archive(&mut stage, &mut input)?;
-    if package
-        .manifests()
-        .workflow
-        .as_ref()
-        .is_some_and(|(source, _)| *source == ManifestSource::Riela)
-    {
-        return Err(ArchiveError::LegacyReadOnly);
-    }
     if package.declared_checksum_matches() == Some(false)
         || trusted_digest.is_some_and(|digest| {
             !valid_sha256(digest) || !digest.eq_ignore_ascii_case(package.digest())

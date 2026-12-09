@@ -35,7 +35,7 @@ impl Fixture {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let executable =
-            noko_pkg::github::git_executable(None, None, std::env::var_os("PATH"), &root).unwrap();
+            noko_pkg::github::git_executable(None, std::env::var_os("PATH"), &root).unwrap();
         let registry = root.join("registry");
         let source = root.join("source");
         let work = root.join("work");

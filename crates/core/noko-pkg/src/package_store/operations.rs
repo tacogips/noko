@@ -13,7 +13,7 @@ use crate::{
     installed::admission_receipt_path,
     lockfile::{LockEntry, LockFile},
     materialize::Materialized,
-    pkgtxn::{LockAuthority, LockSelector, Phase, Record, Target, TargetKind},
+    pkgtxn::{LockAuthority, Phase, Record, Target, TargetKind},
     scanner::{CheckResult, ContainerRequest, Mode},
     skills::SkillScope,
     store_lock::StoreGuard,
@@ -225,7 +225,7 @@ impl<'a> PackageStore<'a> {
         Ok(outcome(plan, scans))
     }
 
-    /// Replay the captured lock byte-for-byte, including approved legacy input.
+    /// Replay the captured lock byte-for-byte.
     /// Sources must have been acquired before this method takes Exclusive.
     pub fn ci(
         &self,
@@ -287,6 +287,15 @@ impl<'a> PackageStore<'a> {
     pub fn remove(&self, name: &str) -> Result<OperationResult, StoreError> {
         let mutation = self.begin(false)?;
         let plan = mutation.before.plan_remove(name)?;
+        // Recovery authorizes removal only from a pinned entry, so an unpinned
+        // one must fail before any journal or target change exists.
+        mutation
+            .before
+            .decoded_or_default()?
+            .packages
+            .get(name)
+            .ok_or_else(|| StoreError::NotInstalled(name.into()))?
+            .trusted_digest()?;
         let (mut record, authorized) = removal_record(&mutation, name, &plan.lock_bytes)?;
         require_before(&self.config, &mutation)?;
         execute_removal(
@@ -442,19 +451,13 @@ impl<'a> PackageStore<'a> {
     }
 
     fn recover(&self, scope: &Root, lockfile: &Root, guard: &StoreGuard) -> Result<(), StoreError> {
-        let (selector, authorized) = authorize_pending(guard, scope, lockfile, self.skill_scope)
-            .map_err(|error| match error {
+        let authorized = authorize_pending(guard, scope, lockfile, self.skill_scope).map_err(
+            |error| match error {
                 StoreError::Changed => error,
                 _ => StoreError::AmbiguousPackageTransaction,
-            })?;
-        recover_transaction(
-            scope,
-            lockfile,
-            guard,
-            &authorized,
-            selector,
-            self.skill_scope,
+            },
         )?;
+        recover_transaction(scope, lockfile, guard, &authorized, self.skill_scope)?;
         assembly_checkpoint::recover(guard)
     }
 
@@ -490,7 +493,6 @@ impl<'a> PackageStore<'a> {
                 mutation,
                 &staged.batch,
                 &input.plan.lock_bytes,
-                input.mode,
                 self.skill_scope,
             )?;
             self.require_success(mutation, input.plan)
@@ -694,8 +696,6 @@ fn removal_record(
                 .to_str()
                 .ok_or(StoreError::InvalidLock)?
                 .into(),
-            selector: LockSelector::Canonical,
-            legacy_source_digest: migration_source(&mutation.before, LockSelector::Canonical),
         }),
         flat_authority: None,
         assembly: None,
@@ -705,27 +705,15 @@ fn removal_record(
     Ok((record, authorized))
 }
 
-fn migration_source(before: &LockSnapshot, selector: LockSelector) -> Option<String> {
-    if selector == LockSelector::Canonical
-        && before.selected_name == Some(crate::lockfile::LOCKFILE_NAMES[1])
-    {
-        before.selected_bytes.as_deref().map(raw_digest)
-    } else {
-        None
-    }
-}
-
 // The engine bridge uses the same retained guard and configured roots.
 fn recover_transaction(
     scope: &Root,
     lockfile: &Root,
     guard: &StoreGuard,
     authorized: &HashSet<String>,
-    selector: LockSelector,
     skill_scope: SkillScope<'_>,
 ) -> Result<(), StoreError> {
-    let roots =
-        store_txn::TransactionRoots::new(scope, lockfile, selector).with_skill_scope(skill_scope);
+    let roots = store_txn::TransactionRoots::new(scope, lockfile).with_skill_scope(skill_scope);
     store_txn::recover_with_roots(guard, &roots, authorized)
         .map_err(|_| StoreError::AmbiguousPackageTransaction)
 }
@@ -734,20 +722,10 @@ fn execute_upserts(
     mutation: &Mutation,
     batch: &super::StagedBatch,
     new_lock: &[u8],
-    mode: StageMode,
     skill_scope: SkillScope<'_>,
 ) -> Result<(), StoreError> {
-    let selector = match mode {
-        StageMode::LockedReplay | StageMode::SelectedLockedReplay
-            if mutation.before.selected_name == Some(crate::lockfile::LOCKFILE_NAMES[1]) =>
-        {
-            LockSelector::Legacy
-        }
-        _ => LockSelector::Canonical,
-    };
-    let roots = store_txn::TransactionRoots::new(&mutation.scope, &mutation.lockfile, selector)
-        .with_skill_scope(skill_scope)
-        .with_migration_source(migration_source(&mutation.before, selector));
+    let roots = store_txn::TransactionRoots::new(&mutation.scope, &mutation.lockfile)
+        .with_skill_scope(skill_scope);
     store_txn::execute_batch_with_roots(&mutation.guard, &roots, batch, &HashSet::new(), new_lock)
         .map_err(|error| StoreError::Transaction(error.to_string()))
 }
@@ -759,12 +737,8 @@ fn execute_removal(
     new_lock: &[u8],
     skill_scope: SkillScope<'_>,
 ) -> Result<(), StoreError> {
-    let roots = store_txn::TransactionRoots::new(
-        &mutation.scope,
-        &mutation.lockfile,
-        LockSelector::Canonical,
-    )
-    .with_skill_scope(skill_scope);
+    let roots = store_txn::TransactionRoots::new(&mutation.scope, &mutation.lockfile)
+        .with_skill_scope(skill_scope);
     roots
         .bind_flat_authority(&mutation.guard, record, authorized)
         .map_err(|error| StoreError::Transaction(error.to_string()))?;
@@ -774,6 +748,3 @@ fn execute_removal(
 
 #[cfg(test)]
 mod recovery_tests;
-
-#[cfg(test)]
-mod legacy_recovery_tests;

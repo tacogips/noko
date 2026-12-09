@@ -69,19 +69,20 @@ fn strict_url_grammar() {
 fn override_precedence() {
     let tmp = tempfile::tempdir().unwrap();
     let first = tmp.path().join("first");
-    let second = tmp.path().join("second");
+    let on_path = tmp.path().join("git");
     std::fs::write(&first, "").unwrap();
-    std::fs::write(&second, "").unwrap();
+    std::fs::write(&on_path, "").unwrap();
+    let path = Some(tmp.path().into());
     assert_eq!(
-        git_executable(
-            Some(first.clone().into()),
-            Some(second.into()),
-            None,
-            tmp.path()
-        )
-        .unwrap(),
+        git_executable(Some(first.clone().into()), path.clone(), tmp.path()).unwrap(),
         first.canonicalize().unwrap()
     );
+    for absent in [None, Some("".into())] {
+        assert_eq!(
+            git_executable(absent, path.clone(), tmp.path()).unwrap(),
+            on_path.canonicalize().unwrap()
+        );
+    }
 }
 
 #[tokio::test]
@@ -345,4 +346,77 @@ async fn checkout_uses_injected_git_override() {
             .iter()
             .all(|path| *path == selected.canonicalize().unwrap())
     );
+}
+
+#[tokio::test]
+async fn checkout_never_consults_the_riela_git_override() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ignored = tmp.path().join("ignored-git");
+    let on_path = tmp.path().join("git");
+    std::fs::write(&ignored, "").unwrap();
+    std::fs::write(&on_path, "").unwrap();
+    let config = github::GitEnvironment {
+        noko_git_executable: None,
+        riela_git_executable: Some(ignored.into()),
+        path: Some(tmp.path().into()),
+    };
+    let source = GitHubSource::parse("https://github.com/owner/repo/tree/main/pkg/sub").unwrap();
+    let runner = Fake::default();
+    github::checkout_from_env(
+        &source,
+        tmp.path(),
+        None,
+        &runner,
+        &config,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let used = runner.executable.lock().unwrap();
+    assert!(!used.is_empty());
+    assert!(
+        used.iter()
+            .all(|path| *path == on_path.canonicalize().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn checkout_rejects_a_riela_only_package_root() {
+    struct RielaRunner;
+    impl ProcessRunner for RielaRunner {
+        fn run<'a>(
+            &'a self,
+            spec: CommandSpec,
+            _: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<RunResult, ProcrunError>> + Send + 'a>> {
+            Box::pin(async move {
+                if spec.args[0] == "clone" {
+                    let root = Path::new(spec.args.last().unwrap());
+                    std::fs::create_dir_all(root.join("pkg/sub")).unwrap();
+                    std::fs::write(root.join("pkg/sub/riela-package.json"), "{}").unwrap();
+                    std::fs::create_dir(root.join(".git")).unwrap();
+                }
+                Ok(RunResult {
+                    stdout: if spec.args.iter().any(|s| s == "rev-parse") {
+                        REV.as_bytes().to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                    ..RunResult::default()
+                })
+            })
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let source = GitHubSource::parse("https://github.com/owner/repo/tree/main/pkg/sub").unwrap();
+    let result = checkout(
+        &source,
+        tmp.path(),
+        None,
+        &RielaRunner,
+        Path::new("/fake/git"),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(result, Err(github::GitHubError::UnsafePackage)));
 }

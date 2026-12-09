@@ -2,7 +2,6 @@
 
 use crate::{
     error::{DecodeError, elements, object_keys, strict_json},
-    legacy_md5::verify_legacy_md5,
     plugin_manifest::PluginManifest,
 };
 use noko_fsafe::{FsafeError, Root};
@@ -16,7 +15,6 @@ use std::{
 };
 
 pub(crate) const NOKO_MANIFEST: &str = "noko-package.json";
-pub(crate) const RIELA_MANIFEST: &str = "riela-package.json";
 pub(crate) const PLUGIN_MANIFEST: &str = "noko-plugin.toml";
 pub(crate) const MANIFEST_LIMIT: u64 = 16 * 1024 * 1024;
 pub const INTEGRITY_FORMAT: &str = "noko-pkg-sha256-v1";
@@ -53,7 +51,7 @@ pub struct WorkflowManifest {
     pub repository: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
-    #[serde(alias = "minimumRielaVersion", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub min_noko_version: Option<String>,
     #[serde(
         default,
@@ -87,10 +85,6 @@ pub struct WorkflowManifest {
     pub environment_variables: Option<Vec<EnvironmentVariable>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integrity: Option<ManifestIntegrity>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub checksum: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub checksum_algorithm: Option<String>,
 }
 
 /// A relative workflow selection or a legacy display-only workflow entry.
@@ -327,10 +321,10 @@ fn ed25519() -> String {
     "ed25519".into()
 }
 
+/// The file family a root workflow manifest was read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManifestSource {
     Noko,
-    Riela,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -345,8 +339,6 @@ pub struct NativeBundleInspection {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ManifestError {
-    #[error("DUPLICATE_MANIFEST")]
-    DuplicateManifest,
     #[error("INVALID_MANIFEST: {0}")]
     InvalidManifest(String),
     #[error("INVALID_MANIFEST: {0}")]
@@ -378,10 +370,6 @@ pub(crate) fn valid_sha256(value: &str) -> bool {
         .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
-fn valid_md5(value: &str) -> bool {
-    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 fn relative_path(value: &str, allow_root: bool) -> Result<&str, ManifestError> {
     if allow_root && value == "." {
         return Ok("");
@@ -397,11 +385,10 @@ fn relative_path(value: &str, allow_root: bool) -> Result<&str, ManifestError> {
 
 impl WorkflowManifest {
     /// Strictly decode and validate a root manifest.
-    pub fn decode(bytes: &[u8], source: ManifestSource) -> Result<Self, ManifestError> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, ManifestError> {
         let raw = strict_json(bytes)?;
         workflow_keys(&raw)?;
-        if source == ManifestSource::Noko
-            && let Some(integrity) = raw.get("integrity")
+        if let Some(integrity) = raw.get("integrity")
             && integrity.get("algorithm").is_none()
             && integrity.get("digestAlgorithm").is_none()
         {
@@ -409,15 +396,14 @@ impl WorkflowManifest {
         }
         let mut manifest: Self =
             serde_json::from_value(raw).map_err(|error| DecodeError::Invalid(error.to_string()))?;
-        manifest.validate(source)?;
+        manifest.validate()?;
         if let Some(integrity) = &mut manifest.integrity {
-            integrity.format = Some(INTEGRITY_FORMAT.into());
             integrity.digest.make_ascii_lowercase();
         }
         Ok(manifest)
     }
 
-    fn validate(&self, source: ManifestSource) -> Result<(), ManifestError> {
+    fn validate(&self) -> Result<(), ManifestError> {
         if !valid_package_name(&self.name) {
             return Err(invalid("invalid package name"));
         }
@@ -425,26 +411,16 @@ impl WorkflowManifest {
             Some(version) if version.trim().is_empty() => {
                 return Err(invalid("empty package version"));
             }
-            None if source == ManifestSource::Noko => {
-                return Err(invalid("missing package version"));
-            }
-            _ => {}
+            None => return Err(invalid("missing package version")),
+            Some(_) => {}
         }
         match &self.integrity {
             Some(integrity)
                 if integrity.algorithm == "sha256"
                     && valid_sha256(&integrity.digest)
-                    && (integrity.format.as_deref() == Some(INTEGRITY_FORMAT)
-                        || (source == ManifestSource::Riela && integrity.format.is_none())) => {}
+                    && integrity.format.as_deref() == Some(INTEGRITY_FORMAT) => {}
             Some(_) => return Err(invalid("invalid integrity")),
-            None if source == ManifestSource::Noko => return Err(invalid("missing integrity")),
-            None => {}
-        }
-        match (source, &self.checksum_algorithm, &self.checksum) {
-            (_, None, None) => {}
-            (ManifestSource::Riela, Some(algorithm), Some(checksum))
-                if algorithm == "md5" && valid_md5(checksum) => {}
-            _ => return Err(invalid("invalid legacy checksum")),
+            None => return Err(invalid("missing integrity")),
         }
         for value in [&self.workflow_directory, &self.skill_directory]
             .into_iter()
@@ -493,15 +469,12 @@ impl WorkflowManifest {
                 return Err(invalid("invalid dependency package ID"));
             }
         }
-        if source == ManifestSource::Noko {
-            self.require_execution_supported()?;
-        }
-        Ok(())
+        self.require_execution_supported()
     }
 
-    /// Serialize a new workflow manifest without silently emitting legacy integrity.
+    /// Serialize a new, fully validated workflow manifest.
     pub fn encode_noko(&self) -> Result<Vec<u8>, ManifestError> {
-        self.validate(ManifestSource::Noko)?;
+        self.validate()?;
         let mut manifest = self.clone();
         if let Some(integrity) = &mut manifest.integrity {
             integrity.digest.make_ascii_lowercase();
@@ -509,13 +482,11 @@ impl WorkflowManifest {
         serde_json::to_vec_pretty(&manifest).map_err(|error| invalid(error.to_string()))
     }
 
-    /// Canonical typed metadata excludes only self-referential checksum fields.
+    /// Canonical typed metadata excludes only the self-referential integrity field.
     pub fn canonical_metadata(&self) -> Result<Value, serde_json::Error> {
         let mut value = serde_json::to_value(self)?;
         if let Value::Object(map) = &mut value {
             map.remove("integrity");
-            map.remove("checksum");
-            map.remove("checksumAlgorithm");
         }
         value.sort_all_objects();
         Ok(value)
@@ -566,18 +537,6 @@ impl WorkflowManifest {
             Err(ManifestError::UnsupportedNativeBundle)
         }
     }
-
-    /// Check externally supplied legacy payload bytes without granting v1 verification.
-    #[must_use]
-    pub fn verify_legacy_payload(&self, source: ManifestSource, payload: &[u8]) -> bool {
-        source == ManifestSource::Riela
-            && self.integrity.is_none()
-            && self.checksum_algorithm.as_deref() == Some("md5")
-            && self
-                .checksum
-                .as_deref()
-                .is_some_and(|digest| verify_legacy_md5(payload, digest))
-    }
 }
 
 fn workflow_keys(value: &Value) -> Result<(), DecodeError> {
@@ -595,7 +554,6 @@ fn workflow_keys(value: &Value) -> Result<(), DecodeError> {
             "repository",
             "registry",
             "minNokoVersion",
-            "minimumRielaVersion",
             "tags",
             "authors",
             "examples",
@@ -611,8 +569,6 @@ fn workflow_keys(value: &Value) -> Result<(), DecodeError> {
             "loop",
             "environmentVariables",
             "integrity",
-            "checksum",
-            "checksumAlgorithm",
         ],
     )?;
     let choice = |value: &Value, path: &str| {
@@ -751,18 +707,17 @@ fn dependency_keys(value: &Value, path: &str) -> Result<(), DecodeError> {
 }
 
 fn read_workflow_manifest<E: From<ManifestError>>(
-    noko: bool,
-    riela: bool,
+    present: bool,
     read: &mut impl FnMut(&str) -> Result<Vec<u8>, E>,
 ) -> Result<Option<(ManifestSource, WorkflowManifest)>, E> {
-    let (source, file) = match (noko, riela) {
-        (true, true) => return Err(ManifestError::DuplicateManifest.into()),
-        (true, false) => (ManifestSource::Noko, NOKO_MANIFEST),
-        (false, true) => (ManifestSource::Riela, RIELA_MANIFEST),
-        (false, false) => return Ok(None),
-    };
-    let bytes = read(file)?;
-    Ok(Some((source, WorkflowManifest::decode(&bytes, source)?)))
+    if !present {
+        return Ok(None);
+    }
+    let bytes = read(NOKO_MANIFEST)?;
+    Ok(Some((
+        ManifestSource::Noko,
+        WorkflowManifest::decode(&bytes)?,
+    )))
 }
 
 fn read_regular(root: &Root, path: &str) -> Result<Vec<u8>, ManifestError> {
@@ -794,13 +749,12 @@ fn read_regular(root: &Root, path: &str) -> Result<Vec<u8>, ManifestError> {
     }
 }
 
-/// Read the root workflow manifest, applying the legacy fallback only when absent.
+/// Read the root workflow manifest, if one is present.
 pub fn read_root(path: &Path) -> Result<Option<(ManifestSource, WorkflowManifest)>, ManifestError> {
     let root = Root::open(path, true, None)?;
     let names = root.names_at("")?;
     read_workflow_manifest(
         names.iter().any(|name| name == NOKO_MANIFEST),
-        names.iter().any(|name| name == RIELA_MANIFEST),
         &mut |name| read_regular(&root, name),
     )
 }
@@ -826,8 +780,7 @@ impl PackageManifests {
         present: impl Fn(&str) -> bool,
         mut read: impl FnMut(&str) -> Result<Vec<u8>, E>,
     ) -> Result<Self, E> {
-        let workflow =
-            read_workflow_manifest(present(NOKO_MANIFEST), present(RIELA_MANIFEST), &mut read)?;
+        let workflow = read_workflow_manifest(present(NOKO_MANIFEST), &mut read)?;
         let plugin = if present(PLUGIN_MANIFEST) {
             let bytes = read(PLUGIN_MANIFEST)?;
             let input =

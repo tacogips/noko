@@ -14,11 +14,7 @@ use std::{
 
 const SKILL_MARKER: &str = "SKILL.md";
 const IGNORED: [&str; 5] = [".DS_Store", "__MACOSX", ".git", ".hg", ".svn"];
-const ROOT_MANIFESTS: [&str; 3] = [
-    "noko-package.json",
-    "riela-package.json",
-    "noko-plugin.toml",
-];
+const ROOT_MANIFESTS: [&str; 2] = ["noko-package.json", "noko-plugin.toml"];
 
 #[derive(Debug, Clone, Copy)]
 pub enum SkillScope<'a> {

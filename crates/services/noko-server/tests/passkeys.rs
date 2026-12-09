@@ -1,11 +1,12 @@
 #![cfg(unix)]
 
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
-
-use base64::{
-    Engine as _,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
 };
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, TimeDelta, Utc};
 use ciborium::Value as Cbor;
 use noko_server::passkeys::{
@@ -26,6 +27,7 @@ use uuid::Uuid;
 const ORIGIN: &str = "https://noko.fixture.test";
 const DOMAIN: &str = "noko.fixture.test";
 const ID: &[u8] = b"offline-noko-fixture-credential";
+const CREDENTIALS: &str = ".noko/web-auth/credentials.json";
 
 struct Location {
     _owner: tempfile::TempDir,
@@ -95,23 +97,7 @@ impl SoftwareKey {
     }
 
     fn registration(&self, challenge: &CreationChallengeResponse, flags: u8) -> Value {
-        let mut auth_data = authenticator_data(flags, 0);
-        auth_data.extend([0; 16]);
-        auth_data.extend(u16::try_from(ID.len()).unwrap().to_be_bytes());
-        auth_data.extend(ID);
-        auth_data.extend(self.cose_key());
-        let attestation = cbor(Cbor::Map(vec![
-            (Cbor::Text("fmt".into()), Cbor::Text("none".into())),
-            (Cbor::Text("attStmt".into()), Cbor::Map(vec![])),
-            (Cbor::Text("authData".into()), Cbor::Bytes(auth_data)),
-        ]));
-        json!({
-            "id":encode(ID), "rawId":encode(ID), "type":"public-key",
-            "response":{
-                "attestationObject":encode(&attestation),
-                "clientDataJSON":encode(&client_data("webauthn.create", challenge.public_key.challenge.as_slice()))
-            }
-        })
+        registration_response(challenge, ID, &self.cose_key(), flags, 0)
     }
 
     fn assertion(
@@ -129,6 +115,63 @@ impl SoftwareKey {
                 .to_vec()
         })
     }
+}
+
+fn registration_response(
+    challenge: &CreationChallengeResponse,
+    credential_id: &[u8],
+    cose_key: &[u8],
+    flags: u8,
+    counter: u32,
+) -> Value {
+    let mut auth_data = authenticator_data(flags, counter);
+    auth_data.extend([0; 16]);
+    auth_data.extend(u16::try_from(credential_id.len()).unwrap().to_be_bytes());
+    auth_data.extend(credential_id);
+    auth_data.extend(cose_key);
+    let attestation = cbor(Cbor::Map(vec![
+        (Cbor::Text("fmt".into()), Cbor::Text("none".into())),
+        (Cbor::Text("attStmt".into()), Cbor::Map(vec![])),
+        (Cbor::Text("authData".into()), Cbor::Bytes(auth_data)),
+    ]));
+    json!({
+        "id":encode(credential_id), "rawId":encode(credential_id), "type":"public-key",
+        "response":{
+            "attestationObject":encode(&attestation),
+            "clientDataJSON":encode(&client_data("webauthn.create", challenge.public_key.challenge.as_slice()))
+        }
+    })
+}
+
+/// Complete one host-authorized native registration.
+fn enroll(
+    service: &PasskeyService,
+    user: Uuid,
+    credential_id: &[u8],
+    cose_key: &[u8],
+    flags: u8,
+    counter: u32,
+) {
+    let challenge = service.begin_registration(user, now()).unwrap();
+    let response = serde_json::from_value(registration_response(
+        &challenge.response,
+        credential_id,
+        cose_key,
+        flags,
+        counter,
+    ))
+    .unwrap();
+    service
+        .finish_registration(&challenge.ceremony_id, &response, now())
+        .unwrap();
+}
+
+/// Publish private store bytes underneath `home`, as an external writer would.
+fn write_store(directory: &Path, bytes: &[u8]) -> PathBuf {
+    noko_fsafe::ensure_private_dir(directory, &Default::default()).unwrap();
+    let path = directory.join("credentials.json");
+    noko_fsafe::write_private(&path, bytes).unwrap();
+    path
 }
 
 fn signed_assertion(
@@ -416,130 +459,158 @@ fn enrollment_rate_and_pending_ceremonies_are_bounded() {
 }
 
 #[test]
-fn incompatible_legacy_store_is_preserved_and_requires_migration() {
-    let location = Location::new();
-    let legacy = location.path.join(".riela/web-auth");
-    noko_fsafe::ensure_private_dir(&legacy, &Default::default()).unwrap();
-    let path = legacy.join("credentials.json");
-    let bytes =
+fn riela_web_auth_store_is_ignored_and_left_untouched() {
+    // A donor store that is valid under the current schema: only its location differs.
+    let donor = Location::new();
+    let donor_service = donor.service();
+    let now = now();
+    let enrolled = donor_service.provision_user("Previously enrolled").unwrap();
+    let key = SoftwareKey::new();
+    enroll(&donor_service, enrolled.id, ID, &key.cose_key(), 0x45, 0);
+    let invitation = donor_service
+        .issue_invitation("Previously invited", now)
+        .unwrap();
+    let current_schema = fs::read(donor.path.join(CREDENTIALS)).unwrap();
+    let version_one =
         serde_json::to_vec(&json!({"version":1,"origin":ORIGIN,"users":[],"invitations":{}}))
             .unwrap();
-    noko_fsafe::write_private(&path, &bytes).unwrap();
-    assert!(matches!(
-        PasskeyService::new(&location.path, ORIGIN),
-        Err(PasskeyError::MigrationRequired)
-    ));
-    assert_eq!(fs::read(&path).unwrap(), bytes);
-    assert!(!location.path.join(".noko").exists());
+
+    for snapshot in [current_schema, version_one, b"{not json".to_vec()] {
+        let location = Location::new();
+        let directory = location.path.join(".riela/web-auth");
+        let path = write_store(&directory, &snapshot);
+        let service = location.service();
+        assert!(service.users().unwrap().is_empty());
+        assert!(matches!(
+            service.begin_authentication(enrolled.id, now),
+            Err(PasskeyError::Unauthorized)
+        ));
+        assert!(matches!(
+            service.begin_invited_registration(&invitation.token, now),
+            Err(PasskeyError::Expired)
+        ));
+        assert!(!location.path.join(".noko").exists());
+
+        let provisioned = service.provision_user("Previously enrolled").unwrap();
+        assert_ne!(provisioned.id, enrolled.id);
+        assert_eq!(service.users().unwrap(), vec![provisioned]);
+        assert_eq!(fs::read(&path).unwrap(), snapshot);
+        let entries: Vec<_> = fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, ["credentials.json"]);
+    }
 }
 
 #[test]
-fn explicit_legacy_import_preserves_the_signed_credential_and_revocations() {
-    use noko_flock::{LockFile, LockMode};
-
+fn version_one_current_store_fails_closed_and_is_preserved() {
     let location = Location::new();
-    let legacy = location.path.join(".riela/web-auth");
-    let path = legacy.join("credentials.json");
-    noko_fsafe::ensure_private_dir(&legacy, &Default::default()).unwrap();
-    let lock = LockFile::open(&legacy.join("store.lock")).unwrap();
-    let software_key = SoftwareKey::new();
-    let handle = [17; 32];
-    let previous_invite = encode(&[39; 32]);
-    let previous_digest = encode(digest(&SHA256, previous_invite.as_bytes()).as_ref());
-    let key = json!({
-        "id":encode(ID), "publicKey":STANDARD.encode(software_key.cose_key()),
-        "signCount":3, "backupEligible":true, "revoked":false
-    });
-    let revoked_id = encode(b"offline-previously-revoked-key");
-    let mut revoked_key = key.clone();
-    revoked_key["id"] = json!(revoked_id);
-    revoked_key["revoked"] = json!(true);
-    let mut legacy_state = json!({
-        "version":1, "origin":ORIGIN,
-        "users":[
-            {"id":encode(&handle), "name":"Previously enrolled", "enabled":true,
-             "credentials":[key, revoked_key]},
-            {"id":encode(&[32;32]), "name":"Disabled user", "enabled":false,
-             "credentials":[]}
-        ],
-        "invitations":{(previous_digest):{"userID":encode(&handle),"expiresAt":999_999_999}}
-    });
-    let canonical = location.path.join(".noko/web-auth/credentials.json");
-    // A typed, valid-looking V1 snapshot containing trailing COSE data is not partially imported.
-    let mut with_trailer = software_key.cose_key();
-    with_trailer.push(0);
-    legacy_state["users"][0]["credentials"][1]["publicKey"] = json!(STANDARD.encode(with_trailer));
-    noko_fsafe::write_private(&path, &serde_json::to_vec(&legacy_state).unwrap()).unwrap();
+    let service = location.service();
+    let bytes = serde_json::to_vec(&json!({
+        "version":1, "origin":ORIGIN, "invitations":{},
+        "users":[{"id":encode(&[17; 32]), "name":"Old shape", "enabled":true, "credentials":[]}]
+    }))
+    .unwrap();
+    let path = write_store(&location.path.join(".noko/web-auth"), &bytes);
     assert!(matches!(
-        PasskeyService::migrate_legacy(&location.path, ORIGIN),
-        Err(PasskeyError::MigrationUnsupported)
-    ));
-    assert!(!canonical.exists());
-    legacy_state["users"][0]["credentials"][1]["publicKey"] =
-        json!(STANDARD.encode(software_key.cose_key()));
-    let original = serde_json::to_vec(&legacy_state).unwrap();
-    noko_fsafe::write_private(&path, &original).unwrap();
-
-    lock.lock(LockMode::Exclusive).unwrap();
-    assert!(matches!(
-        PasskeyService::migrate_legacy(&location.path, ORIGIN),
+        PasskeyService::new(&location.path, ORIGIN),
         Err(PasskeyError::StoreUnavailable)
     ));
-    assert!(!canonical.exists());
-    drop(lock);
     assert!(matches!(
-        PasskeyService::migrate_legacy(&location.path, "https://different.fixture.test"),
-        Err(PasskeyError::OriginMismatch)
+        service.users(),
+        Err(PasskeyError::StoreUnavailable)
     ));
-    assert!(!canonical.exists());
-    let migrated = PasskeyService::migrate_legacy(&location.path, ORIGIN).unwrap();
-    assert_eq!(migrated.users, 2);
-    assert_eq!(migrated.credentials, 2);
-    assert_eq!(migrated.invitations_requiring_reissue, 1);
-    let initial = fs::read(&canonical).unwrap();
     assert!(matches!(
-        PasskeyService::migrate_legacy(&location.path, ORIGIN),
-        Err(PasskeyError::MigrationConflict)
+        service.provision_user("Replacement"),
+        Err(PasskeyError::StoreUnavailable)
     ));
-    assert_eq!(fs::read(&canonical).unwrap(), initial);
-    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
 
+#[test]
+fn current_store_carrying_a_legacy_user_handle_fails_closed() {
+    let location = Location::new();
+    let service = location.service();
+    let user = service.provision_user("Fixture").unwrap();
+    enroll(
+        &service,
+        user.id,
+        ID,
+        &SoftwareKey::new().cose_key(),
+        0x45,
+        0,
+    );
+    let directory = location.path.join(".noko/web-auth");
+    let mut state: Value =
+        serde_json::from_slice(&fs::read(location.path.join(CREDENTIALS)).unwrap()).unwrap();
+    let credential = state["users"][0]["credentials"][0].as_object_mut().unwrap();
+    assert!(
+        credential
+            .insert("legacyUserHandle".into(), json!([17; 32].to_vec()))
+            .is_none()
+    );
+    let bytes = serde_json::to_vec(&state).unwrap();
+    let path = write_store(&directory, &bytes);
+    assert!(matches!(
+        PasskeyService::new(&location.path, ORIGIN),
+        Err(PasskeyError::StoreUnavailable)
+    ));
+    assert!(matches!(
+        service.begin_authentication(user.id, now()),
+        Err(PasskeyError::StoreUnavailable)
+    ));
+    assert!(matches!(
+        service.revoke_user(user.id),
+        Err(PasskeyError::StoreUnavailable)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn authentication_binds_user_handle_backup_eligibility_counter_and_revocation() {
+    let location = Location::new();
     let service = location.service();
     let now = now();
-    assert!(matches!(
-        service.provision_user("Disabled user"),
-        Err(PasskeyError::Unauthorized)
-    ));
-    assert!(matches!(
-        service.begin_invited_registration(&previous_invite, now),
-        Err(PasskeyError::Expired)
-    ));
-    let user = service.provision_user("Previously enrolled").unwrap();
+    let user = service.provision_user("Two keys").unwrap();
+    let key = SoftwareKey::new();
+    // Attested, backup eligible, user verified and present, with a used counter.
+    enroll(&service, user.id, ID, &key.cose_key(), 0x4d, 3);
+    let revoked_id = b"offline-previously-revoked-key";
+    enroll(
+        &service,
+        user.id,
+        revoked_id,
+        &SoftwareKey::new().cose_key(),
+        0x45,
+        0,
+    );
+    service.revoke_credential(&encode(revoked_id)).unwrap();
+
     let challenge = service.begin_authentication(user.id, now).unwrap();
     let allowed = &challenge.response.public_key.allow_credentials;
     assert_eq!(allowed.len(), 1);
     assert_eq!(allowed[0].id.as_slice(), ID);
-    let mapped_handle = software_key.assertion(&challenge.response, user.id, 0x1d, 4);
-    assert!(matches!(
-        service.finish_authentication(&challenge.ceremony_id, &mapped_handle, now),
-        Err(PasskeyError::Unauthorized)
-    ));
+    for (handle, flags, counter) in [
+        (Uuid::new_v4(), 0x1d, 4),
+        (user.id, 0x1d, 3),
+        (user.id, 0x05, 4),
+    ] {
+        let challenge = service.begin_authentication(user.id, now).unwrap();
+        let assertion = key.assertion(&challenge.response, handle, flags, counter);
+        assert!(matches!(
+            service.finish_authentication(&challenge.ceremony_id, &assertion, now),
+            Err(PasskeyError::Unauthorized)
+        ));
+    }
     let challenge = service.begin_authentication(user.id, now).unwrap();
-    let mut stale = software_key.assertion(&challenge.response, user.id, 0x1d, 3);
-    stale.response.user_handle = Some(handle.to_vec());
-    assert!(matches!(
-        service.finish_authentication(&challenge.ceremony_id, &stale, now),
-        Err(PasskeyError::Unauthorized)
-    ));
-    let challenge = service.begin_authentication(user.id, now).unwrap();
-    let mut proof = software_key.assertion(&challenge.response, user.id, 0x1d, 4);
-    proof.response.user_handle = Some(handle.to_vec());
+    let assertion = key.assertion(&challenge.response, user.id, 0x1d, 4);
     let session = service
-        .finish_authentication(&challenge.ceremony_id, &proof, now)
+        .finish_authentication(&challenge.ceremony_id, &assertion, now)
         .unwrap();
     assert_eq!(
         service.is_authenticated(&session.token, now).unwrap(),
-        Some(user.clone())
+        Some(user)
     );
     location.service().revoke_credential(&encode(ID)).unwrap();
     assert!(
@@ -548,15 +619,13 @@ fn explicit_legacy_import_preserves_the_signed_credential_and_revocations() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(fs::read(&path).unwrap(), original);
 }
 
 #[test]
-fn legacy_import_authenticates_es384_and_rs256_with_the_original_keys() {
+fn es384_and_rs256_credentials_authenticate_with_their_registered_keys() {
     let location = Location::new();
-    let legacy = location.path.join(".riela/web-auth");
-    noko_fsafe::ensure_private_dir(&legacy, &Default::default()).unwrap();
-    let _lock = noko_flock::LockFile::open(&legacy.join("store.lock")).unwrap();
+    let service = location.service();
+    let now = now();
     let rng = SystemRandom::new();
     let ec_key = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, &rng).unwrap();
     let ec_key =
@@ -575,47 +644,38 @@ fn legacy_import_authenticates_es384_and_rs256_with_the_original_keys() {
             (Cbor::from(-2), Cbor::Bytes(e.clone())),
         ]))
     };
-    let ec_id = b"offline-legacy-p384-credential";
-    let rsa_id = b"offline-legacy-rsa-credential";
-    let handle = [37; 32];
-    let legacy_credential = |id: &[u8], cose: Vec<u8>, counter| {
-        json!({
-            "id": encode(id), "publicKey": STANDARD.encode(cose),
-            "signCount": counter, "backupEligible": false, "revoked": false
-        })
-    };
-    let mut snapshot = json!({
-        "version": 1, "origin": ORIGIN, "invitations": {},
-        "users": [{ "id": encode(&handle), "name": "Legacy multi-key", "enabled": true,
-            "credentials": [
-                legacy_credential(ec_id, cose_ecdsa(&ec_key, -35, 2), 10),
-                legacy_credential(rsa_id, rsa_cose(-37), 20),
-            ]
-        }]
-    });
-    let source = legacy.join("credentials.json");
-    let pss_snapshot = serde_json::to_vec(&snapshot).unwrap();
-    noko_fsafe::write_private(&source, &pss_snapshot).unwrap();
-    assert!(matches!(
-        PasskeyService::migrate_legacy(&location.path, ORIGIN),
-        Err(PasskeyError::MigrationUnsupported)
-    ));
-    assert_eq!(fs::read(&source).unwrap(), pss_snapshot);
-    assert!(
-        !location
-            .path
-            .join(".noko/web-auth/credentials.json")
-            .exists()
-    );
+    let ec_id = b"offline-native-p384-credential";
+    let rsa_id = b"offline-native-rsa-credential";
+    let user = service.provision_user("Multi-key").unwrap();
 
-    snapshot["users"][0]["credentials"][1] = legacy_credential(rsa_id, rsa_cose(-257), 20);
-    let original = serde_json::to_vec(&snapshot).unwrap();
-    noko_fsafe::write_private(&source, &original).unwrap();
-    let migrated = PasskeyService::migrate_legacy(&location.path, ORIGIN).unwrap();
-    assert_eq!(migrated.credentials, 2);
-    let service = location.service();
-    let now = now();
-    let user = service.provision_user("Legacy multi-key").unwrap();
+    // PS256 is not among the offered algorithms.
+    let challenge = service.begin_registration(user.id, now).unwrap();
+    let response = serde_json::from_value(registration_response(
+        &challenge.response,
+        rsa_id,
+        &rsa_cose(-37),
+        0x45,
+        20,
+    ))
+    .unwrap();
+    assert!(matches!(
+        service.finish_registration(&challenge.ceremony_id, &response, now),
+        Err(PasskeyError::Unauthorized)
+    ));
+    assert!(matches!(
+        service.begin_authentication(user.id, now),
+        Err(PasskeyError::Unauthorized)
+    ));
+
+    enroll(
+        &service,
+        user.id,
+        ec_id,
+        &cose_ecdsa(&ec_key, -35, 2),
+        0x45,
+        10,
+    );
+    enroll(&service, user.id, rsa_id, &rsa_cose(-257), 0x45, 20);
     let ec_sign = |data: &[u8]| ec_key.sign(&rng, data).unwrap().as_ref().to_vec();
     let rsa_sign = |data: &[u8]| {
         let mut signature = vec![0; rsa_key.public().modulus_len()];
@@ -624,13 +684,14 @@ fn legacy_import_authenticates_es384_and_rs256_with_the_original_keys() {
             .unwrap();
         signature
     };
-    for (id, imported_count, sign) in [
+    let handle = user.id.as_bytes();
+    for (id, registered_count, sign) in [
         (ec_id.as_slice(), 10, &ec_sign as &dyn Fn(&[u8]) -> Vec<u8>),
         (rsa_id.as_slice(), 20, &rsa_sign),
     ] {
-        for (flags, counter) in [(0x05, imported_count), (0x01, imported_count + 1)] {
+        for (flags, counter) in [(0x05, registered_count), (0x01, registered_count + 1)] {
             let challenge = service.begin_authentication(user.id, now).unwrap();
-            let response = signed_assertion(&challenge.response, id, &handle, flags, counter, sign);
+            let response = signed_assertion(&challenge.response, id, handle, flags, counter, sign);
             assert!(matches!(
                 service.finish_authentication(&challenge.ceremony_id, &response, now),
                 Err(PasskeyError::Unauthorized)
@@ -640,9 +701,9 @@ fn legacy_import_authenticates_es384_and_rs256_with_the_original_keys() {
         let response = signed_assertion(
             &challenge.response,
             id,
-            &handle,
+            handle,
             0x05,
-            imported_count + 1,
+            registered_count + 1,
             sign,
         );
         let session = service
@@ -664,7 +725,6 @@ fn legacy_import_authenticates_es384_and_rs256_with_the_original_keys() {
                 .is_none()
         );
     }
-    assert_eq!(fs::read(source).unwrap(), original);
 }
 
 #[test]

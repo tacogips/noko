@@ -106,10 +106,7 @@ fn number(
 fn improvement_id(id: &str) -> bool {
     matches!(
         id,
-        "noko/improve-workflow-context"
-            | "noko/improve-workflow-apply"
-            | "riela/improve-workflow-context"
-            | "riela/improve-workflow-apply"
+        "noko/improve-workflow-context" | "noko/improve-workflow-apply"
     )
 }
 fn excluded(document: &Document, config: Option<&Map<String, Value>>) -> BTreeSet<String> {
@@ -137,8 +134,8 @@ fn excluded(document: &Document, config: Option<&Map<String, Value>>) -> BTreeSe
             result.insert(node.id.to_string());
         }
     }
-    // Payloads can originate in node files or shared node references. Treat every
-    // recognized plugin spelling as excluded, even if a future validator admits it.
+    // Payloads can originate in node files or shared node references. Parse them
+    // as `PluginId`, as dispatch does, so that exclusion cannot lag behind it.
     for (node_id, payload) in &document.runtime.node_payloads {
         let objects = [Some(payload), payload.get("plugin"), payload.get("addon")];
         let is_improvement = objects.into_iter().flatten().any(|object| {
@@ -411,11 +408,11 @@ mod tests {
         let (mut catalog, _, _) = fixture();
         catalog.0.runtime.node_payloads.insert(
             NodeId::new("file-node").unwrap(),
-            json!({"nodeType":"plugin", "addonId":"vemna/improve-workflow-apply"}),
+            json!({"nodeType":"plugin", "addonId":"noko/improve-workflow-apply"}),
         );
         catalog.0.runtime.node_payloads.insert(
             NodeId::new("shared-node").unwrap(),
-            json!({"addon":{"name":"riela/improve-workflow-context"}}),
+            json!({"addon":{"name":"noko/improve-workflow-context"}}),
         );
         catalog.0.runtime.node_payloads.insert(
             NodeId::new("ordinary").unwrap(),
@@ -425,6 +422,12 @@ mod tests {
             excluded(&catalog.0, None),
             BTreeSet::from(["context".into(), "file-node".into(), "shared-node".into()])
         );
+        for name in ["improve-workflow-context", "improve-workflow-apply"] {
+            assert!(improvement_id(&format!("noko/{name}")));
+            for namespace in ["riela", "vemna"] {
+                assert!(!improvement_id(&format!("{namespace}/{name}")));
+            }
+        }
     }
     #[test]
     fn no_previous_and_size_limit() {

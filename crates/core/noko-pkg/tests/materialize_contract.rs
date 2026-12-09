@@ -27,8 +27,6 @@ fn lock(digest: &str) -> LockEntry {
             digest: digest.into(),
             signatures: None,
         }),
-        checksum: None,
-        checksum_algorithm: None,
         source: LockSource {
             kind: "Source".into(),
             reference: None,

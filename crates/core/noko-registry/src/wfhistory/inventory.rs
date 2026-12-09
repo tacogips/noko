@@ -84,7 +84,7 @@ fn artifact(path: &str) -> &'static str {
         "mock-scenario"
     } else if path.ends_with("EXPECTED_RESULTS.md") {
         "expected-results"
-    } else if path.ends_with("riela-package.json") || path.ends_with("noko-package.json") {
+    } else if path.ends_with("noko-package.json") {
         "package-metadata"
     } else {
         "owned-artifact"
@@ -346,8 +346,7 @@ fn extract(
         if local.is_some_and(|p| {
             p == "EXPECTED_RESULTS.md"
                 || (!p.contains('/') && p.starts_with("mock-scenario") && p.ends_with(".json"))
-        }) || (target.package_directory.is_some()
-            && matches!(path.as_str(), "riela-package.json" | "noko-package.json"))
+        }) || (target.package_directory.is_some() && path.as_str() == "noko-package.json")
         {
             owned.insert(path.clone());
         }

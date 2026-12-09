@@ -14,7 +14,7 @@ use crate::{
     registry::{PluginRecord, PluginStoragePaths, PluginStore, RegistrySnapshot},
 };
 
-/// Resolution failures suitable for display without revealing input aliases or local paths.
+/// Resolution failures suitable for display without revealing inputs or local paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum PluginResolutionError {
@@ -45,7 +45,7 @@ pub enum ResolvedWorkflowAction {
 }
 
 impl ResolvedWorkflowAction {
-    /// The canonical identifier regardless of which input spelling was used.
+    /// The canonical identifier of the selected action.
     pub fn workflow_id(&self) -> &str {
         match self {
             Self::Builtin(id) => id,
@@ -564,16 +564,13 @@ pub fn require_official_binding(
 }
 
 fn canonical_slug(input: &str) -> Result<&str, PluginResolutionError> {
-    let (namespace, slug) = match input.split_once('/') {
-        Some(parts) => parts,
-        None if matches!(input, "mail-gateway" | "mail-gateway-read") => ("noko", input),
-        None => return Err(PluginResolutionError::InvalidIdentifier),
-    };
+    let (namespace, slug) = input
+        .split_once('/')
+        .ok_or(PluginResolutionError::InvalidIdentifier)?;
     if namespace == "kaiba" {
         return Err(PluginResolutionError::ExcludedIdentifier);
     }
-    let legacy = matches!(namespace, "riela" | "vemna");
-    if namespace != "noko" && !legacy {
+    if namespace != "noko" {
         return Err(PluginResolutionError::InvalidIdentifier);
     }
     let starts_like_slug = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
@@ -597,9 +594,8 @@ fn canonical_slug(input: &str) -> Result<&str, PluginResolutionError> {
                 | "event-delete"
                 | "event-alarms-set"
         )
-        || (legacy && (slug.starts_with("calendar-") || slug.starts_with("event-")))
     {
         return Err(PluginResolutionError::ExcludedIdentifier);
     }
-    Ok(catalog::legacy_target(slug).unwrap_or(slug))
+    Ok(slug)
 }

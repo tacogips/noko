@@ -2,7 +2,6 @@ use super::*;
 use crate::{
     install_plan::{Candidate, plan_upsert},
     package_store::{PackageStore, StoreConfig, StoreError},
-    pkgtxn::LockSelector,
     skills::SkillScope,
 };
 use std::fs;
@@ -37,8 +36,7 @@ fn public_recovery_rejects_a_retired_inode_that_copies_the_expected_slot() {
     let skill_scope = SkillScope::Project {
         working_directory: &project,
     };
-    let roots =
-        TransactionRoots::new(&scope, &lock, LockSelector::Canonical).with_skill_scope(skill_scope);
+    let roots = TransactionRoots::new(&scope, &lock).with_skill_scope(skill_scope);
     let id = uuid::Uuid::new_v4().to_string();
     let mut target = Target {
         kind: TargetKind::Package,

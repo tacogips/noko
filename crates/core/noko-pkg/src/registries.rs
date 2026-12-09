@@ -11,7 +11,6 @@ use std::{
 use url::Url;
 
 const CURRENT_CONFIG: &str = ".noko/workflow-packages/registries.json";
-const LEGACY_CONFIG: &str = ".riela/workflow-packages/registries.json";
 const CONFIG_LIMIT: u64 = 1024 * 1024;
 pub(crate) const INDEX_NAME: &str = "registry-index.json";
 
@@ -158,27 +157,24 @@ fn validate_config(config: &RegistryConfig) -> Result<(), RegistryError> {
     Ok(())
 }
 
-/// Read the current config, falling back to legacy only if the current file is absent.
+/// Read the project registry config, or the default when it is absent.
 pub fn read_registry_config(working_directory: &Path) -> Result<RegistryConfig, RegistryError> {
     let pinned = PinnedRoot::open_from_slash(working_directory, false, None)?;
     let root = pinned.root();
-    for relative in [CURRENT_CONFIG, LEGACY_CONFIG] {
-        let Some(stat) = stat_optional(root, relative)? else {
-            continue;
-        };
-        if stat.info.kind != FileKind::Regular {
-            return Err(RegistryError::InvalidEntry(relative.to_owned()));
-        }
-        let bytes = root.read_file(relative, CONFIG_LIMIT)?;
-        if stat_optional(root, relative)? != Some(stat) {
-            return Err(FsafeError::IdentityChanged.into());
-        }
-        let config = serde_json::from_slice(&bytes)?;
-        validate_config(&config)?;
-        pinned.require_configured_path_identity()?;
-        return Ok(config);
+    let Some(stat) = stat_optional(root, CURRENT_CONFIG)? else {
+        return Ok(RegistryConfig::default());
+    };
+    if stat.info.kind != FileKind::Regular {
+        return Err(RegistryError::InvalidEntry(CURRENT_CONFIG.to_owned()));
     }
-    Ok(RegistryConfig::default())
+    let bytes = root.read_file(CURRENT_CONFIG, CONFIG_LIMIT)?;
+    if stat_optional(root, CURRENT_CONFIG)? != Some(stat) {
+        return Err(FsafeError::IdentityChanged.into());
+    }
+    let config = serde_json::from_slice(&bytes)?;
+    validate_config(&config)?;
+    pinned.require_configured_path_identity()?;
+    Ok(config)
 }
 
 /// Resolve URL, registered ID, local-only, or all configured registries in that order.

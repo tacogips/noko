@@ -9,7 +9,7 @@ use installed_receipt::{CapturedReceipt, read_receipt};
 use crate::{
     index::package_filesystem_key,
     integrity::{IntegrityError, PackageInspection, inspect_pinned_package},
-    lockfile::{LOCKFILE_NAMES, LockEntry, LockFile, LockfileError},
+    lockfile::{LOCKFILE_NAME, LockEntry, LockFile, LockfileError},
     manifest::{MANIFEST_LIMIT, PackageKind, valid_package_name},
     store_lock::{StoreGuard, StoreLockError},
 };
@@ -56,7 +56,6 @@ struct CapturedLeaf {
 #[derive(Debug, PartialEq, Eq)]
 struct SelectedLock {
     root: Identity,
-    leaf: &'static str,
     data: CapturedLeaf,
 }
 
@@ -123,17 +122,12 @@ impl InstalledReader {
         let Some(root) = open_if_present(&self.lockfile_root)? else {
             return Ok(None);
         };
-        let names = root.names_at("")?;
-        let Some(leaf) = LOCKFILE_NAMES
-            .into_iter()
-            .find(|name| names.iter().any(|found| found == name))
-        else {
+        if !root.names_at("")?.iter().any(|name| name == LOCKFILE_NAME) {
             return Ok(None);
-        };
-        let data = capture_leaf(&root, leaf, true)?;
+        }
+        let data = capture_leaf(&root, LOCKFILE_NAME, true)?;
         Ok(Some(SelectedLock {
             root: root.identity(),
-            leaf,
             data,
         }))
     }

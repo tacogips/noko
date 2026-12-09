@@ -836,9 +836,6 @@ pub(crate) fn execute_batch_with_roots(
         Err(error) => return Err(error),
     };
     let after = hash(new_lock);
-    if roots.selector == pkgtxn::LockSelector::Legacy && before.as_ref() != Some(&after) {
-        return Err(TransactionError::Unsafe);
-    }
     let receipts = "packages/.pkg-admissions";
     match scope.stat_at(receipts) {
         Ok(stat)

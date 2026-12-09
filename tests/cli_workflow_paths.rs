@@ -899,8 +899,9 @@ fn workflow_manifest_executable_and_output_formats() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("valid"));
     let mut native = manifest.clone();
     native["dependencies"] = serde_json::json!([{ "packageId": "dep", "plugins": [{"name": "native", "version": "1", "executionKind": "native-bundle"}] }]);
+    std::fs::create_dir(root.join("native")).unwrap();
     std::fs::write(
-        root.join("riela-package.json"),
+        root.join("native/noko-package.json"),
         serde_json::to_vec(&native).unwrap(),
     )
     .unwrap();
@@ -908,25 +909,25 @@ fn workflow_manifest_executable_and_output_formats() {
         "workflow",
         "manifest",
         "validate",
-        "riela-package.json",
+        "native/noko-package.json",
         "--output",
         "json",
     ];
-    let accepted = run(&args);
-    assert!(
-        accepted.status.success(),
-        "{}",
-        String::from_utf8_lossy(&accepted.stderr)
-    );
-    let value: serde_json::Value = serde_json::from_slice(&accepted.stdout).unwrap();
-    assert_eq!(value["valid"], true);
-    let rejected = run(&[&args[..], &["--executable"]].concat());
+    for args in [args.to_vec(), [&args[..], &["--executable"]].concat()] {
+        let rejected = run(&args);
+        assert!(!rejected.status.success());
+        let error = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            error.contains("D20") && error.contains("native-bundle"),
+            "{error}"
+        );
+    }
+    // A riela-package.json gets no lenient rules for a missing version or integrity.
+    std::fs::write(root.join("riela-package.json"), r#"{"name":"example"}"#).unwrap();
+    let rejected = run(&["workflow", "manifest", "validate", "riela-package.json"]);
     assert!(!rejected.status.success());
     let error = String::from_utf8_lossy(&rejected.stderr);
-    assert!(
-        error.contains("D20") && error.contains("native-bundle"),
-        "{error}"
-    );
+    assert!(error.contains("missing package version"), "{error}");
     let source = root.join("source");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(

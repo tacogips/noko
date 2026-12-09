@@ -3,8 +3,7 @@ use crate::{
     integrity::{Metadata, digest_tree},
     manifest::{
         INTEGRITY_FORMAT, MANIFEST_LIMIT, ManifestError, ManifestIntegrity, ManifestSource,
-        NOKO_MANIFEST, PLUGIN_MANIFEST, PackageManifests, RIELA_MANIFEST, WorkflowManifest,
-        valid_package_name,
+        NOKO_MANIFEST, PLUGIN_MANIFEST, PackageManifests, WorkflowManifest, valid_package_name,
     },
     registries::stat_optional,
 };
@@ -108,7 +107,7 @@ pub(super) fn prepare(source: &PinnedRoot) -> Result<Option<Synthesized>, Publis
 }
 
 fn has_manifest(root: &Root) -> Result<bool, FsafeError> {
-    for name in [NOKO_MANIFEST, RIELA_MANIFEST, PLUGIN_MANIFEST] {
+    for name in [NOKO_MANIFEST, PLUGIN_MANIFEST] {
         if stat_optional(root, name)?.is_some() {
             return Ok(true);
         }
@@ -138,7 +137,7 @@ mod tests {
         let source = fixture(&original, definition);
 
         let prepared = prepare(&source).unwrap().unwrap();
-        let manifest = WorkflowManifest::decode(&prepared.bytes, ManifestSource::Noko).unwrap();
+        let manifest = WorkflowManifest::decode(&prepared.bytes).unwrap();
         assert_eq!(manifest.name, "fixture");
         assert_eq!(manifest.version.as_deref(), Some("0.1.0"));
         assert_eq!(manifest.workflow_directory.as_deref(), Some("."));
@@ -179,7 +178,7 @@ mod tests {
     fn synthesis_only_applies_when_all_manifest_paths_are_absent() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
-        for name in [NOKO_MANIFEST, RIELA_MANIFEST, PLUGIN_MANIFEST] {
+        for name in [NOKO_MANIFEST, PLUGIN_MANIFEST] {
             let path = base.join(format!("case-{name}"));
             let source = fixture(&path, r#"{"id":"fixture"}"#);
             fs::write(path.join(name), b"malformed existing manifest").unwrap();

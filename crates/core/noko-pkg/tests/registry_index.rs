@@ -109,14 +109,18 @@ fn registry_configuration_precedence_and_ordered_roots() {
             .registries
             .is_empty()
     );
-    world.config(
+    let ignored = world.config(
         ".riela",
-        json!([{"id":"legacy","url":"https://github.com/example/legacy"}]),
+        json!([{"id":"ignored","url":"https://github.com/example/ignored"}]),
     );
-    assert_eq!(
-        read_registry_config(&world.cwd).unwrap().registries[0].id,
-        "legacy"
+    let ignored_bytes = fs::read(&ignored).unwrap();
+    assert!(
+        read_registry_config(&world.cwd)
+            .unwrap()
+            .registries
+            .is_empty()
     );
+    assert_eq!(fs::read(&ignored).unwrap(), ignored_bytes);
 
     let current = world.config(
         ".noko",
@@ -475,14 +479,13 @@ async fn configured_and_sibling_roots_win_without_refresh_and_local_flag_replace
 async fn index_two_schemas_preserve_search_fields_filters_and_archive_selection() {
     let world = Workspace::new();
     world.config(".noko", json!([{"id":"main","url":REGISTRY_URL}]));
-    let archive_sha = "3".repeat(64);
+    let archive_sha = format!("sha256:{}", "3".repeat(64));
     let published = json!({
         "schemaVersion":1, "irrelevant":true, "registry":{"id":"main","extra":0},
         "packages":[
             {"name":"zulu","directory":"packages/zulu","description":"needle","tags":["Garden"],"backends":["Hal"]},
             {"name":"alpha","directory":"packages/z","kind":"node-addon","title":"Needle",
-             "tags":["garden"],"backends":["HAL"],"addons":[{"name":"needle-addon","execution":{"kind":"needle-executor","extra":42}}],
-             "checksum":{"algorithm":"md5","value":"abc"}},
+             "tags":["garden"],"backends":["HAL"],"addons":[{"name":"needle-addon","execution":{"kind":"needle-executor","extra":42}}]},
             {"name":"alpha","directory":"packages/a","title":"NeedLE","description":"contains needle",
              "tags":["Garden"],"backends":["Hal"],"workflow":{"directory":"flows/needle"},
              "plugins":[{"name":"needle-plugin","execution":{"kind":"needle-executor"}}],
@@ -494,17 +497,23 @@ async fn index_two_schemas_preserve_search_fields_filters_and_archive_selection(
     write_json(&world.sibling.join("registry-index.json"), &published);
     let index = read_subset(&serde_json::to_vec(&published).unwrap()).unwrap();
     assert_eq!(index.packages[1].kind, IndexKind::Plugin);
-    assert!(
-        matches!(&index.packages[1].checksum, Some(IndexChecksum::Legacy { algorithm, value }) if algorithm=="md5" && value=="abc")
-    );
+    let object_checksum = json!({"packages":[{"name":"single","directory":"packages/single",
+        "checksum":{"algorithm":"md5","value":"abc"}}]});
+    assert!(read_subset(&serde_json::to_vec(&object_checksum).unwrap()).is_err());
+    let bare = json!({"packages":[{"name":"one","archiveURL":"https://github.com/example/download",
+        "archiveSHA256":"3".repeat(64)}]});
+    assert!(matches!(
+        read_archive_entries(&serde_json::to_vec(&bare).unwrap()),
+        Err(IndexError::MissingArchive(_))
+    ));
     let entries = read_archive_entries(&serde_json::to_vec(&published).unwrap()).unwrap();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].archive_sha256, format!("sha256:{archive_sha}"));
+    assert_eq!(entries[0].archive_sha256, archive_sha);
     assert!(matches!(
         index.archive_entry("alpha"),
         Err(IndexError::AmbiguousArchive(_))
     ));
-    let generated = json!({"packages":[{"name":"single","directory":"packages/single","workflowIds":["id"],"checksum":"abc","checksumAlgorithm":"md5"}]});
+    let generated = json!({"packages":[{"name":"single","directory":"packages/single","workflowIds":["id"],"checksum":"abc","checksumAlgorithm":"noko-pkg-sha256-v1"}]});
     let parsed = read_subset(&serde_json::to_vec(&generated).unwrap()).unwrap();
     assert_eq!(
         parsed.packages[0].checksum,

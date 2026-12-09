@@ -58,7 +58,7 @@ fn readiness_reports_nested_policy_omissions_and_accepts_a_complete_contract() {
             "workflow.loop.policies.mutation.scratchRoot",
             "workflow.loop.policies.mutation.commit",
             "workflow.loop.policies.mutation.push",
-            "workflow.loop.policies.process.nestedRiela",
+            "workflow.loop.policies.process.nestedNoko",
             "workflow.loop.policies.process.nestedCodex",
             "workflow.loop.policies.process.allowedBackends",
         ]
@@ -67,8 +67,18 @@ fn readiness_reports_nested_policy_omissions_and_accepts_a_complete_contract() {
         "mutation":{"allowedWriteRoots":["."],"scratchRoot":"scratch","commit":"deny","push":"deny"},
         "process":{"nestedNoko":"deny","nestedCodex":"deny","allowedBackends":["codex"]}
     });
-    let valid = decode(value).unwrap();
+    let valid = decode(value.clone()).unwrap();
     assert!(loop_readiness_issues(Some(&valid)).is_empty());
+    value["loop"]["policies"]["process"] =
+        json!({"nestedRiela":"deny","nestedCodex":"deny","allowedBackends":["codex"]});
+    let retired = decode(value).unwrap();
+    assert_eq!(
+        loop_readiness_issues(Some(&retired))
+            .iter()
+            .map(|issue| issue.path.as_str())
+            .collect::<Vec<_>>(),
+        ["workflow.loop.policies.process.nestedNoko"]
+    );
     assert!(decode_workflow_loop(br#"{"loop":{"required":"yes"}}"#).is_err());
 }
 

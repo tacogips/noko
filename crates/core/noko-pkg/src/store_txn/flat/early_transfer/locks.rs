@@ -109,10 +109,7 @@ fn require_admin_binding(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        pkgtxn::{LockSelector, Phase},
-        skills::SkillScope,
-    };
+    use crate::{pkgtxn::Phase, skills::SkillScope};
     use noko_fsafe::Root;
 
     #[test]
@@ -131,8 +128,7 @@ mod tests {
         let project = SkillScope::Project {
             working_directory: &base,
         };
-        let roots = TransactionRoots::new(&scope, &admin, LockSelector::Canonical)
-            .with_skill_scope(project);
+        let roots = TransactionRoots::new(&scope, &admin).with_skill_scope(project);
         let old = b"{\"lockfileVersion\":1,\"generatedBy\":\"noko\",\"packages\":{}}\n";
         let new = [b" \n".as_slice(), old].concat();
         admin.write_atomic(roots.name(), old, 0o600).unwrap();
@@ -147,8 +143,7 @@ mod tests {
             .bind_flat_authority(&guard, &mut record, &authorized)
             .unwrap();
         let mut checkpoint = Checkpoint::start(&guard, &record, &new).unwrap();
-        let wrong = TransactionRoots::new(&scope, &unrelated, LockSelector::Canonical)
-            .with_skill_scope(project);
+        let wrong = TransactionRoots::new(&scope, &unrelated).with_skill_scope(project);
         assert!(
             stage_lock(
                 &guard,

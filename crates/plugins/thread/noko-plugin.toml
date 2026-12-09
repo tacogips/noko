@@ -8,13 +8,13 @@ platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
 [[actions]]
 name = "read"
 executable = "noko-thread-reader"
-workflow_ids = ["noko/thread-read", "riela/thread-gateway-read"]
+workflow_ids = ["noko/thread-read"]
 host_scopes = []
 
 [[actions]]
 name = "write"
 executable = "noko-thread-writer"
-workflow_ids = ["noko/thread-write", "riela/thread-gateway-write"]
+workflow_ids = ["noko/thread-write"]
 host_scopes = []
 
 [[commands]]

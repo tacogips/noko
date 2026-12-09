@@ -1,8 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    fmt,
-    path::Path,
-};
+use std::{collections::HashSet, fmt, path::Path};
 
 use serde::{Deserialize, Serialize, de};
 
@@ -123,20 +119,15 @@ pub(super) fn validate(manifest: &ManifestFields) -> Result<(), ManifestError> {
         "startup.name",
     )?;
 
-    let mut literal_workflows = HashSet::new();
-    let mut canonical_workflows = HashMap::new();
+    let mut workflows = HashSet::new();
     for action in &manifest.actions {
         valid_runtime_executable(&action.executable)?;
         valid_args(&action.args, "actions.args")?;
         valid_scopes(&action.host_scopes, "actions.host_scopes")?;
         valid_timeout(action.timeout_seconds, 3600, "actions.timeout_seconds")?;
         for id in &action.workflow_ids {
-            let slug = workflow_slug(id)?;
-            if !literal_workflows.insert(id) {
-                return Err(duplicate("actions.workflow_ids"));
-            }
-            let previous = canonical_workflows.insert(slug, &action.name);
-            if previous.is_some_and(|name| name != &action.name) {
+            require_workflow_id(id)?;
+            if !workflows.insert(id) {
                 return Err(duplicate("actions.workflow_ids"));
             }
         }
@@ -213,26 +204,17 @@ pub(super) fn validate(manifest: &ManifestFields) -> Result<(), ManifestError> {
 
 use noko_sandbox::granted_environment_name_allowed as granted_env_name_allowed;
 
-fn workflow_slug(id: &str) -> Result<&str, ManifestError> {
-    if [
-        "kaiba/",
-        "noko/apple-",
-        "riela/apple-",
-        "riela/calendar-",
-        "riela/event-",
-    ]
-    .iter()
-    .any(|prefix| id.starts_with(prefix))
+fn require_workflow_id(id: &str) -> Result<(), ManifestError> {
+    if ["kaiba/", "noko/apple-"]
+        .iter()
+        .any(|prefix| id.starts_with(prefix))
     {
         return Err(ManifestError::ExcludedWorkflowId);
     }
-    let (namespace, slug) = id
-        .split_once('/')
-        .ok_or_else(|| invalid("actions.workflow_ids"))?;
-    if !["noko", "riela"].contains(&namespace) || !valid_slug(slug) {
-        return Err(invalid("actions.workflow_ids"));
+    match id.split_once('/') {
+        Some(("noko", slug)) if valid_slug(slug) => Ok(()),
+        _ => Err(invalid("actions.workflow_ids")),
     }
-    Ok(slug)
 }
 
 fn unique_names<'a>(

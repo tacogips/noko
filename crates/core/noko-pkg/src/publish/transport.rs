@@ -42,7 +42,6 @@ pub(super) async fn prepare(
     let cwd = &request.working_directory;
     let executable = git_executable(
         environment.noko_git_executable.clone(),
-        environment.riela_git_executable.clone(),
         environment.path.clone(),
         cwd,
     )?;

@@ -57,19 +57,10 @@ impl Invocation for Validate {
                 .as_deref()
                 .map_or_else(|| ctx.cwd.clone(), |p| ctx.cwd.join(p));
             let path = dir.join(&self.path);
-            let source = if path
-                .file_name()
-                .is_some_and(|name| name == "riela-package.json")
-            {
-                noko_pkg::manifest::ManifestSource::Riela
-            } else {
-                noko_pkg::manifest::ManifestSource::Noko
-            };
             let result = std::fs::read(&path)
                 .map_err(|e| e.to_string())
                 .and_then(|b| {
-                    noko_pkg::manifest::WorkflowManifest::decode(&b, source)
-                        .map_err(|e| e.to_string())
+                    noko_pkg::manifest::WorkflowManifest::decode(&b).map_err(|e| e.to_string())
                 });
             match result {
                 Ok(manifest) => {

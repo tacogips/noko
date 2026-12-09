@@ -175,27 +175,28 @@ fn deletion_is_not_served_from_the_cache() {
 }
 
 #[test]
-fn legacy_fallback_is_never_cached() {
+fn a_riela_directory_store_is_neither_served_nor_cached() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
     let store = ApiKeyStore::new(&home).unwrap();
-    let legacy = ApiKeyStore {
-        current: store.legacy.clone(),
-        legacy: home.join("absent"),
+    // A well-formed store at the removed location, published by the real writer.
+    let donor = ApiKeyStore {
+        current: home.join(".riela/rielaapp/api-auth"),
         cache: Default::default(),
     };
-    let issued = issue(&legacy);
-    let first = store.read_state().unwrap();
-    assert_eq!(first.keys.len(), 1);
-    assert!(!Arc::ptr_eq(&first, &store.read_state().unwrap()));
-
-    legacy.revoke(&issued.record.id, now()).unwrap();
-    assert!(
+    let issued = issue(&donor);
+    let verify = |store: &ApiKeyStore| {
         store
             .verify(&issued.token, KeyPurpose::Client, None, now())
             .unwrap()
-            .is_none()
-    );
+    };
+    assert!(verify(&donor).is_some());
+
+    let first = store.read_state().unwrap();
+    assert!(first.keys.is_empty());
+    assert!(!Arc::ptr_eq(&first, &store.read_state().unwrap()));
+    assert!(verify(&store).is_none());
+    assert!(!store.current.exists());
 }
 
 #[test]

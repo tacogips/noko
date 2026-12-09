@@ -30,7 +30,7 @@ args = ["build", "--release"]
 [[actions]]
 name = "read"
 executable = "bin/fixture"
-workflow_ids = ["noko/fixture-read", "riela/fixture-read"]
+workflow_ids = ["noko/fixture-read"]
 host_scopes = ["kv:read"]
 
 [[events]]
@@ -132,7 +132,7 @@ fn link_disable_enable_and_unlink_preserve_source_and_retained_data() {
         fixture.source.join("bin/fixture")
     );
     assert_eq!(admitted.manifest().actions()[0].host_scopes, ["kv:read"]);
-    assert!(admitted.action("riela/fixture-read").is_none());
+    assert!(admitted.action("noko/fixture-read").is_none());
     admitted.require_current().unwrap();
 
     let paths = fixture.store.paths(&id());

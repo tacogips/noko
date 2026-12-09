@@ -8,7 +8,7 @@ platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
 [[actions]]
 name = "collect"
 executable = "noko-web"
-workflow_ids = ["noko/web-collect", "riela/web-collect"]
+workflow_ids = ["noko/web-collect"]
 host_scopes = []
 
 [[actions]]

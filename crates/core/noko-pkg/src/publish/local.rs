@@ -11,7 +11,7 @@ use crate::{
     },
     index::{IndexMode, PublicationRecord, package_filesystem_key, update_index},
     integrity::inspect_pinned_package,
-    manifest::{NOKO_MANIFEST, PLUGIN_MANIFEST, RIELA_MANIFEST},
+    manifest::{NOKO_MANIFEST, PLUGIN_MANIFEST},
     registries::{INDEX_NAME, stat_optional},
     store_lock::StoreGuard,
     txn_target_digest::{OwnedTree, observe_owned_tree},
@@ -421,7 +421,7 @@ pub(super) fn publish_local(
             extract_archive(&archive, &authored)?;
             temporary.unlink_at("package.zip")?;
             let captured = temporary.open_dir("authored")?;
-            for name in [NOKO_MANIFEST, RIELA_MANIFEST, PLUGIN_MANIFEST] {
+            for name in [NOKO_MANIFEST, PLUGIN_MANIFEST] {
                 if stat_optional(&captured, name)?.is_some() {
                     return Err(PublishError::DigestMismatch);
                 }

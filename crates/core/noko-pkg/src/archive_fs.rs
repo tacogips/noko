@@ -371,10 +371,7 @@ fn package_wrapper(tree: &Root) -> Result<Option<String>, ArchiveError> {
 fn manifest_marker(root: &Root, names: &[String]) -> Result<bool, ArchiveError> {
     let mut found = false;
     for name in names {
-        if matches!(
-            name.as_str(),
-            "noko-package.json" | "riela-package.json" | "noko-plugin.toml"
-        ) {
+        if matches!(name.as_str(), "noko-package.json" | "noko-plugin.toml") {
             if root.stat_at(name)?.info.kind != FileKind::Regular {
                 return Err(ArchiveError::InvalidArchive);
             }

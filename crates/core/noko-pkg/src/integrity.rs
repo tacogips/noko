@@ -3,10 +3,9 @@
 use crate::plugin_manifest::is_shipped_executable_name;
 use crate::{
     archive::{MAX_ENTRIES, MAX_ENTRY_BYTES, MAX_EXPANDED_BYTES},
-    legacy_md5::LegacyMd5,
     manifest::{
-        MANIFEST_LIMIT, ManifestError, ManifestSource, NOKO_MANIFEST, PLUGIN_MANIFEST,
-        PackageManifests, RIELA_MANIFEST, valid_sha256,
+        MANIFEST_LIMIT, ManifestError, NOKO_MANIFEST, PLUGIN_MANIFEST, PackageManifests,
+        valid_sha256,
     },
 };
 use icu_normalizer::{ComposingNormalizer, ComposingNormalizerBorrowed};
@@ -23,7 +22,7 @@ use std::{
 use {crate::checked_file::CheckedFile, std::io::Read};
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_DIRECTORY_DEPTH: usize = 128;
-const MANIFEST_NAMES: [&str; 3] = [NOKO_MANIFEST, RIELA_MANIFEST, PLUGIN_MANIFEST];
+const MANIFEST_NAMES: [&str; 2] = [NOKO_MANIFEST, PLUGIN_MANIFEST];
 const IGNORED_NAMES: [&str; 5] = [".DS_Store", "__MACOSX", ".git", ".hg", ".svn"];
 
 /// The three disjoint manifest shapes bound into the digest.
@@ -155,7 +154,6 @@ pub fn inspect_package(path: &Path) -> Result<PackageInspection, IntegrityError>
 /// use of the resulting view.
 pub fn inspect_pinned_package(root: &Root) -> Result<PackageInspection, IntegrityError> {
     with_inventory(root, |source| {
-        let mut legacy_plugin_bytes = None;
         let manifests: PackageManifests = PackageManifests::read_with(
             |name| source.contains_key(name),
             |name| -> Result<Vec<u8>, IntegrityError> {
@@ -164,32 +162,17 @@ pub fn inspect_pinned_package(root: &Root) -> Result<PackageInspection, Integrit
                 stream_file(root, source, entry, &mut |chunk| {
                     bytes.extend_from_slice(chunk)
                 })?;
-                if name == PLUGIN_MANIFEST && source.contains_key(RIELA_MANIFEST) {
-                    legacy_plugin_bytes = Some(bytes.clone());
-                }
                 Ok(bytes)
             },
         )?;
         let selected = workflow_files(root, source, &manifests)?;
         let metadata = Metadata::from_manifests(&manifests)?;
-        let workflow = manifests.workflow.as_ref();
-        let legacy_expected = workflow.and_then(|(source, manifest)| {
-            (*source == ManifestSource::Riela && manifest.integrity.is_none())
-                .then_some(manifest.checksum.as_deref())
-                .flatten()
-        });
-        let result = hash_tree(
-            root,
-            source,
-            &metadata,
-            &selected,
-            legacy_expected,
-            legacy_plugin_bytes.as_deref(),
-        )?;
-        let declared_checksum_matches = workflow
+        let result = hash_tree(root, source, &metadata, &selected)?;
+        let declared_checksum_matches = manifests
+            .workflow
+            .as_ref()
             .and_then(|(_, manifest)| manifest.integrity.as_ref())
-            .map(|integrity| integrity.digest.eq_ignore_ascii_case(&result.digest))
-            .or(result.legacy_matches);
+            .map(|integrity| integrity.digest.eq_ignore_ascii_case(&result.digest));
         let action_payloads_covered = action_payloads_covered(root, source, &manifests);
         Ok(PackageInspection {
             manifests,
@@ -206,7 +189,7 @@ pub fn inspect_pinned_package(root: &Root) -> Result<PackageInspection, Integrit
 pub fn digest_tree(path: &Path, metadata: &Metadata) -> Result<String, IntegrityError> {
     let root = open_package(path)?;
     let digest = with_inventory(&root, |source| {
-        hash_tree(&root, source, metadata, &BTreeMap::new(), None, None).map(|result| result.digest)
+        hash_tree(&root, source, metadata, &BTreeMap::new()).map(|result| result.digest)
     })?;
     if open_package(path)?.identity() != root.identity() {
         return Err(unsafe_entry(path));
@@ -434,7 +417,6 @@ fn workflow_files(
 
 struct TreeHash {
     digest: String,
-    legacy_matches: Option<bool>,
     workflows: Vec<WorkflowEntry>,
 }
 
@@ -443,58 +425,28 @@ fn hash_tree(
     source: &Inventory,
     metadata: &Metadata,
     selected: &BTreeMap<String, PathBuf>,
-    legacy_expected: Option<&str>,
-    plugin_bytes: Option<&[u8]>,
 ) -> Result<TreeHash, IntegrityError> {
     let mut hash = Context::new(&SHA256);
     let files = source.values().filter(|entry| framed_file(entry)).count();
     frame_header(metadata, files, &mut |bytes| hash.update(bytes))?;
-    let mut legacy = legacy_expected.map(|_| LegacyMd5::new());
     let mut workflows = Vec::new();
     let mut ids = BTreeSet::new();
     for (path, entry) in source {
-        if entry.stat.info.kind != FileKind::Regular {
+        if !framed_file(entry) {
             continue;
         }
-        let framed = framed_file(entry);
-        let mut old = legacy
-            .as_mut()
-            .filter(|_| !entry.raw.split('/').any(|part| part == RIELA_MANIFEST));
-        if !framed && old.is_none() {
-            continue;
-        }
-        if framed {
-            let info = entry.stat.info;
-            file_header(path, info.mode & 0o100 != 0, info.size, &mut |bytes| {
-                hash.update(bytes)
-            });
-        }
-        if let Some(md5) = &mut old {
-            md5.update(b"path:");
-            md5.update(entry.raw.as_bytes());
-            md5.update(b"\n");
-        }
+        let info = entry.stat.info;
+        file_header(path, info.mode & 0o100 != 0, info.size, &mut |bytes| {
+            hash.update(bytes)
+        });
         let directory = selected.get(path);
         let mut definition = directory.map(|_| definition_buffer(entry)).transpose()?;
-        let mut emit = |bytes: &[u8]| {
-            if framed {
-                hash.update(bytes);
-            }
-            if let Some(md5) = &mut old {
-                md5.update(bytes);
-            }
+        stream_file(root, source, entry, &mut |bytes| {
+            hash.update(bytes);
             if let Some(definition) = &mut definition {
                 definition.extend_from_slice(bytes);
             }
-        };
-        if let Some(bytes) = plugin_bytes.filter(|_| entry.raw == PLUGIN_MANIFEST) {
-            emit(bytes);
-        } else {
-            stream_file(root, source, entry, &mut emit)?;
-        }
-        if let Some(md5) = old {
-            md5.update(b"\n");
-        }
+        })?;
         if let Some((directory, bytes)) = directory.zip(definition) {
             let workflow: noko_workflow::model::AuthoredWorkflow = serde_json::from_slice(&bytes)
                 .map_err(|error| {
@@ -514,9 +466,6 @@ fn hash_tree(
     }
     Ok(TreeHash {
         digest: digest_hex(hash),
-        legacy_matches: legacy
-            .zip(legacy_expected)
-            .map(|(md5, expected)| md5.matches(expected)),
         workflows,
     })
 }

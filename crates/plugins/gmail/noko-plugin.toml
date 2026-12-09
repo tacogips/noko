@@ -8,19 +8,19 @@ platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
 [[actions]]
 name = "read"
 executable = "noko-gmail-reader"
-workflow_ids = ["noko/gmail-read", "riela/gmail-gateway-read", "riela/gmail-gateway-reader"]
+workflow_ids = ["noko/gmail-read"]
 host_scopes = []
 
 [[actions]]
 name = "draft"
 executable = "noko-gmail-draft"
-workflow_ids = ["noko/gmail-draft", "riela/gmail-gateway-draft"]
+workflow_ids = ["noko/gmail-draft"]
 host_scopes = []
 
 [[actions]]
 name = "send"
 executable = "noko-gmail-sender"
-workflow_ids = ["noko/gmail-send", "riela/gmail-gateway-sender"]
+workflow_ids = ["noko/gmail-send"]
 host_scopes = []
 
 [[actions]]
@@ -38,13 +38,13 @@ host_scopes = []
 [[actions]]
 name = "collect"
 executable = "noko-gmail-reader"
-workflow_ids = ["noko/gmail-collect", "riela/gmail-collect"]
+workflow_ids = ["noko/gmail-collect"]
 host_scopes = []
 
 [[actions]]
 name = "digest"
 executable = "noko-gmail-reader"
-workflow_ids = ["noko/gmail-digest", "riela/gmail-digest"]
+workflow_ids = ["noko/gmail-digest"]
 host_scopes = ["kv:read", "kv:write"]
 
 [[commands]]

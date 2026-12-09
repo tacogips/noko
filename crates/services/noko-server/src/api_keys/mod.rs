@@ -25,7 +25,6 @@ pub use model::{ApiKeyIssue, ApiKeyRecord, GrantActivation, KeyPurpose, PairingI
 use model::{Digest, State, StoredKey, valid_identifier, valid_name, valid_worker_binding};
 
 const CURRENT_DIR: &str = ".noko/nokoapp/api-auth";
-const LEGACY_DIR: &str = ".riela/rielaapp/api-auth";
 const FILE: &str = "api-keys.json";
 const LOCK: &str = "api-keys.lock";
 const MAX_TOKEN_GENERATION_ATTEMPTS: usize = 8;
@@ -63,14 +62,13 @@ pub enum ApiKeyError {
     Capacity,
 }
 
-/// The current private store and its optional read-only legacy source.
+/// The private API key store underneath one host home directory.
 ///
-/// All mutations take the current store lock and use durable atomic replacement.
-/// Reads reuse the parsed canonical state while its file metadata is unchanged.
+/// All mutations take the store lock and use durable atomic replacement.
+/// Reads reuse the parsed state while its file metadata is unchanged.
 /// These filesystem methods are synchronous. Run them off an async executor.
 pub struct ApiKeyStore {
     current: PathBuf,
-    legacy: PathBuf,
     cache: cache::StateCache,
 }
 
@@ -87,7 +85,6 @@ impl ApiKeyStore {
         }
         Ok(Self {
             current: home.join(CURRENT_DIR),
-            legacy: home.join(LEGACY_DIR),
             cache: cache::StateCache::default(),
         })
     }
@@ -221,45 +218,18 @@ impl ApiKeyStore {
         if let Some(state) = before.and_then(|version| self.cache.get(version)) {
             return Ok(state);
         }
-        let mut canonical = false;
-        let state = Arc::new(self.read_state_with(|path| {
-            let state = snapshot::read_snapshot(path)?;
-            // The last snapshot taken is the one returned, unless it is empty.
-            canonical = path == self.current && state.is_some();
-            Ok(state)
-        })?);
-        // Store only a canonical state whose file did not change while read.
+        // An absent store reads as empty. Absence is never cached.
+        let Some(state) = snapshot::read_snapshot(&self.current)? else {
+            return Ok(Arc::default());
+        };
+        let state = Arc::new(state);
+        // Store only a state whose file did not change while read.
         if let Some(version) = before
-            && canonical
             && cache::fingerprint(&self.current) == Some(version)
         {
             self.cache.put(version, Arc::clone(&state));
         }
         Ok(state)
-    }
-
-    fn read_state_with(
-        &self,
-        mut snapshot: impl FnMut(&Path) -> Result<Option<State>, ApiKeyError>,
-    ) -> Result<State, ApiKeyError> {
-        if let Some(state) = snapshot(&self.current)? {
-            return Ok(state);
-        }
-        let legacy = snapshot(&self.legacy);
-        // First migration may have published the canonical state while the
-        // legacy snapshot was being read. The canonical store now owns revocation.
-        if let Some(state) = snapshot(&self.current)? {
-            return Ok(state);
-        }
-        Ok(legacy?.unwrap_or_default())
-    }
-
-    fn legacy_state(&self) -> Result<(State, Option<StoreLock>), ApiKeyError> {
-        let Some(root) = open_root(&self.legacy)? else {
-            return Ok((State::default(), None));
-        };
-        let locked = lock(&root, LockMode::Shared)?;
-        Ok((read(&root)?.unwrap_or_default(), Some(locked)))
     }
 
     fn transact<T>(
@@ -269,10 +239,7 @@ impl ApiKeyStore {
         create_current_root(&self.current)?;
         let root = open_root(&self.current)?.ok_or(ApiKeyError::Unavailable)?;
         let locked = lock(&root, LockMode::Exclusive)?;
-        let (mut state, _legacy_lock) = match read(&root)? {
-            Some(state) => (state, None),
-            None => self.legacy_state()?,
-        };
+        let mut state = read(&root)?.unwrap_or_default();
         let (result, changed) = mutation(&mut state)?;
         if changed {
             state.validate()?;
@@ -312,15 +279,12 @@ fn valid_token(token: &str) -> bool {
     if token.starts_with(crate::PLUGIN_TOKEN_PREFIX) {
         return false;
     }
-    token
-        .strip_prefix("noko_")
-        .or_else(|| token.strip_prefix("riela_"))
-        .is_some_and(|payload| {
-            payload.len() == 43
-                && payload
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        })
+    token.strip_prefix("noko_").is_some_and(|payload| {
+        payload.len() == 43
+            && payload
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    })
 }
 
 fn hash(token: &str) -> Digest {
@@ -424,56 +388,13 @@ fn unavailable(_: FsafeError) -> ApiKeyError {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
-    fn concurrent_first_migration_prefers_canonical_revocation_over_copied_legacy() {
-        use chrono::Utc;
-        use noko_graphql::Scope;
-
-        let home = tempfile::tempdir().unwrap();
-        let home = home.path().canonicalize().unwrap();
-        let store = ApiKeyStore::new(&home).unwrap();
-        let legacy = ApiKeyStore {
-            current: store.legacy.clone(),
-            legacy: home.join("absent"),
-            cache: cache::StateCache::default(),
-        };
-        let now = "2026-05-18T03:04:05Z".parse::<DateTime<Utc>>().unwrap();
-        let issued = legacy
-            .issue(
-                ApiKeyIssue {
-                    name: "fixture".into(),
-                    purpose: KeyPurpose::Client,
-                    worker_id: None,
-                    scope: Scope::Read,
-                    expires_at: None,
-                },
-                now,
-            )
-            .unwrap();
-
-        assert!(!store.current.exists());
-        let state = store
-            .read_state_with(|path| {
-                let state = snapshot::read_snapshot(path)?;
-                if path == store.legacy {
-                    assert!(state.as_ref().unwrap().keys[0].record.usable_at(now));
-                    // Interleave canonical publication after safely capturing the legacy snapshot.
-                    store.revoke(&issued.record.id, now)?;
-                }
-                Ok(state)
-            })
-            .unwrap();
-        assert_eq!(
-            state.keys[0].record.effective_activation(),
-            GrantActivation::Revoked
-        );
-        assert!(
-            store
-                .verify(&issued.token, KeyPurpose::Client, None, now)
-                .unwrap()
-                .is_none()
-        );
+    fn only_the_noko_token_prefix_is_accepted() {
+        let payload = "A".repeat(43);
+        assert!(valid_token(&format!("noko_{payload}")));
+        for prefix in ["riela_", "vemna_", "NOKO_", ""] {
+            assert!(!valid_token(&format!("{prefix}{payload}")), "{prefix:?}");
+        }
     }
 
     #[test]

@@ -21,7 +21,7 @@ use std::{
 use crate::{
     checked_file::CheckedFile,
     install_plan::{self, Candidate, InstallPlan, PlanError},
-    lockfile::{LOCK_LIMIT, LOCKFILE_NAMES, LockFile, LockfileError},
+    lockfile::{LOCK_LIMIT, LOCKFILE_NAME, LockFile, LockfileError},
     store_lock::{StoreGuard, StoreLockError},
 };
 use noko_fsafe::{FileKind, FsafeError, Root, StatInfo};
@@ -112,7 +112,7 @@ pub enum StoreError {
     InvalidLock,
 }
 
-/// The exact selected administrative lock bytes and the canonical preimage.
+/// The exact administrative lock bytes captured from the canonical lockfile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockSnapshot {
     pub selected_name: Option<&'static str>,
@@ -224,21 +224,15 @@ fn leaf(root: &Root, name: &str) -> Result<Option<LeafEvidence>, StoreError> {
 }
 
 fn snapshot(scope: &Root) -> Result<LockSnapshot, StoreError> {
-    let canonical = leaf(scope, LOCKFILE_NAMES[0])?;
-    let (selected_name, selected_evidence) = match &canonical {
-        Some(evidence) => (Some(LOCKFILE_NAMES[0]), Some(evidence.clone())),
-        None => match leaf(scope, LOCKFILE_NAMES[1])? {
-            Some(evidence) => (Some(LOCKFILE_NAMES[1]), Some(evidence)),
-            None => (None, None),
-        },
-    };
+    let evidence = leaf(scope, LOCKFILE_NAME)?;
+    let bytes = evidence.as_ref().map(|value| value.bytes.clone());
     Ok(LockSnapshot {
         root_identity: scope.identity(),
-        selected_name,
-        selected_bytes: selected_evidence.as_ref().map(|value| value.bytes.clone()),
-        canonical_bytes: canonical.as_ref().map(|value| value.bytes.clone()),
-        selected_evidence,
-        canonical_evidence: canonical,
+        selected_name: evidence.as_ref().map(|_| LOCKFILE_NAME),
+        selected_bytes: bytes.clone(),
+        canonical_bytes: bytes,
+        selected_evidence: evidence.clone(),
+        canonical_evidence: evidence,
     })
 }
 
@@ -416,18 +410,32 @@ mod tests {
     }
 
     #[test]
-    fn lock_precedence_and_canonical_absence_are_exact() {
+    fn only_the_canonical_lock_is_selected_and_its_bytes_are_exact() {
         let (dir, config) = fixture();
-        let legacy = b"{\"lockfileVersion\":1,\"generatedBy\":\"riela\",\"packages\":{}}\n";
-        std::fs::write(dir.path().join("riela-lock.json"), legacy).unwrap();
+        let ignored = b"{\"lockfileVersion\":1,\"generatedBy\":\"riela\",\"packages\":{}}\n";
+        std::fs::write(dir.path().join("riela-lock.json"), ignored).unwrap();
         prepare_exclusive(
             &config,
             |_, _| unreachable!(),
             |_, _, lock| {
-                assert_eq!(lock.selected_name, Some("riela-lock.json"));
-                assert_eq!(lock.selected_bytes.as_deref(), Some(legacy.as_slice()));
+                assert_eq!(lock.selected_name, None);
+                assert_eq!(lock.selected_bytes, None);
                 assert_eq!(lock.canonical_bytes, None);
-                assert_eq!(lock.plan_ci(&[])?.lock_bytes, legacy);
+                assert!(matches!(lock.plan_ci(&[]), Err(StoreError::InvalidLock)));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let canonical = b"{\"lockfileVersion\":1,\"generatedBy\":\"noko\",\"packages\":{}}\n";
+        std::fs::write(dir.path().join("noko-lock.json"), canonical).unwrap();
+        prepare_exclusive(
+            &config,
+            |_, _| unreachable!(),
+            |_, _, lock| {
+                assert_eq!(lock.selected_name, Some("noko-lock.json"));
+                assert_eq!(lock.selected_bytes.as_deref(), Some(canonical.as_slice()));
+                assert_eq!(lock.canonical_bytes.as_deref(), Some(canonical.as_slice()));
+                assert_eq!(lock.plan_ci(&[])?.lock_bytes, canonical);
                 Ok(())
             },
         )
@@ -437,12 +445,15 @@ mod tests {
             &config,
             |_, _| unreachable!(),
             |_, _, lock| {
-                assert_eq!(lock.selected_name, Some("noko-lock.json"));
                 assert!(lock.decoded_or_default().is_err());
                 Ok(())
             },
         )
         .unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("riela-lock.json")).unwrap(),
+            ignored
+        );
     }
 
     #[test]
@@ -509,25 +520,26 @@ mod tests {
     fn read_detects_same_bytes_replacement_and_new_canonical_leaf() {
         let (dir, config) = fixture();
         std::fs::write(dir.path().join("packages/.packages.lock"), b"").unwrap();
-        let legacy = dir.path().join("riela-lock.json");
-        std::fs::write(&legacy, b"same").unwrap();
+        let lock = dir.path().join("noko-lock.json");
+        std::fs::write(&lock, b"same").unwrap();
         let result = read_consistent(
             &config,
             false,
             |_, _| unreachable!(),
             |_, _, _| {
-                std::fs::rename(&legacy, dir.path().join("old-lock")).unwrap();
-                std::fs::write(&legacy, b"same").unwrap();
+                std::fs::rename(&lock, dir.path().join("old-lock")).unwrap();
+                std::fs::write(&lock, b"same").unwrap();
                 Ok(())
             },
         );
         assert!(matches!(result, Err(StoreError::Changed)));
+        std::fs::remove_file(&lock).unwrap();
         let result = read_consistent(
             &config,
             false,
             |_, _| unreachable!(),
             |_, _, _| {
-                std::fs::write(dir.path().join("noko-lock.json"), b"same").unwrap();
+                std::fs::write(&lock, b"same").unwrap();
                 Ok(())
             },
         );

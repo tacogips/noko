@@ -7,7 +7,7 @@ use noko_pkg::{
         pack_archive_with_method, pack_package_archive,
     },
     integrity::{IntegrityError, inspect_package},
-    manifest::{INTEGRITY_FORMAT, ManifestError, ManifestSource},
+    manifest::{INTEGRITY_FORMAT, ManifestSource},
 };
 use serde_json::json;
 use std::{
@@ -33,7 +33,7 @@ executable = "bin/run"
 workflow_ids = ["noko/sample"]
 host_scopes = ["read"]
 "#;
-const LEGACY: &[u8] = br#"{
+const RIELA: &[u8] = br#"{
   "name":"fixture","version":"1.0.0","kind":"node-addon",
   "addons":[{
     "name":"example","version":"1","sourcePath":"bin/example.bundle",
@@ -111,12 +111,7 @@ fn snapshot(path: &Path) -> Vec<(String, u32, Vec<u8>)> {
 #[test]
 fn package_root_selects_supported_markers_before_publication() {
     for wrapped in [false, true] {
-        for (workflow, plugin, legacy) in [
-            (true, false, false),
-            (false, true, false),
-            (true, true, false),
-            (false, false, true),
-        ] {
+        for (workflow, plugin) in [(true, false), (false, true), (true, true)] {
             let temp = tempfile::tempdir().unwrap();
             let base = temp.path().canonicalize().unwrap();
             let (source, package) = author_dir(&base, wrapped);
@@ -125,9 +120,6 @@ fn package_root_selects_supported_markers_before_publication() {
             }
             if plugin {
                 plant_plugin(&package);
-            }
-            if legacy {
-                fs::write(package.join("riela-package.json"), LEGACY).unwrap();
             }
             if workflow {
                 stamp_workflow(&package);
@@ -160,11 +152,7 @@ fn package_root_selects_supported_markers_before_publication() {
                     .workflow
                     .as_ref()
                     .map(|(source, _)| *source),
-                if legacy {
-                    Some(ManifestSource::Riela)
-                } else {
-                    workflow.then_some(ManifestSource::Noko)
-                }
+                workflow.then_some(ManifestSource::Noko)
             );
             if workflow {
                 assert_eq!(fs::read(selected.join("workflow.json")).unwrap(), WORKFLOW);
@@ -172,20 +160,12 @@ fn package_root_selects_supported_markers_before_publication() {
             if plugin {
                 assert_eq!(fs::read(selected.join("bin/run")).unwrap(), ACTION);
             }
-            if legacy {
-                let (_, manifest) = inspected.manifests().workflow.as_ref().unwrap();
-                assert_eq!(manifest.native_bundle_inspections().len(), 1);
-                assert!(matches!(
-                    manifest.require_execution_supported(),
-                    Err(ManifestError::UnsupportedNativeBundle)
-                ));
-            }
         }
     }
 }
 
 #[test]
-fn package_root_rejects_duplicate_and_malformed_direct_or_wrapped_before_retry() {
+fn package_root_rejects_malformed_direct_or_wrapped_before_retry() {
     for wrapped in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
@@ -194,24 +174,8 @@ fn package_root_rejects_duplicate_and_malformed_direct_or_wrapped_before_retry()
         stamp_workflow(&package);
         let manifest = package.join("noko-package.json");
         let correct = fs::read(&manifest).unwrap();
-        let legacy = package.join("riela-package.json");
-        fs::write(&legacy, LEGACY).unwrap();
         let output = base.join("output");
 
-        let duplicate = base.join("duplicate.zip");
-        pack_archive(&source, &duplicate).unwrap();
-        let entries = names(&base);
-        let bytes = fs::read(&duplicate).unwrap();
-        assert!(matches!(
-            extract_package_archive(&duplicate, &output),
-            Err(ArchiveError::Package(IntegrityError::Manifest(
-                ManifestError::DuplicateManifest
-            )))
-        ));
-        assert_eq!(names(&base), entries);
-        assert_eq!(fs::read(&duplicate).unwrap(), bytes);
-
-        fs::remove_file(legacy).unwrap();
         fs::write(&manifest, br#"{"version":"1.0.0","unexpected":1}"#).unwrap();
         let malformed = base.join("malformed.zip");
         pack_archive(&source, &malformed).unwrap();
@@ -338,24 +302,42 @@ fn checked_package_pack_preserves_wrapped_plugin_only_and_rejects_unbound_payloa
 }
 
 #[test]
-fn checked_package_pack_keeps_legacy_archives_read_only() {
-    let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
-    let (source, package) = author_dir(&base, false);
-    fs::write(package.join("riela-package.json"), LEGACY).unwrap();
-    let entries = names(&base);
-    let authored = snapshot(&source);
-    assert!(matches!(
-        pack_package_archive(
-            &source,
-            &base.join("legacy.nokopkg"),
-            ArchiveMethod::Store,
-            None
-        ),
-        Err(ArchiveError::LegacyReadOnly)
-    ));
-    assert_eq!(names(&base), entries);
-    assert_eq!(snapshot(&source), authored);
+fn riela_package_files_are_not_package_roots_or_manifests() {
+    for wrapped in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let (source, package) = author_dir(&base, wrapped);
+        fs::write(package.join("riela-package.json"), RIELA).unwrap();
+        let archive = base.join("riela.zip");
+        pack_archive(&source, &archive).unwrap();
+        let entries = names(&base);
+        let authored = snapshot(&source);
+        assert!(matches!(
+            extract_package_archive(&archive, &base.join("output")),
+            Err(ArchiveError::MissingPackageRoot)
+        ));
+        assert!(matches!(
+            pack_package_archive(
+                &source,
+                &base.join("riela.nokopkg"),
+                ArchiveMethod::Store,
+                None
+            ),
+            Err(ArchiveError::MissingPackageRoot)
+        ));
+        assert_eq!(names(&base), entries);
+        assert_eq!(snapshot(&source), authored);
+
+        // Beside a current manifest it is only payload, never a second manifest.
+        plant_workflow(&package);
+        stamp_workflow(&package);
+        let inspection = inspect_package(&package).unwrap();
+        assert_eq!(
+            inspection.manifests().workflow.as_ref().unwrap().0,
+            ManifestSource::Noko
+        );
+        assert_eq!(inspection.declared_checksum_matches(), Some(true));
+    }
 }
 
 fn zip_members(path: &Path) -> BTreeSet<String> {

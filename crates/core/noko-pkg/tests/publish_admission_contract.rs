@@ -4,7 +4,7 @@ use noko_clock::FakeClock;
 use noko_pkg::{
     github::GitEnvironment,
     integrity::inspect_package,
-    manifest::{INTEGRITY_FORMAT, ManifestSource, WorkflowManifest},
+    manifest::{INTEGRITY_FORMAT, WorkflowManifest},
     publish::{
         PublishError, PublishMode, PublishRequest, PullRequestRequest, PullRequestTransport,
         publish,
@@ -198,7 +198,7 @@ async fn manifestless_live_writes_verified_current_manifest_only_to_distribution
         .registry_root
         .join("packages/fixture/workflow");
     let raw_manifest = fs::read(copied.join("noko-package.json")).unwrap();
-    let manifest = WorkflowManifest::decode(&raw_manifest, ManifestSource::Noko).unwrap();
+    let manifest = WorkflowManifest::decode(&raw_manifest).unwrap();
     assert_eq!(manifest.name, "fixture");
     assert_eq!(manifest.version.as_deref(), Some("0.1.0"));
     assert_eq!(manifest.workflow_directory.as_deref(), Some("."));

@@ -173,7 +173,7 @@ mod tests {
     use super::*;
     use crate::{
         package_store::{PackageStore, StoreConfig, StoreError},
-        pkgtxn::{AssemblyAuthority, AssemblyInput, LockSelector, Phase, Target, digest},
+        pkgtxn::{AssemblyAuthority, AssemblyInput, Phase, Target, digest},
         skills::SkillScope,
         store_txn::persist_journal,
         txn_target_digest::observe_target,
@@ -195,8 +195,7 @@ mod tests {
         let skill_scope = SkillScope::Project {
             working_directory: &project,
         };
-        let roots = TransactionRoots::new(&scope, &lock, LockSelector::Canonical)
-            .with_skill_scope(skill_scope);
+        let roots = TransactionRoots::new(&scope, &lock).with_skill_scope(skill_scope);
         fs::create_dir_all(project.join(".agents/skills/rules")).unwrap();
         let skill = project.join(".agents/skills/rules/AGENTS.md");
         let old = b"standalone authored skill";
@@ -437,8 +436,7 @@ mod tests {
 
         let scope = Root::open(&scope_path, true, None).unwrap();
         let lock = Root::open(&lock_path, true, None).unwrap();
-        let roots = TransactionRoots::new(&scope, &lock, LockSelector::Canonical)
-            .with_skill_scope(skill_scope);
+        let roots = TransactionRoots::new(&scope, &lock).with_skill_scope(skill_scope);
         let guard = StoreGuard::exclusive_existing(
             Root::open(
                 &packages,

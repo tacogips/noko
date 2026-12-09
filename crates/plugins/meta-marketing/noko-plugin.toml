@@ -8,19 +8,19 @@ platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
 [[actions]]
 name = "read"
 executable = "noko-meta-marketing-reader"
-workflow_ids = ["noko/meta-marketing-read", "riela/meta-marketing-gateway-read"]
+workflow_ids = ["noko/meta-marketing-read"]
 host_scopes = []
 
 [[actions]]
 name = "write"
 executable = "noko-meta-marketing-writer"
-workflow_ids = ["noko/meta-marketing-write", "riela/meta-marketing-gateway-write"]
+workflow_ids = ["noko/meta-marketing-write"]
 host_scopes = []
 
 [[actions]]
 name = "delete"
 executable = "noko-meta-marketing-deleter"
-workflow_ids = ["noko/meta-marketing-delete", "riela/meta-marketing-gateway-delete"]
+workflow_ids = ["noko/meta-marketing-delete"]
 host_scopes = []
 
 [[commands]]

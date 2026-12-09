@@ -113,50 +113,46 @@ pub fn requirements(inspection: &PackageInspection) -> Result<Vec<Requirement>, 
 
 fn entry(candidate: &Candidate<'_>) -> Result<(LockEntry, Vec<Requirement>), PlanError> {
     let manifests = candidate.inspection.manifests();
-    let (name, version, kind, registry, checksum, checksum_algorithm, plugins) =
-        if let Some((_, workflow)) = &manifests.workflow {
-            workflow
-                .require_execution_supported()
-                .map_err(|e| PlanError::Invalid(e.to_string()))?;
-            let plugins = workflow
-                .plugins
-                .iter()
-                .flatten()
-                .map(|plugin| LockPlugin {
-                    name: plugin.name.clone(),
-                    version: plugin.version.clone(),
-                    source_path: Some(plugin.source_path.clone()),
-                    execution_kind: plugin.execution.as_ref().map(|e| match e.kind {
-                        crate::manifest::ExecutionKind::NativeBundle => "nativeBundle".to_owned(),
-                        crate::manifest::ExecutionKind::Declarative => "declarative".to_owned(),
-                        crate::manifest::ExecutionKind::Container => "container".to_owned(),
-                        crate::manifest::ExecutionKind::LocalCommand => "localCommand".to_owned(),
-                    }),
-                    content_digest: plugin.content_digest.clone(),
-                })
-                .collect();
-            (
-                workflow.name.clone(),
-                workflow.version.clone(),
-                workflow.kind,
-                workflow.registry.clone(),
-                workflow.checksum.clone(),
-                workflow.checksum_algorithm.clone(),
-                plugins,
-            )
-        } else if let Some(plugin) = &manifests.plugin {
-            (
-                plugin.id.clone(),
-                Some(plugin.version.clone()),
-                PackageKind::Plugin,
-                None,
-                None,
-                None,
-                Vec::new(),
-            )
-        } else {
-            return Err(PlanError::Invalid("missing manifest".into()));
-        };
+    let (name, version, kind, registry, plugins) = if let Some((_, workflow)) = &manifests.workflow
+    {
+        workflow
+            .require_execution_supported()
+            .map_err(|e| PlanError::Invalid(e.to_string()))?;
+        let plugins = workflow
+            .plugins
+            .iter()
+            .flatten()
+            .map(|plugin| LockPlugin {
+                name: plugin.name.clone(),
+                version: plugin.version.clone(),
+                source_path: Some(plugin.source_path.clone()),
+                execution_kind: plugin.execution.as_ref().map(|e| match e.kind {
+                    crate::manifest::ExecutionKind::NativeBundle => "nativeBundle".to_owned(),
+                    crate::manifest::ExecutionKind::Declarative => "declarative".to_owned(),
+                    crate::manifest::ExecutionKind::Container => "container".to_owned(),
+                    crate::manifest::ExecutionKind::LocalCommand => "localCommand".to_owned(),
+                }),
+                content_digest: plugin.content_digest.clone(),
+            })
+            .collect();
+        (
+            workflow.name.clone(),
+            workflow.version.clone(),
+            workflow.kind,
+            workflow.registry.clone(),
+            plugins,
+        )
+    } else if let Some(plugin) = &manifests.plugin {
+        (
+            plugin.id.clone(),
+            Some(plugin.version.clone()),
+            PackageKind::Plugin,
+            None,
+            Vec::new(),
+        )
+    } else {
+        return Err(PlanError::Invalid("missing manifest".into()));
+    };
     if !valid_package_name(&name) || version.as_deref().is_none_or(str::is_empty) {
         return Err(PlanError::Invalid(name));
     }
@@ -190,8 +186,6 @@ fn entry(candidate: &Candidate<'_>) -> Result<(LockEntry, Vec<Requirement>), Pla
             digest: candidate.inspection.digest().into(),
             signatures: None,
         }),
-        checksum,
-        checksum_algorithm,
         source,
         dependencies: requirements.iter().map(|r| r.package_id.clone()).collect(),
         plugins,

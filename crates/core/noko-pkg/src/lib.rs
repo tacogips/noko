@@ -8,7 +8,6 @@ pub mod index;
 pub mod install_plan;
 pub mod installed;
 pub mod integrity;
-pub mod legacy_md5;
 pub mod lockfile;
 pub mod loop_readiness;
 pub mod manifest;

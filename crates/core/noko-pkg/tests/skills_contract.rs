@@ -2,7 +2,7 @@
 
 use noko_fsafe::Root;
 use noko_pkg::{
-    manifest::{ManifestSource, SkillVendor, WorkflowManifest},
+    manifest::{INTEGRITY_FORMAT, SkillVendor, WorkflowManifest},
     skills::{
         ProjectionKind, SkillError, SkillScope, plan_skill_projections,
         preflight_skill_projections, stage_skill_projection,
@@ -15,8 +15,11 @@ use std::{
     path::Path,
 };
 
-fn manifest(value: Value) -> WorkflowManifest {
-    WorkflowManifest::decode(&serde_json::to_vec(&value).unwrap(), ManifestSource::Riela).unwrap()
+fn manifest(mut value: Value) -> WorkflowManifest {
+    value["version"] = json!("1.0.0");
+    value["integrity"] = json!({"algorithm": "sha256", "format": INTEGRITY_FORMAT,
+        "digest": format!("sha256:{}", "0".repeat(64))});
+    WorkflowManifest::decode(&serde_json::to_vec(&value).unwrap()).unwrap()
 }
 
 fn write(root: &Path, leaf: &str, bytes: &[u8]) {

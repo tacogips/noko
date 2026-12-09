@@ -1,25 +1,21 @@
 use super::*;
-use crate::lockfile::LOCK_LIMIT;
-use crate::pkgtxn::{DirectoryBinding, FlatAuthority, FlockBinding, LockAuthority, LockSelector};
+use crate::lockfile::{LOCK_LIMIT, LOCKFILE_NAME};
+use crate::pkgtxn::{DirectoryBinding, FlatAuthority, FlockBinding, LockAuthority};
 use noko_fsafe::{FsafeError, OwnerCheck, Root};
 
 /// The independently pinned package scope and lockfile parent.
 pub(crate) struct TransactionRoots<'a> {
     pub(crate) scope: &'a Root,
     pub(crate) lock: &'a Root,
-    pub(crate) selector: LockSelector,
     pub(super) skill_scope: Option<crate::skills::SkillScope<'a>>,
-    migration_source: Option<String>,
 }
 
 impl<'a> TransactionRoots<'a> {
-    pub(crate) fn new(scope: &'a Root, lock: &'a Root, selector: LockSelector) -> Self {
+    pub(crate) fn new(scope: &'a Root, lock: &'a Root) -> Self {
         Self {
             scope,
             lock,
-            selector,
             skill_scope: None,
-            migration_source: None,
         }
     }
     pub(crate) fn with_skill_scope(mut self, scope: crate::skills::SkillScope<'a>) -> Self {
@@ -27,26 +23,14 @@ impl<'a> TransactionRoots<'a> {
         self
     }
 
-    pub(crate) fn with_migration_source(mut self, digest: Option<String>) -> Self {
-        self.migration_source = digest;
-        self
-    }
-
     pub(crate) fn name(&self) -> &'static str {
-        match self.selector {
-            LockSelector::Canonical => "noko-lock.json",
-            LockSelector::Legacy => "riela-lock.json",
-        }
+        LOCKFILE_NAME
     }
     pub(crate) fn authority(&self) -> Result<LockAuthority, TransactionError> {
         self.lock.require_identity()?;
         let path = self.lock.stable_path()?;
         let root = path.to_str().ok_or(TransactionError::Unsafe)?.to_owned();
-        Ok(LockAuthority {
-            root,
-            selector: self.selector,
-            legacy_source_digest: self.migration_source.clone(),
-        })
+        Ok(LockAuthority { root })
     }
     pub(crate) fn bind_flat_authority(
         &self,
@@ -88,9 +72,6 @@ impl<'a> TransactionRoots<'a> {
     pub(crate) fn require_selected(&self) -> Result<(), TransactionError> {
         self.scope.require_identity()?;
         self.lock.require_identity()?;
-        if self.selector == LockSelector::Legacy && self.read_leaf("noko-lock.json")?.is_some() {
-            return Err(TransactionError::Unsafe);
-        }
         if let Some(bytes) = self.read_leaf(self.name())? {
             crate::lockfile::LockFile::decode(&bytes).map_err(|_| TransactionError::Unsafe)?;
         }
@@ -103,23 +84,9 @@ impl<'a> TransactionRoots<'a> {
         }
         let current = self.authority()?;
         match &record.lock_authority {
-            Some(authority)
-                if authority.root == current.root && authority.selector == current.selector => {}
+            Some(authority) if authority.root == current.root => {}
             None if self.scope.identity() == self.lock.identity() => (),
             _ => return Err(TransactionError::Unsafe),
-        }
-        if self.selector == LockSelector::Canonical && record.before_lock_digest.is_none() {
-            let claimed = record
-                .lock_authority
-                .as_ref()
-                .and_then(|authority| authority.legacy_source_digest.as_ref());
-            let observed = self
-                .read_leaf(crate::lockfile::LOCKFILE_NAMES[1])?
-                .as_deref()
-                .map(crate::pkgtxn::digest);
-            if claimed != observed.as_ref() {
-                return Err(TransactionError::Unsafe);
-            }
         }
         Ok(())
     }

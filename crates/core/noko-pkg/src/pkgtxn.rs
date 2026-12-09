@@ -30,20 +30,11 @@ pub(crate) enum TargetKind {
     Receipt,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum LockSelector {
-    Canonical,
-    Legacy,
-}
-
 /// A claimed binding that must be checked against independently pinned authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct LockAuthority {
     pub root: String,
-    pub selector: LockSelector,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legacy_source_digest: Option<String>,
 }
 
 /// Claimed descriptor authority under the journal checksum, checked on restart.
@@ -236,18 +227,11 @@ pub(crate) fn validate(
     }
     let before = record.before_lock_digest.as_deref();
     let after = record.after_lock_digest.as_str();
-    if record.lock_authority.as_ref().is_some_and(|authority| {
-        !normalized_absolute_root(&authority.root)
-            || (authority.selector == LockSelector::Legacy && record.lock_changed)
-            || authority
-                .legacy_source_digest
-                .as_deref()
-                .is_some_and(|legacy| {
-                    authority.selector != LockSelector::Canonical
-                        || before.is_some()
-                        || !valid_digest(legacy)
-                })
-    }) {
+    if record
+        .lock_authority
+        .as_ref()
+        .is_some_and(|authority| !normalized_absolute_root(&authority.root))
+    {
         return Err(JournalError::Invalid("invalid lock authority binding"));
     }
     if let Some(flat) = &record.flat_authority {
@@ -492,8 +476,6 @@ pub(crate) mod tests {
         let (mut record, authorized) = fixture();
         record.lock_authority = Some(LockAuthority {
             root: "/locks".into(),
-            selector: LockSelector::Canonical,
-            legacy_source_digest: None,
         });
         let parent = |path: &str| DirectoryBinding {
             path: path.into(),
@@ -556,8 +538,6 @@ pub(crate) mod tests {
 
         record.lock_authority = Some(LockAuthority {
             root: "/project".into(),
-            selector: LockSelector::Canonical,
-            legacy_source_digest: None,
         });
         let bytes = encode(&record, &authorized).unwrap();
         assert_eq!(decode(&bytes, &authorized).unwrap(), record);
@@ -571,13 +551,15 @@ pub(crate) mod tests {
             record.lock_authority.as_mut().unwrap().root = invalid.into();
             assert!(encode(&record, &authorized).is_err(), "{invalid}");
         }
-        let authority = record.lock_authority.as_mut().unwrap();
-        authority.root = "/".into();
-        authority.selector = LockSelector::Legacy;
-        assert!(encode(&record, &authorized).is_err());
-        record.lock_changed = false;
-        record.after_lock_digest = record.before_lock_digest.clone().unwrap();
+        record.lock_authority.as_mut().unwrap().root = "/".into();
         assert!(encode(&record, &authorized).is_ok());
+        // The lock name is fixed: a journal cannot select or migrate another file.
+        for retired in [
+            r#"{"root":"/project","selector":"Canonical"}"#,
+            r#"{"root":"/project","legacySourceDigest":"sha256:00"}"#,
+        ] {
+            assert!(serde_json::from_str::<LockAuthority>(retired).is_err());
+        }
     }
     #[test]
     fn absent_before_lock_has_a_required_canonical_null() {

@@ -450,22 +450,16 @@ fn raw_descriptor_stream_binds_owner_exec_and_all_chunks_and_rejects_links_and_s
 }
 
 #[test]
-fn legacy_manifest_checksum_is_evaluated_read_only_and_does_not_authorize_v1() {
+fn riela_package_file_is_ordinary_framed_payload() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    fs::write(root.join("a"), b"abc").unwrap();
-    fs::write(root.join("riela-package.json"), br#"{"name":"legacy","version":"1.0.0","kind":"node-addon","checksum":"deee48d4f12e55c7d60997620f152659","checksumAlgorithm":"md5"}"#).unwrap();
+    fs::write(root.join("noko-plugin.toml"), PLUGIN).unwrap();
+    let without = inspect_package(&root).unwrap().digest().to_owned();
+    fs::write(root.join("riela-package.json"), b"not a manifest").unwrap();
     let inspection = inspect_package(&root).unwrap();
-    assert_eq!(inspection.declared_checksum_matches(), Some(true));
-    assert_eq!(
-        inspection.registry_view(None).unwrap().integrity,
-        IntegrityStatus::Unverified
-    );
-    fs::write(root.join("a"), b"changed").unwrap();
-    assert_eq!(
-        inspect_package(&root).unwrap().declared_checksum_matches(),
-        Some(false)
-    );
+    assert!(inspection.manifests().workflow.is_none());
+    assert_eq!(inspection.declared_checksum_matches(), None);
+    assert_ne!(inspection.digest(), without);
 }
 
 #[test]
