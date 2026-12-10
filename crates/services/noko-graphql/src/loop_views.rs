@@ -1,5 +1,5 @@
 //! Host-supplied loop evidence projections.
-use crate::session_views::{SessionViewError, check_view_access, map_view_error};
+use crate::session_views::{SessionViewError, ViewScope, check_view_access, map_view_error};
 use async_graphql::{Context, Json, Object};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -14,7 +14,12 @@ pub enum LoopViewAction {
 }
 /// Implementation supplied by the host.
 pub trait LoopViewSource: Send + Sync + 'static {
-    fn view(&self, action: LoopViewAction, input: Value) -> Result<Value, SessionViewError>;
+    fn view(
+        &self,
+        scope: &ViewScope,
+        action: LoopViewAction,
+        input: Value,
+    ) -> Result<Value, SessionViewError>;
 }
 /// Request-scoped host source.
 pub struct LoopViewProvider(pub Arc<dyn LoopViewSource>);
@@ -24,10 +29,10 @@ fn run(
     action: LoopViewAction,
     input: Value,
 ) -> async_graphql::Result<Json<Value>> {
-    check_view_access(ctx, crate::Scope::Read)?;
+    let scope = check_view_access(ctx, crate::Scope::Read)?;
     ctx.data::<LoopViewProvider>()?
         .0
-        .view(action, input)
+        .view(&scope, action, input)
         .map(Json)
         .map_err(map_view_error)
 }
@@ -93,8 +98,38 @@ mod tests {
     use async_graphql::{EmptyMutation, EmptySubscription, Request, Schema};
     struct Source;
     impl LoopViewSource for Source {
-        fn view(&self, action: LoopViewAction, input: Value) -> Result<Value, SessionViewError> {
-            Ok(json!({"action": format!("{action:?}"), "input": input}))
+        fn view(
+            &self,
+            scope: &ViewScope,
+            action: LoopViewAction,
+            input: Value,
+        ) -> Result<Value, SessionViewError> {
+            Ok(
+                json!({"action": format!("{action:?}"), "input": input, "owner": scope.owner, "all": scope.allow_all_owners}),
+            )
+        }
+    }
+    #[tokio::test]
+    async fn viewer_scope_is_forwarded_to_loop_provider() {
+        let schema = Schema::new(LoopViewQuery, EmptyMutation, EmptySubscription);
+        for (scope, local, all) in [
+            (Scope::Read, false, false),
+            (Scope::Operate, false, false),
+            (Scope::Admin, false, true),
+            (Scope::Read, true, true),
+        ] {
+            let result = schema
+                .execute(
+                    Request::new("{ loopSessions }")
+                        .data(ExecutionPrincipal::for_test("viewer", scope, local))
+                        .data(crate::operator::OperatorAuthentication(true))
+                        .data(LoopViewProvider(Arc::new(Source))),
+                )
+                .await;
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            let json = result.data.into_json().unwrap();
+            assert_eq!(json["loopSessions"]["owner"], "viewer");
+            assert_eq!(json["loopSessions"]["all"], all);
         }
     }
     #[tokio::test]

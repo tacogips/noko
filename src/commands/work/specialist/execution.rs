@@ -37,6 +37,7 @@ pub(crate) trait SpecialistRunner: Sync {
         payload: &'a str,
         session: SessionId,
         cwd: &'a Path,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 }
 pub(super) struct EnvironmentRunner<'a> {
@@ -68,6 +69,7 @@ impl SpecialistRunner for EnvironmentRunner<'_> {
         payload: &'a str,
         session: SessionId,
         cwd: &'a Path,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             if self.synthetic() {
@@ -125,7 +127,10 @@ impl SpecialistRunner for EnvironmentRunner<'_> {
                     session,
                     crate::composition::execution::request::LocalLaunch {
                         input,
-                        controls: Default::default(),
+                        controls: noko_graphql::execution::LaunchControls {
+                            cancel: Some(cancel),
+                            ..Default::default()
+                        },
                         run: Default::default(),
                         host: Default::default(),
                     },
@@ -148,9 +153,10 @@ pub(super) async fn execute(
     id: &str,
     cwd: &Path,
     runner: &dyn SpecialistRunner,
+    cancel: tokio_util::sync::CancellationToken,
 ) -> Result<serde_json::Value, String> {
     runner.preflight(cwd)?;
-    run_dispatch(store, id, cwd, runner).await
+    run_dispatch(store, id, cwd, runner, cancel).await
 }
 
 pub(super) async fn run_dispatch(
@@ -158,6 +164,7 @@ pub(super) async fn run_dispatch(
     id: &str,
     cwd: &Path,
     runner: &dyn SpecialistRunner,
+    cancel: tokio_util::sync::CancellationToken,
 ) -> Result<serde_json::Value, String> {
     let child_id = format!("specialist-{}", status_reply::deterministic_id(&[id]));
     let new_session = SessionId::new(&child_id).map_err(|e| e.to_string())?;
@@ -195,7 +202,7 @@ pub(super) async fn run_dispatch(
         }
         Ok((task_id, session, version, payload))
     }).map_err(|e| e.to_string())?;
-    let result = runner.run(&payload, child_session, cwd).await;
+    let result = runner.run(&payload, child_session, cwd, cancel).await;
     store
         .immediate(|tx| {
             let (dispatch_state, task_state) = if result.is_ok() {
@@ -286,6 +293,7 @@ mod tests {
                 &serde_json::json!({"workflow":"fixture","variables":{"sample":1}}).to_string(),
                 session.clone(),
                 &root,
+                tokio_util::sync::CancellationToken::new(),
             )
             .await
             .unwrap();

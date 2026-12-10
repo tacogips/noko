@@ -395,7 +395,7 @@ async fn run_delegated_drone(cancel: bool, offline: bool, question: bool) {
         epoch: 1,
         signals,
         outputs: tokio::sync::Mutex::new(main_outputs),
-        result_artifacts: tokio::sync::Mutex::new(Default::default()),
+        result_artifacts: Arc::new(std::sync::Mutex::new(Default::default())),
     });
     let main_config = NodeConfig {
         app_root: main_dir.path().into(),

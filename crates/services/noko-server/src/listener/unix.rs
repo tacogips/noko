@@ -1,5 +1,7 @@
 //! Private Unix-domain transport for the HTTP application.
-use super::{ConnectionLimits, Peer, SHUTDOWN_GRACE, serve_connection};
+use super::{
+    AcceptAction, ConnectionLimits, Peer, SHUTDOWN_GRACE, accept_action, serve_connection,
+};
 use crate::application::HttpApplication;
 use std::{
     io,
@@ -62,7 +64,19 @@ pub async fn serve_unix(
             () = shutdown.cancelled() => break Ok(()),
             _ = tasks.join_next(), if !tasks.is_empty() => {},
             next = listener.accept(), if tasks.len() < maximum => {
-                let (stream, _) = match next { Ok(next) => next, Err(error) => break Err(error) };
+                let (stream, _) = match next {
+                    Ok(next) => next,
+                    Err(error) => match accept_action(&error) {
+                        AcceptAction::Continue => continue,
+                        AcceptAction::Backoff => {
+                            tokio::select! {
+                                () = shutdown.cancelled() => break Ok(()),
+                                () = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                            }
+                        }
+                        AcceptAction::Fatal => break Err(error),
+                    },
+                };
                 let Ok(credential) = stream.peer_cred() else { continue };
                 let uid = credential.uid();
                 if uid != rustix::process::geteuid().as_raw() { continue; }

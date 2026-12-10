@@ -46,7 +46,10 @@ impl TokenStore {
 
     /// Create a private directory and atomically write its token file.
     pub fn write(&self, bytes: &[u8]) -> Result<(), noko_fsafe::FsafeError> {
-        noko_fsafe::ensure_private_dir(&self.directory, &noko_fsafe::PrivateDirOptions::default())?;
+        noko_fsafe::ensure_private_dir(
+            &self.directory,
+            &noko_fsafe::PrivateDirOptions::platform_defaults(),
+        )?;
         noko_fsafe::write_private(&self.path(), bytes)
     }
 }

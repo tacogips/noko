@@ -393,7 +393,7 @@ fn plugin_config_approval_requires_unchanged_verified_install() {
         ])
         .env("HOME", &home_path)
         .env("NOKO_STATE_DIR", home_path.join("state"))
-        .current_dir(&work_path)
+        .current_dir(&home_path)
         .output()
         .unwrap();
     assert!(egress.status.success(), "{egress:?}");

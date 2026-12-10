@@ -59,7 +59,7 @@ impl UpstreamBackend {
         }
         noko_fsafe::ensure_private_dir(
             &config.staging_dir,
-            &noko_fsafe::PrivateDirOptions::default(),
+            &noko_fsafe::PrivateDirOptions::platform_defaults(),
         )
         .map_err(|_| BackendError::InvalidArgument)?;
         let tls_config = if let Some(path) = &config.ca_cert_path {

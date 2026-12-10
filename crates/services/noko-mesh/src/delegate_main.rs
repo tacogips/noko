@@ -392,6 +392,17 @@ pub trait MainSession: Send + Sync {
     ) -> crate::identity::BoxFuture<'a, io::Result<crate::rpc::DelegateAck>>;
 }
 
+/// Durable result and post-commit reservation cleanup outcome.
+#[derive(Debug)]
+pub struct CommitOutcome {
+    /// Result acknowledgement after checking the durable fence.
+    pub ack: crate::rpc::ResultAck,
+    /// Whether this invocation transitioned the fence to terminal.
+    pub committed_now: bool,
+    /// Failure to release the reservation after checking the fence.
+    pub release_error: Option<noko_orchestrator::launcher::RemoteError>,
+}
+
 /// Main-side executor using a persisted fence and authenticated sessions.
 pub struct MainDelegator {
     origin: crate::ids::EnvId,
@@ -456,6 +467,30 @@ impl MainDelegator {
         receipt: noko_orchestrator::receipt::DroneCompletionReceipt,
         outputs: &mut noko_orchestrator::output_ref::OutputStore,
     ) -> Result<crate::rpc::ResultAck, noko_orchestrator::launcher::RemoteError> {
+        let outcome = self
+            .commit_result_detailed(
+                session, epoch, patch, header, bytes, topic, receipt, outputs,
+            )
+            .await?;
+        match outcome.release_error {
+            Some(error) => Err(error),
+            None => Ok(outcome.ack),
+        }
+    }
+
+    /// Commit a result and report durable completion independently of reservation cleanup.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_result_detailed(
+        &self,
+        session: &InboundSession<'_>,
+        epoch: u64,
+        patch: Option<&std::path::Path>,
+        header: &crate::framing::ArtifactHeader,
+        bytes: &[u8],
+        topic: &noko_tasks::TopicId,
+        receipt: noko_orchestrator::receipt::DroneCompletionReceipt,
+        outputs: &mut noko_orchestrator::output_ref::OutputStore,
+    ) -> Result<CommitOutcome, noko_orchestrator::launcher::RemoteError> {
         let node = session.peer(crate::rpc::WireMethod::DroneResult, epoch)?;
         if receipt.topic != *topic {
             return Err(remote_error("result topic mismatch"));
@@ -475,10 +510,17 @@ impl MainDelegator {
                 .get(&task)
                 .map_err(|_| remote_error("fence unavailable"))?;
             if state.phase == MainFencePhase::Terminal(node.to_owned(), header.attempt_id) {
-                self.scheduler
+                drop(fences);
+                let release_error = self
+                    .scheduler
                     .release(node, &task)
-                    .map_err(|_| remote_error("reservation release failed"))?;
-                return Ok(crate::rpc::ResultAck::Duplicate);
+                    .err()
+                    .map(|_| remote_error("reservation release failed"));
+                return Ok(CommitOutcome {
+                    ack: crate::rpc::ResultAck::Duplicate,
+                    committed_now: false,
+                    release_error,
+                });
             }
             if !matches!(&state.phase, MainFencePhase::PendingAck(n, a) | MainFencePhase::Active(n, a) | MainFencePhase::Cancelling(n, a) if n == node && *a == header.attempt_id)
             {
@@ -510,10 +552,17 @@ impl MainDelegator {
             Ok::<_, SqlitexError>(crate::rpc::ResultAck::Committed)
         }).map_err(|_| remote_error("result commit failed"))?;
         drop(fences);
-        self.scheduler
+        let committed_now = matches!(result, crate::rpc::ResultAck::Committed);
+        let release_error = self
+            .scheduler
             .release(node, &task)
-            .map_err(|_| remote_error("reservation release failed"))?;
-        Ok(result)
+            .err()
+            .map(|_| remote_error("reservation release failed"));
+        Ok(CommitOutcome {
+            ack: result,
+            committed_now,
+            release_error,
+        })
     }
     fn enqueue_control(
         &self,

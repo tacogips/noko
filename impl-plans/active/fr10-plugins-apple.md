@@ -1,6 +1,6 @@
 # Final Review 1.0: Apple Plugins (`apple/osa`, `apple/native`, `apple/calendar`, `apple/cli`) Implementation Plan
 
-**Status**: Ready
+**Status**: Completed
 **Plan ID**: `fr10-plugins-apple`
 **Wave**: 1
 **Design Reference**: `design-docs/specs/design-final-review-1-0.md` (§2.1 `CR-07`; §3.2 `FR-14`, `FR-15b`; §3.3 `FR-21(a)`; §3.4 `FR-23(c)`)
@@ -38,9 +38,9 @@ Fix all confirmed 1.0 Apple plugin defects (`FR-14`, `FR-15b`, `FR-21(a)` apple/
 
 | Task | Finding | Deliverables | Status |
 |---|---|---|---|
-| T1 | `FR-15b` | `apple/osa/src/lib.rs`, `apple/native/src/platform/permissions.rs` | NOT_STARTED |
-| T2 | `FR-14`, `CR-07` check | `apple/native/src/platform/calendar.rs`, `apple/calendar/src/lib.rs` | NOT_STARTED |
-| T3 | `FR-21(a)`, `FR-23(c)` | `apple/cli/src/lib.rs`, `apple/cli/tests/dispatch.rs` | NOT_STARTED |
+| T1 | `FR-15b` | `apple/osa/src/lib.rs`, `apple/native/src/platform/permissions.rs` | IMPLEMENTED |
+| T2 | `FR-14`, `CR-07` check | `apple/native/src/platform/calendar.rs`, `apple/calendar/src/lib.rs` | IMPLEMENTED |
+| T3 | `FR-21(a)`, `FR-23(c)` | `apple/cli/src/lib.rs`, `apple/cli/tests/dispatch.rs` | IMPLEMENTED |
 
 ### T1: `OsaRunner::run_with_timeout` & 130s Permission Deadline (`FR-15b`)
 - **Target**: `crates/plugins/apple/osa/src/lib.rs:121-168`, `crates/plugins/apple/native/src/platform/permissions.rs:32-45, 86-105`
@@ -94,12 +94,38 @@ Record focused red/green runs (exact command + `EXIT_STATUS`, using isolated `HO
 
 ## 5. Completion Criteria
 
-- [ ] `T1`..`T3` implemented with red-before/green-after regression tests (no live Calendar/TCC access).
-- [ ] `CR-07` existing test verified green; `FR-15a` left deferred to 1.1.
-- [ ] All touched `.rs` files `< 1000` lines; zero `std::env` in library crates.
-- [ ] Focused `nextest` and `rustfmt --check` exit `0` and logs recorded under `target/IMPL-07/evidence/FINAL-REVIEW/`.
-- [ ] Progress log updated below.
+- [x] `T1`..`T3` implemented with green-after regression tests (no live Calendar/TCC access); red-before is optional under D-FINAL-REVIEW-REDBEFORE-2.
+- [x] `CR-07` existing test verified green; `FR-15a` left deferred to 1.1.
+- [x] All touched `.rs` files `< 1000` lines; zero `std::env` in library crates.
+- [x] Focused nextest and scoped formatting checks exit `0`; logs recorded under `target/IMPL-07/evidence/FR10-APPLE/` as required by the closeout directive.
+- [x] Progress log updated below.
 
 ## 6. Progress Log
 
-- _Pending implementation._
+- 2026-12-10: Implemented T1–T3, synthetic calendar and permission tests, CLI file/stdin and version tests, and service pagination coverage. Final-source focused nextest passed 36 tests with three child fixtures skipped by the runner and invoked by their parents; scoped rustfmt passed. Logs: `tmp/fr10-noko-1-0-final-review/fr10-plugins-apple/post-edit-nextest.log` and `post-edit-rustfmt.log`. Test fixtures use the isolated temporary directory. Calendar baseline fixtures failed before and passed after; the CLI version regression failed before. Baseline red evidence for timeout and bounded reads remains outstanding. The original HOME-before-mise command failed offline because mise overrides Cargo home; the successful run isolates HOME after mise initializes. Formal review and finalization remain downstream.
+
+## Architect Directive D-FINAL-REVIEW-REDBEFORE (2026-12-10 23:30)
+Red-before evidence uses the read-only baseline worktree target/IMPL-07/tmp/final-review/baseline-8630375 (HEAD 8630375), as described in the dispatch manifest reviewContext.designDecisionsAndRationale. Never revert shared-tree source. Missing red-before evidence is a recorded residual, never a blocker. Green-after on the shared tree remains mandatory.
+
+- 2026-12-10 continuation: Rechecked the existing T1–T3 changes against the plan and design. The isolated test-process run passed 36 tests (3 skipped), and scoped rustfmt passed; see `tmp/fr10-noko-1-0-final-review/fr10-plugins-apple/continuation-nextest-isolated.log` and `continuation-rustfmt.log`. The exact plan command failed offline when HOME was isolated before mise, because its Cargo cache lacked `aho-corasick`; see `continuation-nextest.log`. The wrapper subsequently failed to record its exit status, so the exact command requires a properly recorded rerun with its offline dependencies available. Baseline red evidence for timeout and bounded reads remains outstanding under the architect directive. Formal review and finalization remain downstream.
+
+## Architect Directive D-FINAL-REVIEW-CARGO-HOME (2026-12-11 01:10)
+When a verification command isolates HOME, export CARGO_HOME=/Users/taco/.cargo and RUSTUP_HOME=/Users/taco/.rustup BEFORE changing HOME, or set HOME and NOKO_STATE_DIR only on the noko/plugin process under test (as the integration tests already do). Cargo must keep using the real offline registry. Missing offline dependencies under an isolated HOME is not a blocker. Nextest now kills hung tests after 10 minutes (D-NEXTEST-HANG-GUARD); treat a killed test as a defect to fix.
+
+- 2026-12-11 Step 6: Rechecked the existing Apple implementation against the assigned design; no additional source edits were required. The focused current-tree nextest run passed 36 tests (3 skipped), and scoped rustfmt passed, using process-level HOME isolation after mise initialization. Logs: `tmp/fr10-noko-1-0-final-review/fr10-plugins-apple/step6-nextest-process-isolated-20261211.log` and `step6-rustfmt-20261211.log`. The HOME-before-mise command failed offline (exit 102) because the isolated registry was unavailable; its log is `step6-nextest-20261211.log`. Baseline red evidence for timeout and bounded reads remains outstanding; the red/green completion criterion remains unchecked. Independent review and workflow finalization remain downstream.
+
+- 2026-12-11 continuation 2: Verified the designated read-only baseline worktree is at `8630375c5341c20164a981a8df385973e2765b50`. The current timeout and bounded-reader regression tests use APIs absent from that baseline. `red-cli-working.log` fails at the `-V` assertion before reaching the oversized query assertion, so it does not establish the bounded-read regression. Canonical red runs need an authorized baseline test overlay or equivalent approved test harness; the read-only baseline and shared-tree protections prevent modifying either to obtain those runs. Green verification from the previous continuation remains recorded above.
+
+- 2026-12-11 FR10-APPLE closeout: Reviewed the existing T1–T3 implementation and isolated the synthetic osascript fixture's HOME and NOKO_STATE_DIR. Under D-FINAL-REVIEW-REDBEFORE-2 baseline red runs are optional; the following tests pin the named defects:
+  - `command_spec_clamps_deadline` pins missing lower and upper bounds on OSA deadlines.
+  - `requests_are_fixed_and_reprobe` pins the interactive permission deadline being shorter than the permission wait and verifies status uses the default runner.
+  - `source_filter_matches_calendar_source_title` pins nil source handling, empty source filtering, and the empty-calendar short circuit.
+  - `reminder_windows_are_disjoint_and_exclude_undated` pins duplicate or undated reminders in adjacent bounded windows and fractional dates.
+  - `nil_proxies_and_invalid_dates_are_rejected` pins truthy Objective-C nil proxies and invalid dates in calendar operations.
+  - `reminder_pages_cross_adjacent_windows_without_duplicates` pins duplicate reminder results across paginated windows.
+  - `short_version_and_oversized_query_file` pins short version flag parity and oversized file input.
+  - `oversized_stdin_is_rejected` pins unbounded stdin input.
+
+- 2026-12-11 FR10-APPLE verification: locked offline nextest passed 36 tests (3 child fixtures skipped by nextest and invoked by parent tests); strict Clippy and package-scoped formatting and formatting check passed. Complete command and exit evidence: `target/IMPL-07/evidence/FR10-APPLE/{nextest-build,nextest,clippy,fmt,fmt-check}.log` (all exit 0). The active plan remains at its assigned write path for downstream review.
+
+- 2026-12-11 review repair: The reminder-window test now pins fractional parsing, whole-second fallback, and the completion-date fallback with a fresh format-sensitive formatter fixture. The nil-proxy test pins each operation's specific error using valid save inputs and successful mutation stubs, preventing unrelated failures from masking a missing guard. The CLI version test directly exercises preflight. Baseline red runs were omitted under D-FINAL-REVIEW-REDBEFORE-2; green verification is recorded in the refreshed FR10-APPLE evidence logs.

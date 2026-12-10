@@ -34,7 +34,7 @@ impl SecureLocalFile {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        ensure_private_dir(parent, &PrivateDirOptions::default())?;
+        ensure_private_dir(parent, &PrivateDirOptions::platform_defaults())?;
         match self.read() {
             Ok(_) => (),
             Err(FsafeError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {

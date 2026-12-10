@@ -30,13 +30,27 @@ fn has(args: &[String], key: &str) -> bool {
     args.iter().any(|a| a == key)
 }
 
+fn is_version(args: &[String]) -> bool {
+    has(args, "--version") || has(args, "-V")
+}
+
+#[cfg(test)]
+mod version_regression_tests {
+    #[tokio::test]
+    async fn short_and_long_version_succeed() {
+        let env = super::EnvMap::new();
+        assert_eq!(super::run(&["-V".into()], &env).await, 0);
+        assert_eq!(super::run(&["--version".into()], &env).await, 0);
+    }
+}
+
 /// Execute a CLI invocation with an explicit environment map.
 pub async fn run(args: &[String], env: &EnvMap) -> i32 {
     if args.is_empty() || has(args, "--help") || has(args, "-h") {
         print!("{HELP}");
         return 0;
     }
-    if has(args, "--version") {
+    if is_version(args) {
         println!("noko-webhooky {}", env!("CARGO_PKG_VERSION"));
         return 0;
     }

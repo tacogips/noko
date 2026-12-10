@@ -105,6 +105,13 @@ pub(crate) fn authorize(
     }
     Ok(())
 }
+pub(crate) fn validate_topic(topic: Option<&str>) -> Result<()> {
+    if topic.is_some_and(|value| value.starts_with("owner:")) {
+        return Err(KnowledgeError::Invalid("reserved topic prefix"));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn save(
     c: &Connection,
@@ -116,6 +123,7 @@ pub(crate) fn save(
     at: &str,
     internal: bool,
 ) -> Result<NoteRecord> {
+    validate_topic(note.topic.as_deref())?;
     tags::validate(&note.tags)?;
     if note.human_override && note.actor != Provenance::Human {
         return Err(KnowledgeError::Invalid("override requires human actor"));

@@ -166,7 +166,8 @@ fn approval_for_install(
     let plugin_text = release.split_once('@').ok_or("invalid release ID")?.0;
     let plugin = PluginId::parse(plugin_text).map_err(|e| e.to_string())?;
     let local_root = work.join(".noko/plugins");
-    if super::store_exists(&local_root)
+    if !same_home(work, &ctx.home)
+        && super::store_exists(&local_root)
         && PluginStore::open(&local_root)
             .map_err(|e| e.to_string())?
             .read()
@@ -311,7 +312,11 @@ pub(super) fn catalog_trust(
     ctx: &Composition,
     work: &Path,
 ) -> Result<Option<CatalogConfig>, super::exec::CliError> {
-    let local = read(&work.join(".noko/config.toml"))?;
+    let local = if same_home(work, &ctx.home) {
+        Map::new()
+    } else {
+        read(&work.join(".noko/config.toml"))?
+    };
     if local
         .get("plugin")
         .and_then(Value::as_table)
@@ -380,4 +385,88 @@ pub(super) fn auto_install(
         .and_then(|e| e.get("auto_install"))
         .and_then(Value::as_bool)
         .unwrap_or(true))
+}
+
+fn same_home(work: &Path, home: &Path) -> bool {
+    matches!((work.canonicalize(), home.canonicalize()), (Ok(work), Ok(home)) if work == home)
+}
+
+pub(super) fn resolve_trust(
+    config: CatalogConfig,
+    min_serial: u64,
+) -> noko_pkg::plugin_release::CatalogTrust {
+    if config.registry_id == noko_pkg::trust_root::OFFICIAL_REGISTRY_ID {
+        let mut trust = noko_pkg::trust_root::official_trust();
+        trust.min_serial = trust.min_serial.max(min_serial);
+        trust
+    } else {
+        noko_pkg::plugin_release::CatalogTrust {
+            registry_id: config.registry_id,
+            keys: config.keys,
+            min_serial,
+        }
+    }
+}
+
+#[cfg(test)]
+mod final_review_tests {
+    use super::*;
+
+    #[test]
+    fn official_catalog_uses_embedded_trust_instead_of_configured_keys() {
+        let configured = noko_pkg::plugin_release::PublisherKey::parse(
+            "ed25519:0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .unwrap();
+        let embedded = noko_pkg::trust_root::official_trust();
+        assert!(
+            !embedded
+                .keys
+                .iter()
+                .any(|key| key.key_id() == configured.key_id())
+        );
+        let trust = resolve_trust(
+            CatalogConfig {
+                registry_id: noko_pkg::trust_root::OFFICIAL_REGISTRY_ID.into(),
+                url: "https://example.invalid".into(),
+                keys: vec![configured],
+            },
+            8,
+        );
+        assert_eq!(trust.registry_id, embedded.registry_id);
+        assert_eq!(
+            trust
+                .keys
+                .iter()
+                .map(|key| key.key_id())
+                .collect::<Vec<_>>(),
+            embedded
+                .keys
+                .iter()
+                .map(|key| key.key_id())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(trust.min_serial, embedded.min_serial.max(8));
+    }
+
+    #[test]
+    fn custom_catalog_preserves_configured_keys() {
+        let configured = noko_pkg::plugin_release::PublisherKey::parse(
+            "ed25519:0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .unwrap();
+        let key_id = configured.key_id().to_owned();
+        let trust = resolve_trust(
+            CatalogConfig {
+                registry_id: "custom".into(),
+                url: "https://example.invalid".into(),
+                keys: vec![configured],
+            },
+            8,
+        );
+        assert_eq!(trust.registry_id, "custom");
+        assert_eq!(trust.keys.len(), 1);
+        assert_eq!(trust.keys[0].key_id(), key_id);
+        assert_eq!(trust.min_serial, 8);
+    }
 }

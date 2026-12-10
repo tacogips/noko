@@ -80,6 +80,8 @@ impl SqliteKnowledgeStore {
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
         schema::initialize(&conn)?;
         Ok(Self {
@@ -130,16 +132,9 @@ pub trait KnowledgeStore {
 }
 impl KnowledgeStore for SqliteKnowledgeStore {
     fn upsert_note(&self, note: UpsertNote) -> Result<NoteRecord> {
-        if note
-            .topic
-            .as_deref()
-            .is_some_and(|topic| topic.starts_with("owner:"))
-        {
-            return Err(KnowledgeError::Invalid("reserved topic prefix"));
-        }
         let body = self.redactor.redact_str(&note.body_markdown);
         let mut db = self.lock()?;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let saved = notes::save(
             &tx,
             note,
@@ -199,7 +194,7 @@ impl KnowledgeStore for SqliteKnowledgeStore {
         human_override: bool,
     ) -> Result<()> {
         let mut db = self.lock()?;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let old = notes::get(&tx, id)?.ok_or(KnowledgeError::NotFound)?;
         notes::authorize(&old, expected_revision, actor, human_override)?;
         let at = self.clock.now().to_rfc3339();
@@ -244,7 +239,7 @@ impl KnowledgeStore for SqliteKnowledgeStore {
             return Err(KnowledgeError::Invalid("link kind"));
         }
         let mut db = self.lock()?;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if tx.execute(
             "INSERT OR IGNORE INTO note_links(src,dst,kind) VALUES(?1,?2,?3)",
             rusqlite::params![src.0.to_string(), dst.0.to_string(), kind],
@@ -272,7 +267,7 @@ impl KnowledgeStore for SqliteKnowledgeStore {
         actor: Provenance,
     ) -> Result<String> {
         let mut db = self.lock()?;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let old = notes::get(&tx, note)?.ok_or(KnowledgeError::NotFound)?;
         if old.read_only
             || old.category == NoteCategory::ChatLog

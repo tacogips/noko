@@ -322,3 +322,27 @@ async fn wildcard_read_conditions_follow_object_existence() {
         BackendError::NotModified
     );
 }
+
+#[tokio::test]
+async fn head_streams_large_objects_and_read_respects_limit() {
+    let (dir, backend, bucket) = setup();
+    let backend = backend.with_max_object_bytes(16);
+    let body = vec![42u8; 150_000];
+    std::fs::write(dir.path().join("bucket/large"), &body).unwrap();
+    let key = ObjectKey::parse("large").unwrap();
+    let metadata = backend.head_object(&bucket, &key).await.unwrap();
+    let expected = ring::digest::digest(&ring::digest::SHA256, &body)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    assert_eq!(metadata.size, body.len() as u64);
+    assert_eq!(metadata.etag.unwrap().as_str(), expected);
+    assert_eq!(
+        backend
+            .get_object(&bucket, &key, None, &ReadConditions::default())
+            .await
+            .unwrap_err(),
+        BackendError::EntityTooLarge
+    );
+}

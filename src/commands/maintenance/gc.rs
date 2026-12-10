@@ -270,7 +270,44 @@ fn text_summary(report: &serde_json::Value) -> String {
         count("skipped"),
     );
     for key in ["results", "messages", "logs"] {
-        out.push_str(&format!("  {key}: {}\n", report[key]));
+        let fields: &[&str] = if key == "logs" {
+            &[
+                "state",
+                "selected",
+                "removed",
+                "beforeBytes",
+                "remainingBytes",
+                "capAchieved",
+            ]
+        } else {
+            &[
+                "state",
+                "selectedFamilies",
+                "deletedFamilies",
+                "protectedFamilies",
+                "beforeBytes",
+                "remainingBytes",
+                "capAchieved",
+                "pendingCleanup",
+                "executionLocked",
+            ]
+        };
+        out.push_str(&format!("  {key}:"));
+        for field in fields {
+            let value = &report[key][field];
+            if value.is_null()
+                || (matches!(*field, "pendingCleanup" | "executionLocked")
+                    && (value.as_u64() == Some(0) || value.as_bool() == Some(false)))
+            {
+                continue;
+            }
+            let text = value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string());
+            out.push_str(&format!(" {field}={text}"));
+        }
+        out.push('\n');
     }
     for target in report["targets"].as_array().into_iter().flatten() {
         if let Some(root) = target["root"].as_str() {

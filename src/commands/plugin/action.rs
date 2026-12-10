@@ -66,11 +66,8 @@ pub(super) async fn run(
         let catalog = noko_pkg::plugin_catalog::PluginCatalog::new(&config.url)?;
         let index = catalog.index(&cancel).await?;
         let serials = super::acquire::read_serials(ctx)?;
-        let trust = noko_pkg::plugin_release::CatalogTrust {
-            registry_id: config.registry_id.clone(),
-            keys: config.keys,
-            min_serial: *serials.get(&config.registry_id).unwrap_or(&0),
-        };
+        let min_serial = *serials.get(&config.registry_id).unwrap_or(&0);
+        let trust = super::config::resolve_trust(config, min_serial);
         let release = noko_pkg::plugin_release::verify_release(&index, &plugin.to_string(), &trust)
             .map_err(|e| e.to_string())?;
         let manifest = super::acquire::decode_release(&release)?;

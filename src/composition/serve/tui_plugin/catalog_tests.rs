@@ -137,6 +137,7 @@ async fn tui_install_verifies_catalog_archive_digest() {
             "tui.plugin",
             &json!({"Install": {"id": "fixture"}}),
             &env,
+            None,
         )
         .await;
         if bad {

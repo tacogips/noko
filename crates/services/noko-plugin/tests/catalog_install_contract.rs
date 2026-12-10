@@ -152,6 +152,9 @@ fn suppression_failure_after_committed_uninstall_still_reports_success() {
     let path = f.store.path().join("auto-install-suppressed.json");
     fs::write(&path, b"{broken").unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-    f.lifecycle().uninstall(&id()).unwrap();
+    let outcome = f.lifecycle().uninstall_with_outcome(&id()).unwrap();
+    let warning = outcome.suppression_warning.expect("suppression warning");
+    assert!(warning.contains(&id().to_string()));
+    assert!(warning.contains("auto-install suppression could not be recorded"));
     assert!(f.store.read().unwrap().get(&id()).is_none());
 }

@@ -7,7 +7,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const HEADER_READ_DEADLINE: Duration = Duration::from_secs(2);
 
 use serde::Serialize;
 
@@ -28,6 +30,21 @@ pub struct EgressRecorder {
 impl EgressRecorder {
     /// Bind an ephemeral loopback port and append attempts to `log_path`.
     pub fn start(log_path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::start_inner(log_path, None)
+    }
+
+    /// Start a recorder which signals when a handler is ready to read a request.
+    pub fn start_with_read_ready(
+        log_path: impl AsRef<Path>,
+        on_read_ready: std::sync::mpsc::SyncSender<()>,
+    ) -> io::Result<Self> {
+        Self::start_inner(log_path, Some(on_read_ready))
+    }
+
+    fn start_inner(
+        log_path: impl AsRef<Path>,
+        on_read_ready: Option<std::sync::mpsc::SyncSender<()>>,
+    ) -> io::Result<Self> {
         let log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -51,8 +68,15 @@ impl EgressRecorder {
                         }
                         let log = Arc::clone(&log);
                         let stopping = Arc::clone(&stopping);
+                        let on_read_ready = on_read_ready.clone();
                         workers.push(thread::spawn(move || {
-                            let _ = handle(stream, &log, &stopping);
+                            let _ = handle_with_deadline(
+                                stream,
+                                &log,
+                                &stopping,
+                                HEADER_READ_DEADLINE,
+                                on_read_ready,
+                            );
                         }));
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -88,12 +112,37 @@ impl Drop for EgressRecorder {
     }
 }
 
-fn handle(mut client: TcpStream, log: &Mutex<File>, stopping: &AtomicBool) -> io::Result<()> {
+fn handle_with_deadline(
+    mut client: TcpStream,
+    log: &Mutex<File>,
+    stopping: &AtomicBool,
+    header_deadline: Duration,
+    on_read_ready: Option<std::sync::mpsc::SyncSender<()>>,
+) -> io::Result<()> {
     client.set_read_timeout(Some(Duration::from_millis(200)))?;
     client.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut reader = BufReader::new(client.try_clone()?);
+    if let Some(tx) = on_read_ready {
+        let _ = tx.try_send(());
+    }
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    let deadline = Instant::now() + header_deadline;
+    loop {
+        match reader.read_line(&mut line) {
+            Ok(0) => return Ok(()),
+            Ok(_) => break,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) && !stopping.load(Ordering::Acquire)
+                    && Instant::now() < deadline =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_owned();
     let destination = parts.next().unwrap_or("").to_owned();
@@ -249,4 +298,46 @@ fn pump(source: &mut TcpStream, destination: &mut TcpStream, stopping: &AtomicBo
         }
     }
     let _ = destination.shutdown(Shutdown::Write);
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    fn late_request(deadline: Duration) -> bool {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/parity-mock-tests");
+        std::fs::create_dir_all(&path).unwrap();
+        let path = path.join(format!(
+            "deadline-{}-{}.log",
+            std::process::id(),
+            deadline.as_millis()
+        ));
+        let log = Mutex::new(File::create(&path).unwrap());
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let stop = AtomicBool::new(false);
+            handle_with_deadline(stream, &log, &stop, deadline, Some(tx)).is_ok()
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread::sleep(Duration::from_millis(400));
+        let _ = client.write_all(b"CONNECT example.invalid:443 HTTP/1.1\r\n\r\n");
+        let mut response = String::new();
+        let _ = client.read_to_string(&mut response);
+        let handled = worker.join().unwrap();
+        let _ = std::fs::remove_file(path);
+        handled && response.starts_with("HTTP/1.1 403")
+    }
+
+    #[test]
+    fn late_request_requires_a_longer_initial_deadline() {
+        assert!(!late_request(Duration::from_millis(200)));
+        assert!(late_request(Duration::from_secs(2)));
+    }
 }

@@ -102,7 +102,7 @@ pub fn preflight(role: AppleRole, args: &[String], env: &EnvMap) -> Option<Respo
                     continue;
                 }
                 "--pretty" => continue,
-                "--help" | "-h" | "--version" => {
+                "--help" | "-h" | "--version" | "-V" => {
                     return Some(dispatch(role, args, env, &NoPlatform, &NoPlatform));
                 }
                 _ => {}
@@ -201,7 +201,7 @@ fn dispatch_inner(
                     continue;
                 }
                 "--help" | "-h" => return help(role),
-                "--version" => {
+                "--version" | "-V" => {
                     show_version = true;
                     continue;
                 }
@@ -278,7 +278,6 @@ fn graphql(
     registry: &dyn noko_plugin_apple_gql::ResolverRegistry,
     pretty: bool,
 ) -> Response {
-    use std::io::Read;
     let invalid = || AppleError::coded(ErrorCode::InvalidArgument, "Invalid GraphQL arguments");
     let mut variables = serde_json::Map::new();
     let mut source = None;
@@ -315,9 +314,12 @@ fn graphql(
                     Ok(v) if v.starts_with(base) => v,
                     _ => return error(invalid(), pretty),
                 };
-                source = match std::fs::read_to_string(path) {
+                source = match std::fs::File::open(path)
+                    .map_err(|_| invalid())
+                    .and_then(read_query)
+                {
                     Ok(v) => Some(v),
-                    Err(_) => return error(invalid(), pretty),
+                    Err(e) => return error(e, pretty),
                 };
             }
             _ => return error(invalid(), pretty),
@@ -360,13 +362,10 @@ fn graphql(
     }
     let source = match source {
         Some(s) => s,
-        None => {
-            let mut s = String::new();
-            if std::io::stdin().read_to_string(&mut s).is_err() {
-                return error(invalid(), pretty);
-            }
-            s
-        }
+        None => match read_query(std::io::stdin()) {
+            Ok(s) => s,
+            Err(e) => return error(e, pretty),
+        },
     };
     let schema = noko_plugin_apple_schema::AppleSchema::for_role(role);
     let response = noko_plugin_apple_gql::execute(role, &source, &variables, &schema, registry);
@@ -374,6 +373,24 @@ fn graphql(
         return error(err, pretty);
     }
     success(response.data.unwrap_or(serde_json::Value::Null), pretty)
+}
+
+fn read_query(reader: impl std::io::Read) -> Result<String, AppleError> {
+    use std::io::Read;
+    let invalid = || AppleError::coded(ErrorCode::InvalidArgument, "Invalid GraphQL arguments");
+    let limit = noko_plugin_apple_gql::MAX_DOCUMENT_BYTES;
+    let mut bytes = Vec::new();
+    reader
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid())?;
+    if bytes.len() > limit {
+        return Err(AppleError::coded(
+            ErrorCode::GraphqlSyntaxError,
+            "query size exceeds limit",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| invalid())
 }
 
 fn help(role: AppleRole) -> Response {
@@ -462,6 +479,14 @@ mod tests {
                 state: PermissionState::Granted,
             }])
         }
+    }
+    #[test]
+    fn bounded_query_reader_stops_after_limit_plus_one() {
+        let limit = noko_plugin_apple_gql::MAX_DOCUMENT_BYTES;
+        let mut input = std::io::Cursor::new(vec![b'x'; limit + 4096]);
+        let error = read_query(&mut input).unwrap_err();
+        assert_eq!(input.position(), (limit + 1) as u64);
+        assert!(error.to_string().contains("size"));
     }
     #[test]
     fn final_response_scrubs_resolved_secret_and_reports_failure() {

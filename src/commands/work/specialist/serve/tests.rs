@@ -49,6 +49,7 @@ impl SpecialistRunner for Runner {
         payload: &'a str,
         _: noko_session::SessionId,
         _: &'a Path,
+        _: tokio_util::sync::CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             assert_eq!(
@@ -177,6 +178,7 @@ impl SpecialistRunner for NeverRunner {
         _: &'a str,
         _: noko_session::SessionId,
         _: &'a Path,
+        _: tokio_util::sync::CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async { panic!("unsafe dispatch must not run") })
     }
@@ -203,6 +205,8 @@ async fn cancelled_prepared_and_orphaned_running_dispatches_are_not_run() {
             let child = format!("child-{id}");
             tx.connection().execute("INSERT INTO specialist_dispatches(dispatch_id,task_id,child_session_id,state,launch_phase) VALUES(?1,?1,?2,?3,0)", [id, child.as_str(), state])?;
         }
+        store.ingest_request_tx(tx, "queued-cancel", "principal", b"{}", chrono::Utc::now())?;
+        store.transition_tx(tx, "queued-cancel", 0, noko_specialist::store::TaskState::Queued, noko_specialist::store::TaskState::CancelRequested, chrono::Utc::now())?;
         store.transition_tx(tx, "cancelled-task", 0, noko_specialist::store::TaskState::Queued, noko_specialist::store::TaskState::CancelRequested, chrono::Utc::now())?;
         store.transition_tx(tx, "orphan-task", 0, noko_specialist::store::TaskState::Queued, noko_specialist::store::TaskState::Running, chrono::Utc::now())?;
         Ok(())
@@ -226,6 +230,16 @@ async fn cancelled_prepared_and_orphaned_running_dispatches_are_not_run() {
     .await
     .unwrap();
     assert!(result["executed"].as_array().unwrap().is_empty());
+    let queued_state: String = store
+        .immediate(|tx| {
+            Ok(tx.connection().query_row(
+                "SELECT state FROM specialist_tasks WHERE task_id='queued-cancel'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(queued_state, "cancelled");
     let states = store.immediate(|tx| {
         let mut stmt = tx.connection().prepare("SELECT t.task_id,t.state,d.state FROM specialist_tasks t JOIN specialist_dispatches d ON d.task_id=t.task_id ORDER BY t.task_id")?;
         let rows = stmt.query_map([], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,String>(2)?)))?.collect::<Result<Vec<_>,_>>()?;
@@ -258,6 +272,7 @@ impl SpecialistRunner for SlowRunner {
         _: &'a str,
         _: noko_session::SessionId,
         _: &'a Path,
+        _: tokio_util::sync::CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async {
             tokio::time::sleep(std::time::Duration::from_millis(6200)).await;
@@ -312,4 +327,88 @@ async fn once_renews_lease_during_slow_dispatch() {
     };
     let (result, ()) = tokio::join!(pass, contender);
     assert_eq!(result.unwrap()["executed"].as_array().unwrap().len(), 1);
+}
+
+struct CancelledIntake {
+    entered: tokio::sync::Notify,
+    cancel: tokio_util::sync::CancellationToken,
+    requests: std::sync::atomic::AtomicUsize,
+}
+
+impl SpecialistHttpTransport for CancelledIntake {
+    fn send<'a>(
+        &'a self,
+        _: HttpRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<HttpResponse, ()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.entered.notify_one();
+            self.cancel.cancelled().await;
+            // Allow a second interval tick to become ready before the lane resumes.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            Err(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn external_cancellation_during_intake_exits_cleanly_without_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let db = noko_store_sqlite::SqliteStore::from_database(
+        noko_store_sqlite::schema::open(&root).unwrap(),
+    );
+    let store = SqliteSpecialistStore::new(&db);
+    store.init_schema().unwrap();
+    let now = chrono::Utc::now();
+    let generation = store
+        .acquire_lease(
+            "noko-specialist",
+            "test",
+            now,
+            now + chrono::Duration::seconds(5),
+        )
+        .unwrap()
+        .unwrap();
+    let auth = MatrixAuth {
+        homeserver: url::Url::parse("https://example.invalid").unwrap(),
+        token: "invented-token".into(),
+        room_id: "room".into(),
+        account_id: "account".into(),
+        local_user_id: "self".into(),
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let transport = CancelledIntake {
+        entered: tokio::sync::Notify::new(),
+        cancel: cancel.clone(),
+        requests: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let opts = BTreeMap::new();
+    let service = live_service(
+        &store,
+        &opts,
+        &root,
+        &Runner,
+        Some(&auth),
+        None,
+        ("test", generation.generation),
+        cancel.clone(),
+        &transport,
+    );
+    let shutdown = async {
+        transport.entered.notified().await;
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(service, shutdown);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        transport.requests.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
 }

@@ -14,8 +14,8 @@ impl Watermark {
                 | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
                 | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS sync_state(source TEXT PRIMARY KEY, applied_seq INTEGER NOT NULL, schema_version INTEGER NOT NULL)")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS sync_state(source TEXT PRIMARY KEY, applied_seq INTEGER NOT NULL, schema_version INTEGER NOT NULL)")?;
         let has_analyzer = conn
             .prepare("PRAGMA table_info(sync_state)")?
             .query_map([], |row| row.get::<_, String>(1))?
@@ -68,9 +68,11 @@ impl Watermark {
         version: u32,
         analyzer: &str,
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for (source, seq) in entries {
-            tx.execute("INSERT INTO sync_state(source,applied_seq,schema_version,analyzer_identity) VALUES(?1,?2,?3,?4) ON CONFLICT(source) DO UPDATE SET applied_seq=excluded.applied_seq,schema_version=excluded.schema_version,analyzer_identity=excluded.analyzer_identity", params![source,i64::try_from(*seq).map_err(|_| crate::error::SearchError::Invalid("sequence overflow"))?,version,analyzer])?;
+            tx.execute("INSERT INTO sync_state(source,applied_seq,schema_version,analyzer_identity) VALUES(?1,?2,?3,?4) ON CONFLICT(source) DO UPDATE SET applied_seq=excluded.applied_seq,schema_version=excluded.schema_version,analyzer_identity=excluded.analyzer_identity WHERE sync_state.schema_version != excluded.schema_version OR sync_state.analyzer_identity != excluded.analyzer_identity OR sync_state.applied_seq < excluded.applied_seq", params![source,i64::try_from(*seq).map_err(|_| crate::error::SearchError::Invalid("sequence overflow"))?,version,analyzer])?;
         }
         tx.commit()?;
         Ok(())

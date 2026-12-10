@@ -11,6 +11,7 @@ use std::{
     collections::BTreeMap, future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc,
     time::Duration,
 };
+pub mod artifact_staging;
 mod artifact_wait;
 #[path = "node_sub_events.rs"]
 mod sub_events;
@@ -115,15 +116,6 @@ pub trait MainNodeLifecycle: Send + Sync {
     fn disconnected(&self, node: &str);
 }
 
-type StagedResultArtifacts = BTreeMap<
-    (String, u64, String, u64, u8),
-    (
-        crate::framing::ArtifactHeader,
-        Vec<u8>,
-        tokio::time::Instant,
-    ),
->;
-
 /// Routes authenticated remote progress and escalations to a Main delegator.
 /// The receiver belongs to the bot host, which delivers signals to its supervisor.
 pub struct MainDelegateAdapter {
@@ -136,7 +128,7 @@ pub struct MainDelegateAdapter {
     /// Main output store used to commit authenticated results.
     pub outputs: tokio::sync::Mutex<noko_orchestrator::output_ref::OutputStore>,
     /// Bounded, independently keyed artifacts awaiting their result requests.
-    pub result_artifacts: tokio::sync::Mutex<StagedResultArtifacts>,
+    pub result_artifacts: Arc<std::sync::Mutex<artifact_staging::ArtifactStaging>>,
 }
 
 impl MainDelegateAdapter {
@@ -252,7 +244,6 @@ impl InboundHandler for MainDelegateAdapter {
                 return Err(invalid());
             }
             if let Some(mut artifact) = ctx.artifact.take() {
-                use tokio::io::AsyncReadExt;
                 let header: crate::framing::ArtifactHeader =
                     serde_json::from_value(ctx.params).map_err(|_| invalid())?;
                 if ctx.method != WireMethod::DroneResult
@@ -265,8 +256,6 @@ impl InboundHandler for MainDelegateAdapter {
                 {
                     return Err(invalid());
                 }
-                let mut staged = self.result_artifacts.lock().await;
-                staged.retain(|_, (_, _, received)| received.elapsed() < Duration::from_secs(300));
                 let key = (
                     peer.clone(),
                     epoch,
@@ -274,45 +263,9 @@ impl InboundHandler for MainDelegateAdapter {
                     header.attempt_id,
                     u8::from(header.purpose == crate::framing::ArtifactPurpose::Patch),
                 );
-                let total: u64 = staged
-                    .values()
-                    .map(|(_, bytes, _)| bytes.len() as u64)
-                    .sum();
-                let old = staged
-                    .get(&key)
-                    .map_or(0, |(_, bytes, _)| bytes.len() as u64);
-                if (!staged.contains_key(&key) && staged.len() >= 64)
-                    || total.saturating_sub(old).saturating_add(header.byte_len)
-                        > MeshLimits::default().max_artifact_bytes
-                {
-                    return Err(invalid());
-                }
-                let capacity = usize::try_from(header.byte_len).map_err(|_| invalid())?;
-                let mut bytes = vec![0; capacity];
-                tokio::time::timeout(MeshLimits::default().handler_timeout, async {
-                    artifact.read_exact(&mut bytes).await?;
-                    let mut extra = [0_u8; 1];
-                    if artifact.read(&mut extra).await? != 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "trailing artifact bytes",
-                        ));
-                    }
-                    Ok::<_, io::Error>(())
-                })
-                .await
-                .map_err(|_| invalid())?
-                .map_err(|_| invalid())?;
-                let mut verification_header = header.clone();
-                verification_header.purpose = crate::framing::ArtifactPurpose::Output;
-                crate::delegate_main::verify_result_artifact(
-                    &verification_header,
-                    &header.task_id,
-                    header.attempt_id,
-                    &bytes,
-                )
-                .map_err(|_| invalid())?;
-                staged.insert(key, (header, bytes, tokio::time::Instant::now()));
+                artifact_staging::receive(&self.result_artifacts, key, header, &mut artifact)
+                    .await
+                    .map_err(|_| invalid())?;
                 return Ok(serde_json::json!({}));
             }
             let ingress = crate::ingress::MeshIngress {
@@ -420,34 +373,32 @@ impl InboundHandler for MainDelegateAdapter {
                     };
                     let key = (peer.clone(), epoch, msg.task_id.clone(), msg.attempt_id, 0);
                     let patch_key = (peer.clone(), epoch, msg.task_id.clone(), msg.attempt_id, 1);
-                    let mut staged = artifact_wait::wait_for_output(&self.result_artifacts, &key)
-                        .await
-                        .ok_or_else(invalid)?;
-                    let patch_path = if let Some(expected) = &msg.patch {
-                        let (header, bytes, _) = staged.get(&patch_key).ok_or_else(invalid)?;
-                        if header != expected {
-                            return Err(invalid());
-                        }
+                    let (output, patch) = artifact_wait::wait_for_output(
+                        &self.result_artifacts,
+                        &key,
+                        &msg.output,
+                        msg.patch.as_ref().map(|header| (&patch_key, header)),
+                    )
+                    .await
+                    .map_err(|_| invalid())?
+                    .ok_or_else(invalid)?;
+                    let patch_path = if let Some(patch) = &patch {
                         Some(
                             self.delegator
-                                .stage_result_patch(bytes)
+                                .stage_result_patch(&patch.bytes)
                                 .map_err(|_| invalid())?,
                         )
                     } else {
                         None
                     };
-                    let (header, bytes, _) = staged.get(&key).ok_or_else(invalid)?;
-                    if header != &msg.output {
-                        return Err(invalid());
-                    }
-                    let ack = self
+                    let outcome = self
                         .delegator
-                        .commit_result(
+                        .commit_result_detailed(
                             &session,
                             msg.epoch,
                             patch_path.as_deref(),
-                            header,
-                            bytes,
+                            &output.header,
+                            &output.bytes,
                             &record.topic,
                             receipt,
                             &mut *self.outputs.lock().await,
@@ -456,28 +407,34 @@ impl InboundHandler for MainDelegateAdapter {
                     if let Some(path) = &patch_path {
                         let _ = std::fs::remove_file(path);
                     }
-                    let ack = ack.map_err(|_| invalid())?;
-                    let event = match status {
-                        noko_orchestrator::receipt::DroneTerminalStatus::Completed => {
-                            noko_orchestrator::state::DroneEvent::CompleteOk
-                        }
-                        noko_orchestrator::receipt::DroneTerminalStatus::Cancelled => {
-                            noko_orchestrator::state::DroneEvent::CancelTeardownConfirmed
-                        }
-                        _ => noko_orchestrator::state::DroneEvent::FailError,
-                    };
-                    self.signals
-                        .send((
-                            task.drone,
-                            attempt,
-                            noko_orchestrator::launcher::DroneSignal::Event(event),
-                        ))
-                        .map_err(|_| invalid())?;
-                    staged.remove(&key);
-                    if patch_path.is_some() {
-                        staged.remove(&patch_key);
+                    let outcome = outcome.map_err(|_| invalid())?;
+                    if outcome.committed_now {
+                        let event = match status {
+                            noko_orchestrator::receipt::DroneTerminalStatus::Completed => {
+                                noko_orchestrator::state::DroneEvent::CompleteOk
+                            }
+                            noko_orchestrator::receipt::DroneTerminalStatus::Cancelled => {
+                                noko_orchestrator::state::DroneEvent::CancelTeardownConfirmed
+                            }
+                            _ => noko_orchestrator::state::DroneEvent::FailError,
+                        };
+                        self.signals
+                            .send((
+                                task.drone,
+                                attempt,
+                                noko_orchestrator::launcher::DroneSignal::Event(event),
+                            ))
+                            .map_err(|_| invalid())?;
                     }
-                    serde_json::to_value(ack).map_err(|_| invalid())
+                    if outcome.release_error.is_some() {
+                        return Err(invalid());
+                    }
+                    let mut consumed = vec![(&key, output.id)];
+                    if let Some(patch) = &patch {
+                        consumed.push((&patch_key, patch.id));
+                    }
+                    artifact_staging::cleanup(&self.result_artifacts, &consumed);
+                    serde_json::to_value(outcome.ack).map_err(|_| invalid())
                 }
                 _ => Err(invalid()),
             }

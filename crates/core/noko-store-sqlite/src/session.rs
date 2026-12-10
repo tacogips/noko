@@ -25,6 +25,9 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 use std::sync::Mutex;
 
+/// A snapshot with its optional persisted owner and admission data.
+pub type PersistedSessionRecord = (SessionSnapshot, Option<String>, Option<Value>);
+
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS workflow_runtime_snapshots (session_id TEXT PRIMARY KEY, root_session_id TEXT NOT NULL, parent_session_id TEXT, header_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS workflow_serve_admissions (session_id TEXT PRIMARY KEY NOT NULL);
@@ -241,6 +244,30 @@ impl SqliteStore {
                     })
                 })
                 .transpose()
+        })
+    }
+
+    /// Load a snapshot and its persisted owner and admission in one transaction.
+    pub fn load_snapshot_with_persisted_owner_and_admission(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<PersistedSessionRecord>, StoreError> {
+        self.transaction(|tx| {
+            let snapshot = match load(tx, id) {
+                Ok(snapshot) => snapshot,
+                Err(StoreError::NotFound) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let owner = tx
+                .connection()
+                .query_row(
+                    "SELECT owner FROM workflow_execution_owners WHERE session_id=?1",
+                    [id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(backend)?;
+            Ok(Some((snapshot, owner, admission::read(tx, id)?)))
         })
     }
 
@@ -801,4 +828,67 @@ pub fn load(tx: &Tx<'_>, id: &SessionId) -> Result<SessionSnapshot, StoreError> 
     }
     header["executions"] = executions;
     serde_json::from_value(header).map_err(backend)
+}
+
+#[cfg(test)]
+mod persisted_owner_tests {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn snapshot(id: &str) -> SessionSnapshot {
+        serde_json::from_value(json!({
+            "sessionId": id, "rootSessionId": id, "workflowId": "workflow",
+            "status": "running", "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z", "executions": [], "messages": [],
+            "variables": null, "metadata": null,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn host_loader_returns_each_owner_and_admission_and_handles_legacy() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = SqliteStore::from_database(
+            crate::schema::open(&root.path().canonicalize().unwrap()).unwrap(),
+        );
+        let a = snapshot("a");
+        let b = snapshot("b");
+        let legacy = snapshot("legacy");
+        store
+            .create_owned_snapshot_with_admission(&a, "owner-a", "workflow", &json!({"key":"a"}))
+            .unwrap();
+        store
+            .create_owned_snapshot_with_admission(&b, "owner-b", "workflow", &json!({"key":"b"}))
+            .unwrap();
+        store.save(&legacy).unwrap();
+        for (snap, owner, admission) in [
+            (&a, Some("owner-a"), Some(json!({"key":"a"}))),
+            (&b, Some("owner-b"), Some(json!({"key":"b"}))),
+            (&legacy, None, None),
+        ] {
+            let (loaded, actual_owner, actual_admission) = store
+                .load_snapshot_with_persisted_owner_and_admission(&snap.session_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(loaded, *snap);
+            assert_eq!(actual_owner.as_deref(), owner);
+            assert_eq!(actual_admission, admission);
+        }
+        assert!(
+            store
+                .load_owned_snapshot(&a.session_id, "owner-b")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .load_snapshot_with_persisted_owner_and_admission(
+                    &SessionId::new("missing").unwrap()
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
 }

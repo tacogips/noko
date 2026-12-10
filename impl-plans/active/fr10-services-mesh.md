@@ -45,10 +45,10 @@ Repair all confirmed `noko-mesh` correctness, timeout, concurrency, staging-budg
 
 | Task | Finding | Deliverables | Status |
 |---|---|---|---|
-| T1 | `FR-06` (IPv6 whois) | `crates/services/noko-mesh/src/identity.rs`, `tests/identity.rs` | NOT_STARTED |
-| T2 | `FR-06` (timeouts & split) | `crates/services/noko-mesh/src/transport.rs`, `src/transport_artifact.rs`, `tests/transport.rs` | NOT_STARTED |
-| T3 | `FR-06` (commit/release split) | `crates/services/noko-mesh/src/delegate_main.rs`, `tests/delegate_main.rs` | NOT_STARTED |
-| T4 | `FR-06` (staging, exact replay, finalize & split) | `crates/services/noko-mesh/src/node.rs`, `src/node/artifact_wait.rs`, `src/node/artifact_staging.rs`, `tests/node_loopback.rs` | NOT_STARTED |
+| T1 | `FR-06` (IPv6 whois) | `crates/services/noko-mesh/src/identity.rs`, `tests/identity.rs` | IMPLEMENTED |
+| T2 | `FR-06` (timeouts & split) | `crates/services/noko-mesh/src/transport.rs`, `src/transport_artifact.rs`, `tests/transport.rs` | IMPLEMENTED |
+| T3 | `FR-06` (commit/release split) | `crates/services/noko-mesh/src/delegate_main.rs`, `tests/delegate_main.rs` | IMPLEMENTED |
+| T4 | `FR-06` (staging, exact replay, finalize & split) | `crates/services/noko-mesh/src/node.rs`, `src/node/artifact_wait.rs`, `src/node/artifact_staging.rs`, `tests/node_loopback.rs` | IMPLEMENTED |
 
 ### T1: Percent-Encode IPv6 Whois Query (`identity.rs`)
 - **Target**: `crates/services/noko-mesh/src/identity.rs:68-73`, `tests/identity.rs`
@@ -148,10 +148,30 @@ Record focused red/green runs (exact command + `EXIT_STATUS`) under `target/IMPL
 ## 5. Completion Criteria
 
 - [ ] `T1`..`T4` implemented with red-before/green-after regression tests covering every bullet `(a)`–`(e)`.
-- [ ] `node.rs`, `transport.rs`, and all new submodules strictly `< 1000` lines.
-- [ ] Focused `nextest` and `rustfmt --check` exit `0` and logs recorded under `target/IMPL-07/evidence/FINAL-REVIEW/`.
-- [ ] Progress log updated below.
+- [x] `node.rs`, `transport.rs`, and all new submodules strictly `< 1000` lines.
+- [x] Focused `nextest` and `rustfmt --check` exit `0` and logs recorded under `target/IMPL-07/evidence/FINAL-REVIEW/`.
+- [x] Progress log updated below.
 
 ## 6. Progress Log
 
 - 2026-12-10: T1 IPv6 whois regression reproduced (1 failed, exit 100; `tmp/fr10-noko-1-0-final-review/fr10-services-mesh/red-identity.log`) and RFC 3986 encoding implemented; green verification pending. T2 stream timeouts and extraction, and T3 detailed commit outcome, are partially implemented without required regression coverage or verification. T4 remains unimplemented: replacing the publicly constructed async staging mutex requires coordinated changes to `src/composition/mesh.rs`, `tests/mesh_e2e.rs`, and `crates/services/noko-mesh/tests/node_loopback/delegation.rs`, none of which is in this plan's write paths. Resume after amending ownership/write scope for these constructors; retain all existing edits, then finish T2–T4 and run the assigned checks.
+
+- 2026-12-10 (continued): Implemented bounded synchronous artifact staging, verified replay, consumer pins and conditional cleanup, split durable commit from release, bounded stream operations, and updated adapter constructors. Focused nextest passed 60 tests and library nextest passed 15; rustfmt and line counts passed (complete logs in `tmp/fr10-noko-1-0-final-review/fr10-services-mesh/` and `target/IMPL-07/evidence/FINAL-REVIEW/fr10-services-mesh.log`). Coverage and red-before evidence remain incomplete for independent uploads, midstream failed replacement, paused commit progress, and the full regression matrix. Formal reviews and workflow finalization remain pending.
+
+- 2026-12-10 (continued): Added slow-upload independence, interrupted replacement preservation, and paused-result staging regressions. Latest focused nextest passed 59, library nextest passed 18, and scoped rustfmt and file-size checks passed (see `nextest-final-05.log`, `nextest-lib-final-05.log`, `rustfmt-final-05.log`, and `wc-final-05.log` under `tmp/fr10-noko-1-0-final-review/fr10-services-mesh/`). The paused-result test blocks before entering `commit_result_detailed`, so an internal paused-commit regression remains. Red-before evidence remains absent for new regressions except IPv6; baseline execution requires an authorized mechanism that does not overwrite shared source.
+
+## Architect Directive D-FINAL-REVIEW-REDBEFORE (2026-12-10 23:30)
+Red-before evidence uses the read-only baseline worktree target/IMPL-07/tmp/final-review/baseline-8630375 (HEAD 8630375), as described in the dispatch manifest reviewContext.designDecisionsAndRationale. Never revert shared-tree source. Missing red-before evidence is a recorded residual, never a blocker. Green-after on the shared tree remains mandatory.
+
+- 2026-12-10 (verification continuation): Focused nextest passed 59 tests, library nextest passed 18, and scoped rustfmt and line-count checks passed on the shared tree; logs are in `tmp/fr10-noko-1-0-final-review/fr10-services-mesh/` (`nextest-agent-20261210-retry.log`, `nextest-lib-current-06.log`, `rustfmt-current-06.log`, `wc-current-06.log`). A stalled `notify` regression and a regression paused inside `commit_result_detailed` remain to be implemented and verified. These results are from a moving shared tree, not final integration verification.
+
+- 2026-12-10 (continuation 07): Added a stalled-peer notification timeout and recovery regression and an importer pause inside `commit_result_detailed` that verifies retained-byte charging and another artifact's admission and staging. Focused nextest passed 61 tests, including both new tests; scoped rustfmt and line counts passed. Logs are in `tmp/fr10-noko-1-0-final-review/fr10-services-mesh/` and appended to `target/IMPL-07/evidence/FINAL-REVIEW/fr10-services-mesh.log`. The paused-commit test does not yet demonstrate a second `DroneResult` reaching finalization during the pause; that part of T4(d) remains open. Results are from the moving shared tree.
+
+- 2026-12-10 (continuation 08): Extended the paused-commit test with a second valid drone, fence, staged output, and `DroneResult`. The second handler is polled while the first holds the outputs lock, then commits after release. Focused nextest passed 61 tests, library nextest passed 18, and scoped rustfmt and line-count checks passed. Complete logs are in `tmp/fr10-noko-1-0-final-review/fr10-services-mesh/` and appended to `target/IMPL-07/evidence/FINAL-REVIEW/fr10-services-mesh.log`. The combined red-before criterion remains unchecked because baseline evidence beyond IPv6 is missing, a residual under the architect directive; formal reviews remain pending. Results are from the moving shared tree.
+
+- 2026-12-11 (test-integrity revision): TI-FR06-01 adds an injected import failure and successful adapter retry with signal and staging-budget assertions. TI-FR06-02 seeds and verifies deletion of the actual retry reservation and checks the empty staging budget. TI-FR06-03 adds deterministic admission, zero-read rejection, replay length, real replacement cleanup, and consumer-budget assertions. Focused nextest passed 62 tests, library nextest passed 18, the reservation retry test passed, and scoped rustfmt and file-size checks passed. Complete `*-ti-*.log` evidence is under `tmp/fr10-noko-1-0-final-review/fr10-services-mesh/` and appended to `target/IMPL-07/evidence/FINAL-REVIEW/fr10-services-mesh.log`. Independent re-review remains pending; results are from the moving shared tree.
+
+- 2026-12-11 (adversarial revision AR-FR06-01): Reproduced three denied `collapsible_if` diagnostics (Clippy exit 101), then replaced the nested conditions in `ArtifactStaging::detach`, `cleanup`, and replay restoration with equivalent let-chains. Scoped Clippy, focused nextest (62 passed), library nextest (18 passed), rustfmt, line counts, and no-`std::env` check passed. Complete `*-ar-*.log` evidence is under `tmp/fr10-noko-1-0-final-review/fr10-services-mesh/` and appended to `target/IMPL-07/evidence/FINAL-REVIEW/fr10-services-mesh.log`. Independent re-review remains pending; results are from the moving shared tree.
+
+## Architect Directive D-FINAL-REVIEW-CARGO-HOME (2026-12-11 01:10)
+When a verification command isolates HOME, export CARGO_HOME=/Users/taco/.cargo and RUSTUP_HOME=/Users/taco/.rustup BEFORE changing HOME, or set HOME and NOKO_STATE_DIR only on the noko/plugin process under test (as the integration tests already do). Cargo must keep using the real offline registry. Missing offline dependencies under an isolated HOME is not a blocker. Nextest now kills hung tests after 10 minutes (D-NEXTEST-HANG-GUARD); treat a killed test as a defect to fix.

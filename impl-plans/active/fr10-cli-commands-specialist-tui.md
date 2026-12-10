@@ -1,6 +1,6 @@
 # Final Review 1.0: CLI Commands, Specialist, Plugin CLI, and TUI Implementation Plan
 
-**Status**: Ready
+**Status**: In Progress
 **Plan ID**: `fr10-cli-commands-specialist-tui`
 **Wave**: 3
 **Design Reference**: `design-docs/specs/design-final-review-1-0.md` (§2.1 `CR-03`, `CR-05`, `CR-06`, `CR-08`; §3.2 `FR-07`, `FR-09`; §3.3 `FR-20`; §3.4 `FR-23(a)`)
@@ -68,13 +68,13 @@ Fix all remaining CLI, specialist, plugin-command, and TUI defects in the root `
 
 | Task | Finding | Deliverables | Status |
 |---|---|---|---|
-| T1 | `CR-03`, `FR-07` | `src/commands/work/specialist/{tracker,serve,execution,transport/http}.rs`, `tests/cli_specialist_*.rs` | NOT_STARTED |
-| T2 | `CR-05` | `src/commands/maintenance/gc.rs`, `tests/cli_maintenance.rs` | NOT_STARTED |
-| T3 | `CR-06` CLI, `FR-09` | `src/commands/plugin.rs`, `plugin/{config,action}.rs`, `tests/cli_plugin*.rs` | NOT_STARTED |
-| T4 | `CR-08`, `FR-20(e)` | `src/cli/mod.rs`, `tests/cli_help.rs`, `tests/cli_mesh.rs` | NOT_STARTED |
-| T5 | `FR-20(a)(b)` | `src/commands/tui.rs`, `crates/tui/noko-tui/src/app.rs`, `tests/busy_turn_control.rs` | NOT_STARTED |
-| T6 | `FR-20(c)(d)(f)` | `src/commands/run/remote.rs`, `src/commands/services/instance.rs`, `src/composition/instances/client.rs`, `src/commands/sandbox/run.rs`, `tests/cli_{run_remote,instance,sandbox_run}.rs` | NOT_STARTED |
-| T7 | `FR-23(a)` | `src/composition/apple.rs` | NOT_STARTED |
+| T1 | `CR-03`, `FR-07` | `src/commands/work/specialist/{tracker,serve,execution,transport/http}.rs`, `tests/cli_specialist_*.rs` | IMPLEMENTED; VERIFIED |
+| T2 | `CR-05` | `src/commands/maintenance/gc.rs`, `tests/cli_maintenance.rs` | IMPLEMENTED; VERIFIED |
+| T3 | `CR-06` CLI, `FR-09` | `src/commands/plugin.rs`, `plugin/{config,action}.rs`, `tests/cli_plugin*.rs` | IMPLEMENTED; VERIFIED |
+| T4 | `CR-08`, `FR-20(e)` | `src/cli/mod.rs`, `tests/cli_help.rs`, `tests/cli_mesh.rs` | IMPLEMENTED; VERIFIED |
+| T5 | `FR-20(a)(b)` | `src/commands/tui.rs`, `crates/tui/noko-tui/src/app.rs`, `tests/busy_turn_control.rs` | IMPLEMENTED; VERIFIED |
+| T6 | `FR-20(c)(d)(f)` | `src/commands/run/remote.rs`, `src/commands/services/instance.rs`, `src/composition/instances/client.rs`, `src/commands/sandbox/run.rs`, `tests/cli_{run_remote,instance,sandbox_run}.rs` | IMPLEMENTED; VERIFIED |
+| T7 | `FR-23(a)` | `src/composition/apple.rs` | IMPLEMENTED; VERIFIED |
 
 ### T1: Specialist Spawn-Before-Start Classification & Graceful Shutdown/Cancel (`CR-03`, `FR-07`)
 - **Target**: `src/commands/work/specialist/{tracker,serve,execution,transport/http}.rs`, `serve/tests.rs`, `transport/loopback_tests.rs`, `tests/cli_specialist_{serve,tracker}.rs`
@@ -153,11 +153,26 @@ Record focused red/green runs (exact command + `EXIT_STATUS`, isolated `HOME`/`N
 
 ## 5. Completion Criteria
 
-- [ ] `T1`..`T7` implemented with red-before/green-after regression tests.
-- [ ] All touched `.rs` files `< 1000` lines; zero real `HOME` mutations.
-- [ ] Focused `nextest` and `rustfmt --check` exit `0` and logs recorded under `target/IMPL-07/evidence/FINAL-REVIEW/`.
-- [ ] Progress log updated below.
+- [x] `T1`..`T7` implemented with green-after regression tests; red-before omitted under D-FINAL-REVIEW-REDBEFORE-2.
+- [x] All touched `.rs` files `< 1000` lines; zero real `HOME` mutations.
+- [x] Focused `nextest` and package-scoped format checks exit `0`; logs recorded under `target/IMPL-07/evidence/FR10-CLI/` as directed by the dispatch.
+- [x] Progress log updated below.
 
 ## 6. Progress Log
 
-- _Pending implementation._
+- 2026-12-11: Implemented T1–T7, including cancellation propagation, queued-task finalization, plain-text GC reporting, plugin trust and warning handling, version and signal handling, profile token selection, remote timeout and option validation, async instance requests, sandbox environment validation, and fresh-install admission. The standalone specialist caller was updated mechanically to pass its existing cancellation token.
+- Regression coverage pins pre-spawn tracker classification and cancellation, queued cancellation and in-flight tracker/outbox shutdown, and transport cancellation. GC text coverage prevents raw JSON output. Plugin coverage pins suppression warnings, home-directory scope, official trust resolution, and fail-closed action behavior. Version and mesh tests cover flags and graceful signals (mesh test skips without a suitable tailnet interface). TUI tests pin profile token selection and cancellation cleanup; remote, instance, sandbox, and Apple tests pin timeout/option validation, socket cancellation, environment syntax, and fresh app-root creation.
+- Red-before runs were omitted under D-FINAL-REVIEW-REDBEFORE-2. The embedded official trust root is unprovisioned, so an official signed-install success fixture cannot be produced; resolver and fail-closed behavior are covered.
+- Focused unit suite passed 42 tests; TUI clippy passed. Initial integration failure was repaired and its targeted test passed. Root clippy encountered a concurrent-slice `noko-store-sqlite` type-complexity warning. Final integration passed 115 tests (one skipped), focused unit passed 42, package format check passed, and TUI clippy passed. Root clippy remains blocked by the concurrent `noko-store-sqlite` warning; logs are under `target/IMPL-07/evidence/FR10-CLI/`.
+
+## Architect Directive D-FINAL-REVIEW-REDBEFORE (2026-12-10 23:30)
+Red-before evidence uses the read-only baseline worktree target/IMPL-07/tmp/final-review/baseline-8630375 (HEAD 8630375), as described in the dispatch manifest reviewContext.designDecisionsAndRationale. Never revert shared-tree source. Missing red-before evidence is a recorded residual, never a blocker. Green-after on the shared tree remains mandatory.
+
+## Architect Directive D-FINAL-REVIEW-CARGO-HOME (2026-12-11 01:10)
+When a verification command isolates HOME, export CARGO_HOME=/Users/taco/.cargo and RUSTUP_HOME=/Users/taco/.rustup BEFORE changing HOME, or set HOME and NOKO_STATE_DIR only on the noko/plugin process under test (as the integration tests already do). Cargo must keep using the real offline registry. Missing offline dependencies under an isolated HOME is not a blocker. Nextest now kills hung tests after 10 minutes (D-NEXTEST-HANG-GUARD); treat a killed test as a defect to fix.
+
+### Final review repair: 2026-12-11
+- Specialist lanes now prioritize cancellation, stop dispatch iteration after cancellation, and distinguish external shutdown from sibling-lane errors. The in-flight intake regression pins graceful shutdown and prevents a post-cancellation retry.
+- Official and custom plugin trust tests pin replacement of caller keys by embedded official trust and preservation of custom keys, respectively.
+- Remote client options coverage pins omitted and explicit timeouts; a delayed mock SIGTERM test pins prompt cancellation without a timeout. TUI socket fallback and active-loop cancellation timing were also corrected.
+- Red-before was omitted under D-FINAL-REVIEW-REDBEFORE-2. Green-after: `integration-repair.log` (116 passed, one skipped), `unit-repair.log` (46 passed), `fmt-repair.log`, `clippy-root-repair-final.log`, and `clippy-tui-repair.log` under `target/IMPL-07/evidence/FR10-CLI/`, each with EXIT_STATUS=0. The previously reported dependency warning remains owned by the concurrent slice.

@@ -4,6 +4,7 @@ use crate::{
 };
 /// Archives an immutable transcript; see `chat_log_immutable_across_all_mutations`.
 pub(crate) fn archive(store: &SqliteKnowledgeStore, archive: ChatLogArchive) -> Result<NoteId> {
+    notes::validate_topic(archive.topic.as_deref())?;
     // A stable identifier makes a retry after the caller's commit fails idempotent.
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     digest.update(b"noko-chat-log-thread-v1\0");

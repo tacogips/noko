@@ -45,7 +45,7 @@ pub fn run(tier: Tier, args: &[String]) -> Outcome {
         return error(XErrorCode::ValidationError);
     };
     match args.get(index).map(String::as_str) {
-        Some("version" | "--version") if args.len() == index + 1 => Outcome {
+        Some("version" | "--version" | "-V") if args.len() == index + 1 => Outcome {
             code: 0,
             output: json!({"name": tier.binary(), "runtime": "rust", "version": env!("CARGO_PKG_VERSION")}),
         },
@@ -318,6 +318,15 @@ pub fn error(category: XErrorCode) -> Outcome {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn short_version_matches_long_version() {
+        for tier in [super::Tier::Reader, super::Tier::Writer] {
+            let short = super::run(tier, &["-V".into()]);
+            let long = super::run(tier, &["--version".into()]);
+            assert_eq!(short.code, long.code);
+            assert_eq!(short.output, long.output);
+        }
+    }
     use super::{
         ReaderSdkQuery, ReaderStream, StreamKind, Tier, reader_collect, reader_digest,
         reader_graphql_query, reader_sdk_query, reader_stream, run,

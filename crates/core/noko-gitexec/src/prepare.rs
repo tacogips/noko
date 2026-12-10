@@ -59,20 +59,30 @@ impl<F: FnMut(CommandSpec) -> Result<RunResult, FsafeError>> Session<'_, '_, F> 
         stdin: Option<Vec<u8>>,
         extra: &[(String, String)],
     ) -> Result<Vec<u8>, CommitError> {
+        let plumbing =
+            crate::GitPlumbing::try_from(args.as_slice()).map_err(|_| CommitError::Ambiguous)?;
+        self.execute(&plumbing, stdin, extra)
+    }
+    fn execute(
+        &mut self,
+        plumbing: &crate::GitPlumbing,
+        stdin: Option<Vec<u8>>,
+        extra: &[(String, String)],
+    ) -> Result<Vec<u8>, CommitError> {
+        if plumbing.stdin().is_some() && stdin.is_some() {
+            return Err(CommitError::Ambiguous);
+        }
         let mut spec = self
             .invocation
-            .command(
-                &crate::GitPlumbing::try_from(args.as_slice())
-                    .map_err(|_| CommitError::Ambiguous)?,
-                self.environment,
-                self.run,
-            )
+            .command(plumbing, self.environment, self.run)
             .map_err(fs)?;
         if let Some(index) = &self.index {
             spec.env.push(("GIT_INDEX_FILE".into(), index.clone()));
         }
         spec.env.extend_from_slice(extra);
-        spec.stdin = stdin;
+        if stdin.is_some() {
+            spec.stdin = stdin;
+        }
         let output = (self.run)(spec).map_err(fs)?;
         if output.exit_code != 0
             || output.signaled
@@ -342,15 +352,9 @@ where
                 } else {
                     "100644"
                 };
-                session.git(
-                    vec![
-                        "update-index".into(),
-                        "--add".into(),
-                        "--cacheinfo".into(),
-                        mode.into(),
-                        hash,
-                        path.clone(),
-                    ],
+                session.execute(
+                    &crate::GitPlumbing::stage_index_entry(mode, &hash, hash_len, path)
+                        .map_err(fs)?,
                     None,
                     &[],
                 )?;

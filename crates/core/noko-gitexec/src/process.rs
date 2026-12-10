@@ -194,6 +194,7 @@ impl GitInvocation<'_> {
             }
         }
         spec.args.extend_from_slice(arguments.arguments());
+        spec.stdin = arguments.stdin().map(<[u8]>::to_vec);
         spec.dir = Some(self.repository.paths.top_level.clone());
         spec.deadline = Some(self.deadline);
         spec.stdout_limit = Some(1024 * 1024);

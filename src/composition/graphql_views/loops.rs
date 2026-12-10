@@ -1,7 +1,7 @@
 use super::{err, required, sessions::snapshots, string};
 use noko_graphql::{
     loop_views::{LoopViewAction, LoopViewSource},
-    session_views::SessionViewError,
+    session_views::{SessionViewError, ViewScope},
 };
 use noko_session::{SessionId, SessionSnapshot, SessionStore};
 use serde_json::{Value, json};
@@ -13,10 +13,17 @@ pub(super) struct Loops {
     pub app_root: PathBuf,
 }
 impl Loops {
-    fn load(&self, id: &str) -> Result<SessionSnapshot, String> {
-        self.store
-            .load(&SessionId::new(id.to_owned()).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())
+    fn load(&self, scope: &ViewScope, id: &str) -> Result<SessionSnapshot, String> {
+        let id = SessionId::new(id.to_owned()).map_err(|e| e.to_string())?;
+        if scope.allow_all_owners {
+            self.store.load(&id).map_err(|e| e.to_string())
+        } else {
+            self.store
+                .load_owned_snapshot(&id, &scope.owner)
+                .map_err(|e| e.to_string())?
+                .map(|(_, snapshot)| snapshot)
+                .ok_or_else(|| "session not found".into())
+        }
     }
     fn decisions(
         &self,
@@ -56,15 +63,25 @@ impl Loops {
         }
         Ok(gates)
     }
-    fn policy(&self, snapshot: &SessionSnapshot) -> Result<Option<noko_loop::Metadata>, String> {
-        let owner = crate::composition::session_store::local_session_owner_id();
-        let owned = self
-            .store
-            .load_owned_snapshot_with_admission(&snapshot.session_id, &owner)
-            .map_err(|e| e.to_string())?
-            .ok_or("session not found")?;
-        let source = owned
-            .admission
+    fn policy(
+        &self,
+        scope: &ViewScope,
+        snapshot: &SessionSnapshot,
+    ) -> Result<Option<noko_loop::Metadata>, String> {
+        let admission = if scope.allow_all_owners {
+            self.store
+                .load_snapshot_with_persisted_owner_and_admission(&snapshot.session_id)
+                .map_err(|e| e.to_string())?
+                .ok_or("session not found")?
+                .2
+        } else {
+            self.store
+                .load_owned_snapshot_with_admission(&snapshot.session_id, &scope.owner)
+                .map_err(|e| e.to_string())?
+                .ok_or("session not found")?
+                .admission
+        };
+        let source = admission
             .as_ref()
             .and_then(|a| a.get("workflowSource"))
             .ok_or("gate policy pending: session has no pinned workflow source")?;
@@ -96,11 +113,12 @@ impl Loops {
     }
     fn list(
         &self,
+        scope: &ViewScope,
         input: &Value,
     ) -> Result<Vec<(SessionSnapshot, Vec<noko_loop::GateResult>)>, String> {
         let mut entries = Vec::new();
-        for snapshot in snapshots(&self.store)? {
-            let policy = match self.policy(&snapshot) {
+        for snapshot in snapshots(&self.store, scope)? {
+            let policy = match self.policy(scope, &snapshot) {
                 Ok(p) => p,
                 Err(e) if e == "gate policy pending: session has no pinned workflow source" => {
                     continue;
@@ -137,18 +155,23 @@ impl Loops {
         entries.truncate(input.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize);
         Ok(entries)
     }
-    fn view_inner(&self, action: LoopViewAction, input: &Value) -> Result<Value, String> {
+    fn view_inner(
+        &self,
+        scope: &ViewScope,
+        action: LoopViewAction,
+        input: &Value,
+    ) -> Result<Value, String> {
         match action {
             LoopViewAction::Evidence => {
-                let snapshot = self.load(required(input, "sessionId")?)?;
+                let snapshot = self.load(scope, required(input, "sessionId")?)?;
                 serde_json::to_value(noko_loop::supporting::project_evidence(&snapshot, &[]))
                     .map_err(|e| e.to_string())
             }
             LoopViewAction::Sessions => {
-                serde_json::to_value(self.list(input)?).map_err(|e| e.to_string())
+                serde_json::to_value(self.list(scope, input)?).map_err(|e| e.to_string())
             }
             LoopViewAction::WorkflowStats => {
-                let entries = self.list(input)?;
+                let entries = self.list(scope, input)?;
                 Ok(
                     json!({"sessions": entries.len(), "gates": entries.iter().map(|(_, gates)| gates.len()).sum::<usize>()}),
                 )
@@ -172,10 +195,11 @@ impl Loops {
                         }
                     }
                 };
-                let before = serde_json::to_value(self.decisions(&self.load(&baseline)?, None)?)
-                    .map_err(|e| e.to_string())?;
+                let before =
+                    serde_json::to_value(self.decisions(&self.load(scope, &baseline)?, None)?)
+                        .map_err(|e| e.to_string())?;
                 let after = serde_json::to_value(
-                    self.decisions(&self.load(required(input, "sessionId")?)?, None)?,
+                    self.decisions(&self.load(scope, required(input, "sessionId")?)?, None)?,
                 )
                 .map_err(|e| e.to_string())?;
                 Ok(Value::Array(
@@ -189,7 +213,21 @@ impl Loops {
     }
 }
 impl LoopViewSource for Loops {
-    fn view(&self, action: LoopViewAction, input: Value) -> Result<Value, SessionViewError> {
-        self.view_inner(action, &input).map_err(err)
+    fn view(
+        &self,
+        scope: &ViewScope,
+        action: LoopViewAction,
+        input: Value,
+    ) -> Result<Value, SessionViewError> {
+        self.view_inner(scope, action, &input).map_err(|error| {
+            if error == "session not found" || error == "record not found" {
+                SessionViewError {
+                    code: "SESSION_NOT_FOUND".into(),
+                    message: "session not found".into(),
+                }
+            } else {
+                err(error)
+            }
+        })
     }
 }

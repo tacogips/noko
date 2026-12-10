@@ -16,6 +16,7 @@ use noko_graphql::{
     GraphqlError, GraphqlSchema, Scope, registry::RegistryPrincipal, routine::RoutinePrincipal,
 };
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
@@ -115,6 +116,8 @@ pub struct HttpApplication {
     identity: ServerIdentity,
     bootstrap: BootstrapSource,
     localhost_alias: Option<(String, String)>,
+    loopback_alias: Option<(String, String)>,
+    probe_token: Option<zeroize::Zeroizing<String>>,
     plugin_only: bool,
 }
 
@@ -134,6 +137,8 @@ impl HttpApplication {
             identity,
             bootstrap: BootstrapSource::default(),
             localhost_alias: None,
+            loopback_alias: None,
+            probe_token: None,
             plugin_only: false,
         }
     }
@@ -160,6 +165,20 @@ impl HttpApplication {
             format!("localhost:{port}"),
             format!("http://localhost:{port}"),
         ));
+        self
+    }
+
+    /// Admit a loopback authority only for loopback TCP peers.
+    #[must_use]
+    pub fn with_loopback_alias(mut self, authority: String, origin: String) -> Self {
+        self.loopback_alias = Some((authority, origin));
+        self
+    }
+
+    /// Install an ephemeral, read-only loopback probe credential.
+    #[must_use]
+    pub fn with_loopback_probe_token(mut self, token: zeroize::Zeroizing<String>) -> Self {
+        self.probe_token = Some(token);
         self
     }
 
@@ -226,13 +245,20 @@ impl HttpApplication {
             .and_then(|value| value.parse::<u64>().ok())
             .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
             .unwrap_or(0);
-        let alias = self.localhost_alias.as_ref().filter(|(authority, _)| {
-            parts
-                .headers
-                .get(header::HOST)
-                .and_then(|value| value.to_str().ok())
-                == Some(authority.as_str())
-        });
+        let loopback = is_loopback_tcp(connection.peer, connection.bound_port);
+        let host = parts
+            .headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok());
+        let alias = self
+            .loopback_alias
+            .as_ref()
+            .filter(|(authority, _)| loopback && host == Some(authority.as_str()))
+            .or_else(|| {
+                self.localhost_alias
+                    .as_ref()
+                    .filter(|(authority, _)| host == Some(authority.as_str()))
+            });
         let gate = GateConfig {
             authority: alias.map_or(&self.admission.authority, |(authority, _)| authority),
             origin: alias.map_or(&self.admission.origin, |(_, origin)| origin),
@@ -274,7 +300,7 @@ impl HttpApplication {
         let principal = if route == Route::Graphql {
             match timeout_at(
                 connection.deadline,
-                self.authenticate(&admitted, &parts.headers, authenticated),
+                self.authenticate(&admitted, &parts.headers, loopback, authenticated),
             )
             .await
             {
@@ -441,10 +467,22 @@ impl HttpApplication {
         &self,
         admitted: &AdmittedRequest<'_>,
         headers: &HeaderMap,
+        loopback: bool,
         authenticated: &mut bool,
     ) -> Result<GraphqlPrincipal, Rejection> {
         let unauthorized = || Rejection::new(StatusCode::UNAUTHORIZED, "invalid_api_key");
         if let Some(token) = admitted.bearer {
+            if probe_token_matches(self.probe_token.as_deref(), token, loopback) {
+                *authenticated = true;
+                return Ok(GraphqlPrincipal::authenticated(
+                    AuthenticatedPrincipal {
+                        id: "local-probe".to_owned(),
+                        scope: Scope::Read,
+                        authoring: false,
+                    },
+                    true,
+                ));
+            }
             match self.principals.plugin_token(token).await {
                 PluginAuthentication::Verified(principal) => {
                     *authenticated = true;
@@ -632,6 +670,16 @@ impl HttpApplication {
     }
 }
 
+fn is_loopback_tcp(peer: SocketAddr, bound_port: Option<u16>) -> bool {
+    bound_port.is_some() && peer.ip().is_loopback()
+}
+
+fn probe_token_matches(expected: Option<&String>, supplied: &str, loopback: bool) -> bool {
+    loopback
+        && expected
+            .is_some_and(|expected| bool::from(supplied.as_bytes().ct_eq(expected.as_bytes())))
+}
+
 async fn bounded_body(mut body: Body, limit: usize) -> Result<Bytes, Rejection> {
     let mut payload = BytesMut::new();
     while let Some(frame) = body.frame().await {
@@ -705,4 +753,151 @@ fn harden(mut response: Response, route: Option<Route>) -> Response {
         .headers_mut()
         .extend(security_headers(route, rejection));
     response
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    use noko_graphql::plugin::{
+        Plugin, PluginActionResult, PluginError, PluginPrincipal, PluginProvider,
+    };
+
+    struct Sources;
+    #[async_trait]
+    impl PrincipalSources for Sources {
+        async fn plugin_token(&self, _: &str) -> PluginAuthentication {
+            PluginAuthentication::Unrecognized
+        }
+        async fn client_token(&self, _: &str) -> Option<AuthenticatedPrincipal> {
+            None
+        }
+        async fn browser_session(&self, _: &HeaderMap) -> Option<AuthenticatedPrincipal> {
+            None
+        }
+    }
+
+    struct Plugins;
+    #[async_trait]
+    impl PluginProvider for Plugins {
+        async fn list(&self, _: &PluginPrincipal) -> Result<Vec<Plugin>, PluginError> {
+            Ok(vec![])
+        }
+        async fn get(&self, _: &PluginPrincipal, _: &str) -> Result<Plugin, PluginError> {
+            Err(PluginError)
+        }
+        async fn set_enabled(
+            &self,
+            _: &PluginPrincipal,
+            _: &str,
+            _: bool,
+        ) -> Result<Plugin, PluginError> {
+            Err(PluginError)
+        }
+        async fn run(
+            &self,
+            _: &PluginPrincipal,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &[String],
+        ) -> Result<PluginActionResult, PluginError> {
+            Err(PluginError)
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_remote_probe_and_loopback_alias() {
+        let app = HttpApplication::new(
+            ServerAdmission {
+                authority: "0.0.0.0:1234".into(),
+                origin: "http://0.0.0.0:1234".into(),
+                csrf_token: vec![],
+                anonymous_scope: None,
+            },
+            Arc::new(GraphqlSchema::plugin_only(Arc::new(Plugins))),
+            Arc::new(Sources),
+            ServerIdentity::new(uuid::Uuid::new_v4(), "fixture").unwrap(),
+        )
+        .with_loopback_alias("127.0.0.1:1234".into(), "http://127.0.0.1:1234".into())
+        .with_loopback_probe_token(zeroize::Zeroizing::new("fixture-probe".into()));
+        for (peer, host, bearer, expected, expected_auth) in [
+            (
+                "192.0.2.1:4567",
+                "0.0.0.0:1234",
+                true,
+                StatusCode::UNAUTHORIZED,
+                false,
+            ),
+            (
+                "192.0.2.1:4567",
+                "127.0.0.1:1234",
+                true,
+                StatusCode::FORBIDDEN,
+                false,
+            ),
+            (
+                "127.0.0.1:4567",
+                "127.0.0.1:1234",
+                false,
+                StatusCode::UNAUTHORIZED,
+                false,
+            ),
+            // Plugin-only schemas reject host principals after authentication.
+            (
+                "127.0.0.1:4567",
+                "127.0.0.1:1234",
+                true,
+                StatusCode::UNAUTHORIZED,
+                true,
+            ),
+        ] {
+            let body = r#"{"query":"{ __typename }"}"#;
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/graphql")
+                .header(header::HOST, host)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, body.len());
+            if bearer {
+                builder = builder.header(header::AUTHORIZATION, "Bearer fixture-probe");
+            }
+            let request = builder.body(Body::from(body)).unwrap();
+            let connection = Connection {
+                peer: peer.parse().unwrap(),
+                bound_port: Some(1234),
+                deadline: Instant::now() + std::time::Duration::from_secs(5),
+                cancelled: CancellationToken::new(),
+            };
+            let mut authenticated = false;
+            let response = app.dispatch(connection, request, &mut authenticated).await;
+            assert_eq!(response.status(), expected, "peer={peer} host={host}");
+            assert_eq!(authenticated, expected_auth);
+        }
+    }
+
+    #[test]
+    fn probe_credential_requires_loopback_and_exact_token() {
+        let secret = "fixture-probe".to_owned();
+        assert!(probe_token_matches(Some(&secret), "fixture-probe", true));
+        assert!(!probe_token_matches(Some(&secret), "fixture-probe", false));
+        assert!(!probe_token_matches(Some(&secret), "different", true));
+        assert!(!probe_token_matches(None, "fixture-probe", true));
+        let local = "127.0.0.1:1234".parse().unwrap();
+        let remote = "192.0.2.1:1234".parse().unwrap();
+        assert!(probe_token_matches(
+            Some(&secret),
+            "fixture-probe",
+            is_loopback_tcp(local, Some(80))
+        ));
+        assert!(!probe_token_matches(
+            Some(&secret),
+            "fixture-probe",
+            is_loopback_tcp(remote, Some(80))
+        ));
+        assert!(!probe_token_matches(
+            Some(&secret),
+            "fixture-probe",
+            is_loopback_tcp(local, None)
+        ));
+    }
 }

@@ -68,6 +68,9 @@ use crate::recent_search::execute::ApiOrigin;
 /// Maximum size of a single stream event.
 pub const MAX_EVENT_BYTES: usize = 1024 * 1024;
 
+/// Maximum consecutive reconnect failures after a successful response.
+pub const MAX_CONSECUTIVE_FAILURES: u32 = 5;
+
 /// Longest wait between sending the request and receiving the response headers.
 pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -148,6 +151,7 @@ pub struct StreamExecutor {
     clock: Arc<dyn Clock>,
     origin: String,
     header_timeout: Duration,
+    max_consecutive_failures: u32,
 }
 
 impl StreamExecutor {
@@ -170,6 +174,7 @@ impl StreamExecutor {
             clock: Arc::new(SystemClock),
             origin,
             header_timeout: DEFAULT_HEADER_TIMEOUT,
+            max_consecutive_failures: MAX_CONSECUTIVE_FAILURES,
         }
     }
 
@@ -184,6 +189,13 @@ impl StreamExecutor {
     #[must_use]
     pub fn with_header_timeout(mut self, timeout: Duration) -> Self {
         self.header_timeout = timeout;
+        self
+    }
+
+    /// Limit consecutive reconnect failures, clamped to at least one.
+    #[must_use]
+    pub fn with_max_consecutive_failures(mut self, max: u32) -> Self {
+        self.max_consecutive_failures = max.max(1);
         self
     }
 
@@ -217,6 +229,7 @@ impl StreamExecutor {
             let mut count = 0;
             let mut attempt = 0;
             let mut received_response = false;
+            let mut consecutive_failures = 0;
             loop {
                 let request = Request::builder()
                     .method(Method::GET)
@@ -231,11 +244,17 @@ impl StreamExecutor {
                 };
                 match attempt_result {
                     None if !received_response => return Err(StreamError::Transport),
-                    None => {}
+                    None => {
+                        consecutive_failures += 1;
+                        if consecutive_failures >= self.max_consecutive_failures {
+                            return Err(StreamError::Transport);
+                        }
+                    }
                     Some(Ok(response)) => {
                         received_response = true;
                         // A successful connection ends the failure streak.
                         attempt = 0;
+                        consecutive_failures = 0;
                         if !response.status().is_success() {
                             return Err(StreamError::ProviderStatus(response.status()));
                         }
@@ -269,7 +288,12 @@ impl StreamExecutor {
                         }
                     }
                     Some(Err(_)) if !received_response => return Err(StreamError::Transport),
-                    Some(Err(_)) => {}
+                    Some(Err(_)) => {
+                        consecutive_failures += 1;
+                        if consecutive_failures >= self.max_consecutive_failures {
+                            return Err(StreamError::Transport);
+                        }
+                    }
                 }
                 self.clock.sleep(reconnect_backoff(attempt)).await;
                 attempt = attempt.saturating_add(1);

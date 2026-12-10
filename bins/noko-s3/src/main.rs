@@ -15,7 +15,8 @@ impl CliDeps for Production {
                     c.layout_policy,
                     c.durability_mode,
                 )
-                .map_err(|_| CliError::Backend)?,
+                .map_err(|_| CliError::Backend)?
+                .with_max_object_bytes(config.limits.max_object_bytes),
             )),
             BackendConfig::S3(c) => {
                 let path = config

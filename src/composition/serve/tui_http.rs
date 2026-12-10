@@ -17,6 +17,12 @@ pub(super) struct TuiRoutes {
     monitor_store: Arc<noko_store_sqlite::SqliteStore>,
     successor: Arc<dyn AdditionalRoutes>,
     handoff: Arc<super::control::HandoffService>,
+    runtime: Option<(
+        noko_plugin::invocation::PluginInvocationRegistry,
+        PathBuf,
+        tokio_util::sync::CancellationToken,
+    )>,
+    monitor_notifier: Option<Arc<super::lifecycle::monitor_resume::ResumeNotifier>>,
 }
 
 impl TuiRoutes {
@@ -35,7 +41,21 @@ impl TuiRoutes {
             monitor_store,
             successor,
             handoff,
+            runtime: None,
+            monitor_notifier: None,
         }
+    }
+
+    pub(super) fn with_runtime(
+        mut self,
+        registry: noko_plugin::invocation::PluginInvocationRegistry,
+        executable: PathBuf,
+        cancel: tokio_util::sync::CancellationToken,
+        notifier: Arc<super::lifecycle::monitor_resume::ResumeNotifier>,
+    ) -> Self {
+        self.runtime = Some((registry, executable, cancel));
+        self.monitor_notifier = Some(notifier);
+        self
     }
 }
 
@@ -79,7 +99,7 @@ impl AdditionalRoutes for TuiRoutes {
                 json!({"error":"unauthorized"}),
             ));
         };
-        if !principal.scope.allows(noko_graphql::Scope::Operate) || principal.id.trim().is_empty() {
+        if !principal.scope.allows(noko_graphql::Scope::Admin) || principal.id.trim().is_empty() {
             return Some(response(
                 StatusCode::FORBIDDEN,
                 json!({"error":"scope insufficient"}),
@@ -98,7 +118,7 @@ impl AdditionalRoutes for TuiRoutes {
                 StatusCode::OK,
                 super::tui_monitor::manual_control_blocking(
                     self.monitor_store.clone(),
-                    None,
+                    self.monitor_notifier.clone(),
                     args.clone(),
                 )
                 .await,
@@ -111,11 +131,31 @@ impl AdditionalRoutes for TuiRoutes {
             };
             return Some(response(StatusCode::OK, result));
         }
-        let Some(result) = self
-            .handoff
-            .dispatch(op, args, &self.app_root, &self.project_root)
-            .await
-        else {
+        let result = if let Some((registry, executable, cancel)) = &self.runtime {
+            let request_cancel = cancel.child_token();
+            let dispatch = self.handoff.dispatch_with_plugin_runtime(
+                op,
+                args,
+                &self.app_root,
+                &self.project_root,
+                registry.clone(),
+                executable.clone(),
+                request_cancel.clone(),
+            );
+            tokio::pin!(dispatch);
+            tokio::select! {
+                result = &mut dispatch => result,
+                () = request.cancelled.cancelled() => {
+                    request_cancel.cancel();
+                    dispatch.await
+                },
+            }
+        } else {
+            self.handoff
+                .dispatch(op, args, &self.app_root, &self.project_root)
+                .await
+        };
+        let Some(result) = result else {
             return Some(response(
                 StatusCode::BAD_REQUEST,
                 json!({"ok":false,"error":"unknown operation"}),
@@ -139,9 +179,15 @@ pub(in crate::composition::serve) mod tests {
             PluginAuthentication::Unrecognized
         }
         async fn client_token(&self, token: &str) -> Option<AuthenticatedPrincipal> {
-            (token == "synthetic-token").then(|| AuthenticatedPrincipal {
+            let scope = match token {
+                "synthetic-token" => noko_graphql::Scope::Admin,
+                "operate-token" => noko_graphql::Scope::Operate,
+                "read-token" => noko_graphql::Scope::Read,
+                _ => return None,
+            };
+            Some(AuthenticatedPrincipal {
                 id: "test-client".into(),
-                scope: noko_graphql::Scope::Operate,
+                scope,
                 authoring: false,
             })
         }
@@ -195,6 +241,63 @@ pub(in crate::composition::serve) mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    // Pins the privilege escalation where read and operate credentials could invoke host controls.
+    #[tokio::test]
+    async fn host_control_requires_admin_for_all_operations() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap().join("sessions");
+        noko_fsafe::ensure_private_dir(&dir, &Default::default()).unwrap();
+        let store = Arc::new(noko_store_sqlite::SqliteStore::from_database(
+            noko_store_sqlite::schema::open(&dir).unwrap(),
+        ));
+        let routes = TuiRoutes::new(
+            Arc::new(Principals),
+            root.path().to_owned(),
+            root.path().to_owned(),
+            store,
+            Arc::new(Next),
+            Arc::new(super::super::control::HandoffService::new(
+                Default::default(),
+                noko_redact::Redactor::new(),
+            )),
+        );
+        let headers = HeaderMap::new();
+        for op in [
+            "tui.plugin",
+            "tui.set_sandbox_ceiling",
+            "tui.settings_change",
+            "tui.drones",
+        ] {
+            for (token, expected) in [
+                ("read-token", StatusCode::FORBIDDEN),
+                ("operate-token", StatusCode::FORBIDDEN),
+                ("synthetic-token", StatusCode::OK),
+            ] {
+                let request = AdditionalRequest {
+                    admission: AdmittedRequest {
+                        method: RequestMethod::Post,
+                        route: Route::Api,
+                        components: vec!["api".into(), "v1".into(), "tui".into(), "control".into()],
+                        body_limit: 1024,
+                        browser: false,
+                        bearer: Some(token),
+                    },
+                    headers: &headers,
+                    body: serde_json::to_vec(&json!({"op": op, "args": {}}))
+                        .unwrap()
+                        .into(),
+                    peer: "127.0.0.1:1234".parse().unwrap(),
+                    cancelled: CancellationToken::new(),
+                };
+                assert_eq!(
+                    routes.handle(request).await.unwrap().status(),
+                    expected,
+                    "{op}: {token}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

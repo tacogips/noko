@@ -321,3 +321,72 @@ printf '%s\n' '{"data":{"createTask":{"task":{"id":"remote-test"}}}}'"#,
             .any(|line| line.starts_with("SPECIALIST_TEST_SECRET="))
     );
 }
+
+#[test]
+fn shutdown_waits_for_tracker_and_finalizes_outbox() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let f = Fixture::new();
+    f.script(
+        "noko-wrike-writer",
+        "echo $$ > \"$HOME/tracker-pid\"\nexec /bin/sleep 60",
+    );
+    f.enqueue("ownership");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_noko"))
+        .env("HOME", &f.home)
+        .env("NOKO_STATE_DIR", f.home.join("noko-state"))
+        .env("NOKO_SPECIALIST_TEST_RUNNER", "1")
+        .current_dir(&f.home)
+        .args([
+            "specialist",
+            "serve",
+            "--state-root",
+            "state",
+            "--transport-config",
+            "transport.json",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !f.home.join("tracker-pid").exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("serve exited before tracker started: {status}");
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("tracker did not start");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let pid = fs::read_to_string(f.home.join("tracker-pid")).unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("serve did not stop");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(child.wait().unwrap().success());
+    assert!(
+        !Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_ne!(f.state().0, "delivering");
+}

@@ -378,3 +378,177 @@ fn lifecycle_lock_wait_succeeds_before_deadline() {
     release.join().unwrap();
     assert!(opened.is_ok());
 }
+
+#[test]
+fn sync_waits_for_cross_process_lock_before_reading_feed() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    struct SignalingFeed(mpsc::Sender<()>);
+    impl TaskChangeFeed for SignalingFeed {
+        fn changes_since(&self, _: u64) -> noko_search::Result<Vec<TaskChange>> {
+            self.0.send(()).unwrap();
+            Ok(vec![])
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let index = SearchIndex::open(&path).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(index.path().join("sync.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let mut index = index;
+        index.sync(&SignalingFeed(tx), &EmptyKnowledge)
+    });
+    let ran_while_locked = rx.recv_timeout(Duration::from_millis(300)).is_ok();
+    lock.unlock().unwrap();
+    thread.join().unwrap().unwrap();
+    assert!(
+        !ran_while_locked,
+        "sync read the feed while sync.lock was held"
+    );
+}
+
+#[test]
+fn concurrent_index_handles_preserve_committed_documents() {
+    use noko_search::retrieve::{RetrievalQuery, SearchScope};
+    use std::sync::{Arc, Barrier};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let first = SearchIndex::open(&path).unwrap();
+    let second = SearchIndex::open(&path).unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let threads: Vec<_> = [first, second]
+        .into_iter()
+        .map(|mut index| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                index.sync(&Feed::new(), &EmptyKnowledge).unwrap();
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    let index = SearchIndex::open(&path).unwrap();
+    assert_eq!(index.applied_seq("tasks").unwrap(), 1);
+    let query = RetrievalQuery {
+        text: "Example".into(),
+        topic: None,
+        allowed_topics: vec!["alpha".into()],
+        classes: vec![],
+        limit: 10,
+        expand_graph: false,
+        scope: SearchScope::Tasks,
+    };
+    assert_eq!(index.retrieve(&query, &[]).unwrap().len(), 1);
+}
+
+#[test]
+fn concurrent_sync_indexes_changes_arriving_during_another_sync() {
+    use noko_search::retrieve::{RetrievalQuery, SearchScope};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    struct PausedFeed {
+        changes: Arc<Mutex<Vec<TaskChange>>>,
+        entered: mpsc::Sender<u64>,
+        release: Option<mpsc::Receiver<()>>,
+    }
+    impl TaskChangeFeed for PausedFeed {
+        fn changes_since(&self, seq: u64) -> noko_search::Result<Vec<TaskChange>> {
+            let changes = self
+                .changes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.seq > seq)
+                .cloned()
+                .collect();
+            self.entered.send(seq).unwrap();
+            if let Some(release) = &self.release {
+                release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            Ok(changes)
+        }
+    }
+    fn change(seq: u64) -> TaskChange {
+        let key = format!("item:{seq}");
+        TaskChange {
+            seq,
+            doc_key: key.clone(),
+            document: Some(SearchDocument {
+                doc_key: key,
+                kind: "item".into(),
+                topic: Some("alpha".into()),
+                classes: vec![],
+                library: None,
+                title: "Example".into(),
+                body: "Text".into(),
+                updated_at: "2026-01-01".into(),
+            }),
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let mut first = SearchIndex::open(&path).unwrap();
+    let mut second = SearchIndex::open(&path).unwrap();
+    let changes = Arc::new(Mutex::new(vec![change(1)]));
+    let (first_entered_tx, first_entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let first_feed = PausedFeed {
+        changes: changes.clone(),
+        entered: first_entered_tx,
+        release: Some(release_rx),
+    };
+    let first_thread = std::thread::spawn(move || first.sync(&first_feed, &EmptyKnowledge));
+    assert_eq!(
+        first_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap(),
+        0
+    );
+    changes.lock().unwrap().push(change(2));
+    let (second_entered_tx, second_entered_rx) = mpsc::channel();
+    let second_feed = PausedFeed {
+        changes,
+        entered: second_entered_tx,
+        release: None,
+    };
+    let second_thread = std::thread::spawn(move || second.sync(&second_feed, &EmptyKnowledge));
+    let second_entered_early = second_entered_rx.recv_timeout(Duration::from_millis(300));
+    release_tx.send(()).unwrap();
+    first_thread.join().unwrap().unwrap();
+    second_thread.join().unwrap().unwrap();
+    assert!(
+        second_entered_early.is_err(),
+        "second sync bypassed sync.lock"
+    );
+    assert_eq!(
+        second_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap(),
+        1
+    );
+
+    let index = SearchIndex::open(&path).unwrap();
+    assert_eq!(index.applied_seq("tasks").unwrap(), 2);
+    let query = RetrievalQuery {
+        text: "Example".into(),
+        topic: None,
+        allowed_topics: vec!["alpha".into()],
+        classes: vec![],
+        limit: 10,
+        expand_graph: false,
+        scope: SearchScope::Tasks,
+    };
+    assert_eq!(index.retrieve(&query, &[]).unwrap().len(), 2);
+}

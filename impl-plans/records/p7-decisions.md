@@ -1704,3 +1704,43 @@ Accepted: the out-of-write-set noko-work orphan.rs call, and synthetic test host
   - the report-regeneration wording overstates what `noko-parity report` does (it prints to stdout);
   - the privacy-grep log uses prose headers;
   - the unused `mut` at crates/plugins/wrike/core/src/executor.rs:201.
+
+### D-FINAL-GATES-AND-BASELINE (2026-12-10 20:50)
+- Release e2e smoke passed with an isolated HOME (target/IMPL-07/evidence/E2E-RELEASE-SMOKE/SUMMARY.md): the CLI, 21 plugins linked, 54 plugin commands and 54 plugin binaries.
+- Quiet-tree gates passed (target/IMPL-07/evidence/FINAL-GATES/): fmt, strict clippy, nextest --workspace --locked 8691/8691, archtest 40/40, lake build.
+- With the owner's approval, the tree was committed locally as baseline 8630375 so the packaged Neon/Terra workflow can run from a committed checkpoint. The Git Email Privacy Gate passed: the identity is the GitHub noreply address, there were 0 private-domain matches in the staged snapshot and the commit object, and the message has no attribution. Nothing was pushed.
+- Riela runtime state (.riela/, sessions/, the stray crate target/) is left out through the local info/exclude.
+- Gitleaks on the staged snapshot: 2 generic-api-key false positives (parity case-ID lists in testdata/parity/differences/plug-other-a3.toml:3 and testdata/parity/inventory/map/workflow.toml:105). The allowlist is owner-only, so a snippet goes to the owner.
+- Final review and repair runs through gemini-neon-terra-design-and-implement-review-loop (gitPush false, max concurrency 3). Its input is target/IMPL-07/final-review/input.json.
+
+### D-FINAL-REVIEW-RECOVERY-1 (2026-12-10 22:55)
+- The Neon/Terra final review session-1 found 2 critical, 13 high, 7 medium and 1 low findings (FR-01..FR-23, design-docs/specs/design-final-review-1-0.md) plus CR-01..CR-09, with CR-07 not a defect and FR-15a deferred to 1.1. Wave 1 dispatched 8 plans. All 8 were blocked, mostly on plan verification commands (rustfmt edition, repeated --lib), and amendment round 1 was committed as 22d9eed (privacy gate passed).
+- The plan-checkpoint node then failed twice on a Neon output-contract omission ($.checkpoint_blocked). The architect reran plan-checkpoint in the same session; Terra's partial wave-1 edits are kept in the worktree.
+
+### D-FINAL-REVIEW-REDBEFORE (2026-12-10 23:30)
+- Final-review wave 1 (session-3): 2 of 8 plans succeeded (fr10-services-stores-orchestrator, fr10-ai-agents-acp-external). 6 were blocked, almost entirely because the plans demand red-before evidence and the workers share one tree, so they cannot revert source.
+- The architect provides a read-only baseline worktree at target/IMPL-07/tmp/final-review/baseline-8630375 with a mkdir lock protocol. A compile failure or a written reproduction counts as red-before evidence, and missing red-before is a recorded residual, never a blocker. Green-after stays mandatory.
+- The directive was added to the dispatch manifest reviewContext and to every fr10 plan.
+- Neon's reconcile step failed twice on a missing $.reviewBasis output field; it is being rerun. The earlier reset: HEAD went from 22d9eed back to 5f25844 at the checkpoint step's own suggestion, and the workflow then committed f10ca44 (privacy gate passed).
+- The manifest edit was reverted because dispatch-plans.py requires the manifest to equal checkpointCommit byte-for-byte. The directive lives only in the 12 fr10 plan files, which each branch reads.
+
+### D-NEXTEST-HANG-GUARD (2026-12-11 00:25)
+- During final-review wave 2, noko-mesh identity tests whois_maps_stable_id and whois_missing_stable_id_fails_closed hung for 32 minutes at 0% CPU inside a Neon review node's nextest run. That is probably a regression from the in-progress FR-06 whois/IPv6 repair. The architect killed the two test processes so the hang surfaces as a failure and routes back to the mesh plan.
+- Added a global nextest guard in .config/nextest.toml: slow-timeout period 60s, terminate-after 10, so a hung test fails after 10 minutes instead of blocking a run.
+
+### D-FINAL-REVIEW-WAVE2 (2026-12-11 01:10)
+- Wave 2 (session-5) succeeded on 3 plans: fr10-foundation-procrun-acp-gitexec, fr10-services-mesh and fr10-services-graphql-server-core. With wave 1, 5 of the 8 first-wave plans are done.
+- Still blocked: fsafe-httpx (no verification evidence for its material changes), parity-x-wrike-plugin-lifecycle and plugins-apple. Apple's blocker is that cargo found no offline dependencies under an isolated HOME, because HOME was overridden before cargo ran.
+- Added directive D-FINAL-REVIEW-CARGO-HOME to every fr10 plan: keep CARGO_HOME and RUSTUP_HOME on the real paths, or isolate HOME only for the binary under test.
+- Neon integration-review failed its output contract twice ($.reviewBasis.userOutcomes, $.redispatch_required). This is the 4th Neon contract failure on this workflow; the step is being rerun.
+
+### D-FINAL-REVIEW-SLICES (2026-12-11 01:30)
+- The packaged gemini-neon-terra run ended in implementation-blocked-output (session-6). fr10-foundation-fsafe-httpx was incomplete; fr10-parity-x-wrike-plugin-lifecycle and fr10-plugins-apple were still blocked on red-before evidence because their new tests use APIs that do not exist at the baseline. Four plans were never dispatched. Every wave needed manual recovery (5 Neon output-contract failures, a manifest/HEAD checkpoint mismatch, a hung test).
+- Decision: finish the remaining 7 fr10 plans through architect Riela slices that keep the owner's model roles (GPT-6.1 Terra implements, codex-agent medium effort; Gemini 4 Neon reviews read-only; up to 3 rounds). They run in the DAG order of the existing dispatch manifest: FR10-FSAFE, FR10-PXW, FR10-APPLE, FR10-NETB, FR10-SERVE, FR10-CLI, FR10-EVID.
+- The 5 completed plans count as accepted. D-FINAL-REVIEW-REDBEFORE-2 makes red-before evidence optional; green-after is mandatory.
+- The repairs stay uncommitted until the final gates pass, then go into one locally committed final-review commit with the privacy gate (the owner approved local commits for the Neon/Terra flow).
+- FR10-FSAFE, FR10-PXW and FR10-APPLE were approved by Neon with no blocking findings (each finished in 1 round, because earlier waves had applied most of the work). Their minor notes are in evidence/FR10-*/review-findings.md for the quality loop.
+
+- D-FR10-WAVE3-ACCEPT (2026-12-11): FR10-NETB, FR10-SERVE, FR10-CLI and FR10-EVID approved by Neon with no blocking findings (verdicts in target/IMPL-07/evidence/FR10-*/review-findings.md). All 12 final-review plans are now accepted. Non-blocking notes (noko-s3 listing reads full bodies, unreachable web/cli size check, specialist tracker uses outer cancel token, tui_http runtime-forwarding test gap, FR-06 overlap harness gap) are carried into the quality loop backlog. Full gates and release smoke are rerun before the local final-review commit.
+
+- D-QUALITY-LOOP-1 (2026-12-11): the owner's performance/maintainability/quality loop runs as bundle noko-p7-quality-loop-ql1 (target/IMPL-07/p7-quality-loop-ql1): Fable 5.2 (claude-fable-5-2, writes only the Fable backlog) -> GPT Sol 6.2 (codex, writes only the refined backlog, caps the implementation set at 25 verified items) -> GPT 6.1 Terra (codex, implements with logs) <-> Opus 5.5 (read-only review; needs_revision loops to Terra, max 3 rounds). Hand-off goes through files under target/IMPL-07/quality-loop/QL1/. Behavior and security controls must be preserved. It launches only after the local final-review commit, so its diff stays separate; its result is committed locally after the gates pass. No push.

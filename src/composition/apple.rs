@@ -119,6 +119,11 @@ pub(super) async fn admission(
         noko_sandbox::AppleContainerAdmission::verify_cli(&config, runner, cancel.clone())
             .await
             .map_err(AppleConfigError::Verification)?;
+    noko_fsafe::ensure_private_dir(
+        &ctx.app_root,
+        &noko_fsafe::PrivateDirOptions::platform_defaults(),
+    )
+    .map_err(|_| AppleConfigError::Malformed)?;
     let app_root = ctx
         .app_root
         .canonicalize()
@@ -232,19 +237,12 @@ mod tests {
         let cli = libexec.join("container");
         std::fs::copy("/usr/bin/true", &cli).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::create_dir(&ctx.app_root).unwrap();
-        // The app root may be reached through a symlink (for example /var on macOS).
-        let link = root.join("app-link");
-        std::os::unix::fs::symlink(&ctx.app_root, &link).unwrap();
-        let ctx = Composition {
-            app_root: link,
-            ..ctx
-        };
         let config = format!(
             "[sandbox.apple_container]\nenabled = true\ncli_path = {:?}\nallowed_versions = ['9.9.9']\ntrust_admin_group = true\n",
             cli.to_str().unwrap()
         );
         write_config(&root, &config, 0o600);
+        assert!(!ctx.app_root.exists());
         assert!(
             admission(&ctx, &Runner, CancellationToken::new())
                 .await

@@ -49,6 +49,10 @@ impl HttpxClient {
         request: JsonPost<'_>,
         cancel: &CancellationToken,
     ) -> Result<JsonResponse, HttpxError> {
+        let deadline = self
+            .options
+            .timeout
+            .map(|duration| tokio::time::Instant::now() + duration);
         let mut outgoing = Request::post(request.url.as_str())
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "application/json")
@@ -64,7 +68,17 @@ impl HttpxClient {
         options.redirect = RedirectPolicy::RefuseRedirects;
         let response = HttpxClient::new(options).execute(outgoing, cancel).await?;
         let status = response.status().as_u16();
-        let body = read_body(response, request.max_response_bytes).await?;
+        let body_read = read_body(response, request.max_response_bytes);
+        let body = tokio::select! {
+            _ = cancel.cancelled() => return Err(HttpxError::Cancelled),
+            result = async {
+                match deadline {
+                    Some(deadline) => tokio::time::timeout_at(deadline, body_read).await
+                        .map_err(|_| invalid_request(std::io::Error::new(std::io::ErrorKind::TimedOut, "request timed out")))?,
+                    None => body_read.await,
+                }
+            } => result?,
+        };
         Ok(JsonResponse { status, body })
     }
 }

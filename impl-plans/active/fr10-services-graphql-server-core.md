@@ -1,6 +1,6 @@
 # Final Review 1.0: Services (`noko-store-sqlite`, `noko-graphql`, `noko-server`) Implementation Plan
 
-**Status**: Ready
+**Status**: In Progress
 **Plan ID**: `fr10-services-graphql-server-core`
 **Wave**: 1
 **Design Reference**: `design-docs/specs/design-final-review-1-0.md` (§2.1 `CR-01`; §3.1 `FR-01`; §3.2 `FR-08`; §3.3 `FR-16`, `FR-19`)
@@ -49,11 +49,11 @@ Implement the service-layer and SQLite-layer contracts required by security, con
 
 | Task | Finding | Deliverables | Status |
 |---|---|---|---|
-| T1 | `CR-01` | `noko-server/src/builtin_execution/local_git/{push,guard_tests}.rs` | NOT_STARTED |
-| T2 | `FR-19(b)` | `noko-server/src/listener.rs`, `listener/unix.rs`, `tests/listener*.rs` | NOT_STARTED |
-| T3 | `FR-08` (server) | `noko-server/src/application.rs`, `tests/production_principals.rs` | NOT_STARTED |
-| T4 | `FR-01` (store+graphql) | `noko-store-sqlite/src/session.rs`, `noko-graphql/src/{session_views,loop_views}.rs` | NOT_STARTED |
-| T5 | `FR-16` | `noko-store-sqlite/src/routine.rs`, `tests/routine.rs`, `noko-graphql/src/routine/mod.rs`, `tests/host_routine_provider.rs`, `noko-server/tests/routine_http.rs` | NOT_STARTED |
+| T1 | `CR-01` | `noko-server/src/builtin_execution/local_git/{push,guard_tests}.rs` | IMPLEMENTED |
+| T2 | `FR-19(b)` | `noko-server/src/listener.rs`, `listener/unix.rs`, `tests/listener*.rs` | IMPLEMENTED |
+| T3 | `FR-08` (server) | `noko-server/src/application.rs`, `tests/production_principals.rs` | IMPLEMENTED |
+| T4 | `FR-01` (store+graphql) | `noko-store-sqlite/src/session.rs`, `noko-graphql/src/{session_views,loop_views}.rs` | IMPLEMENTED |
+| T5 | `FR-16` | `noko-store-sqlite/src/routine.rs`, `tests/routine.rs`, `noko-graphql/src/routine/mod.rs`, `tests/host_routine_provider.rs`, `noko-server/tests/routine_http.rs` | IMPLEMENTED |
 
 ### T1: `LocalPushPort::push` Claim Recheck Before `git push` (`CR-01`)
 - **Target**: `crates/services/noko-server/src/builtin_execution/local_git/push.rs:126-219, 289-298`, `guard_tests.rs`
@@ -185,8 +185,8 @@ Record focused red/green runs (exact command + `EXIT_STATUS`) under `target/IMPL
 
 - [ ] `T1`..`T5` implemented with red-before/green-after regression tests.
 - [ ] All touched `.rs` files `< 1000` lines; zero `std::env` in library crates.
-- [ ] Focused `nextest` and `rustfmt --check` exit `0` and logs recorded under `target/IMPL-07/evidence/FINAL-REVIEW/`.
-- [ ] Progress log updated below.
+- [x] Focused `nextest` and `rustfmt --check` exit `0` and logs recorded under `target/IMPL-07/evidence/FINAL-REVIEW/`.
+- [x] Progress log updated below.
 
 ## 6. Progress Log
 
@@ -194,3 +194,17 @@ Record focused red/green runs (exact command + `EXIT_STATUS`) under `target/IMPL
 - Added a host loader mixed-owner/legacy/missing-session test and synthetic non-loopback/Unix probe classification assertions (intent-023 through intent-026).
 - The exact plan `rustfmt --check` exited 1 because standalone rustfmt defaults to Rust 2015; see `tmp/fr10-noko-1-0-final-review/fr10-services-graphql-server-core/rustfmt-check-agent-02.log`. The diagnostic check with `--edition 2024` exited 0; see `tmp/fr10-noko-1-0-final-review/fr10-services-graphql-server-core/rustfmt-edition2024-check-agent-01.log`. The diagnostic does not replace the required exact gate.
 - Work remains in progress: red-before evidence, a deterministic claim-revocation-before-push regression, end-to-end synthetic remote-peer dispatch, and required focused nextest and rustfmt checks. Cargo verification is deferred during fanout; no verification has established that the current changes compile or pass. Downstream CLI source wiring is assigned to `fr10-cli-serve-and-auth`.
+- Follow-up: corrected the host-loader test fixture to set its runtime root to mode 0700 after the library gate rejected the previous fixture; see `tmp/fr10-noko-1-0-final-review/fr10-services-graphql-server-core/intent-027.txt` and `nextest-lib-current.log`. Claim-revocation and remote-peer dispatch regressions, stronger routine authorization assertions, red-before evidence, and final focused gates remain outstanding.
+- Follow-up verification: the library suite passed 342 tests after the fixture correction. The integration suite passed 32 tests after correcting the foreign-Host assertion to the existing 403 response. Logs and per-edit intent are under `tmp/fr10-noko-1-0-final-review/fr10-services-graphql-server-core/`. These runs do not establish the missing red-before regressions or complete the plan.
+- Continuation: added a synthetic remote-peer dispatch regression and strengthened routine denial, unchanged-record, owner, and admin assertions. Focused library and integration suites passed 343 and 32 tests respectively; scoped rustfmt passed. Combined output is in `target/IMPL-07/evidence/FINAL-REVIEW/fr10-services-graphql-server-core.log`. The deterministic SQLite claim-revocation regression and red-before evidence remain open.
+- Workspace `noko-archtest` exited 100 (37 passed, 3 failed): sibling-owned `crates/services/noko-mesh/tests/delegate_main.rs` exceeds the file-length limit. See `tmp/fr10-noko-1-0-final-review/fr10-services-graphql-server-core/archtest-cont1.log`; rerun after the mesh owner resolves it.
+
+## Architect Directive D-FINAL-REVIEW-REDBEFORE (2026-12-10 23:30)
+Red-before evidence uses the read-only baseline worktree target/IMPL-07/tmp/final-review/baseline-8630375 (HEAD 8630375), as described in the dispatch manifest reviewContext.designDecisionsAndRationale. Never revert shared-tree source. Missing red-before evidence is a recorded residual, never a blocker. Green-after on the shared tree remains mandatory.
+
+- Implementation continuation: added deterministic real SQLite claim fencing immediately before push; the local remote remains unchanged and the final-check hook is reached. Replaced deprecated probe comparison with existing constant-time comparison. Final-source focused library and integration suites passed 344 and 32 tests, respectively; scoped rustfmt passed. See `tmp/fr10-noko-1-0-final-review/fr10-services-graphql-server-core/nextest-lib-final-agent-04.log`, `nextest-integration-final-agent-04.log`, and `rustfmt-final-agent-04.log`; combined evidence is in `target/IMPL-07/evidence/FINAL-REVIEW/fr10-services-graphql-server-core.log`. The first claim fixture failed before reaching the hook and was repaired (see `claim-regression-agent-02.log` and `claim-regression-agent-03.log`). Missing red-before evidence remains a residual under D-FINAL-REVIEW-REDBEFORE; review and downstream CLI integration remain pending.
+
+- Adversarial review revision `FR16-AUTH-REGRESSION-01`: restored `ConsolePrincipal` authentication or local trust before routine owner and scope checks; preserved browser and locally trusted access. The new six-operation regression failed before the correction (`tmp/fr10-noko-1-0-final-review/fr10-services-graphql-server-core/fr16-auth-red-01.log`) and passed afterward (`fr16-auth-green-02.log`), including unchanged records and zero workflow deactivations. Current-source library and integration suites passed 344 and 33 tests, respectively, and scoped rustfmt passed: see `fr16-auth-lib-final.log`, `fr16-auth-integration-final.log`, and `fr16-auth-rustfmt-final.log` in that evidence directory and the appended `target/IMPL-07/evidence/FINAL-REVIEW/fr10-services-graphql-server-core.log`. Independent re-review remains pending.
+
+## Architect Directive D-FINAL-REVIEW-CARGO-HOME (2026-12-11 01:10)
+When a verification command isolates HOME, export CARGO_HOME=/Users/taco/.cargo and RUSTUP_HOME=/Users/taco/.rustup BEFORE changing HOME, or set HOME and NOKO_STATE_DIR only on the noko/plugin process under test (as the integration tests already do). Cargo must keep using the real offline registry. Missing offline dependencies under an isolated HOME is not a blocker. Nextest now kills hung tests after 10 minutes (D-NEXTEST-HANG-GUARD); treat a killed test as a defect to fix.

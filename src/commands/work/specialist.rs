@@ -245,6 +245,7 @@ impl Command {
                         #[cfg(test)]
                         scenario: None,
                     },
+                    cancel,
                 )
                 .await
             }

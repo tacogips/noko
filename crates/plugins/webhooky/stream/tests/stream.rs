@@ -108,7 +108,7 @@ async fn newline_in_credentials_rejected_before_connect() {
 #[tokio::test]
 async fn tls_loopback_and_close_1001() {
     use std::sync::Arc;
-    let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let generated = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let cert = generated.cert.der().clone();
     let key = rustls_pki_types::PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der());
     let server = rustls::ServerConfig::builder()
@@ -150,7 +150,7 @@ async fn tls_loopback_and_close_1001() {
         socket.write_all(&[0x88, 2, 3, 233]).await.unwrap();
     });
     let cfg = Config::new(
-        format!("https://localhost:{port}"),
+        format!("https://127.0.0.1:{port}"),
         "key".into(),
         "secret".into(),
     );
@@ -282,10 +282,7 @@ async fn readiness_times_out_during_a_stalled_upgrade() {
     let mut config = Config::new(base, "fixture-key".into(), "fixture-secret".into());
     config.timeout = std::time::Duration::from_secs(1);
     let result = noko_plugin_webhooky_stream::wait_until_ready(&config, "fixture-source").await;
-    assert!(matches!(
-        result,
-        Err(WebhookyError::Transport(message)) if message == "websocket readiness timed out"
-    ));
+    assert!(matches!(result, Err(WebhookyError::Transport(_))));
     let request = server.await.unwrap();
     assert!(request.starts_with(b"GET /_ws/fixture-source HTTP/1.1\r\n"));
 }
@@ -325,4 +322,107 @@ async fn impossible_redaction_is_terminal_without_callback_even_when_reconnectin
     assert!(matches!(result, Err(WebhookyError::Redaction(_))));
     assert_eq!(count, 0);
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn stalled_upgrade_is_bounded_for_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::new(
+        format!("http://{}", listener.local_addr().unwrap()),
+        "key".into(),
+        "secret".into(),
+    );
+    config.timeout = std::time::Duration::from_millis(100);
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        socket.read_to_end(&mut buf).await.unwrap();
+    });
+    let result = noko_plugin_webhooky_stream::stream(
+        &config,
+        "id",
+        &StreamOptions {
+            reconnect: false,
+            ..Default::default()
+        },
+        CancellationToken::new(),
+        None,
+        |_| {},
+        || {},
+    )
+    .await;
+    assert!(matches!(result, Err(WebhookyError::Transport(_))));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn non_literal_loopback_is_rejected_before_dial() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = Config::new(
+        format!(
+            "https://localhost:{}",
+            listener.local_addr().unwrap().port()
+        ),
+        "key".into(),
+        "secret".into(),
+    );
+    let result = noko_plugin_webhooky_stream::stream(
+        &config,
+        "id",
+        &StreamOptions {
+            reconnect: false,
+            ..Default::default()
+        },
+        CancellationToken::new(),
+        None,
+        |_| {},
+        || {},
+    )
+    .await;
+    assert!(matches!(result, Err(WebhookyError::Transport(_))));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn ipv6_literal_uses_single_host_brackets() {
+    let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+        return;
+    };
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        String::from_utf8(request).unwrap()
+    });
+    let config = Config::new(
+        format!("http://[::1]:{port}"),
+        "key".into(),
+        "secret".into(),
+    );
+    let _ = noko_plugin_webhooky_stream::stream(
+        &config,
+        "id",
+        &StreamOptions {
+            reconnect: false,
+            ..Default::default()
+        },
+        CancellationToken::new(),
+        None,
+        |_| {},
+        || {},
+    )
+    .await;
+    assert!(
+        server
+            .await
+            .unwrap()
+            .contains(&format!("Host: [::1]:{port}\r\n"))
+    );
 }

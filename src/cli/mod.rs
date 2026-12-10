@@ -37,6 +37,14 @@ pub async fn main_entry(argv: Vec<String>) -> ExitStatus {
         help::print();
         return ExitStatus::Success;
     }
+    if matches!(word.as_str(), "-V" | "--version") {
+        if args.len() != 1 {
+            eprintln!("unexpected argument to {word}\n{USAGE_HINT}");
+            return ExitStatus::Usage;
+        }
+        println!("{}", noko_buildinfo::format_version("noko"));
+        return ExitStatus::Success;
+    }
     if word == "intent" {
         return intent_compat::reject(args);
     }
@@ -135,6 +143,7 @@ pub async fn main_entry(argv: Vec<String>) -> ExitStatus {
     if word == "send" {
         signals::run_send(future, cancel).await
     } else if word == "serve"
+        || (word == "mesh" && args.get(1).is_some_and(|arg| arg == "serve"))
         || (word == "specialist" && args.get(1).is_some_and(|arg| arg == "serve"))
         || (matches!(word.as_str(), "task" | "events")
             && args.get(1).is_some_and(|arg| arg == "serve"))

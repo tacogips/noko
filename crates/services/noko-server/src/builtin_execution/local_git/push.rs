@@ -18,6 +18,11 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(test)]
+type BeforePushHook = (std::path::PathBuf, Box<dyn Fn() + Send>);
+#[cfg(test)]
+static BEFORE_PUSH_HOOK: std::sync::Mutex<Option<BeforePushHook>> = std::sync::Mutex::new(None);
+
 pub(super) struct LocalPushPort {
     pub(super) authority: Arc<Authority>,
     pub(super) store: Arc<SqliteStore>,
@@ -123,7 +128,13 @@ impl LocalPushPort {
         }))
     }
 
-    async fn push(&self, head: &str, branch: &str, cancel: &CancellationToken) -> Push {
+    async fn push(
+        &self,
+        head: &str,
+        branch: &str,
+        record: &GitAttemptRecord,
+        cancel: &CancellationToken,
+    ) -> Push {
         let grant = &self.grant;
         if grant.git.require_current().is_err()
             || RepositoryLayout::admit(&grant.repository, &grant.common_dir)
@@ -203,6 +214,21 @@ impl LocalPushPort {
         // No `--force`, no `+` refspec: the remote rejects anything but a
         // fast-forward.
         let refspec = format!("{head}:{}", target.merge);
+        #[cfg(test)]
+        if let Ok(hook) = BEFORE_PUSH_HOOK.lock()
+            && let Some((repository, callback)) = hook.as_ref()
+            && repository == &grant.repository
+        {
+            callback();
+        }
+        if cancel.is_cancelled()
+            || !noko_adapter::git_commit_host::GitCommitAuthority::recheck_before_mutation(
+                &*self.authority,
+                record,
+            )
+        {
+            return Push::Refused(None);
+        }
         let sent = self
             .remote_git(
                 &target.transport,
@@ -294,7 +320,7 @@ impl GitTransportPort for LocalPushPort {
                 return Ok(refused());
             }
             let pushed = self
-                .push(&head, &predecessor.receipt.branch, &request.cancel)
+                .push(&head, &predecessor.receipt.branch, record, &request.cancel)
                 .await;
             if request.cancel.is_cancelled() {
                 return Err(AdapterError(match pushed {
@@ -351,7 +377,25 @@ impl GitTransportPort for LocalPushPort {
 
 #[cfg(test)]
 mod tests {
-    use super::network_remote;
+    use super::*;
+    use crate::builtin_execution::local_git::LocalGitRequest;
+    use noko_session::{
+        CommunicationId, ExecutionId, ExecutionStatus, GitAttemptRequest,
+        GitCommitPredecessorReceipt, GitFinalizationStore, MessageDeliveryKind,
+        MessageLifecycleStatus, PluginExecutionIdentity, SessionId, SessionSnapshot, SessionStatus,
+        SessionStore, StepExecution, WorkflowMessage,
+    };
+    use noko_store_sqlite::attempt_proof::{self, ClaimedStore};
+    use noko_workflow::{
+        model::{NodeId, PluginId, StepId, WorkflowDefinition, WorkflowId},
+        validate::{DefaultValidator, PluginCatalog, ValidationContext},
+    };
+    use std::{
+        os::unix::fs::PermissionsExt,
+        path::Path,
+        process::Command,
+        sync::atomic::{AtomicBool, Ordering},
+    };
 
     #[test]
     fn only_network_remotes_are_accepted() {
@@ -374,5 +418,300 @@ mod tests {
         ] {
             assert!(!network_remote(url), "{url}");
         }
+    }
+
+    fn fixture_git(directory: &Path, args: &[&str], home: &Path) -> String {
+        let output = Command::new("git")
+            .current_dir(directory)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    #[tokio::test]
+    async fn fenced_claim_after_remote_inspection_does_not_push() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let remote = root.join("remote.git");
+        let app = root.join("app");
+        for path in [&work, &remote, &app] {
+            std::fs::create_dir(path).unwrap();
+        }
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let git = |directory: &Path, args: &[&str]| fixture_git(directory, args, &app);
+        git(&remote, &["init", "--bare", "--initial-branch=main"]);
+        git(&work, &["init", "--initial-branch=main"]);
+        git(&work, &["config", "user.name", "Fixture Author"]);
+        git(&work, &["config", "user.email", "fixture@example.invalid"]);
+        git(
+            &work,
+            &["commit", "--allow-empty", "--no-gpg-sign", "-m", "base"],
+        );
+        git(
+            &work,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&work, &["push", "-u", "origin", "main"]);
+        let base = git(&remote, &["rev-parse", "refs/heads/main"]);
+        git(
+            &work,
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "candidate",
+            ],
+        );
+        let head = git(&work, &["rev-parse", "HEAD"]);
+
+        let config = json!({"allowPush": true, "expectedCommitHashTemplate": head});
+        let source = serde_json::from_value(json!({"id":"gitfixture",
+            "nodes":[{"id":"push", "kind":"plugin", "pluginId":"noko/git-push", "version":"1", "config":config}],
+            "steps":[{"id":"push", "nodeId":"push"}]})).unwrap();
+        let definition = WorkflowDefinition::materialize(source).unwrap();
+        let catalog = PluginCatalog {
+            allowed: [PluginId::new("noko/git-push").unwrap()].into(),
+        };
+        let workflow = DefaultValidator
+            .validate(
+                definition,
+                &ValidationContext {
+                    catalog: &catalog,
+                    actions: &[],
+                },
+            )
+            .unwrap();
+        let workflow_id = WorkflowId::new("gitfixture").unwrap();
+        let step_id = StepId::new("push").unwrap();
+        let session_id = SessionId::new("session").unwrap();
+        let execution_id = ExecutionId::new("execution").unwrap();
+        let now = chrono::Utc::now();
+        let created = SessionSnapshot {
+            session_id: session_id.clone(),
+            root_session_id: session_id.clone(),
+            parent_session_id: None,
+            workflow_id: workflow_id.clone(),
+            status: SessionStatus::Created,
+            failure_kind: None,
+            current_step_id: None,
+            created_at: now,
+            updated_at: now,
+            executions: vec![],
+            messages: vec![],
+            variables: json!({}),
+            recovery_lineage: None,
+            metadata: json!({}),
+        };
+        let commit_id = ExecutionId::new("commit").unwrap();
+        let payload = json!({"git": {"commitHash": head}});
+        let mut prepared = created.clone();
+        prepared.executions.push(StepExecution {
+            execution_id: commit_id.clone(),
+            step_id: StepId::new("commit").unwrap(),
+            node_id: NodeId::new("commit").unwrap(),
+            attempt: 1,
+            status: ExecutionStatus::Completed,
+            failure_kind: None,
+            failure_reason: None,
+            input_snapshot: json!({}),
+            accepted_output: Some(payload.clone()),
+            output_digest: None,
+            started_at: now,
+            completed_at: Some(now),
+            tokens: 0,
+            cost: 0,
+            duration_ms: 0,
+            backend: None,
+            metadata: json!({}),
+        });
+        prepared.messages.push(WorkflowMessage {
+            communication_id: CommunicationId::new("delivery").unwrap(),
+            from_step_id: StepId::new("commit").unwrap(),
+            to_step_id: step_id.clone(),
+            source_step_execution_id: commit_id.clone(),
+            lifecycle_status: MessageLifecycleStatus::Delivered,
+            delivery_kind: MessageDeliveryKind::Direct,
+            payload,
+            created_order: 1,
+            created_at: now,
+            transition_condition: None,
+        });
+        let mut running = prepared.clone();
+        running.status = SessionStatus::Running;
+        running.current_step_id = Some(step_id.clone());
+        running.executions.push(StepExecution {
+            execution_id: execution_id.clone(),
+            step_id: step_id.clone(),
+            node_id: NodeId::new("push").unwrap(),
+            attempt: 1,
+            status: ExecutionStatus::Running,
+            failure_kind: None,
+            failure_reason: None,
+            input_snapshot: json!({}),
+            accepted_output: None,
+            output_digest: None,
+            started_at: now,
+            completed_at: None,
+            tokens: 0,
+            cost: 0,
+            duration_ms: 0,
+            backend: None,
+            metadata: json!({}),
+        });
+        let store = Arc::new(SqliteStore::from_database(
+            noko_store_sqlite::schema::open(&app).unwrap(),
+        ));
+        attempt_proof::create_claimed(&store, &created, "owner", "gitfixture", &json!({}), "g1")
+            .unwrap();
+        attempt_proof::save_claimed(&store, &created, &prepared, "owner", "g1").unwrap();
+        attempt_proof::transfer(&store, &prepared, &running, "owner", "g1", &execution_id).unwrap();
+        let running = store.load(&session_id).unwrap();
+        let receipt = GitFinalizationReceipt {
+            route: GitRoute::Commit,
+            journal_key: "key".into(),
+            journal_digest: "digest".into(),
+            operation_token: "token".into(),
+            candidate: head.clone(),
+            branch: "refs/heads/main".into(),
+            remote_ref: None,
+            already_committed: false,
+            binding_execution_id: Some(commit_id.clone()),
+        };
+        let receipt_bytes = serde_json::to_vec(&receipt).unwrap();
+        let receipt_digest = noko_memory::digest::sha256_hex(&receipt_bytes);
+        store.immediate_transaction(|tx| {
+            tx.connection().execute(
+                "INSERT INTO workflow_attempt_proofs(session_id,attempt_id,owner,settled) VALUES (?1,?2,'owner',1)",
+                (session_id.as_str(), commit_id.as_str()),
+            ).unwrap();
+            tx.connection().execute(
+                "INSERT INTO workflow_git_attempts(session_id,execution_id,owner,workflow_id,step_id,node_id,route,chain_id,ordinal,capability_digest,state,receipt_json,receipt_digest,journal_key) VALUES (?1,?2,'owner','gitfixture','commit','commit','commit',?3,1,?3,'committed',?4,?5,'key')",
+                (session_id.as_str(), commit_id.as_str(), "a".repeat(64), receipt_bytes, receipt_digest),
+            ).unwrap();
+            Ok(())
+        }).unwrap();
+        let binding = GitAttemptRequest {
+            session_id: session_id.clone(),
+            execution_id: execution_id.clone(),
+            workflow_id: "gitfixture".into(),
+            step_id: "push".into(),
+            node_id: "push".into(),
+            route: GitRoute::Push,
+            capability_digest: "a".repeat(64),
+        };
+        let mut record = ClaimedStore::bind(&store, &running, "owner", "g1")
+            .unwrap()
+            .stage_git_attempt(&binding)
+            .unwrap();
+        record.commit_predecessor = Some(GitCommitPredecessorReceipt {
+            settlement_execution_id: commit_id,
+            settlement_step_id: "commit".into(),
+            receipt,
+        });
+        let grant = super::super::LocalGitGrant::prepare(LocalGitRequest {
+            workflow: "gitfixture",
+            working_dir: &work,
+            app_root: &app,
+            environment: vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("HOME".into(), app.to_str().unwrap().into()),
+            ],
+            allow_push: true,
+            allow_local_remotes: true,
+            test_hooks: None,
+        })
+        .await
+        .unwrap();
+        let authority = Arc::new(Authority {
+            owner: "owner".into(),
+            workflow,
+            pinned: None,
+            store: store.clone(),
+            authorized_claims: Default::default(),
+        });
+        let port = LocalPushPort {
+            authority,
+            store: store.clone(),
+            owner: "owner".into(),
+            grant,
+        };
+        let identity = PluginExecutionIdentity {
+            workflow_execution_id: session_id.clone(),
+            step_execution_id: execution_id.clone(),
+            attempt: 1.try_into().unwrap(),
+            predecessors: vec![],
+        };
+        let context = PluginDispatchContext {
+            workflow_id: &workflow_id,
+            step_id: &step_id,
+            execution_identity: Some(&identity),
+            fanout_join: None,
+        };
+        let request = PluginExecutionRequest {
+            operation_id: noko_runner::dispatch::plugin::operation_id(
+                session_id.as_str(),
+                execution_id.as_str(),
+            ),
+            input: json!({}),
+            attachments: vec![],
+            cancel: CancellationToken::new(),
+        };
+        let authored = PluginAuthoredContext {
+            version: Some("1"),
+            config: config.as_object(),
+        };
+        assert!(
+            port.authority
+                .authorize(&request, authored, context, &record),
+            "the persisted claim and predecessor authorize the push"
+        );
+        assert_eq!(
+            super::super::render_templates(
+                &store,
+                "owner",
+                "noko/git-push",
+                authored,
+                context,
+                &["expectedCommitHashTemplate"]
+            )
+            .unwrap()["expectedCommitHashTemplate"],
+            head
+        );
+        let reached = Arc::new(AtomicBool::new(false));
+        let reached_hook = reached.clone();
+        let hook_store = store.clone();
+        let hook_session = session_id.clone();
+        *BEFORE_PUSH_HOOK.lock().unwrap() = Some((
+            work.canonicalize().unwrap(),
+            Box::new(move || {
+                reached_hook.store(true, Ordering::SeqCst);
+                hook_store
+                    .immediate_transaction(|tx| attempt_proof::fence_claims_in(tx, &hook_session))
+                    .unwrap();
+            }),
+        ));
+        let result = port.finalize(&request, authored, context, &record).await;
+        *BEFORE_PUSH_HOOK.lock().unwrap() = None;
+        assert!(
+            reached.load(Ordering::SeqCst),
+            "the push reached the final claim recheck"
+        );
+        assert!(matches!(
+            result.unwrap().disposition,
+            GitDisposition::NoEffect
+        ));
+        assert_eq!(git(&remote, &["rev-parse", "refs/heads/main"]), base);
     }
 }

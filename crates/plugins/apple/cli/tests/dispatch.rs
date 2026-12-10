@@ -4,6 +4,28 @@ use noko_plugin_apple_gql::{OperationKind, ResolverRegistry};
 use noko_plugin_apple_native::{NativeCapabilities, PermissionEntry};
 use serde_json::{Map, Value, json};
 
+fn fixture_root() -> std::path::PathBuf {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../target/IMPL-07/tmp/final-review/apple");
+    std::fs::create_dir_all(&root).unwrap();
+    root.canonicalize().unwrap()
+}
+
+fn run_in_isolated_directory(test: &str) {
+    let dir = tempfile::tempdir_in(fixture_root()).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", test, "--nocapture"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 struct Fake;
 impl NativeCapabilities for Fake {
     fn permissions_status(&self) -> Result<Vec<PermissionEntry>, AppleError> {
@@ -91,7 +113,7 @@ fn reader_rejects_every_catalogued_mutation() {
 fn global_flags_work_in_all_positions_and_respect_terminator() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(fixture_root()).unwrap();
     let config = dir.path().join("config.toml");
     std::fs::write(&config, "").unwrap();
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -139,6 +161,12 @@ fn global_flags_work_in_all_positions_and_respect_terminator() {
 
 #[test]
 fn graphql_file_variables_and_operation_modes() {
+    run_in_isolated_directory("graphql_file_variables_and_operation_modes_child");
+}
+
+#[test]
+#[ignore = "invoked by graphql_file_variables_and_operation_modes"]
+fn graphql_file_variables_and_operation_modes_child() {
     let dir = tempfile::Builder::new()
         .prefix("apple-query-")
         .tempdir_in(".")
@@ -151,7 +179,7 @@ fn graphql_file_variables_and_operation_modes() {
     );
     assert_eq!(response.exit_code, 0, "{}", response.output);
 
-    let outside = tempfile::NamedTempFile::new().unwrap();
+    let outside = tempfile::NamedTempFile::new_in(fixture_root()).unwrap();
     std::fs::write(outside.path(), "query { calendars }").unwrap();
     let response = run(
         AppleRole::Full,
@@ -186,4 +214,78 @@ fn graphql_file_variables_and_operation_modes() {
         &["graphql", "operation", "calendars", "--variables", "{}"],
     );
     assert_eq!(response.exit_code, 0, "{}", response.output);
+}
+
+#[test]
+fn short_version_and_oversized_query_file() {
+    run_in_isolated_directory("short_version_and_oversized_query_file_child");
+}
+
+#[test]
+#[ignore = "invoked by short_version_and_oversized_query_file"]
+fn short_version_and_oversized_query_file_child() {
+    let preflight =
+        noko_plugin_apple_cli::preflight(AppleRole::Full, &["-V".into()], &Default::default())
+            .expect("short version preflight");
+    let long = run(AppleRole::Full, &["--version"]);
+    assert_eq!(preflight.exit_code, 0);
+    assert_eq!(preflight.output, long.output);
+    let short = run(AppleRole::Full, &["-V"]);
+    assert_eq!(short.exit_code, 0);
+    assert_eq!(short.output, long.output);
+    let dir = tempfile::Builder::new()
+        .prefix("apple-query-")
+        .tempdir_in(".")
+        .unwrap();
+    let path = dir.path().join("large.graphql");
+    std::fs::write(
+        &path,
+        vec![b'x'; noko_plugin_apple_gql::MAX_DOCUMENT_BYTES + 1],
+    )
+    .unwrap();
+    let response = run(
+        AppleRole::Full,
+        &["graphql", "--query-file", path.to_str().unwrap()],
+    );
+    assert_ne!(response.exit_code, 0);
+    assert!(response.output.contains("size"), "{}", response.output);
+}
+
+#[test]
+#[ignore = "invoked by oversized_stdin_is_rejected"]
+fn stdin_dispatch_child() {
+    let response = run(AppleRole::Full, &["graphql"]);
+    assert_ne!(response.exit_code, 0);
+    assert!(response.output.contains("size"), "{}", response.output);
+}
+
+#[test]
+fn oversized_stdin_is_rejected() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "stdin_dispatch_child",
+            "--nocapture",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&vec![b'x'; noko_plugin_apple_gql::MAX_DOCUMENT_BYTES + 1])
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

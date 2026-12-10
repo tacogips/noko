@@ -387,6 +387,63 @@ mod tests {
         );
     }
     #[test]
+    fn reminder_pages_cross_adjacent_windows_without_duplicates() {
+        struct Windowed;
+        impl NativeCapabilities for Windowed {
+            fn permissions_status(&self) -> Result<Vec<PermissionEntry>, AppleError> {
+                Ok(vec![])
+            }
+            fn calendar_reminders(
+                &self,
+                filter: &CalendarFilter,
+            ) -> Result<Vec<ReminderDto>, AppleError> {
+                let start = DateTime::parse_from_rfc3339(filter.start.as_deref().unwrap()).unwrap();
+                let end = DateTime::parse_from_rfc3339(filter.end.as_deref().unwrap()).unwrap();
+                Ok([
+                    ("first", "2026-01-15T00:00:00Z"),
+                    ("boundary", "2026-01-31T00:00:00Z"),
+                ]
+                .into_iter()
+                .filter_map(|(id, date)| {
+                    let date = DateTime::parse_from_rfc3339(date).unwrap();
+                    (date >= start && date < end).then(|| ReminderDto {
+                        id: id.into(),
+                        ..Default::default()
+                    })
+                })
+                .collect())
+            }
+        }
+        let config = AppleConfig::default();
+        let service = CalendarService::new(&Windowed, &config);
+        let filter = CalendarFilter {
+            start: Some("2026-01-01T00:00:00Z".into()),
+            end: Some("2026-03-01T00:00:00Z".into()),
+            source: None,
+        };
+        let first = service
+            .reminders(
+                &filter,
+                &Page {
+                    limit: 1,
+                    cursor: None,
+                },
+            )
+            .unwrap();
+        let second = service
+            .reminders(
+                &filter,
+                &Page {
+                    limit: 1,
+                    cursor: first.next_cursor,
+                },
+            )
+            .unwrap();
+        assert_eq!(first.items[0].id, "first");
+        assert_eq!(second.items[0].id, "boundary");
+        assert!(second.next_cursor.is_none());
+    }
+    #[test]
     fn dates_and_occurrences() {
         for value in [
             "2026-01-02",

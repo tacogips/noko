@@ -5,6 +5,7 @@ use noko_fsafe::FsafeError;
 #[derive(Debug, Clone)]
 pub struct GitPlumbing {
     arguments: Vec<String>,
+    stdin: Option<Vec<u8>>,
 }
 
 fn operand(s: &str) -> bool {
@@ -108,11 +109,47 @@ impl TryFrom<&[String]> for GitPlumbing {
         }
         Ok(Self {
             arguments: args.to_vec(),
+            stdin: None,
         })
     }
 }
 
 impl GitPlumbing {
+    /// Bind one validated index entry to its immutable input record.
+    pub fn stage_index_entry(
+        mode: &str,
+        oid: &str,
+        hash_len: usize,
+        path: &str,
+    ) -> Result<Self, FsafeError> {
+        if !matches!(mode, "100644" | "100755")
+            || !matches!(hash_len, 40 | 64)
+            || oid.len() != hash_len
+            || !oid
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || path.starts_with(['/', ':'])
+            || path.contains(['\0', '\r', '\n'])
+            || path
+                .split('/')
+                .any(|p| p.is_empty() || p == "." || p == "..")
+            || path.split('/').next() == Some(".git")
+        {
+            return Err(FsafeError::InvalidPath);
+        }
+        Ok(Self {
+            arguments: ["update-index", "-z", "--index-info"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            stdin: Some(format!("{mode} {oid}\t{path}\0").into_bytes()),
+        })
+    }
+
+    pub(crate) fn stdin(&self) -> Option<&[u8]> {
+        self.stdin.as_deref()
+    }
+
     pub(crate) fn arguments(&self) -> &[String] {
         &self.arguments
     }

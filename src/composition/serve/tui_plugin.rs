@@ -1,5 +1,9 @@
 //! Host-side validation and plugin lifecycle dispatch for TUI requests.
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use noko_app_core::{
     sandbox_policy::{PluginBinaryTier, PluginPolicyAuthority, SandboxPluginBinaryPolicy},
@@ -18,18 +22,25 @@ use noko_plugin::{
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+pub(super) struct PluginRuntime {
+    pub registry: PluginInvocationRegistry,
+    pub executable: PathBuf,
+    pub cancel: CancellationToken,
+}
+
 pub(super) async fn dispatch(
     app_root: &Path,
     op: &str,
     args: &Value,
     env: &noko_sandbox::EnvMap,
+    runtime: Option<&PluginRuntime>,
 ) -> Result<Value, String> {
-    dispatch_with_worker(app_root, op, args, None, env).await
+    dispatch_with_worker(app_root, op, args, None, env, runtime).await
 }
 
 #[cfg(test)]
 async fn dispatch_test(app_root: &Path, op: &str, args: &Value) -> Result<Value, String> {
-    dispatch(app_root, op, args, &Default::default()).await
+    dispatch(app_root, op, args, &Default::default(), None).await
 }
 
 async fn dispatch_with_worker(
@@ -38,6 +49,7 @@ async fn dispatch_with_worker(
     args: &Value,
     worker: Option<&Path>,
     env: &noko_sandbox::EnvMap,
+    runtime: Option<&PluginRuntime>,
 ) -> Result<Value, String> {
     let authority = PluginPolicyAuthority::open(app_root, PluginBinaryTier::Admin)?;
     if op == "tui.set_sandbox_ceiling" {
@@ -125,14 +137,18 @@ async fn dispatch_with_worker(
                 owner_home: home.to_owned(),
                 worker_executable: match worker {
                     Some(path) => path.to_owned(),
-                    None => std::env::current_exe().map_err(|e| e.to_string())?,
+                    None => runtime
+                        .ok_or("plugin runtime unavailable")?
+                        .executable
+                        .clone(),
                 },
                 api_url: None,
                 build_runtime_parent: None,
                 build_tools: BTreeMap::new(),
             };
-            let registry = PluginInvocationRegistry::new();
-            let launcher = PluginLauncher::new(&registry, &stores, &admission, &host, &authorize);
+            let fallback_registry = PluginInvocationRegistry::new();
+            let registry = runtime.map_or(&fallback_registry, |runtime| &runtime.registry);
+            let launcher = PluginLauncher::new(registry, &stores, &admission, &host, &authorize);
             let version = resolved.version();
             let digest = resolved.manifest_digest();
             let authorized = AuthorizedAction {
@@ -148,7 +164,7 @@ async fn dispatch_with_worker(
                 .run_authorized_action(
                     &authorized,
                     PluginLaunchOptions::isolated(Duration::from_secs(120)),
-                    CancellationToken::new(),
+                    runtime.map_or_else(CancellationToken::new, |runtime| runtime.cancel.clone()),
                 )
                 .await
                 .map_err(|e| e.to_string())?;
@@ -256,7 +272,7 @@ host_scopes = ["kv:write"]
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn run_pinned_succeeds_after_owner_sets_write_trust() {
+    async fn run_pinned_uses_shared_registry_and_cancels() {
         use noko_plugin::registry::PluginTrustTier;
         use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 
@@ -289,7 +305,7 @@ host_scopes = ["kv:write"]
         );
         std::fs::write(source.join("noko-plugin.toml"), manifest).unwrap();
         let binary = source.join("bin/writer");
-        std::fs::write(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&binary, b"#!/bin/sh\nprintf %s \"$NOKO_PLUGIN_AUTH_TOKEN\" > \"$NOKO_PLUGIN_STATE_DIR/token\"\nexec /bin/sleep 3600\n").unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         dispatch(&root, "tui.plugin", &json!({"Link": {"path": source}}))
             .await
@@ -313,17 +329,65 @@ host_scopes = ["kv:write"]
         let worker = home.path().canonicalize().unwrap().join("worker");
         std::fs::write(&worker, b"#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let result = dispatch_with_worker(
-            &root,
-            "tui.plugin",
-            &run,
-            Some(&worker),
-            &Default::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result["accepted"], true);
-        assert_eq!(result["exit_code"], 0);
+        let registry = PluginInvocationRegistry::new();
+        let cancel = CancellationToken::new();
+        let runtime = PluginRuntime {
+            registry: registry.clone(),
+            executable: worker,
+            cancel: cancel.clone(),
+        };
+        let token_path = home
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(".noko/plugins/state/fixture/token");
+        let worker_path = token_path.clone();
+        let task = tokio::spawn(async move {
+            super::dispatch(
+                &root,
+                "tui.plugin",
+                &run,
+                &Default::default(),
+                Some(&runtime),
+            )
+            .await
+        });
+        let token = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Ok(token) = std::fs::read_to_string(&worker_path)
+                    && !token.is_empty()
+                {
+                    break token;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let authenticated = token.as_ref().ok().is_some_and(|token| {
+            registry
+                .authenticate_plugin_socket(Some(token), std::time::Instant::now())
+                .is_ok()
+        });
+        // Always cancel the worker even if it fails to produce its credential.
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(10), task).await;
+        let token = token.expect("plugin did not start");
+        assert!(
+            authenticated,
+            "shared registry rejected the active plugin token"
+        );
+        assert!(
+            result
+                .expect("plugin cancellation timed out")
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            registry
+                .authenticate_plugin_socket(Some(&token), std::time::Instant::now())
+                .is_err()
+        );
+        std::fs::remove_file(token_path).unwrap();
     }
 
     #[tokio::test]

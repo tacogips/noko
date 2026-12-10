@@ -55,3 +55,38 @@ async fn matrix_loopback_delivery_and_read_back() {
     assert_eq!(page.events[0].body, "synthetic message");
     assert_eq!(page.events[0].principal.thread_id.as_deref(), Some("$root"));
 }
+
+#[tokio::test]
+async fn cancellation_interrupts_slow_http_delivery() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(5)))
+        .mount(&server)
+        .await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let transport = HttpxTransport::new(cancel.clone());
+    let auth = MatrixAuth {
+        homeserver: server.uri().parse().unwrap(),
+        token: "synthetic-token".into(),
+        room_id: "!room:example".into(),
+        account_id: "synthetic-account".into(),
+        local_user_id: "@local:example".into(),
+    };
+    let trigger = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        cancel.cancel();
+    };
+    let poll = async {
+        MatrixIntake {
+            auth: &auth,
+            transport: &transport,
+        }
+        .poll(None)
+        .await
+    };
+    let (_, result) = tokio::join!(
+        trigger,
+        tokio::time::timeout(std::time::Duration::from_secs(2), poll)
+    );
+    assert!(result.unwrap().is_err());
+}

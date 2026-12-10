@@ -14,7 +14,7 @@ use crate::{
     registry::{ManifestDigest, PluginRecord, PluginSource, RegistryError, RegistrySnapshot},
 };
 
-use super::{LifecycleError, ManifestHeader, PluginLifecycle};
+use super::{LifecycleError, ManifestHeader, PluginLifecycle, UninstallOutcome};
 use journal::{Change, Inode, Journal, PREFIX, STAGE, identity_at, open_installed};
 
 type StagedDigestResult = (
@@ -163,15 +163,43 @@ impl PluginLifecycle<'_> {
 
     /// Uninstall an installed plugin while retaining its config, state, and logs.
     pub fn uninstall(&self, id: &PluginId) -> Result<PluginRecord, LifecycleError> {
+        let outcome = self.uninstall_with_outcome(id)?;
+        if let Some(warning) = &outcome.suppression_warning {
+            eprintln!("{warning}");
+        }
+        Ok(outcome.record)
+    }
+
+    /// Uninstall and report any post-commit suppression warning.
+    pub fn uninstall_with_outcome(
+        &self,
+        id: &PluginId,
+    ) -> Result<UninstallOutcome, LifecycleError> {
         self.remove_installed(id, false)
     }
 
     /// Uninstall an installed plugin and remove its existing configuration and state.
     pub fn uninstall_and_purge(&self, id: &PluginId) -> Result<PluginRecord, LifecycleError> {
+        let outcome = self.uninstall_and_purge_with_outcome(id)?;
+        if let Some(warning) = &outcome.suppression_warning {
+            eprintln!("{warning}");
+        }
+        Ok(outcome.record)
+    }
+
+    /// Uninstall and purge, reporting any post-commit suppression warning.
+    pub fn uninstall_and_purge_with_outcome(
+        &self,
+        id: &PluginId,
+    ) -> Result<UninstallOutcome, LifecycleError> {
         self.remove_installed(id, true)
     }
 
-    fn remove_installed(&self, id: &PluginId, purge: bool) -> Result<PluginRecord, LifecycleError> {
+    fn remove_installed(
+        &self,
+        id: &PluginId,
+        purge: bool,
+    ) -> Result<UninstallOutcome, LifecycleError> {
         let result = self.store.update_installed_and_finalize(
             |scope, snapshot| {
                 let installed = open_installed(scope)?;
@@ -198,15 +226,17 @@ impl PluginLifecycle<'_> {
             |scope, snapshot| self.finalize_installed(scope, snapshot),
         );
         let record = self.complete(result)?;
-        if record.source_uri().scheme() == "https" {
-            // The uninstall is already committed; a suppression failure must not report it as failed.
-            if let Err(error) = self.store.suppress_auto_install(id) {
-                eprintln!(
-                    "warning: plugin {id} was uninstalled but auto-install suppression could not be recorded: {error}"
-                );
-            }
-        }
-        Ok(record)
+        let suppression_warning = if record.source_uri().scheme() == "https" {
+            self.store.suppress_auto_install(id).err().map(|error| {
+                format!("warning: plugin {id} was uninstalled but auto-install suppression could not be recorded: {error}")
+            })
+        } else {
+            None
+        };
+        Ok(UninstallOutcome {
+            record,
+            suppression_warning,
+        })
     }
 
     /// Repair an interrupted installed operation under the persistent registry lock.

@@ -27,13 +27,79 @@ mod read_runtime;
 mod sdk_query;
 mod stream;
 
+fn stream_help(args: &[String]) -> Option<&'static str> {
+    matches!(
+        noko_plugin_x_cli::reader_stream(args),
+        Ok(Some(noko_plugin_x_cli::ReaderStream::Help))
+    )
+    .then_some(noko_plugin_x_cli::STREAM_HELP)
+}
+
+fn explicit_help(args: &[String]) -> Option<&'static str> {
+    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
+        Some(noko_plugin_x_cli::READER_HELP)
+    } else {
+        stream_help(args)
+    }
+}
+
+fn generic_help(args: &[String]) -> bool {
+    if args
+        .last()
+        .is_some_and(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
+        return true;
+    }
+    if args.last().is_none_or(|arg| arg != "help") {
+        return false;
+    }
+    let command: Vec<&str> = args[..args.len() - 1].iter().map(String::as_str).collect();
+    matches!(
+        command.as_slice(),
+        [] | ["graphql", "query"]
+            | ["sdk-query"]
+            | ["collect"]
+            | ["digest"]
+            | ["stream", "sample"]
+            | ["stream", "filtered"]
+            | ["capabilities", "list"]
+            | ["health"]
+            | ["version"]
+    )
+}
+
+#[cfg(test)]
+mod help_regression_tests {
+    use super::*;
+    #[test]
+    fn stream_help_takes_precedence_and_trailing_help_is_not_a_flag() {
+        for flag in ["--help", "-h"] {
+            assert_eq!(
+                explicit_help(&[flag.to_owned()]),
+                Some(noko_plugin_x_cli::READER_HELP)
+            );
+            let args = vec!["stream".to_owned(), flag.to_owned()];
+            assert_eq!(explicit_help(&args), Some(noko_plugin_x_cli::STREAM_HELP));
+        }
+        assert!(generic_help(&["help".to_owned()]));
+        let args = vec![
+            "graphql".to_owned(),
+            "query".to_owned(),
+            "--document".to_owned(),
+            "help".to_owned(),
+        ];
+        assert!(!generic_help(&args));
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args
-        .last()
-        .is_some_and(|arg| matches!(arg.as_str(), "-h" | "--help" | "help"))
-    {
+    if let Some(help) = explicit_help(&args) {
+        println!("{help}");
+        return;
+    }
+    if generic_help(&args) {
         if args.len() > 1 {
             let command = args[..args.len() - 1]
                 .iter()
@@ -49,10 +115,6 @@ async fn main() {
         println!(
             "Usage: noko-x-reader <COMMAND> [OPTIONS]\n\nCommands: graphql query, sdk-query, collect, digest, stream sample, stream filtered, capabilities list, health, version"
         );
-        return;
-    }
-    if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
-        println!("{}", noko_plugin_x_cli::READER_HELP);
         return;
     }
     match noko_plugin_x_cli::reader_stream(&args) {

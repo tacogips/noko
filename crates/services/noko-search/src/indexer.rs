@@ -77,6 +77,7 @@ impl SearchIndex {
         let root = noko_fsafe::Root::open(&path, true, None)?;
         let (lifecycle_lock, _) = root.open_lock_file("lifecycle.lock", 0o600)?;
         lock_with_deadline(&lifecycle_lock, false, timeout)?;
+        let _ = root.open_lock_file("sync.lock", 0o600)?;
         let mut watermark = Watermark::open(&path.join("sync.sqlite"))?;
         let (expected, fields) = SearchSchema::build();
         let exists = path.join("meta.json").try_exists()?;
@@ -138,7 +139,10 @@ impl SearchIndex {
                 let name = name
                     .to_str()
                     .ok_or(SearchError::Invalid("invalid index filename"))?;
-                if name.starts_with("sync.sqlite") || name == "lifecycle.lock" {
+                if name.starts_with("sync.sqlite")
+                    || name == "lifecycle.lock"
+                    || name == "sync.lock"
+                {
                     continue;
                 }
                 if entry.file_type()?.is_file() {
@@ -216,6 +220,9 @@ impl SearchIndex {
         knowledge: &dyn KnowledgeStore,
         before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        let root = noko_fsafe::Root::open(&self.path, true, None)?;
+        let (sync_lock, _) = root.open_lock_file("sync.lock", 0o600)?;
+        lock_with_deadline(&sync_lock, true, std::time::Duration::from_secs(5))?;
         let mut task_seq = self.applied_seq("tasks")?;
         let mut knowledge_seq = self.applied_seq("knowledge")?;
         let mut writer = self.index.writer(50_000_000)?;

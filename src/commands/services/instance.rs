@@ -473,11 +473,15 @@ impl Invocation for Command {
                 })
                 .await;
                 match found {
-                    Ok(()) => client::request(
-                        &profile::root(&ctx.app_root, &selected_profile),
-                        &format!("{}.{}", self.family, self.op),
-                        &self.args(ctx),
-                    ),
+                    Ok(()) => {
+                        client::request(
+                            &profile::root(&ctx.app_root, &selected_profile),
+                            &format!("{}.{}", self.family, self.op),
+                            &self.args(ctx),
+                            &cancel,
+                        )
+                        .await
+                    }
                     Err(error) => Err(error),
                 }
             };

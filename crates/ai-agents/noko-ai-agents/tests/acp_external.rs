@@ -168,7 +168,6 @@ impl EventSink for CancellingSink {
         Box::pin(async { Ok(()) })
     }
 }
-
 #[tokio::test]
 async fn cancellation_during_prompt_closes_the_session() {
     let dir = tempfile::tempdir().unwrap();
@@ -223,7 +222,6 @@ for line in sys.stdin:
         session.close().await.unwrap();
     }
 }
-
 #[tokio::test]
 async fn unsolicited_prompt_response_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
@@ -360,14 +358,12 @@ async fn assert_stopped(fixture: &mut CustodyFixture) {
     .expect("managed process and descendant must stop");
     fixture.armed = false;
 }
-
 #[tokio::test]
 async fn dropping_session_stops_managed_process_and_descendant() {
     let (mut fixture, session) = custody_session().await;
     drop(session);
     assert_stopped(&mut fixture).await;
 }
-
 #[tokio::test]
 async fn dropping_session_after_cancelled_close_stops_descendant() {
     let (mut fixture, mut session) = custody_session().await;
@@ -869,3 +865,133 @@ for line in sys.stdin:
 
 #[path = "acp_external/handoff_size.rs"]
 mod handoff_size;
+
+struct WaitingQuestion(Arc<std::sync::atomic::AtomicBool>);
+impl ClientHandle for WaitingQuestion {
+    fn request_permission(
+        &self,
+        _: CancellationToken,
+        _: PermissionPrompt,
+    ) -> BoxFuture<'_, PermissionDecision> {
+        Box::pin(async { PermissionDecision::Cancelled })
+    }
+    fn request_question(
+        &self,
+        cancel: CancellationToken,
+        _: String,
+        _: Vec<String>,
+    ) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async move {
+            cancel.cancelled().await;
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            None
+        })
+    }
+}
+
+#[tokio::test]
+async fn peer_cancellation_interrupts_pending_question() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = dir.path().join("agent");
+    std::fs::write(&launcher, r##"#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get('method')
+    if method == 'initialize': result = {'protocolVersion':1}
+    elif method == 'session/new': result = {'sessionId':'test'}
+    elif method == 'session/prompt':
+        print(json.dumps({'jsonrpc':'2.0','id':88,'method':'session/request_question','params':{'sessionId':'test','prompt':'continue?','options':[]}}), flush=True)
+        print(json.dumps({'jsonrpc':'2.0','method':'$/cancel_request','params':{'requestId':88}}), flush=True)
+        reply = json.loads(sys.stdin.readline())
+        assert reply['error']['code'] == -32800
+        result = {'stopReason':'end_turn'}
+    else: continue
+    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':result}), flush=True)
+"##).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let executor = ConfinedAcpExecutor::new(
+        AcpBackend::Cursor,
+        launcher,
+        dir.path().into(),
+        Arc::new(noko_clock::SystemClock),
+    )
+    .unwrap();
+    let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut c = config(Vendor::CursorAcp);
+    c.permissions = PermissionMode::Ask;
+    let mut session = executor
+        .open_session(c, Arc::new(WaitingQuestion(seen.clone())))
+        .await
+        .unwrap();
+    let input = TurnInput {
+        prompt: "test".into(),
+        images: vec![],
+        output_schema: None,
+        model_override: None,
+        effort_override: None,
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        session.prompt(CancellationToken::new(), input, &Sink::default()),
+    )
+    .await;
+    assert!(
+        result.is_ok(),
+        "peer cancellation must unblock the question"
+    );
+    assert!(result.unwrap().is_ok());
+    assert!(seen.load(std::sync::atomic::Ordering::SeqCst));
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn active_turn_outlives_legacy_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = dir.path().join("agent");
+    std::fs::write(&launcher, r##"#!/usr/bin/python3
+import json, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get('method')
+    if method == 'initialize': result = {'protocolVersion':1}
+    elif method == 'session/new': result = {'sessionId':'test'}
+    elif method == 'session/prompt':
+        def chunk(text):
+            print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'test','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':text}}}}), flush=True)
+        chunk('before')
+        time.sleep(122)
+        chunk('after')
+        result = {'stopReason':'end_turn'}
+    else: continue
+    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':result}), flush=True)
+"##).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let executor = ConfinedAcpExecutor::new(
+        AcpBackend::Cursor,
+        launcher,
+        dir.path().into(),
+        Arc::new(noko_clock::SystemClock),
+    )
+    .unwrap();
+    let mut session = executor
+        .open_session(config(Vendor::CursorAcp), Arc::new(Client))
+        .await
+        .unwrap();
+    let input = TurnInput {
+        prompt: "test".into(),
+        images: vec![],
+        output_schema: None,
+        model_override: None,
+        effort_override: None,
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(135),
+        session.prompt(CancellationToken::new(), input, &Sink::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.result_text, "beforeafter");
+    session.close().await.unwrap();
+}

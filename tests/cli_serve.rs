@@ -633,3 +633,100 @@ fn csrf_token_bootstrap_protects_browser_mutations_and_is_process_local() {
         }
     }
 }
+
+#[test]
+fn serve_probes_work_for_loopback_ipv6_and_wildcard() {
+    for host in ["127.0.0.1", "::1", "0.0.0.0"] {
+        let home = short_socket::home();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run/simple");
+        let result = run(
+            home.path(),
+            &[
+                "run",
+                fixture.to_str().unwrap(),
+                "--mock-scenario",
+                fixture.join("scenario.json").to_str().unwrap(),
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let listing = run(home.path(), &["session", "list", "--output", "json"]);
+        assert!(listing.status.success());
+        let sessions: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
+        let id = sessions[0]["sessionId"].as_str().unwrap();
+        let server = Server::start_with(home, &["--host", host]);
+        for operation in ["status", "health", "overview", "graphql"] {
+            let output = run(server.home.path(), &["serve", operation]);
+            assert!(
+                output.status.success(),
+                "{host} {operation}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let dial = if host == "0.0.0.0" { "127.0.0.1" } else { host };
+        let authority = std::net::SocketAddr::new(dial.parse().unwrap(), server.port);
+        let body = r#"{"query":"{ __typename }"}"#;
+        let mut stream = TcpStream::connect(authority).unwrap();
+        write!(stream, "POST /graphql HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 401"), "{host}: {response}");
+        let config: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(server.home.path().join(".noko/serve-web.json")).unwrap(),
+        )
+        .unwrap();
+        let token = config["probe_token"].as_str().unwrap();
+        for (query, list) in [
+            ("{ workflowSessions }".to_owned(), true),
+            (format!("{{ workflowSession(sessionId: \"{id}\") }}"), false),
+        ] {
+            let body = serde_json::json!({"query": query}).to_string();
+            let mut stream = TcpStream::connect(authority).unwrap();
+            write!(stream, "POST /graphql HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            let value: serde_json::Value =
+                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            if list {
+                assert_eq!(
+                    value["data"]["workflowSessions"],
+                    serde_json::json!([]),
+                    "{value}"
+                );
+            } else {
+                assert_eq!(
+                    value["errors"][0]["extensions"]["code"], "SESSION_NOT_FOUND",
+                    "{value}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn graphql_probe_rejects_non_loopback_and_private_state_is_required() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = short_socket::home();
+    let dir = home.path().join(".noko");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("serve-web.json");
+    std::fs::write(
+        &path,
+        r#"{"host":"192.0.2.1","port":1234,"probe_token":"synthetic-secret"}"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let output = run(home.path(), &["serve", "graphql"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("local GraphQL probing requires a loopback or wildcard listener")
+    );
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!run(home.path(), &["serve", "health"]).status.success());
+}

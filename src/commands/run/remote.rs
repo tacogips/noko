@@ -16,6 +16,9 @@ pub(super) async fn run(
     };
     let local = [
         (args.mock_scenario.is_some(), "--mock-scenario"),
+        (!args.attachments.is_empty(), "--attach"),
+        (args.allow_git_commit, "--allow-git-commit"),
+        (args.allow_git_push, "--allow-git-push"),
         (args.session_store.is_some(), "--session-store"),
         (args.artifact_root.is_some(), "--artifact-root"),
         (args.working_dir.is_some(), "--working-dir"),
@@ -104,11 +107,7 @@ pub(super) async fn run(
     let stall = &args.stall;
     let stall_json = (stall != &Default::default()).then(|| json!({"enabled":stall.enabled,"checkIntervalSeconds":stall.check_interval_seconds,"stallThresholdSeconds":stall.stall_threshold_seconds,"nudgeGraceSeconds":stall.nudge_grace_seconds,"strategy":stall.strategy.map(|s| match s { noko_workflow::model::StallStrategy::Nudge => "NUDGE", noko_workflow::model::StallStrategy::Rerun => "RERUN" }),"nudgePrompt":stall.nudge_prompt,"maxNudges":stall.max_nudges,"maxHandoverRestarts":stall.max_handover_restarts}));
     let body = json!({"query":"mutation Run($input: ExecuteWorkflowInput!, $options: ExecuteWorkflowOptionsInput) { executeWorkflow(input: $input, options: $options) { sessionId status exitCode } }", "variables":{"input":{"workflowName":args.workflow_ref,"topic":args.topic,"runtimeVariables":variables,"nodePatch":args.node_patch,"maxSteps":args.max_steps,"maxConcurrency":args.max_concurrency,"maxLoopIterations":args.max_loop_iterations,"disableDefaultLoopGuard":args.disable_default_loop_guard.then_some(true),"defaultTimeoutMs":args.default_timeout_ms,"stallRecovery":stall_json},"options":{"entryStep":args.entry_step}}}).to_string().into_bytes();
-    let client = HttpxClient::new(ClientOptions {
-        timeout: Some(Duration::from_secs(30)),
-        redirect: RedirectPolicy::RefuseRedirects,
-        ..Default::default()
-    });
+    let client = HttpxClient::new(client_options(args.timeout_ms));
     let request = client.post_json(
         JsonPost {
             url: &url,
@@ -118,25 +117,34 @@ pub(super) async fn run(
         },
         cancel,
     );
+    let timed_out = || {
+        eprintln!("timed_out: server-side run continues");
+        if args.output.as_deref() == Some("json") {
+            println!(
+                "{}",
+                json!({"sessionId":null,"status":"timed_out","exitCode":1})
+            );
+        } else {
+            println!("timed_out");
+        }
+        ExitStatus::Failure
+    };
     let response = if let Some(ms) = args.timeout_ms {
         match tokio::time::timeout(Duration::from_millis(ms), request).await {
             Ok(result) => result,
-            Err(_) => {
-                eprintln!("timed_out: server-side run continues");
-                if args.output.as_deref() == Some("json") {
-                    println!(
-                        "{}",
-                        json!({"sessionId":null,"status":"timed_out","exitCode":1})
-                    );
-                } else {
-                    println!("timed_out");
-                }
-                return ExitStatus::Failure;
-            }
+            Err(_) => return timed_out(),
         }
     } else {
         request.await
     };
+    if let Err(noko_httpx::HttpxError::Transport { source, .. }) = &response
+        && (source.is::<tokio::time::error::Elapsed>()
+            || source
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut))
+    {
+        return timed_out();
+    }
     let response = match response {
         Ok(value) if (200..300).contains(&value.status) => value,
         _ => return fail("remote request failed", ExitStatus::Failure),
@@ -192,5 +200,27 @@ pub(super) async fn run(
         ExitStatus::Success
     } else {
         ExitStatus::Failure
+    }
+}
+
+fn client_options(timeout_ms: Option<u64>) -> ClientOptions {
+    ClientOptions {
+        timeout: timeout_ms.map(Duration::from_millis),
+        redirect: RedirectPolicy::RefuseRedirects,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_timeout_follows_explicit_option() {
+        assert_eq!(client_options(None).timeout, None);
+        assert_eq!(
+            client_options(Some(123)).timeout,
+            Some(Duration::from_millis(123))
+        );
     }
 }

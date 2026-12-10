@@ -214,7 +214,7 @@ pub fn remote_executor(
             )
             .map_err(|e| e.to_string())?,
         ),
-        result_artifacts: tokio::sync::Mutex::new(Default::default()),
+        result_artifacts: Arc::new(std::sync::Mutex::new(Default::default())),
     });
     let node = node
         .with_handler(adapter.clone())

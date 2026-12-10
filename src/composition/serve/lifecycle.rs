@@ -30,6 +30,15 @@ pub(super) struct ServeLifecycle {
     handoff: Arc<control::HandoffService>,
 }
 
+struct ServeTransport {
+    probe_token: Option<String>,
+    application: Arc<HttpApplication>,
+    listener: tokio::net::TcpListener,
+    monitor_store: Arc<noko_store_sqlite::SqliteStore>,
+    resume_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    monitor_notifier: Arc<monitor_resume::ResumeNotifier>,
+}
+
 pub(super) async fn run(
     ctx: &Composition,
     mut options: ServeOptions,
@@ -52,6 +61,11 @@ pub(super) async fn run(
     let bound = listener.local_addr().map_err(|e| e.to_string())?;
     options.host = bound.ip().to_string();
     options.port = bound.port();
+    let probe_token = if bound.ip().is_loopback() || bound.ip().is_unspecified() {
+        Some(String::from_utf8(noko_server::mint_csrf_token()?).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     let registry = PluginInvocationRegistry::new();
     let (resume_tx, resume_rx) = tokio::sync::mpsc::unbounded_channel();
     let (application, monitor_store, monitor_notifier) = build_application(
@@ -61,6 +75,7 @@ pub(super) async fn run(
         cancel.clone(),
         resume_tx,
         handoff.clone(),
+        probe_token.clone(),
     )
     .await?;
     let supervisor =
@@ -77,13 +92,14 @@ pub(super) async fn run(
             options,
             paths,
             registry,
-            (
+            ServeTransport {
+                probe_token,
                 application,
                 listener,
                 monitor_store,
                 resume_rx,
                 monitor_notifier,
-            ),
+            },
         )
         .await
 }
@@ -160,6 +176,7 @@ async fn build_application(
     cancel: CancellationToken,
     resume_tx: tokio::sync::mpsc::UnboundedSender<String>,
     handoff: Arc<control::HandoffService>,
+    probe_token: Option<String>,
 ) -> Result<
     (
         Arc<HttpApplication>,
@@ -168,7 +185,16 @@ async fn build_application(
     ),
     String,
 > {
-    super::application::build(ctx, options, registry, cancel, resume_tx, handoff).await
+    super::application::build(
+        ctx,
+        options,
+        registry,
+        cancel,
+        resume_tx,
+        handoff,
+        probe_token,
+    )
+    .await
 }
 
 impl ServeLifecycle {
@@ -179,15 +205,16 @@ impl ServeLifecycle {
         mut options: ServeOptions,
         paths: HostPaths,
         registry: PluginInvocationRegistry,
-        transport: (
-            Arc<HttpApplication>,
-            tokio::net::TcpListener,
-            Arc<noko_store_sqlite::SqliteStore>,
-            tokio::sync::mpsc::UnboundedReceiver<String>,
-            Arc<monitor_resume::ResumeNotifier>,
-        ),
+        transport: ServeTransport,
     ) -> Result<(), String> {
-        let (application, listener, monitor_store, resume_rx, monitor_notifier) = transport;
+        let ServeTransport {
+            probe_token,
+            application,
+            listener,
+            monitor_store,
+            resume_rx,
+            monitor_notifier,
+        } = transport;
         let bound = listener.local_addr().map_err(|e| e.to_string())?;
         let bind_paths = socket_bind_paths(original_ctx, &paths)?;
         let private = sockets::bind(&paths, &bind_paths, &options.profile)?;
@@ -272,6 +299,7 @@ impl ServeLifecycle {
         let cancel = self.cancel.clone();
         let token = private.token;
         let handoff = self.handoff.clone();
+        let executable = ctx.executable.clone();
         self.supervisor.spawn(
             "control",
             RestartPolicy::Never,
@@ -284,6 +312,7 @@ impl ServeLifecycle {
                 let token = token.clone();
                 let cancel = cancel.clone();
                 let handoff = handoff.clone();
+                let executable = executable.clone();
                 Box::pin(async move {
                     control::serve(
                         listener.ok_or("listener already taken")?,
@@ -291,6 +320,7 @@ impl ServeLifecycle {
                         state,
                         cancel,
                         handoff,
+                        executable,
                     )
                     .await
                 })
@@ -305,6 +335,7 @@ impl ServeLifecycle {
             "host": bound.ip().to_string(),
             "port": bound.port(),
             "pid": std::process::id(),
+            "probe_token": probe_token.as_deref(),
         }))
         .map_err(|e| e.to_string())?;
         {

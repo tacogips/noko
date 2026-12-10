@@ -50,15 +50,10 @@ impl RoutineProvider {
             operations: Arc::new(Semaphore::new(ROUTINE_OPERATION_SLOTS)),
         }
     }
-    async fn with_service<T: Send + 'static>(
-        self: &Arc<Self>,
-        operation: impl FnOnce(&mut RoutineService<'_>) -> async_graphql::Result<T> + Send + 'static,
-    ) -> async_graphql::Result<T> {
-        self.with_service_as(None, operation).await
-    }
     async fn with_service_as<T: Send + 'static>(
         self: &Arc<Self>,
         principal: Option<RegistryPrincipal>,
+        enforce_owner: bool,
         operation: impl FnOnce(&mut RoutineService<'_>) -> async_graphql::Result<T> + Send + 'static,
     ) -> async_graphql::Result<T> {
         let provider = Arc::clone(self);
@@ -66,6 +61,7 @@ impl RoutineProvider {
             let mut store = Adapter {
                 store: &provider.store,
                 root: &provider.store_root,
+                enforce_owner,
                 owner: principal
                     .as_ref()
                     .filter(|p| !p.id.trim().is_empty())
@@ -135,6 +131,7 @@ struct Adapter<'a> {
     store: &'a SqliteStore,
     root: &'a str,
     owner: Option<&'a str>,
+    enforce_owner: bool,
 }
 impl RoutineStore for Adapter<'_> {
     fn routine_store_root(&self) -> &str {
@@ -142,12 +139,23 @@ impl RoutineStore for Adapter<'_> {
     }
     fn load(&self, id: &str) -> Result<Option<RoutineRecord>, String> {
         self.store
-            .transaction(|tx| db::get(tx, id))
+            .transaction(|tx| {
+                if self.enforce_owner && db::owner(tx, id)?.as_deref() != self.owner {
+                    return Ok(None);
+                }
+                db::get(tx, id)
+            })
             .map_err(|e| e.to_string())
     }
     fn list(&self, filter: &RoutineFilter) -> Result<Vec<RoutineRecord>, String> {
         self.store
-            .transaction(|tx| db::list(tx, filter))
+            .transaction(|tx| {
+                db::list_owned(
+                    tx,
+                    filter,
+                    if self.enforce_owner { self.owner } else { None },
+                )
+            })
             .map_err(|e| e.to_string())
     }
     fn owner(&self, id: &str) -> Result<Option<String>, String> {
@@ -164,6 +172,12 @@ impl RoutineStore for Adapter<'_> {
         let changed = self
             .store
             .immediate_transaction(|tx| {
+                if self.enforce_owner
+                    && expected.is_some()
+                    && db::owner(tx, id)?.as_deref() != self.owner
+                {
+                    return Ok(false);
+                }
                 if db::get(tx, id)?.as_ref() != expected {
                     return Ok(false);
                 }
@@ -454,6 +468,25 @@ fn gate(
     }
     Ok(())
 }
+fn caller(ctx: &Context<'_>) -> async_graphql::Result<(Option<RegistryPrincipal>, bool)> {
+    let authority = ctx.data::<RoutinePrincipal>()?;
+    let authenticated = ctx
+        .data_opt::<crate::console::ConsolePrincipal>()
+        .is_some_and(|c| c.authenticated);
+    let principal = ctx
+        .data_opt::<RegistryPrincipal>()
+        .filter(|p| p.locally_trusted || authenticated)
+        .cloned();
+    let trusted = principal.as_ref().is_some_and(|p| p.locally_trusted);
+    if !trusted && !authenticated {
+        return Err(error("UNAUTHENTICATED", "Routine owner identity required"));
+    }
+    let enforce_owner = !trusted && !authority.scope.allows(Scope::Admin);
+    if enforce_owner && principal.as_ref().is_none_or(|p| p.id.trim().is_empty()) {
+        return Err(error("UNAUTHENTICATED", "Routine owner identity required"));
+    }
+    Ok((principal, enforce_owner))
+}
 fn result(
     value: Result<RoutineMutationResult, RoutineServiceError>,
 ) -> async_graphql::Result<MutationPayload> {
@@ -487,6 +520,7 @@ impl RoutineQuery {
         ctx: &Context<'_>,
         filter: Option<Filter>,
     ) -> async_graphql::Result<ListPayload> {
+        let (principal, enforce_owner) = caller(ctx)?;
         gate(
             ctx,
             false,
@@ -514,7 +548,7 @@ impl RoutineQuery {
             .validate()
             .map_err(|_| error("INVALID_ROUTINE", "invalid limit"))?;
         self.0
-            .with_service(move |service| {
+            .with_service_as(principal, enforce_owner, move |service| {
                 let records = service
                     .list_filtered(&filter)
                     .map_err(|_| error("ROUTINE_IO_FAILURE", "routine list failed"))?;
@@ -535,9 +569,10 @@ impl RoutineQuery {
         routine_id: String,
         routine_store_root: Option<String>,
     ) -> async_graphql::Result<QueryPayload> {
+        let (principal, enforce_owner) = caller(ctx)?;
         gate(ctx, false, routine_store_root.is_some(), Scope::Read)?;
         self.0
-            .with_service(move |service| {
+            .with_service_as(principal, enforce_owner, move |service| {
                 let record = service
                     .get(&routine_id)
                     .map_err(|_| error("INVALID_ROUTINE", "routine not found"))?;
@@ -616,7 +651,9 @@ impl RoutineMutation {
             })
             .cloned();
         self.0
-            .with_service_as(principal, move |service| result(service.create(record)))
+            .with_service_as(principal, false, move |service| {
+                result(service.create(record))
+            })
             .await
     }
     async fn complete_routine(
@@ -624,23 +661,15 @@ impl RoutineMutation {
         ctx: &Context<'_>,
         input: CompleteInput,
     ) -> async_graphql::Result<MutationPayload> {
+        let (principal, enforce_owner) = caller(ctx)?;
         gate(
             ctx,
             false,
             input.routine_store_root.is_some(),
             Scope::Operate,
         )?;
-        let principal = ctx
-            .data_opt::<RegistryPrincipal>()
-            .filter(|p| {
-                p.locally_trusted
-                    || ctx
-                        .data_opt::<crate::console::ConsolePrincipal>()
-                        .is_some_and(|c| c.authenticated)
-            })
-            .cloned();
         self.0
-            .with_service_as(principal, move |service| {
+            .with_service_as(principal, enforce_owner, move |service| {
                 result(service.complete_with_note(&input.routine_id, input.note))
             })
             .await
@@ -650,6 +679,7 @@ impl RoutineMutation {
         ctx: &Context<'_>,
         input: StatusInput,
     ) -> async_graphql::Result<MutationPayload> {
+        let (principal, enforce_owner) = caller(ctx)?;
         gate(
             ctx,
             false,
@@ -657,7 +687,7 @@ impl RoutineMutation {
             Scope::Operate,
         )?;
         self.0
-            .with_service(move |service| {
+            .with_service_as(principal, enforce_owner, move |service| {
                 result(service.set_status(&input.routine_id, input.status.into()))
             })
             .await
@@ -667,6 +697,7 @@ impl RoutineMutation {
         ctx: &Context<'_>,
         input: OverlapInput,
     ) -> async_graphql::Result<MutationPayload> {
+        let (principal, enforce_owner) = caller(ctx)?;
         gate(
             ctx,
             false,
@@ -679,7 +710,9 @@ impl RoutineMutation {
             input.max_concurrent_runs,
         );
         self.0
-            .with_service(move |service| result(service.set_overlap(&input.routine_id, &settings)))
+            .with_service_as(principal, enforce_owner, move |service| {
+                result(service.set_overlap(&input.routine_id, &settings))
+            })
             .await
     }
     async fn delete_routine(
@@ -687,6 +720,7 @@ impl RoutineMutation {
         ctx: &Context<'_>,
         input: DeleteInput,
     ) -> async_graphql::Result<MutationPayload> {
+        let (principal, enforce_owner) = caller(ctx)?;
         gate(
             ctx,
             false,
@@ -694,7 +728,9 @@ impl RoutineMutation {
             Scope::Operate,
         )?;
         self.0
-            .with_service(move |service| result(service.delete(&input.routine_id)))
+            .with_service_as(principal, enforce_owner, move |service| {
+                result(service.delete(&input.routine_id))
+            })
             .await
     }
 }

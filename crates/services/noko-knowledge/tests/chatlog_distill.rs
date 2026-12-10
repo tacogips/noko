@@ -218,3 +218,64 @@ fn distill_title_is_capped_on_character_boundary() {
     };
     assert_eq!(store.get_note(id).unwrap().unwrap().title, "a".repeat(199));
 }
+
+#[test]
+fn reserved_owner_topic_is_rejected_for_archive_and_distill() {
+    let (_dir, store) = setup();
+    let source = archive(&store);
+    let mut req = request(source);
+    req.topic = Some("owner:local".into());
+    assert!(matches!(
+        store.distill_into_category(req),
+        Err(KnowledgeError::Invalid(_))
+    ));
+    let result = store.archive_chat_log(ChatLogArchive {
+        library: "lib".into(),
+        notebook: "book".into(),
+        thread_ref: "reserved".into(),
+        topic: Some("owner:local".into()),
+        transcript: vec!["human: hello".into()],
+        linked_artifact_refs: vec![],
+    });
+    assert!(matches!(result, Err(KnowledgeError::Invalid(_))));
+}
+
+#[test]
+fn concurrent_store_handles_persist_upserts_and_distillations() {
+    let (dir, first) = setup();
+    let source = archive(&first);
+    let root_path = dir.path().canonicalize().unwrap();
+    let second = SqliteKnowledgeStore::open(
+        root_path.join("knowledge.sqlite"),
+        Root::open(&root_path, true, None).unwrap(),
+        Redactor::new(),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let workers: Vec<_> = [first, second]
+        .into_iter()
+        .enumerate()
+        .map(|(worker, store)| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                for n in 0..20 {
+                    let mut input = note(Provenance::Ai);
+                    input.body_markdown = format!("# Upsert {worker}-{n}\ncontent");
+                    store.upsert_note(input).unwrap();
+                    let mut input = request(source);
+                    input.title = format!("Distill {worker}-{n}");
+                    input.body_markdown = format!("# Distill {worker}-{n}\ncontent");
+                    store.distill_into_category(input).unwrap();
+                }
+                store
+            })
+        })
+        .collect();
+    let stores: Vec<_> = workers
+        .into_iter()
+        .map(|thread| thread.join().unwrap())
+        .collect();
+    assert_eq!(stores[0].list_notes().unwrap().len(), 81);
+}

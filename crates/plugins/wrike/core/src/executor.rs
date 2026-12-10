@@ -198,7 +198,9 @@ impl HttpExecutor {
                 None
             },
             |request| {
-                transport.send_with_route(request, &cancel, true, |mut request| {
+                transport.send_with_route(request, &cancel, true, |request| {
+                    #[cfg(debug_assertions)]
+                    let mut request = request;
                     #[cfg(debug_assertions)]
                     if let Some(origin) = &self.test_origin {
                         let suffix = request

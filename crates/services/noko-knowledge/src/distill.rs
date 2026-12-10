@@ -5,8 +5,9 @@ use crate::{
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 pub(crate) fn distill(store: &SqliteKnowledgeStore, req: DistillRequest) -> Result<DistillOutcome> {
+    notes::validate_topic(req.topic.as_deref())?;
     let mut db = store.lock()?;
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let source = notes::get(&tx, req.source_chat_log)?.ok_or(KnowledgeError::NotFound)?;
     if source.category != NoteCategory::ChatLog {
         return Err(KnowledgeError::Invalid("source must be a chat log"));

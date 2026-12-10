@@ -1,6 +1,6 @@
 //! Tracker delivery through approved reader and writer tools.
 use super::transport::{RemoteError, TrackerTransport, WrikeConfig};
-use noko_procrun::{CommandSpec, ProcessRunner, SystemProcessRunner};
+use noko_procrun::{CommandSpec, ProcessRunner, ProcrunError, ShutdownProof, SystemProcessRunner};
 use noko_specialist::{delivery::OutboxHead, store::SqliteSpecialistStore};
 use std::{collections::BTreeSet, future::Future, path::PathBuf, pin::Pin};
 use tokio_util::sync::CancellationToken;
@@ -61,10 +61,23 @@ impl Tracker<'_> {
         spec.stderr_limit = Some(64 * 1024);
         spec.output_limit = Some(1024 * 1024);
         spec.deadline = Some(chrono::Utc::now() + chrono::Duration::seconds(30));
-        let result = SystemProcessRunner
-            .run(spec, self.cancel.clone())
-            .await
-            .map_err(|_| RemoteError::Uncertain)?;
+        let report = SystemProcessRunner
+            .run_with_shutdown(spec, self.cancel.clone())
+            .await;
+        let result = report
+            .result
+            .map_err(|error| match (report.shutdown, error) {
+                (
+                    ShutdownProof::NeverStarted,
+                    ProcrunError::InvalidCommand(_)
+                    | ProcrunError::Launch(_)
+                    | ProcrunError::Unsupported,
+                ) => RemoteError::Permanent,
+                (ShutdownProof::NeverStarted, ProcrunError::Cancelled) => {
+                    RemoteError::Retryable(None)
+                }
+                _ => RemoteError::Uncertain,
+            })?;
         if result.exit_code != 0 || result.signaled || result.truncated {
             return Err(RemoteError::Uncertain);
         }
@@ -237,5 +250,45 @@ mod tests {
             .await;
         assert!(result.is_err());
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn never_started_failures_distinguish_launch_and_cancellation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let tool = dir.path().join("noko-wrike-writer");
+        std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let db = noko_store_sqlite::SqliteStore::from_database(
+            noko_store_sqlite::schema::open(&dir.path().canonicalize().unwrap()).unwrap(),
+        );
+        let store = SqliteSpecialistStore::new(&db);
+        let config = WrikeConfig {
+            folder_id: "folder".into(),
+            status_by_lifecycle: Default::default(),
+        };
+        let env = noko_sandbox::EnvMap::new();
+        let cancel = CancellationToken::new();
+        let tracker = Tracker {
+            config: &config,
+            store: &store,
+            directory: Some(dir.path().to_path_buf()),
+            env: &env,
+            cancel: cancel.clone(),
+        };
+        assert!(matches!(
+            tracker
+                .query("noko-wrike-writer", "query", serde_json::json!({}))
+                .await,
+            Err(RemoteError::Permanent)
+        ));
+        cancel.cancel();
+        assert!(matches!(
+            tracker
+                .query("noko-wrike-writer", "query", serde_json::json!({}))
+                .await,
+            Err(RemoteError::Retryable(None))
+        ));
     }
 }

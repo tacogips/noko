@@ -7,7 +7,7 @@ async fn main() {
     if let Ok(origin) = std::env::var("NOKO_INSTAGRAM_MOCK_ORIGIN") {
         noko_plugin_instagram_core::transport::set_mock_origin(origin);
     }
-    if args == ["--version"] {
+    if is_version(&args) {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return;
     }
@@ -70,5 +70,19 @@ async fn main() {
             eprintln!("{}", noko_plugin_instagram_cli::error(code, code));
             std::process::exit(status);
         }
+    }
+}
+
+fn is_version(args: &[String]) -> bool {
+    matches!(args, [flag] if flag == "--version" || flag == "-V")
+}
+
+#[cfg(test)]
+mod version_tests {
+    #[test]
+    fn short_and_long_version_use_same_output_path() {
+        assert!(super::is_version(&["-V".into()]));
+        assert!(super::is_version(&["--version".into()]));
+        assert!(!super::is_version(&["version".into()]));
     }
 }

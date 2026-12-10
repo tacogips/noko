@@ -425,3 +425,72 @@ async fn action_implicitly_acquires_plugin() {
     let result = f.run(&server, &["plugin", "action", "fixture", "read"]);
     assert_eq!(result.status.code(), Some(37), "{result:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uninstall_reports_corrupt_suppression_file() {
+    let server = MockServer::start().await;
+    let f = Fixture::new("", false, false, true);
+    f.config("");
+    f.mocks(&server, 1, 1).await;
+    assert!(
+        f.run(&server, &["plugin", "download", "fixture"])
+            .status
+            .success()
+    );
+    private_file(
+        &f.home.join(".noko/plugins/auto-install-suppressed.json"),
+        "invalid json",
+    );
+    let result = f.run(&server, &["plugin", "uninstall", "fixture"]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("auto-install suppression could not be recorded"),
+        "{result:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_from_home_accepts_user_catalog() {
+    let server = MockServer::start().await;
+    let f = Fixture::new("", false, false, true);
+    f.config("");
+    f.mocks(&server, 1, 1).await;
+    let result = Command::new(env!("CARGO_BIN_EXE_noko"))
+        .args(["plugin", "download", "fixture"])
+        .env("HOME", &f.home)
+        .env("NOKO_STATE_DIR", f.home.join("state"))
+        .env(
+            "NOKO_PLUGIN_REGISTRY_URL",
+            format!("{}/index.json", server.uri()),
+        )
+        .current_dir(&f.home)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn official_action_fails_closed_without_provisioned_official_keys() {
+    let server = MockServer::start().await;
+    let mut f = Fixture::new(
+        "[[actions]]\nname='read'\nexecutable='bin/run'\nworkflow_ids=['noko/fixture-read']",
+        false,
+        false,
+        true,
+    );
+    f.index["registry"]["id"] = json!("default");
+    f.index["packages"][0]["pluginRelease"]["registryId"] = json!("default");
+    private_file(
+        &f.home.join(".noko/config.toml"),
+        "[plugin.catalog]\nregistry_id='default'\nurl='https://catalog.example/index.json'\nkeys=[]\n",
+    );
+    f.mocks(&server, 1, 0).await;
+    let result = f.run(&server, &["plugin", "action", "fixture", "read"]);
+    assert!(!result.status.success(), "{result:?}");
+    assert!(
+        !f.home
+            .join(".noko/plugins/verified-releases/fixture.json")
+            .exists()
+    );
+}

@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use noko_acp::{
     conn::{AdmissionFuture, Conn, ConnHandler, Disposition, HandlerError, NotificationFuture},
-    transport::new_memory_pipe,
+    transport::{Transport, new_memory_pipe},
     wire::{AcpError, Dialect, ErrorCode, RequestId},
 };
 use serde_json::{Value, json};
@@ -104,4 +104,28 @@ async fn close_fails_pending_call() {
     assert_eq!(error.code, -32603);
     assert_eq!(error.message, "connection closed");
     peer.close().await;
+}
+
+#[tokio::test]
+async fn silent_peer_cancellation_finishes_without_closing_connection() {
+    let (a, b) = new_memory_pipe(4);
+    let handler = Arc::new(Handler {
+        admitted: Arc::new(Notify::new()),
+        protocol_error: false,
+    });
+    let caller = Conn::new(Arc::new(a), Dialect::acp(), handler, None);
+    let cancel = CancellationToken::new();
+    let call = caller.call(&cancel, "silent", json!({}));
+    tokio::pin!(call);
+    tokio::select! {
+        line = b.read_line() => { assert!(line.unwrap().is_some()); }
+        _ = &mut call => panic!("call completed before request"),
+    }
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), call)
+        .await
+        .unwrap();
+    assert_eq!(result.unwrap_err().code, -32800);
+    caller.notify("still-open", json!({})).unwrap();
+    caller.close().await;
 }

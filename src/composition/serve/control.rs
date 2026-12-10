@@ -29,6 +29,7 @@ pub(super) async fn serve(
     state: Arc<ServeState>,
     cancel: CancellationToken,
     handoff: Arc<HandoffService>,
+    executable: std::path::PathBuf,
 ) -> Result<(), String> {
     let token = Arc::new(token);
     let mut tasks = tokio::task::JoinSet::new();
@@ -43,13 +44,15 @@ pub(super) async fn serve(
                 let state = state.clone();
                 let child = cancel.child_token();
                 let handoff = handoff.clone();
+                let executable = executable.clone();
                 tasks.spawn(async move {
                     connection(stream, &child, |line| {
                         let token = token.clone();
                         let state = state.clone();
                         let child = child.clone();
                         let handoff = handoff.clone();
-                        async move { request(&line, &token, &state, &child, &handoff).await }
+                        let executable = executable.clone();
+                        async move { request_with_runtime(&line, &token, &state, &child, &handoff, Some(executable)).await }
                     }).await;
                     child.cancel();
                 });
@@ -136,12 +139,24 @@ async fn connection_observed<F, Fut, O>(
     }
 }
 
+#[cfg(test)]
 async fn request(
     line: &[u8],
     token: &str,
     state: &ServeState,
     cancel: &CancellationToken,
     handoff: &HandoffService,
+) -> Value {
+    request_with_runtime(line, token, state, cancel, handoff, None).await
+}
+
+async fn request_with_runtime(
+    line: &[u8],
+    token: &str,
+    state: &ServeState,
+    cancel: &CancellationToken,
+    handoff: &HandoffService,
+    executable: Option<std::path::PathBuf>,
 ) -> Value {
     let parsed: Value = match serde_json::from_slice(line) {
         Ok(value) => value,
@@ -167,11 +182,16 @@ async fn request(
         };
     }
     if let Some(response) = handoff
-        .dispatch(
+        .dispatch_with_optional_runtime(
             op,
             parsed.get("args").unwrap_or(&Value::Null),
             &state.app_root,
             &state.project_root,
+            executable.map(|executable| super::tui_plugin::PluginRuntime {
+                registry: state.execution.registry.clone(),
+                executable,
+                cancel: cancel.clone(),
+            }),
         )
         .await
     {
@@ -229,6 +249,43 @@ impl HandoffService {
         app_root: &std::path::Path,
         project_root: &std::path::Path,
     ) -> Option<Value> {
+        self.dispatch_with_optional_runtime(op, args, app_root, project_root, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_with_plugin_runtime(
+        &self,
+        op: &str,
+        args: &Value,
+        app_root: &std::path::Path,
+        project_root: &std::path::Path,
+        registry: noko_plugin::invocation::PluginInvocationRegistry,
+        executable: std::path::PathBuf,
+        cancel: CancellationToken,
+    ) -> Option<Value> {
+        self.dispatch_with_optional_runtime(
+            op,
+            args,
+            app_root,
+            project_root,
+            Some(super::tui_plugin::PluginRuntime {
+                registry,
+                executable,
+                cancel,
+            }),
+        )
+        .await
+    }
+
+    async fn dispatch_with_optional_runtime(
+        &self,
+        op: &str,
+        args: &Value,
+        app_root: &std::path::Path,
+        project_root: &std::path::Path,
+        runtime: Option<super::tui_plugin::PluginRuntime>,
+    ) -> Option<Value> {
         let read_thread = |thread: &str| {
             let thread = thread.parse().map_err(|_| "HANDOFF_INVALID_THREAD")?;
             let clock: Arc<dyn noko_clock::Clock> = Arc::new(noko_clock::SystemClock);
@@ -252,7 +309,15 @@ impl HandoffService {
             redactor: &self.redactor,
             env: &self.env,
         };
-        tui_dispatch_with_handoff(op, args, app_root, project_root, Some(&context)).await
+        tui_dispatch_with_runtime(
+            op,
+            args,
+            app_root,
+            project_root,
+            Some(&context),
+            runtime.as_ref(),
+        )
+        .await
     }
 }
 
@@ -280,12 +345,24 @@ pub(crate) struct HandoffContext<'a> {
 }
 
 /// Dispatch with an injectable host-owned ACP registry and canonical thread producer.
+#[cfg(test)]
 pub(crate) async fn tui_dispatch_with_handoff(
     op: &str,
     args: &Value,
     app_root: &std::path::Path,
     project_root: &std::path::Path,
     handoff: Option<&HandoffContext<'_>>,
+) -> Option<Value> {
+    tui_dispatch_with_runtime(op, args, app_root, project_root, handoff, None).await
+}
+
+async fn tui_dispatch_with_runtime(
+    op: &str,
+    args: &Value,
+    app_root: &std::path::Path,
+    project_root: &std::path::Path,
+    handoff: Option<&HandoffContext<'_>>,
+    runtime: Option<&super::tui_plugin::PluginRuntime>,
 ) -> Option<Value> {
     #[cfg(test)]
     transport_tests::observe(app_root, op, args);
@@ -326,6 +403,7 @@ pub(crate) async fn tui_dispatch_with_handoff(
                 op,
                 args,
                 handoff.map(|h| h.env).unwrap_or(&Default::default()),
+                runtime,
             )
             .await
         }

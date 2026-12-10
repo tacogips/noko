@@ -13,6 +13,20 @@ async fn listener() -> TcpListener {
     TcpListener::bind("127.0.0.1:0").await.unwrap()
 }
 
+async fn read_request_headers(socket: &mut tokio::net::TcpStream) {
+    let mut request = [0_u8; 16 * 1024];
+    let mut used = 0;
+    loop {
+        assert!(used < request.len(), "request headers exceed limit");
+        let n = socket.read(&mut request[used..]).await.unwrap();
+        assert!(n > 0, "EOF before complete request headers");
+        used += n;
+        if request[..used].windows(4).any(|part| part == b"\r\n\r\n") {
+            return;
+        }
+    }
+}
+
 fn executor(listener: &TcpListener) -> StreamExecutor {
     StreamExecutor::with_client(
         format!("http://{}", listener.local_addr().unwrap()),
@@ -258,7 +272,10 @@ async fn silent_server_hits_header_timeout() {
         &token,
         |_| Ok(()),
     );
-    let (_socket, result) = tokio::join!(server, run);
+    let (_socket, result) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(server, run) })
+            .await
+            .expect("header timeout wall-clock guard");
     assert_eq!(result, Err(StreamError::Transport));
 }
 
@@ -301,4 +318,78 @@ async fn successful_responses_reset_the_reconnect_attempt_counter() {
         *clock.waits.lock().unwrap(),
         vec![Duration::from_secs(1); 4]
     );
+}
+
+#[tokio::test]
+async fn persistent_reconnect_failures_end_with_transport_error() {
+    let listener = listener().await;
+    let clock = Arc::new(RecordingClock {
+        waits: Default::default(),
+    });
+    let executor = executor(&listener)
+        .with_clock(clock)
+        .with_header_timeout(Duration::from_secs(7200));
+    let server = async {
+        for round in 0..6 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request_headers(&mut socket).await;
+            if round == 0 {
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{\"id\":1}\n")
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    let token = Secret::new("fixture".into());
+    let run = executor.run(
+        StreamKind::Sample,
+        2,
+        Duration::from_secs(3600),
+        &token,
+        |_| Ok(()),
+    );
+    let (_, result) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(server, run) })
+            .await
+            .expect("failure cap must terminate");
+    assert_eq!(result, Err(StreamError::Transport));
+}
+
+#[tokio::test]
+async fn successful_reconnect_resets_failure_streak() {
+    let listener = listener().await;
+    let clock = Arc::new(RecordingClock {
+        waits: Default::default(),
+    });
+    let executor = executor(&listener)
+        .with_clock(clock.clone())
+        .with_header_timeout(Duration::from_secs(7200));
+    let server = async {
+        for round in 0..11 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request_headers(&mut socket).await;
+            if round == 0 || round == 5 || round == 10 {
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{\"id\":1}\n")
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    let token = Secret::new("fixture".into());
+    let run = executor.run(
+        StreamKind::Sample,
+        3,
+        Duration::from_secs(3600),
+        &token,
+        |_| Ok(()),
+    );
+    let (_, result) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(server, run) })
+            .await
+            .expect("reconnect guard");
+    assert_eq!(result, Ok(()));
+    let waits = clock.waits.lock().unwrap();
+    assert_eq!(&waits[..5], &waits[5..10]);
 }

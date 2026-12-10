@@ -714,7 +714,12 @@ impl PluginCommand {
                 let id = PluginId::parse(&self.args[0]).map_err(|e| e.to_string())?;
                 match self.operation.as_str() {
                     "uninstall" => {
-                        lifecycle.uninstall(&id).map_err(|e| e.to_string())?;
+                        let outcome = lifecycle
+                            .uninstall_with_outcome(&id)
+                            .map_err(|e| e.to_string())?;
+                        if let Some(warning) = outcome.suppression_warning {
+                            eprintln!("{warning}");
+                        }
                     }
                     "unlink" => {
                         lifecycle.unlink(&id).map_err(|e| e.to_string())?;

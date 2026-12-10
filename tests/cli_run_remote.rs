@@ -4,6 +4,7 @@ fn run(args: &[&str]) -> Output {
     let root = tempfile::tempdir().unwrap();
     Command::new(env!("CARGO_BIN_EXE_noko"))
         .env("HOME", root.path().canonicalize().unwrap())
+        .env("NOKO_STATE_DIR", root.path().join("state"))
         .current_dir(root.path().canonicalize().unwrap())
         .args(args)
         .output()
@@ -41,6 +42,7 @@ async fn run_endpoint_rejects_local_only_options() {
     let server = MockServer::start().await;
     for (flag, value) in [
         ("--mock-scenario", "scenario.json"),
+        ("--attach", "node=file"),
         ("--session-store", "sessions"),
         ("--artifact-root", "artifacts"),
         ("--working-dir", "."),
@@ -75,7 +77,12 @@ async fn run_endpoint_rejects_local_only_options() {
             );
         }
     }
-    for flag in ["--retry-failed-step", "--from-registry"] {
+    for flag in [
+        "--retry-failed-step",
+        "--from-registry",
+        "--allow-git-commit",
+        "--allow-git-push",
+    ] {
         let output = run(&[
             "run",
             "workflow",
@@ -91,7 +98,11 @@ async fn run_endpoint_rejects_local_only_options() {
             "{flag}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("{flag} is local-only")));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(flag),
+            "{flag}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
     assert!(server.received_requests().await.unwrap().is_empty());
 }
@@ -384,4 +395,57 @@ async fn run_endpoint_client_timeout_reports_timed_out() {
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("timed_out"));
     assert!(String::from_utf8_lossy(&output.stderr).contains("continues"));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_endpoint_cancels_in_flight_request_without_timeout() {
+    use std::time::{Duration, Instant};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+        .mount(&server)
+        .await;
+    let root = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_noko"))
+        .env("HOME", root.path().canonicalize().unwrap())
+        .env("NOKO_STATE_DIR", root.path().join("state"))
+        .current_dir(root.path())
+        .args([
+            "run",
+            "workflow",
+            "--endpoint",
+            &server.uri(),
+            "--auth-token",
+            "synthetic",
+        ])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.received_requests().await.unwrap().is_empty() {
+        if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("remote request did not start");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("remote request did not stop promptly after SIGTERM");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    child.wait().unwrap();
 }

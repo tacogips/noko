@@ -72,9 +72,16 @@ Record focused red/green runs (exact command + `EXIT_STATUS`) under `target/IMPL
 
 - [x] `T1` and `T2` implemented with regression tests and negative controls.
 - [x] `acp_external/mod.rs` split with every touched `.rs` file `< 1000` lines; zero `std::env`.
-- [ ] Focused `nextest` and `rustfmt --check` exit `0` and logs recorded under `target/IMPL-07/evidence/FINAL-REVIEW/`.
+- [x] Focused `nextest` and `rustfmt --check` exit `0` and logs recorded under `target/IMPL-07/evidence/FINAL-REVIEW/`.
 - [x] Progress log updated below.
 
 ## 6. Progress Log
 
 - 2026-12-10: Implemented FR-11 and FR-18(c), including handler extraction, asynchronous operator requests, deadline removal, and process-group drop cleanup. Focused nextest passed 48 tests; cancellation and legacy deadline negative controls failed as expected. Plan-local logs and per-edit intentions are in `tmp/fr10-noko-1-0-final-review/fr10-ai-agents-acp-external/`. The exact standalone rustfmt command failed because it defaults to edition 2015; the scoped check with `--edition 2024` passed. The exact-command criterion remains open pending correction of the verification contract or authorized configuration. Formal review and final integration remain downstream.
+- 2026-12-10: Reran the amended scoped checks on current source: nextest passed 48 tests, edition-2024 rustfmt passed, and all five touched Rust files are under 1000 lines. The deadline regression uses a real 122-second wait. Complete logs are in the plan-local evidence directory and appended to `target/IMPL-07/evidence/FINAL-REVIEW/fr10-ai-agents-acp-external.log`. Formal review and final integration remain downstream.
+
+## Architect Directive D-FINAL-REVIEW-REDBEFORE (2026-12-10 23:30)
+Red-before evidence uses the read-only baseline worktree target/IMPL-07/tmp/final-review/baseline-8630375 (HEAD 8630375), as described in the dispatch manifest reviewContext.designDecisionsAndRationale. Never revert shared-tree source. Missing red-before evidence is a recorded residual, never a blocker. Green-after on the shared tree remains mandatory.
+
+## Architect Directive D-FINAL-REVIEW-CARGO-HOME (2026-12-11 01:10)
+When a verification command isolates HOME, export CARGO_HOME=/Users/taco/.cargo and RUSTUP_HOME=/Users/taco/.rustup BEFORE changing HOME, or set HOME and NOKO_STATE_DIR only on the noko/plugin process under test (as the integration tests already do). Cargo must keep using the real offline registry. Missing offline dependencies under an isolated HOME is not a blocker. Nextest now kills hung tests after 10 minutes (D-NEXTEST-HANG-GUARD); treat a killed test as a defect to fix.

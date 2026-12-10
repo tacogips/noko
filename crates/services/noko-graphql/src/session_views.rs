@@ -38,10 +38,18 @@ pub struct SessionViewError {
     pub message: String,
 }
 
+/// Authenticated identity and host-wide viewing permission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewScope {
+    pub owner: String,
+    pub allow_all_owners: bool,
+}
+
 /// Host-provided session projection for the local CLI.
 pub trait SessionViewSource: Send + Sync + 'static {
     fn view(
         &self,
+        scope: &ViewScope,
         action: SessionViewAction,
         session_id: &str,
         include_children: bool,
@@ -50,7 +58,11 @@ pub trait SessionViewSource: Send + Sync + 'static {
 
 /// Host-provided session list projection.
 pub trait SessionListSource: Send + Sync + 'static {
-    fn list(&self, input: serde_json::Value) -> Result<serde_json::Value, SessionViewError>;
+    fn list(
+        &self,
+        scope: &ViewScope,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value, SessionViewError>;
 }
 /// Request-scoped session list source.
 pub struct SessionListProvider(pub Arc<dyn SessionListSource>);
@@ -59,7 +71,10 @@ pub(crate) fn map_view_error(error: SessionViewError) -> async_graphql::Error {
     async_graphql::Error::new(error.message).extend_with(|_, ext| ext.set("code", error.code))
 }
 
-pub(crate) fn check_view_access(ctx: &Context<'_>, scope: Scope) -> async_graphql::Result<()> {
+pub(crate) fn check_view_access(
+    ctx: &Context<'_>,
+    scope: Scope,
+) -> async_graphql::Result<ViewScope> {
     let principal = ctx.data::<ExecutionPrincipal>()?;
     let authenticated = ctx
         .data_opt::<crate::operator::OperatorAuthentication>()
@@ -71,7 +86,10 @@ pub(crate) fn check_view_access(ctx: &Context<'_>, scope: Scope) -> async_graphq
         return Err(async_graphql::Error::new("scope_insufficient")
             .extend_with(|_, ext| ext.set("code", "scope_insufficient")));
     }
-    Ok(())
+    Ok(ViewScope {
+        owner: principal.id().to_owned(),
+        allow_all_owners: principal.locally_trusted() || principal.scope().allows(Scope::Admin),
+    })
 }
 
 /// Request-scoped local session source.
@@ -86,10 +104,10 @@ impl SessionViewQuery {
         session_id: &str,
         include_children: bool,
     ) -> async_graphql::Result<Json<serde_json::Value>> {
-        check_view_access(ctx, Scope::Read)?;
+        let scope = check_view_access(ctx, Scope::Read)?;
         ctx.data::<SessionViewProvider>()?
             .0
-            .view(action, session_id, include_children)
+            .view(&scope, action, session_id, include_children)
             .map(Json)
             .map_err(|error| {
                 async_graphql::Error::new(error.message)
@@ -107,10 +125,13 @@ impl SessionViewQuery {
         status: Option<String>,
         limit: Option<i32>,
     ) -> async_graphql::Result<Json<serde_json::Value>> {
-        check_view_access(ctx, Scope::Read)?;
+        let scope = check_view_access(ctx, Scope::Read)?;
         ctx.data::<SessionListProvider>()?
             .0
-            .list(serde_json::json!({"workflow":workflow,"status":status,"limit":limit}))
+            .list(
+                &scope,
+                serde_json::json!({"workflow":workflow,"status":status,"limit":limit}),
+            )
             .map(Json)
             .map_err(map_view_error)
     }
@@ -155,6 +176,7 @@ mod tests {
     impl SessionViewSource for Source {
         fn view(
             &self,
+            scope: &ViewScope,
             action: SessionViewAction,
             session_id: &str,
             include_children: bool,
@@ -165,14 +187,49 @@ mod tests {
                     message: "Session not found".into(),
                 });
             }
-            Ok(serde_json::json!({"action": format!("{action:?}"), "children": include_children}))
+            Ok(
+                serde_json::json!({"action": format!("{action:?}"), "children": include_children, "owner": scope.owner, "all": scope.allow_all_owners}),
+            )
         }
     }
 
     struct ListSource;
     impl SessionListSource for ListSource {
-        fn list(&self, input: serde_json::Value) -> Result<serde_json::Value, SessionViewError> {
-            Ok(input)
+        fn list(
+            &self,
+            scope: &ViewScope,
+            input: serde_json::Value,
+        ) -> Result<serde_json::Value, SessionViewError> {
+            Ok(
+                serde_json::json!({"input": input, "owner": scope.owner, "all": scope.allow_all_owners}),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn viewer_scope_is_forwarded_to_session_providers() {
+        let schema = Schema::new(SessionViewQuery, EmptyMutation, EmptySubscription);
+        for (scope, local, all) in [
+            (Scope::Read, false, false),
+            (Scope::Operate, false, false),
+            (Scope::Admin, false, true),
+            (Scope::Read, true, true),
+        ] {
+            let result = schema
+                .execute(
+                    Request::new(r#"{ workflowSessions workflowSession(sessionId: "found") }"#)
+                        .data(ExecutionPrincipal::for_test("viewer", scope, local))
+                        .data(crate::operator::OperatorAuthentication(true))
+                        .data(SessionViewProvider(Arc::new(Source)))
+                        .data(SessionListProvider(Arc::new(ListSource))),
+                )
+                .await;
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            let json = result.data.into_json().unwrap();
+            for field in ["workflowSessions", "workflowSession"] {
+                assert_eq!(json[field]["owner"], "viewer");
+                assert_eq!(json[field]["all"], all);
+            }
         }
     }
 

@@ -59,6 +59,15 @@ pub fn get(tx: &Tx<'_>, id: &str) -> Result<Option<RoutineRecord>, StoreError> {
 
 /// List routines in stable identifier order, optionally filtered and bounded.
 pub fn list(tx: &Tx<'_>, filter: &RoutineFilter) -> Result<Vec<RoutineRecord>, StoreError> {
+    list_owned(tx, filter, None)
+}
+
+/// List routines with an optional persisted-owner filter applied before the limit.
+pub fn list_owned(
+    tx: &Tx<'_>,
+    filter: &RoutineFilter,
+    owner: Option<&str>,
+) -> Result<Vec<RoutineRecord>, StoreError> {
     filter.validate().map_err(backend)?;
     let status = filter.status.map(|status| match status {
         RoutineStatus::Active => "active",
@@ -74,11 +83,18 @@ pub fn list(tx: &Tx<'_>, filter: &RoutineFilter) -> Result<Vec<RoutineRecord>, S
         (None, Some(_)) => " WHERE json_extract(record, '$.workflow') = ?2",
         (None, None) => "",
     };
-    let sql = format!("SELECT id, record FROM routines{predicate} ORDER BY id LIMIT ?3");
+    let sql = format!(
+        "SELECT id, record FROM routines{predicate}{} ORDER BY id LIMIT ?3",
+        if predicate.is_empty() {
+            " WHERE (?4 IS NULL OR json_extract(record, '$.owner') = ?4)"
+        } else {
+            " AND (?4 IS NULL OR json_extract(record, '$.owner') = ?4)"
+        }
+    );
     let mut statement = tx.connection().prepare(&sql).map_err(backend)?;
     let rows = statement
         .query_map(
-            params![status, workflow, filter.limit.map_or(-1, i64::from)],
+            params![status, workflow, filter.limit.map_or(-1, i64::from), owner],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
         .map_err(backend)?;

@@ -24,6 +24,7 @@ pub(super) async fn build(
     cancel: tokio_util::sync::CancellationToken,
     monitor_resume: tokio::sync::mpsc::UnboundedSender<String>,
     handoff: Arc<super::control::HandoffService>,
+    probe_token: Option<String>,
 ) -> Result<
     (
         Arc<HttpApplication>,
@@ -166,7 +167,7 @@ pub(super) async fn build(
                     api_url: format!("http://{authority}").parse().ok(),
                 },
             ),
-            cancel,
+            cancel: cancel.clone(),
             profile_root: (options.profile != "default").then(|| {
                 crate::composition::instances::profile::root(&ctx.app_root, &options.profile)
             }),
@@ -197,6 +198,24 @@ pub(super) async fn build(
         .is_ok_and(|ip| ip.is_loopback())
     {
         app = app.with_localhost_alias(options.port);
+    }
+    if let Some(token) = probe_token {
+        app = app.with_loopback_probe_token(token.into());
+    }
+    if let Ok(ip) = options.host.parse::<std::net::IpAddr>() {
+        let alias = match ip {
+            std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
+                Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+            }
+            std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
+                Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
+            }
+            _ => None,
+        };
+        if let Some(ip) = alias {
+            let authority = std::net::SocketAddr::new(ip, options.port).to_string();
+            app = app.with_loopback_alias(authority.clone(), format!("http://{authority}"));
+        }
     }
     let overview_ctx = Composition {
         parity_overrides: ctx.parity_overrides.clone(),
@@ -239,17 +258,25 @@ pub(super) async fn build(
         Some(service) => PasskeyRoutes::new(service, assembly.clock.clone(), Some(overview)),
         None => PasskeyRoutes::unavailable(assembly.clock.clone(), Some(overview)),
     });
-    let routes = Arc::new(super::tui_http::TuiRoutes::new(
-        principals,
-        ctx.app_root.clone(),
-        options
-            .working_dir
-            .clone()
-            .unwrap_or_else(|| ctx.cwd.clone()),
-        store.store.clone(),
-        routes,
-        handoff,
-    ));
+    let routes = Arc::new(
+        super::tui_http::TuiRoutes::new(
+            principals,
+            ctx.app_root.clone(),
+            options
+                .working_dir
+                .clone()
+                .unwrap_or_else(|| ctx.cwd.clone()),
+            store.store.clone(),
+            routes,
+            handoff,
+        )
+        .with_runtime(
+            registry.clone(),
+            ctx.executable.clone(),
+            cancel,
+            notifier.clone(),
+        ),
+    );
     Ok((
         Arc::new(app.with_additional_routes(routes)),
         store.store.clone(),

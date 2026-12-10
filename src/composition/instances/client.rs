@@ -1,33 +1,58 @@
 //! Authenticated local operator control client.
 use serde_json::{Value, json};
-use std::{
-    io::{BufRead, BufReader, Read, Write},
-    os::unix::net::UnixStream,
-    path::Path,
+use std::path::Path;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
 };
+use tokio_util::sync::CancellationToken;
 
-pub(crate) fn request(app_root: &Path, op: &str, args: &Value) -> Result<Value, String> {
+pub(crate) async fn request(
+    app_root: &Path,
+    op: &str,
+    args: &Value,
+    cancel: &CancellationToken,
+) -> Result<Value, String> {
     let socket = app_root.join("control.sock");
-    request_inner(app_root, &socket, op, args, false)
+    request_inner(app_root, &socket, op, args, cancel).await
 }
 
-pub(crate) fn request_at(
+pub(crate) async fn request_at(
+    app_root: &Path,
+    socket: &Path,
+    op: &str,
+    args: &Value,
+    cancel: &CancellationToken,
+) -> Result<Value, String> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        request_inner(app_root, socket, op, args, cancel),
+    )
+    .await
+    .map_err(|_| "control request timed out".to_owned())?
+}
+
+async fn request_inner(
+    app_root: &Path,
+    socket: &Path,
+    op: &str,
+    args: &Value,
+    cancel: &CancellationToken,
+) -> Result<Value, String> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err("cancelled".into()),
+        result = request_io(app_root, socket, op, args) => result,
+    }
+}
+
+async fn request_io(
     app_root: &Path,
     socket: &Path,
     op: &str,
     args: &Value,
 ) -> Result<Value, String> {
-    request_inner(app_root, socket, op, args, true)
-}
-
-fn request_inner(
-    app_root: &Path,
-    socket: &Path,
-    op: &str,
-    args: &Value,
-    bounded: bool,
-) -> Result<Value, String> {
-    let mut stream = UnixStream::connect(socket).map_err(|error| {
+    let mut stream = UnixStream::connect(socket).await.map_err(|error| {
         if matches!(
             error.kind(),
             std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
@@ -37,14 +62,6 @@ fn request_inner(
             error.to_string()
         }
     })?;
-    if bounded {
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .map_err(|error| error.to_string())?;
-        stream
-            .set_write_timeout(Some(std::time::Duration::from_secs(5)))
-            .map_err(|error| error.to_string())?;
-    }
     let root = noko_fsafe::Root::open(app_root, true, None).map_err(|error| error.to_string())?;
     let token = root
         .read_file_checked(
@@ -61,16 +78,18 @@ fn request_inner(
     if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("invalid operator token".into());
     }
-    serde_json::to_writer(
-        &mut stream,
-        &json!({"token": token, "op": op, "args": args}),
-    )
-    .map_err(|error| error.to_string())?;
-    stream.write_all(b"\n").map_err(|error| error.to_string())?;
+    let mut payload = serde_json::to_vec(&json!({"token": token, "op": op, "args": args}))
+        .map_err(|error| error.to_string())?;
+    payload.push(b'\n');
+    stream
+        .write_all(&payload)
+        .await
+        .map_err(|error| error.to_string())?;
     let mut line = String::new();
     BufReader::new(stream)
         .take(65537)
         .read_line(&mut line)
+        .await
         .map_err(|error| error.to_string())?;
     if line.len() > 65536 {
         return Err("control response too large".into());
@@ -91,12 +110,13 @@ fn request_inner(
 mod tui_tests {
     use super::*;
     use std::{
+        io::{BufRead, BufReader, Write},
         os::unix::{fs::PermissionsExt, net::UnixListener},
         thread,
     };
 
-    #[test]
-    fn custom_socket_uses_checked_operator_token() {
+    #[tokio::test]
+    async fn custom_socket_uses_checked_operator_token() {
         let root = tempfile::tempdir().unwrap();
         let root_path = root.path().canonicalize().unwrap();
         let token = "a".repeat(64);
@@ -115,9 +135,35 @@ mod tui_tests {
             stream.write_all(b"{\"ok\":true,\"result\":[]}\n").unwrap();
         });
         assert_eq!(
-            request_at(&root_path, &socket, "tui.drones", &Value::Null).unwrap(),
+            request_at(
+                &root_path,
+                &socket,
+                "tui.drones",
+                &Value::Null,
+                &CancellationToken::new()
+            )
+            .await
+            .unwrap(),
             json!([])
         );
         server.join().unwrap();
+    }
+    #[tokio::test]
+    async fn cancellation_interrupts_silent_socket() {
+        let root = tempfile::tempdir().unwrap();
+        let token_path = root.path().join("operator.token");
+        std::fs::write(&token_path, "a".repeat(64)).unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let socket = root.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let cancel = CancellationToken::new();
+        let work = request(root.path(), "test", &Value::Null, &cancel);
+        tokio::pin!(work);
+        tokio::select! {
+            result = &mut work => panic!("request finished early: {result:?}"),
+            result = listener.accept() => { let (_stream, _) = result.unwrap(); cancel.cancel();
+                assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(1), &mut work).await.unwrap().unwrap_err(), "cancelled");
+            }
+        }
     }
 }

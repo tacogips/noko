@@ -19,7 +19,10 @@ use std::{
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 /// Run the application on the current terminal, restoring it on exit.
-pub fn run_terminal(bridge: UiBridge) -> io::Result<()> {
+pub fn run_terminal(
+    bridge: UiBridge,
+    cancel: tokio_util::sync::CancellationToken,
+) -> io::Result<()> {
     use crossterm::{
         execute,
         terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -29,7 +32,7 @@ pub fn run_terminal(bridge: UiBridge) -> io::Result<()> {
     let result = (|| {
         execute!(io::stdout(), EnterAlternateScreen)?;
         let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-        App::new(bridge).run(terminal)
+        App::new(bridge).run(terminal, cancel)
     })();
     let screen = execute!(io::stdout(), LeaveAlternateScreen);
     let raw = disable_raw_mode();
@@ -273,14 +276,18 @@ impl App {
     ///
     /// The event loop never waits for either worker while handling events. The
     /// owned terminal must be configured by the caller before starting.
-    pub fn run<B: Backend + Send + 'static>(&mut self, terminal: Terminal<B>) -> io::Result<()> {
+    pub fn run<B: Backend + Send + 'static>(
+        &mut self,
+        terminal: Terminal<B>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> io::Result<()> {
         let (tx, rx) = mpsc::sync_channel(256);
         let stop = Arc::new(AtomicBool::new(false));
         let input_stop = Arc::clone(&stop);
         let input = thread::spawn(move || {
             input_loop(&tx, &input_stop, event::poll, event::read);
         });
-        let result = self.run_with_events(terminal, rx);
+        let result = self.run_with_events_cancel(terminal, rx, &cancel);
         stop.store(true, Ordering::Relaxed);
         if input.join().is_err() && result.is_ok() {
             return Err(io::Error::other("terminal input worker panicked"));
@@ -294,8 +301,18 @@ impl App {
     /// already been handled. Terminal drawing remains on a separate worker.
     pub fn run_with_events<B: Backend + Send + 'static>(
         &mut self,
+        terminal: Terminal<B>,
+        rx: mpsc::Receiver<io::Result<Event>>,
+    ) -> io::Result<()> {
+        self.run_with_events_cancel(terminal, rx, &tokio_util::sync::CancellationToken::new())
+    }
+
+    /// Run with injected events until cancellation or a quit event.
+    pub fn run_with_events_cancel<B: Backend + Send + 'static>(
+        &mut self,
         mut terminal: Terminal<B>,
         rx: mpsc::Receiver<io::Result<Event>>,
+        cancel: &tokio_util::sync::CancellationToken,
     ) -> io::Result<()> {
         let (frames, frame_rx) = mpsc::sync_channel::<(HostEvent, Shell)>(1);
         let (output_errors, errors) = mpsc::sync_channel(1);
@@ -310,7 +327,7 @@ impl App {
             let _ = done_tx.send(());
         });
         let result = (|| {
-            while !self.quit {
+            while !self.quit && !cancel.is_cancelled() {
                 let start = Instant::now();
                 loop {
                     match rx.try_recv() {

@@ -68,12 +68,16 @@ fn egress_refuses_non_loopback_and_logs_attempt() {
 fn egress_accepted_stream_blocks_for_a_late_request() {
     let dir = TestDir::new();
     let log = dir.0.join("egress.jsonl");
-    let proxy = EgressRecorder::start(&log).expect("start recorder");
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let proxy = EgressRecorder::start_with_read_ready(&log, ready_tx).expect("start recorder");
     let mut stream = TcpStream::connect(proxy.address()).expect("connect to proxy");
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
         .expect("set read timeout");
-    std::thread::sleep(Duration::from_millis(100));
+    ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("read ready");
+    std::thread::sleep(Duration::from_millis(400));
     write!(
         stream,
         "CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n"
@@ -84,6 +88,18 @@ fn egress_accepted_stream_blocks_for_a_late_request() {
         .read_to_string(&mut response)
         .expect("read rejection");
     assert!(response.starts_with("HTTP/1.1 403"), "{response:?}");
+}
+
+#[test]
+fn egress_idle_drop_is_prompt() {
+    let dir = TestDir::new();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let proxy = EgressRecorder::start_with_read_ready(dir.0.join("idle.log"), tx).unwrap();
+    let _stream = TcpStream::connect(proxy.address()).unwrap();
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let started = std::time::Instant::now();
+    drop(proxy);
+    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[test]

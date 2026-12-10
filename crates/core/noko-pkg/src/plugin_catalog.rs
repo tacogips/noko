@@ -11,6 +11,7 @@ pub struct PluginCatalog {
     endpoint: Url,
     http: HttpxClient,
     loopback: bool,
+    timeout: Duration,
 }
 impl PluginCatalog {
     pub fn new(endpoint: &str) -> Result<Self, String> {
@@ -28,8 +29,9 @@ impl PluginCatalog {
         {
             return Err("invalid plugin catalog endpoint".into());
         }
+        let timeout = Duration::from_secs(30);
         let options = ClientOptions {
-            timeout: Some(Duration::from_secs(30)),
+            timeout: Some(timeout),
             header_timeout: Some(Duration::from_secs(30)),
             ip_guard: (!loopback).then(|| Arc::new(PublicIpGuard) as _),
             ..ClientOptions::default()
@@ -38,10 +40,12 @@ impl PluginCatalog {
             endpoint,
             http: HttpxClient::new(options),
             loopback,
+            timeout,
         })
     }
     /// Fetch and validate one bounded index without mutating registry caches.
     pub async fn index(&self, cancel: &CancellationToken) -> Result<Vec<u8>, String> {
+        let deadline = tokio::time::Instant::now() + self.timeout;
         let request = Request::get(self.endpoint.as_str())
             .body(Bytes::new())
             .map_err(|e| e.to_string())?;
@@ -53,9 +57,13 @@ impl PluginCatalog {
         if !response.status().is_success() {
             return Err(format!("plugin catalog HTTP {}", response.status()));
         }
-        let bytes = read_body(response, crate::index::INDEX_LIMIT)
-            .await
-            .map_err(|e| e.to_string())?;
+        let bytes = tokio::select! {
+            _ = cancel.cancelled() => return Err("plugin catalog request cancelled".into()),
+            result = tokio::time::timeout_at(deadline, read_body(response, crate::index::INDEX_LIMIT)) => {
+                result.map_err(|_| "plugin catalog request timed out".to_string())?
+                    .map_err(|e| e.to_string())?
+            }
+        };
         crate::index::read_subset(&bytes).map_err(|e| e.to_string())?;
         Ok(bytes.to_vec())
     }

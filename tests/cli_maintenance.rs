@@ -854,5 +854,14 @@ fn gc_output_text_prints_a_human_summary() {
     assert!(stdout.starts_with("gc (dry run)\n"), "{stdout}");
     assert!(stdout.contains("would delete: 1"), "{stdout}");
     assert!(serde_json::from_str::<serde_json::Value>(&stdout).is_err());
+    assert!(!stdout.contains(['{', '}']), "{stdout}");
+    for category in ["results:", "messages:", "logs:"] {
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.contains(category) && line.contains("state=")),
+            "{stdout}"
+        );
+    }
     assert_eq!(std::fs::read(marker).unwrap(), b"preserve");
 }

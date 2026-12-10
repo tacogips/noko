@@ -127,7 +127,6 @@ fn mountless_route_admits_docker_on_macos_and_linux_only_without_mounts_or_ipc()
         assert!(!admitted(ContainerRuntime::Docker, os, 0, true));
     }
 }
-
 #[cfg(target_os = "macos")]
 #[derive(Default)]
 struct RecordingRunner(std::sync::Mutex<Vec<CommandSpec>>, Option<Vec<u8>>);
@@ -156,7 +155,6 @@ impl ProcessRunner for RecordingRunner {
         })
     }
 }
-
 #[cfg(target_os = "macos")]
 fn cli_fixture(mode: u32) -> (tempfile::TempDir, std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt;
@@ -169,7 +167,6 @@ fn cli_fixture(mode: u32) -> (tempfile::TempDir, std::path::PathBuf) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
     (dir, path)
 }
-
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn admission_rejects_writable_cli() {
@@ -194,7 +191,6 @@ async fn admission_rejects_writable_cli() {
     }
     assert!(runner.0.lock().unwrap().is_empty());
 }
-
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn admission_rejects_unlisted_version() {
@@ -244,7 +240,6 @@ async fn admission_rejects_unlisted_version() {
         assert_eq!(runner.0.lock().unwrap().len(), 1);
     }
 }
-
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn verified_cli_alone_does_not_admit() {
@@ -274,7 +269,6 @@ async fn verified_cli_alone_does_not_admit() {
 async fn apple_unavailable_on_other_hosts() {
     assert_blocked(&NoSpawn, std::path::Path::new("/usr/bin/true")).await;
 }
-
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn admission_rejects_writable_parent() {
@@ -854,4 +848,150 @@ mod run_path;
 #[tokio::test]
 async fn no_host_fallback_on_apple_failure() {
     run_path::assert_no_host_fallback_on_apple_failure().await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn custody_recovers_with_large_container_list() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    struct LargeList;
+    impl ProcessRunner for LargeList {
+        fn run<'a>(
+            &'a self,
+            spec: CommandSpec,
+            _: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<RunResult, ProcrunError>> + Send + 'a>> {
+            Box::pin(async move {
+                let output = if spec.args.first().is_some_and(|arg| arg == "list") {
+                    "unrelated-container\n".repeat(300).into_bytes()
+                } else {
+                    Vec::new()
+                };
+                let truncated = output.len() as u64 > spec.output_limit.unwrap_or(u64::MAX);
+                Ok(RunResult {
+                    stdout: output,
+                    truncated,
+                    ..RunResult::default()
+                })
+            })
+        }
+    }
+    let (_dir, path) = cli_fixture(0o755);
+    let version_runner = RecordingRunner::default();
+    let config = noko_sandbox::AppleCliConfig {
+        cli_path: path.clone(),
+        allowed_versions: vec!["9.9.9".into()],
+        trust_admin_group: true,
+    };
+    let cli = noko_sandbox::AppleContainerAdmission::verify_cli(
+        &config,
+        &version_runner,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let app = tempfile::tempdir().unwrap();
+    let root = app.path().canonicalize().unwrap();
+    let (custody, _) = noko_sandbox::MountStagingCustody::open(
+        &root,
+        &cli,
+        &version_runner,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    drop(custody);
+    let attempt = "0123456789abcdef0123456789abcdef";
+    let dir = root.join("sandbox/apple-custody");
+    std::fs::create_dir(dir.join("stages").join(attempt)).unwrap();
+    let hash = Sha256::digest(std::fs::read(&path).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let record = serde_json::json!({"version":1,"attempt":attempt,"container_name":format!("noko-{attempt}"),"cli_sha256":hash,"entries":[],"state":"launching"});
+    let record_path = dir.join("records").join(format!("{attempt}.json"));
+    std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    std::fs::set_permissions(&record_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (_custody, report) =
+        noko_sandbox::MountStagingCustody::open(&root, &cli, &LargeList, CancellationToken::new())
+            .await
+            .unwrap();
+    assert_eq!(report.retired, 1);
+    assert!(!record_path.exists());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn projection_drift_at_container_exit_is_rejected() {
+    use noko_sandbox::plugin_projection::{PluginExecutable, PluginProjectionPolicy};
+    use std::{collections::BTreeSet, os::unix::fs::PermissionsExt, path::Path};
+    struct ExitDrift {
+        source: std::path::PathBuf,
+        name: std::sync::Mutex<String>,
+    }
+    impl ProcessRunner for ExitDrift {
+        fn run<'a>(
+            &'a self,
+            spec: CommandSpec,
+            _: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<RunResult, ProcrunError>> + Send + 'a>> {
+            Box::pin(async move {
+                let mut output = RunResult::default();
+                match spec.args.first().map(String::as_str) {
+                    Some("image") => {
+                        output.stdout = include_bytes!("fixtures/apple/image-inspect.json").to_vec()
+                    }
+                    Some("run") => {
+                        *self.name.lock().unwrap() = spec.args[2].clone();
+                        std::fs::write(&self.source, b"changed executable").unwrap();
+                    }
+                    Some("inspect") => {
+                        output.stdout = serde_json::to_vec(
+                            &serde_json::json!([{ "id": *self.name.lock().unwrap() }]),
+                        )
+                        .unwrap()
+                    }
+                    _ => {}
+                }
+                Ok(output)
+            })
+        }
+    }
+    let mut fixture = AdmittedFixture::new().await;
+    let source = fixture._temp.path().join("noko-projected");
+    std::fs::write(&source, b"original executable").unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let names = BTreeSet::from(["noko-projected".to_owned()]);
+    let policy = PluginProjectionPolicy {
+        environment_allow: names.clone(),
+        node_allow: names,
+        environment_deny: BTreeSet::new(),
+        node_deny: BTreeSet::new(),
+        max_tier: 1,
+    };
+    fixture.admission = fixture
+        .admission
+        .with_plugin_projection(
+            &policy,
+            &[PluginExecutable {
+                name: "noko-projected".into(),
+                path: source.clone(),
+                tier: 1,
+            }],
+            Path::new("/noko-plugin-bin"),
+        )
+        .unwrap();
+    let error = fixture
+        .launch(&ExitDrift {
+            source,
+            name: std::sync::Mutex::new(String::new()),
+        })
+        .await;
+    assert_eq!(error.exit_code(), 125);
+    assert!(
+        error
+            .to_string()
+            .contains("execution could not be verified")
+    );
 }

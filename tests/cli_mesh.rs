@@ -310,3 +310,90 @@ fn live_tailnet_two_node_smoke() {
         "set NOKO_LIVE_TAILNET for live testing"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mesh_serve_exits_cleanly_on_signals() {
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let interfaces = Command::new("ifconfig").output().unwrap();
+    let ip = String::from_utf8_lossy(&interfaces.stdout)
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next()? != "inet" {
+                return None;
+            }
+            let ip: Ipv4Addr = fields.next()?.parse().ok()?;
+            let octets = ip.octets();
+            (octets[0] == 100 && (64..=127).contains(&octets[1])).then_some(ip)
+        });
+    let Some(ip) = ip else {
+        eprintln!("no tailnet interface available for mesh signal test");
+        return;
+    };
+    for signal in ["-INT", "-TERM"] {
+        let home = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind((ip, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let init = run(
+            home.path(),
+            &[
+                "mesh",
+                "init",
+                "--env-id",
+                "local",
+                "--role",
+                "sub",
+                "--listen",
+                &address.to_string(),
+                "--tailscale-socket",
+                "/tmp/noko-test-tailscaled.sock",
+            ],
+        );
+        assert!(init.status.success(), "{init:?}");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_noko"))
+            .args(["mesh", "serve"])
+            .env("HOME", home.path())
+            .env("NOKO_STATE_DIR", home.path().join("state"))
+            .current_dir(home.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err() {
+            if let Some(exit) = child.try_wait().unwrap() {
+                panic!("mesh serve exited before readiness: {exit}");
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("mesh serve did not become ready");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("mesh serve did not stop");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            child.wait().unwrap().success(),
+            "mesh serve failed after {signal}"
+        );
+    }
+}

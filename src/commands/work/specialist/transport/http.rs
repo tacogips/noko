@@ -23,11 +23,19 @@ pub(crate) trait SpecialistHttpTransport: Send + Sync {
 /// Direct HTTPS transport. Errors are deliberately reduced to a non-sensitive value.
 pub(crate) struct HttpxTransport {
     client: noko_httpx::HttpxClient,
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 impl Default for HttpxTransport {
     fn default() -> Self {
+        Self::new(tokio_util::sync::CancellationToken::new())
+    }
+}
+
+impl HttpxTransport {
+    pub(crate) fn new(cancel: tokio_util::sync::CancellationToken) -> Self {
         Self {
+            cancel,
             client: noko_httpx::HttpxClient::new(noko_httpx::ClientOptions {
                 redirect: noko_httpx::RedirectPolicy::RefuseRedirects,
                 timeout: Some(std::time::Duration::from_secs(30)),
@@ -66,10 +74,9 @@ impl SpecialistHttpTransport for HttpxTransport {
                 .header(http::header::CONTENT_TYPE, "application/json")
                 .body(bytes::Bytes::from(request.body))
                 .map_err(|_| ())?;
-            let cancel = tokio_util::sync::CancellationToken::new();
             let response = self
                 .client
-                .execute(outgoing, &cancel)
+                .execute(outgoing, &self.cancel)
                 .await
                 .map_err(|_| ())?;
             let status = response.status().as_u16();
@@ -78,13 +85,13 @@ impl SpecialistHttpTransport for HttpxTransport {
                 .get(http::header::RETRY_AFTER)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
-            let body = tokio::time::timeout(
+            let body = tokio::select! {
+                () = self.cancel.cancelled() => return Err(()),
+                result = tokio::time::timeout(
                 std::time::Duration::from_secs(30),
                 noko_httpx::read_body(response, 1024 * 1024),
-            )
-            .await
-            .map_err(|_| ())?
-            .map_err(|_| ())?;
+            ) => result.map_err(|_| ())?.map_err(|_| ())?,
+            };
             Ok(HttpResponse {
                 status,
                 retry_after,

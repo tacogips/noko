@@ -1,64 +1,88 @@
 //! One-shot probes against the persisted local listener.
 use crate::composition::Composition;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use noko_httpx::{
+    ClientOptions, HttpDoer, HttpxClient, RedirectPolicy, bytes::Bytes, http, read_body,
+};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
 
 pub(super) async fn probe(ctx: &Composition, operation: &str) -> Result<(), String> {
     let file = ctx.home.join(".noko/serve-web.json");
-    let value: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(file).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-    let host = value
+    let bytes = noko_fsafe::read_private(
+        &file,
+        16 * 1024,
+        &noko_fsafe::OwnerCheck {
+            want_dir: false,
+            require_single_link: true,
+            allowed_perm: Some(0o600),
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let bind: IpAddr = value
         .get("host")
         .and_then(|v| v.as_str())
-        .ok_or("invalid server address")?;
+        .ok_or("invalid server address")?
+        .parse()
+        .map_err(|_| "invalid server address")?;
     let port = value
         .get("port")
         .and_then(|v| v.as_u64())
         .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p != 0)
         .ok_or("invalid server port")?;
-    let mut stream = tokio::net::TcpStream::connect((host, port))
-        .await
-        .map_err(|e| e.to_string())?;
-    let request = match operation {
-        "status" | "health" => {
-            format!("GET /healthz HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n")
+    let local = bind.is_loopback() || bind.is_unspecified();
+    let dial = match bind {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    let (method, path, body) = match operation {
+        "status" | "health" => ("GET", "/healthz", ""),
+        "overview" => ("GET", "/overview", ""),
+        "graphql" if !local => {
+            return Err("local GraphQL probing requires a loopback or wildcard listener".into());
         }
-        "overview" => {
-            format!("GET /overview HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n")
-        }
-        "graphql" => {
-            let body = r#"{"query":"{ __typename }"}"#;
-            format!(
-                "POST /graphql HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-        }
+        "graphql" => ("POST", "/graphql", r#"{"query":"{ __typename }"}"#),
         _ => return Err("invalid probe".into()),
     };
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut response = Vec::new();
-    stream
-        .read_to_end(&mut response)
-        .await
-        .map_err(|e| e.to_string())?;
-    let response = String::from_utf8(response).map_err(|e| e.to_string())?;
-    let (headers, body) = response
-        .split_once("\r\n\r\n")
-        .ok_or("invalid HTTP response")?;
-    if !headers
-        .lines()
-        .next()
-        .is_some_and(|s| s.starts_with("HTTP/1.1 2") || s.starts_with("HTTP/1.0 2"))
-    {
-        return Err(headers
-            .lines()
-            .next()
-            .unwrap_or("invalid HTTP response")
-            .into());
+    let mut request = http::Request::builder()
+        .method(method)
+        .uri(format!("http://{}{path}", SocketAddr::new(dial, port)));
+    if operation == "graphql" {
+        let token = value
+            .get("probe_token")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .ok_or("local GraphQL probe token missing")?;
+        request = request
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json");
     }
-    println!("{body}");
+    let request = request
+        .body(Bytes::copy_from_slice(body.as_bytes()))
+        .map_err(|e| e.to_string())?;
+    let client = HttpxClient::new(ClientOptions {
+        timeout: Some(Duration::from_secs(5)),
+        redirect: RedirectPolicy::RefuseRedirects,
+        ..Default::default()
+    });
+    let cancel = CancellationToken::new();
+    let response = client
+        .execute(request, &cancel)
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = response.status();
+    let body = tokio::time::timeout(Duration::from_secs(5), read_body(response, 1024 * 1024))
+        .await
+        .map_err(|_| "probe response timed out")?
+        .map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("HTTP {status}"));
+    }
+    println!("{}", String::from_utf8(body).map_err(|e| e.to_string())?);
     Ok(())
 }

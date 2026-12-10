@@ -5,6 +5,7 @@ struct RealOutboxFactory {
     db_path: std::path::PathBuf,
     workspace: Arc<dyn noko_mesh::delegate_sub::WorkspaceImporter>,
     acknowledgements: Arc<std::sync::Mutex<Vec<noko_mesh::rpc::ResultAck>>>,
+    lose_ack: bool,
 }
 impl noko_mesh::node::SubOutboxFactory for RealOutboxFactory {
     fn create(
@@ -15,6 +16,7 @@ impl noko_mesh::node::SubOutboxFactory for RealOutboxFactory {
             .map_err(std::io::Error::other)?;
         Ok(Arc::new(LoseFirstResultAck {
             acknowledgements: self.acknowledgements.clone(),
+            lose_ack: self.lose_ack,
             inner: noko_mesh::delegate_sub::MeshSubOutboxTransport::new(
                 connection,
                 self.outputs.clone(),
@@ -27,6 +29,7 @@ impl noko_mesh::node::SubOutboxFactory for RealOutboxFactory {
 struct LoseFirstResultAck {
     inner: noko_mesh::delegate_sub::MeshSubOutboxTransport,
     acknowledgements: Arc<std::sync::Mutex<Vec<noko_mesh::rpc::ResultAck>>>,
+    lose_ack: bool,
 }
 impl noko_mesh::delegate_sub::SubOutboxTransport for LoseFirstResultAck {
     fn escalate<'a>(
@@ -43,7 +46,7 @@ impl noko_mesh::delegate_sub::SubOutboxTransport for LoseFirstResultAck {
             let ack = self.inner.result(entry).await?;
             let mut seen = self.acknowledgements.lock().unwrap();
             seen.push(ack.clone());
-            if seen.len() == 1 {
+            if self.lose_ack && seen.len() == 1 {
                 Err(std::io::Error::other(
                     "simulated lost result acknowledgement",
                 ))
@@ -71,20 +74,35 @@ impl noko_mesh::node::DelegateRequestBuilder for UnusedBuilder {
 
 #[tokio::test]
 async fn delegated_drone_end_to_end_loopback() {
-    run_workspace_scenario(false, false).await;
+    run_workspace_scenario(false, false, false, false).await;
 }
 
 #[tokio::test]
 async fn reconnect_after_grace_cancels_over_loopback() {
-    run_workspace_scenario(true, false).await;
+    run_workspace_scenario(true, false, false, false).await;
 }
 
 #[tokio::test]
 async fn missing_delegate_is_fenced_over_loopback() {
-    run_workspace_scenario(false, true).await;
+    run_workspace_scenario(false, true, false, false).await;
 }
 
-async fn run_workspace_scenario(reconnect: bool, drop_request: bool) {
+#[tokio::test]
+async fn outbox_retries_after_post_commit_reservation_failure() {
+    run_workspace_scenario(false, false, true, false).await;
+}
+
+#[tokio::test]
+async fn staging_remains_available_during_commit() {
+    run_workspace_scenario(false, false, false, true).await;
+}
+
+async fn run_workspace_scenario(
+    reconnect: bool,
+    drop_request: bool,
+    fail_release: bool,
+    pause_commit: bool,
+) {
     use noko_mesh::delegate_main::MainSession;
     use noko_mesh::{
         bundle::{ArtifactBinding, BundleBinding, BundleCache, BundleHandler, WorkflowBundle},
@@ -201,6 +219,7 @@ async fn run_workspace_scenario(reconnect: bool, drop_request: bool) {
             db_path: output_db,
             workspace: workspace_importer,
             acknowledgements: acknowledgements.clone(),
+            lose_ack: !fail_release,
         }),
     );
     use noko_mesh::delegate_main::{MainDelegator, MainFenceEvent, MainFencePhase, MainFenceStore};
@@ -228,11 +247,22 @@ async fn run_workspace_scenario(reconnect: bool, drop_request: bool) {
             .reserve("sub", &task_id, i64::MAX - 60_000)
             .unwrap();
     }
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let exporter: Arc<dyn noko_mesh::delegate_main::WorkspaceExporter> = if pause_commit {
+        Arc::new(PausedExporter {
+            inner: fixture.exporter(),
+            entered: entered.clone(),
+            resume: resume.clone(),
+        })
+    } else {
+        Arc::new(fixture.exporter())
+    };
     let delegator = Arc::new(MainDelegator::new(
         "main".parse().unwrap(),
         fence,
         Arc::new(scheduler),
-        Arc::new(fixture.exporter()),
+        exporter,
     ));
     let main_output_root = main_dir.path().join("private");
     let main_output_db = main_output_root.join("orchestrator.sqlite");
@@ -273,7 +303,7 @@ async fn run_workspace_scenario(reconnect: bool, drop_request: bool) {
         epoch: 1,
         signals,
         outputs: tokio::sync::Mutex::new(main_outputs),
-        result_artifacts: tokio::sync::Mutex::new(Default::default()),
+        result_artifacts: Arc::new(std::sync::Mutex::new(Default::default())),
     });
     let main = build_node(
         NodeConfig {
@@ -488,7 +518,35 @@ async fn run_workspace_scenario(reconnect: bool, drop_request: bool) {
         .await;
         return;
     }
+    let reservation_connection = rusqlite::Connection::open(&reservation_db).unwrap();
+    if fail_release {
+        reservation_connection
+            .execute_batch("DROP TABLE reservations")
+            .unwrap();
+    }
     release.notify_one();
+    if pause_commit {
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+        let retained: u64 = adapter
+            .result_artifacts
+            .lock()
+            .unwrap()
+            .staged_lengths()
+            .iter()
+            .sum();
+        assert!(retained > 0);
+        assert!(
+            adapter
+                .result_artifacts
+                .lock()
+                .unwrap()
+                .set_max_artifact_bytes(retained - 1)
+                .is_err()
+        );
+        finish_second_result_during_pause(&adapter, &main_mesh_path, &resume).await;
+    }
     let expected = ArtifactBinding {
         digest,
         peer: "main".into(),
@@ -501,7 +559,10 @@ async fn run_workspace_scenario(reconnect: bool, drop_request: bool) {
     let mut saw_progress = false;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let (_, _, signal) = signal_rx.recv().await.unwrap();
+            let (signal_drone, _, signal) = signal_rx.recv().await.unwrap();
+            if signal_drone != drone_id {
+                continue;
+            }
             match signal {
                 noko_orchestrator::launcher::DroneSignal::Progress { seq: 1, .. } => {
                     saw_progress = true
@@ -519,6 +580,19 @@ async fn run_workspace_scenario(reconnect: bool, drop_request: bool) {
         saw_progress,
         "launcher progress must reach MainDelegateAdapter"
     );
+    if fail_release {
+        let mut staging = adapter.result_artifacts.lock().unwrap();
+        let lengths = staging.staged_lengths();
+        assert_eq!(lengths.len(), 2, "output and patch must both remain staged");
+        assert!(lengths.iter().all(|length| *length > 0));
+        staging
+            .set_max_artifact_bytes(lengths.iter().sum())
+            .unwrap();
+        drop(staging);
+        reservation_connection.execute_batch("BEGIN IMMEDIATE; CREATE TABLE reservations (env TEXT NOT NULL, drone TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(env, drone));").unwrap();
+        assert_eq!(reservation_connection.execute("INSERT INTO reservations (env, drone, expires_at) VALUES ('sub', ?1, 9223372036854775807)", [&task_id]).unwrap(), 1);
+        reservation_connection.execute_batch("COMMIT").unwrap();
+    }
     {
         let plans = scripted.plans.lock().unwrap();
         assert_eq!(
@@ -547,19 +621,46 @@ async fn run_workspace_scenario(reconnect: bool, drop_request: bool) {
         fence.get(&task_id).unwrap().phase,
         MainFencePhase::Terminal("sub".into(), 1)
     );
-    assert_eq!(
-        *acknowledgements.lock().unwrap(),
-        vec![
-            noko_mesh::rpc::ResultAck::Committed,
-            noko_mesh::rpc::ResultAck::Duplicate
-        ]
-    );
+    if fail_release {
+        assert_eq!(
+            *acknowledgements.lock().unwrap(),
+            vec![noko_mesh::rpc::ResultAck::Duplicate]
+        );
+        assert_eq!(
+            reservation_connection
+                .query_row(
+                    "SELECT COUNT(*) FROM reservations WHERE env='sub' AND drone=?1",
+                    [&task_id],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+        let mut staging = adapter.result_artifacts.lock().unwrap();
+        assert!(staging.is_empty());
+        staging.set_max_artifact_bytes(0).unwrap();
+        drop(staging);
+        while let Ok((_, _, signal)) = signal_rx.try_recv() {
+            assert!(!matches!(
+                signal,
+                noko_orchestrator::launcher::DroneSignal::Event(_)
+            ));
+        }
+    } else {
+        assert_eq!(
+            *acknowledgements.lock().unwrap(),
+            vec![
+                noko_mesh::rpc::ResultAck::Committed,
+                noko_mesh::rpc::ResultAck::Duplicate
+            ]
+        );
+    }
     let output_db = noko_orchestrator::db::open(&main_output_db, &noko_clock::SystemClock).unwrap();
     let count: i64 = output_db
         .connection()
         .query_row("SELECT COUNT(*) FROM outputs", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(count, if pause_commit { 2 } else { 1 });
     let sub_workspace = fixture
         .app
         .join("mesh/workspaces")

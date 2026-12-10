@@ -325,6 +325,15 @@ impl PluginAdmission {
     }
 }
 
+/// The committed uninstall and any failure to record automatic-install suppression.
+#[derive(Debug, Clone)]
+pub struct UninstallOutcome {
+    /// The removed plugin record.
+    pub record: PluginRecord,
+    /// Warning when suppression could not be recorded after removal committed.
+    pub suppression_warning: Option<String>,
+}
+
 /// Owner lifecycle operations over one configured registry scope.
 pub struct PluginLifecycle<'a> {
     store: &'a PluginStore,

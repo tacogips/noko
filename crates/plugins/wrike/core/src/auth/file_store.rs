@@ -54,7 +54,10 @@ impl FileTokenStore {
         if record.expose().len() as u64 > MAX_TOKEN_BYTES {
             return Err(noko_fsafe::FsafeError::TooLarge);
         }
-        noko_fsafe::ensure_private_dir(&self.directory, &noko_fsafe::PrivateDirOptions::default())?;
+        noko_fsafe::ensure_private_dir(
+            &self.directory,
+            &noko_fsafe::PrivateDirOptions::platform_defaults(),
+        )?;
         noko_fsafe::write_private(&self.path(), record.expose().as_bytes())
     }
 

@@ -296,6 +296,16 @@ fn serve_status_success_against_loopback() {
         serde_json::json!({"host":"127.0.0.1","port":port}).to_string(),
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.join(".noko"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            root.join(".noko/serve-web.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
     let server = std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let (mut stream, _) = loop {

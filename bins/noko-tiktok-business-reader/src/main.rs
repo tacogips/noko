@@ -26,7 +26,7 @@ async fn main() {
         );
         return;
     }
-    if args.as_slice() == ["--version"] {
+    if is_version(&args) {
         println!("noko-tiktok-business-reader {}", env!("CARGO_PKG_VERSION"));
         return;
     }
@@ -58,5 +58,19 @@ async fn main() {
             eprintln!("{error}");
             std::process::exit(error.exit_code());
         }
+    }
+}
+
+fn is_version(args: &[String]) -> bool {
+    matches!(args, [flag] if flag == "--version" || flag == "-V")
+}
+
+#[cfg(test)]
+mod version_tests {
+    #[test]
+    fn short_and_long_version_use_same_output_path() {
+        assert!(super::is_version(&["-V".into()]));
+        assert!(super::is_version(&["--version".into()]));
+        assert!(!super::is_version(&["version".into()]));
     }
 }

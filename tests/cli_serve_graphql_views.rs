@@ -15,6 +15,7 @@ fn run(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_noko"))
         .args(args)
         .env("HOME", home)
+        .env("NOKO_STATE_DIR", home.join("state"))
         .current_dir(home)
         .output()
         .unwrap()
@@ -49,6 +50,7 @@ impl Server {
         let mut child = Command::new(env!("CARGO_BIN_EXE_noko"))
             .args(["serve", "--port", "0"])
             .env("HOME", home.path().canonicalize().unwrap())
+            .env("NOKO_STATE_DIR", home.path().join("state"))
             .current_dir(home.path().canonicalize().unwrap())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -96,15 +98,19 @@ impl Server {
                     name: "views-test".into(),
                     purpose: KeyPurpose::Client,
                     worker_id: None,
-                    scope: noko_graphql::Scope::Operate,
+                    scope: noko_graphql::Scope::Admin,
                     expires_at: None,
                 },
                 chrono::Utc::now(),
             )
             .unwrap();
+        self.graphql_token(query, key.token.as_str())
+    }
+
+    fn graphql_token(&self, query: &str, token: &str) -> serde_json::Value {
         let body = serde_json::json!({"query": query}).to_string();
         let mut stream = TcpStream::connect((&*self.host, self.port)).unwrap();
-        write!(stream, "POST /graphql HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", self.host, self.port, key.token.as_str(), body.len(), body).unwrap();
+        write!(stream, "POST /graphql HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", self.host, self.port, token, body.len(), body).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
@@ -185,5 +191,143 @@ fn served_views_match_cli_and_execute_over_loopback() {
     ] {
         let response = server.graphql(mutation);
         assert!(response.get("errors").is_none(), "{mutation}: {response}");
+    }
+}
+
+#[test]
+fn http_views_enforce_mixed_owner_scopes() {
+    use noko_registry::{
+        catalog::{Catalog, WorkflowQuery, WorkflowScope},
+        mutable::MutableRegistry,
+    };
+    use noko_server::api_keys::{ApiKeyIssue, ApiKeyStore, KeyPurpose};
+    use noko_session::{SessionId, SessionSnapshot, SessionStatus};
+    use serde_json::json;
+
+    let home = short_socket::home();
+    let root = home.path().canonicalize().unwrap();
+    let server = Server::start(home);
+    let key_store = ApiKeyStore::new(&root).unwrap();
+    let issue = |name: &str, scope| {
+        key_store
+            .issue(
+                ApiKeyIssue {
+                    name: name.into(),
+                    purpose: KeyPurpose::Client,
+                    worker_id: None,
+                    scope,
+                    expires_at: None,
+                },
+                chrono::Utc::now(),
+            )
+            .unwrap()
+    };
+    let admin = issue("admin", noko_graphql::Scope::Admin);
+    let a = issue("principal-a", noko_graphql::Scope::Operate);
+    let b_read = issue("principal-b-read", noko_graphql::Scope::Read);
+    let b_operate = issue("principal-b-operate", noko_graphql::Scope::Operate);
+    let app = root.join(".noko/nokoapp");
+    let source = root.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("workflow.json"), r#"{"id":"flow","nodes":[{"id":"n","kind":"agent"}],"steps":[{"id":"review","nodeId":"n"}],"loop":{"gates":[{"id":"g","stepId":"review"}]}}"#).unwrap();
+    let workflows = app.join("workflows");
+    let registry_root = workflows.join("temporary-workflows");
+    let tmp = app.join("tmp");
+    std::fs::create_dir_all(&registry_root).unwrap();
+    std::fs::create_dir_all(&tmp).unwrap();
+    let state = registry_root.join(".registry-state");
+    for path in [state.join("locks"), state.join("transactions")] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [&state, &state.join("transactions")] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    MutableRegistry::with_history_home(registry_root.clone(), tmp.clone(), app.clone())
+        .register("flow", &source, None, &|_| true)
+        .unwrap();
+    let catalog = Catalog::new(
+        root.clone(),
+        workflows,
+        MutableRegistry::new(registry_root, tmp),
+    );
+    let (_, bundle) = catalog
+        .load_resolved(&WorkflowQuery {
+            scope: WorkflowScope::User,
+            name: "flow".into(),
+            origin_id: None,
+            include_deactivated: false,
+        })
+        .unwrap();
+    let pin = bundle.source_pin.unwrap();
+    let admission = json!({"workflowSource": {"originId":pin.origin_id,"mutableRegistryDigest":pin.mutable_registry_digest,"definitionRevision":pin.definition_revision}});
+    let store = noko_store_sqlite::SqliteStore::from_database(
+        noko_store_sqlite::schema::open(&app.join("sessions")).unwrap(),
+    );
+    for (name, owner) in [("local", "local-owner"), ("remote", a.record.id.as_str())] {
+        let id = SessionId::new(name).unwrap();
+        let now = chrono::Utc::now();
+        let snapshot = SessionSnapshot {
+            session_id: id.clone(),
+            root_session_id: id,
+            parent_session_id: None,
+            workflow_id: noko_workflow::model::WorkflowId::new("flow").unwrap(),
+            status: SessionStatus::Completed,
+            failure_kind: None,
+            current_step_id: None,
+            created_at: now,
+            updated_at: now,
+            executions: vec![],
+            messages: vec![],
+            variables: json!({}),
+            recovery_lineage: None,
+            metadata: json!({}),
+        };
+        store
+            .create_owned_snapshot_with_admission(&snapshot, owner, "flow", &admission)
+            .unwrap();
+    }
+    for (key, count) in [(&admin, 2), (&a, 1), (&b_read, 0), (&b_operate, 0)] {
+        let response = server.graphql_token(
+            "{ workflowSessions loopSessions loopWorkflowStats }",
+            key.token.as_str(),
+        );
+        assert!(response.get("errors").is_none(), "{response}");
+        let data = &response["data"];
+        assert_eq!(
+            data["workflowSessions"].as_array().unwrap().len(),
+            count,
+            "{response}"
+        );
+        assert_eq!(
+            data["loopSessions"].as_array().unwrap().len(),
+            count,
+            "{response}"
+        );
+        assert_eq!(data["loopWorkflowStats"]["sessions"], count, "{response}");
+        if count == 1 {
+            assert_eq!(data["workflowSessions"][0]["sessionId"], "remote");
+        }
+        if count == 0 {
+            for id in ["local", "remote"] {
+                for field in [
+                    format!("workflowSession(sessionId: \"{id}\")"),
+                    format!("sessionProgress(sessionId: \"{id}\")"),
+                    format!("sessionHealth(sessionId: \"{id}\")"),
+                    format!("loopEvidence(sessionId: \"{id}\")"),
+                    format!("loopEvidenceDiff(sessionId: \"{id}\", baselineSessionId: \"{id}\")"),
+                ] {
+                    let response =
+                        server.graphql_token(&format!("{{ {field} }}"), key.token.as_str());
+                    assert_eq!(
+                        response["errors"][0]["extensions"]["code"], "SESSION_NOT_FOUND",
+                        "{field}: {response}"
+                    );
+                }
+            }
+        }
     }
 }

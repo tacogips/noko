@@ -378,6 +378,7 @@ impl DurableMergeIntegrator {
 
     /// Recover a landed candidate whose regression verification was interrupted.
     pub fn recover_pending_regression(&self, topic: &TopicId) -> Result<MergeOutcome, MergeError> {
+        let candidate_lock = self.workspace.lock_candidates()?;
         let _lock = self.workspace.lock(topic)?;
         let intent = self
             .store
@@ -392,12 +393,15 @@ impl DurableMergeIntegrator {
         {
             return Err(MergeError::IntentMismatch);
         }
-        self.finish_regression(&intent)
+        self.finish_regression(&intent, candidate_lock.as_ref())
     }
 
-    fn finish_regression(&self, intent: &MergeIntentRecord) -> Result<MergeOutcome, MergeError> {
-        // Serialize ref creation and intent completion with orphan sweeping.
-        let _candidate_lock = self.workspace.lock_candidates()?;
+    // The caller holds the candidate lock before the topic lock.
+    fn finish_regression(
+        &self,
+        intent: &MergeIntentRecord,
+        _candidate_lock: &dyn IntegrationLock,
+    ) -> Result<MergeOutcome, MergeError> {
         let saved_revert = self.workspace.pending_regression_revert(
             &intent.base_sha,
             &intent.candidate_sha,
@@ -472,6 +476,7 @@ impl DurableMergeIntegrator {
 
     /// Commit or recover a previously persisted intent without merging twice.
     pub fn commit_merge(&self, requested: &MergeIntentRecord) -> Result<MergeOutcome, MergeError> {
+        let candidate_lock = self.workspace.lock_candidates()?;
         let _lock = self.workspace.lock(&requested.topic)?;
         let intent = self
             .store
@@ -491,7 +496,7 @@ impl DurableMergeIntegrator {
             .status
             == KanbanStatus::VerifyingIntegration
         {
-            return self.finish_regression(&intent);
+            return self.finish_regression(&intent, candidate_lock.as_ref());
         }
         self.store.reviewed_sha(&intent.item, intent.epoch)?;
         let tip = self.workspace.tip(&intent.topic)?;
@@ -503,7 +508,7 @@ impl DurableMergeIntegrator {
             };
             self.store
                 .record_merge_outcome(&intent.item, intent.epoch, outcome)?;
-            return self.finish_regression(&intent);
+            return self.finish_regression(&intent, candidate_lock.as_ref());
         }
         if tip != intent.base_sha
             || !self.workspace.compare_and_swap(
@@ -530,7 +535,7 @@ impl DurableMergeIntegrator {
                 };
                 self.store
                     .record_merge_outcome(&intent.item, intent.epoch, outcome)?;
-                return self.finish_regression(&intent);
+                return self.finish_regression(&intent, candidate_lock.as_ref());
             }
             let outcome = MergeOutcome::StaleBase {
                 current_tip_sha: current,
@@ -548,7 +553,7 @@ impl DurableMergeIntegrator {
         };
         self.store
             .record_merge_outcome(&intent.item, intent.epoch, outcome)?;
-        self.finish_regression(&intent)
+        self.finish_regression(&intent, candidate_lock.as_ref())
     }
 
     /// Abort only when the candidate has not already reached the integration ref.
@@ -558,6 +563,7 @@ impl DurableMergeIntegrator {
         item: &WorkItemId,
         epoch: u64,
     ) -> Result<(), MergeError> {
+        let candidate_lock = self.workspace.lock_candidates()?;
         let _lock = self.workspace.lock(topic)?;
         let intent = self
             .store
@@ -573,7 +579,7 @@ impl DurableMergeIntegrator {
             .status
             == KanbanStatus::VerifyingIntegration
         {
-            self.finish_regression(&intent)?;
+            self.finish_regression(&intent, candidate_lock.as_ref())?;
             return Ok(());
         }
         let tip = self.workspace.tip(topic)?;
@@ -587,7 +593,7 @@ impl DurableMergeIntegrator {
                     new_tip_sha: intent.candidate_sha.clone(),
                 },
             )?;
-            self.finish_regression(&intent)?;
+            self.finish_regression(&intent, candidate_lock.as_ref())?;
         } else {
             self.workspace
                 .cleanup_landed_candidate(&intent.candidate_sha)?;
@@ -603,6 +609,7 @@ impl DurableMergeIntegrator {
         item: &WorkItemId,
         epoch: u64,
     ) -> Result<KanbanStatus, MergeError> {
+        let candidate_lock = self.workspace.lock_candidates()?;
         let _lock = self.workspace.lock(topic)?;
         let intent = self
             .store
@@ -618,7 +625,7 @@ impl DurableMergeIntegrator {
             .status
             == KanbanStatus::VerifyingIntegration
         {
-            self.finish_regression(&intent)?;
+            self.finish_regression(&intent, candidate_lock.as_ref())?;
             return Ok(self
                 .store
                 .get_item(item)?
@@ -636,7 +643,7 @@ impl DurableMergeIntegrator {
                     new_tip_sha: intent.candidate_sha.clone(),
                 },
             )?;
-            self.finish_regression(&intent)?;
+            self.finish_regression(&intent, candidate_lock.as_ref())?;
             return Ok(self
                 .store
                 .get_item(item)?

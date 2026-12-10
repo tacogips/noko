@@ -470,8 +470,7 @@ async fn result_fixture_with_workspace(
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap().join("private");
     let scheduler =
-        noko_mesh::scheduler::MeshScheduler::new(rusqlite::Connection::open_in_memory().unwrap())
-            .unwrap();
+        noko_mesh::scheduler::MeshScheduler::open(&dir.path().join("reservations.sqlite")).unwrap();
     let main = noko_mesh::delegate_main::MainDelegator::new(
         "main".parse().unwrap(),
         store(&dir),
@@ -711,14 +710,17 @@ async fn main_adapter_commits_result_and_rejects_patch() {
         epoch: 1,
         signals,
         outputs: tokio::sync::Mutex::new(f.outputs),
-        result_artifacts: tokio::sync::Mutex::new(std::collections::BTreeMap::from([(
-            ("peer".into(), 1, f.header.task_id.clone(), 1, 0),
-            (
-                f.header.clone(),
-                b"abc".to_vec(),
-                tokio::time::Instant::now(),
-            ),
-        )])),
+        result_artifacts: {
+            let mut staging = noko_mesh::node::artifact_staging::ArtifactStaging::default();
+            staging
+                .insert_verified(
+                    ("peer".into(), 1, f.header.task_id.clone(), 1, 0),
+                    f.header.clone(),
+                    b"abc".to_vec(),
+                )
+                .unwrap();
+            Arc::new(Mutex::new(staging))
+        },
     };
     let mut params = ResultParams {
         task_id: f.header.task_id.clone(),
@@ -743,18 +745,62 @@ async fn main_adapter_commits_result_and_rejects_patch() {
     };
     assert!(adapter.handle(request(&params)).await.is_err());
     params.patch = None;
-    let result = adapter.handle(request(&params)).await.unwrap();
-    assert_eq!(
-        serde_json::from_value::<noko_mesh::rpc::ResultAck>(result).unwrap(),
-        noko_mesh::rpc::ResultAck::Committed
+    let held = adapter.outputs.lock().await;
+    let (first, second, ()) = tokio::join!(
+        adapter.handle(request(&params)),
+        adapter.handle(request(&params)),
+        async {
+            let mut other = f.header.clone();
+            other.task_id = "other-task".into();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                noko_mesh::node::artifact_staging::receive(
+                    &adapter.result_artifacts,
+                    ("peer".into(), 1, other.task_id.clone(), 1, 0),
+                    other,
+                    &b"abc"[..],
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                adapter
+                    .result_artifacts
+                    .lock()
+                    .unwrap()
+                    .staged_lengths()
+                    .len(),
+                2
+            );
+            drop(held);
+        },
     );
+    let first: noko_mesh::rpc::ResultAck = serde_json::from_value(first.unwrap()).unwrap();
+    let second: noko_mesh::rpc::ResultAck = serde_json::from_value(second.unwrap()).unwrap();
+    assert!(matches!(
+        (first, second),
+        (
+            noko_mesh::rpc::ResultAck::Committed,
+            noko_mesh::rpc::ResultAck::Duplicate
+        ) | (
+            noko_mesh::rpc::ResultAck::Duplicate,
+            noko_mesh::rpc::ResultAck::Committed
+        )
+    ));
     assert!(matches!(
         receiver.recv().await.unwrap().2,
         noko_orchestrator::launcher::DroneSignal::Event(
             noko_orchestrator::state::DroneEvent::CompleteOk
         )
     ));
-    assert!(adapter.result_artifacts.lock().await.is_empty());
+    assert!(receiver.try_recv().is_err());
+    assert_eq!(
+        adapter.result_artifacts.lock().unwrap().staged_lengths(),
+        vec![3]
+    );
+    let mut staging = adapter.result_artifacts.lock().unwrap();
+    staging.set_max_artifact_bytes(3).unwrap();
 }
 
 #[tokio::test]
@@ -895,3 +941,58 @@ include!("support/delegate_main_health.rs");
 include!("support/delegate_main_placement.rs");
 
 include!("support/delegate_main_results.rs");
+
+#[tokio::test]
+async fn detailed_commit_keeps_durable_outcome_on_release_failure() {
+    let ResultFixture {
+        dir,
+        main,
+        plan,
+        mut outputs,
+        receipt,
+        header,
+        ingress,
+        phase,
+        binding,
+    } = result_fixture().await;
+    let db = rusqlite::Connection::open(dir.path().join("reservations.sqlite")).unwrap();
+    db.execute_batch("DROP TABLE reservations").unwrap();
+    let session = noko_mesh::delegate_main::InboundSession {
+        ingress: &ingress,
+        phase: &phase,
+        binding: &binding,
+    };
+    let first = main
+        .commit_result_detailed(
+            &session,
+            1,
+            None,
+            &header,
+            b"abc",
+            &plan.topic,
+            receipt.clone(),
+            &mut outputs,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.ack, noko_mesh::rpc::ResultAck::Committed);
+    assert!(first.committed_now);
+    assert!(first.release_error.is_some());
+    db.execute_batch("CREATE TABLE reservations (env TEXT NOT NULL, drone TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(env, drone));").unwrap();
+    let retry = main
+        .commit_result_detailed(
+            &session,
+            1,
+            None,
+            &header,
+            b"abc",
+            &plan.topic,
+            receipt,
+            &mut outputs,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.ack, noko_mesh::rpc::ResultAck::Duplicate);
+    assert!(!retry.committed_now);
+    assert!(retry.release_error.is_none());
+}

@@ -244,76 +244,8 @@ pub struct ArtifactWriter {
     digest: ring::digest::Context,
     staged: tokio::fs::File,
 }
-impl ArtifactWriter {
-    /// Stage a chunk locally until its digest can be verified.
-    pub async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if bytes.len() as u64 > self.remaining {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "artifact exceeds declared length",
-            ));
-        }
-        self.staged.write_all(bytes).await?;
-        self.digest.update(bytes);
-        self.remaining -= bytes.len() as u64;
-        Ok(())
-    }
-    /// Verify the artifact, then open and write its stream.
-    pub async fn finish(mut self) -> io::Result<()> {
-        if self.remaining != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "incomplete artifact",
-            ));
-        }
-        crate::framing::check_digest(self.digest, &self.header.sha256)?;
-        let mut stream = self.connection.open_stream(StreamClass::Artifact).await?;
-        {
-            let _permit = self.connection.gate.data().await?;
-            crate::framing::write_artifact_header(
-                &mut stream,
-                &self.header,
-                tokio::time::Instant::now() + self.connection.limits.control_write_timeout,
-            )
-            .await?;
-        }
-        use tokio::io::AsyncSeekExt as _;
-        self.staged.seek(std::io::SeekFrom::Start(0)).await?;
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            let n = self.staged.read(&mut buffer).await?;
-            if n == 0 {
-                break;
-            }
-            let _permit = self.connection.gate.data().await?;
-            stream.write_all(&buffer[..n]).await?;
-        }
-        stream.shutdown().await?;
-        if matches!(
-            self.header.purpose,
-            crate::framing::ArtifactPurpose::Bundle
-                | crate::framing::ArtifactPurpose::Workspace
-                | crate::framing::ArtifactPurpose::Patch
-        ) {
-            let mut ack = [0u8; 1];
-            tokio::time::timeout(
-                self.connection.limits.handler_timeout,
-                stream.read_exact(&mut ack),
-            )
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "bundle publication acknowledgement timed out",
-                )
-            })??;
-            if ack[0] != 1 {
-                return Err(io::Error::other("bundle publication rejected"));
-            }
-        }
-        Ok(())
-    }
-}
+#[path = "transport_artifact.rs"]
+mod transport_artifact;
 /// A multiplexed connection with one owner for the Yamux state machine.
 #[derive(Clone)]
 pub struct MeshConnection {
@@ -607,16 +539,20 @@ impl MeshConnection {
     }
     /// Send a notification without a response.
     pub async fn notify(&self, method: WireMethod, params: Value) -> io::Result<()> {
-        let class = rpc::method_stream_class(method);
-        let mut stream = self.open_stream(class).await?;
-        let frame = serde_json::to_vec(&rpc::Notification {
-            jsonrpc: "2.0".into(),
-            method: method.as_str().into(),
-            params,
+        tokio::time::timeout(self.limits.control_write_timeout, async {
+            let class = rpc::method_stream_class(method);
+            let mut stream = self.open_stream(class).await?;
+            let frame = serde_json::to_vec(&rpc::Notification {
+                jsonrpc: "2.0".into(),
+                method: method.as_str().into(),
+                params,
+            })
+            .map_err(io::Error::other)?;
+            self.write_scheduled(&mut stream, class, &frame).await?;
+            stream.shutdown().await
         })
-        .map_err(io::Error::other)?;
-        self.write_scheduled(&mut stream, class, &frame).await?;
-        stream.shutdown().await
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "notification timed out"))?
     }
     /// Open a raw artifact stream and send its header.
     pub async fn open_artifact(

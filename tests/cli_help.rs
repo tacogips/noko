@@ -3,7 +3,10 @@ use std::process::{Command, Output};
 use noko::cli::toplevel::TopLevel;
 
 fn run(args: &[&str]) -> Output {
+    let home = tempfile::tempdir().unwrap();
     Command::new(env!("CARGO_BIN_EXE_noko"))
+        .env("HOME", home.path())
+        .env("NOKO_STATE_DIR", home.path().join("state"))
         .args(args)
         .output()
         .expect("run noko")
@@ -56,4 +59,16 @@ fn version_prints_and_exits_zero() {
     assert!(output.status.success());
     assert!(!output.stdout.is_empty());
     assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn version_flags_match_version_command_and_reject_extra_arguments() {
+    let expected = run(&["version"]);
+    for flag in ["--version", "-V"] {
+        let output = run(&[flag]);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, expected.stdout);
+        assert!(output.stderr.is_empty());
+        assert_eq!(run(&[flag, "extra"]).status.code(), Some(2));
+    }
 }

@@ -467,3 +467,46 @@ async fn precancelled_exchange_read_does_not_return_buffered_line() {
         Err(ProcessError::Cancelled)
     ));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropping_streaming_runner_kills_process_group() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut tx = Some(tx);
+    let worker = tokio::spawn(async move {
+        run_streaming_lines(
+            request("sleep 30 & printf '%s\\n' $$; wait"),
+            CancellationToken::new(),
+            Arc::new(SystemClock),
+            &Redactor::new(),
+            move |line| {
+                if let Some(tx) = tx.take() {
+                    let _ = tx.send(line);
+                }
+                Box::pin(async { Ok(()) })
+            },
+        )
+        .await
+    });
+    let line = tokio::time::timeout(Duration::from_secs(3), rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let pgid = rustix::process::Pid::from_raw(std::str::from_utf8(&line).unwrap().parse().unwrap())
+        .unwrap();
+    worker.abort();
+    let _ = worker.await;
+    let absent = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if rustix::process::test_kill_process_group(pgid).is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if absent.is_err() {
+        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+    }
+    assert!(absent.is_ok(), "dropping runner leaked its process group");
+}

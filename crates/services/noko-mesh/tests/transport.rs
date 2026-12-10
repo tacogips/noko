@@ -637,3 +637,130 @@ async fn request_store_failure_returns_internal_error() {
         other => panic!("expected internal error, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn stalled_artifact_finish_times_out_and_releases_priority_gate() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let limits = MeshLimits {
+        handler_timeout: Duration::from_millis(250),
+        ..MeshLimits::default()
+    };
+    let pair = pair(limits, Arc::new(SlowArtifactHandler(tx))).await;
+    let data = vec![7u8; 8 * 1024 * 1024];
+    let mut writer = pair
+        .client
+        .open_artifact(&artifact_header(&data))
+        .await
+        .unwrap();
+    writer.write_all(&data).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), writer.finish())
+        .await
+        .unwrap();
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    assert!(rx.recv().await.is_some());
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        pair.client
+            .request(WireMethod::AgentHeartbeat, json!({"epoch": 1})),
+    )
+    .await
+    .unwrap();
+    assert!(response.is_ok());
+}
+
+#[tokio::test]
+async fn stalled_notify_times_out_and_recovers_after_peer_resumes() {
+    let limits = MeshLimits {
+        control_write_timeout: Duration::from_millis(250),
+        max_frame_bytes: 16 * 1024 * 1024,
+        ..MeshLimits::default()
+    };
+    let pair = pair(
+        limits.clone(),
+        Arc::new(TestHandler {
+            delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = proxy.local_addr().unwrap();
+    let destination = pair.listener.local_addr().unwrap();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let proxy_task = tokio::spawn(async move {
+        let (mut client, _) = proxy.accept().await.unwrap();
+        let mut server = tokio::net::TcpStream::connect(destination).await.unwrap();
+        ready_tx.send(()).unwrap();
+        resume_rx.await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+    });
+    let client_resolver = StaticPeerResolver(BTreeMap::from([(
+        address.ip(),
+        "sub-peer".parse().unwrap(),
+    )]));
+    let server_resolver = StaticPeerResolver(BTreeMap::from([(
+        address.ip(),
+        "main-peer".parse().unwrap(),
+    )]));
+    let client = MeshConnection::dial(
+        address,
+        &client_resolver,
+        pair.main_store.clone(),
+        limits.clone(),
+    )
+    .await
+    .unwrap();
+    ready_rx.await.unwrap();
+    let server = MeshConnection::accept(
+        &pair.listener,
+        ListenPolicy::Loopback,
+        &server_resolver,
+        pair.sub_store.clone(),
+        limits,
+    )
+    .await
+    .unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = server
+            .serve_inbound(Arc::new(TestHandler {
+                delay: Duration::ZERO,
+            }))
+            .await;
+    });
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.notify(
+            WireMethod::AgentHeartbeat,
+            json!({"epoch": pair._guards.0.epoch, "padding": "x".repeat(8 * 1024 * 1024)}),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    resume_tx.send(()).unwrap();
+    let hello = HelloParams {
+        protocol_versions: vec![2],
+        env_id: "main".into(),
+        bot_id: pair._guards.0.bot_id.clone(),
+        epoch: pair._guards.0.epoch,
+        role: NodeRole::Main,
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        client
+            .request(WireMethod::AgentHello, serde_json::to_value(hello).unwrap())
+            .await
+            .unwrap();
+        client
+            .notify(
+                WireMethod::AgentHeartbeat,
+                json!({"epoch": pair._guards.0.epoch}),
+            )
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    server_task.abort();
+    proxy_task.abort();
+}

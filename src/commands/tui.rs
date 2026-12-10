@@ -106,9 +106,7 @@ impl Invocation for Command {
             let host_cancel = cancel.child_token();
             let connection = match self.mode {
                 Mode::Embedded => connect_embedded(ctx, host_cancel.clone()).await,
-                Mode::Socket(socket) => {
-                    connect_socket(ctx.app_root.clone(), socket, host_cancel.clone()).await
-                }
+                Mode::Socket(socket) => connect_profile_socket(socket, host_cancel.clone()).await,
                 Mode::Connect(url, token_file) => {
                     remote::connect(url, token_file, host_cancel.clone()).await
                 }
@@ -120,7 +118,10 @@ impl Invocation for Command {
                     return ExitStatus::Failure;
                 }
             };
-            let result = tokio::task::spawn_blocking(move || noko_tui::app::run_terminal(ui)).await;
+            let ui_cancel = cancel.clone();
+            let result =
+                tokio::task::spawn_blocking(move || noko_tui::app::run_terminal(ui, ui_cancel))
+                    .await;
             host_cancel.cancel();
             let _ = worker.await;
             match result {
@@ -205,6 +206,7 @@ async fn connect_embedded(
 async fn socket_combined_snapshot(
     root: PathBuf,
     socket: PathBuf,
+    cancel: CancellationToken,
 ) -> Result<noko_tui::bridge::HostEvent, String> {
     let mut responses = Vec::new();
     for op in [
@@ -215,19 +217,14 @@ async fn socket_combined_snapshot(
         "tui.plugins",
         "tui.settings",
     ] {
-        let root = root.clone();
-        let socket = socket.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            crate::composition::instances::client::request_at(
-                &root,
-                &socket,
-                op,
-                &serde_json::Value::Null,
-            )
-        })
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|result| result);
+        let result = crate::composition::instances::client::request_at(
+            &root,
+            &socket,
+            op,
+            &serde_json::Value::Null,
+            &cancel,
+        )
+        .await;
         responses.push(result);
     }
     let responses: [_; 6] = responses
@@ -236,12 +233,18 @@ async fn socket_combined_snapshot(
     Ok(noko_tui::bridge::snapshot_from_results(responses))
 }
 
-async fn socket_cancel(root: PathBuf, socket: PathBuf, drone_id: String) -> Result<(), String> {
+async fn socket_cancel(
+    root: PathBuf,
+    socket: PathBuf,
+    drone_id: String,
+    cancel: CancellationToken,
+) -> Result<(), String> {
     socket_control(
         root,
         socket,
         "tui.cancel_drone",
         serde_json::json!({"drone_id": drone_id}),
+        cancel,
     )
     .await
 }
@@ -251,13 +254,22 @@ async fn socket_control(
     socket: PathBuf,
     op: &'static str,
     args: serde_json::Value,
+    cancel: CancellationToken,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        crate::composition::instances::client::request_at(&root, &socket, op, &args)
-    })
-    .await
-    .map_err(|error| error.to_string())??;
+    crate::composition::instances::client::request_at(&root, &socket, op, &args, &cancel).await?;
     Ok(())
+}
+
+async fn connect_profile_socket(
+    socket: PathBuf,
+    cancel: CancellationToken,
+) -> Result<(noko_tui::bridge::UiBridge, tokio::task::JoinHandle<()>), String> {
+    let root = socket
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."))
+        .to_path_buf();
+    connect_socket(root, socket, cancel).await
 }
 
 async fn connect_socket(
@@ -266,7 +278,7 @@ async fn connect_socket(
     cancel: CancellationToken,
 ) -> Result<(noko_tui::bridge::UiBridge, tokio::task::JoinHandle<()>), String> {
     use noko_tui::bridge::{HostCommand, HostEvent, channel};
-    let initial = socket_combined_snapshot(root.clone(), socket.clone()).await?;
+    let initial = socket_combined_snapshot(root.clone(), socket.clone(), cancel.clone()).await?;
     let (ui, mut host) = channel();
     host.events.send_replace(initial);
     let worker = tokio::spawn(async move {
@@ -282,7 +294,7 @@ async fn connect_socket(
                         None => break,
                         Some(HostCommand::Refresh) => {},
                         Some(HostCommand::CancelDrone { drone_id }) => {
-                            let result = socket_cancel(root.clone(), socket.clone(), drone_id)
+                            let result = socket_cancel(root.clone(), socket.clone(), drone_id, cancel.clone())
                                 .await
                                 .map(|()| "cancellation requested".to_owned());
                             host.events.send_replace(HostEvent::ControlResult(result));
@@ -293,7 +305,7 @@ async fn connect_socket(
                                 root.clone(),
                                 socket.clone(),
                                 "tui.answer", serde_json::json!({"drone_id": drone_id, "request_id": request_id, "option": option})
-                            ).await.map(|()| "answer requested".to_owned());
+                            , cancel.clone()).await.map(|()| "answer requested".to_owned());
                             host.events.send_replace(HostEvent::ControlResult(result));
                             continue;
                         }
@@ -302,7 +314,7 @@ async fn connect_socket(
                                 root.clone(),
                                 socket.clone(),
                                 "tui.approve", serde_json::json!({"proposal_id": proposal_id, "decision": decision})
-                            ).await.map(|()| "proposal decision requested".to_owned());
+                            , cancel.clone()).await.map(|()| "proposal decision requested".to_owned());
                             host.events.send_replace(HostEvent::ControlResult(result));
                             continue;
                         }
@@ -311,7 +323,7 @@ async fn connect_socket(
                                 root.clone(),
                                 socket.clone(),
                                 "tui.manual_control", serde_json::to_value(request).expect("manual request serializes")
-                            ).await.map(|()| "manual control requested".to_owned());
+                            , cancel.clone()).await.map(|()| "manual control requested".to_owned());
                             host.events.send_replace(HostEvent::ControlResult(result));
                             continue;
                         }
@@ -320,7 +332,7 @@ async fn connect_socket(
                                 root.clone(),
                                 socket.clone(),
                                 "tui.task", serde_json::to_value(request).expect("task request serializes")
-                            ).await.map(|()| "task control requested".to_owned());
+                            , cancel.clone()).await.map(|()| "task control requested".to_owned());
                             host.events.send_replace(HostEvent::ControlResult(result));
                             continue;
                         }
@@ -329,7 +341,7 @@ async fn connect_socket(
                                 root.clone(),
                                 socket.clone(),
                                 "tui.settings_change", serde_json::to_value(request).expect("settings request serializes")
-                            ).await.map(|()| "settings change requested".to_owned());
+                            , cancel.clone()).await.map(|()| "settings change requested".to_owned());
                             host.events.send_replace(HostEvent::ControlResult(result));
                             continue;
                         }
@@ -338,7 +350,7 @@ async fn connect_socket(
                                 root.clone(),
                                 socket.clone(),
                                 "tui.plugin", serde_json::to_value(request).expect("plugin request serializes")
-                            ).await.map(|()| "plugin request accepted".to_owned());
+                            , cancel.clone()).await.map(|()| "plugin request accepted".to_owned());
                             host.events.send_replace(HostEvent::ControlResult(result));
                             continue;
                         }
@@ -347,7 +359,7 @@ async fn connect_socket(
                                 root.clone(),
                                 socket.clone(),
                                 "tui.set_sandbox_ceiling", serde_json::to_value(policy).expect("sandbox policy serializes")
-                            ).await.map(|()| "sandbox request accepted".to_owned());
+                            , cancel.clone()).await.map(|()| "sandbox request accepted".to_owned());
                             host.events.send_replace(HostEvent::ControlResult(result));
                             continue;
                         }
@@ -355,7 +367,7 @@ async fn connect_socket(
                             let result = socket_control(
                                 root.clone(), socket.clone(), "tui.handoff",
                                 serde_json::json!({"thread_ref": thread_ref, "target": target}),
-                            ).await.map(|()| "handoff requested".to_owned());
+                            cancel.clone()).await.map(|()| "handoff requested".to_owned());
                             host.events.send_replace(HostEvent::ControlResult(result));
                             continue;
                         }
@@ -363,7 +375,9 @@ async fn connect_socket(
                 }
                 _ = refresh.tick() => {}
             }
-            let event = match socket_combined_snapshot(root.clone(), socket.clone()).await {
+            let event = match socket_combined_snapshot(root.clone(), socket.clone(), cancel.clone())
+                .await
+            {
                 Ok(snapshot) => snapshot,
                 Err(_) => HostEvent::Disconnected("host refresh failed".into()),
             };
@@ -445,6 +459,43 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn profile_socket_reads_token_beside_socket() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            os::unix::{fs::PermissionsExt, net::UnixListener},
+        };
+        let root = short_socket_dir();
+        let root_path = root.path().canonicalize().unwrap();
+        let profile = root_path.join("profile");
+        std::fs::create_dir(&profile).unwrap();
+        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for (directory, byte) in [(root_path.as_path(), 'a'), (profile.as_path(), 'b')] {
+            let path = directory.join("operator.token");
+            std::fs::write(&path, byte.to_string().repeat(64)).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let socket = profile.join("control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["token"], "b".repeat(64));
+                writeln!(stream, "{}", serde_json::json!({"ok":true,"result":[]})).unwrap();
+            }
+        });
+        let cancel = CancellationToken::new();
+        let (_ui, worker) = connect_profile_socket(socket, cancel.clone())
+            .await
+            .unwrap();
+        cancel.cancel();
+        worker.await.unwrap();
+        server.join().unwrap();
     }
 
     #[tokio::test]

@@ -5,6 +5,7 @@
 pub mod formal_hooks;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use noko_httpx::{IpGuard, PublicIpGuard};
 use noko_plugin_webhooky_core::{Config, Record, StreamOptions, WebhookyError, reconnect_backoff};
 use ring::{
     digest,
@@ -159,11 +160,29 @@ where
     let host = url
         .host_str()
         .ok_or_else(|| WebhookyError::InvalidConfig("missing host".into()))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
         .to_owned();
     let port = url
         .port_or_known_default()
         .unwrap_or(if secure { 443 } else { 80 });
-    let tcp = tokio::time::timeout(config.timeout, TcpStream::connect((host.as_str(), port)))
+    let addresses: Vec<_> = tokio::time::timeout(
+        config.timeout,
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .map_err(transport)?
+    .map_err(transport)?
+    .collect();
+    let loopback_origin = host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
+    if !loopback_origin {
+        for address in &addresses {
+            PublicIpGuard.validate_ip(address.ip()).map_err(transport)?;
+        }
+    }
+    let tcp = tokio::time::timeout(config.timeout, TcpStream::connect(addresses.as_slice()))
         .await
         .map_err(transport)?
         .map_err(transport)?;
@@ -225,17 +244,22 @@ where
         request.push_str(&format!("{name}: {value}\r\n"));
     }
     request.push_str("\r\n");
-    socket
-        .write_all(request.as_bytes())
-        .await
-        .map_err(transport)?;
-    let mut headers = Vec::new();
-    while !headers.ends_with(b"\r\n\r\n") {
-        if headers.len() >= 16384 {
-            return Err(transport("headers too large"));
+    let headers = tokio::time::timeout(config.timeout, async {
+        socket
+            .write_all(request.as_bytes())
+            .await
+            .map_err(transport)?;
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            if headers.len() >= 16384 {
+                return Err(transport("headers too large"));
+            }
+            headers.push(socket.read_u8().await.map_err(transport)?);
         }
-        headers.push(socket.read_u8().await.map_err(transport)?);
-    }
+        Ok::<_, WebhookyError>(headers)
+    })
+    .await
+    .map_err(transport)??;
     let response = std::str::from_utf8(&headers).map_err(transport)?;
     let mut lines = response.split("\r\n");
     let status = lines.next().unwrap_or("");

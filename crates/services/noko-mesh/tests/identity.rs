@@ -25,8 +25,13 @@ async fn fake(
         let mut request = [0; 2048];
         let count = stream.read(&mut request).await.unwrap();
         let request = std::str::from_utf8(&request[..count]).unwrap();
+        let encoded = remote
+            .to_string()
+            .replace(':', "%3A")
+            .replace('[', "%5B")
+            .replace(']', "%5D");
         assert!(request.starts_with(&format!(
-            "GET /localapi/v0/whois?addr={remote} HTTP/1.1\r\n"
+            "GET /localapi/v0/whois?addr={encoded} HTTP/1.1\r\n"
         )));
         assert!(
             request
@@ -145,7 +150,7 @@ async fn whois_timeout_fails_closed() {
 
 #[tokio::test]
 async fn whois_maps_ipv6_remote() {
-    let remote = address("[fd7a:115c:a1e0::1]:1234");
+    let remote = address("[fd7a:115c:a1e0::1]:9000");
     let (_dir, path, task) = fake(
         response("200 OK", r#"{"Node":{"StableID":"node-123"}}"#),
         Duration::ZERO,

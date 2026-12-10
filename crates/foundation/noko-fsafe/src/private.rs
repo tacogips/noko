@@ -11,6 +11,14 @@ pub struct PrivateDirOptions {
     pub allow_root_owned_symlinks: Vec<PathBuf>,
 }
 
+impl PrivateDirOptions {
+    /// Permit the platform's trusted system directory links.
+    #[must_use]
+    pub fn platform_defaults() -> Self {
+        system_links()
+    }
+}
+
 /// Ensure the final directory exists and is owned by the current user with mode 0700.
 fn walk_private(path: &Path, opts: &PrivateDirOptions, create: bool) -> Result<Root, FsafeError> {
     if path.as_os_str().is_empty() {
@@ -33,8 +41,10 @@ fn walk_private(path: &Path, opts: &PrivateDirOptions, create: bool) -> Result<R
         let stat = match sys_unix::retry(|| fs::statat(&root.fd, name, AtFlags::SYMLINK_NOFOLLOW)) {
             Ok(s) => s,
             Err(rustix::io::Errno::NOENT) if create => {
-                sys_unix::retry(|| fs::mkdirat(&root.fd, name, Mode::from_raw_mode(0o700)))
-                    .map_err(|e| sys_unix::error("mkdir", name, e))?;
+                match sys_unix::retry(|| fs::mkdirat(&root.fd, name, Mode::from_raw_mode(0o700))) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => return Err(sys_unix::error("mkdir", name, e)),
+                }
                 sys_unix::retry(|| fs::statat(&root.fd, name, AtFlags::SYMLINK_NOFOLLOW))
                     .map_err(|e| sys_unix::error("stat", name, e))?
             }

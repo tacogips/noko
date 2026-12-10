@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod bounded_io;
 mod config_output;
 pub use config_output::scrub_output;
 mod learn_feed_fallback;
@@ -237,7 +238,8 @@ async fn learn_feed_with_fetch(
             }
             "--hints" if value.len() <= 65536 => hints = Some(value.clone()),
             "--schema-file" => {
-                let bytes = std::fs::read(value).map_err(|_| "cannot read schema")?;
+                let bytes =
+                    bounded_io::read_file(value, 1024 * 1024).map_err(|_| "cannot read schema")?;
                 if bytes.len() > 1024 * 1024 {
                     return Err("schema too large".into());
                 }

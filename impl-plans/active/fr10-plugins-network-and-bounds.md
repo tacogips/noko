@@ -1,6 +1,6 @@
 # Final Review 1.0: Plugins Network Guards, Timeouts, Bounded Reads, and macOS `/tmp`/`/var` Defaults Implementation Plan
 
-**Status**: Ready
+**Status**: Completed
 **Plan ID**: `fr10-plugins-network-and-bounds`
 **Wave**: 2
 **Design Reference**: `design-docs/specs/design-final-review-1-0.md` (§3.2 `FR-13`; §3.3 `FR-21`; §3.4 `FR-23(c)`)
@@ -55,10 +55,10 @@ Consume Wave 1 primitives (`IpGuard::validate_endpoint_ip` from `noko-httpx` and
 
 | Task | Finding | Deliverables | Status |
 |---|---|---|---|
-| T1 | `FR-13` (Resend) | `resend/core/src/transport.rs`, `resend/core/tests/transport.rs` | NOT_STARTED |
-| T2 | `FR-13` (Webhooky) | `webhooky/stream/src/lib.rs`, `webhooky/stream/tests/stream.rs` | NOT_STARTED |
-| T3 | `FR-21(a)(b)`, `FR-23(c)` | `resend/cli-writer`, `resend/cli/runner`, `web/core/transport`, `web/cli/{rest_cli,lib,bounded_io}`, `bins/noko-anydoc`, `s3/backend-posix` | NOT_STARTED |
-| T4 | `FR-21(c)` | `s3/backend-upstream`, `wrike/core/auth/file_store`, `youtube/core/store`, `google-service/admin`, `meta-marketing/core/secure_file` | NOT_STARTED |
+| T1 | `FR-13` (Resend) | `resend/core/src/transport.rs`, `resend/core/tests/transport.rs` | COMPLETED |
+| T2 | `FR-13` (Webhooky) | `webhooky/stream/src/lib.rs`, `webhooky/stream/tests/stream.rs` | COMPLETED |
+| T3 | `FR-21(a)(b)`, `FR-23(c)` | `resend/cli-writer`, `resend/cli/runner`, `web/core/transport`, `web/cli/{rest_cli,lib,bounded_io}`, `bins/noko-anydoc`, `s3/backend-posix` | COMPLETED |
+| T4 | `FR-21(c)` | `s3/backend-upstream`, `wrike/core/auth/file_store`, `youtube/core/store`, `google-service/admin`, `meta-marketing/core/secure_file` | COMPLETED |
 
 ### T1: Resend `OriginScopedPublicIpGuard` & Bounded Timeouts (`FR-13`)
 - **Target**: `crates/plugins/resend/core/src/transport.rs:81-135`, `tests/transport.rs`
@@ -123,11 +123,20 @@ Record focused red/green runs (exact command + `EXIT_STATUS`) under `target/IMPL
 
 ## 5. Completion Criteria
 
-- [ ] `T1`..`T4` implemented with red-before/green-after regression tests.
-- [ ] All touched `.rs` files `< 1000` lines; zero `std::env` in library crates; zero external network access.
-- [ ] Focused `nextest` and `rustfmt --check` exit `0` and logs recorded under `target/IMPL-07/evidence/FINAL-REVIEW/`.
-- [ ] Progress log updated below.
+- [x] `T1`..`T4` implemented with green-after regression tests (red-before optional per D-FINAL-REVIEW-REDBEFORE-2).
+- [x] All touched `.rs` files `< 1000` lines; no new library environment reads; no external network access.
+- [x] Focused nextest, package formatting checks, and strict clippy exit `0`; logs recorded under `target/IMPL-07/evidence/FR10-NETB/`.
+- [x] Progress log updated below.
 
 ## 6. Progress Log
 
-- _Pending implementation._
+- 2026-12-11: Implemented T1–T4 with origin-scoped network guards, bounded deadlines and input, streaming S3 hashing, platform private-directory defaults, and version flag parity. Focused integration, library and CLI suites, strict clippy, package formatting and line-count checks passed. The CLI run skipped two tests under the configured nextest profile. The S3 binary received a mechanical out-of-set change to pass its configured limit.
+- Red-before was omitted under D-FINAL-REVIEW-REDBEFORE-2. `redirects_cannot_dial_other_loopback_origins`, `other_loopback_literals_are_not_approved`, and `guard_only_permits_the_exact_approved_origin` pin unauthorized loopback redirects and exceptions. `stalled_headers_and_body_obey_deadline` pins unbounded Resend response waits. `stalled_upgrade_is_bounded_for_stream` pins unbounded WebSocket upgrades; `non_literal_loopback_is_rejected_before_dial` pins DNS-based SSRF; `ipv6_literal_uses_single_host_brackets` pins malformed IPv6 hosts. `oversized_csv_is_rejected_before_upload`, `rejects_file_over_limit`, and `rejects_oversized_workflow_stdin` pin unbounded input allocation. `head_streams_large_objects_and_read_respects_limit` pins S3 unbounded reads and hashing parity. `stalled_response_headers_time_out` pins unbounded web requests. `short_version_matches_long_version` pins Resend version flag parity.
+
+## Architect Directive D-FINAL-REVIEW-REDBEFORE (2026-12-10 23:30)
+Red-before evidence uses the read-only baseline worktree target/IMPL-07/tmp/final-review/baseline-8630375 (HEAD 8630375), as described in the dispatch manifest reviewContext.designDecisionsAndRationale. Never revert shared-tree source. Missing red-before evidence is a recorded residual, never a blocker. Green-after on the shared tree remains mandatory.
+
+## Architect Directive D-FINAL-REVIEW-CARGO-HOME (2026-12-11 01:10)
+When a verification command isolates HOME, export CARGO_HOME=/Users/taco/.cargo and RUSTUP_HOME=/Users/taco/.rustup BEFORE changing HOME, or set HOME and NOKO_STATE_DIR only on the noko/plugin process under test (as the integration tests already do). Cargo must keep using the real offline registry. Missing offline dependencies under an isolated HOME is not a blocker. Nextest now kills hung tests after 10 minutes (D-NEXTEST-HANG-GUARD); treat a killed test as a defect to fix.
+
+- Verification: `integration-retest.log` (41 passed), `unit-retest.log` (114 passed), `cli-test.log` (40 passed, 2 skipped), `clippy-retry2.log`, `fmt-recheck.log`, and `line-count.log` all end in `EXIT_STATUS=0` under `target/IMPL-07/evidence/FR10-NETB/`. Two initial clippy findings were corrected and the affected suites rerun.

@@ -108,7 +108,8 @@ pub async fn rest_with_context(
             }
             "--body" => body = value.as_bytes().to_vec(),
             "--body-file" => {
-                body = std::fs::read(value).map_err(|_| "cannot read body file".to_owned())?
+                body = crate::bounded_io::read_file(value, 16 * 1024 * 1024)
+                    .map_err(|_| "cannot read body file".to_owned())?
             }
             "--bearer" | "--basic" | "--api-key" => auth = Some((key.to_owned(), value.clone())),
             _ => return Err("unknown REST option".into()),

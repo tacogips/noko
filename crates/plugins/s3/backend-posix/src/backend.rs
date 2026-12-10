@@ -41,6 +41,7 @@ pub struct PosixBackend {
     commit: PosixCommitOps,
     locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     closed: AtomicBool,
+    max_object_bytes: u64,
 }
 impl PosixBackend {
     pub fn open(
@@ -65,7 +66,13 @@ impl PosixBackend {
             commit: PosixCommitOps::new(mode, hook),
             locks: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
+            max_object_bytes: 1024 * 1024 * 1024,
         })
+    }
+    /// Set the maximum size of object bodies returned by this backend.
+    pub fn with_max_object_bytes(mut self, limit: u64) -> Self {
+        self.max_object_bytes = limit;
+        self
     }
     fn check_open(&self) -> Result<(), BackendError> {
         if self.closed.load(Ordering::Acquire) {
@@ -117,9 +124,17 @@ impl PosixBackend {
         let mut file = std::fs::File::from(fd);
         let before =
             FileIdentity::from_metadata(&file.metadata().map_err(|_| BackendError::Internal)?);
+        if before.size > self.max_object_bytes {
+            return Err(BackendError::EntityTooLarge);
+        }
         let mut body = Vec::new();
-        file.read_to_end(&mut body)
+        (&mut file)
+            .take(self.max_object_bytes.saturating_add(1))
+            .read_to_end(&mut body)
             .map_err(|_| BackendError::Internal)?;
+        if body.len() as u64 > self.max_object_bytes {
+            return Err(BackendError::EntityTooLarge);
+        }
         let after =
             FileIdentity::from_metadata(&file.metadata().map_err(|_| BackendError::Internal)?);
         if before != after || body.len() as u64 != after.size {
@@ -139,6 +154,59 @@ impl PosixBackend {
                 version: None,
             },
             body,
+        })
+    }
+    fn head(&self, bucket: &BucketName, key: &ObjectKey) -> Result<ObjectMetadata, BackendError> {
+        let (parent, leaf) = self.mapper.parent(bucket, key, false)?;
+        let fd = fs::openat(
+            &parent,
+            leaf.as_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            if e == rustix::io::Errno::NOENT {
+                BackendError::NoSuchKey
+            } else {
+                BackendError::AccessDenied
+            }
+        })?;
+        let stat = fs::fstat(&fd).map_err(|_| BackendError::Internal)?;
+        if fs::FileType::from_raw_mode(stat.st_mode) != fs::FileType::RegularFile {
+            return Err(BackendError::AccessDenied);
+        }
+        let mut file = std::fs::File::from(fd);
+        let before =
+            FileIdentity::from_metadata(&file.metadata().map_err(|_| BackendError::Internal)?);
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut buffer = [0u8; 65536];
+        let mut size = 0u64;
+        loop {
+            let count = file.read(&mut buffer).map_err(|_| BackendError::Internal)?;
+            if count == 0 {
+                break;
+            }
+            size = size
+                .checked_add(count as u64)
+                .ok_or(BackendError::Unavailable)?;
+            digest.update(&buffer[..count]);
+        }
+        let after =
+            FileIdentity::from_metadata(&file.metadata().map_err(|_| BackendError::Internal)?);
+        if before != after || size != after.size {
+            return Err(BackendError::Unavailable);
+        }
+        let etag = digest
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        Ok(ObjectMetadata {
+            key: key.clone(),
+            size,
+            etag: Some(EntityTag::parse(&etag)?),
+            version: None,
         })
     }
     pub(crate) fn conditions(
@@ -172,8 +240,8 @@ impl PosixBackend {
         key: &ObjectKey,
         conditions: &WriteConditions,
     ) -> Result<(), BackendError> {
-        let existing = match self.read(bucket, key) {
-            Ok(value) => Some(value.metadata),
+        let existing = match self.head(bucket, key) {
+            Ok(value) => Some(value),
             Err(BackendError::NoSuchKey) => None,
             Err(e) => return Err(e),
         };
@@ -218,7 +286,7 @@ impl Backend for PosixBackend {
     ) -> BackendFuture<'a, ObjectMetadata> {
         Box::pin(async move {
             self.check_open()?;
-            Ok(self.read(bucket, key)?.metadata)
+            self.head(bucket, key)
         })
     }
     fn get_object<'a>(
@@ -276,7 +344,7 @@ impl Backend for PosixBackend {
             } else {
                 self.commit.commit(&parent, &leaf, &request.body)?;
             }
-            Ok(self.read(&request.bucket, &request.key)?.metadata)
+            self.head(&request.bucket, &request.key)
         })
     }
     fn delete_object<'a>(

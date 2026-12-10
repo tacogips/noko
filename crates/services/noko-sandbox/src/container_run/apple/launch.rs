@@ -462,7 +462,7 @@ pub(crate) async fn run(
     let result = loop {
         tokio::select! { result = &mut future => break result, _ = interval.tick() => if !unchanged(&mounts) || projection.as_ref().is_some_and(|p| p.revalidate().is_err()) { drift = true; child_cancel.cancel(); }, _ = cancel.cancelled(), if !cancelled => { cancelled = true; child_cancel.cancel(); } }
     };
-    drift |= !unchanged(&mounts);
+    drift |= !unchanged(&mounts) || projection.as_ref().is_some_and(|p| p.revalidate().is_err());
     cancelled |= cancel.is_cancelled();
     let cleanup_cancel = CancellationToken::new();
     let inspect = invoke(
@@ -488,7 +488,7 @@ pub(crate) async fn run(
         let pins = attempt.into_unverified(pins);
         return Err(OciRunError::Unverified(UnverifiedContainer { name, pins }));
     }
-    drift |= !unchanged(&mounts);
+    drift |= !unchanged(&mounts) || projection.as_ref().is_some_and(|p| p.revalidate().is_err());
     if drift {
         attempt
             .quarantine(&mounts)

@@ -23,7 +23,7 @@ pub async fn run(
             }
             let path = args.remove(index + 1);
             args.remove(index);
-            let Ok(csv) = std::fs::read(&path) else {
+            let Ok(csv) = read_csv(&path) else {
                 return error("Unable to read CSV file");
             };
             let mut fields = Vec::new();
@@ -96,6 +96,23 @@ pub async fn run(
     noko_plugin_resend_cli::run_with_body(&args, env, &operations, upload).await
 }
 
+const MAX_CSV_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_csv(path: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_CSV_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_CSV_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "CSV too large",
+        ));
+    }
+    Ok(bytes)
+}
+
 fn error(message: &str) -> noko_plugin_resend_cli::Output {
     noko_plugin_resend_cli::Output {
         stdout: String::new(),
@@ -107,6 +124,13 @@ fn error(message: &str) -> noko_plugin_resend_cli::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oversized_csv_is_rejected_before_upload() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(MAX_CSV_BYTES as u64 + 1).unwrap();
+        assert!(read_csv(file.path().to_str().unwrap()).is_err());
+    }
+
     #[tokio::test]
     async fn commands_list_tier_and_doctor_is_secret_free() {
         let env = std::collections::BTreeMap::from([(

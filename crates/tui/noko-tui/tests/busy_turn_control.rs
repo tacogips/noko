@@ -59,3 +59,24 @@ async fn running_app_delivers_control_while_agent_turn_is_busy() {
         .unwrap();
     app.join().unwrap().unwrap();
 }
+
+#[test]
+fn cancellation_stops_active_app() {
+    let (ui, _host) = channel();
+    let (_input, events) = mpsc::channel();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let worker_cancel = cancel.clone();
+    let (done, result) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        done.send(App::new(ui).run_with_events_cancel(terminal, events, &worker_cancel))
+            .unwrap();
+    });
+    thread::sleep(Duration::from_millis(50));
+    cancel.cancel();
+    result
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    worker.join().unwrap();
+}

@@ -6,7 +6,7 @@ use http::{
 };
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpStream, lookup_host},
@@ -42,6 +42,42 @@ pub async fn send_standalone(
     limit: usize,
     context: crate::ssrf::ExecContext,
     allow_private: bool,
+) -> Result<Response<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
+    send_standalone_with_timeout(
+        url,
+        request,
+        limit,
+        context,
+        allow_private,
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+/// Send a request with a deadline applied to connection, headers, and the whole exchange.
+pub async fn send_standalone_with_timeout(
+    url: &Url,
+    request: Request<Bytes>,
+    limit: usize,
+    context: crate::ssrf::ExecContext,
+    allow_private: bool,
+    timeout: Duration,
+) -> Result<Response<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
+    tokio::time::timeout(
+        timeout,
+        send_inner(url, request, limit, context, allow_private, timeout),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "request timed out"))?
+}
+
+async fn send_inner(
+    url: &Url,
+    request: Request<Bytes>,
+    limit: usize,
+    context: crate::ssrf::ExecContext,
+    allow_private: bool,
+    timeout: Duration,
 ) -> Result<Response<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
     crate::ssrf::check_backend(context, crate::ssrf::BackendKind::DirectHttp, allow_private)
         .map_err(|_| invalid("private network forbidden"))?;
@@ -83,7 +119,7 @@ pub async fn send_standalone(
     let addr = addresses
         .first()
         .ok_or_else(|| invalid("no DNS addresses"))?;
-    let stream = TcpStream::connect(addr).await?;
+    let stream = tokio::time::timeout(timeout, TcpStream::connect(addr)).await??;
     if stream.peer_addr()?.ip() != pinned {
         return Err(invalid("peer address differs from pin").into());
     }
@@ -117,9 +153,9 @@ pub async fn send_standalone(
         let tls = TlsConnector::from(Arc::new(config))
             .connect(server_name, stream)
             .await?;
-        exchange(tls, outbound, limit).await
+        exchange(tls, outbound, limit, timeout).await
     } else {
-        exchange(stream, outbound, limit).await
+        exchange(stream, outbound, limit, timeout).await
     }
 }
 
@@ -127,15 +163,25 @@ async fn exchange<T>(
     stream: T,
     request: Request<Full<Bytes>>,
     limit: usize,
+    timeout: Duration,
 ) -> Result<Response<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-    let task = tokio::spawn(connection);
-    let result = async {
-        let response = sender.send_request(request).await?;
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let _task = AbortOnDrop(task);
+    async {
+        let response = tokio::time::timeout(timeout, sender.send_request(request)).await??;
         let (parts, mut body) = response.into_parts();
         let mut output = Vec::new();
         while let Some(frame) = body.frame().await {
@@ -148,7 +194,37 @@ where
         }
         Ok(Response::from_parts(parts, output))
     }
-    .await;
-    task.abort();
-    result
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn stalled_response_headers_time_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            let _ = socket.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let url = Url::parse(&format!("http://{addr}/")).unwrap();
+        let result = send_standalone_with_timeout(
+            &url,
+            Request::new(Bytes::new()),
+            1024,
+            crate::ssrf::ExecContext::StandaloneCli {
+                allow_private: true,
+            },
+            true,
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(result.is_err());
+        peer.abort();
+    }
 }

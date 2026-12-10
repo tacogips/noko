@@ -112,6 +112,9 @@ pub(super) fn parse(args: &[String]) -> Parsed {
             "read-path" => run.reads.push(value.into()),
             "write-path" => run.writes.push(value.into()),
             "credential-path" => run.credentials.push(value.into()),
+            "env" if value.contains('=') => {
+                return Err(UsageError("--env requires a variable name".into()));
+            }
             "env" => run.env.push(value),
             "timeout-ms" => {
                 run.timeout = value
@@ -132,7 +135,7 @@ pub(super) fn parse(args: &[String]) -> Parsed {
     }
     Ok(Box::new(run))
 }
-const USAGE: &str = "Usage: noko sandbox run [--backend auto|seatbelt|bubblewrap|container] [--working-dir PATH] [--read-path PATH]... [--write-path PATH]... [--credential-path PATH]... [--env NAME=VALUE]... [--allow-network] [--timeout-ms N] [--container-image IMAGE] [--options TEXT] -- <executable> [arguments...]";
+const USAGE: &str = "Usage: noko sandbox run [--backend auto|seatbelt|bubblewrap|container] [--working-dir PATH] [--read-path PATH]... [--write-path PATH]... [--credential-path PATH]... [--env NAME]... [--allow-network] [--timeout-ms N] [--container-image IMAGE] [--options TEXT] -- <executable> [arguments...]";
 
 struct HelpOnly;
 impl Invocation for HelpOnly {

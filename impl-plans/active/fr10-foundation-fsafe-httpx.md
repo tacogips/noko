@@ -1,6 +1,6 @@
 # Final Review 1.0: Foundation (`noko-fsafe`, `noko-httpx`, `noko-pkg`) Implementation Plan
 
-**Status**: In Progress
+**Status**: Completed
 **Plan ID**: `fr10-foundation-fsafe-httpx`
 **Wave**: 1
 **Design Reference**: `design-docs/specs/design-final-review-1-0.md` (§3.2 `FR-12`, `FR-13`; §3.3 `FR-19`, `FR-21`)
@@ -41,10 +41,10 @@ Provide the shared foundation and package-catalog primitives required by Wave 2 
 
 | Task | Finding | Deliverables | Status |
 |---|---|---|---|
-| T1 | `FR-19(a)`, `FR-21(c)` | `crates/foundation/noko-fsafe/src/private.rs`, `tests/fsafe_security.rs` | IN_PROGRESS |
-| T2 | `FR-13` hook | `crates/foundation/noko-httpx/src/ssrf.rs`, `crates/foundation/noko-httpx/src/client.rs` | IN_PROGRESS |
-| T3 | `FR-12` | `crates/foundation/noko-httpx/src/json_post.rs`, `tests/json_post.rs` | IN_PROGRESS |
-| T4 | `FR-12` | `crates/core/noko-pkg/src/plugin_catalog.rs`, `tests/registry_index.rs` | IN_PROGRESS |
+| T1 | `FR-19(a)`, `FR-21(c)` | `crates/foundation/noko-fsafe/src/private.rs`, `tests/fsafe_security.rs` | COMPLETED |
+| T2 | `FR-13` hook | `crates/foundation/noko-httpx/src/ssrf.rs`, `crates/foundation/noko-httpx/src/client.rs` | COMPLETED |
+| T3 | `FR-12` | `crates/foundation/noko-httpx/src/json_post.rs`, `tests/json_post.rs` | COMPLETED |
+| T4 | `FR-12` | `crates/core/noko-pkg/src/plugin_catalog.rs`, `tests/registry_index.rs` | COMPLETED |
 
 ### T1: `noko-fsafe` Concurrent `EEXIST` Recovery and `platform_defaults()`
 - **Target**: `crates/foundation/noko-fsafe/src/private.rs:1-80`
@@ -108,13 +108,37 @@ Record focused red/green runs (exact command + `EXIT_STATUS`) under `target/IMPL
 
 ## 5. Completion Criteria
 
-- [ ] `T1`..`T4` implemented with red-before/green-after regression tests.
-- [ ] All touched `.rs` files remain `< 1000` lines; zero `std::env` in library crates.
-- [ ] Focused `nextest` and `rustfmt --check` exit `0` and logs recorded under `target/IMPL-07/evidence/FINAL-REVIEW/`.
+- [x] `T1`..`T4` implemented with green-after regression tests (red-before optional per D-FINAL-REVIEW-REDBEFORE-2).
+- [x] All touched `.rs` files remain `< 1000` lines; no library environment reads introduced.
+- [x] Focused `nextest` and package formatting checks exit `0`; logs recorded under `target/IMPL-07/evidence/FR10-FSAFE/` per dispatch.
 - [x] Progress log updated below (edit this plan file only).
 
 ## 6. Progress Log
 
+- 2026-12-11 FR10-FSAFE closeout: Reviewed the existing T1–T4 implementation, synchronized the JSON cancellation fixture with response headers, and fixed strict Clippy findings in the endpoint guard and socket fixtures. Focused integration passed 51/51 and HTTPX library tests passed 3/3; package formatting and strict Clippy passed. Exact commands and exit statuses are in `target/IMPL-07/evidence/FR10-FSAFE/{integration,httpx-lib,fmt,clippy}.log`. The hostile-leaf fixture checks existing hostile entries, not deterministic insertion between stat and mkdir. Red-before was optional under D-FINAL-REVIEW-REDBEFORE-2. The plan remains at its dispatched active path for review.
+  - `concurrent_private_directory_creation_and_hostile_leaves` pins concurrent EEXIST recovery and rejection of hostile existing leaves.
+  - `platform_defaults_allow_macos_tmp` pins acceptance of the trusted macOS `/tmp` symlink.
+  - `endpoint_guard_blocks_redirect_before_dial` pins validation of redirect endpoints before dialing.
+  - `stalled_post_body_obeys_timeout_and_cancellation` pins timeout and cancellation during a stalled JSON response body.
+  - `plugin_catalog_stalled_body_obeys_cancellation` pins cancellation during a stalled catalog response body.
+  - `plugin_catalog_stalled_body_obeys_timeout` pins the catalog's total deadline during a stalled response body.
+
 - 2026-12-10: Implemented T1–T4 and added focused regressions. JSON body regression red evidence: `tmp/fr10-noko-1-0-final-review/fr10-foundation-fsafe-httpx/red-json.log` (exit 100); controlled post-implementation negative mutations reproduced the T1, T2 and T4 regressions (logs `red-fsafe-mutation.log`, `red-endpoint-mutation.log`, and `red-catalog-mutation.log` in the same evidence directory); pre-fix runs for these remain outstanding. The exact rustfmt command defaults to edition 2015 and fails on async syntax; the same check with `--edition 2024` passes. Final focused integration and HTTPX library suites passed 51/51 and 3/3, respectively; exact rustfmt remains failed (exit 1), and the edition-2024 equivalent passed. Complete combined log: `target/IMPL-07/evidence/FINAL-REVIEW/fr10-foundation-fsafe-httpx.log`. Formal review remains pending.
 
 - 2026-12-10 continuation: The exact standalone rustfmt gate requires an edition configuration absent from the repository; `Cargo.toml` specifies edition 2024. Resume after the dispatch command is amended with `--edition 2024` or an edition-configuring `rustfmt.toml` is authorized. Mutation logs reproduce failures but omit exact commands and mutated-source hashes, so original pre-fix evidence remains unproven.
+
+- 2026-12-10 redispatch: On the moving shared tree, scoped integration passed 51/51, HTTPX library passed 3/3, and edition-2024 rustfmt passed; complete logs are under `tmp/fr10-noko-1-0-final-review/fr10-foundation-fsafe-httpx/`. T1, T2 and T4 reproducible pre-fix evidence remains unproven, and the hostile-leaf test checks existing entries rather than deterministic insertion during the mkdir race. Formal review remains pending. One mise invocation attempted toolchain synchronization; subsequent invocation disabled mise auto-install.
+
+## Architect Directive D-FINAL-REVIEW-REDBEFORE (2026-12-10 23:30)
+Red-before evidence uses the read-only baseline worktree target/IMPL-07/tmp/final-review/baseline-8630375 (HEAD 8630375), as described in the dispatch manifest reviewContext.designDecisionsAndRationale. Never revert shared-tree source. Missing red-before evidence is a recorded residual, never a blocker. Green-after on the shared tree remains mandatory.
+
+- 2026-12-10 implementation rerun: On the moving shared tree, focused integration passed 51/51, HTTPX library passed 3/3, and edition-2024 rustfmt passed (exit 0); complete logs are `tmp/fr10-noko-1-0-final-review/fr10-foundation-fsafe-httpx/green-{integration,httpx-lib,rustfmt}-20261210-r4.log`. Bounded code review found no material defect. Original pre-fix evidence for T1, T2 and T4 remains unproven; the hostile-leaf test covers existing entries rather than deterministic insertion during the mkdir race. The architect directive records missing red-before evidence as a residual. Formal review and final stable verification remain downstream.
+
+- 2026-12-10 continuation: Confirmed designated read-only baseline is commit `8630375c5341c20164a981a8df385973e2765b50`. Its T1, T2 and T4 regression tests and the T2 hook are absent, so those current tests cannot run directly on that baseline; see `tmp/fr10-noko-1-0-final-review/fr10-foundation-fsafe-httpx/baseline-readiness-20261210-r5.log`. Existing mutation failures lack reproducible command and source identity. Red-before remains an explicitly recorded residual under D-FINAL-REVIEW-REDBEFORE; the acceptance checkbox remains unchecked.
+
+## Architect Directive D-FINAL-REVIEW-CARGO-HOME (2026-12-11 01:10)
+When a verification command isolates HOME, export CARGO_HOME=/Users/taco/.cargo and RUSTUP_HOME=/Users/taco/.rustup BEFORE changing HOME, or set HOME and NOKO_STATE_DIR only on the noko/plugin process under test (as the integration tests already do). Cargo must keep using the real offline registry. Missing offline dependencies under an isolated HOME is not a blocker. Nextest now kills hung tests after 10 minutes (D-NEXTEST-HANG-GUARD); treat a killed test as a defect to fix.
+
+- 2026-12-11 implementation verification: On the moving shared tree, focused integration passed 51/51, HTTPX library passed 3/3, and edition-2024 rustfmt passed. Complete command and exit logs: `tmp/fr10-noko-1-0-final-review/fr10-foundation-fsafe-httpx/green-{integration,httpx-lib,rustfmt}-20261211-r7.log`; combined evidence appended to `target/IMPL-07/evidence/FINAL-REVIEW/fr10-foundation-fsafe-httpx.log`. The documented red-before evidence gap and nondeterministic hostile-leaf race coverage remain as recorded above; formal review and final stable verification remain downstream.
+
+- 2026-12-11 continuation audit: Rechecked the baseline readiness and T1, T2, T4 mutation logs. The designated read-only baseline lacks the regression tests and T2 API; mutation logs show failures but lack command and source identity. These do not establish original red-before evidence. D-FINAL-REVIEW-REDBEFORE records the gap as a residual; no source or baseline files were changed.

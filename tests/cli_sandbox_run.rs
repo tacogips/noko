@@ -195,3 +195,20 @@ fn seatbelt_enforces_timeout_and_child_exit() {
     let result = run(&home, &work, &["--", "/bin/sh", "-c", "exit 17"]);
     assert_eq!(result.status.code(), Some(17));
 }
+
+#[test]
+fn env_help_and_assignment_validation() {
+    let home = fixture_dir();
+    let work = fixture_dir();
+    let help = run(home.path(), work.path(), &["--help"]);
+    assert!(help.status.success());
+    let text = String::from_utf8(help.stdout).unwrap();
+    assert!(text.contains("[--env NAME]..."));
+    assert!(!text.contains("NAME=VALUE"));
+    let invalid = run(
+        home.path(),
+        work.path(),
+        &["--env", "FOO=bar", "--", "/bin/true"],
+    );
+    assert_eq!(invalid.status.code(), Some(2));
+}

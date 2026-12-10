@@ -29,6 +29,7 @@ async fn fixture_pass(
     opts: &BTreeMap<String, String>,
     cwd: &Path,
     runner: &dyn SpecialistRunner,
+    cancel: tokio_util::sync::CancellationToken,
 ) -> Result<serde_json::Value, String> {
     let path = opts.get("mock-scenario").ok_or(
         "serve requires a mock scenario; live specialist transport/runner service is not available",
@@ -126,7 +127,7 @@ async fn fixture_pass(
         }).map_err(|e| e.to_string())?;
         if let Some((state, dispatch_id, dispatch_state)) = eligible {
             if state == "queued" && dispatch_state == "prepared" {
-                execution::run_dispatch(store, &dispatch_id, cwd, runner).await?;
+                execution::run_dispatch(store, &dispatch_id, cwd, runner, cancel.clone()).await?;
                 dispatched.push(dispatch_id.clone());
             }
             while let Some(head) = store
@@ -205,7 +206,7 @@ pub(super) async fn serve(
         .ok_or("specialist service lease is held")?;
     let pass = async {
         if mock {
-            fixture_pass(store, opts, cwd, runner).await
+            fixture_pass(store, opts, cwd, runner, cancel.clone()).await
         } else {
             live_service(
                 store,
@@ -217,8 +218,8 @@ pub(super) async fn serve(
                     .as_ref()
                     .map(|t| t as &dyn super::transport::TrackerTransport),
                 (&holder, lease.generation),
-                cancel,
-                &super::transport::HttpxTransport::default(),
+                cancel.clone(),
+                &super::transport::HttpxTransport::new(cancel.clone()),
             )
             .await
         }
@@ -270,6 +271,7 @@ async fn live_service(
 ) -> Result<serde_json::Value, String> {
     use super::transport::{DeliveryWorker, MatrixDelivery, MatrixIntake};
     let (holder, generation) = lease;
+    let lane_cancel = cancel.child_token();
     runner.preflight(cwd)?;
     // Any running launch at service startup lacks an attached monitor in this process.
     store
@@ -368,7 +370,7 @@ async fn live_service(
     let execute = || async {
         let ids = store.immediate(|tx| {
             let cancelled = {
-                let mut stmt = tx.connection().prepare("SELECT t.task_id,t.version FROM specialist_tasks t JOIN specialist_dispatches d ON d.task_id=t.task_id WHERE t.state='cancel_requested' AND d.state='prepared'")?;
+                let mut stmt = tx.connection().prepare("SELECT t.task_id,t.version FROM specialist_tasks t LEFT JOIN specialist_dispatches d ON d.task_id=t.task_id WHERE t.state='cancel_requested' AND (d.state IS NULL OR d.state='prepared')")?;
                 stmt.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,i64>(1)?)))?.collect::<Result<Vec<_>,_>>()?
             };
             tx.connection().execute("UPDATE specialist_dispatches SET state='completed' WHERE state='prepared' AND task_id IN (SELECT task_id FROM specialist_tasks WHERE state='cancel_requested')", [])?;
@@ -381,7 +383,10 @@ async fn live_service(
         }).map_err(|e| e.to_string())?;
         let mut done = Vec::new();
         for id in ids {
-            execution::run_dispatch(store, &id, cwd, runner).await?;
+            if lane_cancel.is_cancelled() {
+                break;
+            }
+            execution::run_dispatch(store, &id, cwd, runner, lane_cancel.clone()).await?;
             done.push(id);
         }
         Ok::<_, String>(done)
@@ -435,44 +440,63 @@ async fn live_service(
     let continuation_lane = async {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
         loop {
-            tokio::select! { () = cancel.cancelled() => return Ok::<(),String>(()), _ = tick.tick() => { continuation()?; } }
+            tokio::select! { biased; () = lane_cancel.cancelled() => return Ok::<(),String>(()), _ = tick.tick() => { continuation()?; } }
         }
     };
     let intake_lane = async {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
         loop {
-            tokio::select! { () = cancel.cancelled() => return Ok::<(),String>(()), _ = tick.tick() => { tokio::select! { () = cancel.cancelled() => return Ok(()), result = intake() => { result?; } } } }
+            tokio::select! { biased; () = lane_cancel.cancelled() => return Ok::<(),String>(()), _ = tick.tick() => {} }
+            intake().await?;
         }
     };
     let execution_lane = async {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
         loop {
-            tokio::select! { () = cancel.cancelled() => return Ok::<(),String>(()), _ = tick.tick() => { tokio::select! { () = cancel.cancelled() => return Ok(()), result = execute() => { result?; } } } }
+            tokio::select! { biased; () = lane_cancel.cancelled() => return Ok::<(),String>(()), _ = tick.tick() => {} }
+            execute().await?;
         }
     };
     let delivery_lane = async {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
         loop {
-            tokio::select! { () = cancel.cancelled() => return Ok::<(),String>(()), _ = tick.tick() => { tokio::select! { () = cancel.cancelled() => return Ok(()), result = deliver() => { result?; } } } }
+            tokio::select! { biased; () = lane_cancel.cancelled() => return Ok::<(),String>(()), _ = tick.tick() => {} }
+            deliver().await?;
         }
     };
     let renewal_lane = async {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
         loop {
-            tokio::select! { () = cancel.cancelled() => return Ok::<(),String>(()), _ = tick.tick() => {
+            tokio::select! { biased; () = lane_cancel.cancelled() => return Ok::<(),String>(()), _ = tick.tick() => {
                 if !store.renew_lease("noko-specialist", holder, generation, chrono::Utc::now() + chrono::Duration::seconds(5)).map_err(|e| e.to_string())? { return Err("lease lost".to_string()); }
             } }
         }
     };
-    tokio::try_join!(
-        continuation_lane,
-        intake_lane,
-        execution_lane,
-        delivery_lane,
-        renewal_lane
-    )
-    .map_err(|_| "specialist serve failed: <redacted>".to_string())?;
+    let (continuation, intake, execution, delivery, renewal) = tokio::join!(
+        supervise_lane(&lane_cancel, continuation_lane),
+        supervise_lane(&lane_cancel, intake_lane),
+        supervise_lane(&lane_cancel, execution_lane),
+        supervise_lane(&lane_cancel, delivery_lane),
+        supervise_lane(&lane_cancel, renewal_lane)
+    );
+    if cancel.is_cancelled() {
+        return Ok(serde_json::json!({"mode":"durable_supervised_lanes"}));
+    }
+    for result in [continuation, intake, execution, delivery, renewal] {
+        result.map_err(|_| "specialist serve failed: <redacted>".to_string())?;
+    }
     Ok(serde_json::json!({"mode":"durable_supervised_lanes"}))
+}
+
+async fn supervise_lane(
+    cancel: &tokio_util::sync::CancellationToken,
+    lane: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    let result = lane.await;
+    if result.is_err() {
+        cancel.cancel();
+    }
+    result
 }
 
 #[cfg(test)]

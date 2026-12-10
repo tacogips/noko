@@ -108,3 +108,67 @@ fn json_post_debug_redacts_bearer() {
     assert!(!output.contains("secret-token"));
     assert!(output.contains("[REDACTED]"));
 }
+
+async fn stalled_response() -> (
+    Url,
+    tokio::task::JoinHandle<()>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let (headers_sent, headers_received) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 2048];
+        assert!(socket.read(&mut request).await.unwrap() > 0);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+            .await
+            .unwrap();
+        let _ = headers_sent.send(());
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    });
+    (url, task, headers_received)
+}
+
+#[tokio::test]
+async fn stalled_post_body_obeys_timeout_and_cancellation() {
+    use std::time::Duration;
+    for cancelled in [false, true] {
+        let (url, server, headers_received) = stalled_response().await;
+        let client = HttpxClient::new(ClientOptions {
+            timeout: Some(Duration::from_millis(150)),
+            ..Default::default()
+        });
+        let token = CancellationToken::new();
+        if cancelled {
+            let cancel = token.clone();
+            tokio::spawn(async move {
+                headers_received.await.unwrap();
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                cancel.cancel();
+            });
+        }
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.post_json(
+                JsonPost {
+                    url: &url,
+                    bearer: None,
+                    body: vec![],
+                    max_response_bytes: 1000,
+                },
+                &token,
+            ),
+        )
+        .await
+        .expect("body read exceeded deadline");
+        if cancelled {
+            assert!(matches!(result, Err(HttpxError::Cancelled)));
+        } else {
+            assert!(matches!(result, Err(HttpxError::Transport { .. })));
+        }
+        server.abort();
+    }
+}

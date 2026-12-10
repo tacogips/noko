@@ -29,7 +29,11 @@ pub(crate) fn code_state(code: i64) -> PermissionState {
     }
 }
 impl PlatformCapabilities {
-    fn run(&self, script: &'static str) -> Result<String, AppleError> {
+    fn run(
+        &self,
+        script: &'static str,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<String, AppleError> {
         let runner = self.runner.clone();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -37,14 +41,19 @@ impl PlatformCapabilities {
                 .build()
                 .map_err(|_| native_failure())?;
             runtime
-                .block_on(runner.run(script))
+                .block_on(async {
+                    match timeout {
+                        Some(timeout) => runner.run_with_timeout(script, timeout).await,
+                        None => runner.run(script).await,
+                    }
+                })
                 .map_err(|_| native_failure())
         })
         .join()
         .map_err(|_| native_failure())?
     }
     pub(super) fn status(&self) -> Result<Vec<PermissionEntry>, AppleError> {
-        let raw: RawStatus = serde_json::from_str(&self.run(scripts::status_script())?)
+        let raw: RawStatus = serde_json::from_str(&self.run(scripts::status_script(), None)?)
             .map_err(|_| native_failure())?;
         let fda = match &self.home {
             None => PermissionState::Undetermined,
@@ -90,7 +99,7 @@ impl PlatformCapabilities {
             details: [("domain".into(), domain.0.clone())].into_iter().collect(),
         };
         let script = scripts::request_script(domain).ok_or_else(unsupported)?;
-        self.run(script)?;
+        self.run(script, Some(std::time::Duration::from_secs(130)))?;
         let key = match domain.0.as_str() {
             "calendars" => "calendar",
             "full-disk-access" => "full_disk_access",
@@ -123,6 +132,7 @@ mod tests {
         calls: Mutex<Vec<String>>,
         status: &'static str,
         fail: bool,
+        timeouts: Mutex<Vec<std::time::Duration>>,
     }
     impl OsaRunner for Fake {
         fn run<'a>(
@@ -139,6 +149,14 @@ mod tests {
                     Ok(String::new())
                 }
             })
+        }
+        fn run_with_timeout<'a>(
+            &'a self,
+            script: &'a str,
+            timeout: std::time::Duration,
+        ) -> Pin<Box<dyn Future<Output = Result<String, OsaError>> + Send + 'a>> {
+            self.timeouts.lock().unwrap().push(timeout);
+            self.run(script)
         }
     }
     struct Probe(Option<i32>);
@@ -160,6 +178,7 @@ mod tests {
             calls: Mutex::new(Vec::new()),
             status,
             fail,
+            timeouts: Mutex::new(Vec::new()),
         });
         (
             PlatformCapabilities::with_runner(
@@ -250,6 +269,10 @@ mod tests {
             };
             assert_eq!(state, expected_state, "{domain}");
             let calls = runner.calls.lock().unwrap();
+            assert_eq!(
+                *runner.timeouts.lock().unwrap(),
+                [std::time::Duration::from_secs(130)]
+            );
             assert_eq!(calls.len(), 2);
             assert!(calls[0].contains(expected));
             assert_eq!(calls[1], scripts::status_script());

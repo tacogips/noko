@@ -125,7 +125,7 @@ async fn remove_container(
         let is_list = args[0] == "list";
         let mut command = cli.command(args);
         command.deadline = Some((std::time::SystemTime::now() + Duration::from_secs(10)).into());
-        command.output_limit = Some(4096);
+        command.output_limit = Some(1024 * 1024);
         let Ok(result) = runner.run(command, cancel.clone()).await else {
             return false;
         };

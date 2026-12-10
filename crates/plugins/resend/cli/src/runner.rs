@@ -59,7 +59,7 @@ pub async fn run_with_body(
             code: 0,
         };
     }
-    if matches!(args[0].as_str(), "--version" | "version") {
+    if matches!(args[0].as_str(), "--version" | "-V" | "version") {
         return Output {
             stdout: format!("noko-resend {}\n", env!("CARGO_PKG_VERSION")),
             stderr: String::new(),
@@ -282,5 +282,18 @@ pub async fn run_with_body(
         stdout: format!("{result}\n"),
         stderr: String::new(),
         code: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn short_version_matches_long_version() {
+        let env = std::collections::BTreeMap::new();
+        let short = super::run(&["-V".into()], &env, &[]).await;
+        let long = super::run(&["--version".into()], &env, &[]).await;
+        assert_eq!(short.code, long.code);
+        assert_eq!(short.stdout, long.stdout);
+        assert_eq!(short.stderr, long.stderr);
     }
 }

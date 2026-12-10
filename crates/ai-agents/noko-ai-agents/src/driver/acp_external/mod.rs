@@ -2,9 +2,13 @@
 //!
 //! The launcher is supplied by the trusted host and must establish all filesystem,
 //! network and process confinement before executing the selected ACP entry point.
+mod handler;
 pub mod handoff;
 pub mod opencode;
 mod setup;
+use handler::Handler;
+#[cfg(test)]
+use handler::readonly_permission;
 
 use std::{
     path::PathBuf,
@@ -16,7 +20,7 @@ use std::{
 };
 
 use noko_acp::{
-    conn::{AdmissionFuture, Conn, ConnHandler, Disposition, LineObserver, NotificationFuture},
+    conn::{Conn, LineObserver},
     transport::{StreamTransport, Transport, TransportFuture},
     wire::{Dialect, RequestId, WireMessage, parse_message},
 };
@@ -120,17 +124,6 @@ enum Update {
     },
 }
 
-struct Handler {
-    updates: mpsc::Sender<Update>,
-    overflow: CancellationToken,
-    prompt_finished: Arc<AtomicBool>,
-    state: Arc<Mutex<RequestState>>,
-    client: Arc<dyn ClientHandle>,
-    permission_mode: crate::core::PermissionMode,
-    shell_readonly: bool,
-    session_id: Arc<Mutex<String>>,
-}
-
 #[derive(Default)]
 struct RequestState {
     pending: Vec<RequestId>,
@@ -194,163 +187,6 @@ fn accepts_readonly_preset(has_readonly_profile: bool) -> Result<(), AgentError>
         Err(AgentError::InvalidParams(
             "read-only ACP requires a read-only sandbox".into(),
         ))
-    }
-}
-
-fn readonly_permission(params: &Value) -> bool {
-    matches!(
-        params.pointer("/toolCall/kind").and_then(Value::as_str),
-        Some("read" | "search" | "execute")
-    )
-}
-
-impl ConnHandler for Handler {
-    fn on_request<'a>(
-        &'a self,
-        id: &'a RequestId,
-        method: &'a str,
-        params: Value,
-        cancel: CancellationToken,
-    ) -> AdmissionFuture<'a> {
-        Box::pin(async move {
-            if method == "session/request_permission" {
-                let valid_session = self.session_id.lock().ok().is_some_and(|id| {
-                    !id.is_empty()
-                        && params.get("sessionId").and_then(Value::as_str) == Some(id.as_str())
-                });
-                let active = self
-                    .state
-                    .lock()
-                    .ok()
-                    .is_some_and(|state| state.prompt_id.is_some())
-                    && !self.prompt_finished.load(Ordering::Acquire);
-                let response = if self.permission_mode == crate::core::PermissionMode::Ask
-                    && valid_session
-                    && active
-                    && (!self.shell_readonly || readonly_permission(&params))
-                {
-                    opencode::permission(&self.client, params.clone(), cancel).await
-                } else {
-                    json!({"outcome": {"outcome": "cancelled"}})
-                };
-                let selected = response
-                    .pointer("/outcome/optionId")
-                    .and_then(Value::as_str);
-                let rejected = selected.is_none()
-                    || params
-                        .get("options")
-                        .and_then(Value::as_array)
-                        .is_some_and(|options| {
-                            options.iter().any(|option| {
-                                option.get("optionId").and_then(Value::as_str) == selected
-                                    && matches!(
-                                        option.get("kind").and_then(Value::as_str),
-                                        Some("reject_once" | "reject_always")
-                                    )
-                            })
-                        });
-                if active && valid_session && rejected {
-                    // Titles can contain command arguments; only retain an ACP
-                    // tool kind from the protocol's fixed vocabulary.
-                    let tool_name = params
-                        .pointer("/toolCall/kind")
-                        .and_then(Value::as_str)
-                        .filter(|kind| {
-                            matches!(
-                                *kind,
-                                "read"
-                                    | "edit"
-                                    | "delete"
-                                    | "move"
-                                    | "search"
-                                    | "execute"
-                                    | "think"
-                                    | "fetch"
-                                    | "switch_mode"
-                                    | "other"
-                            )
-                        })
-                        .unwrap_or("unknown")
-                        .to_owned();
-                    let request_id = serde_json::to_value(id).unwrap_or(Value::Null);
-                    if self
-                        .updates
-                        .try_send(Update::Denied {
-                            tool_name,
-                            request_id,
-                        })
-                        .is_err()
-                    {
-                        self.overflow.cancel();
-                    }
-                }
-                Disposition::Respond(response)
-            } else if method == "session/request_question" {
-                let valid_session = self.session_id.lock().ok().is_some_and(|id| {
-                    !id.is_empty()
-                        && params.get("sessionId").and_then(Value::as_str) == Some(id.as_str())
-                });
-                let active = self
-                    .state
-                    .lock()
-                    .ok()
-                    .is_some_and(|state| state.prompt_id.is_some())
-                    && !self.prompt_finished.load(Ordering::Acquire);
-                let prompt = params.get("prompt").and_then(Value::as_str);
-                let options = params
-                    .get("options")
-                    .and_then(Value::as_array)
-                    .map(|values| {
-                        values
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if self.permission_mode == crate::core::PermissionMode::Ask
-                    && valid_session
-                    && active
-                    && let Some(prompt) = prompt
-                {
-                    if let Some(answer) = self
-                        .client
-                        .request_question(cancel, prompt.to_owned(), options)
-                        .await
-                    {
-                        Disposition::Respond(json!({"answer":answer}))
-                    } else {
-                        Disposition::Reject(noko_acp::wire::AcpError::new(
-                            noko_acp::wire::ErrorCode::RequestCancelled,
-                            "question cancelled",
-                        ))
-                    }
-                } else {
-                    Disposition::Reject(noko_acp::wire::AcpError::new(
-                        noko_acp::wire::ErrorCode::InvalidParams,
-                        "invalid question",
-                    ))
-                }
-            } else {
-                Disposition::Unhandled
-            }
-        })
-    }
-    fn on_notify<'a>(&'a self, method: &'a str, params: Value) -> NotificationFuture<'a> {
-        Box::pin(async move {
-            let prompt_started = self
-                .state
-                .lock()
-                .map(|state| state.prompt_id.is_some())
-                .unwrap_or(false);
-            if method == "session/update"
-                && prompt_started
-                && !self.prompt_finished.load(Ordering::Acquire)
-                && self.updates.try_send(Update::Notification(params)).is_err()
-            {
-                self.overflow.cancel();
-            }
-        })
     }
 }
 
@@ -690,8 +526,6 @@ impl Session for AcpSession {
                 tokio::pin!(call);
                 let mut text = String::new();
                 let mut usage: Option<Usage> = None;
-                let deadline = tokio::time::sleep(TIMEOUT);
-                tokio::pin!(deadline);
                 let mut prompt_reply = None;
                 let result = loop {
                     // Notifications are queued before the response by the connection reader,
@@ -705,7 +539,6 @@ impl Session for AcpSession {
                         biased;
                         _ = cancel.cancelled() => break Err(AgentError::Cancelled),
                         _ = self.overflow.cancelled() => break Err(AgentError::Process("ACP protocol error or update limit exceeded".into())),
-                        _ = &mut deadline => break Err(AgentError::Process("ACP prompt timed out".into())),
                         update = self.updates.recv() => {
                             let Some(update) = update else { break Err(AgentError::Process("ACP update channel closed".into())); };
                             let update = match update {
@@ -736,8 +569,7 @@ impl Session for AcpSession {
                                     text.push_str(chunk);
                                     tokio::select! {
                                         _ = cancel.cancelled() => break Err(AgentError::Cancelled),
-                                        _ = &mut deadline => break Err(AgentError::Process("ACP prompt timed out".into())),
-                                        emitted = sink.emit(AgentEvent::TextDelta(chunk.into())) => if let Err(e) = emitted { break Err(e); },
+                                                        emitted = sink.emit(AgentEvent::TextDelta(chunk.into())) => if let Err(e) = emitted { break Err(e); },
                                     }
                             }
                         }

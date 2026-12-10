@@ -67,7 +67,10 @@ impl TailscaleLocalApiResolver {
             .map_err(|_| IdentityError::Unverified)?;
         let request = Request::builder()
             .method("GET")
-            .uri(format!("/localapi/v0/whois?addr={remote}"))
+            .uri(format!(
+                "/localapi/v0/whois?addr={}",
+                encode_query(&remote.to_string())
+            ))
             .header("host", "local-tailscaled.sock")
             .body(Empty::<Bytes>::new())
             .map_err(|_| IdentityError::Unverified)?;
@@ -101,6 +104,21 @@ impl TailscaleLocalApiResolver {
             _ = &mut connection => response_future.await,
         }
     }
+}
+
+fn encode_query(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut result = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            result.push(char::from(byte));
+        } else {
+            result.push('%');
+            result.push(char::from(HEX[usize::from(byte >> 4)]));
+            result.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+    }
+    result
 }
 
 impl PeerIdentityResolver for TailscaleLocalApiResolver {

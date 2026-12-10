@@ -4,3 +4,7 @@ max-threads = 2
 [[profile.default.overrides]]
 filter = 'package(noko-ai-agents)'
 test-group = 'ai-agents-timing'
+
+[profile.default]
+# Hung tests fail instead of blocking a run: slow after 60s, killed after 10 periods.
+slow-timeout = { period = "60s", terminate-after = 10 }
