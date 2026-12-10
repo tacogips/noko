@@ -363,10 +363,7 @@ fn decode_hex<const N: usize>(s: &str) -> Result<[u8; N], ReleaseError> {
     Ok(bytes)
 }
 fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
     let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
+    crate::hex::append_hex(&mut out, bytes);
     out
 }

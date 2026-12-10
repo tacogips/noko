@@ -8,7 +8,7 @@ use http::{
     Request,
     header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue},
 };
-use noko_httpx::{ClientOptions, HttpDoer, HttpxClient, Outcome, RedirectPolicy, read_body};
+use noko_httpx::{HttpDoer, HttpxClient, Outcome, read_body};
 use noko_plugin_ganalytics_core::{
     failure::{ResponseCompletion, analytics_map_failure},
     secret::SecretValue,
@@ -18,7 +18,7 @@ use noko_tool_kit::{
     graphql::{Resolver, ResolverFuture, ResolverMap, runtime::ResolverError},
 };
 use serde_json::{Map, Value};
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 /// Extend the reader catalog with all writer mutation definitions.
@@ -248,11 +248,7 @@ impl Resolver for MutationResolver {
         Box::pin(async move {
             let request =
                 mutation_request(self.spec, &arguments, &self.token).map_err(published)?;
-            let client = HttpxClient::new(ClientOptions {
-                redirect: RedirectPolicy::RefuseRedirects,
-                timeout: Some(Duration::from_secs(30)),
-                ..ClientOptions::default()
-            });
+            let client = noko_plugin_ganalytics_core::refuse_redirects_client();
             dispatch_mutation(&client, request, &self.cancel)
                 .await
                 .map_err(published)

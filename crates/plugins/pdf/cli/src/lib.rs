@@ -12,6 +12,8 @@ mod envelope;
 pub mod formal_hooks;
 mod help;
 mod io;
+mod process_entry;
+pub use process_entry::run_process;
 mod supervisor;
 mod worker;
 pub mod workflow;

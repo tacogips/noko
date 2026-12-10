@@ -466,6 +466,10 @@ mod fetch_tests {
 
 /// Normalize prior index state for the current scope and bounded retention policy.
 pub fn initial_index_state(options: &Value) -> Result<Value, CollectError> {
+    initialize_index(options).map(|(state, _)| state)
+}
+
+fn initialize_index(options: &Value) -> Result<(Value, regex::Regex), CollectError> {
     let object = options
         .as_object()
         .ok_or(CollectError::InvalidInput("options must be an object"))?;
@@ -498,13 +502,11 @@ pub fn initial_index_state(options: &Value) -> Result<Value, CollectError> {
         .get("linkPattern")
         .and_then(Value::as_str)
         .ok_or(CollectError::InvalidInput("link pattern required"))?;
-    if pattern.len() > 512
-        || !pattern.starts_with('^')
-        || !pattern.ends_with('$')
-        || regex::Regex::new(pattern).is_err()
-    {
+    if pattern.len() > 512 || !pattern.starts_with('^') || !pattern.ends_with('$') {
         return Err(CollectError::InvalidInput("invalid link pattern"));
     }
+    let pattern = regex::Regex::new(pattern)
+        .map_err(|_| CollectError::InvalidInput("invalid link pattern"))?;
     let mut previous = object.get("previous").cloned().unwrap_or_else(|| json!({}));
     let previous_map = previous
         .as_object_mut()
@@ -535,7 +537,7 @@ pub fn initial_index_state(options: &Value) -> Result<Value, CollectError> {
         .ok_or(CollectError::InvalidInput("invalid maximumSeenEntries"))?;
     bounded_seen(previous_map, maximum_seen as usize);
 
-    Ok(previous)
+    Ok((previous, pattern))
 }
 
 /// Inspect an index listing without acknowledging candidates that have not been acquired.
@@ -544,7 +546,7 @@ pub async fn inspect_index(config: &CollectConfig) -> Result<Value, String> {
     if config.action != Action::Collect {
         return Err("collect action required".into());
     }
-    let mut state = initial_index_state(&config.options).map_err(|e| e.to_string())?;
+    let (mut state, pattern) = initialize_index(&config.options).map_err(|e| e.to_string())?;
     let index = &config.options["index"];
     if index.get("publicationJSONLDType").is_some()
         || index
@@ -587,12 +589,9 @@ pub async fn inspect_index(config: &CollectConfig) -> Result<Value, String> {
     let listing =
         std::str::from_utf8(response.body()).map_err(|_| "invalid index document".to_owned())?;
     let base = url::Url::parse(input).map_err(|_| "invalid index URL".to_owned())?;
-    let pattern = config.options["index"]["linkPattern"]
-        .as_str()
-        .ok_or_else(|| "invalid link pattern".to_owned())?;
-    let pattern = regex::Regex::new(pattern).map_err(|_| "invalid link pattern".to_owned())?;
-    let links = regex::Regex::new(r#"(?i)\bhref\s*=\s*["']([^"']+)["']"#)
-        .map_err(|_| "invalid parser".to_owned())?;
+    static LINKS: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"(?i)\bhref\s*=\s*["']([^"']+)["']"#));
+    let links = LINKS.as_ref().map_err(|_| "invalid parser".to_owned())?;
     let mut seen = std::collections::HashSet::new();
     let mut candidates = Vec::new();
     for capture in links.captures_iter(listing) {
@@ -633,9 +632,17 @@ pub async fn inspect_index(config: &CollectConfig) -> Result<Value, String> {
         .as_str()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .ok_or_else(|| "invalid end".to_owned())?;
-    let title_pattern = regex::Regex::new(r"(?is)<title\b[^>]*>(.*?)</title\s*>")
-        .map_err(|_| "invalid parser".to_owned())?;
-    let date_pattern = regex::Regex::new(r#"(?is)<meta\b[^>]*(?:property|name)\s*=\s*["'](?:article:published_time|datepublished)["'][^>]*content\s*=\s*["']([^"']+)["'][^>]*>"#).map_err(|_| "invalid parser".to_owned())?;
+    static TITLE: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)<title\b[^>]*>(.*?)</title\s*>"));
+    static DATE: std::sync::LazyLock<Result<regex::Regex, regex::Error>> = std::sync::LazyLock::new(
+        || {
+            regex::Regex::new(
+                r#"(?is)<meta\b[^>]*(?:property|name)\s*=\s*["'](?:article:published_time|datepublished)["'][^>]*content\s*=\s*["']([^"']+)["'][^>]*>"#,
+            )
+        },
+    );
+    let title_pattern = TITLE.as_ref().map_err(|_| "invalid parser".to_owned())?;
+    let date_pattern = DATE.as_ref().map_err(|_| "invalid parser".to_owned())?;
     let mut records = Vec::new();
     let mut unavailable = 0;
     let count = candidates.len();

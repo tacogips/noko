@@ -7,7 +7,7 @@ use http::{
     Request,
     header::{AUTHORIZATION, HeaderValue},
 };
-use noko_httpx::{ClientOptions, HttpDoer, HttpxClient, RedirectPolicy, read_body};
+use noko_httpx::{HttpDoer, HttpxClient, read_body};
 use noko_plugin_ganalytics_core::{resources::matches_resource_pattern, secret::SecretValue};
 use noko_plugin_ganalytics_write::{
     capabilities::MutationSpec, dispatch_mutation, mutation_request,
@@ -17,7 +17,7 @@ use noko_tool_kit::{
     graphql::{Resolver, ResolverFuture, ResolverMap, runtime::ResolverError},
 };
 use serde_json::{Map, Value};
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub use metadata::{QuerySpec, admin_mutations, admin_queries};
@@ -183,11 +183,7 @@ struct AdminResolver {
 impl Resolver for AdminResolver {
     fn resolve(&self, args: Map<String, Value>) -> ResolverFuture<'_> {
         Box::pin(async move {
-            let client = HttpxClient::new(ClientOptions {
-                redirect: RedirectPolicy::RefuseRedirects,
-                timeout: Some(Duration::from_secs(30)),
-                ..ClientOptions::default()
-            });
+            let client = noko_plugin_ganalytics_core::refuse_redirects_client();
             if let Some(spec) = self.mutation {
                 let request =
                     admin_mutation_request(spec, &args, &self.token).map_err(published)?;

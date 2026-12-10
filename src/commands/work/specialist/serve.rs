@@ -437,41 +437,44 @@ async fn live_service(
             serde_json::json!({"mode":"durable_supervised_lanes","continuations":continuations,"acceptedInbound":accepted,"executed":executed,"deliveries":deliveries}),
         );
     }
-    let continuation_lane = async {
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
-        loop {
-            tokio::select! { biased; () = lane_cancel.cancelled() => return Ok::<(),String>(()), _ = tick.tick() => { continuation()?; } }
-        }
-    };
-    let intake_lane = async {
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
-        loop {
-            tokio::select! { biased; () = lane_cancel.cancelled() => return Ok::<(),String>(()), _ = tick.tick() => {} }
-            intake().await?;
-        }
-    };
-    let execution_lane = async {
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
-        loop {
-            tokio::select! { biased; () = lane_cancel.cancelled() => return Ok::<(),String>(()), _ = tick.tick() => {} }
-            execute().await?;
-        }
-    };
-    let delivery_lane = async {
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
-        loop {
-            tokio::select! { biased; () = lane_cancel.cancelled() => return Ok::<(),String>(()), _ = tick.tick() => {} }
-            deliver().await?;
-        }
-    };
-    let renewal_lane = async {
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
-        loop {
-            tokio::select! { biased; () = lane_cancel.cancelled() => return Ok::<(),String>(()), _ = tick.tick() => {
-                if !store.renew_lease("noko-specialist", holder, generation, chrono::Utc::now() + chrono::Duration::seconds(5)).map_err(|e| e.to_string())? { return Err("lease lost".to_string()); }
-            } }
-        }
-    };
+    let continuation_lane = interval_lane(
+        &lane_cancel,
+        std::time::Duration::from_millis(100),
+        || async { continuation().map(|_| ()) },
+    );
+    let intake_lane = interval_lane(
+        &lane_cancel,
+        std::time::Duration::from_millis(250),
+        || async { intake().await.map(|_| ()) },
+    );
+    let execution_lane = interval_lane(
+        &lane_cancel,
+        std::time::Duration::from_millis(100),
+        || async { execute().await.map(|_| ()) },
+    );
+    let delivery_lane = interval_lane(
+        &lane_cancel,
+        std::time::Duration::from_millis(250),
+        || async { deliver().await.map(|_| ()) },
+    );
+    let renewal_lane = interval_lane(
+        &lane_cancel,
+        std::time::Duration::from_millis(250),
+        || async {
+            if !store
+                .renew_lease(
+                    "noko-specialist",
+                    holder,
+                    generation,
+                    chrono::Utc::now() + chrono::Duration::seconds(5),
+                )
+                .map_err(|e| e.to_string())?
+            {
+                return Err("lease lost".to_string());
+            }
+            Ok(())
+        },
+    );
     let (continuation, intake, execution, delivery, renewal) = tokio::join!(
         supervise_lane(&lane_cancel, continuation_lane),
         supervise_lane(&lane_cancel, intake_lane),
@@ -486,6 +489,22 @@ async fn live_service(
         result.map_err(|_| "specialist serve failed: <redacted>".to_string())?;
     }
     Ok(serde_json::json!({"mode":"durable_supervised_lanes"}))
+}
+
+async fn interval_lane<F, Fut>(
+    cancel: &tokio_util::sync::CancellationToken,
+    period: std::time::Duration,
+    mut tick_body: F,
+) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut tick = tokio::time::interval(period);
+    loop {
+        tokio::select! { biased; () = cancel.cancelled() => return Ok(()), _ = tick.tick() => {} }
+        tick_body().await?;
+    }
 }
 
 async fn supervise_lane(

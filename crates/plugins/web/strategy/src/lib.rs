@@ -208,10 +208,13 @@ pub fn extract_feed(xml: &str, base: &str, limit: usize) -> Result<Vec<Item>, St
 
 /// Strip tags and script/style content from a fragment for plain-text display.
 pub fn strip_html(input: &str) -> String {
-    let without_scripts =
-        regex::Regex::new(r"(?is)<(script|style)\b[^>]*>.*?</(?:script|style)\s*>");
-    let without_tags = regex::Regex::new(r"(?s)<[^>]*>");
-    match (without_scripts, without_tags) {
+    static WITHOUT_SCRIPTS: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?is)<(script|style)\b[^>]*>.*?</(?:script|style)\s*>")
+        });
+    static WITHOUT_TAGS: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)<[^>]*>"));
+    match (&*WITHOUT_SCRIPTS, &*WITHOUT_TAGS) {
         (Ok(scripts), Ok(tags)) => tags
             .replace_all(&scripts.replace_all(input, " "), " ")
             .split_whitespace()

@@ -202,3 +202,71 @@ fn stale_and_unauthorized_intents_can_be_replaced() {
         .unwrap();
     assert!(store.reconcile_intent(&partition).unwrap());
 }
+
+#[test]
+fn prompt_trimming_matches_greedy_encoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(
+        &dir.path()
+            .canonicalize()
+            .unwrap()
+            .join("private")
+            .join("bot.sqlite"),
+    );
+    for (revision, count) in [0, 3, 4, 8, 12].into_iter().enumerate() {
+        let text = format!("{}\n\"é", "x".repeat(1990));
+        let memory = BotMemory {
+            instructions: (0..count).map(|i| entry(&format!("i{i}"), &text)).collect(),
+            preferences: (0..count).map(|i| entry(&format!("p{i}"), &text)).collect(),
+            notes: (0..count).map(|i| entry(&format!("n{i}"), &text)).collect(),
+            history: (0..count).map(|i| entry(&format!("h{i}"), &text)).collect(),
+        };
+        store
+            .save(&partition(), revision as u64, Authority::User, &memory)
+            .unwrap();
+        let mut expected = memory;
+        let mut encoded = expected.encode().unwrap();
+        while encoded.len() > 16000 {
+            let entries = if !expected.history.is_empty() {
+                &mut expected.history
+            } else if !expected.notes.is_empty() {
+                &mut expected.notes
+            } else if !expected.preferences.is_empty() {
+                &mut expected.preferences
+            } else {
+                &mut expected.instructions
+            };
+            entries.remove(0);
+            encoded = expected.encode().unwrap();
+        }
+        assert_eq!(store.render_prompt(&partition()).unwrap(), encoded);
+    }
+}
+
+#[test]
+fn prompt_trimming_preserves_exact_and_below_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(
+        &dir.path()
+            .canonicalize()
+            .unwrap()
+            .join("private")
+            .join("bot.sqlite"),
+    );
+    for (revision, target) in [15_999, 16_000].into_iter().enumerate() {
+        let mut memory = BotMemory {
+            notes: (0..5)
+                .map(|i| entry(&format!("n{i}"), &"x".repeat(3_000)))
+                .collect(),
+            ..Default::default()
+        };
+        let padding = target - memory.encode().unwrap().len();
+        memory.notes[0].text.push_str(&"x".repeat(padding));
+        let expected = memory.encode().unwrap();
+        assert_eq!(expected.len(), target);
+        store
+            .save(&partition(), revision as u64, Authority::User, &memory)
+            .unwrap();
+        assert_eq!(store.render_prompt(&partition()).unwrap(), expected);
+    }
+}

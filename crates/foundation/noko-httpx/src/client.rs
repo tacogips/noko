@@ -11,11 +11,21 @@ use http::{
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 use tokio::{net::TcpStream, time::timeout};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 use url::Url;
+static DEFAULT_ROOTS: LazyLock<Arc<rustls::RootCertStore>> = LazyLock::new(|| {
+    Arc::new(rustls::RootCertStore::from_iter(
+        webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+    ))
+});
 #[derive(Clone, Default)]
 pub struct ClientOptions {
     pub timeout: Option<Duration>,
@@ -254,12 +264,9 @@ impl HttpxClient {
         if url.scheme() == "https" {
             tracker.step(Event::TlsStart);
             let config = self.options.tls_config.clone().unwrap_or_else(|| {
-                let roots = rustls::RootCertStore::from_iter(
-                    webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-                );
                 Arc::new(
                     rustls::ClientConfig::builder()
-                        .with_root_certificates(roots)
+                        .with_root_certificates(Arc::clone(&DEFAULT_ROOTS))
                         .with_no_client_auth(),
                 )
             });

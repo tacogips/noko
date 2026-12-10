@@ -1,6 +1,6 @@
 //! Private, bounded storage for observations from real X transport attempts.
 
-use std::{fmt, fmt::Write as _, io, path::Path, thread, time::Duration};
+use std::{fmt, fmt::Write as _, io, path::Path};
 
 use noko_clock::InstantUtc;
 use noko_flock::{LockFile, LockMode};
@@ -18,8 +18,6 @@ const LOCK: &str = "x-gateway-usage-v1.lock";
 const MAX_BYTES: usize = 10 * 1024 * 1024;
 const TTL_MICROS: i64 = 35 * 86_400 * 1_000_000;
 const FUTURE_SKEW_MICROS: i64 = 5 * 60 * 1_000_000;
-const LOCK_WAIT: Duration = Duration::from_secs(2);
-const LOCK_POLL: Duration = Duration::from_millis(5);
 const PRIVATE_ROOT: OwnerCheck = OwnerCheck {
     want_dir: true,
     require_single_link: false,
@@ -229,35 +227,7 @@ fn snapshot_stat(root: &Root) -> Option<Option<StatInfo>> {
 }
 
 fn lock(root: &Root, budget: &WriteBudget) -> Option<(LockFile, StatInfo)> {
-    let start = Instant::now();
-    let (file, info) = loop {
-        budget.check()?;
-        match root.open_lock_file(LOCK, 0o600) {
-            Ok(opened) => break opened,
-            // The first lock creation may transiently report ENOENT on macOS.
-            Err(FsafeError::Io { source, .. })
-                if source.kind() == io::ErrorKind::NotFound && start.elapsed() < LOCK_WAIT =>
-            {
-                thread::sleep(LOCK_POLL);
-            }
-            Err(_) => return None,
-        }
-    };
-    check_owner_policy(&info, &PRIVATE_FILE, current_euid()).ok()?;
-    let lock = LockFile::from_file(file);
-    loop {
-        budget.check()?;
-        if lock.try_lock(LockMode::Exclusive).ok()? {
-            break;
-        }
-        if start.elapsed() >= LOCK_WAIT {
-            return None;
-        }
-        thread::sleep(LOCK_POLL);
-    }
-    let stat = root.stat_at(LOCK).ok()?;
-    check_owner_policy(&stat.info, &PRIVATE_FILE, current_euid()).ok()?;
-    (stat.info.identity == info.identity).then_some((lock, stat))
+    crate::private_lock::acquire(root, LOCK, LockMode::Exclusive, || budget.check().ok_or(())).ok()
 }
 
 fn retained_snapshot(

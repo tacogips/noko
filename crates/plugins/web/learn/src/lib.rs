@@ -60,10 +60,16 @@ pub fn learn_with_provider(
 /// Find alternate RSS/Atom URLs relative to a page URL, preserving document order.
 pub fn discover_feeds(base: &str, html: &str) -> Result<Vec<Url>, LearnError> {
     let base = Url::parse(base).map_err(|_| LearnError::InvalidUrl)?;
-    let tag = regex::Regex::new(r"(?is)<link\b([^>]*)>").map_err(|_| LearnError::InvalidUrl)?;
-    let attrs =
-        regex::Regex::new(r#"(?i)([a-z_:][a-z0-9_:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
-            .map_err(|_| LearnError::InvalidUrl)?;
+    static TAG: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)<link\b([^>]*)>"));
+    static ATTRS: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r#"(?i)([a-z_:][a-z0-9_:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#,
+            )
+        });
+    let tag = TAG.as_ref().map_err(|_| LearnError::InvalidUrl)?;
+    let attrs = ATTRS.as_ref().map_err(|_| LearnError::InvalidUrl)?;
     let mut found = Vec::new();
     for element in tag.captures_iter(html) {
         let Some(fragment) = element.get(1) else {

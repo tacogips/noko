@@ -98,6 +98,10 @@ fn decimal_multiples_and_numeric_equality_follow_json_schema() {
     let multiple = json!({"properties": {"n": {"multipleOf": 0.1}}});
     assert!(validate(&multiple, &json!({"n": 0.3})).is_ok());
     assert!(validate(&multiple, &json!({"n": 0.31})).is_err());
+    let wide = json!({"properties": {"n": {"multipleOf": 999}}});
+    assert!(validate(&wide, &json!({"n": 0})).is_ok());
+    assert!(validate(&wide, &json!({"n": 9990})).is_ok());
+    assert!(validate(&wide, &json!({"n": 9991})).is_err());
 
     let enumeration = json!({"properties": {"n": {"enum": [1]}}});
     assert!(validate(&enumeration, &json!({"n": 1.0})).is_ok());

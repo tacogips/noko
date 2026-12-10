@@ -186,7 +186,7 @@ async fn dispatch_with_worker(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::composition::serve) mod tests {
     use super::dispatch_test as dispatch;
     use super::*;
 
@@ -271,11 +271,20 @@ host_scopes = ["kv:write"]
     }
 
     #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn run_pinned_uses_shared_registry_and_cancels() {
+    pub(in crate::composition::serve) struct RuntimeFixture {
+        pub home: tempfile::TempDir,
+        pub root: PathBuf,
+        pub run: Value,
+        pub registry: PluginInvocationRegistry,
+        pub worker: PathBuf,
+        pub token_path: PathBuf,
+        pub socket: std::os::unix::net::UnixListener,
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::composition::serve) async fn runtime_fixture() -> RuntimeFixture {
         use noko_plugin::registry::PluginTrustTier;
         use std::os::unix::{fs::PermissionsExt, net::UnixListener};
-
         let home = tempfile::Builder::new()
             .prefix("nk-IMPL11-")
             .tempdir_in("/private/tmp")
@@ -283,12 +292,12 @@ host_scopes = ["kv:write"]
         let root = home.path().canonicalize().unwrap().join(".noko/app");
         let source = home.path().canonicalize().unwrap().join("source");
         std::fs::create_dir_all(root.join("plugin")).unwrap();
-        let _socket = UnixListener::bind(root.join("plugin/plugin-api.sock")).unwrap();
+        let socket = UnixListener::bind(root.join("plugin/plugin-api.sock")).unwrap();
         std::fs::create_dir_all(source.join("bin")).unwrap();
         let platform = match std::env::consts::ARCH {
             "aarch64" => "darwin-arm64",
             "x86_64" => "darwin-x64",
-            _ => return,
+            _ => panic!("unsupported architecture"),
         };
         let manifest = format!(
             r#"id = "fixture"
@@ -330,17 +339,41 @@ host_scopes = ["kv:write"]
         std::fs::write(&worker, b"#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
         let registry = PluginInvocationRegistry::new();
+        let token_path = home
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(".noko/plugins/state/fixture/token");
+        RuntimeFixture {
+            home,
+            root,
+            run,
+            registry,
+            worker,
+            token_path,
+            socket,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn run_pinned_uses_shared_registry_and_cancels() {
+        let fixture = runtime_fixture().await;
+        let RuntimeFixture {
+            home: _home,
+            root,
+            run,
+            registry,
+            worker,
+            token_path,
+            socket: _socket,
+        } = fixture;
         let cancel = CancellationToken::new();
         let runtime = PluginRuntime {
             registry: registry.clone(),
             executable: worker,
             cancel: cancel.clone(),
         };
-        let token_path = home
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join(".noko/plugins/state/fixture/token");
         let worker_path = token_path.clone();
         let task = tokio::spawn(async move {
             super::dispatch(

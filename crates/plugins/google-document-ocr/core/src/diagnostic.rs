@@ -28,21 +28,18 @@ fn sensitive_key(key: &str) -> bool {
     )
 }
 
-fn scrub_text(text: &str, secrets: &[&str]) -> String {
-    let mut result = text.to_owned();
-    for secret in secrets.iter().filter(|s| !s.is_empty()) {
-        for pattern in secret_patterns(secret) {
-            result = pattern.replace_all(&result, REDACTED).into_owned();
-        }
-    }
-    let Ok(bearer) = regex::Regex::new(r#"(?i)bearer\s+[^\s"']+"#) else {
+fn scrub_text(text: &str) -> String {
+    static BEARER: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"(?i)bearer\s+[^\s"']+"#));
+    static PEM: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?s)-----BEGIN [^-\r\n]+-----.*?-----END [^-\r\n]+-----")
+        });
+    let Ok(bearer) = BEARER.as_ref() else {
         return REDACTED.into();
     };
-    result = bearer
-        .replace_all(&result, "Bearer [REDACTED]")
-        .into_owned();
-    let Ok(pem) = regex::Regex::new(r"(?s)-----BEGIN [^-\r\n]+-----.*?-----END [^-\r\n]+-----")
-    else {
+    let mut result = bearer.replace_all(text, "Bearer [REDACTED]").into_owned();
+    let Ok(pem) = PEM.as_ref() else {
         return REDACTED.into();
     };
     result = pem.replace_all(&result, REDACTED).into_owned();
@@ -52,49 +49,20 @@ fn scrub_text(text: &str, secrets: &[&str]) -> String {
     result
 }
 
-fn secret_patterns(secret: &str) -> Vec<regex::Regex> {
-    let encoded: String = url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
-    [
-        secret.to_owned(),
-        encoded.clone(),
-        encoded.replace('+', "%20"),
-    ]
-    .iter()
-    .map(|value| {
-        let mut pattern = String::new();
-        let mut chars = value.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '%' {
-                pattern.push_str("(?i:%");
-                for escaped in chars.by_ref().take(2) {
-                    pattern.push_str(&regex::escape(&escaped.to_string()));
-                }
-                pattern.push(')');
-            } else {
-                pattern.push_str(&regex::escape(&ch.to_string()));
-            }
-        }
-        regex::Regex::new(&pattern).expect("escaped credential regex")
-    })
-    .collect()
-}
-
-fn scrub_value(value: &mut Value, depth: usize, secrets: &[&str]) {
+fn scrub_value(value: &mut Value, depth: usize) {
     if depth >= 32 {
         *value = Value::String(REDACTED.into());
         return;
     }
     match value {
-        Value::String(text) => *text = scrub_text(text, secrets),
-        Value::Array(values) => values
-            .iter_mut()
-            .for_each(|v| scrub_value(v, depth + 1, secrets)),
+        Value::String(text) => *text = scrub_text(text),
+        Value::Array(values) => values.iter_mut().for_each(|v| scrub_value(v, depth + 1)),
         Value::Object(values) => {
             for (key, value) in values {
                 if sensitive_key(key) {
                     *value = Value::String(REDACTED.into());
                 } else {
-                    scrub_value(value, depth + 1, secrets);
+                    scrub_value(value, depth + 1);
                 }
             }
         }
@@ -118,7 +86,7 @@ pub fn sanitize_diagnostic(
     let clean = redactor.scrub_json_response(raw)?;
     let mut value: Value =
         serde_json::from_str(&clean).map_err(|_| noko_redact::RedactionFailure)?;
-    scrub_value(&mut value, 0, &[]);
+    scrub_value(&mut value, 0);
     let output = serde_json::to_string(&value).map_err(|_| noko_redact::RedactionFailure)?;
     redactor.scrub_json_response(&output)
 }
@@ -137,7 +105,7 @@ pub fn error_envelope(
     message: &str,
 ) -> Value {
     let unknown = capability != OcrCapability::Reader && transport_or_server_failure;
-    json!({"error": {"message": scrub_text(message, &[]), "outcomeUnknown": unknown}})
+    json!({"error": {"message": scrub_text(message), "outcomeUnknown": unknown}})
 }
 
 #[cfg(test)]

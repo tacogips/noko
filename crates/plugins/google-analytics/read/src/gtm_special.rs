@@ -4,14 +4,16 @@ use http::{
     Request,
     header::{AUTHORIZATION, HeaderValue},
 };
-use noko_httpx::{ClientOptions, HttpDoer, HttpxClient, RedirectPolicy, read_body};
+#[cfg(test)]
+use noko_httpx::{ClientOptions, HttpxClient, RedirectPolicy};
+use noko_httpx::{HttpDoer, read_body};
 use noko_plugin_ganalytics_core::{resources::matches_resource_pattern, secret::SecretValue};
 use noko_tool_kit::{
     catalog::{ArgDef, Catalog, Operation, OperationKind, TypeRef},
     graphql::{Resolver, ResolverFuture, ResolverMap, runtime::ResolverError},
 };
 use serde_json::{Map, Value};
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 const SPECIALS: &[(&str, &str, &str, &str)] = &[
@@ -145,11 +147,7 @@ impl Resolver for SpecialResolver {
     fn resolve(&self, args: Map<String, Value>) -> ResolverFuture<'_> {
         Box::pin(async move {
             let request = request(self.field, &args, &self.token).map_err(published)?;
-            let client = HttpxClient::new(ClientOptions {
-                redirect: RedirectPolicy::RefuseRedirects,
-                timeout: Some(Duration::from_secs(30)),
-                ..ClientOptions::default()
-            });
+            let client = noko_plugin_ganalytics_core::refuse_redirects_client();
             let response = client
                 .execute(request, &self.cancel)
                 .await

@@ -727,11 +727,10 @@ fn emit_frame(
 }
 
 fn digest_hex(hash: Context) -> String {
-    use std::fmt::Write as _;
-    let mut output = String::from("sha256:");
-    for byte in hash.finish().as_ref() {
-        let _ = write!(output, "{byte:02x}");
-    }
+    let digest = hash.finish();
+    let mut output = String::with_capacity(7 + digest.as_ref().len() * 2);
+    output.push_str("sha256:");
+    crate::hex::append_hex(&mut output, digest.as_ref());
     output
 }
 

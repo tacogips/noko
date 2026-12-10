@@ -1,5 +1,6 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+#[path = "../src/composition/serve/autonomy_synthetic.rs"]
 mod serve_autonomy_support;
 use noko::composition::autonomy::{
     AutonomyCompletion, AutonomyRuntime, AutonomyRuntimeInputs, AutonomySandboxInputs,

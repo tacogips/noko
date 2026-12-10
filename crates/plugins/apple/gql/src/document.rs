@@ -107,15 +107,25 @@ pub fn parse_document(source: &str, limits: &GqlLimits) -> Result<Document, Appl
     if !plain[start..].trim().is_empty() || chunks.is_empty() {
         return Err(syntax("invalid document"));
     }
-    let spread =
-        regex::Regex::new(r"\.\.\.\s*(?:on\s+([_A-Za-z][_0-9A-Za-z]*)|([_A-Za-z][_0-9A-Za-z]*))")
-            .map_err(|_| syntax("invalid document"))?;
-    let fragment = regex::Regex::new(
-        r"^\s*fragment\s+[_A-Za-z][_0-9A-Za-z]*\s+on\s+[_A-Za-z][_0-9A-Za-z]*\s*",
-    )
-    .map_err(|_| syntax("invalid document"))?;
-    let subscription =
-        regex::Regex::new(r"^\s*subscription\b").map_err(|_| syntax("invalid document"))?;
+    static SPREAD: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r"\.\.\.\s*(?:on\s+([_A-Za-z][_0-9A-Za-z]*)|([_A-Za-z][_0-9A-Za-z]*))",
+            )
+        });
+    static FRAGMENT: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r"^\s*fragment\s+[_A-Za-z][_0-9A-Za-z]*\s+on\s+[_A-Za-z][_0-9A-Za-z]*\s*",
+            )
+        });
+    static SUBSCRIPTION: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^\s*subscription\b"));
+    let spread = SPREAD.as_ref().map_err(|_| syntax("invalid document"))?;
+    let fragment = FRAGMENT.as_ref().map_err(|_| syntax("invalid document"))?;
+    let subscription = SUBSCRIPTION
+        .as_ref()
+        .map_err(|_| syntax("invalid document"))?;
     let mut unsupported = chunks.len() > 1;
     for (start, end) in chunks {
         let masked = &plain[start..end];

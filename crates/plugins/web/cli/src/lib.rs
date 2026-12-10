@@ -240,9 +240,6 @@ async fn learn_feed_with_fetch(
             "--schema-file" => {
                 let bytes =
                     bounded_io::read_file(value, 1024 * 1024).map_err(|_| "cannot read schema")?;
-                if bytes.len() > 1024 * 1024 {
-                    return Err("schema too large".into());
-                }
                 schema = Some(
                     serde_json::from_slice::<serde_json::Value>(&bytes)
                         .map_err(|_| "invalid schema")?,

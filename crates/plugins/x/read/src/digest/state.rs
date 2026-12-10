@@ -3,9 +3,10 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    thread,
-    time::{Duration, Instant},
 };
+
+#[cfg(test)]
+use std::thread;
 
 use chrono::{SecondsFormat, TimeDelta};
 use noko_clock::InstantUtc;
@@ -586,37 +587,14 @@ fn lock(
     name: &str,
     cancel: &CancellationToken,
 ) -> Result<(LockFile, noko_fsafe::Identity), XError> {
-    let started = Instant::now();
-    let (file, info) = loop {
-        check_cancel(cancel)?;
-        match root.open_lock_file(name, 0o600) {
-            Ok(opened) => break opened,
-            Err(error) if not_found(&error) && started.elapsed() < Duration::from_secs(2) => {
-                thread::sleep(Duration::from_millis(5))
-            }
-            Err(_) => return Err(path_error()),
-        }
-    };
-    noko_fsafe::check_owner_policy(&info, &PRIVATE_FILE, current_euid())
-        .map_err(|_| path_error())?;
-    let lock = LockFile::from_file(file);
-    loop {
-        check_cancel(cancel)?;
-        if lock
-            .try_lock(LockMode::Exclusive)
-            .map_err(|_| storage_error())?
-        {
-            break;
-        }
-        if started.elapsed() >= Duration::from_secs(2) {
-            return Err(storage_error());
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    if check_leaf(root, name)?.map(|stat| stat.info.identity) != Some(info.identity) {
-        return Err(path_error());
-    }
-    Ok((lock, info.identity))
+    let (lock, stat) =
+        crate::private_lock::acquire(root, name, LockMode::Exclusive, || check_cancel(cancel))
+            .map_err(|error| match error {
+                crate::private_lock::LockError::Path => path_error(),
+                crate::private_lock::LockError::Contended => storage_error(),
+                crate::private_lock::LockError::Checkpoint(error) => error,
+            })?;
+    Ok((lock, stat.info.identity))
 }
 
 fn configured<'a>(context: &DigestStateContext<'a>, key: &str) -> Result<Option<&'a str>, XError> {

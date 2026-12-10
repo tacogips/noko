@@ -17,6 +17,7 @@ pub mod recent_search;
 pub mod post_availability;
 mod post_details;
 pub mod post_lookup;
+mod private_lock;
 
 pub mod author_cache;
 pub mod digest;

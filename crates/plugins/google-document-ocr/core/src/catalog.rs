@@ -154,21 +154,37 @@ fn collect(
     Ok(())
 }
 
-/// Parse the verified discovery catalog without modifying its original bytes.
-pub fn catalog(version: DiscoveryVersion) -> Result<Vec<MethodSpec>, String> {
+fn catalog_slice(version: DiscoveryVersion) -> Result<&'static [MethodSpec], String> {
+    static V1: std::sync::OnceLock<Result<Vec<MethodSpec>, String>> = std::sync::OnceLock::new();
+    static V1BETA3: std::sync::OnceLock<Result<Vec<MethodSpec>, String>> =
+        std::sync::OnceLock::new();
     let raw = version.raw();
     if !version.verify(raw.as_bytes()) {
         return Err("discovery integrity check failed".into());
     }
-    let value: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-    let mut methods = Vec::new();
-    let global = value
-        .get("parameters")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    collect(&value, &global, &mut methods)?;
-    Ok(methods)
+    let cell = match version {
+        DiscoveryVersion::V1 => &V1,
+        DiscoveryVersion::V1beta3 => &V1BETA3,
+    };
+    cell.get_or_init(|| {
+        let value: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        let mut methods = Vec::new();
+        let global = value
+            .get("parameters")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        collect(&value, &global, &mut methods)?;
+        Ok(methods)
+    })
+    .as_ref()
+    .map(Vec::as_slice)
+    .map_err(Clone::clone)
+}
+
+/// Parse the verified discovery catalog without modifying its original bytes.
+pub fn catalog(version: DiscoveryVersion) -> Result<Vec<MethodSpec>, String> {
+    Ok(catalog_slice(version)?.to_vec())
 }
 
 /// Look up an exact discovery method ID.
@@ -178,9 +194,10 @@ pub fn find_method(version: DiscoveryVersion, id: &str) -> Result<Option<MethodS
     } else {
         format!("documentai.{id}")
     };
-    Ok(catalog(version)?
-        .into_iter()
-        .find(|method| method.id == qualified))
+    Ok(catalog_slice(version)?
+        .iter()
+        .find(|method| method.id == qualified)
+        .cloned())
 }
 
 #[cfg(test)]

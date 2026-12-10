@@ -96,8 +96,10 @@ pub(crate) async fn sitemap_prompt_with_fetch(
     if let Ok(url) = base.join("/sitemap.xml") {
         queue.push_back(url);
     }
-    let loc =
-        regex::Regex::new(r"(?is)<loc\s*>([^<]{1,2048})</loc\s*>").expect("static sitemap regex");
+    static LOC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?is)<loc\s*>([^<]{1,2048})</loc\s*>").expect("static sitemap regex")
+    });
+    let loc = &*LOC;
     let mut seen = HashSet::new();
     let mut evidence = String::new();
     while let Some(url) = queue.pop_front() {

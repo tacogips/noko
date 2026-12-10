@@ -4,9 +4,11 @@ pub use noko_redact::RedactionFailure;
 
 /// Mask credential fields and active secrets, including URL-encoded representations.
 pub fn scrub(text: &str, secrets: &[&str]) -> Result<String, noko_redact::RedactionFailure> {
-    let pattern = regex::Regex::new(r#"(?i)(access_token|client_secret|input_token)(["']?\s*(?:=|:|%3[dD]|%3[aA])\s*(?:["']|%22|%27)?)(?:\[REDACTED\]|[^\s&,'"}\]<>]+)"#)
-        .expect("fixed redaction pattern");
-    let named = pattern.replace_all(text, "$1$2[REDACTED]");
+    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(access_token|client_secret|input_token)(["']?\s*(?:=|:|%3[dD]|%3[aA])\s*(?:["']|%22|%27)?)(?:\[REDACTED\]|[^\s&,'"}\]<>]+)"#)
+        .expect("fixed redaction pattern")
+    });
+    let named = PATTERN.replace_all(text, "$1$2[REDACTED]");
     let mut redactor = noko_redact::Redactor::with_min_secret_len(1);
     for secret in secrets {
         redactor.register_exact_secret(*secret);

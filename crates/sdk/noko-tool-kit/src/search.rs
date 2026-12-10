@@ -1,6 +1,10 @@
 use crate::error::KitError;
 
 pub fn validate_search_pattern(pattern: &str) -> Result<(), KitError> {
+    compile_search_pattern(pattern).map(|_| ())
+}
+
+fn compile_search_pattern(pattern: &str) -> Result<regex::Regex, KitError> {
     let invalid = || KitError::InvalidSearchPattern(pattern.to_owned());
     if pattern.len() > 256 {
         return Err(invalid());
@@ -55,10 +59,10 @@ pub fn validate_search_pattern(pattern: &str) -> Result<(), KitError> {
         prior_close = ch == ')';
         prior_open = ch == '(';
     }
-    if escaped || class || stack > 0 || regex::Regex::new(pattern).is_err() {
+    if escaped || class || stack > 0 {
         return Err(invalid());
     }
-    Ok(())
+    regex::Regex::new(pattern).map_err(|_| invalid())
 }
 
 use crate::catalog::{Catalog, DefinitionKind, NamedTypeKind, OperationKind};
@@ -123,9 +127,7 @@ pub fn search_schema(
     pattern: &str,
     options: &SearchOptions,
 ) -> Result<Vec<SearchResult>, KitError> {
-    validate_search_pattern(pattern)?;
-    let re = regex::Regex::new(pattern)
-        .map_err(|_| KitError::InvalidSearchPattern(pattern.to_owned()))?;
+    let re = compile_search_pattern(pattern)?;
     let mut direct = Vec::new();
     for op in &catalog.operations {
         let kind = match op.kind {

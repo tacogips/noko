@@ -4,6 +4,7 @@
 pub mod archive;
 pub mod error;
 pub mod github;
+mod hex;
 pub mod index;
 pub mod install_plan;
 pub mod installed;

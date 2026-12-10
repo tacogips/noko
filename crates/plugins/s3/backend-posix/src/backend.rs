@@ -98,11 +98,11 @@ impl PosixBackend {
         *entry = Arc::downgrade(&lock);
         Ok(lock)
     }
-    pub(crate) fn read(
+    fn open_regular(
         &self,
         bucket: &BucketName,
         key: &ObjectKey,
-    ) -> Result<GetObjectResult, BackendError> {
+    ) -> Result<(std::fs::File, FileIdentity), BackendError> {
         let (parent, leaf) = self.mapper.parent(bucket, key, false)?;
         let fd = fs::openat(
             &parent,
@@ -121,9 +121,17 @@ impl PosixBackend {
         if fs::FileType::from_raw_mode(stat.st_mode) != fs::FileType::RegularFile {
             return Err(BackendError::AccessDenied);
         }
-        let mut file = std::fs::File::from(fd);
+        let file = std::fs::File::from(fd);
         let before =
             FileIdentity::from_metadata(&file.metadata().map_err(|_| BackendError::Internal)?);
+        Ok((file, before))
+    }
+    pub(crate) fn read(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+    ) -> Result<GetObjectResult, BackendError> {
+        let (mut file, before) = self.open_regular(bucket, key)?;
         if before.size > self.max_object_bytes {
             return Err(BackendError::EntityTooLarge);
         }
@@ -157,32 +165,49 @@ impl PosixBackend {
         })
     }
     fn head(&self, bucket: &BucketName, key: &ObjectKey) -> Result<ObjectMetadata, BackendError> {
-        let (parent, leaf) = self.mapper.parent(bucket, key, false)?;
-        let fd = fs::openat(
-            &parent,
-            leaf.as_str(),
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| {
-            if e == rustix::io::Errno::NOENT {
-                BackendError::NoSuchKey
-            } else {
-                BackendError::AccessDenied
-            }
-        })?;
-        let stat = fs::fstat(&fd).map_err(|_| BackendError::Internal)?;
-        if fs::FileType::from_raw_mode(stat.st_mode) != fs::FileType::RegularFile {
-            return Err(BackendError::AccessDenied);
+        self.metadata(bucket, key, false)
+    }
+
+    pub(crate) fn listing_metadata(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+    ) -> Result<ObjectMetadata, BackendError> {
+        self.metadata(bucket, key, true)
+    }
+
+    fn metadata(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        bounded: bool,
+    ) -> Result<ObjectMetadata, BackendError> {
+        let (mut file, before) = self.open_regular(bucket, key)?;
+        if bounded && before.size > self.max_object_bytes {
+            return Err(BackendError::EntityTooLarge);
         }
-        let mut file = std::fs::File::from(fd);
-        let before =
-            FileIdentity::from_metadata(&file.metadata().map_err(|_| BackendError::Internal)?);
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
         let mut buffer = [0u8; 65536];
         let mut size = 0u64;
         loop {
-            let count = file.read(&mut buffer).map_err(|_| BackendError::Internal)?;
+            let allowed = if bounded {
+                self.max_object_bytes
+                    .saturating_add(1)
+                    .saturating_sub(size)
+                    .min(buffer.len() as u64) as usize
+            } else {
+                buffer.len()
+            };
+            if allowed == 0 {
+                break;
+            }
+            let count = match file.read(&mut buffer[..allowed]) {
+                Ok(count) => count,
+                Err(error) if bounded && error.kind() == std::io::ErrorKind::Interrupted => {
+                    continue;
+                }
+                Err(_) => return Err(BackendError::Internal),
+            };
             if count == 0 {
                 break;
             }
@@ -190,6 +215,9 @@ impl PosixBackend {
                 .checked_add(count as u64)
                 .ok_or(BackendError::Unavailable)?;
             digest.update(&buffer[..count]);
+        }
+        if bounded && size > self.max_object_bytes {
+            return Err(BackendError::EntityTooLarge);
         }
         let after =
             FileIdentity::from_metadata(&file.metadata().map_err(|_| BackendError::Internal)?);

@@ -243,6 +243,173 @@ pub(in crate::composition::serve) mod tests {
         serde_json::from_slice(&body).unwrap()
     }
 
+    #[cfg(target_os = "macos")]
+    struct UnusedFactory;
+    #[cfg(target_os = "macos")]
+    impl noko_graphql::execution::ExecutionFactory for UnusedFactory {
+        fn resolve(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<
+            noko_graphql::execution::TrustedWorkflow,
+            noko_graphql::execution::ExecutionRejection,
+        > {
+            unreachable!()
+        }
+        fn driver(
+            &self,
+            _: &noko_workflow::validate::ValidatedWorkflow,
+            _: &noko_workflow::validate::NodePayloads,
+        ) -> Result<
+            noko_runner::dispatch::driver::DispatchDriver,
+            noko_graphql::execution::ExecutionRejection,
+        > {
+            unreachable!()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn route_request(
+        routes: &TuiRoutes,
+        op: &str,
+        args: Value,
+        cancel: CancellationToken,
+    ) -> Value {
+        let headers = HeaderMap::new();
+        let request = AdditionalRequest {
+            admission: AdmittedRequest {
+                method: RequestMethod::Post,
+                route: Route::Api,
+                components: vec!["api".into(), "v1".into(), "tui".into(), "control".into()],
+                body_limit: 1024,
+                browser: false,
+                bearer: Some("synthetic-token"),
+            },
+            headers: &headers,
+            body: serde_json::to_vec(&json!({"op":op,"args":args}))
+                .unwrap()
+                .into(),
+            peer: "127.0.0.1:1234".parse().unwrap(),
+            cancelled: cancel,
+        };
+        let response = routes.handle(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_runtime_forwards_notifier_registry_and_request_cancellation() {
+        let fixture = super::super::tui_plugin::tests::runtime_fixture().await;
+        let dir = fixture.home.path().join("sessions");
+        noko_fsafe::ensure_private_dir(&dir, &Default::default()).unwrap();
+        let store = Arc::new(noko_store_sqlite::SqliteStore::from_database(
+            noko_store_sqlite::schema::open(&dir).unwrap(),
+        ));
+        let provider = Arc::new(noko_graphql::execution::SqliteExecutionProvider::new(
+            store.clone(),
+            Arc::new(UnusedFactory),
+            Arc::new(noko_clock::SystemClock),
+        ));
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let notifier = Arc::new(
+            super::super::lifecycle::monitor_resume::ResumeNotifier::new(
+                provider,
+                sender,
+                noko_redact::Redactor::new(),
+            ),
+        );
+        let owner = CancellationToken::new();
+        let routes = Arc::new(
+            TuiRoutes::new(
+                Arc::new(Principals),
+                fixture.root.clone(),
+                fixture.root.clone(),
+                store.clone(),
+                Arc::new(Next),
+                Arc::new(super::super::control::HandoffService::new(
+                    Default::default(),
+                    noko_redact::Redactor::new(),
+                )),
+            )
+            .with_runtime(
+                fixture.registry.clone(),
+                fixture.worker.clone(),
+                owner.clone(),
+                notifier.clone(),
+            ),
+        );
+        let args = json!({"session_id":"synthetic-session", "epoch":1, "action":"CancelAndDrain"});
+        let direct = super::super::tui_monitor::manual_control_blocking(
+            store.clone(),
+            Some(notifier),
+            args.clone(),
+        )
+        .await;
+        let no_runtime = manual_request(store, args.clone()).await;
+        let routed = route_request(
+            &routes,
+            "tui.manual_control",
+            args,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(routed, direct);
+        assert_ne!(routed, no_runtime);
+        let request_cancel = CancellationToken::new();
+        let route = routes.clone();
+        let run = fixture.run.clone();
+        let cancellation = request_cancel.clone();
+        let mut task =
+            tokio::spawn(
+                async move { route_request(&route, "tui.plugin", run, cancellation).await },
+            );
+        let token = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                if let Ok(token) = std::fs::read_to_string(&fixture.token_path)
+                    && !token.is_empty()
+                {
+                    break token;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let authenticated = token.as_ref().ok().is_some_and(|token| {
+            fixture
+                .registry
+                .authenticate_plugin_socket(Some(token), std::time::Instant::now())
+                .is_ok()
+        });
+        request_cancel.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), &mut task).await;
+        owner.cancel();
+        if result.is_err()
+            && tokio::time::timeout(std::time::Duration::from_secs(10), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+        let token = token.expect("plugin did not start");
+        assert!(authenticated);
+        let result = result.expect("plugin cancellation timed out").unwrap();
+        assert_eq!(result["ok"], false);
+        assert!(
+            fixture
+                .registry
+                .authenticate_plugin_socket(Some(&token), std::time::Instant::now())
+                .is_err()
+        );
+    }
+
     // Pins the privilege escalation where read and operate credentials could invoke host controls.
     #[tokio::test]
     async fn host_control_requires_admin_for_all_operations() {

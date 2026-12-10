@@ -346,3 +346,31 @@ async fn head_streams_large_objects_and_read_respects_limit() {
         BackendError::EntityTooLarge
     );
 }
+
+#[tokio::test]
+async fn listing_hashes_multiple_buffers_and_preserves_off_page_limit_errors() {
+    let (dir, backend, bucket) = setup();
+    let backend = backend.with_max_object_bytes(150_000);
+    let body = vec![42; 140_000];
+    std::fs::write(dir.path().join("bucket/a"), &body).unwrap();
+    let request = ListRequest {
+        bucket,
+        prefix: String::new(),
+        delimiter: None,
+        continuation_token: None,
+        max_keys: 1,
+    };
+    let page = backend.list_objects_v2(&request).await.unwrap();
+    let expected = ring::digest::digest(&ring::digest::SHA256, &body)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    assert_eq!(page.objects[0].size, body.len() as u64);
+    assert_eq!(page.objects[0].etag.as_ref().unwrap().as_str(), expected);
+    std::fs::write(dir.path().join("bucket/z"), vec![0; 150_001]).unwrap();
+    assert_eq!(
+        backend.list_objects_v2(&request).await.unwrap_err(),
+        BackendError::EntityTooLarge
+    );
+}

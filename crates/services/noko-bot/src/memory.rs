@@ -12,6 +12,7 @@ const ENTRY_LIMIT: usize = 4_000;
 const ENTRY_COUNT_LIMIT: usize = 500;
 const PROMPT_LIMIT: usize = 16_000;
 const HISTORY_LIMIT: usize = 50;
+type EntryRanges = [Vec<std::ops::Range<usize>>; 4];
 
 /// Source of a memory mutation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,22 +88,30 @@ impl BotMemory {
     }
     /// Encode as Markdown sections containing JSON-escaped entry records.
     pub fn encode(&self) -> Result<String, MemoryError> {
+        self.encode_with_ranges().map(|(output, _)| output)
+    }
+
+    fn encode_with_ranges(&self) -> Result<(String, EntryRanges), MemoryError> {
         self.validate()?;
         let mut out = String::new();
-        for (name, entries) in ["Instructions", "Preferences", "Notes", "History"]
+        let mut ranges: EntryRanges = Default::default();
+        for (index, (name, entries)) in ["Instructions", "Preferences", "Notes", "History"]
             .into_iter()
             .zip(self.sections())
+            .enumerate()
         {
             out.push_str("## ");
             out.push_str(name);
             out.push('\n');
             for entry in entries {
+                let start = out.len();
                 out.push_str("- ");
                 out.push_str(&serde_json::to_string(entry)?);
                 out.push('\n');
+                ranges[index].push(start..out.len());
             }
         }
-        Ok(out)
+        Ok((out, ranges))
     }
     /// Decode a document emitted by [`Self::encode`], rejecting malformed sections.
     pub fn decode(markdown: &str) -> Result<Self, MemoryError> {
@@ -298,20 +307,24 @@ impl SqliteMemoryStore {
     }
     /// Render a redacted, UTF-8-safe bounded prompt block.
     pub fn render_prompt(&self, partition: &MemoryPartition) -> Result<String, MemoryError> {
-        let mut memory = self.load(partition)?.memory.redacted(&self.redactor);
-        let mut prompt = memory.encode()?;
-        while prompt.len() > PROMPT_LIMIT {
-            // Discard oldest history first, then lower-priority sections, preserving records.
-            if !memory.history.is_empty() {
-                memory.history.remove(0);
-            } else if !memory.notes.is_empty() {
-                memory.notes.remove(0);
-            } else if !memory.preferences.is_empty() {
-                memory.preferences.remove(0);
-            } else {
-                memory.instructions.remove(0);
+        let memory = self.load(partition)?.memory.redacted(&self.redactor);
+        let (mut prompt, ranges) = memory.encode_with_ranges()?;
+        for section in ranges.iter().rev() {
+            if prompt.len() <= PROMPT_LIMIT {
+                break;
             }
-            prompt = memory.encode()?;
+            let mut end = None;
+            let mut size = prompt.len();
+            for entry in section {
+                if size <= PROMPT_LIMIT {
+                    break;
+                }
+                size -= entry.len();
+                end = Some(entry.end);
+            }
+            if let (Some(first), Some(end)) = (section.first(), end) {
+                prompt.replace_range(first.start..end, "");
+            }
         }
         Ok(prompt)
     }
