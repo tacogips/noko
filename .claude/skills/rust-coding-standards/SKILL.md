@@ -34,6 +34,15 @@ Apply these standards when:
 - **Shared build caches**: When using `git worktree` for parallel tasks or branches, share `SCCACHE_DIR` from the main repository cache so third-party crates are reused via `sccache` instead of rebuilt per worktree. Keep the default `~/.cargo` as `CARGO_HOME` (shared registry); do not override it per project, because mise links the installed Rust toolchain machine-wide through `$CARGO_HOME/bin`.
 - **Mandatory post-merge cleanup**: Immediately after merging a worktree branch into the target branch, delete the worktree's `target/` directory and remove the worktree (`rm -rf <worktree>/target && git worktree remove <worktree> && rm -rf <worktree>`). Never leave stale worktrees or per-worktree `target/` directories on disk.
 
+## Verification Scope (Changed Crates Only)
+
+- **Default: verify only what the change touches.** Map the changed files (`git diff --name-only <base>` plus untracked files) to their owning Cargo packages and run only those: `cargo nextest run -p <crate> [-p <crate> ...]`, `cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo fmt -p <crate>`.
+- **Dependents**: add direct dependents (`cargo tree -i <crate> -e normal --depth 1`) only when a public API, shared type, trait, or serialized format of the changed crate changed.
+- **Narrow further when possible**: filter to the touched test binary or module (`--test <name>`, `-E 'test(module::)'`) while iterating; run the whole changed crate once before reporting.
+- **Full-workspace tests** (`cargo nextest run --workspace`, `cargo test --workspace`, or a bare `cargo nextest run` at a workspace root) run **only when the user or the task's written acceptance criteria explicitly ask for them** (for example a release or merge gate).
+- **Release builds** (`cargo build --release`, `--profile release`) run **only when explicitly asked**. Otherwise use `cargo check` or a dev-profile `cargo build -p <crate>`.
+- **Report the scope**: state which packages were tested, so a full run can be requested when it is needed.
+
 ## Quick Reference
 
 ### Must-Use Patterns
