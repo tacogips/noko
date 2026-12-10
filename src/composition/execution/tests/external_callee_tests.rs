@@ -3,7 +3,7 @@ use crate::composition::execution::resolve::{WorkflowRef, resolve};
 use noko_workflow::model::WorkflowId;
 
 #[test]
-fn external_callee_rejects_hidden_entry_and_untrusted_owner() {
+fn external_callee_rejects_hidden_entry_and_allows_its_untrusted_owner() {
     use noko_registry::{
         catalog::{Catalog, CatalogScope, DirectSource},
         mutable::MutableRegistry,
@@ -30,7 +30,7 @@ fn external_callee_rejects_hidden_entry_and_untrusted_owner() {
     }]);
     let resolver = CatalogCalleeResolver {
         catalog: Arc::new(catalog),
-        owner: ExecutionPrincipal::local_host_owner(),
+        owner: ExecutionPrincipal::for_test("untrusted", noko_graphql::Scope::Admin, false),
         plugin_catalog: PluginCatalog::default(),
         actions: Vec::new(),
         prepared: std::sync::Mutex::new(Default::default()),
@@ -45,18 +45,168 @@ fn external_callee_rejects_hidden_entry_and_untrusted_owner() {
         }),
         Err(CalleeResolutionError::Unauthorized)
     ));
-    let untrusted = CatalogCalleeResolver {
-        owner: ExecutionPrincipal::for_test("untrusted", noko_graphql::Scope::Admin, false),
+    let (entry, _) = resolver
+        .catalog
+        .load_resolved(&WorkflowQuery {
+            name: "worker".into(),
+            scope: WorkflowScope::Auto,
+            origin_id: None,
+            include_deactivated: false,
+        })
+        .unwrap();
+    assert!(
+        resolver
+            .catalog
+            .owner_store()
+            .owner(&entry.candidate.origin_id)
+            .unwrap()
+            .is_none(),
+        "an untrusted principal must not provision an owner binding"
+    );
+    let local = CatalogCalleeResolver {
+        owner: ExecutionPrincipal::local_host_owner(),
         ..resolver
     };
+    assert!(
+        local
+            .resolve(&CalleeRequest {
+                caller_workflow_id: &caller,
+                parent_session_id: None,
+                callee_workflow_id: &worker,
+            })
+            .is_ok()
+    );
+    let untrusted = CatalogCalleeResolver {
+        owner: ExecutionPrincipal::for_test(
+            ExecutionPrincipal::local_host_owner().id(),
+            noko_graphql::Scope::Admin,
+            false,
+        ),
+        ..local
+    };
+    assert!(
+        untrusted
+            .resolve(&CalleeRequest {
+                caller_workflow_id: &caller,
+                parent_session_id: None,
+                callee_workflow_id: &worker,
+            })
+            .is_ok()
+    );
+}
+
+#[test]
+fn external_callee_user_scope_visibility_requires_matching_owner() {
+    assert!(visible_to_owner(
+        "alice",
+        true,
+        CatalogScope::User,
+        Some("alice")
+    ));
+    assert!(!visible_to_owner(
+        "bob",
+        true,
+        CatalogScope::User,
+        Some("alice")
+    ));
+    assert!(!visible_to_owner("alice", false, CatalogScope::User, None));
+    assert!(visible_to_owner(
+        "alice",
+        false,
+        CatalogScope::User,
+        Some("alice")
+    ));
+    assert!(!visible_to_owner(
+        "bob",
+        false,
+        CatalogScope::User,
+        Some("alice")
+    ));
+    assert!(!visible_to_owner(
+        "alice",
+        false,
+        CatalogScope::Project,
+        Some("alice")
+    ));
+}
+
+#[test]
+fn external_callee_resolver_enforces_bound_owner_across_definition_updates() {
+    use noko_registry::{
+        catalog::{Catalog, CatalogScope, DirectSource},
+        mutable::MutableRegistry,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let dir = root.join("worker");
+    std::fs::create_dir(&dir).unwrap();
+    let workflow = dir.join("workflow.json");
+    std::fs::write(&workflow, r#"{"id":"worker","nodes":[],"steps":[]}"#).unwrap();
+    let home = root.join("home");
+    let catalog = Arc::new(
+        Catalog::new(
+            root.clone(),
+            home.clone(),
+            MutableRegistry::new(home.join("temporary-workflows"), root.join("tmp")),
+        )
+        .with_direct_sources(vec![DirectSource {
+            scope: CatalogScope::User,
+            name: "worker".into(),
+            directory: dir,
+        }]),
+    );
+    let resolver = |id: &str| CatalogCalleeResolver {
+        catalog: catalog.clone(),
+        owner: ExecutionPrincipal::for_test(id, noko_graphql::Scope::Admin, false),
+        plugin_catalog: PluginCatalog::default(),
+        actions: Vec::new(),
+        prepared: Mutex::new(Default::default()),
+    };
+    let caller = WorkflowId::new("parent").unwrap();
+    let worker = WorkflowId::new("worker").unwrap();
+    let request = CalleeRequest {
+        caller_workflow_id: &caller,
+        parent_session_id: None,
+        callee_workflow_id: &worker,
+    };
     assert!(matches!(
-        untrusted.resolve(&CalleeRequest {
-            caller_workflow_id: &caller,
-            parent_session_id: None,
-            callee_workflow_id: &worker,
-        }),
+        resolver("alice").resolve(&request),
         Err(CalleeResolutionError::Unauthorized)
     ));
+    let query = WorkflowQuery {
+        name: "worker".into(),
+        scope: WorkflowScope::Auto,
+        origin_id: None,
+        include_deactivated: false,
+    };
+    let (entry, bundle) = catalog.load_resolved(&query).unwrap();
+    let definition = WorkflowDefinition::materialize(bundle.workflow).unwrap();
+    let digest =
+        noko_runner::runner::fanout::external::callee_digest(&definition, &bundle.node_payloads);
+    catalog
+        .owner_store()
+        .bind_owner(&entry.candidate.origin_id, "alice", &digest)
+        .unwrap();
+    assert!(resolver("alice").resolve(&request).is_ok());
+    assert!(matches!(
+        resolver("bob").resolve(&request),
+        Err(CalleeResolutionError::Unauthorized)
+    ));
+    std::fs::write(
+        &workflow,
+        r#"{"id":"worker","nodes":[{"id":"changed","kind":"agent"}],"steps":[]}"#,
+    )
+    .unwrap();
+    assert!(resolver("alice").resolve(&request).is_ok());
+    let owner_file = home.join("catalog-owners/owners.json");
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&owner_file).unwrap()).unwrap();
+    legacy[&entry.candidate.origin_id]
+        .as_object_mut()
+        .unwrap()
+        .remove("definition_digest");
+    std::fs::write(&owner_file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(resolver("alice").resolve(&request).is_ok());
 }
 
 #[test]
@@ -145,6 +295,7 @@ impl Project {
         )
         .unwrap();
         let ctx = crate::composition::Composition {
+            parity_overrides: Default::default(),
             env: Default::default(),
             home,
             cwd: project,
@@ -179,6 +330,7 @@ impl Project {
         let result = crate::composition::execution::build::build(
             &self.ctx,
             crate::composition::execution::build::LocalExecutionConfig {
+                sandbox_policy: None,
                 working_dir: self.ctx.cwd.clone(),
                 store: self.store,
                 artifact_root: self.ctx.app_root.join("artifacts"),
@@ -243,6 +395,7 @@ async fn external_callee_project_worker_output_reaches_join() {
 
 fn project_input() -> noko_graphql::execution::ExecuteWorkflowInput {
     noko_graphql::execution::ExecuteWorkflowInput {
+        topic: None,
         workflow_name: "parent".into(),
         runtime_variables: None,
         instance_identity: None,
@@ -357,25 +510,32 @@ fn external_callee_worker_drift_after_interruption_is_rejected() {
         (execution, store, temp, session_id)
     });
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let resume = || {
+        runtime
+            .block_on(execution.resume(
+                noko_graphql::execution::ResumeSessionInput {
+                    workflow_id: "parent".into(),
+                    session_id: session_id.clone(),
+                    manager_session_id: None,
+                },
+                noko_graphql::execution::LaunchControls::default(),
+            ))
+            .err()
+            .expect("the resume must be refused")
+    };
+    // An unchanged callee: the refusal names the interrupted branch step.
+    let refused = resume();
+    assert_eq!(refused.code, "INTERRUPTED_STEP_UNKNOWN_EFFECT");
+    assert!(refused.message.contains("step 'w1'"), "{}", refused.message);
     std::fs::write(worker.join("workflow.json"), serde_json::json!({
         "id":"worker","nodes":[{"id":"w1","kind":"agent","prompt":"changed","agentSandbox":"read-only","agentToolPolicy":{"preset":"none"}}]
     }).to_string()).unwrap();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let error = runtime
-        .block_on(execution.resume(
-            noko_graphql::execution::ResumeSessionInput {
-                workflow_id: "parent".into(),
-                session_id: session_id.clone(),
-                manager_session_id: None,
-            },
-            noko_graphql::execution::LaunchControls::default(),
-        ))
-        .err()
-        .expect("drift must reject resume");
+    let error = resume();
     assert_eq!(error.code, "EXTERNAL_CALLEE_DRIFT");
     let entries = noko_session::NestedInvocationStore::list_by_parent(
         store.as_ref(),
-        &noko_session::SessionId::new(session_id).unwrap(),
+        &noko_session::SessionId::new(&session_id).unwrap(),
     )
     .unwrap();
     assert!(
@@ -384,6 +544,47 @@ fn external_callee_worker_drift_after_interruption_is_rejected() {
             .any(|entry| entry.recovery_reason.as_deref() == Some("external_callee_drift")),
         "{error:#?}\n{entries:#?}"
     );
+}
+
+#[tokio::test]
+async fn external_callee_prepares_drivers_for_nested_chain() {
+    let project = Project::new();
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&project.scenario).unwrap()).unwrap();
+    scenario["nodes"]["w2"] = serde_json::json!([{"output": {"leaf": "result"}}]);
+    std::fs::write(&project.scenario, scenario.to_string()).unwrap();
+    let parent = project.ctx.cwd.join(".noko/workflows/parent/workflow.json");
+    let mut definition: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&parent).unwrap()).unwrap();
+    definition["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"id":"w2","kind":"agent"}));
+    std::fs::write(parent, definition.to_string()).unwrap();
+    std::fs::write(project.worker.join("workflow.json"), serde_json::json!({
+        "id":"worker",
+        "nodes":[
+            {"id":"w1","kind":"agent"},
+            {"id":"join","kind":"agent"},
+            {"id":"w2","kind":"agent"}
+        ],
+        "transitions":[{"fromStepId":"w1","target":{"kind":"fanout","targetStepId":"w2","joinStepId":"join","externalWorkflowId":"leaf","fanoutDecl":{"groupId":"nested","itemsFrom":"/items","failurePolicy":"collect-all","concurrency":1}}}]
+    }).to_string()).unwrap();
+    let leaf = project.worker.with_file_name("leaf");
+    std::fs::create_dir(&leaf).unwrap();
+    std::fs::write(
+        leaf.join("workflow.json"),
+        r#"{"id":"leaf","nodes":[{"id":"w2","kind":"agent","agentSandbox":"read-only","agentToolPolicy":{"preset":"none"}}]}"#,
+    )
+    .unwrap();
+    let (execution, _, _temp) = project.build().await;
+    let execution = execution.unwrap();
+    let trusted = execution.factory.resolve("parent", None).unwrap();
+    let preparer = execution.callee_preparer.as_ref().unwrap();
+    preparer.prepare(&trusted.definition).await.unwrap();
+    let prepared = preparer.resolver.prepared.lock().unwrap();
+    let ids: Vec<_> = prepared.keys().map(|key| key.0.as_str()).collect();
+    assert_eq!(ids, ["leaf", "worker"]);
 }
 
 #[tokio::test]
@@ -418,7 +619,7 @@ async fn external_callee_resume_prepares_healthy_callees_independently() {
 }
 
 #[tokio::test]
-async fn external_callee_rerun_prepares_driver() {
+async fn external_fanout_rerun_runs_the_wave_again() {
     let (execution, _, _temp) = Project::new().build().await;
     let execution = execution.unwrap();
     let launched = execution
@@ -436,5 +637,7 @@ async fn external_callee_rerun_prepares_driver() {
             manager_session_id: None,
         })
         .await;
-    assert_eq!(result.err().unwrap().code, "UNSUPPORTED_RERUN");
+    let rerun =
+        result.unwrap_or_else(|rejection| panic!("{}: {}", rejection.code, rejection.message));
+    assert_eq!(rerun.status.as_deref(), Some("completed"));
 }

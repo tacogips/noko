@@ -1,4 +1,5 @@
 use super::*;
+use crate::composition::parents::InstalledParentResolver;
 use noko_pkg::publish::{
     self, PublishError, PublishMode, PublishRequest, PullRequestRequest, PullRequestTransport,
 };
@@ -21,7 +22,7 @@ impl Command {
         if self.option("pr-base").is_some() && !self.flag("create-pr") {
             return Err("--pr-base requires --create-pr".into());
         }
-        let source = cwd.join(self.one()?);
+        let source = typed_path(cwd, self.one()?)?;
         if self.flag("create-pr") && !self.flag("dry-run") {
             return Err("live pull request creation is deferred; see p7-decisions.md".into());
         }
@@ -57,14 +58,12 @@ impl Command {
             .as_ref()
             .map_or_else(|| selector.to_owned(), |entry| entry.id.clone());
         let registry_url = configured.as_ref().map(|entry| entry.url.clone());
-        let root = self
-            .option("registry-local-path")
-            .map(PathBuf::from)
-            .or_else(|| configured.and_then(|entry| entry.local_path))
-            .ok_or(
+        let root = match self.option("registry-local-path") {
+            Some(path) => typed_path(cwd, path)?,
+            None => cwd.join(configured.and_then(|entry| entry.local_path).ok_or(
                 "registry has no local path; use --registry-local-path or configure localPath",
-            )?;
-        let root = cwd.join(root);
+            )?),
+        };
         let request = PublishRequest {
             source,
             working_directory: cwd.to_path_buf(),
@@ -93,12 +92,14 @@ impl Command {
             riela_git_executable: ctx.env.get("RIELA_GIT_EXECUTABLE").map(Into::into),
             path: ctx.env.get("PATH").map(Into::into),
         };
-        let result = publish::publish_local_registry(
+        let parents = InstalledParentResolver::new(&ctx.app_root, cwd);
+        let result = publish::publish_local_registry_with_resolver(
             &request,
             &noko_clock::SystemClock,
             &noko_procrun::SystemProcessRunner,
             &environment,
             &NoPullRequest,
+            Some(&parents),
         )
         .await
         .map_err(|e| e.to_string())?;

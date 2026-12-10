@@ -135,6 +135,7 @@ fn adapter_with_cleanup(
         permissions: PermissionMode::Ask,
         mcp_servers: vec![],
         vendor_session_id: None,
+        session_reuse: false,
         retry: RetryPolicy {
             max_attempts: 1,
             initial_delay_ms: 0,
@@ -155,6 +156,7 @@ fn adapter_with_cleanup(
                 default_vendor: vendor,
                 default_config: config,
                 permission_cancel_grace: Duration::from_millis(100),
+                allowed_tool_kinds: Default::default(),
             },
             pipe_capacity: 65536,
             clock: Arc::new(noko_clock::SystemClock),
@@ -379,6 +381,33 @@ async fn production_invalid_params_is_non_retryable_and_redacted() {
     );
 }
 
+#[tokio::test]
+async fn an_ephemeral_resume_refusal_maps_through_the_agent_adapter() {
+    let executor = Arc::new(CountPromptExecutor {
+        inner: ScriptedExecutor::new(vec![session(
+            vec![ScriptedStep::Error(AgentError::InvalidParams(
+                noko_ai_agents::core::RESUME_REFUSED_EPHEMERAL.into(),
+            ))],
+            None,
+        )]),
+        opens: Mutex::new(0),
+        prompts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let adapter = adapter(
+        executor.clone(),
+        Arc::new(Handler::default()),
+        Duration::from_secs(2),
+    );
+    let error = adapter.execute(&payload()).await.unwrap_err().to_string();
+    assert!(
+        error.ends_with(
+            "non-retryable ACP -32602 invalid parameters: ephemeral sessions cannot resume"
+        ),
+        "{error}"
+    );
+    assert_eq!(*executor.opens.lock().unwrap(), 1);
+}
+
 struct PendingHandler(tokio::sync::Semaphore);
 impl ClientHandler for PendingHandler {
     fn on_session_update_v1<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, ()> {
@@ -594,4 +623,176 @@ while IFS= read -r ignored; do :; done
             .any(|event| !event.is_heartbeat && event.streamed_text_delta.is_some())
     );
     assert!(!format!("{events:?}").contains("secret-token"));
+}
+
+#[tokio::test]
+async fn scripted_permission_reaches_library_events_and_answer_resumes() {
+    use noko_ai_agents::core::{PermissionOption, PermissionOptionKind, PermissionPrompt};
+    use noko_runner::{
+        dispatch::{
+            AttemptEventSink, AttemptExecutionContext, MonitoredNodeAdapter, ObservedBackendEvent,
+        },
+        library_events::{Interaction, LibraryEvent, LibraryEvents},
+    };
+    use noko_session::{AdapterError, AdapterFuture};
+    struct BridgeSink(LibraryEvents);
+    impl AttemptEventSink for BridgeSink {
+        fn on_event(&self, _: ObservedBackendEvent) -> AdapterFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn request<'a>(&'a self, id: String, interaction: Interaction) -> AdapterFuture<'a, Value> {
+            Box::pin(async move {
+                self.0
+                    .request(id, interaction)
+                    .await
+                    .map_err(|e| AdapterError(e.to_string()))
+            })
+        }
+    }
+    let executor = Arc::new(ScriptedExecutor::new(vec![session(
+        vec![ScriptedStep::Permission(PermissionPrompt {
+            tool_call_id: "call".into(),
+            title: "Approve secret-token".into(),
+            kind: None,
+            options: vec![PermissionOption {
+                id: "allow".into(),
+                kind: PermissionOptionKind::AllowOnce,
+                name: "Allow".into(),
+            }],
+            raw_input: None,
+        })],
+        None,
+    )]));
+    let agent = adapter(
+        executor,
+        Arc::new(Handler::default()),
+        Duration::from_secs(5),
+    );
+    let bridge = LibraryEvents::new(noko_session::SessionId::new("session").unwrap(), 8);
+    let mut events = bridge.subscribe();
+    let ctx = AttemptExecutionContext {
+        session_envelope: serde_json::from_value(json!({"sessionId":"session"})).unwrap(),
+        step_envelope: serde_json::from_value(json!({"executionId":"attempt","stepId":"node"}))
+            .unwrap(),
+        cancel: CancellationToken::new(),
+        teardown_timeout: Duration::from_secs(1),
+        events: Arc::new(BridgeSink(bridge.clone())),
+    };
+    let input = payload();
+    let run = agent.execute_monitored(&input, &ctx);
+    tokio::pin!(run);
+    let request_id = tokio::select! {
+        result = &mut run => panic!("agent completed before answer: {result:?}"),
+        event = tokio::time::timeout(Duration::from_secs(2), events.recv()) => match event.unwrap().unwrap() {
+            LibraryEvent::Question { request_id, interaction: Interaction::Permission { action, options }, .. } => {
+                assert_eq!(action, "Approve [REDACTED]");
+                assert_eq!(options, ["allow"]);
+                request_id
+            }
+            other => panic!("unexpected event: {other:?}"),
+        },
+    };
+    bridge.answer(&request_id, json!("allow")).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), run)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn reported_turn_usage_becomes_a_usage_event_and_absent_usage_stays_unknown() {
+    use noko_ai_agents::core::Usage;
+    use noko_runner::dispatch::{
+        AttemptEventSink, AttemptExecutionContext, MonitoredNodeAdapter, ObservedBackendEvent,
+    };
+    #[derive(Default)]
+    struct Events(Mutex<Vec<ObservedBackendEvent>>);
+    impl AttemptEventSink for Events {
+        fn on_event(&self, event: ObservedBackendEvent) -> noko_session::AdapterFuture<'_, ()> {
+            Box::pin(async move {
+                self.0.lock().unwrap().push(event);
+                Ok(())
+            })
+        }
+    }
+    let reported = |input_tokens, output_tokens| Usage {
+        input_tokens,
+        output_tokens,
+        cached_input_tokens: None,
+        total_tokens: None,
+        context_used: None,
+        context_window: None,
+        cost_usd: None,
+    };
+    // A turn that fails on its stop reason has still spent its tokens.
+    for (backend, usage, stop_reason, expected) in [
+        (
+            AgentBackend::ClaudeCode,
+            Some(reported(Some(7), Some(3))),
+            "end_turn",
+            Some(json!({"input_tokens":7,"output_tokens":3,"total_tokens":10})),
+        ),
+        (
+            AgentBackend::OpenCodeAcp,
+            Some(reported(Some(7), None)),
+            "end_turn",
+            Some(json!({"input_tokens":7})),
+        ),
+        (
+            AgentBackend::ClaudeCode,
+            Some(reported(Some(7), Some(3))),
+            "max_tokens",
+            Some(json!({"input_tokens":7,"output_tokens":3,"total_tokens":10})),
+        ),
+        (AgentBackend::CursorCli, None, "end_turn", None),
+        // A vendor total wins end to end, even when it is not the sum.
+        (
+            AgentBackend::ClaudeCode,
+            Some(Usage {
+                total_tokens: Some(42),
+                ..reported(Some(7), Some(3))
+            }),
+            "end_turn",
+            Some(json!({"input_tokens":7,"output_tokens":3,"total_tokens":42})),
+        ),
+    ] {
+        let scripted = ScriptedSession::new(
+            vec![],
+            TurnResult {
+                result_text: "done".into(),
+                vendor_session_id: None,
+                usage,
+                stop_reason: stop_reason.into(),
+            },
+        );
+        let agent = adapter_with_backend(
+            Arc::new(ScriptedExecutor::new(vec![scripted])),
+            Arc::new(Handler::default()),
+            Duration::from_secs(5),
+            CancellationToken::new(),
+            backend,
+        );
+        let events = Arc::new(Events::default());
+        let ctx = AttemptExecutionContext {
+            session_envelope: serde_json::from_value(json!({"sessionId":"session"})).unwrap(),
+            step_envelope: serde_json::from_value(json!({"executionId":"attempt","stepId":"node"}))
+                .unwrap(),
+            cancel: CancellationToken::new(),
+            teardown_timeout: Duration::from_secs(1),
+            events: events.clone(),
+        };
+        let outcome = agent.execute_monitored(&payload(), &ctx).await;
+        assert_eq!(outcome.is_ok(), stop_reason == "end_turn", "{stop_reason}");
+        let events = events.0.lock().unwrap();
+        let found: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "usage")
+            .map(|event| event.payload.clone())
+            .collect();
+        assert_eq!(
+            found,
+            expected.into_iter().collect::<Vec<_>>(),
+            "{backend:?}"
+        );
+    }
 }

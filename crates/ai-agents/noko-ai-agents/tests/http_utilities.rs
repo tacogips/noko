@@ -1,12 +1,11 @@
 use noko_ai_agents::{
-    core::{EnvMap, RetryPolicy, Vendor},
+    core::{EnvMap, Vendor},
     driver::httpturn::{
-        BufferedHttpResponse, DispatchStage, HttpRequest, StreamingHttpResponse,
-        StreamingHttpTransport, TransportFailure,
+        BufferedHttpResponse, HttpRequest, StreamingHttpResponse, StreamingHttpTransport,
+        TransportFailure,
     },
     executor::BoxFuture,
     utilities::{
-        decisions::{DecisionKind, DecisionRequest, decide},
         models::{ListModelsRequest, PricingMode, list_models},
         transcription::{TranscriptionFailureKind, classify_transcription_failure},
     },
@@ -56,71 +55,7 @@ fn response(status: u16, body: &str) -> Result<BufferedHttpResponse, TransportFa
         body: body.as_bytes().to_vec(),
     })
 }
-fn decision() -> DecisionRequest {
-    DecisionRequest {
-        protocol_version: "1.0".into(),
-        model: "test".into(),
-        prompt: "test".into(),
-        kind: DecisionKind::Choice {
-            options: vec!["a".into(), "b".into()],
-        },
-        base_url: None,
-        api_key_env: None,
-        safe_method: true,
-        retry: RetryPolicy {
-            max_attempts: 3,
-            initial_delay_ms: 0,
-            max_delay_ms: 0,
-        },
-        env: EnvMap::default(),
-    }
-}
 proptest! { #[test] fn classification_matches_formal(t in any::<bool>(), q in any::<bool>(), r in any::<bool>(), status in prop_oneof![Just(401u16), Just(403u16), Just(429u16), 400u16..500, 500u16..600, any::<u16>()]) { let expected = if t { TranscriptionFailureKind::Transport } else if q { TranscriptionFailureKind::QuotaExhausted } else if r || status == 429 { TranscriptionFailureKind::RateLimited } else if status == 401 || status == 403 { TranscriptionFailureKind::AuthFailed } else if (500..=599).contains(&status) { TranscriptionFailureKind::ServerError } else if (400..=499).contains(&status) { TranscriptionFailureKind::InvalidRequest } else { TranscriptionFailureKind::Unknown }; prop_assert_eq!(classify_transcription_failure(t,q,r,status), expected); } }
-#[tokio::test]
-async fn decisions_retry_only_safe_pre_dispatch() {
-    let failure = || {
-        Err(TransportFailure::Transport {
-            stage: DispatchStage::BeforeSend,
-            bytes_written: false,
-            message: String::new(),
-        })
-    };
-    let m = mock(vec![failure(), response(200, r#"{"value":"a"}"#)]);
-    assert_eq!(
-        decide(decision(), &m, &SystemClock, &CancellationToken::new())
-            .await
-            .unwrap()
-            .value,
-        "a"
-    );
-    assert_eq!(m.calls.load(Ordering::SeqCst), 2);
-    let mut req = decision();
-    req.safe_method = false;
-    let m = mock(vec![failure()]);
-    assert!(
-        decide(req, &m, &SystemClock, &CancellationToken::new())
-            .await
-            .is_err()
-    );
-    assert_eq!(m.calls.load(Ordering::SeqCst), 1);
-}
-#[tokio::test]
-async fn decisions_reject_invalid_shape_and_response() {
-    let m = mock(vec![response(200, r#"{"value":"outside"}"#)]);
-    let mut req = decision();
-    req.kind = DecisionKind::Score { min: 1.0, max: 1.0 };
-    assert!(
-        decide(req, &m, &SystemClock, &CancellationToken::new())
-            .await
-            .is_err()
-    );
-    assert_eq!(m.calls.load(Ordering::SeqCst), 0);
-    assert!(
-        decide(decision(), &m, &SystemClock, &CancellationToken::new())
-            .await
-            .is_err()
-    );
-}
 #[tokio::test]
 async fn models_reject_cli_before_io_and_apply_embedded_prices() {
     let m = mock(vec![response(200, r#"{"data":[{"id":"gpt-4o"}]}"#)]);
@@ -146,6 +81,28 @@ async fn models_reject_cli_before_io_and_apply_embedded_prices() {
             .pricing
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn model_listing_error_does_not_expose_provider_body() {
+    let mut env = EnvMap::default();
+    env.insert("OPENAI_API_KEY".into(), "abc".into());
+    let req = ListModelsRequest {
+        vendor: Vendor::OpenAi,
+        protocol_version: "1.0".into(),
+        base_url: None,
+        api_key_env: None,
+        pricing_mode: PricingMode::Off,
+        env,
+    };
+    let m = mock(vec![response(403, "provider error %61bc abc")]);
+    let error = list_models(req, &m, &SystemClock, &CancellationToken::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!error.contains("abc"));
+    assert!(!error.contains("%61bc"));
+    assert!(!error.contains("provider error"));
 }
 
 #[tokio::test]
@@ -230,6 +187,38 @@ async fn transcription_validation_precedes_file_io_and_scrubs_full_error() {
     assert_eq!(error.raw_body.matches("[REDACTED]").count(), 2);
     assert!(error.excerpt.len() <= 500 && error.raw_body.len() <= 16_384);
     assert_eq!(m.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn transcription_scrubs_encoded_credentials_and_fails_closed() {
+    use noko_ai_agents::utilities::transcription::{TranscriptionRequest, transcribe};
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut env = EnvMap::default();
+    env.insert("OPENAI_API_KEY".into(), "abc".into());
+    let req = TranscriptionRequest {
+        vendor: Vendor::OpenAi,
+        protocol_version: "1.0".into(),
+        timeout: std::time::Duration::from_secs(1),
+        audio_path: file.path().into(),
+        mime_type: "audio/wav".into(),
+        model: None,
+        base_url: None,
+        api_key_env: None,
+        env,
+    };
+    let token = CancellationToken::new();
+    let m = mock(vec![response(400, "error %61bc and abcabc")]);
+    let error = transcribe(req.clone(), &m, &SystemClock, &token)
+        .await
+        .unwrap_err();
+    assert!(!error.raw_body.contains("%61bc"));
+    assert!(!error.raw_body.contains("abc"));
+    assert!(!error.excerpt.contains("abc"));
+
+    let m = mock(vec![response(400, "abc")]);
+    let error = transcribe(req, &m, &SystemClock, &token).await.unwrap_err();
+    assert_eq!(error.raw_body, "response could not be safely redacted");
+    assert_eq!(error.excerpt, error.raw_body);
 }
 
 #[tokio::test]
@@ -333,42 +322,6 @@ async fn transcription_uses_vendor_wire_formats() {
             }
         }
     }
-}
-
-#[tokio::test]
-async fn decisions_never_replay_written_or_http_failures() {
-    use noko_ai_agents::core::AgentError;
-    let m = mock(vec![Err(TransportFailure::Transport {
-        stage: DispatchStage::Sending,
-        bytes_written: true,
-        message: "lost".into(),
-    })]);
-    assert!(matches!(
-        decide(decision(), &m, &SystemClock, &CancellationToken::new()).await,
-        Err(AgentError::Transport {
-            code: -32030,
-            unknown_outcome: true,
-            ..
-        })
-    ));
-    assert_eq!(m.calls.load(Ordering::SeqCst), 1);
-    for status in [429, 500] {
-        let m = mock(vec![response(status, "failed")]);
-        assert!(
-            decide(decision(), &m, &SystemClock, &CancellationToken::new())
-                .await
-                .is_err()
-        );
-        assert_eq!(m.calls.load(Ordering::SeqCst), 1);
-    }
-    let mut req = decision();
-    req.kind = DecisionKind::Noul;
-    let m = mock(vec![response(200, r#"{"value":0.9}"#)]);
-    assert!(
-        decide(req, &m, &SystemClock, &CancellationToken::new())
-            .await
-            .is_ok()
-    );
 }
 
 #[tokio::test]
@@ -510,69 +463,6 @@ async fn models_propagate_redirect_and_size_limit_failures() {
 }
 
 #[tokio::test]
-async fn decision_retry_matrix_and_invalid_inputs() {
-    use noko_ai_agents::core::AgentError;
-    for stage in [
-        DispatchStage::BeforeSend,
-        DispatchStage::Sending,
-        DispatchStage::Response,
-    ] {
-        for written in [false, true] {
-            for safe in [false, true] {
-                let mut req = decision();
-                req.safe_method = safe;
-                let failure = Err(TransportFailure::Transport {
-                    stage,
-                    bytes_written: written,
-                    message: String::new(),
-                });
-                let m = mock(vec![failure, response(200, r#"{"value":"a"}"#)]);
-                let result = decide(req, &m, &SystemClock, &CancellationToken::new()).await;
-                let retry = stage == DispatchStage::BeforeSend && !written && safe;
-                assert_eq!(m.calls.load(Ordering::SeqCst), if retry { 2 } else { 1 });
-                assert_eq!(result.is_ok(), retry);
-                if written {
-                    assert!(matches!(
-                        result,
-                        Err(AgentError::Transport {
-                            unknown_outcome: true,
-                            code: -32030,
-                            ..
-                        })
-                    ));
-                }
-            }
-        }
-    }
-    let m = mock(vec![]);
-    let mut unsupported = decision();
-    unsupported.protocol_version = "2.0".into();
-    assert!(matches!(
-        decide(unsupported, &m, &SystemClock, &CancellationToken::new()).await,
-        Err(AgentError::InvalidParams(_))
-    ));
-    for kind in [
-        DecisionKind::Choice { options: vec![] },
-        DecisionKind::Choice {
-            options: vec!["same".into(), "same".into()],
-        },
-        DecisionKind::Score {
-            min: f64::NAN,
-            max: 1.0,
-        },
-        DecisionKind::Score { min: 2.0, max: 1.0 },
-    ] {
-        let mut req = decision();
-        req.kind = kind;
-        assert!(matches!(
-            decide(req, &m, &SystemClock, &CancellationToken::new()).await,
-            Err(AgentError::InvalidParams(_))
-        ));
-    }
-    assert_eq!(m.calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
 async fn models_real_http_rejects_over_64_mib_and_redirect() {
     use noko_ai_agents::driver::httpturn::HttpxTransport;
     use wiremock::{
@@ -660,37 +550,6 @@ async fn models_real_http_rejects_over_64_mib_and_redirect() {
     assert_eq!(inspect.redirect.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
-async fn decisions_reject_each_invalid_response_kind() {
-    use noko_ai_agents::core::AgentError;
-    for (kind, body) in [
-        (
-            DecisionKind::Choice {
-                options: vec!["a".into()],
-            },
-            r#"{"value":"b"}"#,
-        ),
-        (
-            DecisionKind::Score {
-                min: 0.0,
-                max: 10.0,
-            },
-            r#"{"value":11}"#,
-        ),
-        (DecisionKind::Noul, r#"{"value":1.1}"#),
-        (DecisionKind::Noul, r#"{"value":true}"#),
-        (DecisionKind::Noul, r#"{}"#),
-        (DecisionKind::Noul, "not JSON"),
-    ] {
-        let mut req = decision();
-        req.kind = kind;
-        let m = mock(vec![response(200, body)]);
-        assert!(matches!(
-            decide(req, &m, &SystemClock, &CancellationToken::new()).await,
-            Err(AgentError::Protocol { code: -32031, .. })
-        ));
-    }
-}
 #[tokio::test]
 async fn pricing_uses_fallback_table() {
     let req = ListModelsRequest {

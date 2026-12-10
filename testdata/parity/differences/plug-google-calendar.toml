@@ -1,0 +1,38 @@
+[[difference]]
+id = "DIFF-P11-GOOGLE-CALENDAR-LIFECYCLE"
+case_ids = ["plug-binary-noko-google-calendar-reader-40f0c6ea", "plug-plugin-google-calendar-actions-read-55444e85", "plug-plugin-google-calendar-commands-google-calendar-reader-24f5a611", "plug-tool-noko-google-calendar-reader-ccd11d4f"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Synthetic executables check the Noko host lifecycle, not actual plugin binaries."
+test = "plug-binary-noko-google-calendar-reader-40f0c6ea"
+[difference.expected_noko]
+error_class = ""
+exit = 0
+stdout_contract = "literal:{\"fixture\":\"noko-google-calendar-reader\",\"status\":\"ok\"}\n"
+
+[[difference]]
+id = "DIFF-P11-GOOGLE-CALENDAR-LIFECYCLE-CONTRACT-2"
+case_ids = ["plug-binary-noko-google-calendar-writer-17da285f", "plug-plugin-google-calendar-actions-write-0dfa9ed0", "plug-plugin-google-calendar-commands-google-calendar-writer-7aae398d", "plug-tool-noko-google-calendar-writer-9b329ade"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Synthetic executables check the Noko host lifecycle, not actual plugin binaries."
+test = "plug-binary-noko-google-calendar-writer-17da285f"
+[difference.expected_noko]
+error_class = ""
+exit = 0
+stdout_contract = "literal:{\"fixture\":\"noko-google-calendar-writer\",\"status\":\"ok\"}\n"
+
+[[difference]]
+id = "DIFF-P11-GOOGLE-CALENDAR-LIFECYCLE-CONTRACT-3"
+case_ids = ["plug-google-calendar-lifecycle-install-contract", "plug-google-calendar-lifecycle-disable-contract", "plug-google-calendar-lifecycle-enable-contract", "plug-google-calendar-lifecycle-uninstall-contract"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Synthetic executables check the Noko host lifecycle, not actual plugin binaries."
+test = "plug-google-calendar-lifecycle-install-contract"
+[difference.expected_noko]
+error_class = ""
+exit = 0
+stdout_contract = "literal:"

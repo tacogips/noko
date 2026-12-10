@@ -14,6 +14,28 @@ fn image_digest_matches_live_fixture() {
 }
 
 #[test]
+fn image_path_preserves_selected_image_default_and_rejects_ambiguous_values() {
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        _ => return,
+    };
+    let image = |env: serde_json::Value| {
+        serde_json::to_vec(&serde_json::json!([{
+            "variants": [{"platform": {"os": "linux", "architecture": arch},
+                          "config": {"config": {"Env": env}}}]
+        }]))
+        .unwrap()
+    };
+    assert_eq!(
+        super::launch::image_path(&image(serde_json::json!(["PATH=/custom/bin:/bin"]))),
+        Some("/custom/bin:/bin".into())
+    );
+    assert!(super::launch::image_path(&image(serde_json::json!(["PATH=/a", "PATH=/b"]))).is_none());
+    assert!(super::launch::image_path(&image(serde_json::json!(["PATH=/a\nEVIL=x"]))).is_none());
+}
+
+#[test]
 fn owner_must_be_root_or_current_uid() {
     assert!(directory_owner_mode(0, 0, 0o755, 501, false));
     assert!(directory_owner_mode(501, 20, 0o755, 501, false));

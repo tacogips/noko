@@ -32,6 +32,14 @@ impl LaunchPhase {
     }
 }
 
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub mod formal_hooks {
+    pub fn launch_rank(phase: super::LaunchPhase) -> i64 {
+        phase.rank()
+    }
+}
+
 pub fn init_dispatch_schema_tx(tx: &mut Tx<'_>) -> Result<(), SpecialistError> {
     tx.connection().execute_batch(
         "CREATE TABLE IF NOT EXISTS specialist_dispatches (

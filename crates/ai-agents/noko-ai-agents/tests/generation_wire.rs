@@ -53,6 +53,7 @@ fn config(vendor: Vendor, base: String) -> SessionConfig {
         permissions: PermissionMode::None,
         mcp_servers: vec![],
         vendor_session_id: None,
+        session_reuse: false,
         retry: RetryPolicy {
             max_attempts: 1,
             initial_delay_ms: 0,

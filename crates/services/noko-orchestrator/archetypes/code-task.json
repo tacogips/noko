@@ -1,0 +1,11 @@
+{
+  "id": "code-task",
+  "nodes": [
+    {
+      "id": "agent",
+      "kind": "agent",
+      "agentSandbox": "workspace-write",
+      "prompt": "{{variables.prompt}}"
+    }
+  ]
+}

@@ -282,6 +282,7 @@ mod runtime {
                         .contains(&"external")
                         .then(|| noko_workflow::model::WorkflowId::new("external").unwrap()),
                     read_only: !self.items.contains(&"unsafe"),
+                    cross_workflow: false,
                 }),
             })
         }
@@ -394,7 +395,6 @@ mod runtime {
                 if driver.items.iter().any(|item| {
                     [
                         "external",
-                        "write_ownership",
                         "change_tracking",
                         "dependencies",
                         "item_variable",
@@ -601,12 +601,7 @@ async fn reopen_after_p3_replays_identical_decision() {
 #[cfg(unix)]
 #[tokio::test]
 async fn unsupported_fields_still_rejected_before_effects() {
-    for field in [
-        "external",
-        "write_ownership",
-        "change_tracking",
-        "include_step_outputs",
-    ] {
+    for field in ["external", "change_tracking", "include_step_outputs"] {
         let (_, _, started, _, _) =
             runtime::scenario(FanoutFailurePolicy::CollectAll, vec![field], 1).await;
         assert!(started.is_empty(), "effects occurred for {field}");

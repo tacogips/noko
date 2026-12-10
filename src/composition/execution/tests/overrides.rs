@@ -13,6 +13,7 @@ fn env_override_reaches_hosts() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let ctx = Composition {
+        parity_overrides: Default::default(),
         env: Default::default(),
         home: root.clone(),
         cwd: root.clone(),
@@ -24,7 +25,13 @@ fn env_override_reaches_hosts() {
         ..Default::default()
     };
     let overlaid = build::overlay_composition(&ctx, &overrides);
-    let route = host::agent_route_host(&overlaid, root, Arc::new(noko_clock::SystemClock), None);
+    let route = host::agent_route_host(
+        &overlaid,
+        root,
+        Arc::new(noko_clock::SystemClock),
+        None,
+        None,
+    );
     assert_eq!(
         route.env.get("OVERRIDE_TEST").map(String::as_str),
         Some("value")
@@ -70,22 +77,31 @@ async fn agent_resume_requires_owned_session_and_matching_node() {
         agent_resume::resolve(&execution.store, &request, &definition).unwrap_err(),
         "backend session receipt not found"
     );
-    execution
-        .store
-        .store
-        .transaction(|tx| {
-            noko_store_sqlite::backend_events::append_backend_event_in(
-                tx,
-                &session,
-                &source,
-                r#"{"backendSessionId":"vendor-session"}"#,
-                10,
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    let append = |receipt: &str| {
+        execution
+            .store
+            .store
+            .transaction(|tx| {
+                noko_store_sqlite::backend_events::append_backend_event_in(
+                    tx, &session, &source, receipt, 10,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    // A live follow-up identity alone is not a resumable conversation.
+    append(r#"{"kind":"agent","backendSessionId":"1:8:thread-1turn-1"}"#);
+    assert_eq!(
+        agent_resume::resolve(&execution.store, &request, &definition).unwrap_err(),
+        "backend session receipt not found"
+    );
+    append(r#"{"kind":"vendor_session","backendSessionId":"vendor-session"}"#);
     let (node, backend) = agent_resume::resolve(&execution.store, &request, &definition).unwrap();
     assert_eq!(node.as_str(), "start");
+    assert_eq!(backend, "vendor-session");
+    // A later live receipt does not displace the vendor conversation.
+    append(r#"{"kind":"agent","backendSessionId":"2:8:thread-1turn-2"}"#);
+    let (_, backend) = agent_resume::resolve(&execution.store, &request, &definition).unwrap();
     assert_eq!(backend, "vendor-session");
     // Each strict scenario response is consumed by the first launch. Build a
     // fresh driver against the same store for the independent second session.
@@ -120,6 +136,7 @@ async fn agent_resume_rejected_with_mock_scenario() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let ctx = Composition {
+        parity_overrides: Default::default(),
         env: Default::default(),
         home: root.clone(),
         cwd: root.clone(),
@@ -135,6 +152,7 @@ async fn agent_resume_rejected_with_mock_scenario() {
     let workflow =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run/simple");
     let config = || LocalExecutionConfig {
+        sandbox_policy: None,
         working_dir: root.clone(),
         store: LocalSessionStore::open(None, &ctx).unwrap(),
         artifact_root: root.clone(),
@@ -159,5 +177,51 @@ async fn agent_resume_rejected_with_mock_scenario() {
         }
         Err(other) => panic!("unexpected build error: {other:?}"),
         Ok(_) => panic!("resume with a mock scenario was accepted"),
+    }
+}
+
+#[tokio::test]
+async fn acknowledging_an_interruption_cannot_be_combined_with_retry_or_a_step_budget() {
+    use crate::composition::execution::provider::LocalResumeOverrides;
+    use noko_graphql::execution::ResumeSessionInput;
+    let temp = tempfile::tempdir().unwrap();
+    let (execution, _) = setup(
+        temp.path(),
+        json!({"id":"fixture", "nodes":[{"id":"start","kind":"agent"}]}),
+    );
+    let combinations = [
+        LocalResumeOverrides {
+            retry_failed_step: true,
+            acknowledge_interrupted: vec!["attempt".into()],
+            ..Default::default()
+        },
+        LocalResumeOverrides {
+            max_steps: Some(5),
+            acknowledge_interrupted: vec!["attempt".into()],
+            ..Default::default()
+        },
+    ];
+    for overrides in combinations {
+        let rejection = execution
+            .resume_with_overrides(
+                ResumeSessionInput {
+                    workflow_id: "fixture".into(),
+                    session_id: "any-session".into(),
+                    manager_session_id: None,
+                },
+                overrides,
+                LaunchControls::default(),
+            )
+            .await
+            .err()
+            .expect("the combination must be refused before any session is read");
+        assert_eq!(rejection.code, "UNSUPPORTED_OVERRIDE");
+        assert!(
+            rejection
+                .message
+                .contains("acknowledging an interrupted execution cannot be combined"),
+            "{}",
+            rejection.message
+        );
     }
 }

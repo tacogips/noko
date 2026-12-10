@@ -3,24 +3,30 @@
 //! are currently encoded as JSON in the actor and reason fields respectively.
 //! Definition actions expose only their catalog-bound options.
 //! An all-workflows selection cannot be combined with a name or definition directory.
+#[path = "definition_parents.rs"]
+mod parents;
 #[path = "definition_preview.rs"]
 mod preview;
 use crate::{
     cli::exit::ExitStatus,
     commands::{Invocation, Parsed, UsageError},
-    composition::{Composition, execution::resolve, session_store::LocalSessionStore},
+    composition::{
+        Composition, execution::resolve, parents::with_installed_parents,
+        session_store::LocalSessionStore,
+    },
 };
 use noko_cliargs::{Scanner, Token};
 use noko_graphql::definition::sqlite::SqliteDefinitionStore;
 use noko_registry::{
     catalog::{WorkflowQuery, WorkflowScope},
     definition::{
-        Document,
+        Document, DocumentError,
         service::{
             DefinitionLifecycleStore, DefinitionService, DiffTarget, ExportTarget, ImportMode,
         },
     },
 };
+use parents::{CatalogShared, ParentRule};
 use preview::PreviewOrStore;
 use std::{
     collections::{HashMap, HashSet},
@@ -150,7 +156,7 @@ pub(super) fn parse(action: &str, argv: &[String]) -> Parsed {
             "history" => key == "limit",
             "diff" => matches!(key.as_str(), "from" | "to" | "to-source"),
             "update" => matches!(key.as_str(), "patch" | "file" | "from-file"),
-            "update-prompt" => matches!(key.as_str(), "node" | "text" | "text-file"),
+            "update-prompt" => matches!(key.as_str(), "node" | "field" | "text" | "text-file"),
             "export" => matches!(key.as_str(), "to" | "file" | "version"),
             "import" => key == "from-file",
             "restore" => key == "version",
@@ -177,6 +183,13 @@ pub(super) fn parse(action: &str, argv: &[String]) -> Parsed {
                 action
             )));
         }
+    }
+    if action == "update-prompt"
+        && values
+            .get("field")
+            .is_some_and(|field| field != "promptTemplate")
+    {
+        return Err(UsageError("unsupported prompt field".into()));
     }
     if flags.contains("all-workflows")
         && (name.is_some() || values.contains_key("workflow-definition-dir"))
@@ -216,10 +229,10 @@ impl Invocation for Definition {
                         home.join("temporary-workflows"),
                         ctx.app_root.join("tmp"),
                     );
-                    let catalog = std::sync::Arc::new(noko_registry::catalog::Catalog::new(
-                        ctx.cwd.clone(),
-                        home,
-                        registry,
+                    let catalog = std::sync::Arc::new(with_installed_parents(
+                        noko_registry::catalog::Catalog::new(ctx.cwd.clone(), home, registry),
+                        &ctx.app_root,
+                        &ctx.cwd,
                     ));
                     catalog
                         .list()
@@ -264,10 +277,11 @@ impl Invocation for Definition {
                             origin_id: Some(selected.origin.clone()),
                             include_deactivated: false,
                         };
-                        let (_, bundle) = selected
+                        let (entry, bundle) = selected
                             .catalog
                             .load_resolved(&query)
                             .map_err(|e| e.to_string())?;
+                        let lookup = ParentRule::new(&entry, &bundle);
                         let source = if let Some(pin) = &bundle.source_pin {
                             selected
                                 .catalog
@@ -279,13 +293,15 @@ impl Invocation for Definition {
                                 noko_registry::bundle::resolved::BundleSource::direct(path)
                                     .map_err(|e| e.to_string())?
                                     .with_definition_capture();
+                            // Retained until the document has been built.
+                            let mut parents = lookup.parents(&selected.catalog);
                             let loaded = noko_registry::bundle::resolved::load_bundle(
                                 source,
                                 Some(&selected.id),
                                 None,
                                 16 * 1024 * 1024,
                                 &CatalogShared(&selected.catalog),
-                                |id| catalog_parent(&selected.catalog, id.as_str()),
+                                |id| parents.open(id),
                             )
                             .map_err(|e| e.to_string())?;
                             Document::from_bundle(&loaded).map_err(|e| e.to_string())?
@@ -358,6 +374,8 @@ impl Invocation for Definition {
                         let catalog = selected.catalog.clone();
                         let workflow_id = selected.id.clone();
                         let dry_run = self.flags.contains("dry-run");
+                        // Parent snapshots read by the resolver live as long as the service.
+                        let pinned = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                         if dry_run
                             && requested_revision.is_some_and(|requested| requested != generation)
                         {
@@ -374,17 +392,23 @@ impl Invocation for Definition {
                                     noko_registry::definition::service::EditError::InvalidInput
                                 })?
                                 .with_definition_capture();
-                            load_bundle(
+                            let mut parents = lookup.parents(&catalog);
+                            let rebuilt = load_bundle(
                                 source,
                                 Some(&workflow_id),
                                 None,
                                 16 * 1024 * 1024,
                                 &CatalogShared(&catalog),
-                                |id| catalog_parent(&catalog, id.as_str()),
+                                |id| parents.open(id),
                             )
                             .map_err(|_| {
                                 noko_registry::definition::service::EditError::InvalidInput
-                            })
+                            });
+                            pinned
+                                .lock()
+                                .map_err(|_| noko_registry::definition::service::EditError::Store)?
+                                .append(&mut parents.pinned);
+                            rebuilt
                         });
                         let current = &state.snapshot.current.id;
                         let expected = self.values.get("expected-version").unwrap_or(current);
@@ -480,6 +504,14 @@ impl Invocation for Definition {
                                 Ok(serde_json::json!({"version":result.current.id}))
                             }
                             "update-prompt" => {
+                                // Report why, before the service reduces it to invalid input.
+                                if service
+                                    .show(None)
+                                    .map_err(|e| format!("{e:?}"))?
+                                    .is_derived()
+                                {
+                                    return Err(DocumentError::DerivedPrompt.to_string());
+                                }
                                 let text = if let Some(file) = self.values.get("text-file") {
                                     std::fs::read_to_string(ctx.cwd.join(file))
                                         .map_err(|e| e.to_string())?
@@ -691,114 +723,6 @@ fn print_table(value: &serde_json::Value) {
 
 fn table_value(value: &serde_json::Value) -> String {
     value.to_string().replace('\t', "\\t").replace('\n', "\\n")
-}
-
-struct CatalogShared<'a>(&'a noko_registry::catalog::Catalog);
-
-fn catalog_bundle(
-    catalog: &noko_registry::catalog::Catalog,
-    id: &str,
-) -> Result<
-    noko_registry::bundle::resolved::ResolvedBundle,
-    noko_registry::bundle::noderef::NodeRefError,
-> {
-    let fail = || {
-        noko_registry::bundle::noderef::NodeRefError::Source(
-            "referenced workflow unavailable".into(),
-        )
-    };
-    let entries: Vec<_> = catalog
-        .list()
-        .map_err(|_| fail())?
-        .into_iter()
-        .filter(|entry| entry.workflow_id == id)
-        .collect();
-    let candidates: Vec<_> = entries
-        .iter()
-        .map(|entry| {
-            let mut candidate = entry.candidate.clone();
-            candidate.workflow_name = id.to_owned();
-            candidate
-        })
-        .collect();
-    let candidate = noko_registry::catalog::resolve_workflow(
-        &WorkflowQuery {
-            name: id.to_owned(),
-            scope: WorkflowScope::Auto,
-            origin_id: None,
-            include_deactivated: false,
-        },
-        &candidates,
-    )
-    .map_err(|_| fail())?;
-    let entry = entries
-        .iter()
-        .find(|entry| entry.candidate.origin_id == candidate.origin_id)
-        .ok_or_else(fail)?;
-    let (_, bundle) = catalog
-        .load_resolved(&WorkflowQuery {
-            name: entry.candidate.workflow_name.clone(),
-            scope: WorkflowScope::Auto,
-            origin_id: Some(entry.candidate.origin_id.clone()),
-            include_deactivated: false,
-        })
-        .map_err(|_| fail())?;
-    if bundle.workflow.id.as_str() != id {
-        return Err(fail());
-    }
-    Ok(bundle)
-}
-
-fn catalog_parent(
-    catalog: &noko_registry::catalog::Catalog,
-    id: &str,
-) -> Result<
-    noko_registry::bundle::resolved::BundleSource,
-    noko_registry::bundle::resolved::BundleError,
-> {
-    let bundle = catalog_bundle(catalog, id)?;
-    noko_registry::bundle::resolved::BundleSource::direct(&bundle.configured_workflow_directory)
-        .map_err(Into::into)
-}
-
-impl noko_registry::bundle::noderef::SharedNodeSource for CatalogShared<'_> {
-    fn check_activation(
-        &self,
-        id: &str,
-    ) -> Result<(), noko_registry::bundle::noderef::NodeRefError> {
-        catalog_bundle(self.0, id).map(|_| ())
-    }
-    fn load_node(
-        &self,
-        id: &str,
-        node_id: &str,
-    ) -> Result<serde_json::Value, noko_registry::bundle::noderef::NodeRefError> {
-        use noko_registry::bundle::noderef::NodeRefError;
-        let bundle = catalog_bundle(self.0, id)?;
-        if let Some((_, payload)) = bundle
-            .node_payloads
-            .iter()
-            .find(|(key, _)| key.as_str() == node_id)
-        {
-            return Ok(payload.clone());
-        }
-        let node = bundle
-            .workflow
-            .node_registry
-            .iter()
-            .chain(&bundle.workflow.nodes)
-            .find(|node| node.id.as_str() == node_id)
-            .ok_or_else(|| NodeRefError::Source("shared node unavailable".into()))?;
-        serde_json::to_value(&node.kind)
-            .map_err(|_| NodeRefError::Source("shared node unavailable".into()))
-    }
-    fn load_materialized_node(
-        &self,
-        id: &str,
-        node_id: &str,
-    ) -> Result<serde_json::Value, noko_registry::bundle::noderef::NodeRefError> {
-        self.load_node(id, node_id)
-    }
 }
 
 fn parse_patch(text: &str) -> Result<Vec<noko_registry::definition::patch::Operation>, String> {

@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 use noko_plugin_s3_core::{BucketName, ObjectKey, Operation};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

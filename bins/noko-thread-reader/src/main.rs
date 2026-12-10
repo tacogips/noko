@@ -7,7 +7,15 @@ async fn main() {
         Ok(output) => println!("{output}"),
         Err(error) => {
             eprintln!("error: {error}");
-            std::process::exit(1);
+            let code = if error == noko_plugin_thread_core::redact::RedactionFailure.to_string()
+                || error == "invalid Threads input"
+                || error == "unknown reader command"
+            {
+                2
+            } else {
+                1
+            };
+            std::process::exit(code);
         }
     }
 }

@@ -5,7 +5,7 @@ use crate::{
     composition::Composition,
 };
 use noko_cliargs::{Scanner, Token};
-use noko_hook::{HookError, Input, Vendor};
+use noko_hook::{Capture, HookError, Input, Outcome, Sink, Vendor};
 use std::{future::Future, path::PathBuf, pin::Pin};
 use tokio_util::sync::CancellationToken;
 
@@ -13,6 +13,34 @@ struct Hook {
     vendor: Vendor,
     file: Option<PathBuf>,
     dry_run: bool,
+}
+
+struct ReportingSink<'a> {
+    inner: &'a mut dyn Sink,
+    records: Vec<String>,
+}
+
+fn vendor_name(vendor: Vendor) -> &'static str {
+    match vendor {
+        Vendor::Codex => "codex",
+        Vendor::Claude => "claude",
+        Vendor::Cursor => "cursor",
+        Vendor::Gemini => "gemini",
+    }
+}
+
+impl Sink for ReportingSink<'_> {
+    fn record(&mut self, capture: Capture) -> Result<(), HookError> {
+        let vendor = vendor_name(capture.vendor);
+        let records = vec![
+            format!("vendor={vendor}"),
+            format!("event={}", capture.event),
+            format!("agentSessionId={}", capture.session_id),
+        ];
+        self.inner.record(capture)?;
+        self.records = records;
+        Ok(())
+    }
 }
 
 pub(crate) fn parse(_top: TopLevel, argv: &[String]) -> Parsed {
@@ -85,16 +113,36 @@ impl Invocation for Hook {
                         })
                         .map(|(_, value)| value.clone()),
                 );
-                noko_hook::capture(
-                    self.vendor,
-                    payload,
-                    &ctx.env,
-                    &redactor,
-                    &mut ctx.hook_sink(),
-                )
+                let vendor = vendor_name(self.vendor);
+                let mut inner = ctx.hook_sink();
+                let mut sink = ReportingSink {
+                    inner: &mut inner,
+                    records: Vec::new(),
+                };
+                let result =
+                    noko_hook::capture(self.vendor, payload, &ctx.env, &redactor, &mut sink)?;
+                let target = match &self.file {
+                    Some(path) => redactor.redact_str(&path.to_string_lossy()),
+                    None if self.dry_run => "dry-run".to_owned(),
+                    None => "stdin".to_owned(),
+                };
+                let status = match result {
+                    Outcome::Recorded => "ok",
+                    Outcome::Skipped => "skipped",
+                };
+                Ok(serde_json::json!({
+                    "command": vendor,
+                    "records": sink.records,
+                    "scope": "hook",
+                    "status": status,
+                    "target": target,
+                }))
             });
             match result {
-                Ok(_) => ExitStatus::Success,
+                Ok(value) => {
+                    println!("{value}");
+                    ExitStatus::Success
+                }
                 Err(error) => {
                     eprintln!("{error}");
                     ExitStatus::Failure

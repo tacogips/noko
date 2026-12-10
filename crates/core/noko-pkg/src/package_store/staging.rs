@@ -73,7 +73,9 @@ pub struct StageInput<'a> {
 
 pub(super) fn validate_plan(input: &StageInput<'_>) -> Result<(), StoreError> {
     let actual = match input.mode {
-        StageMode::Upsert => input.snapshot.plan_upsert(input.candidates)?,
+        StageMode::Upsert => input
+            .snapshot
+            .plan_upsert_retaining(input.candidates, &input.plan.retained_registries)?,
         StageMode::LockedReplay => input.snapshot.plan_ci(input.candidates)?,
         StageMode::SelectedLockedReplay => {
             let names: Vec<_> = input

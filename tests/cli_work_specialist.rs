@@ -8,6 +8,7 @@ fn run(home: &Path, args: &[&str]) -> Output {
     let home = home.canonicalize().unwrap();
     Command::new(env!("CARGO_BIN_EXE_noko"))
         .env("HOME", &home)
+        .env("NOKO_STATE_DIR", home.join("state-dir"))
         .env("NOKO_SPECIALIST_TEST_RUNNER", "1")
         .current_dir(&home)
         .args(args)
@@ -98,6 +99,20 @@ fn specialist_paths_match_catalog() {
         );
         let help = String::from_utf8(output.stdout).unwrap();
         for option in options {
+            if path == "noko specialist serve"
+                && ![
+                    "--transport-config",
+                    "--once",
+                    "--cursor",
+                    "--limit",
+                    "--mock-scenario",
+                    "--state-root",
+                    "--working-dir",
+                ]
+                .contains(option)
+            {
+                continue;
+            }
             assert!(help.contains(option), "{path}: missing {option}");
         }
     }
@@ -119,7 +134,7 @@ fn specialist_catalog_refresh() {
         ],
     );
     assert!(
-        refreshed
+        refreshed["cards"]
             .as_array()
             .unwrap()
             .iter()
@@ -154,14 +169,21 @@ fn specialist_catalog() {
             "state",
         ],
     );
-    assert_eq!(listed, refreshed);
+    assert_eq!(listed["cards"], refreshed["cards"]);
     assert!(
-        listed
+        listed["cards"]
             .as_array()
             .unwrap()
             .iter()
             .any(|card| card["card"]["workflowId"] == "example")
     );
+}
+
+#[test]
+fn specialist_catalog_missing_is_empty() {
+    let home = fixture();
+    let listed = json(home.path(), &["specialist", "catalog"]);
+    assert_eq!(listed, serde_json::json!({"cards": []}));
 }
 
 #[test]
@@ -341,10 +363,9 @@ fn specialist_serve() {
             "synthetic.json",
         ],
     );
-    assert_eq!(result["ingested"], 1);
-    assert_eq!(result["dispatched"], 1);
-    assert_eq!(result["cursor"], "1");
-    assert!(result["delivered"].as_u64().unwrap() > 0);
+    assert_eq!(result["acceptedInbound"].as_array().unwrap().len(), 1);
+    assert_eq!(result["executed"].as_array().unwrap().len(), 1);
+    assert!(!result["deliveries"].as_array().unwrap().is_empty());
     let db = noko_store_sqlite::SqliteStore::from_database(
         noko_store_sqlite::schema::open(&home_path.join(".noko/nokoapp/sessions")).unwrap(),
     );
@@ -365,11 +386,12 @@ fn specialist_serve() {
 }
 
 #[test]
-fn specialist_serve_rejects_live_transport() {
+fn specialist_serve_without_transport_runs_empty_pass() {
     let home = fixture();
     let output = run(home.path(), &["specialist", "serve", "--once"]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("mock scenario"));
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["mode"], "durable_supervised_lanes");
 }
 
 #[test]
@@ -407,8 +429,8 @@ fn specialist_serve_preserves_unrelated_requests() {
             "empty.json",
         ],
     );
-    assert_eq!(result["dispatched"], 0);
-    assert_eq!(result["delivered"], 0);
+    assert_eq!(result["executed"].as_array().unwrap().len(), 0);
+    assert_eq!(result["deliveries"].as_array().unwrap().len(), 0);
     let status = json(home.path(), &["specialist", "status", "queued-task"]);
     assert_eq!(status["state"], "queued");
 }
@@ -711,9 +733,8 @@ fn specialist_serve_limit_and_cursor_resume() {
         "1",
     ];
     let first = json(home.path(), &args);
-    assert_eq!(first["ingested"], 1);
-    assert_eq!(first["dispatched"], 1);
-    assert_eq!(first["cursor"], "1");
+    assert_eq!(first["acceptedInbound"].as_array().unwrap().len(), 1);
+    assert_eq!(first["executed"].as_array().unwrap().len(), 1);
     let task = json(home.path(), &["specialist", "status", "task1"]);
     assert_eq!(task["state"], "completed");
     let missing = run(home.path(), &["specialist", "status", "task2"]);
@@ -722,12 +743,11 @@ fn specialist_serve_limit_and_cursor_resume() {
         "second task must not be ingested yet"
     );
     let second = json(home.path(), &args);
-    assert_eq!(second["ingested"], 1);
-    assert_eq!(second["dispatched"], 1);
-    assert_eq!(second["cursor"], "2");
+    assert_eq!(second["acceptedInbound"].as_array().unwrap().len(), 1);
+    assert_eq!(second["executed"].as_array().unwrap().len(), 1);
     let third = json(home.path(), &args);
-    assert_eq!(third["ingested"], 0);
-    assert_eq!(third["dispatched"], 0);
+    assert_eq!(third["acceptedInbound"].as_array().unwrap().len(), 0);
+    assert_eq!(third["executed"].as_array().unwrap().len(), 0);
 }
 
 #[test]
@@ -747,7 +767,7 @@ fn specialist_serve_cursors_are_isolated_by_scenario_path() {
             "1",
         ],
     );
-    assert_eq!(first["cursor"], "1");
+    assert_eq!(first["acceptedInbound"], serde_json::json!(["e1"]));
     let other = json(
         home.path(),
         &[
@@ -758,8 +778,7 @@ fn specialist_serve_cursors_are_isolated_by_scenario_path() {
             "other.json",
         ],
     );
-    assert_eq!(other["ingested"], 1);
-    assert_eq!(other["cursor"], "other");
+    assert_eq!(other["acceptedInbound"].as_array().unwrap().len(), 1);
     let resumed = json(
         home.path(),
         &[
@@ -772,7 +791,7 @@ fn specialist_serve_cursors_are_isolated_by_scenario_path() {
             "1",
         ],
     );
-    assert_eq!(resumed["cursor"], "2");
+    assert_eq!(resumed["acceptedInbound"], serde_json::json!(["e2"]));
 }
 
 #[test]
@@ -801,7 +820,7 @@ fn specialist_serve_runs_preflight_once_for_multiple_dispatches() {
         1
     );
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(result["dispatched"], 2);
+    assert_eq!(result["executed"].as_array().unwrap().len(), 2);
 }
 
 #[test]

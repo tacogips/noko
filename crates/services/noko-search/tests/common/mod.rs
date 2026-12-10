@@ -12,6 +12,18 @@ impl KnowledgeStore for EmptyKnowledge {
     fn get_note(&self, _: NoteId) -> noko_knowledge::Result<Option<NoteRecord>> {
         unimplemented!()
     }
+    fn list_notes(&self) -> noko_knowledge::Result<Vec<NoteRecord>> {
+        Ok(vec![])
+    }
+    fn find_note_by_key(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: &str,
+    ) -> noko_knowledge::Result<Option<NoteRecord>> {
+        Ok(None)
+    }
     fn delete_note(
         &self,
         _: NoteId,
@@ -28,6 +40,15 @@ impl KnowledgeStore for EmptyKnowledge {
         unimplemented!()
     }
     fn attach(&self, _: &[u8], _: &str) -> noko_knowledge::Result<String> {
+        unimplemented!()
+    }
+    fn attach_to_note(
+        &self,
+        _: NoteId,
+        _: &[u8],
+        _: &str,
+        _: Provenance,
+    ) -> noko_knowledge::Result<String> {
         unimplemented!()
     }
     fn archive_chat_log(&self, _: ChatLogArchive) -> noko_knowledge::Result<NoteId> {

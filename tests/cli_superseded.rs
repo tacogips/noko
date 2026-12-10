@@ -80,7 +80,7 @@ fn endpoint_is_supported_for_run_and_rejected_for_loop_start() {
 }
 
 #[test]
-fn deferred_orchestration_commands_unknown() {
+fn orchestration_commands_known() {
     for command in [
         "send",
         "research",
@@ -91,8 +91,28 @@ fn deferred_orchestration_commands_unknown() {
         "knowledge",
         "board",
     ] {
-        rejected(&[command], "unknown command");
+        let output = run(&[command, "--help"]);
+        assert!(output.status.success(), "{command}");
+        assert!(!output.stdout.is_empty(), "{command}");
+        assert!(output.stderr.is_empty(), "{command}");
     }
+}
+
+#[test]
+fn send_bot_flag_still_superseded() {
+    rejected(&["send", "--bot", "research", "x"], "bot");
+}
+
+#[test]
+fn task_is_work_runtime_not_board() {
+    let output = run(&["task", "--help"]);
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        help.contains("handover") && help.contains("reconcile"),
+        "{help}"
+    );
+    assert!(!help.contains("board"), "{help}");
 }
 
 #[test]

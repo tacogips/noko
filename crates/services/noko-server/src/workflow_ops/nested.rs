@@ -180,6 +180,7 @@ impl NestedWorkflowLauncher<'_> {
         definition: WorkflowDefinition,
         payloads: &'a NodePayloads,
     ) -> PreflightRequest<'a> {
+        let max_loop_iterations = definition.effective_loop_limit();
         PreflightRequest {
             definition,
             payloads,
@@ -187,7 +188,7 @@ impl NestedWorkflowLauncher<'_> {
             resume: false,
             rerun: false,
             max_steps: Some(self.max_steps),
-            max_loop_iterations: 0,
+            max_loop_iterations,
             stall_recovery: None,
             supports_live_cross_workflow: false,
         }

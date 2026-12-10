@@ -1,0 +1,52 @@
+id = "feat-surface-specialist-catalog-38858cb7"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["state/**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["specialist", "catalog", "--state-root", "${case_tmp}/state", "--working-dir", "${case_tmp}"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["specialist", "catalog", "--state-root", "${case_tmp}/state", "--working-dir", "${case_tmp}"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["state/**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["specialist", "catalog", "--invalid-option"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit_class"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/1/stdout"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/stdout"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 3
+
+[[compare]]
+projection = "/steps/4/exit_class"
+rule = "equivalent"

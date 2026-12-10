@@ -135,7 +135,10 @@ impl BuiltinWorkflow for NoBuiltins {
 }
 #[tokio::test]
 async fn registered_gmail_read_dispatches_authored_filtered_synthetic_request() {
-    let scratch = tempfile::Builder::new().prefix("ga.").tempdir().unwrap();
+    let scratch = tempfile::Builder::new()
+        .prefix("nk-ga.")
+        .tempdir_in("/tmp")
+        .unwrap();
     let root = scratch.path().canonicalize().unwrap();
     let app = root.join("app");
     let owner = root.join("owner");
@@ -154,6 +157,7 @@ async fn registered_gmail_read_dispatches_authored_filtered_synthetic_request() 
         loop {
             match server.accept() {
                 Ok((mut connection, _)) => {
+                    connection.set_nonblocking(false).unwrap();
                     connection
                         .set_read_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
@@ -184,7 +188,7 @@ async fn registered_gmail_read_dispatches_authored_filtered_synthetic_request() 
             }
         }
     });
-    let executable = std::env::current_exe().unwrap();
+    let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
     let script = format!(
         r#"#!/bin/sh
 [ "$#" -eq 4 ] && [ "$1" = message ] && [ "$2" = get ] && [ "$3" = --id ] && [ "$4" = fixture-001 ] || exit 2

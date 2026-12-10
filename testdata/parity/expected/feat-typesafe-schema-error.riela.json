@@ -1,0 +1,85 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-typesafe-schema-error",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 1,
+        "exit_class": "failure",
+        "stdout": "{\"error\":\"validationRejected(\\\"output contract $.value must be of type number\\\")\",\"exitCode\":1,\"failureKind\":\"adapterFailure\",\"persistedSession\":true,\"sessionId\":\"schema-error-session-1\",\"sessionStore\":\"${case_tmp}\\/sessions\",\"status\":\"failed\",\"target\":\"schema-error\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "error": "validationRejected(\"output contract $.value must be of type number\")",
+            "exitCode": 1,
+            "failureKind": "adapterFailure",
+            "persistedSession": true,
+            "sessionId": "schema-error-session-1",
+            "sessionStore": "${case_tmp}/sessions",
+            "status": "failed",
+            "target": "schema-error"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "[{\"currentStepId\":\"main-worker\",\"executionCount\":2,\"failureKind\":\"adapterFailure\",\"rootSessionId\":\"schema-error-session-1\",\"sessionId\":\"schema-error-session-1\",\"sessionStore\":\"${case_tmp}\\/sessions\",\"status\":\"failed\",\"updatedAt\":\"2026-12-10T05:26:28Z\",\"workflowName\":\"schema-error\"}]\n",
+        "stderr": "",
+        "events": [
+          [
+            {
+              "currentStepId": "main-worker",
+              "executionCount": 2,
+              "failureKind": "adapterFailure",
+              "rootSessionId": "schema-error-session-1",
+              "sessionId": "schema-error-session-1",
+              "sessionStore": "${case_tmp}/sessions",
+              "status": "failed",
+              "updatedAt": "2026-12-10T05:26:28Z",
+              "workflowName": "schema-error"
+            }
+          ]
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "retention/automatic.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "retention/last-run.json": "796349d5dda59b812cb2539e2232f9e12096131f85d8ed228b19740e3697cdeb",
+          "retention/storage-maintenance.json": "c9b5ec8e1475509593728b3e8fd51cad6477dd31d861eaba20fedbe2c3b255b1",
+          "runtime-records/.riela/runtime-schema.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "runtime-records/execution-locks/schema-error-session-1.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "runtime-records/runtime-message-log.sqlite": "309f8d1f1ca4e7899f9fa33a5c4103974cf648ecc35419283da740900afb0715",
+          "runtime-records/runtime-message-log.sqlite-shm": "fd4c9fda9cd3f9ae7c962b0ddf37232294d55580e1aa165aa06129b8549389eb",
+          "runtime-records/runtime-message-log.sqlite-wal": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

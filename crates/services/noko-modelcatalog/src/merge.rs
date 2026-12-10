@@ -53,7 +53,7 @@ pub fn merge_models(
         for mut entry in entries {
             if !matches!(
                 entry.backend,
-                ExecutionBackend::Codex | ExecutionBackend::OpenAi
+                ExecutionBackend::Codex | ExecutionBackend::OpenAi | ExecutionBackend::Antigravity
             ) {
                 entry.reasoning_efforts.clear();
             }

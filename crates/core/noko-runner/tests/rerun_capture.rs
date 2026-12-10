@@ -219,6 +219,7 @@ async fn production_projection_commits_exact_inputs_after_sqlite_reopen() {
         payload: json!({"order":order}),
         created_order: order,
         created_at: chrono::Utc::now(),
+        transition_condition: None,
     };
     seeded.messages = vec![message("second", 2), message("first", 1)];
     reopened.save(&seeded).unwrap();

@@ -32,7 +32,34 @@ impl BackendEventReceipt for SqliteBackendEventReceipt {
             if event.is_heartbeat {
                 return Ok(());
             }
-            let json = json!({"kind": event.kind, "isHeartbeat": event.is_heartbeat, "backendSessionId": event.backend_session_id, "observedAt": event.observed_at.to_rfc3339(), "deltaBytes": event.streamed_text_delta.as_ref().map_or(0, String::len)}).to_string();
+            let mut receipt = json!({"kind": event.kind, "isHeartbeat": event.is_heartbeat, "backendSessionId": event.backend_session_id, "observedAt": event.observed_at.to_rfc3339(), "deltaBytes": event.streamed_text_delta.as_ref().map_or(0, String::len)});
+            if event.kind == "permission_denied" {
+                let update = event.payload.get("update").unwrap_or(&event.payload);
+                if let Some(name) = update.get("toolName").and_then(serde_json::Value::as_str)
+                    && matches!(
+                        name,
+                        "read"
+                            | "edit"
+                            | "delete"
+                            | "move"
+                            | "search"
+                            | "execute"
+                            | "think"
+                            | "fetch"
+                            | "switch_mode"
+                            | "other"
+                            | "unknown"
+                    )
+                {
+                    receipt["toolName"] = json!(name);
+                }
+                if let Some(id) = update.get("requestId")
+                    && (id.is_i64() || id.as_str().is_some_and(|id| id.len() <= 128))
+                {
+                    receipt["requestId"] = id.clone();
+                }
+            }
+            let json = receipt.to_string();
             let store = self.store.clone();
             let session = session.clone();
             let execution = execution.clone();

@@ -10,6 +10,41 @@ use tokio_util::sync::CancellationToken;
 
 const GRAPH_ORIGIN: &str = "https://graph.facebook.com";
 
+/// Execute a mock request against a validated loopback origin.
+#[cfg(feature = "mock-provider")]
+pub async fn get_mock(
+    origin: &str,
+    version: &ApiVersion,
+    path: &GraphPath,
+    query: &GraphQuery,
+    token: &str,
+    cancel: &CancellationToken,
+) -> Result<(StatusCode, Vec<u8>), &'static str> {
+    let url = noko_httpx::validate_endpoint(origin).map_err(|_| "invalid mock origin")?;
+    let loopback = url
+        .host_str()
+        .and_then(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .ok()
+        })
+        .is_some_and(|ip| ip.is_loopback());
+    if url.scheme() != "http"
+        || !loopback
+        || url.port().is_none()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("invalid mock origin");
+    }
+    let uri =
+        graph_uri(version, path, query).replacen(GRAPH_ORIGIN, origin.trim_end_matches('/'), 1);
+    get_from(&graph_client(), &uri, token, cancel, 1).await
+}
+
 /// Read one Graph object using a pinned HTTPS origin and bounded body.
 pub async fn get(
     version: &ApiVersion,
@@ -161,7 +196,7 @@ async fn backoff(cancel: &CancellationToken, attempt: usize) -> Result<(), &'sta
     }
 }
 
-fn retryable_error(error: &HttpxError) -> bool {
+pub(crate) fn retryable_error(error: &HttpxError) -> bool {
     let HttpxError::Transport { failure, source } = error else {
         return false;
     };
@@ -203,6 +238,21 @@ mod tests {
         Mock, MockServer, ResponseTemplate,
         matchers::{header, method, path, query_param},
     };
+
+    #[cfg(feature = "mock-provider")]
+    #[tokio::test]
+    async fn mock_origin_rejects_empty_userinfo_before_dispatch() {
+        let result = get_mock(
+            "http://@127.0.0.1:1234/",
+            &ApiVersion::parse("v25.0").unwrap(),
+            &GraphPath::parse("me/adaccounts").unwrap(),
+            &GraphQuery::default(),
+            "fixture-token",
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(result, Err("invalid mock origin"));
+    }
 
     async fn readiness_response(status: u16, body: &'static str) -> (StatusCode, Vec<u8>) {
         let server = MockServer::start().await;

@@ -19,7 +19,7 @@ Phase 9 supplies model-level differential tests and interoperability fixtures. P
 | E3 | Feature scenarios under testdata/parity/features/ | E1 feature inventory, E2 harness for execution | Yes | NOT_STARTED |
 | E4 | Plugin scenarios under testdata/parity/plugins/ | E1 plugin inventory, E2 harness for execution | Yes | NOT_STARTED |
 | E5 | Differential fixes, regressions, and Lean updates where required | Mismatches or model gaps from E2–E4 | Yes, across independent owners | NOT_STARTED |
-| E6 | Run matrix, machine-readable evidence, and parity sign-off | E1–E5 | No | NOT_STARTED |
+| E6 | Run matrix, machine-readable evidence, and parity sign-off | E1–E5 | No | MACOS_DONE_OWNER_PENDING (macOS arm64 matrix, report and summary complete; coverage gate exit 1 on 337 residual rows; Linux deferred to 1.1; owner sign-off pending) |
 
 ## E1 · Baselines and coverage
 
@@ -72,10 +72,10 @@ Classify each difference against pinned upstream behavior and the owning Noko co
 
 ## Completion criteria
 
-- [ ] Every required feature and plugin action maps to an executed passing comparison or an explicit, tested contractual difference. The coverage gate detects missing or duplicate rows and fails on unverified required cases.
-- [ ] Pinned products run the matrix on their supported platforms. Fixtures are reproducible and contain only synthetic or explicitly approved non-private data.
+- [ ] Every required feature and plugin action maps to an executed passing comparison or an explicit, tested contractual difference. The coverage gate detects missing or duplicate rows and fails on unverified required cases. (E6 2026-12-10: gate detects and FAILS: 337 rows without scenarios, 184 failing verdicts, 173 unapproved differences; owner ratification pending.)
+- [ ] Pinned products run the matrix on their supported platforms. (E6: 1.0 supports macOS arm64 non-root only; the macOS arm64 matrix is complete. Linux is deferred to 1.1, D-OWNER-LINUX-DEFER.) Fixtures are reproducible and contain only synthetic or explicitly approved non-private data.
 - [ ] Every unintended mismatch has a fix and paired regression. Required live checks have separate recorded results.
-- [ ] Lean updates, the formal build, and applicable Lean/Rust differential checks pass. The report links case IDs, binary revisions, verdicts, and evidence.
+- [x] Lean updates, the formal build, and applicable Lean/Rust differential checks pass. The report links case IDs, binary revisions, verdicts, and evidence.
 - [ ] A clean checkout can regenerate the parity report. The gate fails on stale baselines or unresolved mismatches.
 
 ## Progress log
@@ -83,3 +83,13 @@ Classify each difference against pinned upstream behavior and the owning Noko co
 ### 2026-12-01
 
 Added Phase 11 to the roadmap. Implementation follows the CLI and plugin milestone and the applicable Phase 9–10 work.
+
+### 2026-12-10 (P11-E6-SIGNOFF, rerun 1)
+
+Serialized macOS arm64 run `target/parity/runs/1796881648812598000-10000` against pinned Riela 1ef4e014: Pass 311, IntendedDifference 203, Mismatch 180, Inconclusive 20 (previous full run: Mismatch 317). All 200 non-pass cases carry a recorded disposition. `parity:coverage --run` exits 1 (337 rows without a scenario, 184 failing verdicts, 173 unapproved differences); sign-off is NOT granted. The report regenerates byte-identically. Matrix and summary: `testdata/parity/report/`. Record: 504 of 506 cases recorded; `feat-console-csrf-probe` and `feat-container-execution-apple` are documented limitations (DIFF-P11-FINAL-CSRF-PROBE, DIFF-P11-FINAL-NO-ENGINE). Lean (`lake build`, `formal:verify`) pass; cargo-audit 0 vulnerabilities; cargo-deny fails only on the owner-pending chrono/chrono-tz notices; no mock-provider feature in any release bin; Linux x64 cross build exit 0 (Tier 2). Linux arm64 non-root on Lima: build passes; strict clippy exposed one Linux-only lint (fixed in noko-orchestrator sandbox.rs plus two test-only cfg fixes in noko-mesh and noko); the nextest run did not finish inside the budget (guest linking over sshfs takes about 80 minutes for the workspace). Evidence: `target/IMPL-07/evidence/P11-E6-SIGNOFF/`.
+
+Linux guest follow-ups (same session): containers-verify on the re-provisioned guest: rootless media image build passes; the rootful build fails (apt in the rootful build cannot reach snapshot.debian.org; root variants are waived for 1.0), so the positive control and cases a-d did not run, and the run was stopped by the time budget while the guest built `noko`. Not done in this budget: guest nextest completion, lima-containers/lima-guest gates, Linux plugin execution tests, D-P11-MEDIA-LINUX, D-P11-SANDBOX-RUN-LINUX (explicit-writes container admission). The privacy grep initially found the local OS user name in recorded Riela expected files (actor id); it was scrubbed to `<user>` and the affected cases re-ran with unchanged verdicts.
+
+### 2026-12-10 (P11-E6-SIGNOFF, rerun 2, macOS only)
+
+D-OWNER-LINUX-DEFER: Linux verification, the explicit-writes container mode and the Linux media and plugin gates are deferred to 1.1 and listed in SUMMARY.md under "Deferred to 1.1 (Linux)". Rebuilt on the final tree: release build (`release-build-5.log`), `parity:build-noko`, tier and mock assertions all exit 0. Fresh full macOS run `target/parity/runs/1796899154136421000-47328`: Pass 311, IntendedDifference 203, Mismatch 180, Inconclusive 20 (same as before; noko binary sha256 eef82300 unchanged). `testdata/parity/report/matrix.json` is that run's matrix with only the OS user id scrubbed to `<user>`; regeneration is byte-identical (`report-reproducibility.log`). Privacy scan clean after the scrub (`privacy-grep-3.log`). `dependency-intake.md` re-verified against `HEAD:Cargo.lock` (43 added, 9 changed incl. the 6 serde-bump crates). SUMMARY.md now lists the ratified differences by class (`differences-by-class.md`), the 337 residual rows (`residual-rows.md`), the readiness check (0 open blockers; 42 open major, 571 open minor), and the owner-pending items. Docs state macOS arm64 only with Linux planned for 1.1. `parity:coverage --run` exits 1 on the owner-gated residual rows; cargo-deny exits 1 only on the owner-pending chrono notices.

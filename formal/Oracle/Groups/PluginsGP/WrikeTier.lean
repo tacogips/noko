@@ -57,7 +57,7 @@ def entries : List OracleEntry := [
   -- Reader links three crates; admin adds write and admin.
   ⟨"Plugins.Productivity.WrikeTier", "wrikeLinkedCrates", ``NokoSpec.Plugins.Productivity.WrikeTier.wrikeLinkedCrates, wrikeLinkedCratesHandler, [(obj [("a", v "reader")], b [v "core", v "read", v "cli"]), (obj [("a", v "admin")], b [v "core", v "read", v "write", v "admin", v "cli"])]⟩,
   -- All three limits are inclusive; 65537 characters exceeds the cap.
-  ⟨"Plugins.Productivity.WrikeTier", "validWrikeGraphQL", ``NokoSpec.Plugins.Productivity.WrikeTier.validWrikeGraphQL, validWrikeGraphQLHandler, [(obj [("chars", s "65536"), ("roots", s "10"), ("depth", s "8")], b true), (obj [("chars", s "65537"), ("roots", s "0"), ("depth", s "0")], b false)]⟩,
+  ⟨"Plugins.Productivity.WrikeTier", "validWrikeGraphQL", ``NokoSpec.Plugins.Productivity.WrikeTier.validWrikeGraphQL, validWrikeGraphQLHandler, [(obj [("chars", s "65536"), ("roots", s "10"), ("depth", s "8")], b true), (obj [("chars", s "65537"), ("roots", s "1"), ("depth", s "1")], b false)]⟩,
   -- Maximum of 2, 6, 3 is 6; the empty fold starts at zero.
   ⟨"Plugins.Productivity.WrikeTier", "highestSeverity", ``NokoSpec.Plugins.Productivity.WrikeTier.highestSeverity, highestSeverityHandler, [(obj [("codes", b [s "2", s "6", s "3"])], s "6"), (obj [("codes", b ([] : List Json))], s "0")]⟩,
   -- The fixed allowlist has three hosts, independent of input.

@@ -5,6 +5,9 @@ use thiserror::Error;
 
 pub mod feed_hn;
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 #[cfg(test)]
 mod index_network_tests;
 

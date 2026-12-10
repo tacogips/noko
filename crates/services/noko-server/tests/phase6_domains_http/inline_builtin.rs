@@ -7,6 +7,8 @@ use super::*;
 mod cancellation_test;
 #[path = "inline_builtin/container_test.rs"]
 mod container_test;
+#[path = "inline_builtin/placed_resume_test.rs"]
+mod placed_resume_test;
 #[path = "inline_builtin/work_lifecycle_test.rs"]
 mod work_lifecycle_test;
 use noko_adapter::workflow_plugin::{
@@ -90,10 +92,15 @@ impl MonitoredOutput for Ports {
     fn publish(
         &self,
         step: &ValidatedStep,
-        _: &SessionSnapshot,
+        snapshot: &SessionSnapshot,
         _: &StepExecution,
     ) -> Result<Option<StepId>, String> {
+        // The gather fixture may declare a step after its join.
+        let tail_after_join = snapshot.metadata["_nokoRecoveryWitness"]["definition"]["nodes"]
+            .as_array()
+            .is_some_and(|nodes| nodes.iter().any(|node| node["id"] == "tail"));
         Ok(match step.step.id.as_str() {
+            "join" if tail_after_join => Some(StepId::new("tail").unwrap()),
             "set" => Some(StepId::new("external").unwrap()),
             "external" => Some(StepId::new("placed").unwrap()),
             "placed" => Some(StepId::new("get").unwrap()),
@@ -121,6 +128,9 @@ impl StepExecutionDriver for Ports {
     }
 }
 impl NativeHost for Ports {
+    fn allow_legacy_unqualified_inputs(&self) -> bool {
+        true
+    }
     fn inputs(&self, _: &NodeId) -> Result<NativeInputs, ExecutionRejection> {
         unreachable!()
     }

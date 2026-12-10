@@ -35,6 +35,7 @@ impl SqliteExecutionProvider {
             controls,
             lineage,
             ExecuteWorkflowOptionsInput::default(),
+            false,
         )
         .await
     }
@@ -140,7 +141,7 @@ impl SqliteExecutionProvider {
         let step = StepId::new("call-anchor")
             .map_err(|_| reject("EXECUTION_FAILED", "Invalid call anchor"))?;
         let mut next = original.clone();
-        next.messages.push(WorkflowMessage { communication_id: CommunicationId::new(id.clone()).map_err(|_| reject("EXECUTION_FAILED", "Invalid call result"))?, from_step_id: step.clone(), to_step_id: step, source_step_execution_id: ExecutionId::new(id).map_err(|_| reject("EXECUTION_FAILED", "Invalid call result"))?, lifecycle_status: MessageLifecycleStatus::Delivered, delivery_kind: MessageDeliveryKind::CrossWorkflow, payload: json!({"_rielaCrossWorkflow":{"workflowId":child_snapshot.workflow_id,"sessionId":child_id,"status":child_snapshot.status},"output":child_snapshot.executions.iter().rev().find_map(|execution| execution.accepted_output.as_ref())}), created_order: 0, created_at: self.clock.now() });
+        next.messages.push(WorkflowMessage { communication_id: CommunicationId::new(id.clone()).map_err(|_| reject("EXECUTION_FAILED", "Invalid call result"))?, from_step_id: step.clone(), to_step_id: step, source_step_execution_id: ExecutionId::new(id).map_err(|_| reject("EXECUTION_FAILED", "Invalid call result"))?, lifecycle_status: MessageLifecycleStatus::Delivered, delivery_kind: MessageDeliveryKind::CrossWorkflow, payload: json!({"_rielaCrossWorkflow":{"workflowId":child_snapshot.workflow_id,"sessionId":child_id,"status":child_snapshot.status},"output":child_snapshot.executions.iter().rev().find_map(|execution| execution.accepted_output.as_ref())}), created_order: 0, created_at: self.clock.now(), transition_condition: None });
         next.status = child_snapshot.status;
         next.updated_at = self.clock.now();
         let generation = uuid::Uuid::new_v4().to_string();

@@ -1,0 +1,4172 @@
+schema = 1
+
+[[row]]
+# D25 superseded: pairing grants and paired-remote forwarding are retired; no Noko counterpart.
+id = "vemna-plan:active:p7b-pairing-remote-client.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+# D25 superseded: pairing grants and paired-remote forwarding are retired; no Noko counterpart.
+id = "vemna-plan:active:p7b-pairing-remote-server.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+# Phase 8 skipped (owner): desktop plans belong to the separate desktop project.
+id = "vemna-plan:active:p8-desktop-native.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+# Phase 8 skipped (owner): desktop plans belong to the separate desktop project.
+id = "vemna-plan:active:p8-desktop-packaging.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+# Phase 8 skipped (owner): desktop plans belong to the separate desktop project.
+id = "vemna-plan:active:p8-desktop-shell.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-reference:README.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-reference:agent-gateway.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-reference:app-web.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-reference:cli-1.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-reference:cli-2.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-reference:cli-3.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-reference:cli-4.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-reference:core-a.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-reference:core-b.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-reference:delta-53f3a229.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-reference:delta-agy.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-reference:gateways-a.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-reference:gateways-b.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-reference:gateways-c.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-reference:infra.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-reference:runtime-libs.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+[[row]]
+id = "vemna-reference:services.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+
+[[row]]
+id = "vemna-plan:active:p2-aiagents-codex.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/ai-agents/noko-ai-agents/src/driver/codex/session.rs"]
+plan_ref = "impl-plans/completed/p2-09-codex-driver.md"
+test_evidence = ["noko-ai-agents::codex_driver session::handshake_prompt_and_close", "noko-ai-agents::codex_driver session::session_dispatches_approval_and_none_never_accepts"]
+
+[[row]]
+id = "vemna-plan:active:p7b-bots-memory.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-bot/src/memory.rs"]
+plan_ref = "impl-plans/active/p7-bots-pairing.md"
+test_evidence = ["noko-bot::memory memory_roundtrip_and_audit", "noko-bot::memory memory_entry_and_total_limits"]
+
+[[row]]
+id = "vemna-plan:active:p8-app-control.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["src/composition/instances/client.rs", "src/composition/instances/control.rs", "src/composition/serve/control.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko composition::serve::control::tests::retains_partial_pipelined_request_when_first_finishes", "noko::cli_instance instance_run_wait_via_control_socket"]
+
+[[row]]
+id = "vemna-plan:active:p8-app-webapi.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["src/composition/serve/", "crates/services/noko-graphql/"]
+plan_ref = "impl-plans/active/p6-server-http-graphql.md"
+test_evidence = ["noko-graphql::inventory published_inventory_matches_the_current_catalog_with_planned_differences", "noko::cli_serve_graphql_views served_views_match_cli_and_execute_over_loopback"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 Anydoc in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-anydoc.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/anydoc/native/src/lib.rs", "crates/plugins/anydoc/external/", "bins/noko-anydoc/"]
+plan_ref = "impl-plans/active/p3b-12-plugin-anydoc.md"
+test_evidence = ["noko-anydoc::cli workflow_converts_and_rejects_override", "noko-anydoc::cli operator_converter_is_executed_for_workflow"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 Gmail token file in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-gmail-tokenfile.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/core/src/token_provider.rs", "crates/plugins/gmail/core/src/token_store.rs"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-core token_provider::tests::refresh_crashes_recover_and_cleanup"]
+
+[[row]]
+id = "vemna-plan:active:p3-apple-phone.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/plugins/apple/phone/", "crates/plugins/apple/cli-full/src/audiocmd.rs"]
+plan_ref = "impl-plans/active/p3b-13c-apple-permissions-calendar-phone.md"
+test_evidence = ["noko-plugin-apple-phone::phone disabled_and_single_attempt_actions", "noko-plugin-apple-phone::phone accessibility_requires_role_and_title", "noko-plugin-apple-phone::phone uri_and_speech_transitions"]
+
+[[row]]
+id = "vemna-plan:active:p3-google-calendar-service.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-calendar/read/", "crates/plugins/google-calendar/write/", "crates/plugins/google-calendar/cli/src/auth.rs"]
+plan_ref = "impl-plans/active/p3a-07-plugin-google-calendar.md"
+test_evidence = ["noko-plugin-gcal-read api_contract::calendar_list_sends_bearer_and_query_to_loopback", "noko-plugin-gcal-write wire_tests::ambiguous_and_non_rate_limit_failures_are_redacted_and_never_replayed"]
+
+[[row]]
+id = "vemna-plan:active:p3-gmail-transport.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/plugins/gmail/core/src/context.rs", "crates/plugins/gmail/core/src/transport.rs"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-core tests::retry_requires_positive_evidence_and_safe_cause", "noko-plugin-gmail-core context::tests::retries_rate_limits_and_respects_retry_after_cap"]
+
+[[row]]
+id = "vemna-plan:active:p3-gmail-auth.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/plugins/gmail/cli/src/token.rs", "crates/plugins/gmail/core/src/token_store.rs", "crates/sdk/noko-oauth/src/pkce.rs"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-oauth::oauth_units secret_and_pkce_vector", "noko-plugin-gmail-core token_provider::tests::refresh_crashes_recover_and_cleanup"]
+
+[[row]]
+id = "vemna-plan:active:p3-google-analytics-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/plugins/google-analytics/core/src/"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-core::catalog_profiles registry_contains_the_privileged_reference_names"]
+
+[[row]]
+id = "vemna-plan:active:p3-apple-native-calendar.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/plugins/apple/native/src/platform/calendar.rs", "crates/plugins/apple/calendar/src/lib.rs", "crates/plugins/apple/permissions/src/"]
+plan_ref = "impl-plans/active/p3b-13c-apple-permissions-calendar-phone.md"
+test_evidence = ["noko-plugin-apple-calendar tests::writes_once_and_annotate"]
+
+[[row]]
+id = "vemna-plan:active:p2-aiagents-antigravity.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/ai-agents/noko-ai-agents/src/driver/antigravity/", "crates/ai-agents/noko-ai-agents/src/core/vendor.rs"]
+plan_ref = "impl-plans/active/p2-06-cli-drivers.md"
+test_evidence = ["noko-ai-agents::cli_drivers mock_cli::antigravity_tool_status_and_kind_matrix", "noko-ai-agents::cli_drivers mock_cli::parses_claude_and_antigravity_events"]
+
+[[row]]
+id = "vemna-plan:active:p3-gmail-core-config.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/plugins/gmail/core/src/config.rs"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-core config::tests::subset_accepts_values_and_rejects_unsupported_or_duplicate_syntax", "noko-plugin-gmail-core config::tests::environment_aliases_prefer_canonical_and_reject_conflicts"]
+
+[[row]]
+id = "vemna-plan:active:p3-gmail-provider.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/plugins/gmail/draft/src/lib.rs", "crates/plugins/gmail/send/src/lib.rs"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-draft tests::mime_payload_and_catalog", "noko-plugin-gmail-send::http_contract send_message_and_draft_post_json_once"]
+
+[[row]]
+id = "vemna-plan:active:p3-gmail-service-files.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/plugins/gmail/read/src/lib.rs"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-read digest::tests::preview_large_current_text_and_materialized_text"]
+
+[[row]]
+id = "vemna-plan:active:p3-gmail-graphql-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/plugins/gmail/cli/src/lib.rs", "crates/plugins/gmail/cli/src/catalog.rs", "bins/noko-gmail-reader/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-cli tests::doctor_and_config_validation_need_no_credentials", "noko-gmail-reader::cli_end_to_end labels_use_loopback_mock"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P2 AI agents in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p2-aiagents-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/ai-agents/noko-ai-agents/src/core/"]
+plan_ref = "impl-plans/active/p2-aiagents-core-drivers.md"
+test_evidence = ["noko-ai-agents::core_contracts executable_alias_conflicts_are_rejected"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P2 AI agents in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p2-aiagents-drivers-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/ai-agents/noko-ai-agents/src/driver/"]
+plan_ref = "impl-plans/active/p2-aiagents-core-drivers.md"
+test_evidence = ["noko-ai-agents::cli_drivers mock_cli::antigravity_tool_status_and_kind_matrix"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P2 AI agents in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p2-aiagents-agent.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/ai-agents/noko-ai-agents/src/agent/"]
+plan_ref = "impl-plans/completed/p2-05-agent-inproc.md"
+test_evidence = ["noko-ai-agents::agent_inproc basics::v1_advertises_and_routes_session_list"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P2 AI agents in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p2-aiagents-drivers-http.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/ai-agents/noko-ai-agents/src/driver/httpturn/"]
+plan_ref = "impl-plans/active/p2-07-http-vendors.md"
+test_evidence = ["noko-ai-agents::http_vendors anthropic_headers_and_thinking_are_forwarded"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P2 AI agents in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p2-aiagents-cli-embed.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/ai-agents/noko-ai-agents/src/cli/"]
+plan_ref = "impl-plans/active/p2-aiagents-agent-cli-embed.md"
+test_evidence = ["noko-ai-agents::cli_and_usage cli::permissions_and_agent_conflict_in_either_order_before_session"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P2 AI agents in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p2-aiagents-utilities.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/ai-agents/noko-ai-agents/src/utilities/"]
+plan_ref = "impl-plans/active/p2-aiagents-agent-cli-embed.md"
+test_evidence = ["noko-ai-agents::http_utilities model_requests_use_vendor_authentication_and_ignore_blank_keys"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P1 ACP in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p1-acp-server-client.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/sdk/noko-acp/src/"]
+plan_ref = "impl-plans/active/p1-acp-protocol.md"
+test_evidence = ["noko-acp::in_process v2_negotiation_and_version_routing"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P1 ACP in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p1-acp-types-v1.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/sdk/noko-acp/src/"]
+plan_ref = "impl-plans/active/p1-acp-protocol.md"
+test_evidence = ["noko-acp::in_process v2_negotiation_and_version_routing"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P1 ACP in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p1-acp-types-v2.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/sdk/noko-acp/src/"]
+plan_ref = "impl-plans/active/p1-acp-protocol.md"
+test_evidence = ["noko-acp::in_process v2_negotiation_and_version_routing"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P1 ACP in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p1-acp-wire.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/sdk/noko-acp/src/"]
+plan_ref = "impl-plans/active/p1-acp-protocol.md"
+test_evidence = ["noko-acp::in_process v2_negotiation_and_version_routing"]
+
+# Legacy Ask scope superseded by D25; see design-docs/specs/design-server-cli-bots-ask.md.
+[[row]]
+id = "vemna-plan:active:p7b-ask-actions.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# Legacy Ask scope superseded by D25; see design-docs/specs/design-server-cli-bots-ask.md.
+[[row]]
+id = "vemna-plan:active:p7b-ask-adapter.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# Legacy Ask scope superseded by D25; see design-docs/specs/design-server-cli-bots-ask.md.
+[[row]]
+id = "vemna-plan:active:p7b-ask-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# Legacy Ask scope superseded by D25; see design-docs/specs/design-server-cli-bots-ask.md.
+[[row]]
+id = "vemna-plan:active:p7b-ask-engine.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# Legacy Ask scope superseded by D25; see design-docs/specs/design-server-cli-bots-ask.md.
+[[row]]
+id = "vemna-plan:active:p7b-ask-mcp.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# Legacy Ask scope superseded by D25; see design-docs/specs/design-server-cli-bots-ask.md.
+[[row]]
+id = "vemna-plan:active:p7b-ask-model.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# Legacy Ask scope superseded by D25; see design-docs/specs/design-server-cli-bots-ask.md.
+[[row]]
+id = "vemna-plan:active:p7b-ask-store.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# Legacy Ask scope superseded by D25; see design-docs/specs/design-server-cli-bots-ask.md.
+[[row]]
+id = "vemna-plan:active:p7b-ask-tools.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: Google Calendar in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-google-calendar-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-calendar/", "bins/noko-google-calendar-reader/"]
+plan_ref = "impl-plans/active/p3a-07-plugin-google-calendar.md"
+test_evidence = ["noko-google-calendar-reader::capabilities typed_and_raw_commands_reach_local_mock"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: Google Calendar in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-google-calendar-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-calendar/", "bins/noko-google-calendar-reader/"]
+plan_ref = "impl-plans/active/p3a-07-plugin-google-calendar.md"
+test_evidence = ["noko-google-calendar-reader::capabilities typed_and_raw_commands_reach_local_mock"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: Apple in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-apple-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/apple/cli/"]
+plan_ref = "impl-plans/active/p3b-13b-apple-gql-schema-cli-core.md"
+test_evidence = ["noko-plugin-apple-cli::dispatch global_flags_work_in_all_positions_and_respect_terminator"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: Apple in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-apple-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/apple/core/"]
+plan_ref = "impl-plans/active/p3b-13a-apple-foundation.md"
+test_evidence = ["noko-plugin-apple-core error::tests::error_codes_and_envelopes"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: Apple in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-apple-graphql.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/apple/gql/"]
+plan_ref = "impl-plans/active/p3b-13b-apple-gql-schema-cli-core.md"
+test_evidence = ["noko-plugin-apple-gql::engine accepted_limits_and_conflicting_selections"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: Apple in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-apple-notes-mail.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/apple/notes/"]
+plan_ref = "impl-plans/active/p3b-13d-apple-notes-mail-clock.md"
+test_evidence = ["noko-plugin-apple-notes::notes builders_encode_user_inputs"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: Apple in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-apple-notifications-clock.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/apple/notifications/"]
+plan_ref = "impl-plans/active/p3b-13e-apple-notifications-bundle.md"
+test_evidence = ["noko-plugin-apple-notifications::notifications protocol_operations_and_gate"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: Google Documents in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-google-documents-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-documents/core/"]
+plan_ref = "impl-plans/active/p3a-06-plugin-google-documents.md"
+test_evidence = ["noko-plugin-gdocs-core catalog::tests::catalog_sizes_and_authorization"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: Google Documents in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-google-documents-cli-sdk.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-documents/cli/"]
+plan_ref = "impl-plans/active/p3a-06-plugin-google-documents.md"
+test_evidence = ["noko-plugin-gdocs-cli auth::tests::explicit_access_and_token_json_are_selected"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: google-marketing in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-google-marketing-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-marketing/cli/"]
+plan_ref = "impl-plans/active/p3a-08-plugin-google-marketing.md"
+test_evidence = ["noko-plugin-gmarketing-cli auth::tests::product_and_role_profiles_are_isolated"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: google-marketing in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-google-marketing-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-marketing/core/"]
+plan_ref = "impl-plans/active/p3a-08-plugin-google-marketing.md"
+test_evidence = ["noko-plugin-gmarketing-core ads::wire_tests::mutation_wire_authenticates_and_parses_response"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: google-marketing in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-google-marketing-requests.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-marketing/read/"]
+plan_ref = "impl-plans/active/p3a-08-plugin-google-marketing.md"
+test_evidence = ["noko-plugin-gmarketing-read requests::marketing_wire_tests::account_and_collection_reads_use_their_exact_routes"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: google-analytics in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-google-analytics-admin-binaries.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-analytics/admin/"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-admin::confirmation deletion_requires_exact_nonempty_target"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: google-analytics in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-google-analytics-auth-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-analytics/cli/"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-cli::preparation empty_grant_denies_operation_before_dispatch"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: google-analytics in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-google-analytics-engine.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-analytics/core/"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-core::preflight preflight_rejects_wrong_tier_and_large_document"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: google-analytics in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-google-analytics-graphql-sdk.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-analytics/read/"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-read::schema every_reader_query_exposes_a_typed_result"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: google-analytics in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-google-analytics-read.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-analytics/read/"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-read::reports reports_reject_invalid_paths_and_unknown_operations"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: google-analytics in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-google-analytics-write.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-analytics/write/"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-write::mutations mutation_table_is_exactly_the_writer_tier"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: Google Document OCR in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-google-document-ocr.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-document-ocr/core/"]
+plan_ref = "impl-plans/active/p3a-10-plugin-google-document-ocr.md"
+test_evidence = ["noko-plugin-gocr-core catalog::tests::catalog_methods_and_classification"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P1 OAuth in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p1-googleauth-bootstrap.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/sdk/noko-google-auth/"]
+plan_ref = "impl-plans/active/p1-05-noko-google-auth.md"
+test_evidence = ["noko-google-auth::bootstrap explicit_profile_selects_its_own_binding"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P1 OAuth in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p1-googleauth-storage.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/sdk/noko-google-auth/"]
+plan_ref = "impl-plans/active/p1-05-noko-google-auth.md"
+test_evidence = ["noko-google-auth::storage_security competing_refreshes_recheck_and_call_refresh_once"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P1 OAuth in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p1-oauth.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/sdk/noko-oauth/"]
+plan_ref = "impl-plans/active/p1-04-noko-oauth.md"
+test_evidence = ["noko-oauth::oauth_listener_token browser_uses_explicit_environment"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: Google Service in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p3-google-service-apis.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-service/read/"]
+plan_ref = "impl-plans/active/p3a-09-plugin-google-service.md"
+test_evidence = ["noko-plugin-gservice-read service_state::tests::reads_synthetic_service_state_over_loopback"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: Google Service in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p3-google-service-auth.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-service/core/"]
+plan_ref = "impl-plans/active/p3a-09-plugin-google-service.md"
+test_evidence = ["noko-plugin-gservice-core credentials_tests::explicit_profile_token_takes_precedence_without_reading_storage"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: Google Service in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p3-google-service-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-service/cli/"]
+plan_ref = "impl-plans/active/p3a-09-plugin-google-service.md"
+test_evidence = ["noko-plugin-gservice-cli::tier_matrix every_command_is_dispatched_only_to_authorized_tiers"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: Google Service in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p3-google-service-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-service/core/"]
+plan_ref = "impl-plans/active/p3a-09-plugin-google-service.md"
+test_evidence = ["noko-plugin-gservice-core credentials_tests::canonical_credential_precedes_legacy_credential"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P0 foundation in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p0-foundation-fs.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/foundation/noko-fsafe/"]
+plan_ref = "impl-plans/active/p0-foundation-fs-flock.md"
+test_evidence = ["noko-fsafe::fsafe_ops stat_lock_mutation_and_symlink_safety"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P0 foundation in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p0-foundation-sqlite.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/foundation/noko-sqlitex/"]
+plan_ref = "impl-plans/active/p0-09-noko-sqlitex.md"
+test_evidence = ["noko-sqlitex::regressions cancellation_before_raw_query_and_transaction_rolls_back"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P0 foundation in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p0-foundation-process.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/foundation/noko-procrun/"]
+plan_ref = "impl-plans/active/p0-10-noko-procrun.md"
+test_evidence = ["noko-procrun::runner cancellation_deadline_and_limit"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p4-core-runner-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-runner-core.md"
+test_evidence = ["noko-runner::entry_step absent_entry_step_keeps_first_step"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p4-core-runner-nested.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-runner-nested-fanout.md"
+test_evidence = ["noko-runner::fanout_external completed_fanout_child_can_be_resumed"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p4-core-sessionstore-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-store-sqlite/"]
+plan_ref = "impl-plans/active/p4-session-store.md"
+test_evidence = ["noko-store-sqlite::schema new_store_initializes_generation_fourteen"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p4-core-node-stall-recovery.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-node-stall-recovery.md"
+test_evidence = ["noko-runner::stall_ingress ingress_prevents_false_exhaustion_on_delivery_timeout_while_receipt_is_pending"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p4-core-definition-history.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-store-sqlite/"]
+plan_ref = "impl-plans/active/p4-session-store.md"
+test_evidence = ["noko-store-sqlite::definition_apply durable_replay_settlement_and_deletion"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p4-core-loop.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-loop/"]
+plan_ref = "impl-plans/active/p4-loop-convergence.md"
+test_evidence = ["noko-loop::behavior convergence_matches_formal_traces"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p4-core-model-workflow.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-workflow/"]
+plan_ref = "impl-plans/active/p4-workflow-model-validate.md"
+test_evidence = ["noko-workflow decode::tests::toml_values_and_datetime_rejection"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p4-core-publication.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-session/"]
+plan_ref = "impl-plans/active/p4-runner-core.md"
+test_evidence = ["noko-session::publication invalid_routed_value_is_not_staged_or_committed"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p4-core-session.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-session/"]
+plan_ref = "impl-plans/active/p4-session-store.md"
+test_evidence = ["noko-session::models memory_store_round_trips_snapshots"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p4-core-distributed.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-distributed/"]
+plan_ref = "impl-plans/active/p4-distributed-controller-worker.md"
+test_evidence = ["noko-distributed::controller_lifecycle durable_claim_complete_replay_and_cancel_acknowledgement"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 memory in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p4-memory-evolution.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-memory/"]
+plan_ref = "impl-plans/active/p4-memory-history.md"
+test_evidence = ["noko-memory::snapshot existing_records_and_pins_survive_reopen_and_cas_is_scoped"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 memory in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p4-memory-history.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-memory/"]
+plan_ref = "impl-plans/active/p4-memory-history.md"
+test_evidence = ["noko-memory::history history_applies_before_bound_before_limit"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 memory in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p4-memory-kvcache.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-memory/"]
+plan_ref = "impl-plans/active/p4a-03-noko-memory.md"
+test_evidence = ["noko-memory::kvstore bounded_compare_exchange_preserves_large_values_and_null_distinction"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 memory in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p4-memory-store.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-memory/"]
+plan_ref = "impl-plans/active/p4a-03-noko-memory.md"
+test_evidence = ["noko-memory::memory_records pre_index_records_are_backfilled_and_scoped_in_timestamp_id_order"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 social and productivity in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p3-notion.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/notion/core/"]
+plan_ref = "impl-plans/active/p3a-12-plugin-notion.md"
+test_evidence = ["noko-plugin-notion-core catalog::tests::catalog_and_tiers_match_policy"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 social and productivity in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p3-youtube.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/youtube/core/"]
+plan_ref = "impl-plans/active/p3a-11-plugin-youtube.md"
+test_evidence = ["noko-plugin-youtube-core models::tests::resource_roundtrip_preserves_provider_fields"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 social and productivity in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p3-wrike-auth.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/wrike/core/"]
+plan_ref = "impl-plans/active/p3a-13-plugin-wrike.md"
+test_evidence = ["noko-plugin-wrike-core auth::file_store::tests::private_store_round_trip_and_host_isolation"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 social and productivity in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p3-wrike-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/wrike/read/"]
+plan_ref = "impl-plans/active/p3a-13-plugin-wrike.md"
+test_evidence = ["noko-plugin-wrike-read resolvers::tests::shape_uses_upstream_name_for_renamed_field"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 social and productivity in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p3-wrike-graphql.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/wrike/read/"]
+plan_ref = "impl-plans/active/p3a-13-plugin-wrike.md"
+test_evidence = ["noko-plugin-wrike-read resolvers::tests::shape_uses_upstream_name_for_renamed_field"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 social and productivity in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p3-wrike-tiers-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/wrike/admin/"]
+plan_ref = "impl-plans/active/p3a-13-plugin-wrike.md"
+test_evidence = ["noko-plugin-wrike-admin::tier_matrix admin_can_execute_writer_mutation"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 social and productivity in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p3-x-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/x/cli/"]
+plan_ref = "impl-plans/active/p3b-03-plugin-x.md"
+test_evidence = ["noko-plugin-x-cli tests::collect_shares_stdin_reader_flags_without_claiming_other_commands"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 social and productivity in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p3-x-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/x/core/"]
+plan_ref = "impl-plans/active/p3b-03-plugin-x.md"
+test_evidence = ["noko-plugin-x-core auth::tests::encoding_uses_uppercase_hex_and_percent_encodes_utf8"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 social and productivity in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p3-x-operations.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/x/read/"]
+plan_ref = "impl-plans/active/p3b-03-plugin-x.md"
+test_evidence = ["noko-plugin-x-read::recent_search empty_page_preserves_opaque_cursor_and_provider_watermarks"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 social and productivity in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-instagram.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/instagram/core/"]
+plan_ref = "impl-plans/active/p3b-04-plugin-instagram.md"
+test_evidence = ["noko-plugin-instagram-core config::tests::strict_config"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 social and productivity in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-resend-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/resend/cli/"]
+plan_ref = "impl-plans/active/p3b-07-plugin-resend.md"
+test_evidence = ["noko-plugin-resend-cli::runner domains_list_sends_authorized_bounded_request"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 social and productivity in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-resend-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/resend/core/"]
+plan_ref = "impl-plans/active/p3b-07-plugin-resend.md"
+test_evidence = ["noko-plugin-resend-core::transport eligible_requests_retry_at_most_three_times_on_original_url"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 social and productivity in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-resend-models.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/resend/model/"]
+plan_ref = "impl-plans/active/p3b-07-plugin-resend.md"
+test_evidence = ["noko-plugin-resend-model tests::mixed_case_keys_and_unknown_fields_round_trip"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 social and productivity in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-thread.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/thread/read/"]
+plan_ref = "impl-plans/active/p3b-08-plugin-thread.md"
+test_evidence = ["noko-plugin-thread-read tests::endpoint_paths_and_constraints"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 social and productivity in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-tiktok-business.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/tiktok-business/read/"]
+plan_ref = "impl-plans/active/p3b-06-plugin-tiktok-business.md"
+test_evidence = ["noko-plugin-tiktok-read tests::reports_are_bounded"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 social and productivity in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-webhooky.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/webhooky/verify/"]
+plan_ref = "impl-plans/active/p3b-10-plugin-webhooky.md"
+test_evidence = ["noko-plugin-webhooky-verify tests::check_order_and_no_store_touch"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 amendments in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-apple-amendments.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/apple/core/"]
+plan_ref = "impl-plans/active/p3b-13-apple-macos.md"
+test_evidence = ["noko-plugin-apple-core error::tests::error_codes_and_envelopes"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 amendments in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-google-analytics-amendments.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-analytics/core/"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-core::preflight preflight_rejects_wrong_tier_and_large_document"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 amendments in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-google-document-ocr-amendments.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-document-ocr/core/"]
+plan_ref = "impl-plans/active/p3a-10-plugin-google-document-ocr.md"
+test_evidence = ["noko-plugin-gocr-core catalog::tests::catalog_methods_and_classification"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 amendments in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-google-documents-amendments.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-documents/core/"]
+plan_ref = "impl-plans/active/p3a-06-plugin-google-documents.md"
+test_evidence = ["noko-plugin-gdocs-core catalog::tests::catalog_sizes_and_authorization"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 amendments in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-google-marketing-amendments.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-marketing/core/"]
+plan_ref = "impl-plans/active/p3a-08-plugin-google-marketing.md"
+test_evidence = ["noko-plugin-gmarketing-core ads::wire_tests::mutation_wire_authenticates_and_parses_response"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 amendments in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-instagram-amendments.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/instagram/core/"]
+plan_ref = "impl-plans/active/p3b-04-plugin-instagram.md"
+test_evidence = ["noko-plugin-instagram-core config::tests::strict_config"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 amendments in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-resend-amendments.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/resend/core/"]
+plan_ref = "impl-plans/active/p3b-07-plugin-resend.md"
+test_evidence = ["noko-plugin-resend-core::transport eligible_requests_retry_at_most_three_times_on_original_url"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 amendments in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-thread-amendments.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/thread/read/"]
+plan_ref = "impl-plans/active/p3b-08-plugin-thread.md"
+test_evidence = ["noko-plugin-thread-read tests::endpoint_paths_and_constraints"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 amendments in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-tiktok-business-amendments.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/tiktok-business/read/"]
+plan_ref = "impl-plans/active/p3b-06-plugin-tiktok-business.md"
+test_evidence = ["noko-plugin-tiktok-read tests::reports_are_bounded"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P5 package registry and work in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p5-pkgmanager-runner.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-pkg/"]
+plan_ref = "impl-plans/active/p5-pkg-registry.md"
+test_evidence = ["noko-pkg::runner_contract archive_execution_propagates_exit_and_cleans_up_on_success_and_error"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P5 package registry and work in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p5-pkgmanager-sources.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-pkg/"]
+plan_ref = "impl-plans/active/p5-pkg-registry.md"
+test_evidence = ["noko-pkg::lockfile_contract deterministic_current_and_trusted_digest"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P5 package registry and work in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p5-registry-definition.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-registry/"]
+plan_ref = "impl-plans/active/p5-pkg-registry.md"
+test_evidence = ["noko-registry::definition_document definition_document_captures_exact_authored_text_from_the_loaded_source"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P5 package registry and work in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p5-registry-fs.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-registry/"]
+plan_ref = "impl-plans/active/p5-pkg-registry.md"
+test_evidence = ["noko-registry::history_root history_root_rejects_escaping_overlapping_and_symlink_paths"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P5 package registry and work in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p5-registry-history.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-registry/"]
+plan_ref = "impl-plans/active/p5-pkg-registry.md"
+test_evidence = ["noko-registry::history_bundle history_bundle_multifile_roundtrip_and_corruption"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P5 package registry and work in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p5-registry-mutable.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-registry/"]
+plan_ref = "impl-plans/active/p5-pkg-registry.md"
+test_evidence = ["noko-registry::mutable mutable_new_workflow_id_enforces_d21_w6_09"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P5 package registry and work in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p5-registry-service.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-registry/"]
+plan_ref = "impl-plans/active/p5-pkg-registry.md"
+test_evidence = ["noko-registry::registry_service guarded_directory_update_bounds_the_current_and_replacement_raw_definitions"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P5 package registry and work in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p5-work-handover.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-work/"]
+plan_ref = "impl-plans/active/p5-work-runtime.md"
+test_evidence = ["noko-work::handover_request deferred_request_is_idempotent_and_does_not_cancel"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P5 package registry and work in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p5-work-logic.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-work/"]
+plan_ref = "impl-plans/active/p5-work-runtime.md"
+test_evidence = ["noko-work::completion blocking_finding_prevents_required_gate_completion"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P5 package registry and work in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p5-work-model.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-work/"]
+plan_ref = "impl-plans/active/p5-work-runtime.md"
+test_evidence = ["noko-work::placement local_then_sorted_workers_and_capacity"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P5 package registry and work in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p5-work-store.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-work/"]
+plan_ref = "impl-plans/active/p5-work-runtime.md"
+test_evidence = ["noko-work::workstore_schema incompatible_generation_is_rejected_without_mutating_database_bytes"]
+
+# Legacy Ask GraphQL scope superseded by D25; see design-docs/specs/design-server-cli-bots-ask.md.
+[[row]]
+id = "vemna-plan:active:p6-graphql-ask.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P6 server GraphQL in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p6-graphql-engine.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/"]
+plan_ref = "impl-plans/active/p6-server-http-graphql.md"
+test_evidence = ["noko-graphql::preflight every_operation_and_original_root_name_constrain_scope"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P6 server GraphQL in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p6-graphql-schema.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/"]
+plan_ref = "impl-plans/active/p6-server-http-graphql.md"
+test_evidence = ["noko-graphql::sdl_contract mounted_schema_contracts"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P6 server GraphQL in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p6-graphql-registry.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/"]
+plan_ref = "impl-plans/active/p6-server-http-graphql.md"
+test_evidence = ["noko-graphql::workflow_registry_schema built_sdl_matches_implemented_inventory_on_every_profile"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P6 server GraphQL in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p6-server-http.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-server/"]
+plan_ref = "impl-plans/active/p6-server-http-graphql.md"
+test_evidence = ["noko-server::listener_unix unix_listener_mode_is_0600"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P6 server GraphQL in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p6-server-passkey.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-server/"]
+plan_ref = "impl-plans/active/p6-server-http-graphql.md"
+test_evidence = ["noko-server::passkeys device_exchange_requires_signed_assertion_and_its_secret_then_consumes_once"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli1-instance.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_instance disconnected_wait_does_not_block_server_shutdown"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli1-loop.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop loop_gate_exit_3"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli1-events-sources.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_events events_emit_deduplicates_payload_event_id_across_processes"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli3-serve.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_serve csrf_token_bootstrap_protects_browser_mutations_and_is_process_local"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli4-definition-versions.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_versions workflow_versions_paging_and_usage"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli4-task-handover.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_task_takeover snapshot_failure_fences_attempt"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli4-terminal-retention.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_gc_retention messages_retirement_blocks_resume_and_preserves_running"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 Meta S3 Web in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-meta-marketing-graph-reader.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/meta-marketing/read/"]
+plan_ref = "impl-plans/active/p3b-05-plugin-meta-marketing.md"
+test_evidence = ["noko-plugin-meta-read collect::tests::rejects_embedded_credential_in_cursor"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 Meta S3 Web in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-meta-marketing-journal-broker.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/meta-marketing/journal/"]
+plan_ref = "impl-plans/active/p3b-05-plugin-meta-marketing.md"
+test_evidence = ["noko-plugin-meta-journal brokered::tests::empty_head_is_denied_before_connecting"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 Meta S3 Web in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-meta-marketing-writer.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/meta-marketing/write/"]
+plan_ref = "impl-plans/active/p3b-05-plugin-meta-marketing.md"
+test_evidence = ["noko-plugin-meta-write pipeline::tests::broker_failure_prevents_physical_dispatch"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 Meta S3 Web in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-meta-marketing-amendments.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/meta-marketing/catalog/"]
+plan_ref = "impl-plans/active/p3b-05-plugin-meta-marketing.md"
+test_evidence = ["noko-plugin-meta-catalog tests::tier_projections_use_the_expected_http_method"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 Meta S3 Web in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-s3-backends.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/s3/backend-posix/"]
+plan_ref = "impl-plans/active/p3b-11b-s3-backend-posix.md"
+test_evidence = ["noko-plugin-s3-backend-posix::backend conditional_ranges_and_close"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 Meta S3 Web in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-s3-server.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/s3/server/"]
+plan_ref = "impl-plans/active/p3b-11d-s3-app-server.md"
+test_evidence = ["noko-plugin-s3-server::limits_shutdown excessive_header_count_is_rejected_below_byte_limit"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 Meta S3 Web in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p3-s3-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/s3/core/"]
+plan_ref = "impl-plans/active/p3b-11-plugin-s3.md"
+test_evidence = ["noko-plugin-s3-core tests::crc_vector"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 Meta S3 Web in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-web.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/web/core/"]
+plan_ref = "impl-plans/active/p3b-09-plugin-web.md"
+test_evidence = ["noko-plugin-web-core config::tests::precedence_and_private_exclusive_init"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P3 Meta S3 Web in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-web-amendments.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/web/core/"]
+plan_ref = "impl-plans/active/p3b-09-plugin-web.md"
+test_evidence = ["noko-plugin-web-core config::tests::precedence_and_private_exclusive_init"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-auth.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/core/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-core client::api_contract::message_reader_rejects_auth_and_oversized_responses"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-tokenfile.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/core/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-core client::api_contract::message_reader_rejects_auth_and_oversized_responses"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-core-config.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/core/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-core client::api_contract::message_reader_rejects_auth_and_oversized_responses"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-transport.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/core/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-core client::api_contract::message_reader_rejects_auth_and_oversized_responses"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-cli-commands.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/cli/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-cli tests::authorization_precedes_credentials"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-cli-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/cli/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-cli tests::authorization_precedes_credentials"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-cli-doctor.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/cli/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-cli tests::authorization_precedes_credentials"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-cli-hosted.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/cli/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-cli tests::authorization_precedes_credentials"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-cli-parser-help.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/cli/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-cli tests::authorization_precedes_credentials"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-cli-runner-graphql.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/cli/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-cli tests::authorization_precedes_credentials"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-cli-tiers-mailbox.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/cli/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-cli tests::authorization_precedes_credentials"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-cli-tiers-outbound.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/cli/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-cli tests::authorization_precedes_credentials"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-gql-runtime.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/cli/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-cli tests::authorization_precedes_credentials"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-gql-schema.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/cli/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-cli tests::authorization_precedes_credentials"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-service-gql.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/cli/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-cli tests::authorization_precedes_credentials"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-service.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/cli/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-cli tests::authorization_precedes_credentials"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-read-provider-files.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/read/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-read::confinement shipped_root_reads_from_pinned_parent_after_replacement"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-write-draft-send.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/draft/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-draft::http_contract draft_requests_and_query_encoding"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-write-draft.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/draft/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-draft::http_contract draft_requests_and_query_encoding"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-write-ingest.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/ingest/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-ingest::http_contract json_mutations_and_invalid_ids"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-write-mailbox-ingest.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/ingest/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-ingest::http_contract json_mutations_and_invalid_ids"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-write-mailbox.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/mailbox/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-mailbox::http_contract every_mutation_dispatches_expected_request"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-write-outbound.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/outbound/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-outbound tests::mime_encodes_utf8_and_wraps_payload"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-write-send.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/send/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-send::http_contract large_send_uses_resumable_media_and_enforces_cap"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli1-container.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_sandbox_container container_default_profile_and_runtime"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli1-entry-surface.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_inventory every_catalog_cli_path_maps_to_toplevel"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli1-events-serve.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_events events_emit_deduplicates_payload_event_id_across_processes"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli1-session-store.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_list_envelopes instance_and_loop_list_json_use_named_envelopes"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli3-session.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_list_envelopes instance_and_loop_list_json_use_named_envelopes"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli3-specialist.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_specialist_tracker conflicting_mapping_remains_uncertain"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli3-task.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_task task_handover_suspended_exit_5"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli4-run.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_run_instance default_identity_and_invalid_scope"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli4-validate-catalog.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow workflow_inspect_reads_local_definition"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli3-retention-storage.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: Gmail amendments in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p3-gmail-amendments.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/gmail/core/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-plugin-gmail-core config::tests::environment_aliases_prefer_canonical_and_reject_conflicts"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli1-data-addons.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-adapter/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-adapter::builtin_durable_queue concurrent_claims_are_serialized_and_receipts_are_bounded"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli2-addon-core-data.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-adapter/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-adapter::builtin_data_runtime authorized_builtin_reaches_real_adapter"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli2-addon-memory-persona.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-adapter/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-adapter::builtin_memory four_actions_persist_across_reopen_and_are_workflow_bound"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli2-addon-state.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-adapter/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-adapter::builtin_cache authored_exchange_checks_revision_scope_budget_and_reopen"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli2-addon-workflowops.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-adapter/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-adapter::builtin_routine authorized_routine_operations_survive_reopen_and_preserve_origin"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli3-publicweb.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-adapter/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-adapter::builtin_public_web authored_page_and_response_timing_honor_host_ceiling"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P6 services in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p6-adapter-agent.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-adapter/"]
+plan_ref = "impl-plans/active/p6-acp-agents-typed-providers.md"
+test_evidence = ["noko-adapter::agent_routes backend_mapping_is_exhaustive"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P6 services in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p6-addon-catalog.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-plugin/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-plugin::catalog_resolution_contract available_command_candidates_are_scoped_suppressed_and_ambiguous"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P6 services in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p6-events-contracts.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-events/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-events::validate accepts_distinct_ids_after_encoding"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P6 services in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p6-graphql-domains.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/"]
+plan_ref = "impl-plans/active/p6-server-http-graphql.md"
+test_evidence = ["noko-graphql::preflight every_operation_and_original_root_name_constrain_scope"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P6 services in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p6-server-distributed.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-distributed/"]
+plan_ref = "impl-plans/active/p4-distributed-controller-worker.md"
+test_evidence = ["noko-distributed::controller_lifecycle archived_completion_can_be_replayed"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P6 services in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p6-addon-package.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-pkg/"]
+plan_ref = "impl-plans/active/p5-pkg-registry.md"
+test_evidence = ["noko-pkg::manifest_contract current_manifest_binds_complete_typed_metadata_and_omits_only_self_referential_fields"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P6 services in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p6-telemetry-hook.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-observe/"]
+plan_ref = "impl-plans/active/p6-server-http-graphql.md"
+test_evidence = ["noko-observe::observe activity_boundaries_and_correlation"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run10-admin-declarations.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-analytics/core/"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-core::preflight preflight_rejects_wrong_tier_and_large_document"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run10-auth.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-analytics/core/"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-core::preflight preflight_rejects_wrong_tier_and_large_document"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run10-cli-frame.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-analytics/core/"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-core::preflight preflight_rejects_wrong_tier_and_large_document"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run10-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-analytics/core/"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-core::preflight preflight_rejects_wrong_tier_and_large_document"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run10-entries-boundary.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-analytics/core/"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-core::preflight preflight_rejects_wrong_tier_and_large_document"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run10-graphql-sdk.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-analytics/core/"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-core::preflight preflight_rejects_wrong_tier_and_large_document"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run10-read-declarations.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-analytics/core/"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-core::preflight preflight_rejects_wrong_tier_and_large_document"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run10-transport-engine.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-analytics/core/"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-core::preflight preflight_rejects_wrong_tier_and_large_document"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run10-write-declarations.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-analytics/core/"]
+plan_ref = "impl-plans/active/p3a-05-plugin-google-analytics.md"
+test_evidence = ["noko-plugin-ganalytics-core::preflight preflight_rejects_wrong_tier_and_large_document"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run11-googlecalendar-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-calendar/core/"]
+plan_ref = "impl-plans/active/p3a-07-plugin-google-calendar.md"
+test_evidence = ["noko-plugin-gcal-core graphql::tests::accepts_one_field_and_rejects_dynamic_features"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run11-googlecalendar-gql.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-calendar/core/"]
+plan_ref = "impl-plans/active/p3a-07-plugin-google-calendar.md"
+test_evidence = ["noko-plugin-gcal-core graphql::tests::accepts_one_field_and_rejects_dynamic_features"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run11-googlecalendar-service.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-calendar/core/"]
+plan_ref = "impl-plans/active/p3a-07-plugin-google-calendar.md"
+test_evidence = ["noko-plugin-gcal-core graphql::tests::accepts_one_field_and_rejects_dynamic_features"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run11-googlecalendar-write-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-calendar/core/"]
+plan_ref = "impl-plans/active/p3a-07-plugin-google-calendar.md"
+test_evidence = ["noko-plugin-gcal-core graphql::tests::accepts_one_field_and_rejects_dynamic_features"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run11-googledocs-cli-sdk.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-documents/core/"]
+plan_ref = "impl-plans/active/p3a-06-plugin-google-documents.md"
+test_evidence = ["noko-plugin-gdocs-core catalog::tests::catalog_sizes_and_authorization"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run11-googledocs-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-documents/core/"]
+plan_ref = "impl-plans/active/p3a-06-plugin-google-documents.md"
+test_evidence = ["noko-plugin-gdocs-core catalog::tests::catalog_sizes_and_authorization"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run11-googledocs-entries.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-documents/core/"]
+plan_ref = "impl-plans/active/p3a-06-plugin-google-documents.md"
+test_evidence = ["noko-plugin-gdocs-core catalog::tests::catalog_sizes_and_authorization"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run11-googledocs-ops.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-documents/core/"]
+plan_ref = "impl-plans/active/p3a-06-plugin-google-documents.md"
+test_evidence = ["noko-plugin-gdocs-core catalog::tests::catalog_sizes_and_authorization"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run11-googlemarketing-catalog-ads.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-marketing/core/"]
+plan_ref = "impl-plans/active/p3a-08-plugin-google-marketing.md"
+test_evidence = ["noko-plugin-gmarketing-core ads::wire_tests::mutation_wire_authenticates_and_parses_response"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run11-googlemarketing-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-marketing/core/"]
+plan_ref = "impl-plans/active/p3a-08-plugin-google-marketing.md"
+test_evidence = ["noko-plugin-gmarketing-core ads::wire_tests::mutation_wire_authenticates_and_parses_response"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run11-googlemarketing-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-marketing/core/"]
+plan_ref = "impl-plans/active/p3a-08-plugin-google-marketing.md"
+test_evidence = ["noko-plugin-gmarketing-core ads::wire_tests::mutation_wire_authenticates_and_parses_response"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run11-googlemarketing-publishers.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-marketing/core/"]
+plan_ref = "impl-plans/active/p3a-08-plugin-google-marketing.md"
+test_evidence = ["noko-plugin-gmarketing-core ads::wire_tests::mutation_wire_authenticates_and_parses_response"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run12-ocr-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-document-ocr/core/"]
+plan_ref = "impl-plans/active/p3a-10-plugin-google-document-ocr.md"
+test_evidence = ["noko-plugin-gocr-core catalog::tests::catalog_methods_and_classification"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run12-ocr-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/google-document-ocr/core/"]
+plan_ref = "impl-plans/active/p3a-10-plugin-google-document-ocr.md"
+test_evidence = ["noko-plugin-gocr-core catalog::tests::catalog_methods_and_classification"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run12-resend-cli-read.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/resend/core/"]
+plan_ref = "impl-plans/active/p3b-07-plugin-resend.md"
+test_evidence = ["noko-plugin-resend-core::transport eligible_requests_retry_at_most_three_times_on_original_url"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run12-resend-core-models.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/resend/core/"]
+plan_ref = "impl-plans/active/p3b-07-plugin-resend.md"
+test_evidence = ["noko-plugin-resend-core::transport eligible_requests_retry_at_most_three_times_on_original_url"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run12-resend-write.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/resend/core/"]
+plan_ref = "impl-plans/active/p3b-07-plugin-resend.md"
+test_evidence = ["noko-plugin-resend-core::transport eligible_requests_retry_at_most_three_times_on_original_url"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run12-thread-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/thread/read/"]
+plan_ref = "impl-plans/active/p3b-08-plugin-thread.md"
+test_evidence = ["noko-plugin-thread-read tests::endpoint_paths_and_constraints"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run12-thread-core-ops.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/thread/read/"]
+plan_ref = "impl-plans/active/p3b-08-plugin-thread.md"
+test_evidence = ["noko-plugin-thread-read tests::endpoint_paths_and_constraints"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run12-web-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/web/core/"]
+plan_ref = "impl-plans/active/p3b-09-plugin-web.md"
+test_evidence = ["noko-plugin-web-core config::tests::precedence_and_private_exclusive_init"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run12-web-core-scrape.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/web/core/"]
+plan_ref = "impl-plans/active/p3b-09-plugin-web.md"
+test_evidence = ["noko-plugin-web-core config::tests::precedence_and_private_exclusive_init"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run12-web-strategy-store-llm.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/web/core/"]
+plan_ref = "impl-plans/active/p3b-09-plugin-web.md"
+test_evidence = ["noko-plugin-web-core config::tests::precedence_and_private_exclusive_init"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run13-anydoc.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/anydoc/core/"]
+plan_ref = "impl-plans/active/p3b-12-plugin-anydoc.md"
+test_evidence = ["noko-plugin-anydoc-core tests::aliases_and_precedence_follow_policy"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run13-instagram-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/instagram/core/"]
+plan_ref = "impl-plans/active/p3b-04-plugin-instagram.md"
+test_evidence = ["noko-plugin-instagram-core config::tests::strict_config"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run13-instagram-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/instagram/core/"]
+plan_ref = "impl-plans/active/p3b-04-plugin-instagram.md"
+test_evidence = ["noko-plugin-instagram-core config::tests::strict_config"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run13-instagram-services.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/instagram/core/"]
+plan_ref = "impl-plans/active/p3b-04-plugin-instagram.md"
+test_evidence = ["noko-plugin-instagram-core config::tests::strict_config"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run13-meta-core-catalog.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/meta-marketing/catalog/"]
+plan_ref = "impl-plans/active/p3b-05-plugin-meta-marketing.md"
+test_evidence = ["noko-plugin-meta-catalog tests::tier_projections_use_the_expected_http_method"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run13-meta-journal.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/meta-marketing/catalog/"]
+plan_ref = "impl-plans/active/p3b-05-plugin-meta-marketing.md"
+test_evidence = ["noko-plugin-meta-catalog tests::tier_projections_use_the_expected_http_method"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run13-meta-reader-deleter.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/meta-marketing/catalog/"]
+plan_ref = "impl-plans/active/p3b-05-plugin-meta-marketing.md"
+test_evidence = ["noko-plugin-meta-catalog tests::tier_projections_use_the_expected_http_method"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run13-meta-trustedhead.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/meta-marketing/catalog/"]
+plan_ref = "impl-plans/active/p3b-05-plugin-meta-marketing.md"
+test_evidence = ["noko-plugin-meta-catalog tests::tier_projections_use_the_expected_http_method"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run13-meta-writer.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/meta-marketing/catalog/"]
+plan_ref = "impl-plans/active/p3b-05-plugin-meta-marketing.md"
+test_evidence = ["noko-plugin-meta-catalog tests::tier_projections_use_the_expected_http_method"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run13-tiktok-clients-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/tiktok-business/read/"]
+plan_ref = "impl-plans/active/p3b-06-plugin-tiktok-business.md"
+test_evidence = ["noko-plugin-tiktok-read tests::reports_are_bounded"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run10-run13 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run13-tiktok-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/tiktok-business/read/"]
+plan_ref = "impl-plans/active/p3b-06-plugin-tiktok-business.md"
+test_evidence = ["noko-plugin-tiktok-read tests::reports_are_bounded"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run04-distributed-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-distributed/"]
+plan_ref = "impl-plans/active/p4-distributed-controller-worker.md"
+test_evidence = ["noko-distributed::controller_lifecycle archived_completion_can_be_replayed"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run04-distributed-worker.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-distributed/"]
+plan_ref = "impl-plans/active/p4-distributed-controller-worker.md"
+test_evidence = ["noko-distributed::worker_events worker_relays_adapter_events_before_completing"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run04-sessionstore-finish.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-store-sqlite/"]
+plan_ref = "impl-plans/active/p4-session-store.md"
+test_evidence = ["noko-store-sqlite::schema new_store_initializes_generation_fourteen"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run04-surface.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-surface/"]
+plan_ref = "impl-plans/active/p4-specialist-surface-observe.md"
+test_evidence = ["noko-surface::catalog_plugin_rows dispatched_plugin_commands_are_cataloged"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:run04-distributed-controller-and-archtest.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-distributed/"]
+plan_ref = "impl-plans/active/p4-distributed-controller-worker.md"
+test_evidence = ["noko-distributed::controller_lifecycle archived_completion_can_be_replayed"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:run04-observe.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-observe/"]
+plan_ref = "impl-plans/active/p4-specialist-surface-observe.md"
+test_evidence = ["noko-observe::observe activity_boundaries_and_correlation"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:run04-specialist-store.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-specialist/"]
+plan_ref = "impl-plans/active/p4-specialist-surface-observe.md"
+test_evidence = ["noko-specialist::store_dispatch concurrent_claims_obey_owner_capacity"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run05-runevent-stall.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-node-stall-recovery.md"
+test_evidence = ["noko-runner::stall_ingress ingress_prevents_false_exhaustion_on_delivery_timeout_while_receipt_is_pending"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run05-runner-core-loop.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-runner-core.md"
+test_evidence = ["noko-runner::entry_step absent_entry_step_keeps_first_step"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run05-runner-stall-watchdog.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-node-stall-recovery.md"
+test_evidence = ["noko-runner::stall_ingress ingress_prevents_false_exhaustion_on_delivery_timeout_while_receipt_is_pending"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run06a-fanout.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-runner-nested-fanout.md"
+test_evidence = ["noko-runner::fanout_external completed_fanout_child_can_be_resumed"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run06a-gitfinal-cancel.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-runner-nested-fanout.md"
+test_evidence = ["noko-runner::git_identity_runner durable_git_is_staged_once_and_settled_with_snapshot"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run06a-loop-policy.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-loop/"]
+plan_ref = "impl-plans/active/p4-loop-convergence.md"
+test_evidence = ["noko-loop::behavior convergence_matches_formal_traces"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run06a-nested-recovery.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-runner-nested-fanout.md"
+test_evidence = ["noko-runner::fanout_external completed_fanout_child_can_be_resumed"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run06a-publication-hooks.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-session/"]
+plan_ref = "impl-plans/active/p4-runner-core.md"
+test_evidence = ["noko-session::publication invalid_routed_value_is_not_staged_or_committed"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run06a-rerun-history.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-runner-nested-fanout.md"
+test_evidence = ["noko-runner::rerun_capture monitored_agent_history_is_persisted_and_preservable"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run04-run06a in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run06a-runner-loop-wiring.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-runner-core.md"
+test_evidence = ["noko-runner::entry_step absent_entry_step_keeps_first_step"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p4-core-sessionstore-rows.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-store-sqlite/"]
+plan_ref = "impl-plans/active/p4-session-store.md"
+test_evidence = ["noko-store-sqlite::nested_phase4b publication_rollbacks_and_replays_are_atomic"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p4-core-specialist-store.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-specialist/"]
+plan_ref = "impl-plans/active/p4-specialist-surface-observe.md"
+test_evidence = ["noko-specialist::store_dispatch concurrent_claims_obey_owner_capacity"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p4-core-surface-observe.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-surface/"]
+plan_ref = "impl-plans/active/p4-specialist-surface-observe.md"
+test_evidence = ["noko-surface::catalog_plugin_rows dispatched_plugin_commands_are_cataloged"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p4-core-contracts.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-session/"]
+plan_ref = "impl-plans/active/p4a-04-noko-session.md"
+test_evidence = ["noko-session::phase4b_contracts child_snapshots_are_sorted_and_scoped"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p4-core-model-contracts.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-session/"]
+plan_ref = "impl-plans/active/p4a-04-noko-session.md"
+test_evidence = ["noko-session::phase4b_contracts child_snapshots_are_sorted_and_scoped"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p4-core-model-evaluation.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-workflow/"]
+plan_ref = "impl-plans/active/p4-workflow-model-validate.md"
+test_evidence = ["noko-workflow::fanout_write_ownership change_tracking_inline_limit_accepts_only_inclusive_bounds"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p4-core-schedule-retention.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-retention/"]
+plan_ref = "impl-plans/active/p5-04-noko-retention.md"
+test_evidence = ["noko-retention::executor_run dry_run_is_read_only_and_live_run_skips_mismatched_pending"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p4-core-validate-raw.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-workflow/"]
+plan_ref = "impl-plans/active/p4-workflow-model-validate.md"
+test_evidence = ["noko-workflow::validate_upstream_keys defaults_only_settings_are_unknown_on_typed_steps"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P4 core in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p4-core-validate-semantic.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-workflow/"]
+plan_ref = "impl-plans/active/p4-workflow-model-validate.md"
+test_evidence = ["noko-workflow::fanout_write_ownership change_tracking_inline_limit_accepts_only_inclusive_bounds"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 worker and transactions in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli1-addon-worker.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::run_hidden_worker hidden_worker_signal_cancels_read"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 worker and transactions in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli4-dirtxn-engine.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-dirtxn/"]
+plan_ref = "impl-plans/active/p5-dirtxn-retention.md"
+test_evidence = ["noko-dirtxn::recovery generation_chain_requires_contiguous_monotonic_records"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 worker and transactions in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli4-dirtxn-journal.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-dirtxn/"]
+plan_ref = "impl-plans/active/p5-dirtxn-retention.md"
+test_evidence = ["noko-dirtxn::journal generations_are_immutable_contiguous_and_absorbing"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli1-gateway.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-plugin/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-plugin::command_launch_contract authorized_action_runs_without_ipc"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli2-addon-apple.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-adapter/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-adapter::native_apple_container binding_apple_nodes_requires_admission_and_dispatches_both_forms"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli2-addon-collect.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-adapter/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-adapter::web_authored_launch registered_web_collect_dispatches_authored_synthetic_request"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli2-addon-gateways.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-plugin/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-plugin::command_launch_contract authorized_action_runs_without_ipc"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli3-addon-resolver.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-plugin/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-plugin::catalog_resolution_contract available_command_candidates_are_scoped_suppressed_and_ambiguous"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli3-sandbox.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-plugin/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-plugin::launcher_contract actual_seatbelt_launches_readonly_actions_events_and_startups_and_redacts"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli4-web-collect.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-adapter/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-adapter::web_authored_launch registered_web_collect_dispatches_authored_synthetic_request"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 built-in plugins in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli4-x-youtube-collect.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-adapter/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-adapter::x_reader_launch_smoke real_x_digest_reader_through_workflow_adapter"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:w0-aiagents-cli-env.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/ai-agents/noko-ai-agents/"]
+plan_ref = "impl-plans/active/p2-aiagents-agent-cli-embed.md"
+test_evidence = ["noko-ai-agents::cli_and_usage cli::permissions_and_agent_conflict_in_either_order_before_session"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:w0-aiagents-closure.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/ai-agents/noko-ai-agents/"]
+plan_ref = "impl-plans/active/p2-07-http-vendors.md"
+test_evidence = ["noko-ai-agents::http_vendors anthropic_headers_and_thinking_are_forwarded"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:w0-distributed-executors.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-distributed/"]
+plan_ref = "impl-plans/active/p4-distributed-controller-worker.md"
+test_evidence = ["noko-distributed::worker_direct operator_adapter_executes_non_plugin_typed_and_raw_with_default_denial"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:w0-distributed-store-controller.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-distributed/"]
+plan_ref = "impl-plans/active/p4-distributed-controller-worker.md"
+test_evidence = ["noko-distributed::controller_lifecycle durable_claim_complete_replay_and_cancel_acknowledgement"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:w0-s3-closure.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/s3/core/"]
+plan_ref = "impl-plans/active/p3b-11-plugin-s3.md"
+test_evidence = ["noko-plugin-s3-core tests::crc_vector"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:w0-sessionstore-closure.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-store-sqlite/"]
+plan_ref = "impl-plans/active/p4-session-store.md"
+test_evidence = ["noko-store-sqlite::schema new_store_initializes_generation_fourteen"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:w0-sqlitex-genprobe.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/foundation/noko-sqlitex/"]
+plan_ref = "impl-plans/active/p0-09-noko-sqlitex.md"
+test_evidence = ["noko-sqlitex::regressions neutral_probe_succeeds_on_immutable_read_only_connection"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P1 gateway kit in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p1-gatewaykit-builders.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/sdk/noko-tool-kit/"]
+plan_ref = "impl-plans/active/p1-gatewaykit-graphql.md"
+test_evidence = ["noko-tool-kit::catalog_search_builders envelope_preserves_data_on_mixed_shapes"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P1 gateway kit in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p1-gatewaykit-catalog.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/sdk/noko-tool-kit/"]
+plan_ref = "impl-plans/active/p1-gatewaykit-graphql.md"
+test_evidence = ["noko-tool-kit::catalog_search_builders operation_lookup_is_kind_scoped"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P1 gateway kit in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p1-gatewaykit-graphql.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/sdk/noko-tool-kit/"]
+plan_ref = "impl-plans/active/p1-gatewaykit-graphql.md"
+test_evidence = ["noko-tool-kit graphql::runtime::tests::concurrent_queries_are_bounded"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-binaries-conformance.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["bins/noko-gmail-reader/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-gmail-reader::cli_end_to_end denied_tier_is_checked_before_credentials"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: run09 Gmail in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-binaries-release.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["bins/noko-gmail-reader/"]
+plan_ref = "impl-plans/active/p3a-04-plugin-gmail.md"
+test_evidence = ["noko-gmail-reader::cli_end_to_end denied_tier_is_checked_before_credentials"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P2 P6 Run11 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p2-aiagents-amendments.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/ai-agents/noko-ai-agents/"]
+plan_ref = "impl-plans/active/p2-aiagents-core-drivers.md"
+test_evidence = ["noko-ai-agents::core_contracts executable_alias_conflicts_are_rejected"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P2 P6 Run11 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p6-adapter-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-adapter/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-adapter::agent_routes backend_mapping_is_exhaustive"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P2 P6 Run11 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run11-cmd-packaging.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["bins/noko-google-calendar-reader/"]
+plan_ref = "impl-plans/active/p3a-07-plugin-google-calendar.md"
+test_evidence = ["noko-google-calendar-reader::capabilities typed_and_raw_commands_reach_local_mock"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: W0 environment and release in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:w0-env-archtest.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-archtest/"]
+plan_ref = "impl-plans/active/p0-08-workspace-deps-scaffolds.md"
+test_evidence = ["noko-archtest::boundaries imported_environment_calls_are_detected"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: W0 environment and release in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:w0-env-sites.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-archtest/"]
+plan_ref = "impl-plans/active/p0-08-workspace-deps-scaffolds.md"
+test_evidence = ["noko-archtest::boundaries unused_forbidden_environment_imports_are_rejected"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: W0 environment and release in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:w0-release-units.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-release-units/"]
+plan_ref = "impl-plans/active/p0-16-noko-release-units.md"
+test_evidence = ["noko-release-units::release workspace_relational_checks"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: W0 environment and release in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p0-release-tooling.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-release-units/"]
+plan_ref = "impl-plans/active/p0-16-noko-release-units.md"
+test_evidence = ["noko-release-units::release workspace_relational_checks"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: cutover process in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:px-cutover.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-audit/"]
+plan_ref = "impl-plans/active/p10-cutover-verification.md"
+test_evidence = ["noko-audit::audit_success audit_detects_removed_voice_and_host_rows_in_synthetic_ledger"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: cutover process in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:px-e2e.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-audit/"]
+plan_ref = "impl-plans/active/p10-cutover-verification.md"
+test_evidence = ["noko-audit::ledger_io cli_exit_codes_and_gate_logs"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: cutover process in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:px-lean-rollout.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-audit/"]
+plan_ref = "impl-plans/active/p10-cutover-verification.md"
+test_evidence = ["noko-audit::theorem_correspondence theorem_manifest_matches_lean"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: cutover process in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:px-live-verification.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-audit/"]
+plan_ref = "impl-plans/active/p10-cutover-verification.md"
+test_evidence = ["noko-audit::live_ledger committed_ledger_is_not_run"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: cutover process in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:px-performance.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-audit/"]
+plan_ref = "impl-plans/active/p10-cutover-verification.md"
+test_evidence = ["noko-audit::ledger_io cli_exit_codes_and_gate_logs"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: cutover process in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:px-security-review.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-audit/"]
+plan_ref = "impl-plans/active/p10-cutover-verification.md"
+test_evidence = ["noko-audit::ledger_io cli_exit_codes_and_gate_logs"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: cutover process in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:px-supply-chain.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-audit/"]
+plan_ref = "impl-plans/active/p10-cutover-verification.md"
+test_evidence = ["noko-audit::ledger_io cli_exit_codes_and_gate_logs"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: cutover process in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:px-docs.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-release-units/"]
+plan_ref = "impl-plans/active/p10-cutover-verification.md"
+test_evidence = ["noko-release-units::px_docs detects_missing_and_extra_pages"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: cutover process in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p10-completeness-audit.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-audit/"]
+plan_ref = "impl-plans/active/p10-cutover-verification.md"
+test_evidence = ["noko-audit::audit_success audit_detects_removed_voice_and_host_rows_in_synthetic_ledger"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:w0-memory-refusal.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-memory/"]
+plan_ref = "impl-plans/active/p4a-03-noko-memory.md"
+test_evidence = ["noko-memory::cache reserved_and_foreign_stores_are_refused"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli1-ops-commands.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_environment environment_paths_match_catalog"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli2-options-commands.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_inventory every_catalog_cli_path_maps_to_toplevel"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli3-kernel.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_help global_help_omits_hidden_and_superseded"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli3-scoped.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_routine completing_routine_deactivates_workflow"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli4-entry-coverage.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_inventory every_catalog_cli_path_maps_to_toplevel"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli4-resolve.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow workflow_inspect_reads_local_definition"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7 CLI in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli4-voice-tts.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_voice voice_help_stdout"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p9-conformance-examples.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-parity/"]
+plan_ref = "impl-plans/active/p9-lean-oracle-differential-tests.md"
+test_evidence = ["noko-parity::runner_fake_product bounded_run_signals_and_records_distinct_exit_class"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p9-conformance-riela-interop.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-parity/"]
+plan_ref = "impl-plans/active/p9-lean-oracle-differential-tests.md"
+test_evidence = ["noko-parity::compare comparator_applies_declared_ledger_terms_to_real_evidence"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p9-conformance-test-parity.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-parity/"]
+plan_ref = "impl-plans/active/p9-lean-oracle-differential-tests.md"
+test_evidence = ["noko-parity::ledger_parse ledgers_parse_and_have_unique_ids_and_decisions"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run09-parity-closeout.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-parity/"]
+plan_ref = "impl-plans/active/p9-lean-oracle-differential-tests.md"
+test_evidence = ["noko-parity::coverage_filters area_selection_scopes_overlay_errors_and_counts_all_rows"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7b bots in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7b-bots-activity.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-bot/"]
+plan_ref = "impl-plans/active/p7-bot-drone-orchestration.md"
+test_evidence = ["noko-bot::activity activity_text_redacted"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7b bots in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7b-bots-board-jobs.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-bot/"]
+plan_ref = "impl-plans/active/p7-bot-drone-orchestration.md"
+test_evidence = ["noko-bot::board board_total_order_laws"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7b bots in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7b-bots-core-store.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-bot/"]
+plan_ref = "impl-plans/active/p7-bot-drone-orchestration.md"
+test_evidence = ["noko-bot::store_slug delete_running_requires_force"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7b bots in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7b-bots-integration.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-bot/"]
+plan_ref = "impl-plans/active/p7-bot-drone-orchestration.md"
+test_evidence = ["noko-bot::ids bot_ids_roundtrip_and_reject_invalid"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7b bots in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7b-bots-runtime-jobs.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-bot/"]
+plan_ref = "impl-plans/active/p7-bot-drone-orchestration.md"
+test_evidence = ["noko-bot::jobs catch_up_at_most_30_oldest_first"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7b bots in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7b-bots-service.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-bot/"]
+plan_ref = "impl-plans/active/p7-bot-drone-orchestration.md"
+test_evidence = ["noko-bot::requests concurrent_resolve_single_winner"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P7b bots in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7b-catalog-core-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-modelcatalog/"]
+plan_ref = "impl-plans/active/p7-bot-drone-orchestration.md"
+test_evidence = ["noko-modelcatalog::merge merge_is_deterministic_under_permutation"]
+
+# Legacy flat bot command family superseded by D25; see design-docs/specs/command.md.
+[[row]]
+id = "vemna-plan:active:p7b-bots-cli.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: runner conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run05-adapter-followup.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-runner-core.md"
+test_evidence = ["noko-runner::scenario_interaction in_process_run_resumes_after_answers"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: runner conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run05-adapter-scenario.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-runner-core.md"
+test_evidence = ["noko-runner::scenario_interaction in_process_run_resumes_after_answers"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: runner conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run05-e2e-harness.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-runner-core.md"
+test_evidence = ["noko-runner::scenario_interaction in_process_run_resumes_after_answers"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: runner conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run05-runner-features.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-runner-core.md"
+test_evidence = ["noko-runner::entry_step absent_entry_step_keeps_first_step"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: runner conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run05-runner-testkit.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-runner-core.md"
+test_evidence = ["noko-runner::scenario_interaction in_process_run_resumes_after_answers"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: runner conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run05-stall-model-validate.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-node-stall-recovery.md"
+test_evidence = ["noko-runner::stall_ingress ingress_prevents_false_exhaustion_on_delivery_timeout_while_receipt_is_pending"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: runner conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run06a-cross-dynamic.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-runner-nested-fanout.md"
+test_evidence = ["noko-runner::fanout_external completed_fanout_child_can_be_resumed"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: runner conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run06a-nested-model-lift.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-runner-nested-fanout.md"
+test_evidence = ["noko-runner::fanout_external_nested external_cycle_and_depth_overflow_are_rejected_before_branch_effects"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: runner conformance in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p4-core-runner-conformance.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-runner/"]
+plan_ref = "impl-plans/active/p4-runner-core.md"
+test_evidence = ["noko-runner::scenario_interaction in_process_run_resumes_after_answers"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P6 services and W0 bots in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p6-sandbox-publicweb.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-publicweb/"]
+plan_ref = "impl-plans/active/p6-sandbox-publicweb.md"
+test_evidence = ["noko-publicweb address::tests::ipv4_cidr_boundaries_and_exceptions"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P6 services and W0 bots in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p6-graphql-bots-domain.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/"]
+plan_ref = "impl-plans/active/p6-server-http-graphql.md"
+test_evidence = ["noko-graphql::operator_control operator_scope_and_authenticated_owner"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P6 services and W0 bots in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p6-serving-viewer.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-server/"]
+plan_ref = "impl-plans/active/p6-server-http-graphql.md"
+test_evidence = ["noko-server::overview overview_is_actual_status_and_unconfigured_is_unavailable"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P6 services and W0 bots in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:w0-bots-closure.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-bot/"]
+plan_ref = "impl-plans/active/p7-bot-drone-orchestration.md"
+test_evidence = ["noko-bot::store_slug delete_running_requires_force"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: services and CLI integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p6-services-delta-amendments.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-server/"]
+plan_ref = "impl-plans/active/p6-server-http-graphql.md"
+test_evidence = ["noko-server::overview overview_is_actual_status_and_unconfigured_is_unavailable"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: services and CLI integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p6-services-integration.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-plugin/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-plugin::command_launch_contract authorized_action_runs_without_ipc"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: services and CLI integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli1-media.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-server/"]
+plan_ref = "impl-plans/active/p6-media-http-tts.md"
+test_evidence = ["noko-server::media_durability media_binding_store_reopens_in_another_process_and_preserves_first_winner"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: services and CLI integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli1-review.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-audit/"]
+plan_ref = "impl-plans/active/p10-cutover-verification.md"
+test_evidence = ["noko-audit::ledger_io cli_exit_codes_and_gate_logs"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: services and CLI integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli2-addon-git-ops.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-server/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-server builtin_execution::command_tests::git_commit_tests::catalog_runner_commit_replay_and_grant_refusals"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: services and CLI integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli2-addon-git-store.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-server/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-server builtin_execution::command_tests::git_commit_tests::transport::catalog_runner_transport_branch_creation_and_replay"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: services and CLI integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli3-addons.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-adapter/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-adapter::x_reader_launch_smoke real_x_digest_reader_through_workflow_adapter"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: services and CLI integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli3-delta.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_inventory every_catalog_cli_path_maps_to_toplevel"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: services and CLI integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli3-integration.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["src/commands/"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_serve_graphql_views served_views_match_cli_and_execute_over_loopback"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: native and web integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli1-native-bridge.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-adapter/"]
+plan_ref = "impl-plans/active/p6-sandbox-publicweb.md"
+test_evidence = ["noko-adapter::native_apple_container binding_apple_nodes_requires_admission_and_dispatches_both_forms"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: native and web integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli2-nativebridge-privateworkflow.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-server/"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-server workflow_ops::private_workflow::worker_tests::worker_roundtrip_matches_host_reply"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: native and web integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p7-cli4-web-editor.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-server/"]
+plan_ref = "impl-plans/active/p6-server-http-graphql.md"
+test_evidence = ["noko-server::assets deny_invalid_and_reserved_and_forward_other_routes"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: native and web integration in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:p9-containers-docs.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-release-units/"]
+plan_ref = "impl-plans/active/p10-cutover-verification.md"
+test_evidence = ["noko-release-units::px_docs detects_missing_and_extra_pages"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P0 foundation and Run00 release in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p0-foundation-extensions.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/foundation/noko-cliargs/"]
+plan_ref = "impl-plans/active/p0-foundation-cron-cliargs.md"
+test_evidence = ["noko-cliargs::cliargs arbitrary_post_terminator"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P0 foundation and Run00 release in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p0-foundation-seams.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/foundation/noko-httpx/"]
+plan_ref = "impl-plans/active/p0-foundation-http-retry.md"
+test_evidence = ["noko-httpx::httpx_conformance bounded_body_examples"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P0 foundation and Run00 release in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p0-foundation-scaffold.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/foundation/noko-buildinfo/"]
+plan_ref = "impl-plans/active/p0-foundation-workspace.md"
+test_evidence = ["noko-buildinfo tests::metadata_matches_version_and_format"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P0 foundation and Run00 release in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:run00-release-check.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-release-units/"]
+plan_ref = "impl-plans/active/p0-16-noko-release-units.md"
+test_evidence = ["noko-release-units::release workspace_relational_checks"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: golden and interop process in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p0-foundation-golden.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-parity/"]
+plan_ref = "impl-plans/active/p11-riela-e2e-parity.md"
+test_evidence = ["noko-parity::ledger_parse ledgers_parse_and_have_unique_ids_and_decisions"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: golden and interop process in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:run00-capture-driver.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-parity/"]
+plan_ref = "impl-plans/active/p11-riela-e2e-parity.md"
+test_evidence = ["noko-parity::ledger_parse ledgers_parse_and_have_unique_ids_and_decisions"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: golden and interop process in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:run00-captures-and-retire-dupes.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-parity/"]
+plan_ref = "impl-plans/active/p11-riela-e2e-parity.md"
+test_evidence = ["noko-parity::ledger_parse ledgers_parse_and_have_unique_ids_and_decisions"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: golden and interop process in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:run00-golden-contract.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-parity/"]
+plan_ref = "impl-plans/active/p11-riela-e2e-parity.md"
+test_evidence = ["noko-parity::ledger_parse ledgers_parse_and_have_unique_ids_and_decisions"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: golden and interop process in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:run00-provenance-core-foundation.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-parity/"]
+plan_ref = "impl-plans/active/p11-riela-e2e-parity.md"
+test_evidence = ["noko-parity::ledger_parse ledgers_parse_and_have_unique_ids_and_decisions"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: golden and interop process in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:run00-provenance-gateways-aiagents.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-parity/"]
+plan_ref = "impl-plans/active/p11-riela-e2e-parity.md"
+test_evidence = ["noko-parity::ledger_parse ledgers_parse_and_have_unique_ids_and_decisions"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: golden and interop process in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:run00-replay-gates-and-closure.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-parity/"]
+plan_ref = "impl-plans/active/p11-riela-e2e-parity.md"
+test_evidence = ["noko-parity::ledger_parse ledgers_parse_and_have_unique_ids_and_decisions"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: cross-cutting and W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:px-owner-decisions.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-audit/"]
+plan_ref = "impl-plans/active/p10-cutover-verification.md"
+test_evidence = ["noko-audit::ledger_io cli_exit_codes_and_gate_logs"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: cross-cutting and W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:px-registry-packages.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-pkg/"]
+plan_ref = "impl-plans/active/p5-pkg-registry.md"
+test_evidence = ["noko-pkg::lockfile_contract deterministic_current_and_trusted_digest"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: cross-cutting and W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:px-review-passes.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-audit/"]
+plan_ref = "impl-plans/active/p10-cutover-verification.md"
+test_evidence = ["noko-audit::ledger_io cli_exit_codes_and_gate_logs"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: cross-cutting and W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run04-formal-models.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-audit/"]
+plan_ref = "impl-plans/active/p9-lean-oracle-differential-tests.md"
+test_evidence = ["noko-audit::theorem_correspondence theorem_manifest_matches_lean"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: cross-cutting and W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:run12-webhooky-blocked.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/plugins/webhooky/verify/"]
+plan_ref = "impl-plans/active/p3b-10-plugin-webhooky.md"
+test_evidence = ["noko-plugin-webhooky-verify tests::check_order_and_no_store_touch"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: cross-cutting and W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:w0-handover-finalize.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-audit/"]
+plan_ref = "impl-plans/active/p10-cutover-verification.md"
+test_evidence = ["noko-audit::ledger_io cli_exit_codes_and_gate_logs"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: cross-cutting and W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:w0-provenance-references.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/tooling/noko-parity/"]
+plan_ref = "impl-plans/active/p11-riela-e2e-parity.md"
+test_evidence = ["noko-parity::ledger_parse ledgers_parse_and_have_unique_ids_and_decisions"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: cross-cutting and W0 in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:active:w0-routine-refusal.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/foundation/noko-routine/"]
+plan_ref = "impl-plans/active/p0-12-noko-routine.md"
+test_evidence = ["noko-routine::routine state_invariants"]
+
+# Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
+# Family mapping: P0 JSON in target/IMPL-07/evidence/P10-C2-VEMNA-PLANS/counts.md
+[[row]]
+id = "vemna-plan:completed:p0-foundation-json.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/core/noko-memory/"]
+plan_ref = "impl-plans/active/p4a-03-noko-memory.md"
+test_evidence = ["noko-memory::cache revision_matches_swift_json_encoder_golden"]
+
+# Desktop application plan deferred to Phase 8; shared features are traced separately.
+[[row]]
+id = "vemna-plan:active:p8-app-coverage.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# Desktop application plan deferred to Phase 8; shared features are traced separately.
+[[row]]
+id = "vemna-plan:active:p8-app-daemon.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# Desktop application plan deferred to Phase 8; shared features are traced separately.
+[[row]]
+id = "vemna-plan:active:p8-app-discovery.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# Desktop application plan deferred to Phase 8; shared features are traced separately.
+[[row]]
+id = "vemna-plan:active:p8-app-host-core.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# Desktop application plan deferred to Phase 8; shared features are traced separately.
+[[row]]
+id = "vemna-plan:active:p8-app-host-web.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# Desktop application plan deferred to Phase 8; shared features are traced separately.
+[[row]]
+id = "vemna-plan:active:p8-app-instance-importer.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# Desktop application plan deferred to Phase 8; shared features are traced separately.
+[[row]]
+id = "vemna-plan:active:p8-app-profile-settings.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# Desktop application plan deferred to Phase 8; shared features are traced separately.
+[[row]]
+id = "vemna-plan:active:p8-web-carryover.md"
+origin = "vemna"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []

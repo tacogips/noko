@@ -5,6 +5,12 @@ use noko_workflow::instance::configuration::Definition;
 use std::path::{Path, PathBuf};
 
 fn directory(home: &Path, cwd: &Path, scope: &str) -> Result<PathBuf, String> {
+    if let Some(root) = super::profile::current_root() {
+        return match scope {
+            "project" | "user" => Ok(root.join("instances").join(scope)),
+            _ => Err("invalid instance scope".into()),
+        };
+    }
     match scope {
         "project" => Ok(cwd.join(".noko/instances")),
         "user" => Ok(home.join(".noko/instances")),
@@ -60,6 +66,15 @@ pub(crate) fn get_with_workflow_scope(
     identity: &str,
     scope: &str,
 ) -> Result<(Definition, String), String> {
+    get_with_path(home, cwd, identity, scope)
+        .map(|(definition, workflow_scope, _)| (definition, workflow_scope))
+}
+pub(crate) fn get_with_path(
+    home: &Path,
+    cwd: &Path,
+    identity: &str,
+    scope: &str,
+) -> Result<(Definition, String, PathBuf), String> {
     let file = filename(identity)?;
     let scopes: &[&str] = if scope == "all" {
         &["project", "user"]
@@ -69,7 +84,10 @@ pub(crate) fn get_with_workflow_scope(
     for scope in scopes {
         let path = directory(home, cwd, scope)?.join(&file);
         match std::fs::symlink_metadata(&path) {
-            Ok(_) => return read_record(&path),
+            Ok(_) => {
+                let (definition, workflow_scope) = read_record(&path)?;
+                return Ok((definition, workflow_scope, path));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.to_string()),
         }

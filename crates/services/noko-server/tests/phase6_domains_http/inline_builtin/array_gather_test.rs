@@ -26,6 +26,7 @@ impl noko_session::PluginExecutor for WrongExecutor {
 struct Branches {
     source: AtomicUsize,
     work: AtomicUsize,
+    tail: AtomicUsize,
     interrupt: AtomicBool,
     interrupted_child: Mutex<Option<SessionId>>,
 }
@@ -66,6 +67,10 @@ impl StepExecutionDriver for Branches {
                     }
                     snapshot.variables["fanout"]["item"].clone()
                 }
+                "tail" => {
+                    self.tail.fetch_add(1, Ordering::SeqCst);
+                    json!({"tail": true})
+                }
                 _ => unreachable!(),
             };
             output.validate_in_session(step, snapshot, value)
@@ -83,27 +88,41 @@ impl StepExecutionDriver for Branches {
 
 #[tokio::test]
 async fn graphql_catalog_gather_publishes_authenticated_local_join() {
-    run_catalog_gather(true, false, true, false).await;
+    run_catalog_gather(true, false, true, false, false).await;
 }
 
 #[tokio::test]
 async fn graphql_catalog_gather_without_grant_does_not_claim() {
-    run_catalog_gather(false, false, true, false).await;
+    run_catalog_gather(false, false, true, false, false).await;
 }
 
 #[tokio::test]
 async fn graphql_catalog_gather_reopens_settled_child() {
-    run_catalog_gather(true, true, true, false).await;
+    run_catalog_gather(true, true, true, false, false).await;
 }
 
 #[tokio::test]
 async fn graphql_catalog_gather_denies_uncertain_child_stop() {
-    run_catalog_gather(true, true, false, false).await;
+    run_catalog_gather(true, true, false, false, false).await;
 }
 
 #[tokio::test]
 async fn graphql_catalog_rejects_unsupported_fanout_before_source_step() {
-    run_catalog_gather(true, false, true, true).await;
+    run_catalog_gather(true, false, true, true, false).await;
+}
+
+/// A call-free run with a granted gather stops after the gather step completes
+/// and before the step that follows it; the resume runs only that step.
+#[tokio::test]
+async fn a_granted_gather_run_resumes_after_the_gather_step_completed() {
+    run_catalog_gather(true, false, true, false, true).await;
+}
+
+/// The same run with an ungranted gather is not launched: nothing could claim
+/// the gather step, so the run could not resume.
+#[tokio::test]
+async fn an_ungranted_gather_run_with_a_tail_step_is_not_launched() {
+    run_catalog_gather(false, false, true, false, true).await;
 }
 
 async fn run_catalog_gather(
@@ -111,6 +130,7 @@ async fn run_catalog_gather(
     interrupted: bool,
     trusted_stop: bool,
     unsupported: bool,
+    tail: bool,
 ) {
     let artifact_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../target/d20-array-gather-catalog-e2e");
@@ -121,9 +141,19 @@ async fn run_catalog_gather(
     let dir = root.join("temporary-workflows/fixture");
     std::fs::create_dir_all(&dir).unwrap();
     let mut definition = json!({"id":"fixture","nodes":[{"id":"src","kind":"agent"},{"id":"work","kind":"agent"},{"id":"join","kind":"plugin","pluginId":"noko/array-gather","config":{"groupId":"g"}}],"transitions":[{"fromStepId":"src","target":{"kind":"fanout","targetStepId":"work","joinStepId":"join","fanoutDecl":{"groupId":"g","itemsFrom":"/items","contextFrom":"/receipt"}}},{"fromStepId":"work","target":{"kind":"local","toStepId":"join"}}]});
+    if tail {
+        definition["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"tail","kind":"agent"}));
+        definition["transitions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"fromStepId":"join","target":{"kind":"local","toStepId":"tail"}}));
+    }
     if unsupported {
-        definition["transitions"][0]["target"]["fanoutDecl"]["changeTracking"] =
-            json!({"pathsFrom":"/paths"});
+        definition["transitions"][0]["target"]["fanoutDecl"]["writeOwnership"] =
+            json!({"mode":"isolated-workspace"});
     }
     std::fs::write(
         dir.join("workflow.json"),
@@ -290,6 +320,107 @@ async fn run_catalog_gather(
     )
     .finish();
     let principal = ExecutionPrincipal::for_test("owner", Scope::Operate, true);
+    if tail && granted {
+        // The step after the gather cannot be admitted: the run stops with the
+        // gather step complete and nothing of the tail step run.
+        store
+            .immediate_transaction(|tx| {
+                tx.connection()
+                    .execute_batch(
+                        "CREATE TRIGGER synthetic_crash BEFORE INSERT ON workflow_attempt_proofs \
+                         WHEN NOT EXISTS(SELECT 1 FROM workflow_local_fanout_child_claims WHERE child_session_id=NEW.session_id) \
+                         AND (SELECT COUNT(*) FROM workflow_attempt_proofs WHERE session_id=NEW.session_id)>=2 \
+                         BEGIN SELECT RAISE(ABORT, 'synthetic crash'); END;",
+                    )
+                    .map_err(|error| noko_session::StoreError::Backend(error.to_string()))
+            })
+            .unwrap();
+        let response = schema
+            .execute(Request::new("mutation { executeWorkflow(input: {workflowName: \"fixture\", maxSteps: 6}) { sessionId status } }").data(principal.clone()))
+            .await;
+        assert!(
+            !response.errors.is_empty(),
+            "the synthetic crash must stop the run"
+        );
+        store
+            .immediate_transaction(|tx| {
+                tx.connection()
+                    .execute_batch("DROP TRIGGER synthetic_crash;")
+                    .map_err(|error| noko_session::StoreError::Backend(error.to_string()))
+            })
+            .unwrap();
+        let (id, before): (SessionId, SessionSnapshot) = {
+            let ids: Vec<String> = store
+                .immediate_transaction(|tx| {
+                    let mut statement = tx
+                        .connection()
+                        .prepare("SELECT session_id FROM workflow_runtime_snapshots WHERE parent_session_id IS NULL")
+                        .map_err(|error| noko_session::StoreError::Backend(error.to_string()))?;
+                    statement
+                        .query_map([], |row| row.get(0))
+                        .and_then(Iterator::collect)
+                        .map_err(|error| noko_session::StoreError::Backend(error.to_string()))
+                })
+                .unwrap();
+            assert_eq!(ids.len(), 1);
+            let id = SessionId::new(ids[0].clone()).unwrap();
+            let snapshot = store.load_owned_snapshot(&id, "owner").unwrap().unwrap().1;
+            (id, snapshot)
+        };
+        assert_eq!(before.status, noko_session::SessionStatus::Running);
+        let steps: Vec<_> = before
+            .executions
+            .iter()
+            .map(|e| e.step_id.to_string())
+            .collect();
+        assert_eq!(steps, ["src", "join"], "the gather step is complete");
+        assert_eq!(branches.tail.load(Ordering::SeqCst), 0);
+        drop(schema);
+        drop(provider);
+        let reopened = Arc::new(SqliteStore::from_database(schema::open(&root).unwrap()));
+        let provider = Arc::new(
+            SqliteExecutionProvider::new(reopened.clone(), composed, clock)
+                .with_local_routes()
+                .with_execution_locks(locks)
+                .with_direct_driver(
+                    noko_graphql::execution::DirectDriverRegistration::new(
+                        "fixture-branches-v1".into(),
+                        branches.clone(),
+                    )
+                    .unwrap(),
+                ),
+        );
+        let schema = Schema::build(
+            ExecutionQuery(provider.clone()),
+            ExecutionMutation(provider),
+            EmptySubscription,
+        )
+        .finish();
+        let query = format!(
+            "mutation {{ resumeSession(input: {{workflowId: \"fixture\", sessionId: \"{}\"}}) {{ sessionId status }} }}",
+            id.as_str()
+        );
+        let response = schema.execute(Request::new(query).data(principal)).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        let after = reopened
+            .load_owned_snapshot(&id, "owner")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(after.status, noko_session::SessionStatus::Completed);
+        let steps: Vec<_> = after
+            .executions
+            .iter()
+            .map(|e| e.step_id.to_string())
+            .collect();
+        assert_eq!(steps, ["src", "join", "tail"]);
+        // The completed steps did not run again.
+        assert_eq!(after.executions[..2], before.executions[..]);
+        assert_eq!(branches.source.load(Ordering::SeqCst), 1);
+        assert_eq!(branches.work.load(Ordering::SeqCst), 2);
+        assert_eq!(branches.tail.load(Ordering::SeqCst), 1);
+        return;
+    }
     let response = schema.execute(Request::new("mutation { executeWorkflow(input: {workflowName: \"fixture\", maxSteps: 5}) { sessionId status } }").data(principal)).await;
     if unsupported {
         assert!(
@@ -323,6 +454,14 @@ async fn run_catalog_gather(
     }
     if !granted {
         assert!(!response.errors.is_empty());
+        // Refused at launch, naming the step and kind: nothing could claim it.
+        let message = &response.errors[0].message;
+        assert!(
+            message.contains("Step 'join'")
+                && message.contains("array-gather add-on without a host grant")
+                && message.contains("cannot run under a durable claim"),
+            "{message}"
+        );
         assert_eq!(branches.work.load(Ordering::SeqCst), 0);
         return;
     }
@@ -388,6 +527,23 @@ async fn run_catalog_gather(
             "mutation {{ resumeSession(input: {{workflowId: \"fixture\", sessionId: \"{}\"}}) {{ sessionId status }} }}",
             parent_id.as_str()
         );
+        if !trusted_stop {
+            // Resuming the running child session itself is refused for what it
+            // is, not as an interrupted git step.
+            let direct = format!(
+                "mutation {{ resumeSession(input: {{workflowId: \"fixture\", sessionId: \"{}\"}}) {{ sessionId status }} }}",
+                child_id.as_str()
+            );
+            let refused = schema
+                .execute(Request::new(direct).data(principal.clone()))
+                .await;
+            assert!(!refused.errors.is_empty(), "a child resume must be refused");
+            assert!(
+                !format!("{:?}", refused.errors).contains("interrupted git step"),
+                "{:?}",
+                refused.errors
+            );
+        }
         let response = schema.execute(Request::new(query).data(principal)).await;
         if !trusted_stop {
             assert!(

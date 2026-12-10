@@ -227,7 +227,16 @@ async fn no_symlinks_in_roots_or_files_even_inside_root() {
 #[tokio::test]
 async fn head_uses_bounded_metadata_and_keeps_the_original_root_pinned() {
     const ASSET_CAP: u64 = 64 * 1024 * 1024;
-    let temp = tempfile::tempdir().unwrap();
+    // Unix socket paths have a small platform limit; the suite's TMPDIR can be long.
+    let short_temp_root = if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/tmp"
+    };
+    let temp = tempfile::Builder::new()
+        .prefix("nk-")
+        .tempdir_in(short_temp_root)
+        .unwrap();
     let base = temp.path().canonicalize().unwrap();
     let root = base.join("assets");
     make_root(&root, "original");

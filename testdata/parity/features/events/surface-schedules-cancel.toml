@@ -1,0 +1,40 @@
+id = "feat-surface-events-schedules-cancel-470cfe0b"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/events"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/event-root"
+paths = ["**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["events", "schedules", "cancel", "synthetic-missing", "--event-root", "${fixture}/event-root", "--output", "json"]
+args_noko = ["events", "schedules", "cancel", "synthetic-missing", "--output", "json", "--event-root", "${fixture}/event-root"]
+difference = "DIFF-EVENTS-SCHEDULES-REFUSAL-CANCEL"
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/event-root"
+paths = ["**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2
+
+[[compare]]
+projection = "/steps/1/stderr"
+rule = "noko-contract"
+

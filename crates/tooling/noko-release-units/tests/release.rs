@@ -32,7 +32,7 @@ fn live_and_mutated_catalog() {
             m.units.iter().map(|u| u.binaries.len()).sum::<usize>(),
             m.units.iter().map(|u| u.formulas.len()).sum::<usize>()
         ),
-        (24, 59, 58)
+        (25, 61, 60)
     );
     assert_eq!(
         m.units
@@ -52,6 +52,26 @@ fn live_and_mutated_catalog() {
         .tier_forbids
         .clear();
     assert!(validate_manifest(&bad).is_err());
+    let mut bad = m.clone();
+    bad.units
+        .iter_mut()
+        .find(|u| u.name == "noko-pdf")
+        .unwrap()
+        .tier_forbids
+        .clear();
+    assert!(validate_manifest(&bad).is_err());
+    for required in ["noko-plugin-pdf-write", "noko-plugin-pdf-cli-full"] {
+        let mut bad = m.clone();
+        bad.units
+            .iter_mut()
+            .find(|u| u.name == "noko-pdf")
+            .unwrap()
+            .tier_forbids
+            .get_mut("noko-pdf-reader")
+            .unwrap()
+            .retain(|rule| rule != required);
+        assert!(validate_manifest(&bad).is_err(), "missing {required}");
+    }
     let mut bad = m.clone();
     bad.units
         .iter_mut()
@@ -132,6 +152,8 @@ fn homebrew_rendering() {
         "noko-x-reader",
         "noko-webhooky",
         "noko-anydoc",
+        "noko-pdf-reader",
+        "noko-pdf",
         "noko-apple",
     ] {
         let output = render_formula(&m, name, "1.0", "https://example.org", &checksums).unwrap();

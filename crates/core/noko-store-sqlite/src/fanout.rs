@@ -41,6 +41,9 @@ pub struct FanoutJoinWave {
     /// Authored destination resolved by the runner; legacy waves omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join_step_id: Option<StepId>,
+    /// Whether the authored wave uses a shared workspace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_workspace: bool,
 }
 /// Terminal journal payload format used by this publication contract.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -304,6 +307,11 @@ impl SqliteStore {
                 payload: json!({"fanoutJoin": join}),
                 created_order,
                 created_at: next.updated_at,
+                transition_condition: result
+                    .metadata
+                    .get("selectedTransitionLabel")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
             });
             session::save_claimed_authorized(tx, &delivered, false, None)?;
             let changed = tx.connection().execute(
@@ -454,7 +462,10 @@ fn publish(tx: &Tx<'_>, key: &FanoutJoinKey) -> Result<Value, StoreError> {
             json!({"index":index,"status":receipt.status,"item":b.item,"output":receipt.output}),
         );
     }
-    let join = json!({"groupId":key.group_id,"allBranchesCompleted":complete,"branches":branches,"context":wave.context});
+    let mut join = json!({"groupId":key.group_id,"allBranchesCompleted":complete,"branches":branches,"context":wave.context});
+    if wave.shared_workspace {
+        join["writeOwnership"] = json!({"mode": "shared-workspace", "isolated": false});
+    }
     let canonical = String::from_utf8(bytes(&join)?).map_err(backend)?;
     if let Some(old) = old {
         return if old == canonical {

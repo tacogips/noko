@@ -393,3 +393,23 @@ failure behavior, and redirect refusal. The X write suite passed 38 tests
 locked and offline; evidence is in `target/media-wire-verification/`.
 The separately opted-in live X smoke remains read-only; no live upload or
 post was performed.
+
+### Session: 2026-12-03 — P11-REST-X-UPLOAD
+
+Consolidated the attachment and OAuth 1 chunked upload paths on the shared
+upload engine. Processing now polls STATUS with bounded attempts and delay;
+segments remain bounded and observable source-size mismatches prevent finalization.
+The pinned-file reader caps reads at the admitted size, so subsequent file growth
+is not observable by the engine and remains unresolved. The OpenAPI multipart upload uses the shared bounded reader. Added synthetic
+loopback coverage for provider-stage failures and processing failure, plus
+source-size and polling-bound tests. Verification evidence is recorded under
+`target/IMPL-07/evidence/P11-REST-X-UPLOAD/`.
+
+### Session: 2026-12-03 — P11-REST-X-UPLOAD review repair
+
+Restored the direct-message processing delay behavior with a per-transport
+polling cap: direct messages allow up to 60 seconds while posts and legacy
+uploads retain the five-second cap. Restored the writer timing assertions and
+added coverage for the configurable cap and error mappings. The pinned-reader
+file-growth limitation remains open as described above. Verification is recorded
+in the P11-REST-X-UPLOAD evidence directory.

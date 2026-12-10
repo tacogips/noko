@@ -14,6 +14,8 @@ pub enum ContainerCreateError {
 
 mod hooks;
 #[cfg(unix)]
+mod identity_read;
+#[cfg(unix)]
 mod ops;
 mod path;
 #[cfg(unix)]

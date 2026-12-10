@@ -35,6 +35,7 @@ async fn assert_blocked(runner: &dyn ProcessRunner, cli: &std::path::Path) {
         working_dir: root,
         read_paths: vec![],
         write_paths: vec![],
+        deny_write_paths: Vec::new(),
         credential_paths: vec![],
         environment: HashMap::new(),
     };
@@ -109,6 +110,21 @@ fn apple_blocked_on_linux_cfg() {
         assert!(admitted(runtime, HostOs::Linux, false));
         assert!(!admitted(runtime, HostOs::Macos, true));
         assert!(!admitted(runtime, HostOs::Other, true));
+    }
+}
+
+#[test]
+fn mountless_route_admits_docker_on_macos_and_linux_only_without_mounts_or_ipc() {
+    use noko_sandbox::{HostOs, mountless_route_admitted as admitted};
+    assert!(admitted(ContainerRuntime::Docker, HostOs::Macos, 0, false));
+    assert!(admitted(ContainerRuntime::Docker, HostOs::Linux, 0, false));
+    assert!(admitted(ContainerRuntime::Podman, HostOs::Linux, 0, false));
+    assert!(!admitted(ContainerRuntime::Podman, HostOs::Macos, 0, false));
+    assert!(!admitted(ContainerRuntime::Docker, HostOs::Other, 0, false));
+    for os in [HostOs::Macos, HostOs::Linux, HostOs::Other] {
+        assert!(!admitted(ContainerRuntime::AppleContainer, os, 0, false));
+        assert!(!admitted(ContainerRuntime::Docker, os, 1, false));
+        assert!(!admitted(ContainerRuntime::Docker, os, 0, true));
     }
 }
 
@@ -597,6 +613,7 @@ async fn launch_rebinds_cli_identity() {
         working_dir: work,
         read_paths: vec![],
         write_paths: vec![],
+        deny_write_paths: Vec::new(),
         credential_paths: vec![],
         environment: HashMap::new(),
     };
@@ -651,15 +668,21 @@ impl AdmittedFixture {
         )
         .await
         .unwrap();
-        let temp = tempfile::tempdir().unwrap();
+        // Keep the required plugin socket below macOS's SUN_LEN limit even
+        // when the test runner supplies the canonical project TMPDIR.
+        let temp = tempfile::Builder::new()
+            .prefix("")
+            .rand_bytes(1)
+            .tempdir()
+            .unwrap();
         let root = temp.path().canonicalize().unwrap();
         let host = HostPaths {
-            app_root: root.join("app"),
+            app_root: root.clone(),
             owner_home: root.join("owner"),
             state_dir: root.join("state"),
         };
         let work = root.join("work");
-        for dir in [&host.app_root, &host.owner_home, &host.state_dir, &work] {
+        for dir in [&host.owner_home, &host.state_dir, &work] {
             std::fs::create_dir(dir).unwrap();
         }
         for name in ["home", "tmp"] {
@@ -701,6 +724,7 @@ impl AdmittedFixture {
             working_dir: work,
             read_paths: vec![],
             write_paths: vec![],
+            deny_write_paths: Vec::new(),
             credential_paths: vec![],
             environment: HashMap::new(),
         };
@@ -776,7 +800,7 @@ async fn apple_plugin_ipc_blocked() {
     assert!(
         error
             .to_string()
-            .contains("plugin IPC is unavailable in Apple Container")
+            .contains("plugin IPC unavailable in Apple Container")
     );
     assert!(
         runner

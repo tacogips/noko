@@ -28,11 +28,12 @@ rust_cache = '''
 # It is pinned explicitly so a stale per-project CARGO_HOME inherited from an
 # older shell or agent process cannot repoint the shared toolchain symlink.
 CARGO_HOME = "{{ env.HOME }}/.cargo"
-# Resolve relative overrides from the project root and preserve absolute overrides.
-CARGO_BUILD_BUILD_DIR = '{{ env.CARGO_BUILD_BUILD_DIR | default(value=env.HOME ~ "/builds/rust-targets/{workspace-path-hash}", boolean=true) }}'
 PRE_COMMIT_HOME = "{{ vars.project_tool_cache }}/pre-commit"
+# Resolve relative overrides from the project root and preserve absolute overrides.
 SCCACHE_DIR = '{{ [config_root, env.SCCACHE_DIR | default(value=vars.rust_cache ~ "/sccache", boolean=true)] | join_path }}'
-RUSTC_WRAPPER = "sccache"
+# NOKO_SCCACHE=0 runs rustc without the wrapper (empty RUSTC_WRAPPER means none to
+# cargo); used when a sandboxed sccache server cannot materialise cached outputs.
+RUSTC_WRAPPER = '{% if env.NOKO_SCCACHE is defined and env.NOKO_SCCACHE == "0" %}{% else %}sccache{% endif %}'
 CARGO_TERM_QUIET = "true"
 
 [[hooks.enter]]
@@ -58,8 +59,16 @@ sccache = "latest"
 taplo = "latest"
 "cargo:cargo-nextest" = "latest"
 "cargo:cargo-audit" = "latest"
+"cargo:cargo-deny" = "0.19.0"
 gitleaks = "latest"
 pre-commit = "latest"
+# Agent CLIs driven by Noko's ACP/RPC agent backends (owner request 2026-12-03, D-P11-OPENROUTER).
+# Exact pins: these are third-party agents executed by tests and live opt-in verification.
+# aqua backends install checksum-verified GitHub release binaries (the npm backend's sigstore
+# provenance fetch fails with mise 2026.11.12: TUF "bad protocol version"; see D-P11-AGENTS-MISE).
+node = "26.12.1"
+"aqua:sst/opencode" = "2.4.3"
+"aqua:earendil-works/pi" = "1.7.0"
 
 [tools."github:leanprover/lean4"]
 version = "4.36.0"
@@ -88,6 +97,10 @@ description = "Build all Lean 4 specifications and proofs under formal/"
 dir = "{{ config_root }}/formal"
 run = "lake build"
 
+[tasks."formal:aeneas"]
+description = "Run the optional Aeneas bridge"
+run = "bash formal/scripts/aeneas.sh"
+
 [tasks."formal:verify"]
 description = "Run strict Lean integrity checks"
 dir = "{{ config_root }}/formal"
@@ -111,7 +124,19 @@ run = "cargo run"
 
 [tasks.test]
 description = "Run tests with nextest"
-run = "cargo nextest run"
+run = "cargo nextest run --features voice-test-support"
+
+[tasks."live:opencode-acp"]
+description = "Opt in: kinko exec --env OPENROUTER_API_KEY -- env NOKO_LIVE_OPENCODE=1 mise run --quiet live:opencode-acp"
+run = "sh crates/ai-agents/noko-ai-agents/tests/opencode-live-smoke.sh"
+
+[tasks."live:pi-rpc"]
+description = "Opt in: kinko exec --env OPENROUTER_API_KEY -- env NOKO_LIVE_PI=1 mise run --quiet live:pi-rpc"
+run = "sh crates/ai-agents/noko-ai-agents/tests/pi-live-smoke.sh"
+
+[tasks."live:openrouter-decisions"]
+description = "Opt in: kinko exec -- env NOKO_TEST_LIVE_OPENROUTER=1 mise run --quiet live:openrouter-decisions"
+run = "sh crates/ai-agents/noko-ai-agents/tests/openrouter-decisions-live-smoke.sh"
 
 [tasks."test:api"]
 description = "Run external API tests with loopback networking only"
@@ -154,15 +179,15 @@ sh scripts/test-external-api-offline.sh -p noko-server --lib -E 'test(catalog_ho
 
 [tasks.test-verbose]
 description = "Run tests with verbose output"
-run = "cargo nextest run --no-capture"
+run = "cargo nextest run --features voice-test-support --no-capture"
 
 [tasks.test-cargo]
 description = "Run tests with cargo test"
-run = "cargo test"
+run = "cargo test --features voice-test-support"
 
 [tasks.check]
-description = "Run cargo check"
-run = "cargo check"
+description = "Check the workspace and Phase 10 cutover gates"
+run = ["python3 scripts/p10/test-data-path-hygiene.py", "python3 scripts/p10/testdata-path-hygiene.py", "cargo check --workspace --locked --offline", "mise run p10:cutover"]
 
 [tasks.check-pkg]
 description = "Fast type-check for a single workspace package (skips codegen and linking)"
@@ -191,11 +216,11 @@ run = "CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift cargo +nightly build -Zcodege
 
 [tasks.test-cranelift]
 description = "Fast dev test run using nightly Cranelift codegen backend"
-run = "CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift cargo +nightly nextest run -Zcodegen-backend"
+run = "CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift cargo +nightly nextest run -Zcodegen-backend --features voice-test-support"
 
 [tasks.clippy]
 description = "Run clippy"
-run = "cargo clippy --all-targets -- -D warnings"
+run = "cargo clippy --all-targets --features voice-test-support -- -D warnings"
 
 [tasks.fmt]
 description = "Format code"
@@ -223,7 +248,7 @@ run = "cargo doc --no-deps --open"
 
 [tasks.audit]
 description = "Run security audit"
-run = "cargo audit"
+run = "cargo audit && cargo deny check advisories bans licenses sources"
 
 [tasks.ci]
 description = "Run all CI checks"
@@ -400,9 +425,99 @@ for mode in rootful-podman rootless-podman rootful-docker rootless-docker; do
   [[ $other =~ ^sha256:[0-9a-f]{64}$ && $other != "$loaded" ]] || { echo "Invalid scratch image ID: $other" >&2; result=1; continue; }
   if [[ $mode == rootless-podman ]]; then
     prefix=(systemd-run --user --scope --property=Delegate=yes --quiet)
-    engine_env+=(NOKO_MEDIA_SMOKE_CGROUPFS=1)
   fi
   logcmd "$evidence/smoke-$mode.log" limactl shell "$instance" -- "${prefix[@]}" env "${engine_env[@]}" NOKO_MEDIA_SMOKE_RUNTIME="$engine" NOKO_MEDIA_SMOKE_RUNNER="/usr/bin/$engine" NOKO_MEDIA_SMOKE_IMAGE="$loaded" NOKO_MEDIA_SMOKE_OTHER_IMAGE="$other" NOKO_MEDIA_SMOKE_COVER_MP3="$guest/cover.mp3" "$guest/test" --ignored container_media_tools --test-threads=1 --nocapture || result=1
 done
 exit "$result"
 '''
+
+[tasks."formal:oracle-build"]
+description = "Build the formal oracle"
+dir = "{{ config_root }}/formal"
+run = '"$(mise which lake)" build noko-oracle'
+
+[tasks."formal:vectors"]
+description = "Generate formal replay vectors and update the manifest"
+depends = ["formal:oracle-build"]
+run = '''#!/usr/bin/env bash
+set -e
+cargo run --locked --offline -p noko-formal-harness --bin noko-formal-vectors -- generate "$@" --oracle formal/.lake/build/bin/noko-oracle
+cargo run --locked --offline -p noko-formal-harness --bin noko-formal-vectors -- update-manifest
+'''
+
+[tasks."formal:test"]
+description = "Run formal harness tests against the oracle"
+depends = ["formal:oracle-build"]
+run = 'NOKO_FORMAL_ORACLE=1 NOKO_FORMAL_CASES="${NOKO_FORMAL_CASES:-256}" cargo nextest run --locked --offline -p noko-formal-harness'
+
+[tasks."formal:test-ci"]
+description = "Run the live formal harness with 1000 cases"
+run = 'NOKO_FORMAL_CASES=1000 mise run formal:test'
+
+[tasks."interop:capture"]
+description = "Manual live interop capture (requires riela and its checkout)"
+run = 'bash scripts/interop/capture.sh "$@"'
+
+[tasks."ci:formal"]
+description = "Run offline formal verification, integrity self-tests and optional Aeneas"
+run = '''#!/usr/bin/env bash
+set -euo pipefail
+mise run formal:verify
+bash formal/scripts/integrity-selftest.sh
+mise run formal:test-ci
+mise run formal:aeneas
+'''
+
+[tasks."parity:baseline"]
+description = "Run parity baseline"
+run = '''#!/usr/bin/env bash
+set -o pipefail
+mkdir -p target/parity
+CARGO_TERM_QUIET=true cargo run --locked --offline -p noko-parity --bin noko-parity -- baseline "$@" 2>&1 | tee target/parity/baseline.log
+'''
+
+[tasks."parity:coverage"]
+description = "Run parity coverage (supports --run, --rows, and --area)"
+run = '''#!/usr/bin/env bash
+set -o pipefail
+mkdir -p target/parity
+CARGO_TERM_QUIET=true cargo run --locked --offline -p noko-parity --bin noko-parity -- coverage "$@" 2>&1 | tee target/parity/coverage.log
+'''
+
+[tasks."parity:record"]
+description = "Run parity record"
+run = '''#!/usr/bin/env bash
+set -o pipefail
+mkdir -p target/parity
+CARGO_TERM_QUIET=true cargo run --locked --offline -p noko-parity --bin noko-parity -- record "$@" 2>&1 | tee target/parity/record.log
+'''
+
+[tasks."parity:build-noko"]
+description = "Build the Noko binary for live parity evidence"
+run = "CARGO_TERM_QUIET=true cargo build --release --locked --offline --bin noko"
+
+[tasks."parity:run"]
+description = "Run parity run"
+run = '''#!/usr/bin/env bash
+set -o pipefail
+mkdir -p target/parity
+if [ "${NOKO_PARITY_PREBUILT:-0}" = "1" ]; then
+  test -x target/release/noko || { echo "NOKO_PARITY_PREBUILT=1 but target/release/noko is missing" >&2; exit 1; }
+  shasum -a 256 target/release/noko | tee target/parity/prebuilt-noko.sha256 >&2
+else
+  mise run --quiet parity:build-noko || { echo "Noko build failed; parity requires a freshly built binary" >&2; exit 1; }
+fi
+CARGO_TERM_QUIET=true cargo run --locked --offline -p noko-parity --bin noko-parity -- run "$@" 2>&1 | tee target/parity/run.log
+'''
+
+[tasks."parity:report"]
+description = "Run parity report"
+run = '''#!/usr/bin/env bash
+set -o pipefail
+mkdir -p target/parity
+CARGO_TERM_QUIET=true cargo run --locked --offline -p noko-parity --bin noko-parity -- report "$@" 2>&1 | tee target/parity/report.log
+'''
+
+[tasks."apple:voice-helper"]
+description = "Build and sign the macOS voice capture helper"
+run = "tools/apple/voice-capture/build.sh"

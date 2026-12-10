@@ -17,6 +17,8 @@ pub enum SdkWorkerKind {
     Claude,
     Cursor,
     Kiro,
+    OpenCode,
+    Pi,
 }
 impl SdkWorkerKind {
     pub fn from_id(id: &str) -> Option<Self> {
@@ -26,6 +28,8 @@ impl SdkWorkerKind {
             "noko/claude-sdk-worker" => Some(Self::Claude),
             "noko/cursor-sdk-worker" => Some(Self::Cursor),
             "noko/kiro-sdk-worker" => Some(Self::Kiro),
+            "noko/opencode-sdk-worker" => Some(Self::OpenCode),
+            "noko/pi-sdk-worker" => Some(Self::Pi),
             _ => None,
         }
     }
@@ -36,6 +40,8 @@ impl SdkWorkerKind {
             Self::Claude => "noko/claude-sdk-worker",
             Self::Cursor => "noko/cursor-sdk-worker",
             Self::Kiro => "noko/kiro-sdk-worker",
+            Self::OpenCode => "noko/opencode-sdk-worker",
+            Self::Pi => "noko/pi-sdk-worker",
         }
     }
     pub fn provider(self) -> &'static str {
@@ -45,6 +51,8 @@ impl SdkWorkerKind {
             Self::Claude => "anthropic",
             Self::Cursor => "cursor",
             Self::Kiro => "kiro",
+            Self::OpenCode => "opencode",
+            Self::Pi => "pi",
         }
     }
     pub fn backend(self) -> &'static str {
@@ -54,6 +62,8 @@ impl SdkWorkerKind {
             Self::Claude => "officialAnthropicSDK",
             Self::Cursor => "cursorAcpAgent",
             Self::Kiro => "kiroAcpAgent",
+            Self::OpenCode => "opencodeAcpAgent",
+            Self::Pi => "piRpcAgent",
         }
     }
 }
@@ -68,6 +78,8 @@ pub struct SdkWorkerGrant {
     pub credential: SecretString,
     pub base_url: Option<Url>,
     pub models: BTreeSet<String>,
+    /// ACP tool kinds explicitly authorized by the operator for OpenCode.
+    pub allowed_tool_kinds: BTreeSet<String>,
     pub default_model: String,
     pub timeout: Duration,
     pub max_prompt_bytes: usize,
@@ -94,6 +106,7 @@ impl SdkWorkerGrant {
             credential: SecretString::new(""),
             base_url: None,
             models: BTreeSet::new(),
+            allowed_tool_kinds: BTreeSet::new(),
             default_model: String::new(),
             timeout,
             max_prompt_bytes,
@@ -120,6 +133,48 @@ impl SdkWorkerGrant {
             max_output_bytes,
         );
         grant.kind = SdkWorkerKind::Kiro;
+        grant
+    }
+
+    /// Provision an OpenCode ACP grant with a host-confined launcher.
+    pub fn opencode_acp(
+        workflow_id: WorkflowId,
+        launcher: std::path::PathBuf,
+        cwd: std::path::PathBuf,
+        timeout: Duration,
+        max_prompt_bytes: usize,
+        max_output_bytes: usize,
+    ) -> Self {
+        let mut grant = Self::cursor_acp(
+            workflow_id,
+            launcher,
+            cwd,
+            timeout,
+            max_prompt_bytes,
+            max_output_bytes,
+        );
+        grant.kind = SdkWorkerKind::OpenCode;
+        grant
+    }
+
+    /// Provision a pi RPC grant with a host-verified launcher.
+    pub fn pi_rpc(
+        workflow_id: WorkflowId,
+        launcher: std::path::PathBuf,
+        cwd: std::path::PathBuf,
+        timeout: Duration,
+        max_prompt_bytes: usize,
+        max_output_bytes: usize,
+    ) -> Self {
+        let mut grant = Self::cursor_acp(
+            workflow_id,
+            launcher,
+            cwd,
+            timeout,
+            max_prompt_bytes,
+            max_output_bytes,
+        );
+        grant.kind = SdkWorkerKind::Pi;
         grant
     }
 
@@ -158,16 +213,28 @@ impl SdkWorkerGrant {
         &self.workflow_id == workflow_id
             && self.kind == kind
             && endpoint_ok
-            && (!matches!(kind, SdkWorkerKind::Cursor | SdkWorkerKind::Kiro)
-                || self.acp_launcher.as_ref().is_some_and(|(launcher, cwd)| {
-                    launcher.is_absolute()
-                        && cwd.is_absolute()
-                        && cwd.is_dir()
-                        && safe_acp_launcher(launcher)
-                }))
-            && (if matches!(kind, SdkWorkerKind::Cursor | SdkWorkerKind::Kiro) {
+            && (!matches!(
+                kind,
+                SdkWorkerKind::Cursor
+                    | SdkWorkerKind::Kiro
+                    | SdkWorkerKind::OpenCode
+                    | SdkWorkerKind::Pi
+            ) || self.acp_launcher.as_ref().is_some_and(|(launcher, cwd)| {
+                launcher.is_absolute()
+                    && cwd.is_absolute()
+                    && cwd.is_dir()
+                    && safe_acp_launcher(launcher)
+            }))
+            && (if matches!(
+                kind,
+                SdkWorkerKind::Cursor
+                    | SdkWorkerKind::Kiro
+                    | SdkWorkerKind::OpenCode
+                    | SdkWorkerKind::Pi
+            ) {
                 self.base_url.is_none()
-                    && self.credential.expose_secret().is_empty()
+                    && (matches!(kind, SdkWorkerKind::OpenCode | SdkWorkerKind::Pi)
+                        || self.credential.expose_secret().is_empty())
                     && !self.default_model.is_empty()
                     && self.models.contains(&self.default_model)
             } else {

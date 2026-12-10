@@ -15,6 +15,14 @@ pub(super) fn node_attributes(node: &crate::model::NodeKind) -> &serde_json::Map
     }
 }
 
+fn container_sandboxed(attrs: &serde_json::Map<String, Value>) -> bool {
+    attrs
+        .get("sandbox")
+        .and_then(|sandbox| sandbox.get("backend"))
+        .and_then(Value::as_str)
+        == Some("container")
+}
+
 pub(super) fn schema_sources<'a>(
     node: &'a crate::model::NodeKind,
     payload: Option<&'a Value>,
@@ -124,10 +132,34 @@ pub(super) fn validate_settings(
     for (key, value) in attrs {
         let field = format!("{path}/{key}");
         let valid = match key.as_str() {
+            "description" if path.starts_with("/steps/") => value.is_null() || value.is_string(),
             "timeoutMs" => value.as_u64().is_some(),
+            // Values are checked by `step_policy::check`.
+            "loop" | "failurePolicy" if path.starts_with("/steps/") => true,
+            "stallTimeoutMs" if path.starts_with("/steps/") => {
+                value.as_u64().is_some_and(|n| n > 0)
+            }
+            "fanoutConcurrency" if path == "/defaults" => value
+                .as_u64()
+                .is_some_and(|n| n > 0 && usize::try_from(n).is_ok()),
+            "supervision" if path == "/defaults" => value.as_object().is_some_and(|map| {
+                map.iter().all(|(key, value)| {
+                    matches!(key.as_str(), "monitorIntervalMs" | "stallTimeoutMs")
+                        && value.as_u64().is_some_and(|n| n > 0)
+                })
+            }),
+            "nodeTimeoutMs" | "maxLoopIterations" if path == "/defaults" => {
+                value.as_u64().is_some()
+            }
+            // An unusable value is reported when a container node is prepared.
+            "containerRuntime" if path == "/defaults" => true,
             "backend" | "placement" => value.is_string() || value.is_object(),
             "sessionPolicy" | "retry" | "handover" => value.is_object(),
-            "inputFilters" | "memories" => value.is_object() || value.is_array(),
+            "inputFilters" => value.is_object() || value.is_array(),
+            "memories" => {
+                serde_json::from_value::<Vec<crate::model::MemoryDeclaration>>(value.clone())
+                    .is_ok()
+            }
             _ => {
                 issues.push(issue(&field, "unknownKey", "unknown policy setting"));
                 continue;
@@ -300,11 +332,20 @@ pub(super) fn validate_node(
     for (key, value) in attrs {
         let field = format!("{path}/{key}");
         let valid = match key.as_str() {
+            // D-P11-BUNDLE-CMD: an inline container command declares the same
+            // execution object as a `nodeFile` command. Host commands do not.
+            "command" if value.is_object() && container_sandboxed(attrs) => {
+                crate::model::decode_command(value.clone()).is_ok()
+            }
             "prompt" | "command" | "image" | "version" | "integrityDigest" | "jsonSchemaFrom" => {
                 value.is_string()
             }
             "args" | "locks" => value.is_array(),
-            "inputFilters" | "memories" => value.is_object() || value.is_array(),
+            "inputFilters" => value.is_object() || value.is_array(),
+            "memories" => {
+                serde_json::from_value::<Vec<crate::model::MemoryDeclaration>>(value.clone())
+                    .is_ok()
+            }
             "timeoutMs" | "durationSeconds" => value.as_u64().is_some(),
             "sandbox" => serde_json::from_value::<crate::instance::sandbox::Sandbox>(value.clone())
                 .is_ok_and(|sandbox| sandbox.validate().is_ok()),

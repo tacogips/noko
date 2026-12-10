@@ -1,0 +1,82 @@
+id = "feat-surface-sandbox-container-remove-33a08bab"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = [".noko/nokoapp/containers.toml"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["sandbox", "container", "register", "sample", "--runtime", "podman", "--image", "example.invalid/synthetic:latest"]
+args_noko = ["sandbox", "container", "register", "sample", "--runtime", "podman", "--image", "example.invalid/synthetic:latest"]
+difference = "DIFF-CONTAINER-REGISTRY-ABSENT"
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["sandbox", "container", "remove", "sample"]
+args_noko = ["sandbox", "container", "remove", "sample"]
+difference = "DIFF-CONTAINER-REGISTRY-ABSENT"
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["sandbox", "container", "list", "--output", "json"]
+args_noko = ["sandbox", "container", "list", "--output", "json"]
+difference = "DIFF-CONTAINER-REGISTRY-ABSENT"
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = [".noko/nokoapp/containers.toml"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/fs_snapshot"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/1/stdout"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/1/events"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/2/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/2/stdout"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/2/events"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/3/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/3/stdout"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/3/events"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/4/fs_snapshot"
+rule = "noko-contract"

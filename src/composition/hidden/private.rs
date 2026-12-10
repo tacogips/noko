@@ -83,6 +83,7 @@ async fn execute_plan(
     let execution = build(
         ctx,
         LocalExecutionConfig {
+            sandbox_policy: None,
             working_dir: ctx.cwd.clone(),
             store,
             artifact_root: guest_root.path().join("artifacts"),
@@ -96,6 +97,7 @@ async fn execute_plan(
     .await
     .ok()?;
     let input = ExecuteWorkflowInput {
+        topic: None,
         workflow_name: plan.workflow_id().to_owned(),
         runtime_variables: WorkflowJsonObject::new(Value::Object(plan.variables().clone())),
         instance_identity: None,

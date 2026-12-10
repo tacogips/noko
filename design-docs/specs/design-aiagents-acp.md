@@ -911,4 +911,12 @@ References. [Cursor ACP](https://prod.cursor.com/docs/cli/acp), [OpenCode ACP](h
 
 ## Phase 7 ACP model selection
 
-Cursor and AWS Kiro use the shared external ACP driver; Kiro launches `kiro-cli acp`. Operator configuration supplies the verified launcher and catalog grant, including authorized models and a default. The placeholder selects the agent default; a requested non-placeholder model is checked against the grant and selected only if the agent advertises selection. OpenCode is not exposed.
+Cursor and AWS Kiro use the shared external ACP driver; Kiro launches `kiro-cli acp`. Operator configuration supplies the verified launcher and catalog grant, including authorized models and a default. The placeholder selects the agent default; a requested non-placeholder model is checked against the grant and selected only if the agent advertises selection. OpenCode ACP is supported under the 2026-12-03 decision below.
+
+## 2026-12-03 OpenCode ACP and pi RPC owner decisions
+
+D34 supersedes the OpenCode deferral in §8.2 item 8 (`IMPL02-DESIGN-OPENCODE-SCOPE`) and the Phase 6 note above, only for OpenCode over ACP; those statements remain as historical context. The `opencode-acp` backend launches the project mise-resolved `opencode acp` through a verified launcher. As with D30 Kiro, the catalog grant controls authorized models and default selection; permission requests and cancellation follow the same fail-closed rules. The OpenRouter credential reaches the child only in explicitly opted-in live mode.
+
+D35 selects the first-party `pi-rpc` backend using `pi --mode rpc` and bounded stdio JSONL, with correlated commands and responses, streaming events, model selection and cancellation. Installed pi 1.7.0 `docs/rpc.md`, `docs/rpc-commands.md` and `docs/security.md` establish the protocol and the absence of per-tool approval. Tool policy is fixed on launch: `--no-tools` by default, with only host-granted tools allowed; extension dialogs are automatically cancelled. Third-party `@geohar/pi-acp` and `pi-acp` adapters are rejected for supply-chain reasons.
+
+All agent binaries resolve via `mise which` or `mise exec` from the project `mise.toml`, never a global install: `aqua:sst/opencode` 2.4.3, `aqua:earendil-works/pi` 1.7.0, and node 26.12.1. OpenRouter Decisions is a direct HTTPS typed-decision provider as specified in D33.

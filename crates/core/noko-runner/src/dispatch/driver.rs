@@ -1,5 +1,6 @@
 //! Configured dispatch through the sequential runner's validation/publication seam.
 mod git;
+mod worker_model;
 
 use crate::{
     dispatch::{
@@ -194,7 +195,47 @@ impl DispatchDriver {
     }
 }
 
+fn record_pinned_callee_route(
+    claim: &dyn noko_session::ClaimedSessionStore,
+    snapshot: &SessionSnapshot,
+    execution: &ExecutionId,
+) -> Result<(), StepFailure> {
+    let unrecorded =
+        || StepFailure::from("unable to record cross-workflow callee route".to_owned());
+    let digest = snapshot.metadata["externalPinChain"]
+        .as_array()
+        .and_then(|pins| pins.last())
+        .and_then(|pin| pin["definitionDigest"].as_str())
+        .ok_or_else(unrecorded)?;
+    claim
+        .record_route(
+            snapshot,
+            execution,
+            &noko_session::pinned_callee_route_identity(digest),
+        )
+        .map_err(|_| unrecorded())
+}
+
 impl StepExecutionDriver for DispatchDriver {
+    fn end_session_run(&self, session: &noko_session::SessionId) {
+        self.monitored.end_session_run(session);
+    }
+
+    fn is_monitored_route(&self, step: &ValidatedStep) -> bool {
+        matches!(
+            self.nodes.get(&step.step.node_id),
+            Some(DispatchNode::Monitored)
+        )
+    }
+
+    fn is_native_route(&self, step: &ValidatedStep) -> bool {
+        self.is_monitored_route(step) && self.monitored.is_native_route(step)
+    }
+
+    fn fanout_workspace_root(&self) -> Option<&std::path::Path> {
+        self.monitored.fanout_workspace_root()
+    }
+
     fn external_callees(
         &self,
     ) -> Option<&dyn crate::runner::fanout::external::ExternalCalleeResolver> {
@@ -215,6 +256,11 @@ impl StepExecutionDriver for DispatchDriver {
 
     fn supports_step_timeout(&self, step: &ValidatedStep) -> bool {
         self.timeout_plugin(step)
+            || git::cancellable(self, step)
+            || matches!(
+                self.nodes.get(&step.step.node_id),
+                Some(DispatchNode::Monitored)
+            ) && self.monitored.supports_step_timeout(step)
             || matches!(
                 self.nodes.get(&step.step.node_id),
                 Some(DispatchNode::Sleep { .. } | DispatchNode::Projection)
@@ -259,6 +305,18 @@ impl StepExecutionDriver for DispatchDriver {
     ) -> Result<Option<noko_session::GitAttemptRequest>, StepFailure> {
         git::request(self, step, snapshot, execution_id)
     }
+    fn record_git_route(
+        &self,
+        _step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution_id: &ExecutionId,
+        claim: &dyn noko_session::ClaimedSessionStore,
+    ) -> Result<(), StepFailure> {
+        if noko_session::records_callee_route(&snapshot.metadata) {
+            record_pinned_callee_route(claim, snapshot, execution_id)?;
+        }
+        Ok(())
+    }
     fn execute_git_attempt<'a>(
         &'a self,
         step: &'a ValidatedStep,
@@ -276,6 +334,42 @@ impl StepExecutionDriver for DispatchDriver {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
         self.execute_owned(step, snapshot, execution_id, cancel, None)
+    }
+    fn execute_claimed_owned<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        execution_id: &'a ExecutionId,
+        cancel: CancellationToken,
+        owned: Option<&'a crate::runner::execution::OwnedPluginExecution>,
+        claim: Option<&'a dyn noko_session::ClaimedSessionStore>,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        Box::pin(async move {
+            if snapshot.metadata.get("externalPinChain").is_some()
+                && let Some(DispatchNode::Projection) = self.nodes.get(&step.step.node_id)
+            {
+                let node = &self.nodes[&step.step.node_id];
+                validate_route(&self.workflow, step, snapshot, node)?;
+                if let Some(claim) = claim {
+                    claim
+                        .record_route(snapshot, execution_id, "noko:projection:v1")
+                        .map_err(|_| {
+                            StepFailure::from(
+                                "unable to record external projection route".to_owned(),
+                            )
+                        })?;
+                }
+            } else if noko_session::records_callee_route(&snapshot.metadata)
+                && !self.is_monitored_route(step)
+                && let Some(claim) = claim
+            {
+                // Add-on and plugin steps of a callee are bound to its pin, as
+                // monitored attempts are.
+                record_pinned_callee_route(claim, snapshot, execution_id)?;
+            }
+            self.execute_owned(step, snapshot, execution_id, cancel, owned)
+                .await
+        })
     }
     fn execute_owned<'a>(
         &'a self,
@@ -296,8 +390,46 @@ impl StepExecutionDriver for DispatchDriver {
                 .get(&step.step.node_id)
                 .ok_or_else(|| StepFailure::from("node dispatch is not configured".to_owned()))?;
             let kind = validate_route(&self.workflow, step, snapshot, node)?;
+            worker_model::check(&self.workflow, step).map_err(|denial| StepFailure {
+                kind: FailureKind::PolicyBlocked,
+                message: denial.to_string(),
+                rerun_restart: None,
+                teardown: None,
+            })?;
             let output = match node {
                 DispatchNode::Monitored => {
+                    let source = self.workflow.definition.authored();
+                    let node = source
+                        .nodes
+                        .iter()
+                        .chain(&source.node_registry)
+                        .find(|node| node.id == step.step.node_id);
+                    let defaults = source.defaults.stall_recovery.as_ref();
+                    let node_policy = node.and_then(|node| node.stall_recovery.as_ref());
+                    let step_policy = step.step.stall_recovery.as_ref();
+                    if defaults.is_some() || node_policy.is_some() || step_policy.is_some() {
+                        let policy = noko_workflow::model::policy::resolve_stall_recovery(
+                            defaults,
+                            node_policy,
+                            step_policy,
+                            None,
+                        );
+                        let output = self
+                            .output
+                            .requires_shared_staging()
+                            .then_some(self.output.as_ref());
+                        return self
+                            .monitored
+                            .execute_with_stall_policy(
+                                step,
+                                snapshot,
+                                execution_id,
+                                cancel,
+                                output,
+                                &policy,
+                            )
+                            .await;
+                    }
                     if self.output.requires_shared_staging() {
                         return self
                             .monitored
@@ -339,6 +471,25 @@ impl StepExecutionDriver for DispatchDriver {
                             })
                         })
                         .transpose()?;
+                    let input = if input.is_null()
+                        && plugin_node(kind)
+                            .is_some_and(|plugin| plugin.plugin_id.as_str() == "noko/json-compose")
+                    {
+                        snapshot
+                            .messages
+                            .iter()
+                            .filter(|message| {
+                                message.to_step_id == step.step.id
+                                    && message.lifecycle_status
+                                        == noko_session::MessageLifecycleStatus::Delivered
+                                    && message.delivery_kind
+                                        == noko_session::MessageDeliveryKind::Direct
+                            })
+                            .max_by_key(|message| message.created_order)
+                            .map_or_else(|| input.clone(), |message| message.payload.clone())
+                    } else {
+                        input.clone()
+                    };
                     let result = execute_plugin_for_workflow(
                         PluginDispatch {
                             step,
@@ -349,7 +500,7 @@ impl StepExecutionDriver for DispatchDriver {
                             session_id: &snapshot.session_id.to_string(),
                             execution_id: &execution_id.to_string(),
                             fanout_join: fanout_join_context(snapshot, &step.step.id),
-                            input: input.clone(),
+                            input,
                             cancel: cancel.clone(),
                         },
                         PluginAuthoredContext {
@@ -418,7 +569,8 @@ impl StepExecutionDriver for DispatchDriver {
                 }
                 DispatchNode::Sleep { deadline } => {
                     match execute_sleep(self.clock.as_ref(), *deadline, &cancel).await {
-                        SleepOutcome::Completed => Value::Null,
+                        // An object, not null: a null output does not survive a durable reload.
+                        SleepOutcome::Completed => Value::Object(Default::default()),
                         SleepOutcome::Cancelled => {
                             return Err(StepFailure {
                                 kind: FailureKind::Cancelled,

@@ -13,6 +13,7 @@ workspace = true
 noko-clock = { path = "../../crates/foundation/noko-clock" }
 noko-fsafe = { path = "../../crates/foundation/noko-fsafe" }
 noko-httpx = { path = "../../crates/foundation/noko-httpx" }
+noko-redact = { path = "../../crates/foundation/noko-redact" }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-util = { workspace = true }

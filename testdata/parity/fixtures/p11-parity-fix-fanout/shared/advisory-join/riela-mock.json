@@ -1,0 +1,33 @@
+{
+  "source": {
+    "provider": "scenario-mock",
+    "model": "synthetic",
+    "when": {
+      "always": true
+    },
+    "payload": {
+      "items": [
+        {
+          "paths": [
+            "alpha"
+          ]
+        },
+        {
+          "paths": [
+            "beta"
+          ]
+        }
+      ]
+    }
+  },
+  "join": {
+    "provider": "scenario-mock",
+    "model": "synthetic",
+    "when": {
+      "always": true
+    },
+    "payload": {
+      "result": "join"
+    }
+  }
+}

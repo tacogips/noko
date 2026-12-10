@@ -545,6 +545,7 @@ fn local_operator_binding_and_running_session_regression() {
         payload,
         created_order: 0,
         created_at: Utc::now(),
+        transition_condition: None,
     };
     snap.messages = vec![
         message("one", "context", "proposer", context.clone()),

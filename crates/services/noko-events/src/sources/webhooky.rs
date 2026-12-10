@@ -1,5 +1,5 @@
 //! Processing for records emitted by the confined webhook relay.
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -7,7 +7,6 @@ use serde_json::Value;
 use crate::{EventDispatcher, EventEnvelope, EventError, EventRule};
 
 const MAX_RECORD_BYTES: usize = 9 * 1024 * 1024;
-const MAX_RECENT_KEYS: usize = 10_000;
 
 #[derive(Deserialize)]
 struct Record {
@@ -21,8 +20,7 @@ struct Record {
 pub struct WebhookyIngest {
     source_id: String,
     include_fetched: bool,
-    recent: HashSet<String>,
-    order: VecDeque<String>,
+    recent: crate::dedupe::SeenSet,
     receipts: Option<std::sync::Arc<crate::receipts::ReceiptLog>>,
 }
 
@@ -31,8 +29,7 @@ impl WebhookyIngest {
         Self {
             source_id,
             include_fetched,
-            recent: HashSet::new(),
-            order: VecDeque::new(),
+            recent: crate::dedupe::SeenSet::default(),
             receipts: None,
         }
     }
@@ -43,6 +40,17 @@ impl WebhookyIngest {
     ) -> Self {
         self.receipts = receipts;
         self
+    }
+
+    /// Attach durable deduplication and receipts under the event root.
+    pub fn with_persistence(
+        mut self,
+        root: &std::path::Path,
+        receipts: Option<std::sync::Arc<crate::receipts::ReceiptLog>>,
+    ) -> Result<Self, EventError> {
+        self.recent = crate::dedupe::SeenSet::open(root, &self.source_id, receipts.as_deref())?;
+        self.receipts = receipts;
+        Ok(self)
     }
 
     /// Process one bounded JSON record. Read-only operation never dispatches.
@@ -70,6 +78,9 @@ impl WebhookyIngest {
         for byte in hash.finish().as_ref() {
             let _ = write!(key, "{byte:02x}");
         }
+        if !read_only {
+            self.recent.prepare()?;
+        }
         if self.recent.contains(&key) {
             return Ok(false);
         }
@@ -81,13 +92,9 @@ impl WebhookyIngest {
         };
         crate::validate::validate_envelope(&envelope)
             .map_err(|error| EventError::Invalid(error.message))?;
-        if self.order.len() == MAX_RECENT_KEYS
-            && let Some(old) = self.order.pop_front()
-        {
-            self.recent.remove(&old);
+        if read_only {
+            self.recent.remember(key.clone());
         }
-        self.recent.insert(key.clone());
-        self.order.push_back(key);
         let mut receipt_error = None;
         for rule in rules {
             let outcome = if read_only {
@@ -114,6 +121,9 @@ impl WebhookyIngest {
             {
                 receipt_error = Some(error);
             }
+        }
+        if !read_only {
+            self.recent.insert(key)?;
         }
         if let Some(error) = receipt_error {
             return Err(error);

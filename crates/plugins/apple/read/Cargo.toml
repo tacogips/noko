@@ -6,10 +6,26 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+formal-hooks = []
+
 [lints]
 workspace = true
 
 [dependencies]
+noko-plugin-apple-core = { path = "../core" }
+noko-plugin-apple-config = { path = "../config" }
+noko-plugin-apple-filestore = { path = "../filestore" }
+noko-plugin-apple-gql = { path = "../gql" }
+noko-plugin-apple-schema = { path = "../schema" }
+noko-plugin-apple-native = { path = "../native" }
+noko-plugin-apple-permissions = { path = "../permissions" }
+noko-plugin-apple-calendar = { path = "../calendar" }
+noko-plugin-apple-notes = { path = "../notes" }
+noko-plugin-apple-mail = { path = "../mail" }
+noko-plugin-apple-notifications = { path = "../notifications" }
+noko-plugin-apple-clock = { path = "../clock" }
+noko-plugin-apple-phone = { path = "../phone" }
 base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }

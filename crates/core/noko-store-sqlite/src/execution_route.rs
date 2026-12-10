@@ -3,6 +3,30 @@ use crate::SqliteStore;
 use noko_session::{ExecutionId, SessionId, SessionSnapshot, StoreError};
 use rusqlite::{OptionalExtension, params};
 
+fn insert_route(
+    connection: &rusqlite::Connection,
+    session: &SessionId,
+    execution: &ExecutionId,
+    identity: Option<&str>,
+) -> Result<(), StoreError> {
+    let inserted = connection.execute(
+        "INSERT INTO workflow_execution_routes(session_id,execution_id,identity) VALUES (?1,?2,?3) ON CONFLICT(session_id,execution_id) DO NOTHING",
+        params![session.as_str(), execution.as_str(), identity],
+    ).map_err(|error| StoreError::Backend(error.to_string()))?;
+    if inserted == 1 {
+        return Ok(());
+    }
+    let previous: Option<Option<String>> = connection.query_row(
+        "SELECT identity FROM workflow_execution_routes WHERE session_id=?1 AND execution_id=?2",
+        params![session.as_str(), execution.as_str()],
+        |row| row.get(0),
+    ).optional().map_err(|error| StoreError::Backend(error.to_string()))?;
+    match previous {
+        Some(previous) if previous.as_deref() == identity => Ok(()),
+        _ => Err(StoreError::InvocationConflict),
+    }
+}
+
 impl SqliteStore {
     /// Record direct-driver evidence only under the exact active attempt claim.
     ///
@@ -31,11 +55,7 @@ impl SqliteStore {
             }) {
                 return Err(StoreError::InvocationConflict);
             }
-            tx.connection().execute(
-                "INSERT INTO workflow_execution_routes(session_id,execution_id,identity) VALUES (?1,?2,?3)",
-                params![expected.session_id.as_str(), execution.as_str(), identity],
-            ).map_err(|e| StoreError::Backend(e.to_string()))?;
-            Ok(())
+            insert_route(tx.connection(), &expected.session_id, execution, Some(identity))
         })
     }
     /// Record the route chosen for an existing running execution before dispatch.
@@ -50,12 +70,15 @@ impl SqliteStore {
             return Err(StoreError::InvalidId);
         }
         self.immediate_transaction(|tx| {
-            let (_, snapshot) = crate::session::load_owned(tx, session, owner)?.ok_or(StoreError::InvocationConflict)?;
-            if !snapshot.executions.iter().any(|item| &item.execution_id == execution && item.status == noko_session::ExecutionStatus::Running) {
+            let (_, snapshot) = crate::session::load_owned(tx, session, owner)?
+                .ok_or(StoreError::InvocationConflict)?;
+            if !snapshot.executions.iter().any(|item| {
+                &item.execution_id == execution
+                    && item.status == noko_session::ExecutionStatus::Running
+            }) {
                 return Err(StoreError::InvocationConflict);
             }
-            tx.connection().execute("INSERT INTO workflow_execution_routes(session_id,execution_id,identity) VALUES (?1,?2,?3)", params![session.as_str(), execution.as_str(), identity]).map_err(|e| StoreError::Backend(e.to_string()))?;
-            Ok(())
+            insert_route(tx.connection(), session, execution, identity)
         })
     }
 

@@ -61,7 +61,12 @@ fn board_lane_order_and_tiebreak() {
             .collect::<Vec<_>>(),
         KanbanStatus::ORDER
     );
-    let todo = &board.lanes[1].items;
+    let todo = &board
+        .lanes
+        .iter()
+        .find(|lane| lane.status == KanbanStatus::Todo)
+        .unwrap()
+        .items;
     let mut ids = [a.id.0.to_string(), b.id.0.to_string()];
     ids.sort();
     let actual = todo
@@ -77,7 +82,16 @@ fn board_lane_order_and_tiebreak() {
             later_position.id.0.to_string()
         ]
     );
-    assert_eq!(board.lanes[5].items[0].id, done.id);
+    assert_eq!(
+        board
+            .lanes
+            .iter()
+            .find(|lane| lane.status == KanbanStatus::Done)
+            .unwrap()
+            .items[0]
+            .id,
+        done.id
+    );
 }
 
 #[test]

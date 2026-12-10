@@ -1,0 +1,20 @@
+{
+  "generatedBy": "riela",
+  "lockfileVersion": 1,
+  "packages": {
+    "interop-single": {
+      "addons": [],
+      "checksum": "7cb1842c02e1221a1a83e239c6baf11f",
+      "checksumAlgorithm": "md5",
+      "dependencies": [],
+      "kind": "workflow",
+      "name": "interop-single",
+      "registry": "local",
+      "source": {
+        "kind": "registry",
+        "reference": "<TEMP>/package-source"
+      },
+      "version": "0.1.0"
+    }
+  }
+}

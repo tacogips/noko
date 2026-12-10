@@ -1,0 +1,38 @@
+id = "feat-surface-events-emit-43532a85"
+products = ["riela", "noko"]
+netguard = "sandbox"
+# The runner copies this fixture into ${case_tmp}/project before executing either product.
+fixture = "fixtures/events"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/${product}-event-root"
+paths = ["**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["events", "emit", "parity-webhook", "--event-root", "${fixture}/${product}-event-root", "--workflow-definition-dir", "${fixture}/${product}", "--event-file", "${fixture}/payload.json", "--dry-run", "--mock-scenario", "${fixture}/${product}/synthetic-worker/mock-scenario.json", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/${product}-event-root"
+paths = ["**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/events"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2

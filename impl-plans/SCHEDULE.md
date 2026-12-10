@@ -43,11 +43,11 @@ All paths below are relative to `impl-plans/active/`. Main means the planning ar
 | IMPL-05: IMPL-04B; work, transaction, retention and registry integration passes | Awaiting `plan/wave6-work-pkg-registry`: `p5-work-runtime.md`, `p5-dirtxn-retention.md`, `p5-pkg-registry.md` | Runtime.WorkRuntime, Runtime.DirTxnAtomicity, Runtime.RetentionPolicy, Runtime.PkgRegistryResolve |
 | IMPL-06. After IMPL-02, IMPL-04B and IMPL-05. Retained HTTP/GraphQL server, auth, admission, sandbox and plugin hosting. Remove draft legacy HTTP routes and GraphQL roots before merge. | `p6-server-http-graphql.md`, `p6-sandbox-publicweb.md`, `p6-plugin-host-catalog.md` | Services.ServerAuthSandbox, Services.PublicWebPolicy, Services.PluginSystem |
 | IMPL-07. After IMPL-03A, IMPL-03B and IMPL-06. Core CLI, model catalog (B2), ScopePolicy (B5), store libraries TK1–TK4, store-side TK5 and TK6; P6C-D1, D2 excluding write_ownership/change_tracking (concurrency above 1 requires every branch target to be read-only, AMB-07), D3 and D4. | `p7-cli-noko-root.md`, `p7-bots-pairing.md`, `p7-tasks-knowledge-stores.md`, `p6-closeout-ledger.md` | Services.ServerAuthSandbox, Services.TaskKnowledgeModel |
-| IMPL-07 extension waves (formerly IMPL-12). After core CLI waves and before IMPL-09. Native monja/kaiba extensions, Bot/Drone orchestration BD1–BD7 and B1, Tailcat mesh M1–M7, and store CLI (`noko board`, `noko knowledge`, `noko search`). Both core and extension waves must pass before IMPL-09. Lindera is deferred pending an approved vendored dictionary. | `p7-tasks-knowledge-stores.md`, `p7-bot-drone-orchestration.md`, `p7-tailcat-mesh-delegation.md` | Protocol.TailcatBotMesh, Protocol.MeshDelegation, Services.BotDroneLifecycle, Services.TaskKnowledgeModel |
+| IMPL-07 extension waves (formerly IMPL-12). After core CLI waves and before IMPL-09. Native monja/kaiba extensions, Bot/Drone orchestration BD1–BD9 and B1 (including D27 BD8 and D29 autonomous pull-queue, merge queue and discovery), Tailcat mesh M1–M7, D28 `noko tui` and ACP delegator, and store CLI (`noko board`, `noko knowledge`, `noko search`). Both core and extension waves must pass before IMPL-09. Lindera is deferred pending an approved vendored dictionary. | `p7-tasks-knowledge-stores.md`, `p7-bot-drone-orchestration.md`, `p7-tui-bot-orchestrator.md`, `p7-tailcat-mesh-delegation.md` | Protocol.TailcatBotMesh, Protocol.MeshDelegation, Services.BotDroneLifecycle, Services.AutonomousTaskPool, Services.TuiBotOrchestrator, Services.TaskKnowledgeModel |
 | IMPL-08. Skipped. Desktop belongs to a separate project. | Historical GPUI plans only | No desktop acceptance gate |
 | IMPL-09. After IMPL-00–07. Run applicable oracle, differential, staleness and interop gates for retained contracts. Incremental work may start after IMPL-00. | `p9-lean-oracle-differential-tests.md` | In-scope leaf modules and optional Aeneas kernels |
 | IMPL-10. After IMPL-00–07 and applicable IMPL-09. Verify in-scope release and cutover. | `p10-cutover-verification.md` | Audit.TraceabilityCompleteness and applicable models |
-| IMPL-11: CLI and plugin closeout and applicable IMPL-09 and IMPL-10 checks. All in-scope features and official plugins pass running-product parity | Main: p11-riela-e2e-parity.md | Update affected Lean models and prove correspondence where a modeled contract changes |
+| IMPL-11: CLI and plugin closeout and applicable IMPL-09 and IMPL-10 checks; closeout in progress, including outstanding carry-over and running-product parity | Main: p11-impl11.md and p11-riela-e2e-parity.md | Update affected Lean models and prove correspondence where a modeled contract changes |
 
 The Noko roadmap skips the Phase 8 desktop application for a separate project. Apply Phases 9–11 to the CLI, services, workflows, and plugins that Noko ships. Desktop-only deliverables and tests are outside this execution path.
 
@@ -60,12 +60,14 @@ Phase 6 closeout deferrals (ratified 2026-12-02; decisions recorded in the ledge
 | ID | Scope | Owning phase |
 |---|---|---|
 | P6C-D1 | Production Apple Container admission | IMPL-07 |
-| P6C-D2 | Fanout policies, concurrency, items, dependencies, output inclusion and external fanout; write_ownership/change_tracking deferred | IMPL-07; write_ownership/change_tracking to IMPL-11 |
+| P6C-D2 | Fanout policies, concurrency, items, dependencies, output inclusion and external fanout; write ownership and change tracking require closeout verification | IMPL-07; carry-over tracked in IMPL-11 |
 | P6C-D3 | Production chat connectors | IMPL-07 |
 | P6C-D4 | Cursor ACP launcher grant and TypeSafe registration | IMPL-07 |
-| P6C-D5 | Media residuals | IMPL-11 |
+| P6C-D5 | Media residuals and parity closeout | IMPL-11 in progress |
 
-D28 (planned as D26) assigns MEDIA-0..8 to Phase 7: MEDIA-0 (docs) and MEDIA-1–3 in Wave 1, MEDIA-4–5 in Wave 2, MEDIA-6 after the composition root, MEDIA-7 Lima smoke, and MEDIA-8 after Apple Container admission. MEDIA-P6 covers the Phase 6 fail-closed host path. P7-23 delivered Apple Container admission; unsupported cases remain fail-closed. P7-3 owns authenticated owner composition; P7-15 owns the plugin exec handoff in `completed/p7-cli-noko-root.md`.
+Parity inventory follow-up: assign owners and restore the older missing scenario references in the plugin, surface, Web API and unit inventories. The closeout coverage run reported 590 missing references in `target/IMPL-07/evidence/P11-IMPL11-CLOSE/repair8-parity-coverage.log`; this remains a separate open gate.
+
+D36 (planned as D26) assigns MEDIA-0..8 to Phase 7: MEDIA-0 (docs) and MEDIA-1–3 in Wave 1, MEDIA-4–5 in Wave 2, MEDIA-6 after the composition root, MEDIA-7 Lima smoke, and MEDIA-8 after Apple Container admission. MEDIA-P6 covers the Phase 6 fail-closed host path. P7-23 delivered Apple Container admission; unsupported cases remain fail-closed. P7-3 owns authenticated owner composition; P7-15 owns the plugin exec handoff in `completed/p7-cli-noko-root.md`.
 
 [D25](../design-docs/specs/decisions.md) governs execution in both the main checkout and the Phase 6 worktree. Where an older plan, dispatch file, design table or proof checklist disagrees, apply the [Bot/Drone design](../design-docs/specs/design-bot-drone-orchestration.md) and the scope below.
 

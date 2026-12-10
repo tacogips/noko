@@ -1,6 +1,14 @@
 use noko_app_core::paths::HostPaths;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
+/// A short root: the slice TMPDIR can exceed the Unix socket path limit.
+fn short_root() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("nk-ac-")
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
 #[test]
 fn socket_paths_exact() {
     let paths = HostPaths {
@@ -23,7 +31,7 @@ fn socket_paths_exact() {
 
 #[tokio::test]
 async fn ensure_layout_modes_0700_0600() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = short_root();
     let paths = HostPaths {
         app_root: tmp.path().canonicalize().unwrap().join("app"),
     };
@@ -61,7 +69,7 @@ async fn ensure_layout_modes_0700_0600() {
 
 #[test]
 fn rejects_symlinked_app_root() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = short_root();
     let base = tmp.path().canonicalize().unwrap();
     HostPaths {
         app_root: base.join("control"),

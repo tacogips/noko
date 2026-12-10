@@ -50,6 +50,7 @@ fn config(vendor: Vendor) -> SessionConfig {
         permissions: PermissionMode::None,
         mcp_servers: vec![],
         vendor_session_id: None,
+        session_reuse: false,
         retry: RetryPolicy {
             max_attempts: 1,
             initial_delay_ms: 0,
@@ -75,7 +76,7 @@ for line in sys.stdin:
         assert msg['params']['mcpServers'] == []
         result = {'sessionId': 'test'}
     elif method == 'session/prompt':
-        print(json.dumps({'jsonrpc':'2.0','id':88,'method':'session/request_permission','params':{'sessionId':'test','toolCall':{},'options':[]}}), flush=True)
+        print(json.dumps({'jsonrpc':'2.0','id':88,'method':'session/request_permission','params':{'sessionId':'test','toolCall':{'kind':'execute','title':'secret command','rawInput':{'secret':'do-not-record'}},'options':[]}}), flush=True)
         permission = json.loads(sys.stdin.readline())
         assert permission['result']['outcome']['outcome'] == 'cancelled'
         print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'test','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'hello'}}}}), flush=True)
@@ -95,11 +96,28 @@ for line in sys.stdin:
             Arc::new(noko_clock::SystemClock),
         )
         .unwrap();
+        let mut session_config = config(vendor);
+        session_config.model = Some("auto".into());
+        session_config.permissions = PermissionMode::Ask;
         let mut session = executor
-            .open_session(config(vendor), Arc::new(Client))
+            .open_session(session_config, Arc::new(Client))
             .await
             .unwrap();
         let sink = Sink::default();
+        let changed_model = session
+            .prompt(
+                CancellationToken::new(),
+                TurnInput {
+                    prompt: "hi".into(),
+                    images: vec![],
+                    output_schema: None,
+                    model_override: Some("different".into()),
+                    effort_override: None,
+                },
+                &sink,
+            )
+            .await;
+        assert!(matches!(changed_model, Err(AgentError::InvalidParams(_))));
         let result = session
             .prompt(
                 CancellationToken::new(),
@@ -107,7 +125,7 @@ for line in sys.stdin:
                     prompt: "hi".into(),
                     images: vec![],
                     output_schema: None,
-                    model_override: None,
+                    model_override: Some("auto".into()),
                     effort_override: None,
                 },
                 &sink,
@@ -117,7 +135,13 @@ for line in sys.stdin:
         assert_eq!(result.result_text, "hello");
         assert_eq!(
             *sink.0.lock().unwrap(),
-            vec![AgentEvent::TextDelta("hello".into())]
+            vec![
+                AgentEvent::PermissionDenied {
+                    tool_name: "execute".into(),
+                    request_id: serde_json::json!(88)
+                },
+                AgentEvent::TextDelta("hello".into())
+            ]
         );
         let second = session
             .prompt(
@@ -163,36 +187,41 @@ for line in sys.stdin:
     print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':result}), flush=True)
 "##).unwrap();
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let executor = ConfinedAcpExecutor::new(
-        AcpBackend::Cursor,
-        launcher,
-        dir.path().to_path_buf(),
-        Arc::new(noko_clock::SystemClock),
-    )
-    .unwrap();
-    let mut session = executor
-        .open_session(config(Vendor::CursorAcp), Arc::new(Client))
-        .await
+    for (backend, vendor) in [
+        (AcpBackend::Cursor, Vendor::CursorAcp),
+        (AcpBackend::OpenCode, Vendor::OpenCodeAcp),
+    ] {
+        let executor = ConfinedAcpExecutor::new(
+            backend,
+            launcher.clone(),
+            dir.path().to_path_buf(),
+            Arc::new(noko_clock::SystemClock),
+        )
         .unwrap();
-    let cancel = CancellationToken::new();
-    let input = TurnInput {
-        prompt: "wait".into(),
-        images: vec![],
-        output_schema: None,
-        model_override: None,
-        effort_override: None,
-    };
-    let result = session
-        .prompt(cancel.clone(), input.clone(), &CancellingSink(cancel))
-        .await;
-    assert!(matches!(result, Err(AgentError::Cancelled)));
-    assert!(matches!(
-        session
-            .prompt(CancellationToken::new(), input, &Sink::default())
-            .await,
-        Err(AgentError::InvalidParams(_))
-    ));
-    session.close().await.unwrap();
+        let mut session = executor
+            .open_session(config(vendor), Arc::new(Client))
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let input = TurnInput {
+            prompt: "wait".into(),
+            images: vec![],
+            output_schema: None,
+            model_override: None,
+            effort_override: None,
+        };
+        let result = session
+            .prompt(cancel.clone(), input.clone(), &CancellingSink(cancel))
+            .await;
+        assert!(matches!(result, Err(AgentError::Cancelled)));
+        assert!(matches!(
+            session
+                .prompt(CancellationToken::new(), input, &Sink::default())
+                .await,
+            Err(AgentError::InvalidParams(_))
+        ));
+        session.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -445,9 +474,6 @@ async fn unsupported_session_options_are_rejected_before_launch() {
     c.executable = Some("ignored".into());
     cases.push(c);
     let mut c = config(Vendor::CursorAcp);
-    c.permissions = PermissionMode::Ask;
-    cases.push(c);
-    let mut c = config(Vendor::CursorAcp);
     c.tool_policy_preset = Some(ToolPolicyPreset::NoTools);
     cases.push(c);
     let mut c = config(Vendor::CursorAcp);
@@ -622,3 +648,224 @@ for line in sys.stdin:
         session.close().await.unwrap();
     }
 }
+
+#[path = "acp_external/opencode_acp.rs"]
+mod opencode_acp;
+
+#[path = "acp_external/questions.rs"]
+mod questions;
+
+#[tokio::test]
+async fn budget_requires_usage_and_rejects_exhaustion() {
+    for (index, (reported, succeeds)) in [
+        (r#"{"stopReason":"end_turn"}"#, false),
+        (
+            r#"{"stopReason":"max_tokens","usage":{"inputTokens":1,"outputTokens":1}}"#,
+            false,
+        ),
+        (
+            r#"{"stopReason":"end_turn","usage":{"inputTokens":6,"outputTokens":4}}"#,
+            false,
+        ),
+        (
+            r#"{"stopReason":"end_turn","usage":{"inputTokens":2,"outputTokens":3}}"#,
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = dir.path().join("agent");
+        let script = format!(
+            r#"#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get('method')
+    if method == 'initialize': result = {{'protocolVersion': 1}}
+    elif method == 'session/new': result = {{'sessionId': 'test'}}
+    elif method == 'session/prompt': result = json.loads({reported:?})
+    else: continue
+    print(json.dumps({{'jsonrpc':'2.0','id':request['id'],'result':result}}), flush=True)
+"#
+        );
+        std::fs::write(&launcher, script).unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let driver = ConfinedAcpExecutor::new(
+            AcpBackend::Cursor,
+            launcher,
+            dir.path().to_path_buf(),
+            Arc::new(noko_clock::SystemClock),
+        )
+        .unwrap();
+        let executor =
+            noko_ai_agents::driver::dispatch::MultiVendorExecutor::with_default_transport(
+                Arc::new(noko_clock::SystemClock),
+            );
+        let executor = if index % 2 == 0 {
+            executor
+                .with_cursor_acp_launcher(driver)
+                .with_acp_session_token_limit(10)
+        } else {
+            executor
+                .with_acp_session_token_limit(10)
+                .with_cursor_acp_launcher(driver)
+        };
+        let mut session = executor
+            .open_session(config(Vendor::CursorAcp), Arc::new(Client))
+            .await
+            .unwrap();
+        assert!(matches!(
+            executor
+                .open_session(config(Vendor::CursorAcp), Arc::new(Client))
+                .await,
+            Err(AgentError::InvalidParams(_))
+        ));
+        let result = session
+            .prompt(
+                CancellationToken::new(),
+                TurnInput {
+                    prompt: "test".into(),
+                    images: vec![],
+                    output_schema: None,
+                    model_override: None,
+                    effort_override: None,
+                },
+                &Sink::default(),
+            )
+            .await;
+        assert_eq!(result.is_ok(), succeeds, "{reported}");
+        if let Ok(result) = result {
+            assert_eq!(result.usage.unwrap().output_tokens, Some(3));
+        }
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn budgeted_dispatch_rejects_unmetered_vendor_and_zero_limit() {
+    let executor = noko_ai_agents::driver::dispatch::MultiVendorExecutor::with_default_transport(
+        Arc::new(noko_clock::SystemClock),
+    )
+    .with_acp_session_token_limit(10);
+    assert!(matches!(
+        executor
+            .open_session(config(Vendor::Codex), Arc::new(Client))
+            .await,
+        Err(AgentError::InvalidParams(_))
+    ));
+    let executor = noko_ai_agents::driver::dispatch::MultiVendorExecutor::with_default_transport(
+        Arc::new(noko_clock::SystemClock),
+    )
+    .with_acp_session_token_limit(0);
+    assert!(matches!(
+        executor
+            .open_session(config(Vendor::CursorAcp), Arc::new(Client))
+            .await,
+        Err(AgentError::InvalidParams(_))
+    ));
+}
+
+#[tokio::test]
+async fn budget_cancels_on_cumulative_usage_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = dir.path().join("agent");
+    let marker = dir.path().join("cancelled");
+    let script = format!(
+        r#"#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get('method')
+    if method == 'initialize': result = {{'protocolVersion': 1}}
+    elif method == 'session/new': result = {{'sessionId': 'test'}}
+    elif method == 'session/prompt':
+        print(json.dumps({{'jsonrpc':'2.0','method':'session/update','params':{{'sessionId':'test','update':{{'sessionUpdate':'usage_update','usage':{{'inputTokens':7,'outputTokens':4}}}}}}}}), flush=True)
+        cancelled = json.loads(sys.stdin.readline())
+        if cancelled.get('method') == 'session/cancel': open({marker:?}, 'w').write('cancelled')
+        break
+    else: continue
+    print(json.dumps({{'jsonrpc':'2.0','id':request['id'],'result':result}}), flush=True)
+"#,
+        marker = marker.to_str().unwrap()
+    );
+    std::fs::write(&launcher, script).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let executor = ConfinedAcpExecutor::new(
+        AcpBackend::Cursor,
+        launcher,
+        dir.path().to_path_buf(),
+        Arc::new(noko_clock::SystemClock),
+    )
+    .unwrap()
+    .with_token_limit(10);
+    let mut session = executor
+        .open_session(config(Vendor::CursorAcp), Arc::new(Client))
+        .await
+        .unwrap();
+    let result = session
+        .prompt(
+            CancellationToken::new(),
+            TurnInput {
+                prompt: "test".into(),
+                images: vec![],
+                output_schema: None,
+                model_override: None,
+                effort_override: None,
+            },
+            &Sink::default(),
+        )
+        .await;
+    assert!(matches!(result, Err(AgentError::Process(_))));
+}
+
+#[tokio::test]
+async fn unbudgeted_session_accepts_other_usage_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = dir.path().join("agent");
+    std::fs::write(&launcher, r#"#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get('method')
+    if method == 'initialize': result = {'protocolVersion': 1}
+    elif method == 'session/new': result = {'sessionId': 'test'}
+    elif method == 'session/prompt':
+        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'test','update':{'sessionUpdate':'usage_update','usage':{'used':500,'size':1000}}}}), flush=True)
+        result = {'stopReason':'end_turn','usage':{'used':500,'size':1000}}
+    else: continue
+    print(json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result}), flush=True)
+"#).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let executor = ConfinedAcpExecutor::new(
+        AcpBackend::Cursor,
+        launcher,
+        dir.path().to_path_buf(),
+        Arc::new(noko_clock::SystemClock),
+    )
+    .unwrap();
+    let mut session = executor
+        .open_session(config(Vendor::CursorAcp), Arc::new(Client))
+        .await
+        .unwrap();
+    let result = session
+        .prompt(
+            CancellationToken::new(),
+            TurnInput {
+                prompt: "test".into(),
+                images: vec![],
+                output_schema: None,
+                model_override: None,
+                effort_override: None,
+            },
+            &Sink::default(),
+        )
+        .await
+        .unwrap();
+    assert!(result.usage.is_none());
+    session.close().await.unwrap();
+}
+
+#[path = "acp_external/handoff_size.rs"]
+mod handoff_size;

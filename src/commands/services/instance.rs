@@ -5,7 +5,7 @@ use crate::{
     composition::{
         Composition,
         execution::resolve,
-        instances::{client, store},
+        instances::{client, profile, remote, store},
     },
 };
 use noko_cliargs::{Scanner, Token};
@@ -90,6 +90,8 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
                 | "limit"
                 | "session"
                 | "instance"
+                | "server"
+                | "auth-token-file"
         ) {
             return Err(UsageError(format!("unknown option --{name}")));
         }
@@ -111,17 +113,28 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
         {
             return Err(UsageError("invalid scope".into()));
         }
-        if name == "profile" && value != "default" {
-            return Err(UsageError(
-                "named profiles are not supported; use --profile default".into(),
-            ));
+        if name == "profile" && !profile::validate(&value) {
+            return Err(UsageError("invalid profile".into()));
+        }
+        if name == "server" && remote::endpoint(&value).is_err() {
+            return Err(UsageError("invalid server URL".into()));
+        }
+        if name == "reason" && (value.is_empty() || value.len() > 512) {
+            return Err(UsageError("invalid --reason".into()));
         }
         if matches!(
             name.as_str(),
             "timeout-seconds" | "poll-interval-seconds" | "limit"
         ) && (value.is_empty()
             || !value.bytes().all(|b| b.is_ascii_digit())
-            || value.parse::<u64>().ok().is_none_or(|v| v == 0))
+            || value.parse::<u64>().ok().is_none_or(|v| {
+                v == 0
+                    || v > match name.as_str() {
+                        "limit" => 100,
+                        "poll-interval-seconds" => 60,
+                        _ => 86400,
+                    }
+            }))
         {
             return Err(UsageError(format!("invalid --{name}")));
         }
@@ -164,6 +177,9 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
             "--scope all is not valid for this operation".into(),
         ));
     }
+    if flags.iter().any(|flag| flag == "allow-overlap") && (family != "instance" || op != "run") {
+        return Err(UsageError("--allow-overlap is only valid on run".into()));
+    }
     Ok(Box::new(Command {
         family,
         op,
@@ -175,9 +191,9 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
 }
 pub(crate) fn help(top: TopLevel) -> &'static str {
     if top == TopLevel::Environment {
-        "Usage: noko environment {status|reload} [--instance ID] [--profile PROFILE] [--output json]"
+        "Usage: noko environment {status|reload} [--instance ID] [--profile PROFILE] [--server URL] [--auth-token-file FILE] [--output json]"
     } else {
-        "Usage: noko instance {list|show|create|update|remove|reload|run|executions|cancel} [identity] [options]\n  --workflow --scope --instance-scope --variables --node-patch --env --env-file --display-name --workflow-definition-dir --working-dir --cwd --profile --output\n  --reason --interrupt-running --wait-idle --timeout-seconds --wait --poll-interval-seconds --allow-overlap --limit --session"
+        "Usage: noko instance {list|show|create|update|remove|reload|run|executions|cancel} [identity] [options]\n  --workflow --scope --instance-scope --variables --node-patch --env --env-file --display-name --workflow-definition-dir --working-dir --cwd --profile --server --auth-token-file --output\n  --reason --interrupt-running --wait-idle --timeout-seconds --wait --poll-interval-seconds --allow-overlap --limit --session"
     }
 }
 impl Command {
@@ -208,6 +224,9 @@ impl Command {
             args.insert("identity".into(), json!(identity));
         }
         for (key, values) in &self.options {
+            if matches!(key.as_str(), "server" | "auth-token-file") {
+                continue;
+            }
             let camel = key
                 .split('-')
                 .enumerate()
@@ -398,7 +417,7 @@ impl Invocation for Command {
     fn execute<'a>(
         self: Box<Self>,
         ctx: &'a Composition,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(async move {
             if self.help {
@@ -412,18 +431,55 @@ impl Invocation for Command {
                 );
                 return ExitStatus::Success;
             }
-            let result = if self.family == "instance"
+            let selected_profile = match profile::resolve(&ctx.app_root, self.option("profile")) {
+                Ok(profile) => profile,
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitStatus::Failure;
+                }
+            };
+            let result = if let Some(server) = self.option("server") {
+                remote::request(
+                    server,
+                    self.option("auth-token-file").map(Path::new),
+                    &selected_profile,
+                    &format!("{}.{}", self.family, self.op),
+                    &self.args(ctx),
+                    &cancel,
+                )
+                .await
+            } else if self.family == "instance"
                 && matches!(
                     self.op.as_str(),
                     "list" | "show" | "create" | "update" | "remove"
-                ) {
-                self.run_local(ctx)
-            } else {
-                client::request(
-                    &ctx.app_root,
-                    &format!("{}.{}", self.family, self.op),
-                    &self.args(ctx),
                 )
+            {
+                let root = (selected_profile != "default")
+                    .then(|| profile::root(&ctx.app_root, &selected_profile));
+                profile::scope(root, async { self.run_local(ctx) }).await
+            } else {
+                let root = (selected_profile != "default")
+                    .then(|| profile::root(&ctx.app_root, &selected_profile));
+                let found = profile::scope(root, async {
+                    if self.family == "instance" {
+                        store::get(
+                            &ctx.home,
+                            &self.cwd(ctx),
+                            self.identity.as_deref().unwrap_or_default(),
+                            self.option("instance-scope").unwrap_or("all"),
+                        )?;
+                    }
+                    Ok::<(), String>(())
+                })
+                .await;
+                match found {
+                    Ok(()) => client::request(
+                        &profile::root(&ctx.app_root, &selected_profile),
+                        &format!("{}.{}", self.family, self.op),
+                        &self.args(ctx),
+                    ),
+                    Err(error) => Err(error),
+                }
             };
             match result {
                 Ok(value) => {
@@ -437,6 +493,11 @@ impl Invocation for Command {
                         }
                     } else if matches!(self.option("output"), Some("text" | "table")) {
                         print_human(&value, 0);
+                    } else if self.family == "instance"
+                        && self.op == "list"
+                        && self.option("output") == Some("json")
+                    {
+                        println!("{}", json!({"instances": value}));
                     } else {
                         println!("{value}");
                     }
@@ -450,7 +511,14 @@ impl Invocation for Command {
                     }
                 }
                 Err(error) => {
-                    eprintln!("{error}");
+                    eprintln!(
+                        "{}",
+                        if error == "instance not found" {
+                            "instance_not_found"
+                        } else {
+                            &error
+                        }
+                    );
                     ExitStatus::Failure
                 }
             }
@@ -514,6 +582,7 @@ mod tests {
             help: false,
         };
         let ctx = Composition {
+            parity_overrides: Default::default(),
             env: Default::default(),
             home: PathBuf::from("/"),
             cwd: PathBuf::from("/"),
@@ -543,10 +612,33 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_profiles_and_non_integer_limits() {
+    fn rejects_invalid_profiles_and_non_integer_limits() {
         for (top, args) in [
-            (TopLevel::Instance, vec!["list", "--profile", "other"]),
-            (TopLevel::Environment, vec!["status", "--profile", "other"]),
+            (TopLevel::Instance, vec!["list", "--profile", "../other"]),
+            (
+                TopLevel::Instance,
+                vec!["run", "item", "--server", "http://example.test"],
+            ),
+            (
+                TopLevel::Instance,
+                vec!["executions", "item", "--limit", "101"],
+            ),
+            (
+                TopLevel::Instance,
+                vec!["run", "item", "--poll-interval-seconds", "61"],
+            ),
+            (
+                TopLevel::Instance,
+                vec!["run", "item", "--timeout-seconds", "86401"],
+            ),
+            (
+                TopLevel::Instance,
+                vec!["reload", "item", "--allow-overlap"],
+            ),
+            (
+                TopLevel::Environment,
+                vec!["status", "--profile", "bad/profile"],
+            ),
             (
                 TopLevel::Instance,
                 vec!["run", "item", "--timeout-seconds", "0.5"],

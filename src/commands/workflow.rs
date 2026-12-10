@@ -17,7 +17,7 @@ mod versions;
 pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
     match (top, argv.first().map(String::as_str)) {
         (TopLevel::Workflow, Some("run")) => super::run::parse(TopLevel::Run, &argv[1..]),
-        (TopLevel::Workflow, Some("package")) => super::work::parse(TopLevel::Package, &argv[1..]),
+        (TopLevel::Workflow, Some("package")) => super::work::parse_workflow_package(&argv[1..]),
         (TopLevel::Workflow, Some(action @ ("update" | "delete" | "activate" | "deactivate"))) => {
             lifecycle::parse(action, &argv[1..])
         }

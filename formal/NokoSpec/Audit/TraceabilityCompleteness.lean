@@ -5,7 +5,7 @@ namespace NokoSpec.Audit.TraceabilityCompleteness
 inductive SourceOrigin where | riela | vemna | both deriving BEq, DecidableEq, ReflBEq, LawfulBEq
 inductive AuditCategory where | subsystem | cliCommand | workflowFeature | officialPlugin | desktopView | upstreamDefect deriving BEq, DecidableEq, ReflBEq, LawfulBEq
 inductive Disposition where | ported | replaced | remediated | excluded deriving BEq, DecidableEq, ReflBEq, LawfulBEq
-inductive ExclusionReason where | kaiba | monja | cShim | tauriWailsWebView | deadAppKit | deprecatedAlias | appleStandaloneOnlyD16 | deadGraphqlStub deriving BEq, DecidableEq, ReflBEq, LawfulBEq
+inductive ExclusionReason where | kaiba | monja | cShim | tauriWailsWebView | deadAppKit | deprecatedAlias | appleStandaloneOnlyD16 | deadGraphqlStub | supersededD25 | deferredPhase8 deriving BEq, DecidableEq, ReflBEq, LawfulBEq
 structure TraceRow where
   id : String
   origin : SourceOrigin
@@ -46,7 +46,8 @@ structure AuditSnapshot where
 
 def validTraceRow (r : TraceRow) : Bool :=
   !r.id.isEmpty && if r.disposition == .excluded then r.exclusionReason.isSome
-    else !r.rustTargets.isEmpty && r.planRef.isSome && !r.testEvidence.isEmpty
+    else r.exclusionReason != some .supersededD25 && r.exclusionReason != some .deferredPhase8 &&
+      !r.rustTargets.isEmpty && r.planRef.isSome && !r.testEvidence.isEmpty
 def validDefectRow (d : DefectRow) : Bool :=
   !d.id.isEmpty && !d.upstreamRef.isEmpty && !d.remediationRef.isEmpty && !d.verifierRef.isEmpty
 def countRowsFor (rows : List TraceRow) (reqId : String) : Nat :=
@@ -73,7 +74,7 @@ def cutoverReady (snap : AuditSnapshot) : Bool :=
   noDuplicateRowIds snap.rows && allRequiredCovered snap.requiredIds snap.rows &&
   noDuplicateDefectIds snap.defects && allRequiredDefectsCovered snap.requiredDefectIds snap.defects &&
   snap.defects.all validDefectRow && !hasOpenBlocker snap.gaps && !hasPendingDrift snap.drifts &&
-  snap.formalClean && snap.archtestClean && snap.supplyChainClean
+  snap.formalClean && snap.archtestClean && (snap.supplyChainClean && snap.rows.all validTraceRow)
 def surfaceMissing (upstream got : List String) (rename : String → String) (excluded : List String) : List String :=
   upstream.filter (fun u => !(excluded.contains u || got.contains (rename u)))
 
@@ -83,7 +84,7 @@ theorem valid_ported_row_has_targets_plan_and_tests (r : TraceRow)
   have hb : (r.disposition == .excluded) = false := by
     cases hd : r.disposition <;> simp_all
   simp [validTraceRow, hb] at h
-  exact ⟨h.2.1.1, h.2.1.2, h.2.2⟩
+  exact ⟨h.2.1.1.2, h.2.1.2, h.2.2⟩
 
 theorem valid_excluded_row_requires_reason (r : TraceRow)
     (h : validTraceRow r = true) (he : r.disposition = .excluded) :

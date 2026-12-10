@@ -7,6 +7,8 @@ use noko_loop::GateDecision;
 use noko_session::{FailureKind, SessionId, SessionStore};
 use std::path::Path;
 
+mod promote_capture;
+
 pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, String> {
     if command.action == "promote" {
         use crate::composition::execution::resolve;
@@ -34,8 +36,7 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
                 include_deactivated: false,
             })
             .map_err(|e| e.to_string())?;
-        let document = noko_registry::definition::document::Document::from_bundle(&bundle)
-            .map_err(|e| e.to_string())?;
+        let document = promote_capture::document(&selected.catalog, &selected.id, &bundle)?;
         let raw = document
             .authored_files
             .get("workflow.json")
@@ -209,6 +210,28 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
                         gates.len()
                     );
                 }
+            } else if matches!(command.action.as_str(), "list" | "history")
+                && command.value("output") == Some("json")
+            {
+                let sessions: Vec<_> = entries.iter().map(|(snapshot, gates)| {
+                    let count = |decision| gates.iter().filter(|gate| gate.decision == decision).count();
+                    serde_json::json!({
+                        "sessionId": snapshot.session_id,
+                        "workflowId": snapshot.workflow_id,
+                        "sessionStatus": snapshot.status,
+                        "createdAt": snapshot.created_at,
+                        "updatedAt": snapshot.updated_at,
+                        "gateOutcomes": gates,
+                        "gateSummary": {
+                            "accepted": count(GateDecision::Accepted),
+                            "rejected": count(GateDecision::Rejected),
+                            "needsWork": count(GateDecision::NeedsWork),
+                            "skipped": count(GateDecision::Skipped)
+                        },
+                        "blockingFindingCount": gates.iter().map(|gate| gate.blocking_findings.len()).sum::<usize>()
+                    })
+                }).collect();
+                println!("{}", serde_json::json!({"sessions": sessions}));
             } else {
                 println!(
                     "{}",

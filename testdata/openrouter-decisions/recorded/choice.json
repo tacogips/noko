@@ -1,0 +1,27 @@
+{
+  "answers": {
+    "answer": {
+      "choice": "sunny",
+      "confidence": 0.99811353364034,
+      "probabilities": {
+        "rainy": 0.000943233179829965,
+        "sunny": 0.99905676682017
+      },
+      "type": "choice"
+    }
+  },
+  "id": "gen-dec-RECORDED-choice",
+  "model": "perplexity/pplx-decider-flash-v1.3-20261112",
+  "provider": "Perplexity",
+  "usage": {
+    "cost": 0,
+    "cost_details": {
+      "upstream_inference_completions_cost": 0,
+      "upstream_inference_cost": 0,
+      "upstream_inference_prompt_cost": 0
+    },
+    "input_tokens": 77,
+    "is_byok": false,
+    "output_tokens": 1
+  }
+}

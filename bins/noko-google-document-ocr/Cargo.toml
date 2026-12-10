@@ -9,6 +9,9 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+loopback-test = []
+
 [dependencies]
 noko-clock = { path = "../../crates/foundation/noko-clock" }
 noko-flock = { path = "../../crates/foundation/noko-flock" }

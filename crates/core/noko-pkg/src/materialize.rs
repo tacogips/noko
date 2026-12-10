@@ -156,16 +156,11 @@ fn finish(
         source,
     })
 }
-/// Copy a local source via the bounded checked archive implementation.
-pub fn source(
-    source: &Path,
-    staging_parent: &Path,
-    expected: Option<&LockEntry>,
-) -> Result<Materialized, MaterializeError> {
-    let source_path = source.canonicalize()?;
-    let base = staging_parent.canonicalize()?;
+/// The `Source` lock reference from a lockfile root to a source directory.
+/// Both paths must be canonical.
+pub(crate) fn relative_reference(base: &Path, target: &Path) -> PathBuf {
     let mut from = base.components().peekable();
-    let mut to = source_path.components().peekable();
+    let mut to = target.components().peekable();
     while from.peek().is_some() && from.peek() == to.peek() {
         from.next();
         to.next();
@@ -178,7 +173,17 @@ pub fn source(
     if relative.as_os_str().is_empty() {
         relative.push(".");
     }
-    let reference = relative
+    relative
+}
+/// Copy a local source via the bounded checked archive implementation.
+pub fn source(
+    source: &Path,
+    staging_parent: &Path,
+    expected: Option<&LockEntry>,
+) -> Result<Materialized, MaterializeError> {
+    let source_path = source.canonicalize()?;
+    let base = staging_parent.canonicalize()?;
+    let reference = relative_reference(&base, &source_path)
         .to_str()
         .ok_or(MaterializeError::LockMismatch)?
         .to_owned();

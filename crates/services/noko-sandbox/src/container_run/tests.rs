@@ -44,6 +44,7 @@ impl Fixture {
             working_dir: work,
             read_paths: vec![],
             write_paths: vec![],
+            deny_write_paths: Vec::new(),
             credential_paths: vec![],
             environment: HashMap::from([("FIXTURE".into(), "synthetic=value".into())]),
         };
@@ -407,6 +408,11 @@ async fn injected_local_engine_honors_d22_identity_and_cleans_up_cancellation() 
                     "rm" => {
                         assert!(!cancel.is_cancelled());
                         assert_eq!(spec.args.last(), self.run_name.lock().unwrap().as_ref());
+                        // Only Podman needs its stop timeout removed.
+                        assert_eq!(
+                            spec.args.iter().any(|value| value == "--time=0"),
+                            self.runtime == ContainerRuntime::Podman
+                        );
                         Vec::new()
                     }
                     _ => panic!("unexpected synthetic runtime invocation: {verb}"),
@@ -512,9 +518,22 @@ fn helper_workload_bounds_stdin_before_creation() {
         crate::mount_broker::Workload::from_approved(&command, &policy, ContainerLimits::default())
             .is_ok()
     );
-    command.stdin = Some(vec![0; 1024 * 1024 + 1]);
+    command.stdin = Some(vec![0; crate::MAX_STDIO_INPUT as usize + 1]);
     assert!(
         crate::mount_broker::Workload::from_approved(&command, &policy, ContainerLimits::default())
             .is_err()
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn only_podman_removal_skips_the_stop_timeout() {
+    assert_eq!(
+        super::removal_arguments(ContainerRuntime::Docker, "node"),
+        ["rm", "--force", "--volumes", "--", "node"]
+    );
+    assert_eq!(
+        super::removal_arguments(ContainerRuntime::Podman, "node"),
+        ["rm", "--force", "--volumes", "--time=0", "--", "node"]
     );
 }

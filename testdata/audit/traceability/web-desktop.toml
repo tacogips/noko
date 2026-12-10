@@ -1,0 +1,651 @@
+schema = 1
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:bot-detail"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:bots"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:device-login-cancel"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:device-login-poll"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:device-login-start"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:direct-server-connection"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:instances"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:local-connection"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:logs"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:models"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:ops"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:ops-run"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:passkey-login"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:remote-management"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:remote-selection"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:run-detail"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:settings"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:workflow-detail"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# GPUI desktop is deferred to Phase 8.
+[[row]]
+id = "desktop:workflows"
+origin = "riela"
+category = "desktop_view"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# Bootstrap and auth routes exist; app-host instance, worker, and server-open routes are deferred to Phase 8.
+[[row]]
+id = "hostweb:api-v1-routes"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-server/src/application.rs", "crates/services/noko-server/src/passkeys"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-server::csrf csrf_http_application_browser_and_bearer_gate", "noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries", "noko-server::listener health_and_graphql_are_real_and_unmounted_routes_return_not_found"]
+
+# Browser /graphql and /api/v1/bootstrap have tested CSRF and passkey cookie handling; profile conflict and stale revision behavior remain unverified.
+[[row]]
+id = "hostweb:browser-csrf-profile-auth"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-server/src/application.rs", "crates/services/noko-server/src/passkeys"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-server::csrf csrf_http_application_browser_and_bearer_gate", "noko-server::production_principals real_passkey_cookie_uses_browser_policy_and_respects_revocation", "noko-server::phase6_domains_http assembled_profiles_and_http_identity"]
+
+# Authenticated /graphql configuration requests use the schema and owner guard; botExists and synchronous AssistantConfiguration remain unverified.
+[[row]]
+id = "hostweb:config-graphql-chain"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-graphql/src/configuration.rs", "crates/services/noko-graphql/src/schema.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-graphql::authenticated_owner_guard authenticated_owner_guard", "noko-server::csrf csrf_http_application_browser_and_bearer_gate"]
+
+# Loopback /health and /graphql listener enforces principal authentication for protected requests.
+[[row]]
+id = "hostweb:loopback-listener"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-server/src/application.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-server::listener health_and_graphql_are_real_and_unmounted_routes_return_not_found", "noko-server::production_principals real_client_and_plugin_tokens_are_disjoint_over_loopback"]
+
+# Machine tokens authenticate /graphql and are distinct from plugin credentials; scope-policy tests cover denied roots, not token touch or long-held activity.
+[[row]]
+id = "hostweb:machine-apikey-graphql"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-server/src/api_keys", "crates/services/noko-graphql/src/schema.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-server::production_principals real_client_and_plugin_tokens_are_disjoint_over_loopback", "noko-graphql::authenticated_owner_guard authenticated_owner_guard", "noko-server::api_keys stored_worker_credentials_are_not_client_credentials", "noko-graphql::retained_scope_policy unknown_root_denied", "noko-graphql::retained_scope_policy multi_root_document_denied_if_any_insufficient"]
+
+# Passkey HTTP lifecycle including this route.
+[[row]]
+id = "webapi:GET /api/v1/auth/status"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-server/src/passkeys"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+
+# Passkey HTTP lifecycle including this route.
+[[row]]
+id = "webapi:POST /api/v1/auth/device/cancel"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-server/src/passkeys"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+
+# Passkey HTTP lifecycle including this route.
+[[row]]
+id = "webapi:POST /api/v1/auth/device/info"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-server/src/passkeys"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+
+# Passkey HTTP lifecycle including this route.
+[[row]]
+id = "webapi:POST /api/v1/auth/device/poll"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-server/src/passkeys"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+
+# Passkey HTTP lifecycle including this route.
+[[row]]
+id = "webapi:POST /api/v1/auth/device/start"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-server/src/passkeys"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+
+# Passkey HTTP lifecycle including this route.
+[[row]]
+id = "webapi:POST /api/v1/auth/login/finish"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-server/src/passkeys"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+
+# Passkey HTTP lifecycle including this route.
+[[row]]
+id = "webapi:POST /api/v1/auth/login/options"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-server/src/passkeys"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+
+# Passkey HTTP lifecycle including this route.
+[[row]]
+id = "webapi:POST /api/v1/auth/logout"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-server/src/passkeys"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+
+# Passkey HTTP lifecycle including this route.
+[[row]]
+id = "webapi:POST /api/v1/auth/register/finish"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-server/src/passkeys"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+
+# Passkey HTTP lifecycle including this route.
+[[row]]
+id = "webapi:POST /api/v1/auth/register/options"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-server/src/passkeys"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-server::passkey_http signed_http_lifecycle_and_transport_boundaries"]
+
+# D25 retires pairing.
+[[row]]
+id = "webapi:POST /api/v1/pairing/redeem"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# GraphQL workflowExecution provides the owner-scoped session snapshot.
+[[row]]
+id = "webapi:GET /api/v1/executions/{sessionId}"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/src/execution.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-graphql::execution_launch resume_fixtures::local_routes_graphql_owner_snapshot_and_resume"]
+
+# GraphQL workflowExecution provides the owner-scoped session snapshot.
+[[row]]
+id = "webapi:GET /api/v1/workflow-editor/runs/{sessionId}"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/src/execution.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-graphql::execution_launch resume_fixtures::local_routes_graphql_owner_snapshot_and_resume"]
+
+# The server provides the browser bootstrap endpoint and CSRF token.
+[[row]]
+id = "webapi:GET /api/v1/bootstrap"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-server/src/application.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-server::csrf csrf_http_application_browser_and_bearer_gate"]
+
+# Design verification cutover line 330 specifies a GPUI replacement; partial: the listener test only shows that unmounted routes (no asset routes) return not_found, it does not demonstrate the GPUI replacement. Desktop assets belong to the separate desktop project (owner: Skip Phase 8).
+[[row]]
+id = "hostweb:webview-asset-handler"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-server/src/application.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-server::listener health_and_graphql_are_real_and_unmounted_routes_return_not_found"]
+
+# partial: instance data and environmentVariables configuration are exposed through GraphQL createWorkflowInstance/workflowInstance; the evidence shows resolver dispatch and environment-name validation only, so a dedicated environment read response is not proven field-for-field.
+[[row]]
+id = "webapi:POST /api/v1/instances"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/src/instance_views.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-graphql instance_views::tests::all_instance_resolvers_dispatch_and_mutations_deny_read_scope", "noko-graphql instance_views::tests::instance_mutations_validate_environment_names_before_dispatch"]
+
+# partial: instance data and environmentVariables configuration are exposed through GraphQL createWorkflowInstance/workflowInstance; the evidence shows resolver dispatch and environment-name validation only, so a dedicated environment read response is not proven field-for-field.
+[[row]]
+id = "webapi:GET /api/v1/instances/{identity}/environment"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/src/instance_views.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-graphql instance_views::tests::all_instance_resolvers_dispatch_and_mutations_deny_read_scope", "noko-graphql instance_views::tests::instance_mutations_validate_environment_names_before_dispatch"]
+
+# partial: GraphQL stopSession cancels one session and leaves the parent running (stop_session_cancels_child_without_cancelling_parent); instance-wide cancel maps to the operator instanceCancel mutation (crates/services/noko-graphql/src/operator.rs) whose dispatch is only exercised through instanceRun in operator_control; exact request/response parity is unproven.
+[[row]]
+id = "webapi:POST /api/v1/instances/{identity}/cancel"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/src/execution.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-graphql::execution_launch_controls stop_session_cancels_child_without_cancelling_parent", "noko-graphql::execution_launch_controls controlled_launch_parent_cancel_persists_cancelled"]
+
+# partial: GraphQL stopSession cancels one session and leaves the parent running (stop_session_cancels_child_without_cancelling_parent); instance-wide cancel maps to the operator instanceCancel mutation (crates/services/noko-graphql/src/operator.rs) whose dispatch is only exercised through instanceRun in operator_control; exact request/response parity is unproven.
+[[row]]
+id = "webapi:POST /api/v1/instances/{identity}/executions/{sessionId}/cancel"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/src/execution.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-graphql::execution_launch_controls stop_session_cancels_child_without_cancelling_parent", "noko-graphql::execution_launch_controls controlled_launch_parent_cancel_persists_cancelled"]
+
+# GraphQL workflowExecution provides owner-scoped execution snapshot; field parity requires review.
+[[row]]
+id = "webapi:GET /api/v1/instances/{identity}/executions/{sessionId}"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/src/execution.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-graphql::execution_launch resume_fixtures::local_routes_graphql_owner_snapshot_and_resume"]
+
+# GraphQL workflowExecution provides owner-scoped execution snapshot; field parity requires review.
+[[row]]
+id = "webapi:GET /api/v1/workflow-editor/launches/{launchId}"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/src/execution.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-graphql::execution_launch resume_fixtures::local_routes_graphql_owner_snapshot_and_resume"]
+
+# GraphQL workflowExecution provides owner-scoped execution snapshot; field parity requires review.
+[[row]]
+id = "webapi:GET /api/v1/workflow-editor/runs/{sessionId}/steps/{executionId}"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/src/execution.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-graphql::execution_launch resume_fixtures::local_routes_graphql_owner_snapshot_and_resume"]
+
+# GraphQL workflowDefinition and updateWorkflowDefinition provide definition operations; exact legacy workflow parity requires review.
+[[row]]
+id = "webapi:GET /api/v1/workflows/sources/{sourceId}/definition"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/src/definition/mod.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-graphql definition::source_tests::source_import_export_reopens_and_fences_access", "noko-graphql definition::tests::fixture_fences_and_projects_real_history"]
+
+# partial: no editable-copy operation exists; closest Noko behaviour is importWorkflowDefinition/exportWorkflowDefinition (definition/mod.rs), exercised by source_import_export_reopens_and_fences_access; exact request/response parity is unproven.
+[[row]]
+id = "webapi:POST /api/v1/workflows/sources/{sourceId}/editable-copy"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/src/definition/mod.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-graphql definition::source_tests::source_import_export_reopens_and_fences_access", "noko-graphql definition::tests::fixture_fences_and_projects_real_history"]
+
+# GraphQL workflowDefinition and updateWorkflowDefinition provide definition operations; exact legacy workflow parity requires review.
+[[row]]
+id = "webapi:POST /api/v1/workflow-editor/definition"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/src/definition/mod.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-graphql definition::source_tests::source_import_export_reopens_and_fences_access", "noko-graphql definition::tests::fixture_fences_and_projects_real_history"]
+
+# partial: no node-settings operation exists; closest Noko behaviour is updateWorkflowDefinition (JSON patch) and updateWorkflowDefinitionPrompt, with the patch edit exercised by source_import_export_reopens_and_fences_access; exact request/response parity is unproven.
+[[row]]
+id = "webapi:POST /api/v1/workflow-editor/node-settings"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/src/definition/mod.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-graphql definition::source_tests::source_import_export_reopens_and_fences_access", "noko-graphql definition::tests::fixture_fences_and_projects_real_history"]
+
+# GraphQL executeWorkflow starts an owner-scoped workflow run.
+[[row]]
+id = "webapi:POST /api/v1/instances/{identity}/runs"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/src/execution.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-graphql::execution_launch trusted_run_completes_and_denied_requests_do_not_launch"]
+
+# GraphQL executeWorkflow starts an owner-scoped workflow run.
+[[row]]
+id = "webapi:POST /api/v1/workflow-editor/launches"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/src/execution.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-graphql::execution_launch trusted_run_completes_and_denied_requests_do_not_launch"]
+
+# GraphQL workflowSessions lists session views.
+[[row]]
+id = "webapi:GET /api/v1/instances/{identity}/executions"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/src/session_views.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-graphql session_views::tests::all_session_queries_dispatch"]
+
+# Phase 8 host_web/app settings: impl-plans/active/p8-gpui-shell-navigation.md:61; design-gpui-desktop.md:103. Kept deferred_phase8: this browser/desktop action endpoint has no Noko HTTP equivalent (GraphQL operator instanceReload/instanceRun exist but are CLI/operator surfaces, not this route).
+[[row]]
+id = "webapi:POST /api/v1/instances/{identity}/reload"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# Phase 8 host_web/app settings: impl-plans/active/p8-gpui-shell-navigation.md:61; design-gpui-desktop.md:103. Kept deferred_phase8: this browser/desktop action endpoint has no Noko HTTP equivalent (GraphQL operator instanceReload/instanceRun exist but are CLI/operator surfaces, not this route).
+[[row]]
+id = "webapi:POST /api/v1/instances/{identity}/actions"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# Phase 8 host_web/app settings: impl-plans/active/p8-gpui-shell-navigation.md:61; design-gpui-desktop.md:103.
+[[row]]
+id = "webapi:GET /api/v1/settings/workers"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# Phase 8 host_web/app settings: impl-plans/active/p8-gpui-shell-navigation.md:61; design-gpui-desktop.md:103.
+[[row]]
+id = "webapi:PUT /api/v1/settings/workers"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# Phase 8 host_web/app settings: impl-plans/active/p8-gpui-shell-navigation.md:61; design-gpui-desktop.md:103.
+[[row]]
+id = "webapi:POST /api/v1/settings/workers/start"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# Phase 8 host_web/app settings: impl-plans/active/p8-gpui-shell-navigation.md:61; design-gpui-desktop.md:103.
+[[row]]
+id = "webapi:POST /api/v1/settings/workers/stop"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# Phase 8 host_web/app settings: impl-plans/active/p8-gpui-shell-navigation.md:61; design-gpui-desktop.md:103.
+[[row]]
+id = "webapi:POST /api/v1/settings/server/open"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# superseded_d25: local API-key administration is never mounted on loopback TCP by design (D25 clean break; design-gpui-desktop.md, impl-plans/active/p8-gpui-shell-navigation.md:61; decision recorded in target/IMPL-07/p7-decisions.md line ~772 P10-C2-TRACE-WEB-DESKTOP).
+[[row]]
+id = "webapi:GET /api/v1/settings/api-keys"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# superseded_d25: local API-key administration is never mounted on loopback TCP by design (D25 clean break; design-gpui-desktop.md, impl-plans/active/p8-gpui-shell-navigation.md:61; decision recorded in target/IMPL-07/p7-decisions.md line ~772 P10-C2-TRACE-WEB-DESKTOP).
+[[row]]
+id = "webapi:POST /api/v1/settings/api-keys"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# superseded_d25: local API-key administration is never mounted on loopback TCP by design (D25 clean break; design-gpui-desktop.md, impl-plans/active/p8-gpui-shell-navigation.md:61; decision recorded in target/IMPL-07/p7-decisions.md line ~772 P10-C2-TRACE-WEB-DESKTOP).
+[[row]]
+id = "webapi:PUT /api/v1/settings/api-keys"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# superseded_d25: local API-key administration is never mounted on loopback TCP by design (D25 clean break; design-gpui-desktop.md, impl-plans/active/p8-gpui-shell-navigation.md:61; decision recorded in target/IMPL-07/p7-decisions.md line ~772 P10-C2-TRACE-WEB-DESKTOP).
+[[row]]
+id = "webapi:DELETE /api/v1/settings/api-keys"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# partial: GraphQL workflows registry query lists/filters workflows (registry_queries_dispatch_typed_inputs_and_domain_failures); source-level enumeration (sourceId listing) is not demonstrated, so exact response parity is unproven.
+[[row]]
+id = "webapi:GET /api/v1/workflows/sources"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-graphql/src/registry/mod.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-graphql::workflow_registry_schema registry_queries_dispatch_typed_inputs_and_domain_failures"]

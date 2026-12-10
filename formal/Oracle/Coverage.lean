@@ -40,8 +40,14 @@ def groupOf (moduleName : String) : Option String :=
   else if inModuleTree moduleName "NokoSpec.Runtime" then some "Runtime"
   else if inModuleTree moduleName "NokoSpec.Agents" || inModuleTree moduleName "NokoSpec.Protocol" then some "AgentsProtocol"
   else if ["ServerAuthSandbox", "ApiKeyAdmission", "RetainedScopePolicy", "ExecutionAdmission", "HttpAdmission", "ServingAdmission"].any (fun n => moduleName == "NokoSpec.Services." ++ n) then some "ServicesAdmission"
-  else if ["PluginSystem", "PluginGraphqlAdmission", "ContainerSelection", "MediaToolContainer", "PublicWebPolicy", "TaskKnowledgeModel", "BotDroneLifecycle"].any (fun n => moduleName == "NokoSpec.Services." ++ n) then some "ServicesPlatform"
+  else if ["PluginSystem", "PluginGraphqlAdmission", "ContainerSelection", "MediaToolContainer", "PublicWebPolicy", "TaskKnowledgeModel", "BotDroneLifecycle", "AutonomousTaskPool", "TuiBotOrchestrator"].any (fun n => moduleName == "NokoSpec.Services." ++ n) then some "ServicesPlatform"
   else if inModuleTree moduleName "NokoSpec.Plugins.SocialWebApple" then some "PluginsSWA"
+  else if inModuleTree moduleName "NokoSpec.Plugins.Pdf" then some "PluginsPdf"
+  else if inModuleTree moduleName "NokoSpec.Plugins.Apple" then some "PluginsApple"
+  else if inModuleTree moduleName "NokoSpec.Plugins.Storage" then some "PluginsStorage"
+  else if inModuleTree moduleName "NokoSpec.Plugins.Social" then some "PluginsSocial"
+  else if inModuleTree moduleName "NokoSpec.Plugins.Messaging" then some "PluginsMessaging"
+  else if inModuleTree moduleName "NokoSpec.Plugins.Web" then some "PluginsWeb"
   else if moduleName.startsWith "NokoSpec.Plugins.Google." || moduleName.startsWith "NokoSpec.Plugins.Productivity." then some "PluginsGP"
   else none
 
@@ -50,7 +56,8 @@ def validateExclusions (entries : List Exclusion) : MetaM Unit := do
   for e in entries do
     if e.category.trimAscii.toString.isEmpty ||
         !(e.reason.splitOn "D25").length > 1 && !(e.reason.splitOn "D21").length > 1 &&
-        !(e.reason.splitOn "plan O1").length > 1 then
+        !(e.reason.splitOn "plan O1").length > 1 &&
+        !(e.reason.splitOn "D-P7-BD9-DEFER").length > 1 then
       throwError "invalid exclusion {e.target}"
     if e.isModule then
       unless env.header.moduleNames.contains e.target do

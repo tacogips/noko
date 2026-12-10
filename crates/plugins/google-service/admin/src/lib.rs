@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 pub mod http;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};

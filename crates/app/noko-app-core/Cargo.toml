@@ -14,7 +14,9 @@ libc = { workspace = true }
 noko-fsafe = { path = "../../foundation/noko-fsafe" }
 noko-flock = { path = "../../foundation/noko-flock" }
 noko-redact = { path = "../../foundation/noko-redact" }
+noko-tasks = { path = "../../services/noko-tasks" }
 noko-clock = { path = "../../foundation/noko-clock" }
+noko-orchestrator = { path = "../../services/noko-orchestrator" }
 noko-procrun = { path = "../../foundation/noko-procrun" }
 noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
 serde = { workspace = true, features = ["derive"] }

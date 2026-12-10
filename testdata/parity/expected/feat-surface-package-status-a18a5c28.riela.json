@@ -1,0 +1,103 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-package-status-a18a5c28",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "package install completed\nPackage: synthetic-package 0.1.0 (workflow, valid)\nTags: workflow\nWorkflow: .\nInstalled: ${fixture}/.riela/packages/synthetic-package\nNext: riela workflow run synthetic-package --scope project --working-dir ${fixture}\nRielaApp: Add Project... and choose ${fixture}\n",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "synthetic-package/nodes/node-main-worker.json": "6197f612108943c37fc11731884b5f29912a32fed963f2ea6fcedf8b68e38aa6",
+          "synthetic-package/workflow.json": "9f13358744bba01f434e74e191b73ba0f37a2f3bf9666e9a73eb985a2667f568"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"command\":\"status\",\"dryRun\":false,\"message\":\"packages found: 1\",\"packages\":[{\"backends\":[],\"cacheMetadata\":{\"exists\":true,\"root\":\"${fixture}\\/.riela\\/packages\",\"source\":\"installed\"},\"description\":\"Riela workflow package for synthetic-worker\",\"issues\":[],\"kind\":\"workflow\",\"name\":\"synthetic-package\",\"packageDirectory\":\"${fixture}\\/.riela\\/packages\\/synthetic-package\",\"requiredEnvironment\":[],\"tags\":[\"workflow\"],\"valid\":true,\"version\":\"0.1.0\",\"workflowDirectory\":\".\",\"workflowIds\":[\"synthetic-package\"]}],\"scope\":\"package\",\"target\":\"synthetic-package\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "status",
+            "dryRun": false,
+            "message": "packages found: 1",
+            "packages": [
+              {
+                "backends": [],
+                "cacheMetadata": {
+                  "exists": true,
+                  "root": "${fixture}/.riela/packages",
+                  "source": "installed"
+                },
+                "description": "Riela workflow package for synthetic-worker",
+                "issues": [],
+                "kind": "workflow",
+                "name": "synthetic-package",
+                "packageDirectory": "${fixture}/.riela/packages/synthetic-package",
+                "requiredEnvironment": [],
+                "tags": [
+                  "workflow"
+                ],
+                "valid": true,
+                "version": "0.1.0",
+                "workflowDirectory": ".",
+                "workflowIds": [
+                  "synthetic-package"
+                ]
+              }
+            ],
+            "scope": "package",
+            "target": "synthetic-package"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "synthetic-package/nodes/node-main-worker.json": "6197f612108943c37fc11731884b5f29912a32fed963f2ea6fcedf8b68e38aa6",
+          "synthetic-package/workflow.json": "9f13358744bba01f434e74e191b73ba0f37a2f3bf9666e9a73eb985a2667f568"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

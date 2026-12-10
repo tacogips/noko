@@ -1,0 +1,46 @@
+id = "feat-package-pack-output-option"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/package/native"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["synthetic.zip"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["package", "pack", "${fixture}/riela/synthetic-package", "--destination", "synthetic.zip", "--output", "json"]
+args_noko = ["package", "pack", "${fixture}/noko", "--destination", "synthetic.zip"]
+difference = "DIFF-PACKAGE-NO-OUTPUT-OPTION"
+timeout_ms = 30000
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["synthetic.zip"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2
+
+# Exercise the unsupported option directly instead of inferring rejection from
+# the product-specific override above.
+[[steps]]
+kind = "cli"
+args = ["package", "pack", "${fixture}/riela/synthetic-package", "--destination", "second.zip", "--output", "json"]
+args_noko = ["package", "pack", "${fixture}/noko", "--destination", "second.zip", "--output", "json"]
+difference = "DIFF-PACKAGE-NO-OUTPUT-OPTION"
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/3/exit"
+rule = "noko-contract"

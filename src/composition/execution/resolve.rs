@@ -1,4 +1,5 @@
 //! Resolve a CLI reference into a catalog-selected workflow.
+use crate::composition::parents::with_installed_parents;
 use noko_registry::{
     catalog::{
         Catalog, CatalogError, CatalogScope, CatalogSource, DirectSource, ResolveError,
@@ -55,75 +56,78 @@ pub(crate) fn resolve(
 ) -> Result<ResolvedCatalog, ResolutionError> {
     let home = app_root.join("workflows");
     let registry = MutableRegistry::new(home.join("temporary-workflows"), app_root.join("tmp"));
-    let mut catalog = Catalog::new(cwd.to_owned(), home, registry);
-    let direct =
-        match reference {
-            WorkflowRef::Path(path) | WorkflowRef::DefinitionDir(path) => {
-                let path = if path.is_absolute() {
-                    path
-                } else {
-                    cwd.join(path)
-                };
-                if path.extension().is_some_and(|ext| ext == "json")
-                    && path.file_name().is_none_or(|name| name != "workflow.json")
-                {
+    let mut catalog =
+        with_installed_parents(Catalog::new(cwd.to_owned(), home, registry), app_root, cwd);
+    let direct = match reference {
+        WorkflowRef::Path(path) | WorkflowRef::DefinitionDir(path) => {
+            let path = if path.is_absolute() {
+                path
+            } else {
+                cwd.join(path)
+            };
+            if path.extension().is_some_and(|ext| ext == "json")
+                && path.file_name().is_none_or(|name| name != "workflow.json")
+            {
+                return Err(ResolutionError::NotWorkflowJson);
+            }
+            let dir = if path.is_file() {
+                if path.file_name().is_none_or(|name| name != "workflow.json") {
                     return Err(ResolutionError::NotWorkflowJson);
                 }
-                let dir = if path.is_file() {
-                    if path.file_name().is_none_or(|name| name != "workflow.json") {
-                        return Err(ResolutionError::NotWorkflowJson);
-                    }
-                    path.parent()
-                        .ok_or(ResolutionError::InvalidPath)?
-                        .to_owned()
-                } else {
-                    path
-                };
-                if !dir.is_dir() || !dir.join("workflow.json").is_file() {
-                    return Err(ResolutionError::InvalidPath);
-                }
-                let dir = dir
-                    .canonicalize()
-                    .map_err(|_| ResolutionError::InvalidPath)?;
-                let name = dir
-                    .file_name()
-                    .and_then(|s| s.to_str())
+                path.parent()
                     .ok_or(ResolutionError::InvalidPath)?
-                    .to_owned();
-                // A direct definition has its own project catalog: unrelated project
-                // registrations and sibling definition directories are not authority.
-                let direct_home = app_root.join("workflows");
-                let direct_registry = MutableRegistry::new(
-                    direct_home.join("temporary-workflows"),
-                    app_root.join("tmp"),
-                );
-                catalog = Catalog::new(dir.clone(), direct_home, direct_registry)
-                    .with_direct_sources(vec![DirectSource {
-                        scope: CatalogScope::Project,
-                        name: name.clone(),
-                        directory: dir,
-                    }]);
-                Some(name)
+                    .to_owned()
+            } else {
+                path
+            };
+            if !dir.is_dir() || !dir.join("workflow.json").is_file() {
+                return Err(ResolutionError::InvalidPath);
             }
-            WorkflowRef::Registered(name) => {
-                let entry = catalog
-                    .resolve(&WorkflowQuery {
-                        scope,
-                        name: name.clone(),
-                        origin_id: None,
-                        include_deactivated: false,
-                    })
-                    .map_err(map_catalog_error)?;
-                let id = WorkflowId::new(&entry.workflow_id)
-                    .map_err(|_| ResolutionError::InvalidPath)?;
-                return Ok(ResolvedCatalog {
-                    catalog: Arc::new(catalog),
-                    name,
-                    origin: entry.candidate.origin_id,
-                    id,
-                });
-            }
-        };
+            let dir = dir
+                .canonicalize()
+                .map_err(|_| ResolutionError::InvalidPath)?;
+            let name = dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or(ResolutionError::InvalidPath)?
+                .to_owned();
+            // A direct definition has its own project catalog: unrelated project
+            // registrations and sibling definition directories are not authority.
+            let direct_home = app_root.join("workflows");
+            let direct_registry = MutableRegistry::new(
+                direct_home.join("temporary-workflows"),
+                app_root.join("tmp"),
+            );
+            // Installed parents come from the user scope root, whichever directory
+            // holds the definition.
+            let direct_catalog = Catalog::new(dir.clone(), direct_home, direct_registry)
+                .with_direct_sources(vec![DirectSource {
+                    scope: CatalogScope::Project,
+                    name: name.clone(),
+                    directory: dir,
+                }]);
+            catalog = with_installed_parents(direct_catalog, app_root, cwd);
+            Some(name)
+        }
+        WorkflowRef::Registered(name) => {
+            let entry = catalog
+                .resolve(&WorkflowQuery {
+                    scope,
+                    name: name.clone(),
+                    origin_id: None,
+                    include_deactivated: false,
+                })
+                .map_err(map_catalog_error)?;
+            let id =
+                WorkflowId::new(&entry.workflow_id).map_err(|_| ResolutionError::InvalidPath)?;
+            return Ok(ResolvedCatalog {
+                catalog: Arc::new(catalog),
+                name,
+                origin: entry.candidate.origin_id,
+                id,
+            });
+        }
+    };
     let name = direct.ok_or(ResolutionError::InvalidPath)?;
     let entry = catalog
         .list()?

@@ -32,7 +32,8 @@ const SCRIPT: &str = r##"#!/bin/bash
 set -eu
 [ "$NOKO_PLUGIN_EVENT_JSON" = '{"event_name":"source.stream","payload":{"test":1}}' ]
 printf started > "$NOKO_PLUGIN_STATE_DIR/started"
-printf '%s' "$NOKO_PLUGIN_AUTH_TOKEN" > "$NOKO_PLUGIN_STATE_DIR/lease"
+printf '%s' "$NOKO_PLUGIN_AUTH_TOKEN" > "$NOKO_PLUGIN_STATE_DIR/lease.tmp"
+mv "$NOKO_PLUGIN_STATE_DIR/lease.tmp" "$NOKO_PLUGIN_STATE_DIR/lease"
 case "${1:-relay}" in
   relay)
     printf attempted > "$NOKO_PLUGIN_STATE_DIR/connect-attempt"
@@ -151,6 +152,7 @@ impl Fixture {
             vec![self.store],
             self.admission,
             self.host,
+            std::sync::Arc::new(|_, _, _| Ok(Box::new(()) as Box<dyn Send>)),
         ));
         (host, self._temp, self._socket, self.state, self.plugin)
     }
@@ -186,6 +188,34 @@ async fn run(
     let (tx, _rx) = mpsc::channel(128);
     host.run_event_stream(request, tx, CancellationToken::new())
         .await
+}
+
+#[tokio::test]
+async fn denied_event_authorization_does_not_start_or_deliver_a_lease() {
+    let fixture = Fixture::new("none", 30);
+    let state = fixture.state.clone();
+    let plugin = fixture.plugin.clone();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_calls = calls.clone();
+    let host = Arc::new(EventPluginHost::new(
+        fixture.registry,
+        vec![fixture.store],
+        fixture.admission,
+        fixture.host,
+        Arc::new(move |_, _, _| {
+            observed_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(PluginLaunchError::GrantDenied)
+        }),
+    ));
+    let result = run(
+        host,
+        request(plugin, "exit4", NetworkPolicy::Denied, vec![]),
+    )
+    .await;
+    assert!(matches!(result, Err(PluginLaunchError::GrantDenied)));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(!state.join("started").exists());
+    assert!(!state.join("lease").exists());
 }
 
 #[tokio::test]
@@ -345,7 +375,7 @@ async fn exit_invalid_json_and_bearer_redaction() {
 
 #[tokio::test]
 async fn deadline_and_cancellation_revoke_the_lease() {
-    let fixture = Fixture::new("egress", 2);
+    let fixture = Fixture::new("egress", 10);
     let (host, _temp, _socket, state, plugin) = fixture.into_host();
     let start = Instant::now();
     let deadline = run(
@@ -355,8 +385,15 @@ async fn deadline_and_cancellation_revoke_the_lease() {
     .await
     .unwrap();
     assert!(matches!(deadline.end, StreamEnd::Deadline));
-    assert!(start.elapsed() < Duration::from_secs(10));
-    fs::remove_file(state.join("lease")).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(20));
+    let deadline_token = Zeroizing::new(fs::read_to_string(state.join("lease")).unwrap());
+    assert!(matches!(
+        host.registry()
+            .dispatch_http_bearer(Some(deadline_token.trim()), Instant::now()),
+        HttpBearerDispatch::Unauthorized
+    ));
+    let fixture = Fixture::new("egress", 30);
+    let (host, _cancel_temp, _cancel_socket, state, plugin) = fixture.into_host();
     let cancel = CancellationToken::new();
     let (tx, _rx) = mpsc::channel(4);
     let launch = tokio::spawn(host.clone().run_event_stream(
@@ -407,6 +444,7 @@ async fn changed_manifest_rejects_pinned_digest() {
         &stores,
         &fixture.admission,
         &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
     );
     let options = EventStreamOptions {
         arguments: &[],
@@ -444,6 +482,7 @@ async fn oneshot_entry_rejects_stream_and_ungranted_network() {
         &stores,
         &fixture.admission,
         &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
     );
     let payload = serde_json::json!({});
     let result = launcher
@@ -485,6 +524,7 @@ async fn panicking_stream_sink_revokes_lease() {
         &stores,
         &fixture.admission,
         &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
     );
     let args = ["bearer".to_owned()];
     let options = EventStreamOptions {

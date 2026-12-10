@@ -15,19 +15,8 @@ const TOKEN: &str = "invented-calendar-token";
 const AUTH: &str = "Bearer invented-calendar-token";
 
 fn writer(server: &MockServer, retries: u8) -> CalendarWriter {
-    let origin = Url::parse(&server.uri()).unwrap();
-    assert_eq!(origin.scheme(), "http");
-    assert!(
-        origin
-            .host_str()
-            .unwrap()
-            .parse::<std::net::IpAddr>()
-            .unwrap()
-            .is_loopback()
-    );
-    let mut writer = CalendarWriter::new(retries).unwrap();
-    writer.test_origin = Some(origin);
-    writer
+    CalendarWriter::with_loopback_base_url(retries, &format!("{}/calendar/v3/", server.uri()))
+        .unwrap()
 }
 
 #[tokio::test]
@@ -196,9 +185,11 @@ async fn incomplete_mutation_response_is_cancelled_without_replay() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (prefix_sent, prefix_received) = oneshot::channel();
         let (release, hold) = oneshot::channel();
-        let mut writer = CalendarWriter::new(3).unwrap();
-        writer.test_origin =
-            Some(Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap());
+        let writer = CalendarWriter::with_loopback_base_url(
+            3,
+            &format!("http://{}/calendar/v3/", listener.local_addr().unwrap()),
+        )
+        .unwrap();
         let peer = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
@@ -256,5 +247,100 @@ async fn incomplete_mutation_response_is_cancelled_without_replay() {
         assert!(matches!(error, WriteError::OutcomeUnknown));
         assert_eq!(error.to_string(), "mutation outcome unknown");
         peer.await.unwrap();
+    }
+}
+
+#[test]
+fn configured_writer_rejects_unsafe_urls() {
+    for url in [
+        "http://example.com/",
+        "http://localhost/",
+        "http://localhost.evil.example/",
+        "http://127.0.0.1@evil.example/",
+        "https://example.com\\@evil.example/",
+        "https://user@example.com/",
+        "https://example.com/#fragment",
+        "ftp://localhost/",
+    ] {
+        assert!(CalendarWriter::with_loopback_base_url(0, url).is_err());
+    }
+    assert!(
+        CalendarWriter::with_loopback_base_url(0, "http://127.0.0.1:1234/calendar/v3/").is_ok()
+    );
+    assert!(CalendarWriter::with_loopback_base_url(0, "http://[::1]:1234/calendar/v3/").is_ok());
+    assert!(CalendarWriter::with_base_url(0, "https://example.com/calendar/v3/").is_err());
+}
+
+#[tokio::test]
+async fn closed_loopback_connection_exhausts_safe_retries() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let writer =
+        CalendarWriter::with_loopback_base_url(2, &format!("http://{address}/calendar/v3/"))
+            .unwrap();
+    let error = timeout(
+        Duration::from_secs(3),
+        writer.create("primary", &json!({}), TOKEN, &CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(error, WriteError::Provider));
+}
+
+#[tokio::test]
+async fn connection_closed_after_handoff_is_outcome_unknown() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = Vec::new();
+        assert_ne!(reader.read_until(b'\n', &mut line).await.unwrap(), 0);
+        drop(reader);
+        assert!(
+            timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let writer =
+        CalendarWriter::with_loopback_base_url(2, &format!("http://{address}/calendar/v3/"))
+            .unwrap();
+    let error = timeout(
+        Duration::from_secs(3),
+        writer.create("primary", &json!({}), TOKEN, &CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(error, WriteError::OutcomeUnknown));
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn mutation_credentials_are_scrubbed_and_failure_is_typed() {
+    for (token, body, succeeds) in [
+        (TOKEN, format!(r#"{{"id":"{TOKEN}{TOKEN}"}}"#), true),
+        ("null", "null".to_owned(), false),
+        ("0", "0".to_owned(), false),
+        ("1", "1".to_owned(), false),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        let result = writer(&server, 0)
+            .create("primary", &json!({}), token, &CancellationToken::new())
+            .await;
+        if succeeds {
+            let text = result.unwrap().to_string();
+            assert!(!text.contains(token));
+            assert!(text.contains("[REDACTED]"));
+        } else {
+            assert!(matches!(result, Err(WriteError::Redaction(_))));
+        }
     }
 }

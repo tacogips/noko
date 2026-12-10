@@ -1,0 +1,153 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-cache-configure-9e3c210e",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"deletedCount\":0,\"results\":[],\"stats\":{\"byteCount\":0,\"entryCount\":0,\"evictedCount\":0,\"expiredCount\":0,\"policy\":{\"maxBytes\":268435456,\"ttlSeconds\":3600},\"protectedByteCount\":0}}\n",
+        "stderr": "",
+        "events": [
+          {
+            "deletedCount": 0,
+            "results": [],
+            "stats": {
+              "byteCount": 0,
+              "entryCount": 0,
+              "evictedCount": 0,
+              "expiredCount": 0,
+              "policy": {
+                "maxBytes": 268435456,
+                "ttlSeconds": 3600
+              },
+              "protectedByteCount": 0
+            }
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "[]\n",
+        "stderr": "",
+        "events": [
+          []
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "cache/parity.cache.sqlite": "0d946f45ebdd3e52fd3c2aa96a9b39147a852cd487981f9cf3af722df19ac725"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"deletedCount\":0,\"results\":[{\"key\":\"missing\",\"reason\":\"notFound\",\"status\":\"miss\"}],\"stats\":{\"byteCount\":0,\"entryCount\":0,\"evictedCount\":0,\"expiredCount\":0,\"policy\":{\"maxBytes\":268435456,\"ttlSeconds\":3600},\"protectedByteCount\":0}}\n",
+        "stderr": "",
+        "events": [
+          {
+            "deletedCount": 0,
+            "results": [
+              {
+                "key": "missing",
+                "reason": "notFound",
+                "status": "miss"
+              }
+            ],
+            "stats": {
+              "byteCount": 0,
+              "entryCount": 0,
+              "evictedCount": 0,
+              "expiredCount": 0,
+              "policy": {
+                "maxBytes": 268435456,
+                "ttlSeconds": 3600
+              },
+              "protectedByteCount": 0
+            }
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"error\":\"The value 'not-a-number' is invalid for '--ttl-seconds <ttl-seconds>'\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "error": "The value 'not-a-number' is invalid for '--ttl-seconds <ttl-seconds>'"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "cache/parity.cache.sqlite": "b6b13c6f1255911b3e6f6c71dc1376d95c27ef28cfe0528a8321e930b74e48e6"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

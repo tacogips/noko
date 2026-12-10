@@ -1,0 +1,283 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-typesafe-composition-allof-positive",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"exitCode\":0,\"nodeExecutions\":1,\"recovery\":{\"attemptNumber\":1,\"childSessionIds\":[],\"entryMode\":\"run\",\"inputReusePolicy\":\"fresh-input\",\"preservedFailureEvidenceRefs\":[],\"reason\":\"initial run\"},\"rootOutput\":{\"boolean\":true,\"grapheme\":\"é\",\"items\":[\"one\",\"two\"],\"null_value\":null,\"number\":42,\"text\":\"synthetic\"},\"session\":{\"createdAt\":\"2026-12-10T05:26:15Z\",\"currentStepId\":\"main-worker\",\"definitionSource\":{\"digest\":\"2230e54744c3ab03d776e754d19aa55317bfdc5da0ca79a19783f4327f2b4bbe\",\"kind\":\"file\",\"sourcePath\":\"${fixture}\\/riela\\/primitive-output\",\"sourceScope\":\"direct\",\"workflowName\":\"primitive-output\"},\"effectiveStepBudget\":4,\"entryStepId\":\"main-worker\",\"executions\":[{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T05:26:15Z\",\"isRootOutput\":true,\"payload\":{\"boolean\":true,\"grapheme\":\"é\",\"items\":[\"one\",\"two\"],\"null_value\":null,\"number\":42,\"text\":\"synthetic\"},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"synthetic\",\"provider\":\"scenario-mock\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"codex-agent\",\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:26:15Z\",\"executionId\":\"main-worker-attempt-1-exec-1\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6\",\"payloadDigest\":\"1a9bccee1e11c35f1ff1b9e961082ea4bc39f7f699432db0639b54338ba66c5c\",\"variablesDigest\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"workflowDigest\":\"72f8dedeff762adcdf82307b0225655074cd789476c8a2a442858ad782b9764c\"},\"arguments\":{},\"freshPromptText\":\"Return the synthetic result.\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"main-worker\",\"workflowExecutionId\":\"primitive-output-session-1\"},\"availableMemories\":{\"node\":[],\"workflow\":[]},\"memoryCommandHelp\":\"\",\"nodeId\":\"main-worker\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"main-worker\",\"workflowExecutionId\":\"primitive-output-session-1\"}},\"workflowDescription\":\"Mock structured output containing four primitive JSON types.\",\"workflowId\":\"primitive-output\"},\"promptText\":\"Return the synthetic result.\",\"resumedPromptText\":\"Return the synthetic result.\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[],\\\"messages\\\":[],\\\"sourceStepIds\\\":[],\\\"stepId\\\":\\\"main-worker\\\",\\\"workflowExecutionId\\\":\\\"primitive-output-session-1\\\"}}\\n\\nRequired output contract: your output payload must be one JSON object satisfying the following authored JSON Schema.\\nReturn the object directly, without Markdown fences or explanatory prose, unless the task requires routing metadata.\\nWhen routing metadata is required, use {\\\"when\\\": {\\\"condition\\\": true}, \\\"payload\\\": {...}}; the schema applies to payload, not the routing envelope.\\n{\\\"additionalProperties\\\":false,\\\"allOf\\\":[{\\\"properties\\\":{\\\"number\\\":{\\\"const\\\":42}}}],\\\"properties\\\":{\\\"boolean\\\":{\\\"const\\\":true,\\\"type\\\":\\\"boolean\\\"},\\\"grapheme\\\":{\\\"maxLength\\\":1,\\\"minLength\\\":1,\\\"type\\\":\\\"string\\\"},\\\"items\\\":{\\\"items\\\":{\\\"type\\\":\\\"string\\\"},\\\"maxItems\\\":2,\\\"minItems\\\":2,\\\"type\\\":\\\"array\\\",\\\"uniqueItems\\\":true},\\\"null_value\\\":{\\\"type\\\":\\\"null\\\"},\\\"number\\\":{\\\"maximum\\\":100,\\\"minimum\\\":1,\\\"type\\\":\\\"number\\\"},\\\"text\\\":{\\\"enum\\\":[\\\"synthetic\\\"],\\\"maxLength\\\":20,\\\"minLength\\\":1,\\\"pattern\\\":\\\"^[a-z]+$\\\",\\\"type\\\":\\\"string\\\"}},\\\"required\\\":[\\\"text\\\",\\\"number\\\",\\\"boolean\\\",\\\"null_value\\\",\\\"items\\\",\\\"grapheme\\\"],\\\"type\\\":\\\"object\\\"}\"},\"nodeId\":\"main-worker\",\"status\":\"completed\",\"stepId\":\"main-worker\",\"updatedAt\":\"2026-12-10T05:26:15Z\"}],\"instanceConfiguration\":{},\"instanceIdentity\":\"default\",\"instanceKind\":\"default\",\"reviewFindings\":[],\"rootSessionId\":\"primitive-output-session-1\",\"sessionId\":\"primitive-output-session-1\",\"status\":\"completed\",\"updatedAt\":\"2026-12-10T05:26:15Z\",\"workflowId\":\"primitive-output\"},\"status\":\"completed\",\"transitions\":0,\"workflowId\":\"primitive-output\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "exitCode": 0,
+            "nodeExecutions": 1,
+            "recovery": {
+              "attemptNumber": 1,
+              "childSessionIds": [],
+              "entryMode": "run",
+              "inputReusePolicy": "fresh-input",
+              "preservedFailureEvidenceRefs": [],
+              "reason": "initial run"
+            },
+            "rootOutput": {
+              "boolean": true,
+              "grapheme": "é",
+              "items": [
+                "one",
+                "two"
+              ],
+              "null_value": null,
+              "number": 42,
+              "text": "synthetic"
+            },
+            "session": {
+              "createdAt": "2026-12-10T05:26:15Z",
+              "currentStepId": "main-worker",
+              "definitionSource": {
+                "digest": "2230e54744c3ab03d776e754d19aa55317bfdc5da0ca79a19783f4327f2b4bbe",
+                "kind": "file",
+                "sourcePath": "${fixture}/riela/primitive-output",
+                "sourceScope": "direct",
+                "workflowName": "primitive-output"
+              },
+              "effectiveStepBudget": 4,
+              "entryStepId": "main-worker",
+              "executions": [
+                {
+                  "acceptedOutput": {
+                    "acceptedAt": "2026-12-10T05:26:15Z",
+                    "isRootOutput": true,
+                    "payload": {
+                      "boolean": true,
+                      "grapheme": "é",
+                      "items": [
+                        "one",
+                        "two"
+                      ],
+                      "null_value": null,
+                      "number": 42,
+                      "text": "synthetic"
+                    },
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "adapterOutput": {
+                    "completionPassed": true,
+                    "model": "synthetic",
+                    "provider": "scenario-mock",
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "attempt": 1,
+                  "backend": "codex-agent",
+                  "backendWorkingDirectory": "${fixture}",
+                  "createdAt": "2026-12-10T05:26:15Z",
+                  "executionId": "main-worker-attempt-1-exec-1",
+                  "inputSnapshot": {
+                    "_rielaHistoryContract": {
+                      "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+                      "payloadDigest": "1a9bccee1e11c35f1ff1b9e961082ea4bc39f7f699432db0639b54338ba66c5c",
+                      "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                      "workflowDigest": "72f8dedeff762adcdf82307b0225655074cd789476c8a2a442858ad782b9764c"
+                    },
+                    "arguments": {},
+                    "freshPromptText": "Return the synthetic result.",
+                    "mergedVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [],
+                        "messages": [],
+                        "sourceStepIds": [],
+                        "stepId": "main-worker",
+                        "workflowExecutionId": "primitive-output-session-1"
+                      },
+                      "availableMemories": {
+                        "node": [],
+                        "workflow": []
+                      },
+                      "memoryCommandHelp": "",
+                      "nodeId": "main-worker",
+                      "nodeKind": "worker",
+                      "runtimeVariables": {
+                        "_rielaInput": {
+                          "communicationIds": [],
+                          "messages": [],
+                          "sourceStepIds": [],
+                          "stepId": "main-worker",
+                          "workflowExecutionId": "primitive-output-session-1"
+                        }
+                      },
+                      "workflowDescription": "Mock structured output containing four primitive JSON types.",
+                      "workflowId": "primitive-output"
+                    },
+                    "promptText": "Return the synthetic result.",
+                    "resumedPromptText": "Return the synthetic result.",
+                    "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"main-worker\",\"workflowExecutionId\":\"primitive-output-session-1\"}}\n\nRequired output contract: your output payload must be one JSON object satisfying the following authored JSON Schema.\nReturn the object directly, without Markdown fences or explanatory prose, unless the task requires routing metadata.\nWhen routing metadata is required, use {\"when\": {\"condition\": true}, \"payload\": {...}}; the schema applies to payload, not the routing envelope.\n{\"additionalProperties\":false,\"allOf\":[{\"properties\":{\"number\":{\"const\":42}}}],\"properties\":{\"boolean\":{\"const\":true,\"type\":\"boolean\"},\"grapheme\":{\"maxLength\":1,\"minLength\":1,\"type\":\"string\"},\"items\":{\"items\":{\"type\":\"string\"},\"maxItems\":2,\"minItems\":2,\"type\":\"array\",\"uniqueItems\":true},\"null_value\":{\"type\":\"null\"},\"number\":{\"maximum\":100,\"minimum\":1,\"type\":\"number\"},\"text\":{\"enum\":[\"synthetic\"],\"maxLength\":20,\"minLength\":1,\"pattern\":\"^[a-z]+$\",\"type\":\"string\"}},\"required\":[\"text\",\"number\",\"boolean\",\"null_value\",\"items\",\"grapheme\"],\"type\":\"object\"}"
+                  },
+                  "nodeId": "main-worker",
+                  "status": "completed",
+                  "stepId": "main-worker",
+                  "updatedAt": "2026-12-10T05:26:15Z"
+                }
+              ],
+              "instanceConfiguration": {},
+              "instanceIdentity": "default",
+              "instanceKind": "default",
+              "reviewFindings": [],
+              "rootSessionId": "primitive-output-session-1",
+              "sessionId": "primitive-output-session-1",
+              "status": "completed",
+              "updatedAt": "2026-12-10T05:26:15Z",
+              "workflowId": "primitive-output"
+            },
+            "status": "completed",
+            "transitions": 0,
+            "workflowId": "primitive-output"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"currentStepId\":\"main-worker\",\"executionCount\":1,\"executions\":[{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T05:26:15Z\",\"isRootOutput\":true,\"payload\":{\"boolean\":true,\"grapheme\":\"é\",\"items\":[\"one\",\"two\"],\"null_value\":null,\"number\":42,\"text\":\"synthetic\"},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"synthetic\",\"provider\":\"scenario-mock\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"codex-agent\",\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:26:15Z\",\"executionId\":\"main-worker-attempt-1-exec-1\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6\",\"payloadDigest\":\"1a9bccee1e11c35f1ff1b9e961082ea4bc39f7f699432db0639b54338ba66c5c\",\"variablesDigest\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"workflowDigest\":\"72f8dedeff762adcdf82307b0225655074cd789476c8a2a442858ad782b9764c\"},\"arguments\":{},\"freshPromptText\":\"Return the synthetic result.\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"main-worker\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"},\"availableMemories\":{\"node\":[],\"workflow\":[]},\"memoryCommandHelp\":\"\",\"nodeId\":\"main-worker\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"main-worker\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"}},\"workflowDescription\":\"Mock structured output containing four primitive JSON types.\",\"workflowId\":\"primitive-output\"},\"promptText\":\"Return the synthetic result.\",\"resumedPromptText\":\"Return the synthetic result.\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[],\\\"messages\\\":[],\\\"sourceStepIds\\\":[],\\\"stepId\\\":\\\"main-worker\\\",\\\"workflowExecutionId\\\":\\\"${step:0:/session/sessionId}\\\"}}\\n\\nRequired output contract: your output payload must be one JSON object satisfying the following authored JSON Schema.\\nReturn the object directly, without Markdown fences or explanatory prose, unless the task requires routing metadata.\\nWhen routing metadata is required, use {\\\"when\\\": {\\\"condition\\\": true}, \\\"payload\\\": {...}}; the schema applies to payload, not the routing envelope.\\n{\\\"additionalProperties\\\":false,\\\"allOf\\\":[{\\\"properties\\\":{\\\"number\\\":{\\\"const\\\":42}}}],\\\"properties\\\":{\\\"boolean\\\":{\\\"const\\\":true,\\\"type\\\":\\\"boolean\\\"},\\\"grapheme\\\":{\\\"maxLength\\\":1,\\\"minLength\\\":1,\\\"type\\\":\\\"string\\\"},\\\"items\\\":{\\\"items\\\":{\\\"type\\\":\\\"string\\\"},\\\"maxItems\\\":2,\\\"minItems\\\":2,\\\"type\\\":\\\"array\\\",\\\"uniqueItems\\\":true},\\\"null_value\\\":{\\\"type\\\":\\\"null\\\"},\\\"number\\\":{\\\"maximum\\\":100,\\\"minimum\\\":1,\\\"type\\\":\\\"number\\\"},\\\"text\\\":{\\\"enum\\\":[\\\"synthetic\\\"],\\\"maxLength\\\":20,\\\"minLength\\\":1,\\\"pattern\\\":\\\"^[a-z]+$\\\",\\\"type\\\":\\\"string\\\"}},\\\"required\\\":[\\\"text\\\",\\\"number\\\",\\\"boolean\\\",\\\"null_value\\\",\\\"items\\\",\\\"grapheme\\\"],\\\"type\\\":\\\"object\\\"}\"},\"nodeId\":\"main-worker\",\"status\":\"completed\",\"stepId\":\"main-worker\",\"updatedAt\":\"2026-12-10T05:26:15Z\"}],\"instanceConfiguration\":{},\"instanceIdentity\":\"default\",\"instanceKind\":\"default\",\"lastCompletedStepId\":\"main-worker\",\"loopEvidenceRecorded\":false,\"reviewFindingCount\":0,\"reviewFindings\":[],\"rootSessionId\":\"${step:0:/session/sessionId}\",\"sessionId\":\"${step:0:/session/sessionId}\",\"status\":\"completed\",\"workflowName\":\"primitive-output\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "currentStepId": "main-worker",
+            "executionCount": 1,
+            "executions": [
+              {
+                "acceptedOutput": {
+                  "acceptedAt": "2026-12-10T05:26:15Z",
+                  "isRootOutput": true,
+                  "payload": {
+                    "boolean": true,
+                    "grapheme": "é",
+                    "items": [
+                      "one",
+                      "two"
+                    ],
+                    "null_value": null,
+                    "number": 42,
+                    "text": "synthetic"
+                  },
+                  "when": {
+                    "always": true
+                  }
+                },
+                "adapterOutput": {
+                  "completionPassed": true,
+                  "model": "synthetic",
+                  "provider": "scenario-mock",
+                  "when": {
+                    "always": true
+                  }
+                },
+                "attempt": 1,
+                "backend": "codex-agent",
+                "backendWorkingDirectory": "${fixture}",
+                "createdAt": "2026-12-10T05:26:15Z",
+                "executionId": "main-worker-attempt-1-exec-1",
+                "inputSnapshot": {
+                  "_rielaHistoryContract": {
+                    "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+                    "payloadDigest": "1a9bccee1e11c35f1ff1b9e961082ea4bc39f7f699432db0639b54338ba66c5c",
+                    "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                    "workflowDigest": "72f8dedeff762adcdf82307b0225655074cd789476c8a2a442858ad782b9764c"
+                  },
+                  "arguments": {},
+                  "freshPromptText": "Return the synthetic result.",
+                  "mergedVariables": {
+                    "_rielaInput": {
+                      "communicationIds": [],
+                      "messages": [],
+                      "sourceStepIds": [],
+                      "stepId": "main-worker",
+                      "workflowExecutionId": "${step:0:/session/sessionId}"
+                    },
+                    "availableMemories": {
+                      "node": [],
+                      "workflow": []
+                    },
+                    "memoryCommandHelp": "",
+                    "nodeId": "main-worker",
+                    "nodeKind": "worker",
+                    "runtimeVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [],
+                        "messages": [],
+                        "sourceStepIds": [],
+                        "stepId": "main-worker",
+                        "workflowExecutionId": "${step:0:/session/sessionId}"
+                      }
+                    },
+                    "workflowDescription": "Mock structured output containing four primitive JSON types.",
+                    "workflowId": "primitive-output"
+                  },
+                  "promptText": "Return the synthetic result.",
+                  "resumedPromptText": "Return the synthetic result.",
+                  "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"main-worker\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"}}\n\nRequired output contract: your output payload must be one JSON object satisfying the following authored JSON Schema.\nReturn the object directly, without Markdown fences or explanatory prose, unless the task requires routing metadata.\nWhen routing metadata is required, use {\"when\": {\"condition\": true}, \"payload\": {...}}; the schema applies to payload, not the routing envelope.\n{\"additionalProperties\":false,\"allOf\":[{\"properties\":{\"number\":{\"const\":42}}}],\"properties\":{\"boolean\":{\"const\":true,\"type\":\"boolean\"},\"grapheme\":{\"maxLength\":1,\"minLength\":1,\"type\":\"string\"},\"items\":{\"items\":{\"type\":\"string\"},\"maxItems\":2,\"minItems\":2,\"type\":\"array\",\"uniqueItems\":true},\"null_value\":{\"type\":\"null\"},\"number\":{\"maximum\":100,\"minimum\":1,\"type\":\"number\"},\"text\":{\"enum\":[\"synthetic\"],\"maxLength\":20,\"minLength\":1,\"pattern\":\"^[a-z]+$\",\"type\":\"string\"}},\"required\":[\"text\",\"number\",\"boolean\",\"null_value\",\"items\",\"grapheme\"],\"type\":\"object\"}"
+                },
+                "nodeId": "main-worker",
+                "status": "completed",
+                "stepId": "main-worker",
+                "updatedAt": "2026-12-10T05:26:15Z"
+              }
+            ],
+            "instanceConfiguration": {},
+            "instanceIdentity": "default",
+            "instanceKind": "default",
+            "lastCompletedStepId": "main-worker",
+            "loopEvidenceRecorded": false,
+            "reviewFindingCount": 0,
+            "reviewFindings": [],
+            "rootSessionId": "${step:0:/session/sessionId}",
+            "sessionId": "${step:0:/session/sessionId}",
+            "status": "completed",
+            "workflowName": "primitive-output"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "retention/automatic.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "retention/last-run.json": "e3011ae96443b158afd539cba27876ef2e2ec3e0b986bb8a7c1e4a11c9c82d41",
+          "retention/storage-maintenance.json": "74d6878d65c7870d0a3dfb61549cdfa2d7f39c0e268371b1ef0516cb12fe82cc",
+          "runtime-records/.riela/runtime-schema.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "runtime-records/execution-locks/primitive-output-session-1.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "runtime-records/runtime-message-log.sqlite": "ff59d493eecce297ec7486253fa4347eb0236c2b99a60338e1086b435ba47571",
+          "runtime-records/runtime-message-log.sqlite-shm": "fd4c9fda9cd3f9ae7c962b0ddf37232294d55580e1aa165aa06129b8549389eb",
+          "runtime-records/runtime-message-log.sqlite-wal": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

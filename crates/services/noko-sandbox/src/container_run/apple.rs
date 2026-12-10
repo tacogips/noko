@@ -14,6 +14,8 @@ pub(super) mod tool;
 #[cfg(target_os = "macos")]
 pub use custody::AppleRecoveryReport;
 #[cfg(all(test, target_os = "macos"))]
+mod launch_drift_tests;
+#[cfg(all(test, target_os = "macos"))]
 mod tests;
 #[cfg(all(test, target_os = "macos"))]
 mod tool_tests;
@@ -94,6 +96,8 @@ pub struct AppleContainerAdmission {
     cli: VerifiedAppleCli,
     #[cfg(target_os = "macos")]
     custody: MountStagingCustody,
+    #[cfg(target_os = "macos")]
+    projection: Option<crate::plugin_projection::PluginProjection>,
     #[cfg(not(target_os = "macos"))]
     _private: (),
 }
@@ -102,7 +106,31 @@ pub struct AppleContainerAdmission {
 impl AppleContainerAdmission {
     /// Pair a verified executable with the associated staging authority.
     pub fn new(cli: VerifiedAppleCli, custody: MountStagingCustody) -> Self {
-        Self { cli, custody }
+        Self {
+            cli,
+            custody,
+            projection: None,
+        }
+    }
+    /// Bind catalog executables to explicitly supplied environment and node authority.
+    /// Plugin IPC remains unavailable until its transport is independently proven.
+    pub fn with_plugin_projection(
+        mut self,
+        policy: &crate::plugin_projection::PluginProjectionPolicy,
+        candidates: &[crate::plugin_projection::PluginExecutable],
+        guest_bin: &Path,
+    ) -> Result<Self, crate::SandboxError> {
+        self.projection = Some(crate::plugin_projection::resolve_plugin_projection(
+            policy, candidates, guest_bin,
+        )?);
+        Ok(self)
+    }
+    pub(crate) fn storage_command(
+        &self,
+        args: Vec<String>,
+    ) -> Result<noko_procrun::CommandSpec, crate::SandboxError> {
+        self.cli.rebind()?;
+        Ok(self.cli.command(args))
     }
     /// Canonical path verified at admission.
     #[must_use]

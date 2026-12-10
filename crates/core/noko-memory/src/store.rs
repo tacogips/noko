@@ -222,7 +222,7 @@ impl<'a> MemoryStore<'a> {
 pub mod records;
 
 mod history;
-pub use history::RecordVersion;
+pub use history::{RecordVersion, RetirementScope};
 
 /// Atomic snapshot operations.
 pub mod snapshot;

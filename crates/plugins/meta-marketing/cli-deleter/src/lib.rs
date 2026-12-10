@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 use noko_plugin_meta_core::{ApiVersion, GraphPath};
 use noko_tool_kit::{EnvMap, RunResult, Runner};
 use std::{collections::BTreeMap, future::Future, pin::Pin};
@@ -127,9 +130,14 @@ impl Runner for Cli {
             {
                 Ok((status, body)) if status.is_success() => {
                     match serde_json::from_slice::<serde_json::Value>(&body) {
-                        Ok(provider) => output(
-                            serde_json::json!({"ok":true,"operation":operation,"apiVersion":version.as_str(),"status":status.as_u16(),"provider":noko_plugin_meta_core::sanitize_json(&provider, token)}),
-                        ),
+                        Ok(provider) => {
+                            match noko_plugin_meta_core::sanitize_json(&provider, token) {
+                                Ok(provider) => output(
+                                    serde_json::json!({"ok":true,"operation":operation,"apiVersion":version.as_str(),"status":status.as_u16(),"provider":provider}),
+                                ),
+                                Err(_) => error(2, "response redaction failed"),
+                            }
+                        }
                         Err(_) => error(4, "invalid response"),
                     }
                 }

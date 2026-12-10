@@ -1,0 +1,44 @@
+# A syntactically valid lookup of a missing task exercises the lookup error path.
+id = "feat-surface-task-show-7b34d306"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["sessions/**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["task", "show", "parity-missing-task", "--session-store", "sessions", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["sessions/**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["task", "show", "--invalid-option"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit_class"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/1/stdout"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2
+
+[[compare]]
+projection = "/steps/3/exit_class"
+rule = "equivalent"

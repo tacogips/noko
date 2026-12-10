@@ -115,8 +115,8 @@ fn auth_revoke_user_and_unknown_user_exit_1() {
     let users = run(home.path(), &["auth", "users", "--output", "json"], true);
     assert!(users.status.success());
     let users: serde_json::Value = serde_json::from_slice(&users.stdout).unwrap();
-    assert_eq!(users[0]["name"], "alice");
-    assert_eq!(users[0]["enabled"], false);
+    assert_eq!(users["users"][0]["name"], "alice");
+    assert_eq!(users["users"][0]["enabled"], false);
     assert_eq!(
         run(home.path(), &["auth", "revoke-user", "missing"], true)
             .status

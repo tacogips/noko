@@ -20,6 +20,8 @@ fn host() -> AgentRouteHost {
         cleanup_timeout: Duration::from_secs(1),
         teardown_timeout: Duration::from_secs(1),
         resume_vendor_session: None,
+        tool_kind_grants: Default::default(),
+        sessions: Default::default(),
     }
 }
 fn payload(value: Value) -> Map<String, Value> {
@@ -39,6 +41,9 @@ fn backend_mapping_is_exhaustive() {
         (Backend::ClaudeCodeAgent, AgentBackend::ClaudeCode),
         (Backend::CursorCliAgent, AgentBackend::CursorAcp),
         (Backend::KiroAcpAgent, AgentBackend::KiroAcp),
+        (Backend::OpenCodeAcpAgent, AgentBackend::OpenCodeAcp),
+        (Backend::PiRpcAgent, AgentBackend::PiRpc),
+        (Backend::AntigravityAgent, AgentBackend::Antigravity),
         (Backend::OpenAi, AgentBackend::OpenAi),
         (Backend::Anthropic, AgentBackend::Anthropic),
         (Backend::Gemini, AgentBackend::Gemini),
@@ -136,19 +141,32 @@ fn rejects_cursor_sdk_and_accepts_acp() {
 }
 
 #[test]
-fn kiro_route_accepts_new_session_and_rejects_resume() {
-    let p = payload(json!({"id":"bound", "executionBackend":"kiro-acp-agent", "prompt":"hello"}));
-    let mut h = host();
-    assert!(agent_route(&h, &p).is_ok());
-    h.resume_vendor_session = Some((
-        noko_workflow::model::NodeId::new("bound").unwrap(),
-        "session".into(),
-    ));
-    assert!(
-        agent_route(&h, &p)
-            .err()
-            .unwrap()
-            .0
-            .contains("resume is unsupported")
-    );
+fn kiro_and_cursor_routes_accept_new_and_resumed_sessions() {
+    for backend in ["kiro-acp-agent", "cursor-cli-agent"] {
+        let p = payload(json!({"id":"bound", "executionBackend":backend, "prompt":"hello"}));
+        let mut h = host();
+        assert!(agent_route(&h, &p).is_ok(), "{backend}");
+        h.resume_vendor_session = Some((
+            noko_workflow::model::NodeId::new("bound").unwrap(),
+            "session".into(),
+        ));
+        assert!(agent_route(&h, &p).is_ok(), "{backend}");
+    }
+}
+
+#[test]
+fn opencode_route_accepts_new_session_and_rejects_resume() {
+    for name in ["opencode-acp-agent", "opencodeAcpAgent"] {
+        let p = payload(json!({"id":"bound", "executionBackend":name, "prompt":"hello"}));
+        let mut h = host();
+        assert!(agent_route(&h, &p).is_ok());
+        h.resume_vendor_session = Some((
+            noko_workflow::model::NodeId::new("bound").unwrap(),
+            "session".into(),
+        ));
+        assert_eq!(
+            agent_route(&h, &p).err().unwrap().0,
+            "OpenCode ACP session resume is unsupported"
+        );
+    }
 }

@@ -13,6 +13,7 @@ workspace = true
 test-support = []
 
 [dependencies]
+noko-app-core = { path = "../../app/noko-app-core" }
 base64.workspace = true
 noko-publicweb = { path = "../noko-publicweb" }
 icu_normalizer = "=2.3.0"

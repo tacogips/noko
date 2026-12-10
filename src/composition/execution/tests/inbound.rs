@@ -92,6 +92,7 @@ async fn try_fixture_inner(
     )
     .unwrap();
     let ctx = Composition {
+        parity_overrides: Default::default(),
         env: Default::default(),
         home,
         cwd: cwd.clone(),
@@ -155,10 +156,34 @@ async fn try_fixture_inner(
         }),
         ..Default::default()
     };
+    if router && grant {
+        let grants = super::super::host::grants_with_inbound(
+            &ctx,
+            &Default::default(),
+            selected.origin.clone(),
+            selected.id.clone(),
+            &app_root.join("artifacts"),
+            false,
+            overrides.inbound.as_ref(),
+        )
+        .await
+        .unwrap();
+        let grant = grants
+            .get(&(selected.origin.clone(), selected.id.clone()))
+            .unwrap();
+        assert!(grant.persona_router.is_some());
+        assert!(
+            grant
+                .caller_ceiling
+                .iter()
+                .any(|scope| scope == "noko/chat-persona-router")
+        );
+    }
     let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
     let execution = build_with_actions(
         &ctx,
         LocalExecutionConfig {
+            sandbox_policy: None,
             working_dir: cwd,
             store,
             artifact_root: app_root.join("artifacts"),
@@ -178,15 +203,22 @@ async fn try_fixture_inner(
 }
 
 #[tokio::test]
-async fn inbound_persona_router_is_rejected_with_or_without_host_grant() {
-    for grant in [false, true] {
-        let (_temp, execution, _event, connector) = try_fixture_inner(grant, true).await;
-        let Err(BuildError::Rejected(rejection)) = execution else {
-            panic!("router workflow must be rejected before execution");
-        };
-        assert_eq!(rejection.code, "PERSONA_ROUTER_UNAVAILABLE");
-        assert_eq!(connector.0.load(Ordering::SeqCst), 0);
-    }
+async fn inbound_persona_router_without_grant_is_rejected() {
+    let (_temp, execution, _event, connector) = try_fixture_inner(false, true).await;
+    let Err(BuildError::Rejected(rejection)) = execution else {
+        panic!("router workflow without a grant must be rejected");
+    };
+    assert_eq!(rejection.code, "PERSONA_ROUTER_UNAVAILABLE");
+    assert_eq!(connector.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn inbound_persona_router_with_grant_is_admitted() {
+    let (_temp, execution, _event, _connector) = try_fixture_inner(true, true).await;
+    assert!(
+        execution.is_ok(),
+        "a trusted router grant must pass admission"
+    );
 }
 
 #[tokio::test]
@@ -301,6 +333,7 @@ async fn build_fixture(
     }
     std::fs::set_permissions(&app_root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let ctx = Composition {
+        parity_overrides: Default::default(),
         env: Default::default(),
         home,
         cwd: cwd.clone(),
@@ -332,6 +365,7 @@ async fn build_fixture(
     let result = crate::composition::execution::build::build(
         &ctx,
         LocalExecutionConfig {
+            sandbox_policy: None,
             working_dir: cwd,
             store,
             artifact_root: app_root.join("artifacts"),
@@ -360,6 +394,7 @@ async fn native_nodes_wired_into_local_build() {
     std::fs::write(root.join("workflow/workflow.json"), r#"{"id":"fixture","nodes":[{"id":"n","nodeFile":"node.json"}],"steps":[{"id":"s","nodeId":"n"}]}"#).unwrap();
     std::fs::write(root.join("workflow/node.json"), r#"{"nodeType":"container","container":{"runtime":"default","command":["/bin/echo","hello"]}}"#).unwrap();
     let ctx = Composition {
+        parity_overrides: Default::default(),
         env: [
             (
                 "PATH".into(),
@@ -381,6 +416,7 @@ async fn native_nodes_wired_into_local_build() {
     let guarded = build_with_actions(
         &ctx,
         LocalExecutionConfig {
+            sandbox_policy: None,
             working_dir: ctx.cwd.clone(),
             store,
             artifact_root: ctx.app_root.join("artifacts"),
@@ -390,24 +426,39 @@ async fn native_nodes_wired_into_local_build() {
         },
         vec![],
         &[],
-        &HostOverrides::default(),
+        &HostOverrides {
+            container_inventory_runner: Some(Arc::new(
+                crate::composition::execution::host_overrides::FixtureImageProbe,
+            )),
+            ..Default::default()
+        },
         None,
     )
     .await;
-    assert!(matches!(
-        guarded,
-        Err(BuildError::Container(
-            crate::composition::execution::container::ContainerPrecheckError::NativeNotAdmitted
-        ))
-    ));
+    // A selected Docker engine is admitted on macOS; Linux needs a broker.
+    if cfg!(target_os = "macos") {
+        assert!(guarded.is_ok(), "{:?}", guarded.err());
+    } else {
+        assert!(matches!(
+            guarded,
+            Err(BuildError::Container(
+                crate::composition::execution::container::ContainerPrecheckError::NativeNotAdmitted
+            ))
+        ));
+    }
+    drop(guarded);
     let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
     let overrides = HostOverrides {
         native_test_runner: Some(Arc::new(FakeNativeRunner)),
+        container_inventory_runner: Some(Arc::new(
+            crate::composition::execution::host_overrides::FixtureImageProbe,
+        )),
         ..Default::default()
     };
     let (execution, _, _) = build_with_actions(
         &ctx,
         LocalExecutionConfig {
+            sandbox_policy: None,
             working_dir: ctx.cwd.clone(),
             store,
             artifact_root: ctx.app_root.join("artifacts"),
@@ -427,6 +478,71 @@ async fn native_nodes_wired_into_local_build() {
 }
 
 struct FakeNativeRunner;
+
+#[tokio::test]
+async fn node_file_container_storage_policy_is_checked_before_dispatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    for dir in ["home", "work", "app", "bin", "workflow"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+    }
+    std::fs::set_permissions(root.join("app"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let docker = root.join("bin/docker");
+    std::fs::write(&docker, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(root.join("workflow/workflow.json"), r#"{"id":"fixture","nodes":[{"id":"n","nodeFile":"node.json"}],"steps":[{"id":"s","nodeId":"n"}]}"#).unwrap();
+    std::fs::write(root.join("workflow/node.json"), r#"{"nodeType":"container","container":{"runtime":"default","command":["/bin/echo","hello"]}}"#).unwrap();
+    let ctx = Composition {
+        parity_overrides: Default::default(),
+        env: [
+            (
+                "PATH".into(),
+                root.join("bin").to_string_lossy().into_owned(),
+            ),
+            ("NOKO_DEFAULT_CONTAINER_RUNTIME".into(), "docker".into()),
+            (
+                "NOKO_DEFAULT_CONTAINER_IMAGE".into(),
+                "fixture:latest".into(),
+            ),
+            ("NOKO_CONTAINER_MIN_FREE_MIB".into(), "invalid".into()),
+        ]
+        .into(),
+        home: root.join("home"),
+        cwd: root.join("work"),
+        app_root: root.join("app"),
+        executable: root.join("noko"),
+    };
+    let store = LocalSessionStore::open(Some(&root.join("sessions")), &ctx).unwrap();
+    let result = build_with_actions(
+        &ctx,
+        LocalExecutionConfig {
+            sandbox_policy: None,
+            working_dir: ctx.cwd.clone(),
+            store,
+            artifact_root: ctx.app_root.join("artifacts"),
+            scenario: None,
+            workflow_ref: WorkflowRef::Path(root.join("workflow")),
+            scope: WorkflowScope::Auto,
+        },
+        vec![],
+        &[],
+        &HostOverrides {
+            container_inventory_runner: Some(Arc::new(
+                crate::composition::execution::host_overrides::FixtureImageProbe,
+            )),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(BuildError::Container(
+            crate::composition::execution::container::ContainerPrecheckError::StoragePolicy(_)
+        ))
+    ));
+}
+
 impl noko_procrun::ProcessRunner for FakeNativeRunner {
     fn run<'a>(
         &'a self,

@@ -1,0 +1,6 @@
+[test-groups.ai-agents-timing]
+max-threads = 2
+
+[[profile.default.overrides]]
+filter = 'package(noko-ai-agents)'
+test-group = 'ai-agents-timing'

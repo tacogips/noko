@@ -287,6 +287,7 @@ fn journal_delivery_once_and_family_vetoes() {
         payload: serde_json::json!({}),
         created_order: 1,
         created_at: Utc::now(),
+        transition_condition: None,
     };
     assert!(journal::deliver(&tx, &key, &msg).unwrap());
     assert!(!journal::deliver(&tx, &key, &msg).unwrap());

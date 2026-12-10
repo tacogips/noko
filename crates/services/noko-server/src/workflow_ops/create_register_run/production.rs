@@ -218,6 +218,9 @@ impl ChildDriverFactory for Port {
             return Err(failure());
         }
         config.lifecycle = Arc::new(NativeLifecycle::default());
+        config
+            .lifecycle
+            .enable_execution_state(config.host.state_dir.clone());
         let node = workflow.steps[0].step.node_id.clone();
         let route = MonitoredConfig {
             kind: MonitoredKind::Agent {

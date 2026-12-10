@@ -1,5 +1,12 @@
 namespace NokoSpec.Services.TaskKnowledgeModel
 
+/-- The task board has a single review state, shared with the autonomous pool. -/
+inductive KanbanStatus where
+  | proposed | backlog | todo | inProgress | waitingUser | pendingReview
+  | approvedForMerge | verifyingIntegration | done | blocked | cancelled
+  deriving DecidableEq, Repr
+
+
 /-- Directed parent -> child edge in the monja unified work-item graph (primary or secondary location). -/
 structure Edge where
   parent : Nat
@@ -228,5 +235,53 @@ theorem watermark_never_exceeds_durable_index_commit (s : IndexSyncState) (n : N
     omega
   · simp only [hGe, ↓reduceIte]
     exact hValid
+
+inductive DistillOutcome where
+  | created
+  | updated
+  | skippedProtected
+  /-- D-P7-DISTILL: an existing AI note at a different revision is a race;
+  the store reports StaleRevision and the next upkeep period retries. -/
+  | staleRevision
+  deriving DecidableEq, Repr
+
+def distillDecision (existing : Option KnowledgeNote) (expectedRev : Nat) : DistillOutcome :=
+  match existing with
+  | none => .created
+  | some n =>
+      if n.readOnly || n.category == .chatLog || n.provenance != .ai then .skippedProtected
+      else if n.revision == expectedRev then .updated else .staleRevision
+
+theorem distill_update_implies_allowed (n : KnowledgeNote) (r : Nat) :
+    distillDecision (some n) r = .updated → allowNoteMutation n .ai r .updateBody = true := by
+  intro h
+  cases hp : n.provenance <;> cases hc : n.category <;> cases hr : n.readOnly <;>
+    simp_all [distillDecision, allowNoteMutation]
+
+theorem distill_never_updates_protected (n : KnowledgeNote) (r : Nat) :
+    (n.provenance = .human ∨ n.readOnly = true ∨ n.category = .chatLog) →
+    distillDecision (some n) r ≠ .updated := by
+  intro h
+  rcases h with h | h | h <;> simp [distillDecision, h]
+
+/-- vector_tk_d1: absent note is created. -/
+theorem vector_tk_d1 : distillDecision none 1 = .created := by decide
+/-- vector_tk_d2: human note is protected. -/
+theorem vector_tk_d2 : distillDecision (some ⟨1, 1, .knowledge 1, .human, false, 1⟩) 1 = .skippedProtected := by decide
+/-- vector_tk_d3: matching AI note is updated. -/
+theorem vector_tk_d3 : distillDecision (some ⟨1, 1, .knowledge 1, .ai, false, 1⟩) 1 = .updated := by decide
+/-- vector_tk_d4: a stale AI note yields StaleRevision (D-P7-DISTILL; no duplicate note). -/
+theorem vector_tk_d4 : distillDecision (some ⟨1, 1, .knowledge 1, .ai, false, 2⟩) 1 = .staleRevision := by decide
+
+/-- D-P7-DISTILL: distillation creates a note only when none exists for the key. -/
+theorem distill_creates_only_when_missing (e : Option KnowledgeNote) (r : Nat) :
+    distillDecision e r = .created → e = none := by
+  cases e with
+  | none => intro _; rfl
+  | some n =>
+    simp only [distillDecision]
+    split
+    · intro h; cases h
+    · split <;> intro h <;> cases h
 
 end NokoSpec.Services.TaskKnowledgeModel

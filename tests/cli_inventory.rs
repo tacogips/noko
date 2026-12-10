@@ -5,8 +5,11 @@ use noko::cli::{inventory::cli_inventory, toplevel::TopLevel};
 
 #[test]
 fn retained_top_level_commands_exact() {
+    let home = tempfile::tempdir().expect("temporary home");
     let output = Command::new(env!("CARGO_BIN_EXE_noko"))
         .arg("--help")
+        .env("HOME", home.path())
+        .env("NOKO_STATE_DIR", home.path().join("state"))
         .output()
         .expect("run noko");
     assert!(output.status.success());
@@ -52,10 +55,19 @@ fn retained_top_level_commands_exact() {
         "auth",
         "sandbox",
         "version",
+        "send",
+        "research",
+        "topic",
+        "drone",
+        "mesh",
+        "board",
+        "knowledge",
+        "search",
+        "tui",
     ]
     .into_iter()
     .collect();
-    assert_eq!(expected.len(), 32);
+    assert_eq!(expected.len(), 41);
     assert_eq!(listed, expected);
 }
 
@@ -105,5 +117,30 @@ fn run_row_has_no_remote_options() {
         "--auth-token-env",
     ] {
         assert!(!options.contains(&option), "{option}");
+    }
+}
+
+#[test]
+fn extension_commands_in_inventory() {
+    for command in [
+        "send",
+        "research",
+        "topic",
+        "drone",
+        "mesh",
+        "board",
+        "knowledge",
+        "search",
+    ] {
+        assert_eq!(
+            TopLevel::from_word(command).map(TopLevel::name),
+            Some(command)
+        );
+        assert!(
+            cli_inventory()
+                .iter()
+                .any(|(path, _)| path.split_whitespace().nth(1) == Some(command)),
+            "{command}"
+        );
     }
 }

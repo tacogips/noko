@@ -76,6 +76,17 @@ Run in foreground:
 
 ## Progress Log
 
+### Session: 2026-12-05 (P11-REST-IG-WEBHOOK)
+- [x] Connected authenticated webhook decoding and subscription listing to the reader, and confirmed subscription changes to the writer.
+- [x] Added feature-gated subscription mutations, bounded input handling, command help, and offline regression coverage.
+- [x] Passed scoped nextest, strict Clippy, formatting, architecture tests, release builds, and signed-fixture smoke; evidence is recorded under `target/IMPL-07/evidence/P11-REST-IG-WEBHOOK/`.
+- Other plan-wide completion criteria remain open.
+
+### Session: 2026-12-05 (webhook review repair)
+- [x] Replaced oversized fixtures with valid, correctly signed JSON so size rejection is independently tested in the reader and webhook crate.
+- [x] Added a well-formed incorrect HMAC case and enabled subscription List request coverage without the write feature.
+- Verification evidence is recorded under `target/IMPL-07/evidence/P11-REST-IG-WEBHOOK/`.
+
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B` Wave 4.
 

@@ -91,6 +91,7 @@ pub fn build_with_environment(
             read_only: deps.read_only,
             runner: Arc::new(host),
             receipts: deps.receipts,
+            event_root: Some(deps.event_root),
         }));
     }
     match spec {

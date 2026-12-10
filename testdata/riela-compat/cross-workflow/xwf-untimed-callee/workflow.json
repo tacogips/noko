@@ -1,0 +1,34 @@
+{
+  "workflowId": "xwf-untimed-callee",
+  "description": "Synthetic cross-workflow fixture",
+  "defaults": {
+    "maxLoopIterations": 2,
+    "nodeTimeoutMs": 60000
+  },
+  "entryStepId": "work",
+  "nodes": [
+    {
+      "id": "work",
+      "nodeFile": "nodes/node-work.json"
+    },
+    {
+      "id": "shell",
+      "nodeFile": "nodes/node-shell.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "work",
+      "nodeId": "work",
+      "transitions": [
+        {
+          "toStepId": "shell"
+        }
+      ]
+    },
+    {
+      "id": "shell",
+      "nodeId": "shell"
+    }
+  ]
+}

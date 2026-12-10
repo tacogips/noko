@@ -1,0 +1,46 @@
+{
+  "module": "Plugins.Productivity.NotionTier",
+  "seeds": {
+    "checkConfinedUploadPath": "c147f13e20fa1e16599655f7b784d62d",
+    "checkLoopbackRequest": "59533890198d7c976733bd1f07e1be66",
+    "classifyNotionFailure": "ac8ad667fd41dc1b18787d54e8e360a1",
+    "inAnyRoot": "a4eb9b3180ef2707a197c99fa787ce22",
+    "isLoopbackHost": "3c51890a03260162ab43962f2108e918",
+    "isPathPrefix": "bb212f43b09314ec8c2b8676986f4232",
+    "maxUploadBytes": "1237f13dcce7dab80ea902fd86ba2f3e",
+    "notionAllows": "3f64589edd547e4a2924fac295369da2",
+    "notionLinkedCrates": "dbdb2e54069111cb9b7667c83da3fe50",
+    "publishPagePartialDisposition": "2fb9bc4bec12d05a525c5f2e99a87920",
+    "resolveUploadPath": "b648e44becc8469ba996fb9f86989b40",
+    "safeFilename": "cbf02f130e7fb5bd6c4daba0b75df1e3",
+    "trustedFileUrl": "ec723404b8e0ae0df9eebbc2e629e197",
+    "validPublishChunk": "76eb669d2d0d6eed00f3d2be106fe3da",
+    "validRetryAfter": "90896fd6cccedc2e3a5a496c71d24ae8",
+    "validatePagePath": "817b8919c8d80f3c91ca403172b9fe4e"
+  },
+  "counts": {
+    "checkConfinedUploadPath": 38,
+    "checkLoopbackRequest": 200,
+    "classifyNotionFailure": 200,
+    "inAnyRoot": 200,
+    "isLoopbackHost": 200,
+    "isPathPrefix": 200,
+    "maxUploadBytes": 1,
+    "notionAllows": 10,
+    "notionLinkedCrates": 2,
+    "publishPagePartialDisposition": 200,
+    "resolveUploadPath": 200,
+    "safeFilename": 200,
+    "trustedFileUrl": 200,
+    "validPublishChunk": 200,
+    "validRetryAfter": 200,
+    "validatePagePath": 200
+  },
+  "vectorsSha256": "85f8894978752428e465832611bebe940fd85026894ee343a18ff4c992a26696",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_gp/notion_tier.rs": "4bd607481f8f1b6dfbd20101880013ec97800e461fd6086f6bee8c7e6c1699ba",
+    "formal/NokoSpec/Plugins/Productivity/NotionTier.lean": "3588e8fb46be3a0b9aa227a339de50df5c45bdf1eaadd6fc21ea880a13a7eebf",
+    "formal/Oracle/Groups/PluginsGP/Codecs/NotionTier.lean": "420ab414943f551bee3b84892b66b43d2fd001a72ccd58138e421c9cf466b178",
+    "formal/Oracle/Groups/PluginsGP/NotionTier.lean": "aa7dc79803530ca1e866f6d425111483046823f25ce88f2d57582aad9d4f296c"
+  }
+}

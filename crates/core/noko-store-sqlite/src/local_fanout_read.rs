@@ -95,7 +95,7 @@ impl SqliteStore {
             for (index, branch) in wave.branches.iter().enumerate() {
                 if branch.index != index { return Err(invalid()); }
                 let entry = journal::load(tx, &branch.reservation.key)?.ok_or_else(invalid)?;
-                if entry.reservation != branch.reservation || entry.is_fenced() || entry.phase != NestedInvocationPhase::ChildTerminal { return Err(invalid()); }
+                if entry.reservation != branch.reservation || entry.is_fenced() || !matches!(entry.phase, NestedInvocationPhase::ChildTerminal | NestedInvocationPhase::Delivered) { return Err(invalid()); }
                 let data = journal::hydrate(tx, &branch.reservation.key, "terminal")?;
                 if entry.terminal_receipt_digest.as_deref() != Some(sha256_hex(&data).as_str()) { return Err(invalid()); }
                 let receipt: LocalFanoutReceipt = serde_json::from_slice(&data).map_err(backend)?;
@@ -114,13 +114,19 @@ impl SqliteStore {
             let partial = wave.failure_policy == Some(noko_workflow::fanout::FanoutFailurePolicy::CollectPartial);
             let failed = current.status == noko_session::SessionStatus::Failed
                 && current.failure_kind == Some(noko_session::FailureKind::FanoutDispatchFailed);
-            let should_fail = if partial { branches.is_empty() } else { !failed_branches.is_empty() };
-            if failed != should_fail { return Err(invalid()); }
-            let envelope = crate::local_fanout_publication::join_envelope(
-                &wave, branches, failed_branches, failed, partial,
-            );
             let identity = serde_json::to_vec(&(parent.as_str(), source.as_str(), group)).map_err(backend)?;
             let message_id = format!("fanout-join-{}", sha256_hex(&identity));
+            // Change evidence is host-observed data held only by the delivery itself.
+            let evidence = current.messages.iter()
+                .find(|message| message.communication_id.as_str() == message_id)
+                .and_then(|message| message.payload.pointer("/fanoutJoin/changeEvidence"));
+            let should_fail = crate::local_fanout_publication::join_fails(branches.len(), failed_branches.len(), partial, evidence);
+            if failed != should_fail { return Err(invalid()); }
+            // A failed cross-workflow call has no delivery to read.
+            if failed && crate::local_fanout_publication::cross_workflow_call(&wave).is_some() { return Ok(None); }
+            let envelope = crate::local_fanout_publication::join_envelope(
+                &wave, branches, failed_branches, failed, partial, evidence,
+            );
             if !current.messages.iter().any(|message| {
                 message.communication_id.as_str() == message_id
                     && message.source_step_execution_id == *source

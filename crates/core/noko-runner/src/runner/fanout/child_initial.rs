@@ -19,11 +19,18 @@ pub fn local_child_initial(
     } else {
         None
     };
+    let cross_workflow = v2.as_ref().is_some_and(|dispatch| dispatch.cross_workflow);
     let mut variables = if let Some(dispatch) = &v2 {
         if noko_session::dispatch_digest(&parent.variables) != dispatch.variables_digest {
             return Err(noko_session::StoreError::InvocationConflict);
         }
-        if dispatch.callee.is_some() {
+        if dispatch.cross_workflow {
+            // The callee receives the handoff output as its runtime variables.
+            wave.input
+                .as_object()
+                .cloned()
+                .ok_or(noko_session::StoreError::InvocationConflict)?
+        } else if dispatch.callee.is_some() {
             serde_json::Map::new()
         } else {
             parent
@@ -39,12 +46,48 @@ pub fn local_child_initial(
             None => serde_json::Map::new(),
         }
     };
-    variables.insert("fanout".into(), serde_json::json!({"groupId": wave.group, "index": branch.index, "item": branch.item, "context": wave.context}));
+    if !cross_workflow {
+        variables.insert("fanout".into(), serde_json::json!({"groupId": wave.group, "index": branch.index, "item": branch.item, "context": wave.context}));
+    }
     let workflow_id = v2
         .as_ref()
         .and_then(|d| d.callee.as_ref())
         .map_or_else(|| parent.workflow_id.clone(), |pin| pin.workflow_id.clone());
+    let mut chain = super::external::external_nested::chain(parent)?;
+    let mut metadata = serde_json::json!({});
+    for field in ["externalRootWorkflowId", "externalPinChain"] {
+        if let Some(value) = parent.metadata.get(field) {
+            metadata[field] = value.clone();
+        }
+    }
+    if cross_workflow {
+        metadata[noko_session::CROSS_WORKFLOW_CALLEE_KEY] = Value::Bool(true);
+        // A caller launched without the default loop guard keeps it off here.
+        let guard = crate::loop_guard::DISABLE_DEFAULT_GUARD_KEY;
+        if let Some(value) = parent.metadata.get(guard) {
+            metadata[guard] = value.clone();
+        }
+    }
     if let Some(dispatch) = v2 {
+        // Local branches inside a cross-workflow callee run its pinned definition.
+        if dispatch.callee.is_none() && noko_session::records_callee_route(&parent.metadata) {
+            metadata[noko_session::CROSS_WORKFLOW_BRANCH_KEY] = Value::Bool(true);
+        }
+        if let Some(pin) = &dispatch.callee {
+            let expected_depth = chain.len() + 1;
+            let expected_parent = (!chain.is_empty())
+                .then(|| noko_session::dispatch_digest(&serde_json::json!(chain)));
+            if dispatch.depth as usize != expected_depth
+                || dispatch.parent_pin_digest != expected_parent
+            {
+                return Err(noko_session::StoreError::InvocationConflict);
+            }
+            if chain.is_empty() {
+                metadata["externalRootWorkflowId"] = serde_json::json!(parent.workflow_id);
+            }
+            chain.push(pin.clone());
+            metadata["externalPinChain"] = serde_json::json!(chain);
+        }
         if let Some(name) = dispatch.item_variable
             && variables.insert(name, branch.item.clone()).is_some()
         {
@@ -118,6 +161,6 @@ pub fn local_child_initial(
         messages: Vec::new(),
         variables: Value::Object(variables),
         recovery_lineage: None,
-        metadata: serde_json::json!({}),
+        metadata,
     })
 }

@@ -1,0 +1,52 @@
+id = "feat-surface-workflow-definition-prune-0192303d"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/workflow"
+mocks = []
+normalize = []
+
+[env]
+HOME = "${home}"
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "register", "${fixture}/${product}/synthetic-worker", "--mutable", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "definition", "import", "synthetic-worker", "--session-store", "${case_tmp}/sessions", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "definition", "prune", "synthetic-worker", "--keep", "1", "--reason", "parity", "--dry-run", "--output", "json", "--session-store", "${case_tmp}/sessions"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/3/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/3/events"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 4

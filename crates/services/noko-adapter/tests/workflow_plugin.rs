@@ -79,6 +79,10 @@ impl Fixture {
     }
 
     fn with_program(script: &str) -> Self {
+        Self::with_scopes(script, "")
+    }
+
+    fn with_scopes(script: &str, scopes: &str) -> Self {
         let scratch = tempfile::Builder::new()
             .prefix("nwp-")
             .tempdir_in("/tmp")
@@ -98,6 +102,14 @@ impl Fixture {
         fs::write(&program, script).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(root.join(MANIFEST_FILE), "id = \"fixture\"\nname = \"Fixture\"\nversion = \"1.0.0\"\n[[actions]]\nname = \"run\"\nexecutable = \"bin/run\"\nworkflow_ids = [\"noko/fixture-run\"]\nsandbox = \"seatbelt\"\n").unwrap();
+        if !scopes.is_empty() {
+            use std::io::Write;
+            let mut manifest = fs::OpenOptions::new()
+                .append(true)
+                .open(root.join(MANIFEST_FILE))
+                .unwrap();
+            writeln!(manifest, "host_scopes = [{scopes}]").unwrap();
+        }
         let store = PluginStore::create(&base.join("private")).unwrap();
         let admission =
             PluginAdmission::new(Platform::DarwinArm64, "1.0.0".parse().unwrap(), None).unwrap();
@@ -387,7 +399,9 @@ async fn launcher_preserves_typed_cancellation() {
     };
     let cancel = CancellationToken::new();
     cancel.cancel();
-    let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host);
+    let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host, &|_| {
+        Ok(Box::new(()) as Box<dyn Send>)
+    });
     assert!(matches!(
         launcher
             .run_authorized_action(
@@ -437,7 +451,9 @@ async fn replacing_executable_after_resolution_is_rejected() {
     fs::rename(&executable, f.base.join("source/bin/old")).unwrap();
     fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-    let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host);
+    let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host, &|_| {
+        Ok(Box::new(()) as Box<dyn Send>)
+    });
     assert!(matches!(
         launcher
             .run_authorized_action(
@@ -453,9 +469,9 @@ async fn replacing_executable_after_resolution_is_rejected() {
 #[tokio::test]
 async fn cancellation_revokes_running_action_and_reaps_child() {
     use noko_plugin::auth::HttpBearerDispatch;
-    let f = Fixture::new();
-    let program = f.base.join("source/bin/run");
-    fs::write(&program, "#!/bin/sh\numask 077\nprintf '%s' \"$NOKO_PLUGIN_AUTH_TOKEN\" > \"$NOKO_PLUGIN_STATE_DIR/token\"\nprintf '%s' \"$$\" > \"$NOKO_PLUGIN_STATE_DIR/pid\"\nexec /bin/sleep 3600\n").unwrap();
+    let f = Fixture::with_program(
+        "#!/bin/sh\numask 077\nprintf '%s' \"$NOKO_PLUGIN_AUTH_TOKEN\" > \"$NOKO_PLUGIN_STATE_DIR/token\"\nprintf '%s' \"$$\" > \"$NOKO_PLUGIN_STATE_DIR/pid\"\nexec /bin/sleep 3600\n",
+    );
     let stores = [&f.store];
     let ports = Ports;
     let adapter = WorkflowPluginAdapter {
@@ -516,3 +532,93 @@ mod trusted_launch;
 
 #[path = "workflow_plugin/time_signal.rs"]
 mod time_signal;
+
+#[tokio::test]
+async fn write_scoped_action_requires_owner_trust() {
+    let f = Fixture::with_scopes("#!/bin/sh\nprintf '{\"ok\":true}'\n", "\"kv:write\"");
+    let stores = [&f.store];
+    let ports = Ports;
+    let adapter = WorkflowPluginAdapter {
+        stores: &stores,
+        admission: &f.admission,
+        registry: &f.registry,
+        host: &f.host,
+        bindings: &f.bindings,
+        commands: &ports,
+        builtins: &ports,
+        caller_ceiling: ScopeSet::new(["kv:write"]).unwrap(),
+        timeout: Duration::from_secs(30),
+    };
+    assert!(adapter.execute(&f.target, &request()).await.is_err());
+    PluginLifecycle::new(&f.store, &f.admission)
+        .set_trust(
+            &noko_plugin::manifest::PluginId::parse("fixture").unwrap(),
+            noko_plugin::registry::PluginTrustTier::Write,
+        )
+        .unwrap();
+    assert_eq!(
+        adapter.execute(&f.target, &request()).await.unwrap().output,
+        json!({"ok": true})
+    );
+}
+
+#[tokio::test]
+async fn legacy_record_preserves_declared_read_and_write_access() {
+    use noko_plugin::{
+        manifest::PluginId,
+        registry::{PluginRecord, PluginTrustTier},
+    };
+
+    for (scope, ceiling, tier) in [
+        ("\"kv:read\"", "kv:read", PluginTrustTier::Read),
+        ("\"kv:write\"", "kv:write", PluginTrustTier::Write),
+    ] {
+        let f = Fixture::with_scopes("#!/bin/sh\nprintf '{\"ok\":true}'\n", scope);
+        let id = PluginId::parse("fixture").unwrap();
+        f.store
+            .update(|snapshot| {
+                let previous = snapshot.remove(&id).unwrap();
+                let legacy = PluginRecord::linked(
+                    id.clone(),
+                    f.base.join("source"),
+                    "2025-01-02T03:04:05Z".parse().unwrap(),
+                    previous.manifest_digest(),
+                )
+                .unwrap();
+                snapshot.insert(legacy)
+            })
+            .unwrap();
+        let stores = [&f.store];
+        let ports = Ports;
+        let adapter = WorkflowPluginAdapter {
+            stores: &stores,
+            admission: &f.admission,
+            registry: &f.registry,
+            host: &f.host,
+            bindings: &f.bindings,
+            commands: &ports,
+            builtins: &ports,
+            caller_ceiling: ScopeSet::new([ceiling]).unwrap(),
+            timeout: Duration::from_secs(30),
+        };
+        PluginLifecycle::new(&f.store, &f.admission)
+            .admit_enabled(&id)
+            .unwrap();
+        let migrated = f.store.read().unwrap();
+        let record = migrated.get(&id).unwrap();
+        assert_eq!(record.trust_tier(), Some(tier));
+        assert!(record.trust_tier_migrated());
+        assert_eq!(
+            adapter.execute(&f.target, &request()).await.unwrap().output,
+            json!({"ok": true})
+        );
+        assert!(
+            !f.store
+                .read()
+                .unwrap()
+                .get(&id)
+                .unwrap()
+                .trust_tier_migrated()
+        );
+    }
+}

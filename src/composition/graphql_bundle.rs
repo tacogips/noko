@@ -1,4 +1,6 @@
 //! Assembly of the host's production GraphQL providers.
+#[path = "graphql_views.rs"]
+pub(crate) mod views;
 use std::{collections::BTreeMap, num::NonZeroUsize, path::PathBuf, sync::Arc};
 
 use noko_graphql::{
@@ -187,28 +189,7 @@ fn bundle_with_routine_authority(
         noko_redact::Redactor::new(),
     )
     .map_err(|e| format!("{e:?}"))?;
-    let stores = [
-        ctx.home.join(".noko/plugins"),
-        ctx.cwd.join(".noko/plugins"),
-    ]
-    .iter()
-    .filter(|path| crate::commands::plugin::store_exists(path))
-    .map(|path| PluginStore::open(path))
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| e.to_string())?;
-    let plugins = HostPluginProvider::new(
-        stores,
-        super::execution::host::plugin_admission().map_err(|e| e.message)?,
-        roots.invocations,
-        PluginLaunchHost {
-            app_root: ctx.app_root.clone(),
-            owner_home: ctx.home.clone(),
-            worker_executable: ctx.executable.canonicalize().map_err(|e| e.to_string())?,
-            api_url: roots.api_url,
-            build_runtime_parent: None,
-            build_tools: BTreeMap::new(),
-        },
-    );
+    let plugins = plugin_provider(ctx, roots.invocations, roots.api_url)?;
     let config_store = ConfigurationStore::open(&ctx.app_root).map_err(|e| format!("{e:?}"))?;
     let configuration = DurableConfigurationProvider::new(config_store, roots.configuration)
         .map_err(|e| format!("{e:?}"))?;
@@ -223,10 +204,14 @@ fn bundle_with_routine_authority(
         ctx.app_root.join("workflows/temporary-workflows"),
         ctx.app_root.join("tmp"),
     );
-    let catalog = Arc::new(noko_registry::catalog::Catalog::new(
-        roots.event_root.clone(),
-        ctx.app_root.join("workflows"),
-        mutable.clone(),
+    let catalog = Arc::new(super::parents::with_installed_parents(
+        noko_registry::catalog::Catalog::new(
+            roots.event_root.clone(),
+            ctx.app_root.join("workflows"),
+            mutable.clone(),
+        ),
+        &ctx.app_root,
+        &ctx.cwd,
     ));
     let activator = noko_server::builtin_execution::host_routine_activator(
         Arc::new(
@@ -262,6 +247,35 @@ fn bundle_with_routine_authority(
     })
 }
 
+pub(crate) fn plugin_provider(
+    ctx: &Composition,
+    invocations: PluginInvocationRegistry,
+    api_url: Option<url::Url>,
+) -> Result<HostPluginProvider, String> {
+    let stores = [
+        ctx.home.join(".noko/plugins"),
+        ctx.cwd.join(".noko/plugins"),
+    ]
+    .iter()
+    .filter(|path| crate::commands::plugin::store_exists(path))
+    .map(|path| PluginStore::open(path))
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|e| e.to_string())?;
+    Ok(HostPluginProvider::new(
+        stores,
+        super::execution::host::plugin_admission(&ctx.home).map_err(|e| e.message)?,
+        invocations,
+        PluginLaunchHost {
+            app_root: ctx.app_root.clone(),
+            owner_home: ctx.home.clone(),
+            worker_executable: ctx.executable.canonicalize().map_err(|e| e.to_string())?,
+            api_url,
+            build_runtime_parent: None,
+            build_tools: BTreeMap::new(),
+        },
+    ))
+}
+
 /// Assemble the in-process CLI schema with the supplied host authorities.
 /// CLI-created routines belong to the local principal. Legacy ownerless rows
 /// cannot deactivate workflows through HTTP; that authority fails closed.
@@ -270,6 +284,7 @@ pub(crate) fn cli_schema(
     store: &LocalSessionStore,
     roots: BundleRoots,
 ) -> Result<noko_graphql::GraphqlSchema, String> {
+    let views = views::views(ctx, store, "default");
     Ok(noko_graphql::GraphqlSchema::with_full_providers(
         noko_graphql::HostSurfaceProfile::CliLibrary,
         bundle_with_routine_authority(
@@ -279,7 +294,13 @@ pub(crate) fn cli_schema(
             noko_server::builtin_execution::HostRoutineAuthority::TrustedLocal,
         )?,
         false,
-    ))
+    )
+    .with_view_sources(noko_graphql::ViewSources {
+        loop_views: views.loops,
+        session_list: views.sessions,
+        session_views: views.session,
+        instance_views: views.instances,
+    }))
 }
 
 #[cfg(test)]
@@ -371,6 +392,7 @@ mod tests {
         let app_root = path.join("app");
         noko_fsafe::ensure_private_dir(&app_root, &Default::default()).unwrap();
         let ctx = Composition {
+            parity_overrides: Default::default(),
             env: Default::default(),
             home: path.clone(),
             cwd: path.clone(),
@@ -500,5 +522,107 @@ mod tests {
             include_deactivated: true,
         };
         assert!(!catalog.resolve(&query).unwrap().candidate.active);
+    }
+}
+
+/// Host adapter keeps control execution inside the serve composition.
+pub(crate) struct InstanceControlAdapter {
+    pub state: Arc<super::serve::ServeState>,
+}
+
+#[async_graphql::async_trait::async_trait]
+impl noko_graphql::operator::InstanceControlHost for InstanceControlAdapter {
+    async fn control(
+        &self,
+        _owner: &str,
+        operation: &str,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        super::instances::profile::scope(
+            self.state.profile_root.clone(),
+            super::instances::handle_control(operation, &input, &self.state, &self.state.cancel),
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod instance_control_security_tests {
+    use super::*;
+    use noko_graphql::operator::InstanceControlHost;
+
+    #[tokio::test]
+    async fn delegates_control_to_the_selected_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let profile_root = root.join("team");
+        let other_root = root.join("other");
+        let definition = noko_workflow::instance::configuration::Definition {
+            identity: "demo".into(),
+            workflow_id: "flow".into(),
+            source_identity: None,
+            display_name: None,
+            configuration: Default::default(),
+        };
+        super::super::instances::profile::scope(Some(profile_root.clone()), async {
+            super::super::instances::store::modify(
+                dir.path(),
+                dir.path(),
+                "demo",
+                "user",
+                None,
+                |_| Ok(Some(definition)),
+            )
+            .unwrap();
+        })
+        .await;
+        let sessions = root.join("sessions");
+        noko_fsafe::ensure_private_dir(&sessions, &Default::default()).unwrap();
+        let host = InstanceControlAdapter {
+            state: Arc::new(super::super::serve::ServeState {
+                monitor_store: Arc::new(noko_store_sqlite::SqliteStore::from_database(
+                    noko_store_sqlite::schema::open(&sessions).unwrap(),
+                )),
+                monitor_notifier: None,
+                app_root: dir.path().to_path_buf(),
+                project_root: dir.path().to_path_buf(),
+                execution: Arc::new(super::super::execution_factory::RequestExecutionFactory {
+                    registry: PluginInvocationRegistry::new(),
+                    api_url: None,
+                }),
+                cancel: tokio_util::sync::CancellationToken::new(),
+                profile_root: Some(profile_root),
+            }),
+        };
+        assert_eq!(
+            host.control(
+                "operator-a",
+                "instance.executions",
+                serde_json::json!({"identity": "demo"})
+            )
+            .await,
+            Ok(serde_json::json!([])),
+        );
+        let other_host = InstanceControlAdapter {
+            state: Arc::new(super::super::serve::ServeState {
+                monitor_store: host.state.monitor_store.clone(),
+                monitor_notifier: None,
+                app_root: dir.path().to_path_buf(),
+                project_root: dir.path().to_path_buf(),
+                execution: host.state.execution.clone(),
+                cancel: host.state.cancel.clone(),
+                profile_root: Some(other_root),
+            }),
+        };
+        assert_eq!(
+            other_host
+                .control(
+                    "operator-b",
+                    "instance.executions",
+                    serde_json::json!({"identity": "demo"})
+                )
+                .await,
+            Err("instance not found".to_owned()),
+        );
     }
 }

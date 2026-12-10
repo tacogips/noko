@@ -1,0 +1,33 @@
+{
+  "module": "Plugins.Apple.Parsers",
+  "seeds": {
+    "aliasesCompatible": "966df5d3cac9c8dc2119c4cc70fade96",
+    "bplistDataWithinBytes": "05adf76cb6eeb5479b71f535972e67fb",
+    "defaultCachePathText": "0c16b4adf252b30a1ff9a8833e8a31ee",
+    "defaultConfigPathText": "56db61aef18bd4b1a00d877ab67c5c77",
+    "filesystemPathText": "ca1f166a79cd72489e0b8601738d9bb9",
+    "keyAccepts": "62e9f670c7a4c1ca22e581f940ed6538",
+    "mimeAdjacentWords": "2f2d2d73bc9e500d7dda0b740cc68241",
+    "mimeBody": "ce81198bcd0f1186cfcce55014f6cd3b",
+    "mimeMultipartBody": "94d7c50a92ebe4d714d337049f68f791",
+    "percentDecodeAscii": "eb79cb7696569cb2696ff7b1fcb9950d"
+  },
+  "counts": {
+    "aliasesCompatible": 200,
+    "bplistDataWithinBytes": 200,
+    "defaultCachePathText": 200,
+    "defaultConfigPathText": 200,
+    "filesystemPathText": 200,
+    "keyAccepts": 200,
+    "mimeAdjacentWords": 200,
+    "mimeBody": 200,
+    "mimeMultipartBody": 200,
+    "percentDecodeAscii": 200
+  },
+  "vectorsSha256": "853156aa593990ffecfac4827cbb910f7407fdcc903a9871d9d2e7c4a0c685a5",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_apple/parsers.rs": "0b166c5d2c0c7f73407f1ff01e4465844d161a9a0f24210cc3e77751adbef6c0",
+    "formal/NokoSpec/Plugins/Apple/Parsers.lean": "6a0de31506fee6a4d8d81a839369ed26e5f2d3e6e4735057f15fd6d77c23f7f2",
+    "formal/Oracle/Groups/PluginsApple/Parsers.lean": "3773557b47ffd02284b59f3816477f040f5c826a87f08bc9f3a84d9472728448"
+  }
+}

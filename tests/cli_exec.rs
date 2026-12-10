@@ -287,7 +287,8 @@ fn node_paths_match_catalog() {
     for action in ["search", "list"] {
         let output = h.command(&["node", action, "--output", "json"]);
         assert!(output.status.success(), "{action}: {output:?}");
-        let ids: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let ids: Vec<String> = serde_json::from_value(value["nodes"].clone()).unwrap();
         assert!(ids.iter().any(|id| id == "noko/json-compose"), "{ids:?}");
     }
 
@@ -334,7 +335,8 @@ fn node_paths_match_catalog() {
     assert!(installed.status.success(), "{installed:?}");
     let listed = h.command(&["node", "list", "--scope", "project", "--output", "json"]);
     assert!(listed.status.success(), "{listed:?}");
-    let ids: Vec<String> = serde_json::from_slice(&listed.stdout).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let ids: Vec<String> = serde_json::from_value(value["nodes"].clone()).unwrap();
     assert!(ids.iter().any(|id| id == "noko/fixture-read"), "{ids:?}");
 }
 

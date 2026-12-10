@@ -46,12 +46,6 @@ def reducibleBytes (args : Json) : Except String Json := do
   Codec.object ["candidate"] args
   let candidate ← decodeNat64 (← args.getObjVal? "candidate")
   return Codec.encodeU64 (NokoSpec.Core.RunnerCore.reducibleBytes candidate)
-def shouldRedirect (args : Json) : Except String Json := do
-  Codec.object ["remainingBudget", "corridorLen"] args
-  let remaining ← decodeNat64 (← args.getObjVal? "remainingBudget")
-  let corridor ← decodeNat64 (← args.getObjVal? "corridorLen")
-  return toJson (NokoSpec.Core.LoopConvergence.shouldRedirectToReserve remaining corridor)
-
 def effectiveBudget (args : Json) : Except String Json := do
   Codec.object ["max", "epoch"] args
   let max ← decodeNat64 (← args.getObjVal? "max")

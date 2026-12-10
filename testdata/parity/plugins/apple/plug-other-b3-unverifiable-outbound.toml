@@ -1,0 +1,36 @@
+id = "plug-other-b3-unverifiable-outbound"
+products = ["noko", "riela"]
+netguard = "product"
+fixture = "fixtures/plug-other-b3"
+private_fixture_dirs = ["home", "home/.noko"]
+mocks = []
+normalize = []
+[env]
+HOME = "${fixture}/home"
+[[steps]]
+kind = "cli"
+args_noko = ["plugin", "install", "${fixture}/plugin"]
+args_riela = ["--help"]
+args = ["--help"]
+difference = "DIFF-P11-APPLE-OUTBOUND"
+timeout_ms = 30000
+[[steps]]
+kind = "cli"
+args_noko = ["plugin", "exec", "standalone-probe", "--", "--help"]
+args_riela = ["workflow", "usage", "apple-clock-alarm-create", "--output", "json"]
+args = ["--help"]
+difference = "DIFF-P11-APPLE-OUTBOUND"
+timeout_ms = 30000
+[[compare]]
+projection = "/steps/0/exit"
+rule = "noko-contract"
+[[compare]]
+projection = "/steps/1/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/1/mock_trace_delta"
+rule = "noko-contract"
+[[compare]]
+projection = "/steps/1/egress_delta"
+rule = "noko-contract"

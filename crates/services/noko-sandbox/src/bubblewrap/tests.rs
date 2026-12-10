@@ -180,6 +180,7 @@ impl Fixture {
             working_dir: work,
             read_paths: vec![],
             write_paths: vec![],
+            deny_write_paths: Vec::new(),
             credential_paths: vec![credential.clone()],
             environment: HashMap::from([("FIXTURE".into(), "invented".into())]),
         };
@@ -373,6 +374,40 @@ fn argv_and_environment_follow_exact_validated_policy() {
 
 #[cfg(unix)]
 #[test]
+fn nested_write_denies_follow_writable_mounts_and_missing_paths_fail_closed() {
+    use super::command::Access;
+    let mut fixture = Fixture::new();
+    let root = fixture.policy.working_dir.clone();
+    let config = root.join("config");
+    let hooks = root.join("hooks");
+    fs::write(&config, b"fixture").unwrap();
+    fs::create_dir(&hooks).unwrap();
+    fixture.policy.deny_write_paths = vec![config.clone(), hooks.clone()];
+    let invocation = fixture.build(CommandSpec::new(&fixture.program)).unwrap();
+    let writable = invocation
+        .mounts
+        .iter()
+        .position(|mount| mount.destination == root && mount.access == Access::ReadWrite)
+        .unwrap();
+    for path in [config, hooks] {
+        let denied = invocation
+            .mounts
+            .iter()
+            .position(|mount| mount.destination == path && mount.access == Access::ReadOnly)
+            .unwrap();
+        assert!(denied > writable);
+    }
+    fixture.policy.deny_write_paths.push(root.join("missing"));
+    assert!(fixture.build(CommandSpec::new(&fixture.program)).is_err());
+    fixture.policy.deny_write_paths.pop();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(root.join("config"), &link).unwrap();
+    fixture.policy.deny_write_paths.push(link);
+    assert!(fixture.build(CommandSpec::new(&fixture.program)).is_err());
+}
+
+#[cfg(unix)]
+#[test]
 fn invalid_mount_and_reserved_owner_are_rejected_before_command_construction() {
     use super::command::{Access, Mount};
 
@@ -548,4 +583,10 @@ fn plugin_argv_shares_network_only_when_granted() {
     fixture.policy.network = NetworkPolicy::Denied;
     let denied = fixture.build(CommandSpec::new(&fixture.program)).unwrap();
     assert!(!denied.command.args.iter().any(|arg| arg == "--share-net"));
+}
+
+#[test]
+fn version_denial_names_the_container_backend_alternative() {
+    assert!(super::VERSION_REQUIREMENT.contains("0.13.1"));
+    assert!(super::VERSION_REQUIREMENT.contains("container sandbox backend"));
 }

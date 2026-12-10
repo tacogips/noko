@@ -9,6 +9,10 @@ pub mod runner;
 pub mod sdl;
 pub mod search;
 
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub use graphql::validator::formal_hooks;
+
 pub use builders::{BoundVariables, OperationRequest, Selection};
 pub use catalog::{
     ArgDef, Catalog, DefinitionKind, FieldDef, NamedType, NamedTypeKind, Operation, OperationKind,

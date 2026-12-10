@@ -7,6 +7,7 @@ mod native_binding;
 mod observed;
 mod permission;
 mod scenario;
+mod stdio_framing;
 
 pub use agent::AgentBackend;
 pub use execution::{AgentAdapter, AgentHostConfig};
@@ -15,7 +16,10 @@ pub use native::{
     LinuxBroker, LinuxBrokerExecution, LinuxBrokerPort, LinuxBrokerReport, NativeBrokerRecovery,
     OwnedLinuxBrokerPort, take_quarantined_native_broker_recovery,
 };
-pub use native::{NativeAdapter, NativeHostConfig, NativeLifecycle};
+pub use native::{
+    NativeAdapter, NativeHostConfig, NativeLifecycle, NativeStateLease, create_native_state_lease,
+    sweep_native_state,
+};
 #[cfg(target_os = "macos")]
 pub use native_binding::bind_native_node_with_apple_admission;
 pub use native_binding::{NativeBindError, bind_native_node};
@@ -60,3 +64,6 @@ pub mod git_transport;
 
 /// Trusted monitored agent route construction.
 pub mod agent_routes;
+
+/// Confined node-worker request execution.
+pub mod worker_exec;

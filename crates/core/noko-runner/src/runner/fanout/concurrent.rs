@@ -47,7 +47,9 @@ pub(crate) async fn execute<'a>(
             match tasks[index].as_mut().poll(cx) {
                 Poll::Pending => index += 1,
                 Poll::Ready(result) => {
-                    drop(tasks.swap_remove(index));
+                    // Keep branch order: when a settled branch returns, the
+                    // freed slot goes to the next one, not to the last one.
+                    drop(tasks.remove(index));
                     let (branch, child) = match result {
                         Ok(result) => result,
                         Err(error) => {

@@ -1,0 +1,64 @@
+id = "plug-addon-riela-git-publish-branch-4f227216"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/git"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "git-setup"
+checkout_untracked = true
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "run", "git-publish", "--workflow-definition-dir", "${fixture}/${product}", "--working-dir", "${fixture}", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "git-inspect"
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${case_tmp}/remote.git/refs/heads"
+paths = ["**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit_class"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/1/events/0/rootOutput/git/status"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/1/events/0/rootOutput/git/pushedRemote"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/1/events/0/rootOutput/git/created"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/1/events/0/session/status"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/api_responses"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/3/fs_snapshot"
+rule = "equivalent"
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/.git"
+paths = ["config"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/4/fs_snapshot"
+rule = "equivalent"

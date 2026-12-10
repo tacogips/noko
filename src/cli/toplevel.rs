@@ -14,6 +14,7 @@ pub enum TopLevel {
     WorkflowCall,
     Plugin,
     Serve,
+    Tui,
     Graphql,
     Gql,
     Events,
@@ -33,9 +34,17 @@ pub enum TopLevel {
     Auth,
     Sandbox,
     Version,
+    Send,
+    Research,
+    Topic,
+    Drone,
+    Mesh,
+    Board,
+    Knowledge,
+    Search,
 }
 impl TopLevel {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 41] = [
         Self::Run,
         Self::Workflow,
         Self::Package,
@@ -49,6 +58,7 @@ impl TopLevel {
         Self::WorkflowCall,
         Self::Plugin,
         Self::Serve,
+        Self::Tui,
         Self::Graphql,
         Self::Gql,
         Self::Events,
@@ -68,6 +78,14 @@ impl TopLevel {
         Self::Auth,
         Self::Sandbox,
         Self::Version,
+        Self::Send,
+        Self::Research,
+        Self::Topic,
+        Self::Drone,
+        Self::Mesh,
+        Self::Board,
+        Self::Knowledge,
+        Self::Search,
     ];
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -85,6 +103,7 @@ impl TopLevel {
             Self::WorkflowCall => "workflow-call",
             Self::Plugin => "plugin",
             Self::Serve => "serve",
+            Self::Tui => "tui",
             Self::Graphql => "graphql",
             Self::Gql => "gql",
             Self::Events => "events",
@@ -104,6 +123,14 @@ impl TopLevel {
             Self::Auth => "auth",
             Self::Sandbox => "sandbox",
             Self::Version => "version",
+            Self::Send => "send",
+            Self::Research => "research",
+            Self::Topic => "topic",
+            Self::Drone => "drone",
+            Self::Mesh => "mesh",
+            Self::Board => "board",
+            Self::Knowledge => "knowledge",
+            Self::Search => "search",
         }
     }
     #[must_use]

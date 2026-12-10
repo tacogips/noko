@@ -95,6 +95,7 @@ fn fixture(store: &SqliteStore, count: usize) -> (FanoutJoinWave, Vec<NestedRese
     (
         FanoutJoinWave {
             join_step_id: Some(StepId::new("join").unwrap()),
+            shared_workspace: false,
             key,
             branches,
             context: json!({"version":1,"identityKey":"id","context":null,"batchDigests":digests}),
@@ -199,6 +200,23 @@ fn empty_and_ambiguous_waves_fail_closed() {
         store.prepare_fanout_join(&other),
         Err(StoreError::InvocationConflict)
     ));
+}
+
+#[test]
+fn empty_shared_wave_preserves_ownership_annotation_after_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(&root);
+    let (mut wave, _) = fixture(&store, 0);
+    wave.shared_workspace = true;
+    store.prepare_fanout_join(&wave).unwrap();
+    drop(store);
+    let store = open(&root);
+    let join = store.publish_fanout_join(&wave.key).unwrap();
+    assert_eq!(
+        join["writeOwnership"],
+        json!({"mode": "shared-workspace", "isolated": false})
+    );
+    assert_eq!(store.read_fanout_join(&wave.key).unwrap(), Some(join));
 }
 
 #[test]
@@ -846,7 +864,9 @@ fn local_success_publication_is_atomic_and_survives_reopen() {
     let mut terminal = next.executions[0].clone();
     terminal.accepted_output = Some(json!({"ok":true}));
     terminal.set_completes_root_without_output(true);
-    child.executions.push(terminal);
+    let mut cancelled = terminal.clone();
+    cancelled.status = ExecutionStatus::Cancelled;
+    child.executions.push(cancelled);
     store.save(&child).unwrap();
     let receipt = LocalFanoutReceipt {
         status: LocalFanoutStatus::Completed,
@@ -854,6 +874,16 @@ fn local_success_publication_is_atomic_and_survives_reopen() {
         failure_kind: None,
         blocked_by: Vec::new(),
     };
+    // A non-Completed, non-Failed terminal is never accepted as an advisory end.
+    assert!(
+        claim
+            .settle_local_fanout(&active, &wave, &key, &receipt)
+            .is_err(),
+        "a Cancelled terminal with completes_root_without_output must be refused"
+    );
+    child.executions.clear();
+    child.executions.push(terminal);
+    store.save(&child).unwrap();
     claim
         .settle_local_fanout(&active, &wave, &key, &receipt)
         .unwrap();

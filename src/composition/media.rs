@@ -105,6 +105,32 @@ async fn admit(
         None => config.profile(resolved),
     }
     .map_err(|e| e.to_string())?;
+    let profile = if profile.needs_cgroup_session_detection() {
+        let mut command = noko_procrun::CommandSpec::new("/usr/bin/systemctl");
+        command.args = vec!["--user".into(), "show-environment".into()];
+        command.inherit_env = false;
+        command.env = ctx
+            .env
+            .iter()
+            .filter(|(key, _)| {
+                matches!(
+                    key.as_str(),
+                    "HOME" | "XDG_RUNTIME_DIR" | "DBUS_SESSION_BUS_ADDRESS"
+                )
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        command.deadline = std::time::SystemTime::now()
+            .checked_add(std::time::Duration::from_secs(5))
+            .map(Into::into);
+        let available = runner
+            .run(command, CancellationToken::new())
+            .await
+            .is_ok_and(|result| result.exit_code == 0 && !result.signaled && !result.truncated);
+        profile.with_systemd_user_session(available)
+    } else {
+        profile
+    };
     Ok(Some(MediaToolGrant {
         profile,
         host,
@@ -178,6 +204,7 @@ mod tests {
         )
         .unwrap();
         let ctx = Composition {
+            parity_overrides: Default::default(),
             env: Default::default(),
             home: root.join("home"),
             cwd: root.clone(),
@@ -247,6 +274,7 @@ mod tests {
         )
         .unwrap();
         let ctx = Composition {
+            parity_overrides: Default::default(),
             env: Default::default(),
             home: temp.path().to_path_buf(),
             cwd: PathBuf::from("/"),
@@ -293,6 +321,7 @@ mod tests {
         std::fs::create_dir(&config_dir).unwrap();
         noko_fsafe::write_private(&config_dir.join("config.toml"), b"[media.tools]\n").unwrap();
         let ctx = Composition {
+            parity_overrides: Default::default(),
             env: Default::default(),
             home: temp.path().to_path_buf(),
             cwd: temp.path().to_path_buf(),
@@ -334,6 +363,7 @@ mod tests {
         std::fs::write(&path, "[media.tools]\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let ctx = Composition {
+            parity_overrides: Default::default(),
             env: Default::default(),
             home: temp.path().to_path_buf(),
             cwd: temp.path().to_path_buf(),

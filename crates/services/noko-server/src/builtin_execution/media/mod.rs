@@ -96,9 +96,28 @@ fn media_runtime_allowed(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MediaCredentialError {
+    InvalidProviderCredential,
+}
+
 impl MediaGrant {
+    pub(super) fn validate_credentials(&self) -> Result<(), MediaCredentialError> {
+        if self.providers.iter().any(|(provider, grant)| {
+            if *provider == Provider::Voicevox {
+                grant.credential.is_some()
+            } else {
+                grant.credential.as_ref().is_none_or(String::is_empty)
+            }
+        }) {
+            return Err(MediaCredentialError::InvalidProviderCredential);
+        }
+        Ok(())
+    }
+
     pub(super) fn valid(&self) -> bool {
-        if self.timeout.is_zero()
+        if self.validate_credentials().is_err()
+            || self.timeout.is_zero()
             || self.max_input_bytes == 0
             || self.max_input_bytes > 1_000_000_000
             || self.output_root == Path::new("/")
@@ -123,7 +142,7 @@ impl MediaGrant {
         {
             return false;
         }
-        self.providers.iter().all(|(provider, grant)| {
+        self.providers.values().all(|grant| {
             let Ok(url) = url::Url::parse(&grant.base_url) else {
                 return false;
             };
@@ -139,11 +158,6 @@ impl MediaGrant {
                 && url.query().is_none()
                 && url.fragment().is_none()
                 && url.host_str().is_some()
-                && if *provider == Provider::Voicevox {
-                    grant.credential.is_none()
-                } else {
-                    grant.credential.as_ref().is_some_and(|s| !s.is_empty())
-                }
                 && grant
                     .default_model
                     .as_ref()
@@ -156,7 +170,7 @@ pub(super) struct MediaHost {
     pub workflow_id: WorkflowId,
     pub grant: MediaGrant,
     pub pinned_root: Arc<noko_fsafe::Root>,
-    pub cache: Cache,
+    pub cache: Arc<Cache>,
     pub grant_identity: serde_json::Value,
     pub clock: Arc<dyn Clock>,
     pub fallback: Arc<dyn BuiltinWorkflow>,
@@ -184,6 +198,33 @@ struct Config {
     speaker: Option<u32>,
     max_attempts: Option<u8>,
     timeout_ms: Option<u64>,
+    not_after: Option<String>,
+}
+fn expired_request(
+    value: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<bool, AdapterError> {
+    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+        return Ok(false);
+    };
+    let deadline = chrono::DateTime::parse_from_rfc3339(value).map_err(|_| invalid())?;
+    Ok(now > deadline)
+}
+#[cfg(test)]
+mod expiry_tests {
+    use super::expired_request;
+
+    #[test]
+    fn media_request_expiry_is_strict_and_validated() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .to_utc();
+        assert!(!expired_request(None, now).unwrap());
+        assert!(!expired_request(Some(" "), now).unwrap());
+        assert!(!expired_request(Some("2026-01-01T00:00:00Z"), now).unwrap());
+        assert!(expired_request(Some("2025-12-31T23:59:59Z"), now).unwrap());
+        assert!(expired_request(Some("invalid"), now).is_err());
+    }
 }
 impl BuiltinWorkflow for MediaHost {
     fn supports_step_timeout(
@@ -265,6 +306,7 @@ impl BuiltinWorkflow for MediaHost {
             .map_err(|_| invalid())?;
             let mut config: Config = serde_json::from_value(serde_json::Value::Object(rendered))
                 .map_err(|_| invalid())?;
+            let expired = expired_request(config.not_after.as_deref(), self.clock.now())?;
             if config.provider.is_none()
                 && self.grant.default_provider.is_none()
                 && self.grant.providers.is_empty()
@@ -282,7 +324,9 @@ impl BuiltinWorkflow for MediaHost {
                 );
             }
             if matches!(config.provider.as_deref(), Some("apple" | "command")) {
-                return self.execute_local(&config, request, workflow_id).await;
+                return self
+                    .execute_local(&config, request, workflow_id, expired)
+                    .await;
             }
             let provider = match config.provider.as_deref() {
                 Some("openai") => Provider::OpenAi,
@@ -309,11 +353,6 @@ impl BuiltinWorkflow for MediaHost {
                 || (provider == Provider::ElevenLabs && config.text.chars().count() > 5000)
             {
                 return Err(invalid());
-            }
-            if config.text.trim().is_empty() {
-                return Ok(NodeOutcome {
-                    output: json!({"textToSpeech":{"status":"skipped","provider":provider_name,"artifact":null}}),
-                });
             }
             if config.voice.as_ref().is_some_and(|s| {
                 s.is_empty()
@@ -364,6 +403,16 @@ impl BuiltinWorkflow for MediaHost {
             if !(1..=8).contains(&attempts) || config.timeout_ms == Some(0) {
                 return Err(invalid());
             }
+            if config.text.trim().is_empty() || expired {
+                let status = if config.text.trim().is_empty() {
+                    "skipped"
+                } else {
+                    "expired"
+                };
+                return Ok(NodeOutcome {
+                    output: json!({"textToSpeech":{"status":status,"provider":provider_name,"path":null,"artifact":null,"played":false,"cached":false}}),
+                });
+            }
             let timeout = config
                 .timeout_ms
                 .map(Duration::from_millis)
@@ -392,12 +441,13 @@ impl BuiltinWorkflow for MediaHost {
                 "format": synthesis.format, "speaker": synthesis.speaker,
                 "maxAttempts": synthesis.max_attempts, "timeoutNanos": synthesis.timeout.as_nanos().to_string(),
             });
-            if let Some(artifact) = custody::lookup(
-                &self.cache,
-                &self.grant.output_root,
-                &self.pinned_root,
-                &identity,
+            if let Some(artifact) = custody::lookup_async(
+                self.cache.clone(),
+                self.grant.output_root.clone(),
+                self.pinned_root.clone(),
+                identity.clone(),
             )
+            .await
             .map_err(|_| invalid())?
             {
                 if request.cancel.is_cancelled() {
@@ -425,15 +475,16 @@ impl BuiltinWorkflow for MediaHost {
             {
                 return Err(invalid());
             }
-            let (artifact, cached) = custody::publish(
-                &self.cache,
-                &self.grant.output_root,
-                &self.pinned_root,
-                &identity,
-                &format,
-                &bytes,
-                &request.cancel,
+            let (artifact, cached) = custody::publish_async(
+                self.cache.clone(),
+                self.grant.output_root.clone(),
+                self.pinned_root.clone(),
+                identity,
+                format,
+                bytes,
+                request.cancel.clone(),
             )
+            .await
             .ok_or_else(invalid)?;
             Ok(NodeOutcome {
                 output: json!({"textToSpeech":{"status":"completed","provider":provider_name,"bytes":artifact.byte_length,"artifact":artifact,"played":false,"cached":cached}}),
@@ -447,6 +498,7 @@ impl MediaHost {
         config: &Config,
         request: &PluginExecutionRequest,
         workflow_id: &WorkflowId,
+        expired: bool,
     ) -> Result<NodeOutcome, AdapterError> {
         let name = config.provider.as_deref().ok_or_else(invalid)?;
         let command = match name {
@@ -480,18 +532,24 @@ impl MediaHost {
                 output: json!({"textToSpeech":{"status":"skipped","provider":name,"artifact":null}}),
             });
         }
+        if expired {
+            return Ok(NodeOutcome {
+                output: json!({"textToSpeech":{"status":"expired","provider":name,"path":null,"artifact":null,"played":false,"cached":false}}),
+            });
+        }
         let timeout = config
             .timeout_ms
             .map(Duration::from_millis)
             .unwrap_or(self.grant.timeout)
             .min(self.grant.timeout);
         let identity = json!({"grant":self.grant_identity,"workflow":workflow_id.to_string(),"provider":name,"text":config.text,"voice":config.voice,"format":format,"timeoutNanos":timeout.as_nanos().to_string()});
-        if let Some(artifact) = custody::lookup(
-            &self.cache,
-            &self.grant.output_root,
-            &self.pinned_root,
-            &identity,
+        if let Some(artifact) = custody::lookup_async(
+            self.cache.clone(),
+            self.grant.output_root.clone(),
+            self.pinned_root.clone(),
+            identity.clone(),
         )
+        .await
         .map_err(|_| invalid())?
         {
             if request.cancel.is_cancelled() {
@@ -518,15 +576,16 @@ impl MediaHost {
         {
             return Err(invalid());
         }
-        let (artifact, cached) = custody::publish(
-            &self.cache,
-            &self.grant.output_root,
-            &self.pinned_root,
-            &identity,
-            format,
-            &bytes,
-            &request.cancel,
+        let (artifact, cached) = custody::publish_async(
+            self.cache.clone(),
+            self.grant.output_root.clone(),
+            self.pinned_root.clone(),
+            identity,
+            format.into(),
+            bytes,
+            request.cancel.clone(),
         )
+        .await
         .ok_or_else(invalid)?;
         Ok(NodeOutcome {
             output: json!({"textToSpeech":{"status":"completed","provider":name,"bytes":artifact.byte_length,"artifact":artifact,"played":false,"cached":cached}}),

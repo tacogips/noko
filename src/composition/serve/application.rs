@@ -8,8 +8,12 @@ use crate::composition::{
 use noko_graphql::HostSurfaceProfile;
 use noko_plugin::invocation::PluginInvocationRegistry;
 use noko_server::{
-    HostPrincipalSources, HttpApplication, ServerAdmission, ServerIdentity,
+    BootstrapSource, BrowserSessionPolicy, HostPrincipalSources, HttpApplication, ServerAdmission,
+    ServerIdentity,
     assets::{AssetLocations, AssetRoutes},
+    overview::OverviewRoutes,
+    passkey_http::PasskeyRoutes,
+    passkeys::PasskeyService,
 };
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -18,7 +22,16 @@ pub(super) async fn build(
     options: &ServeOptions,
     registry: &PluginInvocationRegistry,
     cancel: tokio_util::sync::CancellationToken,
-) -> Result<Arc<HttpApplication>, String> {
+    monitor_resume: tokio::sync::mpsc::UnboundedSender<String>,
+    handoff: Arc<super::control::HandoffService>,
+) -> Result<
+    (
+        Arc<HttpApplication>,
+        Arc<noko_store_sqlite::SqliteStore>,
+        Arc<super::lifecycle::monitor_resume::ResumeNotifier>,
+    ),
+    String,
+> {
     let working_dir = options
         .working_dir
         .as_ref()
@@ -36,12 +49,15 @@ pub(super) async fn build(
         .map_err(|e| e.to_string())?;
     let store = LocalSessionStore::open(options.session_store.as_deref(), ctx)
         .map_err(|e| e.to_string())?;
+    // The owner lock protects active executions while the listener reclaims
+    // state belonging to terminal or unknown sessions at startup.
+    sweep_native_state(&ctx.app_root, store.store.as_ref())?;
     let assembly = crate::composition::execution_factory::build_with_cancel(
         ctx,
         &working_dir,
         &store,
         registry,
-        cancel,
+        cancel.clone(),
     )
     .await?;
     let mutable = noko_registry::mutable::MutableRegistry::new(
@@ -49,7 +65,7 @@ pub(super) async fn build(
         ctx.app_root.join("tmp"),
     );
     let defaults = noko_server::configuration::provider::ConfigurationDefaults {
-        profile: "default".into(),
+        profile: options.profile.clone(),
         assistance: "on".into(),
         vendor: "openai".into(),
         model: "default".into(),
@@ -67,6 +83,11 @@ pub(super) async fn build(
         Ok(host) => format!("[{host}]:{}", options.port),
         Err(_) => format!("{}:{}", options.host, options.port),
     };
+    let notifier = Arc::new(super::lifecycle::monitor_resume::ResumeNotifier::new(
+        assembly.provider.clone(),
+        monitor_resume,
+        ctx.redactor(),
+    ));
     let roots = graphql_bundle::host_roots(
         ctx,
         HostAuthorityConfig {
@@ -77,7 +98,7 @@ pub(super) async fn build(
             definitions: BTreeMap::new(),
             definition_policy: Arc::new(graphql_bundle::DefinitionPolicy),
             handover_policies: vec![],
-            execution: assembly.provider.clone(),
+            execution: notifier.clone(),
             invocations: registry.clone(),
             event_root: working_dir.clone(),
             routine_root: "default".into(),
@@ -92,40 +113,171 @@ pub(super) async fn build(
     let providers = graphql_bundle::bundle(ctx, &store, roots)?;
     let keys =
         Arc::new(noko_server::api_keys::ApiKeyStore::new(&ctx.home).map_err(|e| e.to_string())?);
-    let principals = Arc::new(HostPrincipalSources::new(
+    // WebAuthn requires a DNS relying-party identifier. The listener admits
+    // localhost as an additional authority only when bound to loopback.
+    let passkey_origin = format!("http://localhost:{}", options.port);
+    let passkeys = match PasskeyService::new(&ctx.home, &passkey_origin) {
+        Ok(service) => Some(Arc::new(service)),
+        Err(error) => {
+            eprintln!("passkey authentication unavailable: {error}");
+            None
+        }
+    };
+    let mut principals = HostPrincipalSources::new(
         registry.clone(),
         keys,
         assembly.clock.clone(),
         std::time::Instant::now,
-    ));
+    );
+    if let Some(service) = &passkeys {
+        principals = principals.with_browser(
+            service.clone(),
+            BrowserSessionPolicy {
+                scope: noko_graphql::Scope::Operate,
+                authoring: false,
+            },
+        );
+    }
+    let principals = Arc::new(principals);
+    let views = graphql_bundle::views::views(ctx, &store, &options.profile);
     let schema = noko_graphql::GraphqlSchema::with_full_providers(
         HostSurfaceProfile::ServeBrowser,
         providers,
         false,
-    );
-    let app = HttpApplication::new(
+    )
+    .with_view_sources(noko_graphql::ViewSources {
+        loop_views: views.loops,
+        session_list: views.sessions,
+        session_views: views.session,
+        instance_views: views.instances,
+    })
+    .with_instance_control(Arc::new(graphql_bundle::InstanceControlAdapter {
+        state: Arc::new(super::ServeState {
+            monitor_store: store.store.clone(),
+            monitor_notifier: None,
+            app_root: ctx.app_root.clone(),
+            project_root: options
+                .working_dir
+                .clone()
+                .unwrap_or_else(|| ctx.cwd.clone()),
+            execution: Arc::new(
+                crate::composition::execution_factory::RequestExecutionFactory {
+                    registry: registry.clone(),
+                    api_url: format!("http://{authority}").parse().ok(),
+                },
+            ),
+            cancel,
+            profile_root: (options.profile != "default").then(|| {
+                crate::composition::instances::profile::root(&ctx.app_root, &options.profile)
+            }),
+        }),
+    }));
+    let csrf_token = noko_server::mint_csrf_token()?;
+    let asset_token = csrf_token.clone();
+    let mut app = HttpApplication::new(
         ServerAdmission {
             origin: format!("http://{authority}"),
             authority,
-            csrf_token: Vec::new(),
+            csrf_token,
             anonymous_scope: None,
         },
         Arc::new(schema),
-        principals,
+        principals.clone(),
         new_identity(options.server_name.as_deref().unwrap_or("noko"))?,
-    );
+    )
+    .with_bootstrap_source(BootstrapSource {
+        profile: options.profile.clone(),
+        capabilities: vec!["workflows".into()],
+        configured_port: Some(options.port),
+        revision: 0,
+    });
+    if options
+        .host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+    {
+        app = app.with_localhost_alias(options.port);
+    }
+    let overview_ctx = Composition {
+        parity_overrides: ctx.parity_overrides.clone(),
+        env: ctx.env.clone(),
+        home: ctx.home.clone(),
+        cwd: working_dir.clone(),
+        app_root: ctx.app_root.clone(),
+        executable: ctx.executable.clone(),
+    };
+    let overview_profile = (options.profile != "default")
+        .then(|| crate::composition::instances::profile::root(&ctx.app_root, &options.profile));
     let locations = AssetLocations {
         explicit: options.web_root.clone(),
         executable_dir: ctx.executable.parent().map(|p| p.to_owned()),
         working_dir: Some(working_dir),
         ..Default::default()
     };
-    Ok(Arc::new(app.with_additional_routes(Arc::new(
-        AssetRoutes::new(&locations, None),
-    ))))
+    let assets = Arc::new(AssetRoutes::new(&locations, None).with_csrf_token(asset_token));
+    let overview = Arc::new(OverviewRoutes::with_counts(
+        Arc::new(move || {
+            crate::composition::instances::profile::scope_sync(overview_profile.clone(), || {
+                let instances = crate::composition::instances::store::list(
+                    &overview_ctx.home,
+                    &overview_ctx.cwd,
+                    "all",
+                )
+                .map_err(|_| ())?;
+                // A nonempty inventory requires generation observations from
+                // serving controllers, which this host does not yet publish.
+                if instances.is_empty() {
+                    Ok((0, 0))
+                } else {
+                    Err(())
+                }
+            })
+        }),
+        Some(assets),
+    ));
+    let routes = Arc::new(match passkeys {
+        Some(service) => PasskeyRoutes::new(service, assembly.clock.clone(), Some(overview)),
+        None => PasskeyRoutes::unavailable(assembly.clock.clone(), Some(overview)),
+    });
+    let routes = Arc::new(super::tui_http::TuiRoutes::new(
+        principals,
+        ctx.app_root.clone(),
+        options
+            .working_dir
+            .clone()
+            .unwrap_or_else(|| ctx.cwd.clone()),
+        store.store.clone(),
+        routes,
+        handoff,
+    ));
+    Ok((
+        Arc::new(app.with_additional_routes(routes)),
+        store.store.clone(),
+        notifier,
+    ))
 }
 
-fn new_identity(name: &str) -> Result<ServerIdentity, String> {
+fn sweep_native_state(
+    app_root: &std::path::Path,
+    store: &dyn noko_session::SessionStore,
+) -> Result<usize, String> {
+    noko_adapter::sweep_native_state(&app_root.join("native-state"), |session| {
+        match store.load(session) {
+            Ok(snapshot) => Ok(snapshot.status.is_terminal()),
+            Err(noko_session::StoreError::NotFound) => Ok(true),
+            Err(error) => {
+                eprintln!("skipping native state cleanup: session lookup failed: {error}");
+                Ok(false)
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+#[path = "native_state_tests.rs"]
+mod native_state_tests;
+
+pub(super) fn new_identity(name: &str) -> Result<ServerIdentity, String> {
     use ring::rand::{SecureRandom, SystemRandom};
     let mut bytes = [0u8; 16];
     SystemRandom::new()

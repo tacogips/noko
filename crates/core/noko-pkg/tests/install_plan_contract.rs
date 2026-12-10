@@ -9,15 +9,24 @@ use noko_pkg::{
 use std::fs;
 
 fn inspect(name: &str, deps: &[&str]) -> (tempfile::TempDir, integrity::PackageInspection) {
-    let temp = tempfile::tempdir().unwrap();
     let deps = deps
         .iter()
         .map(|d| format!("\"{d}\""))
         .collect::<Vec<_>>()
         .join(",");
+    inspect_with(name, &deps, None)
+}
+/// `deps` is the raw content of the manifest's dependency array.
+fn inspect_with(
+    name: &str,
+    deps: &str,
+    registry: Option<&str>,
+) -> (tempfile::TempDir, integrity::PackageInspection) {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = registry.map_or_else(String::new, |r| format!(r#""registry":"{r}","#));
     let manifest = |digest: &str| {
         format!(
-            r#"{{"name":"{name}","version":"1.0.0","kind":"workflow","dependencies":[{deps}],"integrity":{{"algorithm":"sha256","format":"noko-pkg-sha256-v1","digest":"{digest}"}}}}"#
+            r#"{{"name":"{name}","version":"1.0.0","kind":"workflow",{registry}"dependencies":[{deps}],"integrity":{{"algorithm":"sha256","format":"noko-pkg-sha256-v1","digest":"{digest}"}}}}"#
         )
     };
     fs::write(
@@ -161,4 +170,85 @@ fn plugin_only_uses_manifest_id() {
     assert!(plan.lock.packages.contains_key("plugin-id"));
     assert!(!plan.lock.packages.contains_key("Display Name"));
     assert!(plan_ci(&plan.lock_bytes, &[candidate(&inspected)]).is_ok());
+}
+
+fn acquired(inspection: &integrity::PackageInspection) -> Candidate<'_> {
+    Candidate {
+        registry: Some("default".into()),
+        ..candidate(inspection)
+    }
+}
+
+#[test]
+fn required_registry_is_satisfied_by_dependency_manifest_registry() {
+    const URL: &str = "https://github.com/example/registry";
+    let dependency_object = format!(r#"{{"packageId":"b","registry":"{URL}"}}"#);
+    let (_a_dir, a) = inspect_with("a", &dependency_object, None);
+    let (_b_dir, b) = inspect_with("b", "", Some(URL));
+    let plan = plan_upsert(&LockFile::default(), &[acquired(&a), acquired(&b)]).unwrap();
+    assert_eq!(plan.lock.packages["b"].registry.as_deref(), Some("default"));
+    assert!(plan_ci(&plan.lock_bytes, &[acquired(&a), acquired(&b)]).is_ok());
+
+    for declared in [None, Some("https://github.com/example/other")] {
+        let (_dir, other) = inspect_with("b", "", declared);
+        assert!(matches!(
+            plan_upsert(&LockFile::default(), &[acquired(&a), acquired(&other)]),
+            Err(PlanError::Conflict(name)) if name == "b"
+        ));
+    }
+}
+
+fn on_branch<'a>(inspection: &'a integrity::PackageInspection, branch: &str) -> Candidate<'a> {
+    Candidate {
+        branch: Some(branch.into()),
+        ..candidate(inspection)
+    }
+}
+
+#[test]
+fn lock_records_the_acquired_branch_and_omits_an_absent_one() {
+    let (_a_dir, a) = inspect("a", &[]);
+    let (_b_dir, b) = inspect("b", &[]);
+    let plan = plan_upsert(
+        &LockFile::default(),
+        &[candidate(&a), on_branch(&b, "release")],
+    )
+    .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&plan.lock_bytes).unwrap();
+    assert_eq!(value["packages"]["b"]["branch"], "release");
+    assert!(value["packages"]["a"].get("branch").is_none());
+    let decoded = LockFile::decode(&plan.lock_bytes).unwrap();
+    assert_eq!(decoded.packages["b"].branch.as_deref(), Some("release"));
+    assert!(plan_ci(&plan.lock_bytes, &[candidate(&a), candidate(&b)]).is_ok());
+}
+
+#[test]
+fn a_branch_pin_binds_acquired_but_not_installed_dependencies() {
+    let pin = |branch: &str| format!(r#"{{"packageId":"b","branch":"{branch}"}}"#);
+    let (_a_dir, a) = inspect_with("a", &pin("release"), None);
+    let (_c_dir, c) = inspect_with("c", &pin("next"), None);
+    let (_b_dir, b) = inspect("b", &[]);
+    // Acquired in this plan: the pin must match what was acquired.
+    for conflicting in [candidate(&b), on_branch(&b, "next")] {
+        assert!(matches!(
+            plan_upsert(&LockFile::default(), &[candidate(&a), conflicting]),
+            Err(PlanError::Conflict(name)) if name == "b"
+        ));
+    }
+    // Two acquired pins cannot both be met by one acquisition.
+    assert!(matches!(
+        plan_upsert(
+            &LockFile::default(),
+            &[candidate(&a), candidate(&c), on_branch(&b, "release")]
+        ),
+        Err(PlanError::Conflict(name)) if name == "b"
+    ));
+    // Installed: a new or changed pin is accepted and the record is retained.
+    let installed = plan_upsert(
+        &LockFile::default(),
+        &[candidate(&a), on_branch(&b, "release")],
+    )
+    .unwrap();
+    let plan = plan_upsert(&installed.lock, &[candidate(&c)]).unwrap();
+    assert_eq!(plan.lock.packages["b"].branch.as_deref(), Some("release"));
 }

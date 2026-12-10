@@ -35,5 +35,5 @@ def entries : List OracleEntry := [
   ⟨"Plugins.SocialWebApple.XDigest", "shouldSend", ``NokoSpec.Plugins.SocialWebApple.XDigest.shouldSend, sendHandler,
     [(obj [("topics", toJson ([["a"]] : List (List String))), ("nonblankReply", toJson true)], toJson true), (obj [("topics", toJson ([] : List (List String))), ("nonblankReply", toJson true)], toJson false)]⟩,
   ⟨"Plugins.SocialWebApple.XDigest", "settledCursor", ``NokoSpec.Plugins.SocialWebApple.XDigest.settledCursor, cursorHandler,
-    [(obj [("previous", toJson "old"), ("candidate", toJson "new"), ("published", toJson true)], toJson "new"), (obj [("previous", toJson "old"), ("candidate", toJson ""), ("published", toJson true)], toJson "old")]⟩]
+    [(obj [("previous", toJson "123"), ("candidate", toJson "456"), ("published", toJson true)], toJson "456"), (obj [("previous", toJson "123"), ("candidate", toJson ""), ("published", toJson true)], toJson "123")]⟩]
 end Oracle.Groups.PluginsSWA.XDigest

@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod executor;
 pub mod file_sink;
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+pub use executor::HttpExecutor;
 pub mod graphql;
 pub mod reconciliation;
 pub mod transport;
@@ -9,9 +13,16 @@ pub mod transport;
 use std::fmt;
 use zeroize::Zeroizing;
 
+/// Internal marker used to suppress output after response redaction fails.
+pub const REDACTION_FAILURE_MARKER: &str = "Wrike response redaction failed";
+
 /// Executes a named capability with its JSON arguments.
 pub trait Executor {
     type Error;
+    /// Classifies a response that cannot be safely redacted.
+    fn is_redaction_failure(_error: &Self::Error) -> bool {
+        false
+    }
     fn execute(
         &self,
         capability_id: &str,

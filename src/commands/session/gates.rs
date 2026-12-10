@@ -42,7 +42,11 @@ pub(super) fn policy(
         home.join("temporary-workflows"),
         ctx.app_root.join("tmp"),
     );
-    let catalog = noko_registry::catalog::Catalog::new(ctx.cwd.clone(), home, registry);
+    let catalog = crate::composition::parents::with_installed_parents(
+        noko_registry::catalog::Catalog::new(ctx.cwd.clone(), home, registry),
+        &ctx.app_root,
+        &ctx.cwd,
+    );
     let document = catalog
         .open_pinned_definition(&pin)
         .map_err(|e| e.to_string())?;

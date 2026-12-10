@@ -55,6 +55,7 @@ impl Fixture {
             working_dir: self.root.join("work"),
             read_paths: Vec::new(),
             write_paths: Vec::new(),
+            deny_write_paths: Vec::new(),
             credential_paths: Vec::new(),
             environment: HashMap::new(),
         }
@@ -159,6 +160,14 @@ fn rejects_owner_path_equal_ancestors_and_descendants_in_every_mount_class() {
             policy.write_paths.push(path.clone());
             assert!(validate_sandbox_policy(&policy, &fixture.host).is_err());
             let mut policy = fixture.policy();
+            policy.deny_write_paths.push(path.clone());
+            assert_eq!(
+                validate_sandbox_policy(&policy, &fixture.host).err(),
+                Some(SandboxError::PolicyBlocked(
+                    "sandbox path overlaps a reserved host path"
+                ))
+            );
+            let mut policy = fixture.policy();
             policy.credential_paths.push(path);
             assert!(validate_sandbox_policy(&policy, &fixture.host).is_err());
         }
@@ -168,6 +177,22 @@ fn rejects_owner_path_equal_ancestors_and_descendants_in_every_mount_class() {
         policy.read_paths.push(adjacent);
         assert!(validate_sandbox_policy(&policy, &fixture.host).is_ok());
     }
+}
+
+#[test]
+fn container_rejects_nested_write_denies() {
+    let fixture = Fixture::new();
+    let mut policy = fixture.policy();
+    policy.backend = SandboxBackend::Container;
+    policy
+        .deny_write_paths
+        .push(fixture.root.join("work/config"));
+    assert_eq!(
+        validate_sandbox_policy(&policy, &fixture.host).err(),
+        Some(SandboxError::PolicyBlocked(
+            "container backend cannot enforce nested write denies"
+        ))
+    );
 }
 
 #[test]

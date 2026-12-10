@@ -59,10 +59,14 @@ pub(super) fn parse(argv: &[String]) -> Parsed {
     let mut iter = argv[1..].iter();
     while let Some(arg) = iter.next() {
         if let Some(name) = arg.strip_prefix("--") {
-            if !options.contains(&format!("--{name}").as_str()) {
+            if !options.contains(&format!("--{name}").as_str())
+                && !(action == "handovers" && name == "output")
+            {
                 return Err(UsageError(format!("unknown option --{name}")));
             }
-            if ["scope", "working-dir", "output"].contains(&name) {
+            if ["scope", "working-dir"].contains(&name)
+                || (name == "output" && !["list", "handovers"].contains(&action.as_str()))
+            {
                 return Err(UsageError(format!(
                     "--{name} is not supported by task commands"
                 )));
@@ -96,8 +100,14 @@ pub(super) fn parse(argv: &[String]) -> Parsed {
             let value = iter
                 .next()
                 .ok_or_else(|| UsageError(format!("--{name} requires a value")))?;
+            if name == "output" && !matches!(value.as_str(), "text" | "json") {
+                return Err(UsageError("invalid task output format".into()));
+            }
             if value.starts_with("--") {
                 return Err(UsageError(format!("--{name} requires a value")));
+            }
+            if name == "limit" && !value.parse::<usize>().is_ok_and(|n| n > 0) {
+                return Err(UsageError("--limit requires a positive integer".into()));
             }
             match name {
                 "session-store" => cmd.store = Some(value.into()),
@@ -152,11 +162,25 @@ impl Invocation for TaskCommand {
             match self.action.as_str() {
                 "handovers" => match noko_work::workstore::handover::awaiting_handovers(&root) {
                     Ok(rows) => {
-                        for row in rows {
-                            println!(
-                                "{} {} {}",
-                                row.id, row.handover.task_id, row.handover.status
-                            );
+                        if self.values.get("output").is_some_and(|v| v == "json") {
+                            let handovers: Vec<_> = rows
+                                .iter()
+                                .map(|row| {
+                                    serde_json::json!({
+                                        "id": row.id,
+                                        "taskId": row.handover.task_id,
+                                        "status": row.handover.status,
+                                    })
+                                })
+                                .collect();
+                            println!("{}", serde_json::json!({"handovers": handovers}));
+                        } else {
+                            for row in rows {
+                                println!(
+                                    "{} {} {}",
+                                    row.id, row.handover.task_id, row.handover.status
+                                );
+                            }
                         }
                         ExitStatus::Success
                     }
@@ -165,7 +189,12 @@ impl Invocation for TaskCommand {
                         ExitStatus::Failure
                     }
                 },
-                "list" | "show" => read_tasks(&root, self.id.as_deref()),
+                "list" | "show" => read_tasks(
+                    &root,
+                    self.id.as_deref(),
+                    self.values.get("output").is_some_and(|v| v == "json"),
+                    self.values.get("limit").and_then(|v| v.parse().ok()),
+                ),
                 "run" if self.flags.contains("dry-run") => {
                     preview(&root, self.id.as_deref().unwrap_or_default())
                 }
@@ -212,7 +241,12 @@ impl Invocation for TaskCommand {
         })
     }
 }
-fn read_tasks(root: &std::path::Path, id: Option<&str>) -> ExitStatus {
+fn read_tasks(
+    root: &std::path::Path,
+    id: Option<&str>,
+    json: bool,
+    limit: Option<usize>,
+) -> ExitStatus {
     let result = (|| -> Result<Vec<String>, String> {
         let Some(db) = noko_work::workstore::open_read_only(root).map_err(|e| e.to_string())?
         else {
@@ -229,7 +263,8 @@ fn read_tasks(root: &std::path::Path, id: Option<&str>) -> ExitStatus {
         let rows = stmt
             .query_map([id], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
+        rows.take(limit.unwrap_or(usize::MAX))
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
     })();
     match result {
@@ -238,6 +273,22 @@ fn read_tasks(root: &std::path::Path, id: Option<&str>) -> ExitStatus {
             ExitStatus::Failure
         }
         Ok(rows) => {
+            if json {
+                let tasks = rows
+                    .iter()
+                    .map(|row| serde_json::from_str::<serde_json::Value>(row))
+                    .collect::<Result<Vec<_>, _>>();
+                return match tasks {
+                    Ok(tasks) => {
+                        println!("{}", serde_json::json!({"tasks": tasks}));
+                        ExitStatus::Success
+                    }
+                    Err(error) => {
+                        eprintln!("{error}");
+                        ExitStatus::Failure
+                    }
+                };
+            }
             for row in rows {
                 println!("{row}");
             }
@@ -250,7 +301,7 @@ fn read_tasks(root: &std::path::Path, id: Option<&str>) -> ExitStatus {
     }
 }
 pub(super) fn help() -> &'static str {
-    "Usage: noko task <list|show|run|decide|handover|takeover|answer|handovers|reconcile|serve> [options]"
+    "Usage: noko task <list|show|run|decide|handover|takeover|answer|handovers|reconcile|serve> [options]\nList options: --output text|json --limit N"
 }
 
 fn preview(root: &std::path::Path, id: &str) -> ExitStatus {

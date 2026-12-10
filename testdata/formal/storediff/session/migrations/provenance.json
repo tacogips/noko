@@ -1,0 +1,53 @@
+{
+  "fixtures": {
+    "gen13.sql": {
+      "immutable": true,
+      "sha256": "1d04b9eacc58baef0e877f22fa36e9769dca90b450ab482136cbac0b84be3730",
+      "source": "crates/core/noko-store-sqlite/src/session.rs:SCHEMA",
+      "commit": "0c8865de45c08f071287d0ed974225b4b38010dc",
+      "notes": "Session schema and synthetic session/payload/reference rows"
+    },
+    "gen2.sql": {
+      "immutable": true,
+      "sha256": "9768002b4ab82b2a4e8ff18dbe0ed92ee3726c262ebe44245f0697b24d952473",
+      "source": "crates/core/noko-store-sqlite/src/session.rs:SCHEMA",
+      "commit": "87fe1e5b2e269d642bd1c8142dee302113b2e0bb",
+      "notes": "Historical table definitions with synthetic rows and generation stamp; populated admission probe, not a captured production database. Admission behavior modeled by crates/core/noko-store-sqlite/tests/schema.rs at commit 8146a9a54dbed4dfe70a7595c9b0c6de699fabb4."
+    },
+    "gen3.sql": {
+      "immutable": true,
+      "sha256": "3d26e8f60f4a68e54ea93e52f436ee78bfb9b6b9748bbe0e082030681f2fef01",
+      "source": "crates/core/noko-store-sqlite/src/session.rs:SCHEMA",
+      "commit": "87fe1e5b2e269d642bd1c8142dee302113b2e0bb",
+      "notes": "Historical table definitions with synthetic rows and generation stamp; populated admission probe, not a captured production database. Admission behavior modeled by crates/core/noko-store-sqlite/tests/schema.rs at commit 8146a9a54dbed4dfe70a7595c9b0c6de699fabb4."
+    },
+    "gen9.sql": {
+      "immutable": true,
+      "sha256": "f6beafd3d093fc9a2c40a47521aa6b5acc56ea7f9afbffc2f3c79089e22c6075",
+      "source": "crates/core/noko-store-sqlite/src/session.rs:SCHEMA",
+      "commit": "87fe1e5b2e269d642bd1c8142dee302113b2e0bb",
+      "notes": "Historical table definitions with synthetic rows and generation stamp; populated admission probe, not a captured production database. Admission behavior modeled by crates/core/noko-store-sqlite/tests/schema.rs at commit 8146a9a54dbed4dfe70a7595c9b0c6de699fabb4."
+    },
+    "gen10.sql": {
+      "immutable": true,
+      "sha256": "a1aaeaf50e0d596118e36ce602cb5615a962d82df8561a2f86448f2f5ca5b53b",
+      "source": "crates/core/noko-store-sqlite/src/session.rs:SCHEMA",
+      "commit": "87fe1e5b2e269d642bd1c8142dee302113b2e0bb",
+      "notes": "Historical table definitions with synthetic rows and generation stamp; populated admission probe, not a captured production database. Admission behavior modeled by crates/core/noko-store-sqlite/tests/schema.rs at commit 8146a9a54dbed4dfe70a7595c9b0c6de699fabb4."
+    },
+    "gen11.sql": {
+      "immutable": true,
+      "sha256": "aa91f7c8fb8d8b3d0e4b76c7c9c931b2413886234ffba3c5f30fbf63fff37656",
+      "source": "crates/core/noko-store-sqlite/src/session.rs:SCHEMA",
+      "commit": "87fe1e5b2e269d642bd1c8142dee302113b2e0bb",
+      "notes": "Historical table definitions with synthetic rows and generation stamp; populated admission probe, not a captured production database. Admission behavior modeled by crates/core/noko-store-sqlite/tests/schema.rs at commit 8146a9a54dbed4dfe70a7595c9b0c6de699fabb4."
+    },
+    "gen12.sql": {
+      "immutable": true,
+      "sha256": "0b00986bef5a82daf3ca713967ee4bec57af7bf17d4ddc6727a7be08b4e1e210",
+      "source": "crates/core/noko-store-sqlite/src/session.rs:SCHEMA",
+      "commit": "87fe1e5b2e269d642bd1c8142dee302113b2e0bb",
+      "notes": "Historical table definitions with synthetic rows and generation stamp; populated admission probe, not a captured production database. Admission behavior modeled by crates/core/noko-store-sqlite/tests/schema.rs at commit 8146a9a54dbed4dfe70a7595c9b0c6de699fabb4."
+    }
+  }
+}

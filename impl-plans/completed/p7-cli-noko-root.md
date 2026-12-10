@@ -76,7 +76,7 @@ P7-3 also owns typed `AuthenticatedOwner`: mint only from authenticated `Executi
 
 Before P7-15 define the D23 optional CLI flag TOML schema and global-flag arity for `denied_commands`, with `Command` denying unknown fields. Extend `resolve_command` to non-suppressed Available/default catalog packages for cross-plugin ambiguity; expose `PluginStoragePaths` on `ResolvedCommand`, validate description control characters and length, share the reserved-name helper with `PluginId::parse`, and test Disabled/RegistrationUnavailable, approved binary directories and specific `ManifestError` outcomes.
 
-Apple Container uses P7-23 admission; AMB-21 ratified criteria include macOS, allowlisted CLI path/version, mount-staging custody parity, passing lifecycle runtime tests and an opt-in recorded live end-to-end. Live voice capture is deferred to IMPL-11. D28 (planned as D26) MEDIA-6 follows this composition root.
+Apple Container uses P7-23 admission; AMB-21 ratified criteria include macOS, allowlisted CLI path/version, mount-staging custody parity, passing lifecycle runtime tests and an opt-in recorded live end-to-end. Live voice capture is deferred to IMPL-11. D36 (planned as D26) MEDIA-6 follows this composition root.
 
 ## Test matrix and pitfalls
 

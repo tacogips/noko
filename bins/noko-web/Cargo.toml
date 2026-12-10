@@ -16,6 +16,7 @@ serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-util = { workspace = true }
 noko-plugin-web-core = { path = "../../crates/plugins/web/core" }
+noko-plugin-web-llm = { path = "../../crates/plugins/web/llm" }
 noko-plugin-web-scrape = { path = "../../crates/plugins/web/scrape" }
 noko-plugin-web-strategy = { path = "../../crates/plugins/web/strategy" }
 noko-plugin-web-store = { path = "../../crates/plugins/web/store" }

@@ -1,0 +1,16 @@
+{
+  "id": "exit-gate",
+  "description": "Route based on blocking security findings.",
+  "executionBackend": "codex-agent",
+  "model": "gpt-5.6-sol",
+  "modelFreeze": false,
+  "promptTemplateFile": "prompts/exit-gate.md",
+  "variables": {},
+  "output": {
+    "description": "Return adapter JSON with when.needs_fix true only when high or medium findings require delegated fixes.",
+    "jsonSchema": {
+      "type": "object"
+    }
+  },
+  "agentSandbox": "workspace-write"
+}

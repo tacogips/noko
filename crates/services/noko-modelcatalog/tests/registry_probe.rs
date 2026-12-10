@@ -13,6 +13,7 @@ use std::{
 
 fn instance(id: &str, driver: ExecutionBackend, kind: ProviderKind) -> ProviderInstance {
     ProviderInstance {
+        label: None,
         id: ProviderId::parse(id).unwrap(),
         driver,
         kind,

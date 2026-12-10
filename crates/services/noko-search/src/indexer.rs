@@ -295,9 +295,8 @@ impl SearchIndex {
         let mut doc = TantivyDocument::default();
         doc.add_text(f.doc_key, &input.doc_key);
         doc.add_text(f.kind, &input.kind);
-        if let Some(topic) = &input.topic {
-            doc.add_facet(f.topic, schema::topic_facet(topic));
-        }
+        let topic = input.topic.as_deref().unwrap_or(schema::LOCAL_OWNER_SCOPE);
+        doc.add_facet(f.topic, schema::topic_facet(topic));
         for class in &input.classes {
             doc.add_facet(f.class, Facet::from_path(["class", class]));
         }

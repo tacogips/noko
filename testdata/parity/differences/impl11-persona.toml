@@ -1,0 +1,14 @@
+# DIFF-0048 remains in the shared ledger for CLOSE to reconcile. The routed
+# emit case remains deferred pending a trusted catalog and reply authority.
+[[difference]]
+id = "DIFF-I11-PERSONA-UNGRANTED"
+case_ids = ["feat-impl11-persona-ungranted"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "DIFF-0048"
+reason = "Noko fails closed for an inbound router workflow without an operator grant and includes a binding-specific diagnostic; routed emit remains deferred."
+test = "feat-impl11-persona-ungranted"
+[difference.expected_noko]
+exit_class = "success"
+error_class = "PERSONA_ROUTER_UNAVAILABLE"
+stdout_contract = "The event outcome identifies the binding without a trusted persona-router grant."

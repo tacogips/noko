@@ -58,6 +58,7 @@ impl Fixture {
             working_dir: work,
             read_paths: vec![],
             write_paths: vec![],
+            deny_write_paths: Vec::new(),
             credential_paths: vec![],
             environment: Default::default(),
         };
@@ -155,6 +156,7 @@ async fn allowed_egress_streams_all_lines_in_order_with_backpressure() {
                 Err(error) => panic!("upstream accept failed: {error}"),
             }
         };
+        stream.set_nonblocking(false).unwrap();
         for index in 0..100 {
             writeln!(stream, "{{\"index\":{index}}}").unwrap();
         }

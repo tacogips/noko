@@ -137,6 +137,7 @@ fn principal(id: &str) -> Principal {
 }
 fn input() -> ExecuteWorkflowInput {
     ExecuteWorkflowInput {
+        topic: None,
         workflow_name: "trusted".into(),
         runtime_variables: Some(
             noko_graphql::registry::WorkflowJsonObject::new(json!({"answer":42})).unwrap(),

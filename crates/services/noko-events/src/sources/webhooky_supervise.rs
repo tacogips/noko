@@ -32,7 +32,7 @@ pub fn next_step(
                 *backoff = Duration::from_secs(1);
             }
             let delay = *backoff;
-            *backoff = (*backoff * 2).min(Duration::from_secs(60));
+            *backoff = backoff.saturating_mul(2).min(Duration::from_secs(60));
             NextStep::RestartAfter(delay)
         }
     }

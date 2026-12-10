@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+export PATH="$(dirname "$(mise which lake)"):$PATH"
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+if [[ ${1:-} == --check ]]; then
+  (cd formal && lake env lean scripts/audit-vectors.lean > "$tmp")
+  diff -u testdata/audit/lean-vectors.jsonl "$tmp"
+  shasum -a 256 -c testdata/audit/lean-vectors.sha256
+elif [[ $# == 0 ]]; then
+  (cd formal && lake env lean scripts/audit-vectors.lean > "$tmp")
+  cat "$tmp" > testdata/audit/lean-vectors.jsonl
+  shasum -a 256 testdata/audit/lean-vectors.jsonl > testdata/audit/lean-vectors.sha256
+else
+  printf 'usage: mise run p10:audit-vectors -- [--check]\n' >&2
+  exit 2
+fi

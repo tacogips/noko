@@ -1,0 +1,49 @@
+id = "feat-surface-package-init-b9859d84"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/package/native"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/init-workflow"
+paths = ["workflow.json", "nodes/**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["package", "init", "${fixture}/init-workflow", "--package-name", "synthetic-package"]
+args_noko = ["package", "init", "${fixture}/init-workflow", "--package-name", "synthetic-package"]
+difference = "DIFF-PACKAGE-INIT-MANIFEST"
+timeout_ms = 30000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/init-workflow"
+paths = ["workflow.json", "nodes/**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/init-workflow"
+paths = ["*-package.json"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/3/fs_snapshot"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/stdout"
+rule = "noko-contract"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2

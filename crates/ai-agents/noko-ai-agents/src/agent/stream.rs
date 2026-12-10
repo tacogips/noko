@@ -117,6 +117,12 @@ impl EventSink for StreamBridge {
         Box::pin(async move {
             let mut state = self.state.lock().await;
             let update = match event {
+                AgentEvent::PermissionDenied {
+                    tool_name,
+                    request_id,
+                } => Some(
+                    json!({"sessionUpdate":"permission_denied","toolName":tool_name,"requestId":request_id}),
+                ),
                 AgentEvent::TextDelta(text) => {
                     state.text.push_str(&text);
                     Some(

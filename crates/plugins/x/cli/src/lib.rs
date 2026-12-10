@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 //! Tier-aware command entry point for the X executables.
 
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub mod formal_hooks;
+
 use std::{collections::BTreeSet, time::Duration};
 
 use noko_plugin_x_core::error::XErrorCode;
@@ -49,6 +53,18 @@ pub fn run(tier: Tier, args: &[String]) -> Outcome {
             code: 0,
             output: json!({"name": tier.binary(), "runtime": "rust", "status": "ok"}),
         },
+        Some("capabilities")
+            if args.get(index + 1).map(String::as_str) == Some("list")
+                && args.len() == index + 2 =>
+        {
+            Outcome {
+                code: 0,
+                output: json!({"commands": match tier {
+                    Tier::Reader => vec!["version", "health", "graphql query", "sdk-query", "collect", "digest", "stream sample", "stream filtered", "capabilities list"],
+                    Tier::Writer => vec!["version", "health", "graphql query", "capabilities list"],
+                }}),
+            }
+        }
         Some(_) => error(XErrorCode::Unsupported),
         None => error(XErrorCode::ValidationError),
     }
@@ -76,6 +92,93 @@ pub struct ReaderSdkQuery {
     pub json: bool,
     /// Pretty-print the CLI output.
     pub pretty: bool,
+}
+
+/// Available streaming endpoints.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StreamKind {
+    /// Sampled public posts.
+    Sample,
+    /// Posts matching the configured filtering rules.
+    Filtered,
+}
+
+/// Reader stream command or its help page.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReaderStream {
+    /// Display stream usage.
+    Help,
+    /// Start a bounded stream.
+    Run {
+        /// Stream endpoint.
+        kind: StreamKind,
+        /// Maximum number of events to emit.
+        max_events: usize,
+        /// Maximum stream lifetime.
+        duration: Duration,
+    },
+}
+
+/// List the reader's supported streaming commands and options.
+pub const STREAM_HELP: &str = "Usage: noko-x-reader stream <sample|filtered> [--max-events 1..1000] [--duration 1s..86400s]\n\nCommands:\n  sample    Stream sampled posts\n  filtered  Stream posts matching filtering rules\n\nOptions:\n  --max-events <COUNT>  Maximum events (default: 100)\n  --duration <SECONDS>  Maximum duration in seconds (default: 30s)";
+
+/// Top-level reader command help.
+pub const READER_HELP: &str = "Usage: noko-x-reader <COMMAND>\n\nCommands:\n  graphql query    Execute a GraphQL read\n  sdk-query        Execute an SDK query from standard input\n  collect          Collect results from standard input\n  digest           Process a digest from standard input\n  stream           Stream sampled or filtered posts\n  capabilities list  List available commands\n  health           Show health\n  version          Show version";
+
+/// Recognize and validate a reader stream command before resolving credentials.
+pub fn reader_stream(args: &[String]) -> Result<Option<ReaderStream>, Outcome> {
+    let index = command_start(args).map_err(|()| error(XErrorCode::ValidationError))?;
+    if args.get(index).map(String::as_str) != Some("stream") {
+        return Ok(None);
+    }
+    let invalid = || error(XErrorCode::ValidationError);
+    if index != 0 {
+        return Err(invalid());
+    }
+    let kind = match args.get(index + 1).map(String::as_str) {
+        Some("--help" | "-h") if args.len() == index + 2 => return Ok(Some(ReaderStream::Help)),
+        Some("sample") => StreamKind::Sample,
+        Some("filtered") => StreamKind::Filtered,
+        _ => return Err(invalid()),
+    };
+    if args.len() == index + 3 && matches!(args[index + 2].as_str(), "--help" | "-h") {
+        return Ok(Some(ReaderStream::Help));
+    }
+    let mut flags = args[index + 2..].iter();
+    let mut seen = BTreeSet::new();
+    let mut max_events = 100;
+    let mut duration = Duration::from_secs(30);
+    while let Some(flag) = flags.next() {
+        if !seen.insert(flag.as_str()) {
+            return Err(invalid());
+        }
+        let value = flags.next().ok_or_else(invalid)?;
+        match flag.as_str() {
+            "--max-events" => {
+                max_events = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=1000).contains(n))
+                    .ok_or_else(invalid)?;
+            }
+            "--duration" => {
+                let seconds = value
+                    .strip_suffix('s')
+                    .unwrap_or(value)
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| (1..=86_400).contains(n))
+                    .ok_or_else(invalid)?;
+                duration = Duration::from_secs(seconds);
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(Some(ReaderStream::Run {
+        kind,
+        max_events,
+        duration,
+    }))
 }
 
 /// Recognize `sdk-query` and validate its workflow flags without reading standard input.
@@ -175,7 +278,10 @@ fn reader_options<'a>(
             | "--media-root-dir"
                 if policy == ReaderOptionsPolicy::Graphql =>
             {
-                flags.next().ok_or_else(invalid)?;
+                flags
+                    .next()
+                    .filter(|value| !value.starts_with("--"))
+                    .ok_or_else(invalid)?;
             }
             _ => return Err(invalid()),
         }
@@ -190,7 +296,9 @@ fn command_start(args: &[String]) -> Result<usize, ()> {
             "--json" | "--pretty" => index += 1,
             "--trace-id" | "--timeout-ms" | "--retry" | "--retry-backoff" | "--retry-base-ms"
             | "--retry-max-ms" | "--media-root-dir" => {
-                args.get(index + 1).ok_or(())?;
+                args.get(index + 1)
+                    .filter(|value| !value.starts_with("--"))
+                    .ok_or(())?;
                 index += 2;
             }
             _ => break,
@@ -211,13 +319,65 @@ pub fn error(category: XErrorCode) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::{
-        ReaderSdkQuery, Tier, reader_collect, reader_digest, reader_graphql_query,
-        reader_sdk_query, run,
+        ReaderSdkQuery, ReaderStream, StreamKind, Tier, reader_collect, reader_digest,
+        reader_graphql_query, reader_sdk_query, reader_stream, run,
     };
     use std::time::Duration;
 
     fn argv(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn graphql_rejects_flag_shaped_option_values() {
+        for args in [
+            &["--trace-id", "--json", "graphql", "query", "{ me { id } }"][..],
+            &["graphql", "query", "{ me { id } }", "--trace-id", "--json"],
+        ] {
+            assert_eq!(reader_graphql_query(&argv(args)).unwrap_err().code, 2);
+        }
+    }
+
+    #[test]
+    fn stream_command_checks_bounds_and_defaults() {
+        assert_eq!(
+            reader_stream(&argv(&["stream", "sample"])).unwrap(),
+            Some(ReaderStream::Run {
+                kind: StreamKind::Sample,
+                max_events: 100,
+                duration: Duration::from_secs(30),
+            })
+        );
+        assert_eq!(
+            reader_stream(&argv(&[
+                "stream",
+                "filtered",
+                "--max-events",
+                "1000",
+                "--duration",
+                "86400s"
+            ]))
+            .unwrap(),
+            Some(ReaderStream::Run {
+                kind: StreamKind::Filtered,
+                max_events: 1000,
+                duration: Duration::from_secs(86400),
+            })
+        );
+        assert_eq!(
+            reader_stream(&argv(&["stream", "--help"])).unwrap(),
+            Some(ReaderStream::Help)
+        );
+        for args in [
+            &["stream", "sample", "--max-events", "0"][..],
+            &["stream", "sample", "--max-events", "1001"],
+            &["stream", "sample", "--duration", "0s"],
+            &["stream", "filtered", "--duration", "86401s"],
+            &["stream", "sample", "--duration", "1s", "--duration", "2s"],
+            &["stream", "other"],
+        ] {
+            assert_eq!(reader_stream(&argv(args)).unwrap_err().code, 2, "{args:?}");
+        }
     }
 
     #[test]

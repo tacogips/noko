@@ -15,15 +15,14 @@ fn database_path() -> Option<std::path::PathBuf> {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let env: std::collections::BTreeMap<String, String> = std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
     match parse_args(&args) {
         Command::Help => print!("{HELP}"),
         Command::Version => println!("noko-web {}", env!("CARGO_PKG_VERSION")),
         Command::Unsupported => {
             if args.first().is_some_and(|arg| arg == "config") {
-                let env = ["HOME", "WEB_GATEWAY_CONFIG"]
-                    .into_iter()
-                    .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
-                    .collect();
                 match noko_plugin_web_cli::config(&args[1..], &env) {
                     Ok(output) => println!("{output}"),
                     Err(error) => {
@@ -47,7 +46,7 @@ async fn main() {
                     std::process::exit(2);
                 }
                 match noko_plugin_web_cli::collect(&input).await {
-                    Ok(output) => println!("{output}"),
+                    Ok(output) => print_scrubbed(&output, &[], &env),
                     Err(error) => {
                         eprintln!("{error}");
                         std::process::exit(2);
@@ -65,18 +64,6 @@ async fn main() {
                         allow_private: false,
                     }
                 };
-                let env = [
-                    "FIRECRAWL_BASE_URL",
-                    "FIRECRAWL_API_KEY",
-                    "ZENROWS_BASE_URL",
-                    "ZENROWS_API_KEY",
-                    "KITESURF_BASE_URL",
-                    "KITESURF_API_KEY",
-                    "KITESURF_ACCOUNT_ID",
-                ]
-                .into_iter()
-                .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
-                .collect();
                 match noko_plugin_web_cli::fetch_strategy_with_context(
                     &args[1..],
                     &path,
@@ -117,11 +104,14 @@ async fn main() {
                     std::process::exit(2);
                 };
                 let result = if args.get(1).is_some_and(|arg| arg == "learn") {
-                    noko_plugin_web_cli::learn_feed(&args[2..], &path).await
+                    noko_plugin_web_cli::learn_feed_with_env(&args[2..], &path, &env).await
                 } else if args.get(1).is_some_and(|arg| arg == "update") {
                     if let Some(name) = args.get(2) {
                         match noko_plugin_web_cli::strategy(&["show".into(), name.clone()], &path) {
-                            Ok(_) => noko_plugin_web_cli::learn_feed(&args[2..], &path).await,
+                            Ok(_) => {
+                                noko_plugin_web_cli::learn_feed_with_env(&args[2..], &path, &env)
+                                    .await
+                            }
                             Err(error) => Err(error),
                         }
                     } else {
@@ -131,7 +121,7 @@ async fn main() {
                     noko_plugin_web_cli::strategy(&args[1..], &path)
                 };
                 match result {
-                    Ok(output) => println!("{output}"),
+                    Ok(output) => print_scrubbed(&output, &args[2..], &env),
                     Err(error) => {
                         eprintln!("{error}");
                         std::process::exit(2);
@@ -141,6 +131,20 @@ async fn main() {
                 eprintln!("Command is not available");
                 std::process::exit(2);
             }
+        }
+    }
+}
+
+fn print_scrubbed(
+    output: &serde_json::Value,
+    args: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+) {
+    match noko_plugin_web_cli::scrub_output(output, args, env) {
+        Ok(output) => println!("{output}"),
+        Err(_) => {
+            eprintln!("REDACTION_FAILURE");
+            std::process::exit(2);
         }
     }
 }

@@ -20,6 +20,7 @@ fn policy() -> SandboxPolicy {
         working_dir: "/missing".into(),
         read_paths: vec![],
         write_paths: vec![],
+        deny_write_paths: Vec::new(),
         credential_paths: vec![],
         environment: Default::default(),
     }

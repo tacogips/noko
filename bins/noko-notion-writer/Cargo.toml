@@ -25,4 +25,3 @@ noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-wo
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-wiremock = { workspace = true }

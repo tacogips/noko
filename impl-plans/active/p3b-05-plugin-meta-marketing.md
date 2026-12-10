@@ -92,3 +92,28 @@ Run in foreground:
 - Added bounded reader collection CLI, typed deleter routing, broker state and socket-group checks, broker-authenticated writer seams and conservative paused payload classification.
 - Scoped fmt and clippy passed; nextest passed 58 tests (plan evidence `continuation2-final-{fmt,clippy,nextest}.log`).
 - Remaining: production apply wiring, complete classifier and interrupted-CAS recovery, journal compaction, full multipart upload, multi-page and distinct-UID integration tests, and broker pathname-bind race. Acceptance criteria remain unchecked.
+
+### Continuation: 2026-12-03 (P11-CAP-META-APPLY)
+- Added an explicit broker-authenticated plan apply command for the existing paused-only mutation policy, preserving direct-apply denial, and added version handling to the writer and trusted-head broker binaries.
+- In-flight recovery marks the outcome unknown without resending. A crash between the local journal write and trusted-head CAS still leaves a fail-closed mismatch; safe recovery requires changes to the journal crate outside this slice's write set.
+- Distinct-UID end-to-end broker/mock transport coverage and interrupted-CAS recovery remain outstanding. Acceptance criteria remain unchecked.
+- Scoped formatting and strict Clippy passed; locked offline nextest passed 37 tests. Both version smokes passed. Evidence: `target/IMPL-07/evidence/P11-CAP-META-APPLY/`.
+
+### Review repair: 2026-12-03 (P11-CAP-META-APPLY)
+- Offline plan creation now enforces the same account/path binding as apply. Non-Unix apply returns unsupportedPlatform before inspecting inputs or resolving credentials.
+- The current account-path binding and exact paused-only classifier exclude existing object-ID mutation paths and useful Graph creation bodies; object-to-account binding and a fuller classifier remain necessary before practical production use. CLI reconciliation and distinct-UID end-to-end coverage remain outstanding.
+
+### Continuation: 2026-12-03 (P11-CAP-META-FIX)
+- Historical note: the following verification gaps were subsequently updated by the review repair below.
+- Restored offline plan path compatibility, added brokered CLI reconciliation and an already-applied result, and covered a journaled mock Graph POST using a test-only origin.
+- Interrupted local-journal/trusted-head CAS recovery remains fail-closed: implementing a safe authenticated recovery protocol requires substantive changes to the journal crate, which is outside this slice's write set. Successful distinct-UID brokered mock apply, CLI crash recovery, and end-to-end brokered reconciliation remain unverified.
+- Acceptance criteria remain unchecked; verification evidence is under `target/IMPL-07/evidence/P11-CAP-META-FIX/`.
+
+### Review repair: 2026-12-03 (P11-CAP-META-FIX)
+- Added mock-backed brokered apply and CLI recovery, reconciliation, and already-applied coverage, plus the original offline account/path regression case.
+- Brokered apply still rejects object-ID paths until an authenticated object-to-account binding is available. Interrupted local-journal/trusted-head CAS recovery remains fail-closed and requires a journal-crate follow-up.
+
+### Continuation: 2026-12-03 (P11-CAP-META-FIX2)
+- Added a trusted-head-reserved intent protocol for new journal transitions and recovery at persistence boundaries; historical local-ahead states lacking an authenticated intent remain denied.
+- Sealed the trusted journal interface and added CLI dispatch and pending/unavailable reconciliation tests using a test-only adapter. A cross-crate test-support feature remains unavailable without a manifest change.
+- Scoped formatting, strict Clippy, locked offline Meta nextest (79 passed, one skipped; one existing reader test reported leaky), and architecture nextest (28 passed) succeeded. Logs: `target/IMPL-07/evidence/P11-CAP-META-FIX2/`.

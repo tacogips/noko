@@ -47,6 +47,14 @@ pub trait BuiltinDispatchHost: Send + Sync + 'static {
         })
     }
 
+    /// Return host-owned artifact bindings for the resolved workflow.
+    fn artifact_binding(
+        &self,
+        _workflow: &TrustedWorkflow,
+    ) -> Result<Option<serde_json::Value>, ExecutionRejection> {
+        Ok(None)
+    }
+
     /// Host authorization for one pinned Gather route and its protected dispatch identity.
     fn gather_identity(&self, _workflow: &ValidatedWorkflow, _owner: &str) -> Option<String> {
         None
@@ -307,12 +315,28 @@ impl PluginExecutor for Routes {
     }
 }
 impl ExecutionFactory for BuiltinDispatchFactory {
+    fn artifact_binding(
+        &self,
+        workflow: &TrustedWorkflow,
+    ) -> Result<Option<serde_json::Value>, ExecutionRejection> {
+        self.host.artifact_binding(workflow)
+    }
+    fn complete_session(&self, session: &noko_session::SessionId) {
+        self.base.complete_session(session);
+    }
     fn resolve(
         &self,
         name: &str,
         instance: Option<&str>,
     ) -> Result<TrustedWorkflow, ExecutionRejection> {
         self.base.resolve(name, instance)
+    }
+    fn resolve_with_instance_digest(
+        &self,
+        name: &str,
+        instance: Option<&str>,
+    ) -> Result<(TrustedWorkflow, Option<String>), ExecutionRejection> {
+        self.base.resolve_with_instance_digest(name, instance)
     }
     fn pin_receipt(
         &self,
@@ -408,12 +432,6 @@ impl BuiltinDispatchFactory {
                 Some(DispatchNode::Plugin { .. })
             ) && step.plugin_target.as_ref().is_some_and(host_target)
         }) {
-            if event.is_some() {
-                return Err(ExecutionRejection {
-                    code: "INVALID_EXECUTION".into(),
-                    message: "Inbound router route unavailable".into(),
-                });
-            }
             return Ok(driver);
         }
         let builtin = match (owner, event) {

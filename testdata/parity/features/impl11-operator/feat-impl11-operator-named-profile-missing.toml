@@ -1,0 +1,18 @@
+id = "feat-impl11-operator-named-profile-missing"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["instance", "run", "missing", "--profile", "operator-test"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/0/stdout"
+rule = "schema"

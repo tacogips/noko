@@ -6,7 +6,7 @@
 //! NOKO_D22_ENGINE_RUNTIME (docker or podman), NOKO_D22_ENGINE_SOCKET,
 //! NOKO_D22_ENGINE_SOCKET_UID, NOKO_D22_ENGINE_PEER_UID and pinned SHA-256
 //! NOKO_D22_IMAGE_A/B. Both images must contain /fixture, emitting respectively
-//! `d22-image-a\n` and `d22-image-b\n`; setpriv and python3 must be installed.
+//! the JSONL records `{"image":"d22-image-a"}` and `{"image":"d22-image-b"}`; setpriv and python3 must be installed.
 //! The broker framing fix and native execution are verified by the coordinator.
 #[path = "native/interruption.rs"]
 mod interruption;
@@ -367,6 +367,12 @@ async fn real_catalog_server_engine_fixture(interrupt: bool) {
         runner.into(),
     )
     .unwrap();
+    let second_broker = noko_server::builtin_execution::LinuxNodeBroker::new(
+        engine.clone(),
+        runtime,
+        runner.into(),
+    )
+    .unwrap();
     let unavailable_id = NodeId::new("unavailable").unwrap();
     let unavailable_config = noko_server::builtin_execution::ServerNativeHost::from_host_config(
         [(unavailable_id.clone(), config)].into(),
@@ -374,6 +380,7 @@ async fn real_catalog_server_engine_fixture(interrupt: bool) {
         EnvMap::new(),
     );
     let config = unavailable_config.inputs(&unavailable_id).unwrap().config;
+    let second_config = unavailable_config.inputs(&unavailable_id).unwrap().config;
     let unavailable_config = unavailable_config.inputs(&unavailable_id).unwrap().config;
     // A protected endpoint that accepts and immediately closes is unavailable,
     // while its accept count proves that engine qualification reached the socket.
@@ -554,11 +561,53 @@ async fn real_catalog_server_engine_fixture(interrupt: bool) {
         factory,
         native: noko_server::builtin_execution::NativeServerConfig {
             linux_brokers: [
-                (native_id.clone(), broker.clone()),
-                (unavailable_id.clone(), unavailable_broker),
+                (
+                    noko_server::builtin_execution::NativeNodeKey {
+                        workflow: WorkflowId::new("default").unwrap(),
+                        node: native_id.clone(),
+                    },
+                    broker.clone(),
+                ),
+                (
+                    noko_server::builtin_execution::NativeNodeKey {
+                        workflow: WorkflowId::new("concrete").unwrap(),
+                        node: native_id.clone(),
+                    },
+                    second_broker,
+                ),
+                (
+                    noko_server::builtin_execution::NativeNodeKey {
+                        workflow: WorkflowId::new("unavailable").unwrap(),
+                        node: unavailable_id.clone(),
+                    },
+                    unavailable_broker,
+                ),
             ]
             .into(),
-            nodes: [(native_id, config), (unavailable_id, unavailable_config)].into(),
+            nodes: [
+                (
+                    noko_server::builtin_execution::NativeNodeKey {
+                        workflow: WorkflowId::new("default").unwrap(),
+                        node: native_id.clone(),
+                    },
+                    config,
+                ),
+                (
+                    noko_server::builtin_execution::NativeNodeKey {
+                        workflow: WorkflowId::new("concrete").unwrap(),
+                        node: native_id,
+                    },
+                    second_config,
+                ),
+                (
+                    noko_server::builtin_execution::NativeNodeKey {
+                        workflow: WorkflowId::new("unavailable").unwrap(),
+                        node: unavailable_id,
+                    },
+                    unavailable_config,
+                ),
+            ]
+            .into(),
             inventory: inventory.clone(),
             environment: EnvMap::new(),
         },
@@ -584,9 +633,9 @@ async fn real_catalog_server_engine_fixture(interrupt: bool) {
         stop.clone(),
     ));
     for (name, image, expected) in [
-        ("default", &image_a, "d22-image-a\n"),
-        ("default", &image_b, "d22-image-b\n"),
-        ("concrete", &image_a, "d22-image-a\n"),
+        ("default", &image_a, "d22-image-a"),
+        ("default", &image_b, "d22-image-b"),
+        ("concrete", &image_a, "d22-image-a"),
     ] {
         fs::write(
             &registry,
@@ -639,8 +688,7 @@ async fn real_catalog_server_engine_fixture(interrupt: bool) {
         .unwrap();
         let (_, snapshot) = store.load_owned_snapshot(&id, "fixture").unwrap().unwrap();
         let output = snapshot.executions[0].accepted_output.as_ref().unwrap();
-        assert_eq!(output["stdout"], expected);
-        assert_eq!(output["exitCode"], 0);
+        assert_eq!(output, &json!({"image": expected}));
         assert!(
             names.iter().all(|name| !stage.join(name).exists()),
             "stage not retired"

@@ -12,7 +12,7 @@ fn reopen_preserves_user_version() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 13);
 }
 
 #[test]
@@ -20,7 +20,7 @@ fn rejects_future_user_version() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("tasks.sqlite");
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.pragma_update(None, "user_version", 4).unwrap();
+    db.pragma_update(None, "user_version", 14).unwrap();
     drop(db);
     assert!(SqliteTaskStore::open(&path, Arc::new(SystemClock)).is_err());
 }
@@ -76,7 +76,7 @@ fn v1_migration_backfills_and_triggers_record_changes() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 13);
     for table in ["topics", "work_item_edges", "comments", "item_links"] {
         let count: i64 = db
             .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
@@ -145,7 +145,7 @@ fn change_log_triggers_cover_insert_update_and_delete() {
             "upsert",
         ),
         (
-            "INSERT INTO topics VALUES ('topic:a','{}','now','now')",
+            "INSERT INTO topics(topic_id,config_json,created_at,updated_at) VALUES ('topic:a','{}','now','now')",
             "topic",
             "topic:a",
             "upsert",
@@ -229,4 +229,88 @@ fn change_log_triggers_cover_insert_update_and_delete() {
             .unwrap();
         assert_eq!(change, (kind.into(), id.into(), op.into()), "{sql}");
     }
+}
+
+#[test]
+fn v3_duplicate_anchors_are_deduplicated() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("tasks.sqlite");
+    drop(SqliteTaskStore::open(&path, Arc::new(SystemClock)).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(r#"DROP TABLE review_submission_receipts; DROP TABLE topic_outbox_messages; DROP TABLE topic_outbox_fences; DROP TABLE integration_state; DROP TABLE dispatch_intents; DROP TABLE merge_intents; DROP TABLE autonomous_tasks;
+DROP INDEX topic_anchor_unique;
+ALTER TABLE topics DROP COLUMN revision;
+INSERT INTO topics VALUES ('topic:dup','{}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+INSERT INTO work_items VALUES ('00000000-0000-0000-0000-000000000001','"Topic"','old','"Todo"',0,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','topic:dup');
+INSERT INTO work_items VALUES ('00000000-0000-0000-0000-000000000002','"Topic"','new','"Todo"',0,'2026-01-02T00:00:00Z','2026-01-02T00:00:00Z','topic:dup');
+PRAGMA user_version=3;"#).unwrap();
+    drop(db);
+    let store = SqliteTaskStore::open(&path, Arc::new(SystemClock)).unwrap();
+    use noko_tasks::TaskStore;
+    let anchor = store
+        .find_topic_item(&TopicId::new("topic:dup").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(anchor.title, "old");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM work_items WHERE topic_config_id='topic:dup'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn v5_migration_preserves_existing_items_and_adds_queue() {
+    use noko_tasks::{CreateWorkItem, KanbanStatus, TaskStore, WorkItemKind};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("tasks.sqlite");
+    let store = SqliteTaskStore::open(&path, Arc::new(SystemClock)).unwrap();
+    let original = store
+        .create_item(CreateWorkItem {
+            kind: WorkItemKind::Task,
+            title: "legacy".into(),
+            parent: None,
+            status: KanbanStatus::Todo,
+        })
+        .unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "DROP TABLE review_submission_receipts; DROP TABLE topic_outbox_messages; DROP TABLE topic_outbox_fences; DROP TABLE integration_state; DROP TABLE dispatch_intents; DROP TABLE merge_intents; DROP TABLE autonomous_tasks; PRAGMA user_version=5;",
+    )
+    .unwrap();
+    drop(db);
+    let migrated = SqliteTaskStore::open(&path, Arc::new(SystemClock)).unwrap();
+    assert_eq!(migrated.get_item(&original.id).unwrap(), Some(original));
+    let db = rusqlite::Connection::open(path).unwrap();
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 13);
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM autonomous_tasks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn migration_rewrites_legacy_review() {
+    use noko_tasks::{KanbanStatus, TaskStore, WorkItemId};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("tasks.sqlite");
+    drop(SqliteTaskStore::open(&path, Arc::new(SystemClock)).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(r#"DROP TABLE review_submission_receipts; DROP TABLE topic_outbox_messages; DROP TABLE topic_outbox_fences; DROP TABLE integration_state; DROP TABLE dispatch_intents; DROP TABLE merge_intents; ALTER TABLE autonomous_tasks DROP COLUMN reviewer; ALTER TABLE autonomous_tasks DROP COLUMN review_lease_until; ALTER TABLE autonomous_tasks DROP COLUMN approval_digest; ALTER TABLE autonomous_tasks DROP COLUMN discovery_excerpt; PRAGMA user_version=6;
+        INSERT INTO work_items(id,kind,title,status,revision,created_at,updated_at) VALUES ('00000000-0000-0000-0000-000000000001','"Task"','legacy','"Review"',0,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');"#).unwrap();
+    drop(db);
+    let store = SqliteTaskStore::open(&path, Arc::new(SystemClock)).unwrap();
+    let id = WorkItemId("00000000-0000-0000-0000-000000000001".parse().unwrap());
+    assert_eq!(
+        store.get_item(&id).unwrap().unwrap().status,
+        KanbanStatus::PendingReview
+    );
 }

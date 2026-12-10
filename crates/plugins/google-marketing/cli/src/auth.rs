@@ -69,6 +69,15 @@ fn client_config(
     };
     validate_full_client(&bytes).map_err(|_| ())
 }
+pub(crate) fn validate_scope_configuration(env: &EnvMap) -> Result<(), AuthenticationError> {
+    if env.contains_key("GOOGLE_MARKETING_GATEWAY_SCOPE")
+        || env.contains_key("NOKO_GOOGLE_MARKETING_SCOPE")
+    {
+        return Err(AuthenticationError::UnsupportedScopeConfiguration);
+    }
+    Ok(())
+}
+
 async fn token(
     env: &EnvMap,
     mode: MarketingMode,
@@ -76,6 +85,7 @@ async fn token(
     profile: Option<&str>,
     cancel: CancellationToken,
 ) -> Result<SecretString, ()> {
+    validate_scope_configuration(env).map_err(|_| ())?;
     let (dir, selected) = paths(env, mode, product, profile)?;
     let storage = Arc::new(FsafePrivateStorage::default());
     let config = client_config(env, selected.as_ref(), &storage)?;
@@ -100,8 +110,12 @@ async fn token(
 
 /// Authentication could not be completed without exposing credential details.
 #[derive(Debug, thiserror::Error)]
-#[error("Authentication failed")]
-pub struct AuthenticationError;
+pub enum AuthenticationError {
+    #[error("Authentication failed")]
+    AuthenticationFailed,
+    #[error("Unsupported scope configuration")]
+    UnsupportedScopeConfiguration,
+}
 
 /// Resolve a stored or explicit token without consulting the process environment.
 pub async fn access_token(
@@ -110,9 +124,10 @@ pub async fn access_token(
     product: &str,
     profile: Option<&str>,
 ) -> Result<SecretString, AuthenticationError> {
+    validate_scope_configuration(env)?;
     token(env, mode, product, profile, CancellationToken::new())
         .await
-        .map_err(|_| AuthenticationError)
+        .map_err(|_| AuthenticationError::AuthenticationFailed)
 }
 
 async fn login(
@@ -255,6 +270,13 @@ async fn logout(
 
 /// Execute scoped OAuth login, status, or logout.
 pub async fn run(args: &[String], env: &EnvMap, mode: MarketingMode) -> RunResult {
+    if validate_scope_configuration(env).is_err() {
+        return RunResult {
+            stdout: vec![],
+            stderr: b"Unsupported scope configuration\n".to_vec(),
+            exit_code: 2,
+        };
+    }
     let result = async {
         let action = args.get(1).ok_or(())?;
         let flags = super::parse_flags(args.get(2..).ok_or(())?).map_err(|_| ())?;
@@ -326,6 +348,23 @@ mod tests {
         .map(str::to_owned);
         let result = run(&args, &EnvMap::new(), MarketingMode::Reader).await;
         assert_ne!(result.exit_code, 0);
+    }
+    #[tokio::test]
+    async fn rejects_environment_scope_override_before_auth() {
+        let args = ["auth", "logout", "--product", "adsense"].map(str::to_owned);
+        for key in [
+            "GOOGLE_MARKETING_GATEWAY_SCOPE",
+            "NOKO_GOOGLE_MARKETING_SCOPE",
+        ] {
+            let env = EnvMap::from([(key.to_owned(), "synthetic".to_owned())]);
+            let result = run(&args, &env, MarketingMode::Reader).await;
+            assert_eq!(result.exit_code, 2);
+            assert!(String::from_utf8_lossy(&result.stderr).contains("scope configuration"));
+            assert!(matches!(
+                access_token(&env, MarketingMode::Reader, "adsense", None).await,
+                Err(AuthenticationError::UnsupportedScopeConfiguration)
+            ));
+        }
     }
     #[tokio::test]
     async fn status_uses_explicit_injected_token() {

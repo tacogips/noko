@@ -1,0 +1,28 @@
+id = "feat-surface-node-search-5b5faeb8"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/node"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["node", "search", "parity-no-such-node", "--scope", "project", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["node", "search", "--unknown-option"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"

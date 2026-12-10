@@ -103,3 +103,11 @@ Run in foreground:
 - Changed the native permission status seam to return permission entries and added fail-closed reminder save/remove methods; added regression coverage for the permission trait object and non-macOS reminder stubs.
 - Cleaned user-facing structured error detail values and added a regression for the D12 wording rule.
 - Current scoped macOS verification: formatting and clippy exited 0; nextest passed 14 of 14 tests. Non-macOS stub execution remains unverified: the running Colima aarch64 environment has no Rust toolchain, and no x86_64 Linux runner has been established.
+
+### Session: 2026-12-03 — Native domain adapters
+- Implemented macOS calendar, contacts, accessibility, phone action, and audio-device adapters with injectable runners and fake-only tests, addressing the native adapter gap recorded in p3b-13f. Platform framework integration remains unverified against live permissions.
+- The existing calendar DTO and removal interface do not expose a recurrence span; event writes currently use the single-event span. Caller-selected recurrence span remains open pending a coordinated contract change.
+- Non-macOS execution remains a verification gap until tested on Linux. See `target/IMPL-07/evidence/P11-PLUG-APPLE-NATIVE-DOMAINS/summary.md` for the scoped verification results.
+
+### Session: 2026-12-03 — Native domain review repair
+- Strengthened oversized-output tests with valid JSON, added an accepted size-boundary case and calendar input encoding coverage. Scoped verification passed; details and remaining Linux and recurrence-span gaps are recorded in the native domain evidence summary.

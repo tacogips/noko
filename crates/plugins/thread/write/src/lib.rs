@@ -39,6 +39,16 @@ pub fn request_for(
     options: &BTreeMap<String, String>,
     token: &str,
 ) -> Result<Request<Bytes>, InvalidInput> {
+    request_for_pinned(command, options, token, None)
+}
+
+/// Build a request with an independently configured OAuth redirect URI.
+pub fn request_for_pinned(
+    command: &str,
+    options: &BTreeMap<String, String>,
+    token: &str,
+    pinned_redirect_uri: Option<&str>,
+) -> Result<Request<Bytes>, InvalidInput> {
     let mut query: Vec<(&str, &str)> = Vec::new();
     let mut form: Vec<(&str, &str)> = Vec::new();
     let (method, path, unauthenticated) = match command {
@@ -103,6 +113,10 @@ pub fn request_for(
             )
         }
         "oauth-exchange" => {
+            let redirect = required(options, "redirect-uri")?;
+            if pinned_redirect_uri.filter(|pin| !pin.is_empty()) != Some(redirect) {
+                return Err(InvalidInput);
+            }
             for (name, key) in [
                 ("client_id", "client-id"),
                 ("client_secret", "client-secret"),
@@ -111,6 +125,15 @@ pub fn request_for(
             ] {
                 form.push((name, required(options, key)?));
             }
+            let verifier = required(options, "code-verifier")?;
+            if !(43..=128).contains(&verifier.len())
+                || !verifier
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+            {
+                return Err(InvalidInput);
+            }
+            form.push(("code_verifier", verifier));
             form.push(("grant_type", "authorization_code"));
             (Method::POST, "oauth/access_token".into(), true)
         }
@@ -155,18 +178,78 @@ mod tests {
             ("client-secret", "secret"),
             ("redirect-uri", "https://example.test"),
             ("code", "code"),
+            (
+                "code-verifier",
+                "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+            ),
             ("short-lived-token", "short"),
             ("access-token", "access"),
         ] {
             o.insert(key.into(), value.into());
         }
         for command in COMMANDS {
-            assert!(request_for(command, &o, "token").is_ok(), "{command}");
+            assert!(
+                request_for_pinned(command, &o, "token", Some("https://example.test")).is_ok(),
+                "{command}"
+            );
         }
         let request = request_for("publish", &o, "token").unwrap();
         assert!(request.uri().path().ends_with("/u/threads_publish"));
         assert_eq!(request.body().as_ref(), b"creation_id=c");
         assert!(request_for("posts", &o, "token").is_err());
+    }
+    #[test]
+    fn oauth_exchange_includes_pkce_verifier() {
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let mut options = BTreeMap::from([
+            ("client-id".into(), "app".into()),
+            ("client-secret".into(), "secret".into()),
+            ("redirect-uri".into(), "https://example.test/cb".into()),
+            ("code".into(), "code".into()),
+            ("code-verifier".into(), verifier.into()),
+        ]);
+        let request = request_for_pinned(
+            "oauth-exchange",
+            &options,
+            "",
+            Some("https://example.test/cb"),
+        )
+        .unwrap();
+        assert!(
+            std::str::from_utf8(request.body())
+                .unwrap()
+                .contains(&format!("code_verifier={verifier}"))
+        );
+        assert!(
+            request_for_pinned(
+                "oauth-exchange",
+                &options,
+                "",
+                Some("https://hostile.example/cb")
+            )
+            .is_err()
+        );
+        assert!(request_for("oauth-exchange", &options, "").is_err());
+        options.remove("code-verifier");
+        assert!(
+            request_for_pinned(
+                "oauth-exchange",
+                &options,
+                "",
+                Some("https://example.test/cb")
+            )
+            .is_err()
+        );
+        options.insert("code-verifier".into(), "short".into());
+        assert!(
+            request_for_pinned(
+                "oauth-exchange",
+                &options,
+                "",
+                Some("https://example.test/cb")
+            )
+            .is_err()
+        );
     }
     #[test]
     fn token_and_reply_contracts() {

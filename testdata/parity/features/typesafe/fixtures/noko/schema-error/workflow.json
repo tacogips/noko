@@ -1,0 +1,17 @@
+{
+  "workflowId": "schema-error",
+  "description": "Reject invalid mock output.",
+  "entryStepId": "main-worker",
+  "steps": [
+    {
+      "id": "main-worker",
+      "nodeId": "main-worker"
+    }
+  ],
+  "nodeRegistry": [
+    {
+      "id": "main-worker",
+      "nodeFile": "nodes/node-main-worker.json"
+    }
+  ]
+}

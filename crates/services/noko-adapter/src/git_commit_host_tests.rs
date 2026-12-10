@@ -14,8 +14,14 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-struct Authority;
+/// `recheck` is the answer to the pre-mutation recheck (false = claim fenced).
+struct Authority {
+    recheck: bool,
+}
 impl GitCommitAuthority for Authority {
+    fn recheck_before_mutation(&self, _: &GitAttemptRecord) -> bool {
+        self.recheck
+    }
     fn authorize(
         &self,
         _: &PluginExecutionRequest,
@@ -136,6 +142,15 @@ impl ProcessRunner for Fake {
 }
 #[tokio::test]
 async fn synthetic_port_reaches_discovery_and_rejects_forgery() {
+    scenario(true).await;
+}
+
+#[tokio::test]
+async fn a_claim_fenced_between_authorization_and_mutation_mutates_nothing() {
+    scenario(false).await;
+}
+
+async fn scenario(recheck: bool) {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(3)
@@ -203,7 +218,7 @@ async fn synthetic_port_reaches_discovery_and_rejects_forgery() {
             weight: 1,
             operations: Arc::new(tokio::sync::Semaphore::new(1)),
         }),
-        authority: Arc::new(Authority),
+        authority: Arc::new(Authority { recheck }),
     };
     let workflow = WorkflowId::new("flow").unwrap();
     let step = StepId::new("step").unwrap();
@@ -255,6 +270,17 @@ async fn synthetic_port_reaches_discovery_and_rejects_forgery() {
     );
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     record.binding.workflow_id = "flow".into();
+    if !recheck {
+        // Authorization passed but the claim was fenced before the mutation.
+        assert!(
+            host.finalize(&request, authored, context, &record)
+                .await
+                .is_err()
+        );
+        assert!(fake.token.lock().unwrap().is_none(), "no ref was updated");
+        std::fs::remove_dir_all(base).unwrap();
+        return;
+    }
     let outcome = host
         .finalize(&request, authored, context, &record)
         .await

@@ -40,8 +40,6 @@ impl StreamingHttpTransport for MockHttp {
                 r#"{"data":[{"id":"example"}]}"#
             } else if request.url.ends_with("/audio/transcriptions") {
                 r#"{"text":"spoken words"}"#
-            } else if request.url.ends_with("/decisions") {
-                r#"{"value":"yes"}"#
             } else {
                 r#"{}"#
             };
@@ -148,15 +146,11 @@ async fn utility_commands_use_injected_http_transport() {
         http.clone(),
     )
     .await;
-    assert_eq!(code, 0, "{err}");
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&out).unwrap(),
-        "yes"
-    );
-    let requests = http.0.lock().unwrap();
-    assert_eq!(requests.len(), 3);
-    let body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
-    assert_eq!(body["kind"]["type"], "choice");
+    assert_eq!(code, 2);
+    assert!(out.is_empty());
+    assert!(err.contains("--provider openrouter --request-stdin true"));
+    assert!(err.contains("legacy decide flags no longer apply"));
+    assert_eq!(http.0.lock().unwrap().len(), 2);
 }
 #[tokio::test]
 async fn usage_command_calls_vendor_stdio_and_rejects_invalid_options() {

@@ -1,0 +1,28 @@
+{
+  "module": "Plugins.Google.GoogleOAuthScope",
+  "seeds": {
+    "invalidRaptDecision": "5bef26df815ab925cf53b80aca8ae8b7",
+    "requiredScopes": "44faf23064532115c4fc2748c28cf72d",
+    "resolveTokenSource": "3c01328a233228be7145da0bdeaeff04",
+    "revokeDecision": "8a8526507768cba47dca2c50681cc11b",
+    "selectExternal": "3e2557206764beadf40618b1df3685f0",
+    "selectFromGroup": "ef080f9ab177f24c17466fa16588f04c",
+    "tokenRefreshDue": "1667dd14ce7df17af383ca5b26682f5a"
+  },
+  "counts": {
+    "invalidRaptDecision": 200,
+    "requiredScopes": 540,
+    "resolveTokenSource": 16,
+    "revokeDecision": 2,
+    "selectExternal": 1024,
+    "selectFromGroup": 32,
+    "tokenRefreshDue": 200
+  },
+  "vectorsSha256": "8cdc465f7d1cf0e4335407a128d13ef214e336eac9a16de01f271a47c39b3093",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_gp/google_o_auth_scope.rs": "96e2b7841a87541766fc290fb5392a2a0f71c3082cbadf5a5cbfe9419688e80b",
+    "formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean": "062b67ccd3f99d66d438bcc1f53842ba39996ede0459afcf79f3f4aa5a51a1e8",
+    "formal/Oracle/Groups/PluginsGP/Codecs/GoogleOAuthScope.lean": "444a9022b3d92b3367fca95c177a66e42a2e10dfc1656818366f375c5e706f98",
+    "formal/Oracle/Groups/PluginsGP/GoogleOAuthScope.lean": "ff6e605588e2585327dfc1d7c037703de9e7db64dead82bd5133734e75be132a"
+  }
+}

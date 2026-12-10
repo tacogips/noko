@@ -1,0 +1,31 @@
+[[mapping]]
+id = "surface:routine.complete"
+scenarios = ["feat-surface-routine-complete-561ad3ae"]
+
+[[mapping]]
+id = "surface:routine.create"
+scenarios = ["feat-surface-routine-create-d316c67d"]
+
+[[mapping]]
+id = "surface:routine.delete"
+scenarios = ["feat-surface-routine-delete-472bffa0"]
+
+[[mapping]]
+id = "surface:routine.disable"
+scenarios = ["feat-surface-routine-disable-e2c7c539"]
+
+[[mapping]]
+id = "surface:routine.inspect"
+scenarios = ["feat-surface-routine-inspect-afff3375"]
+
+[[mapping]]
+id = "surface:routine.list"
+scenarios = ["feat-surface-routine-list-0e228d31"]
+
+[[mapping]]
+id = "surface:routine.set-overlap-policy"
+scenarios = ["feat-surface-routine-set-overlap-policy-b09c038a"]
+
+[[mapping]]
+id = "surface:routine.set-status"
+scenarios = ["feat-surface-routine-set-status-c7d418cc"]

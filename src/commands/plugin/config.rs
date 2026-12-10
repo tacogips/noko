@@ -3,6 +3,7 @@ use std::path::Path;
 
 use noko_flock::{LockFile, LockMode};
 use noko_fsafe::{OwnerCheck, PrivateDirOptions, ensure_private_dir, read_private, write_private};
+use noko_plugin::exec_config::{effective, valid_rule};
 use toml::{Value, map::Map};
 
 use crate::composition::Composition;
@@ -12,7 +13,24 @@ pub(super) fn valid_args(args: &[String]) -> bool {
         Some("show") => args.len() == 1,
         Some("deny" | "allow") => args.len() == 2,
         Some("set-auto-install") => args.len() == 2 && matches!(args[1].as_str(), "on" | "off"),
-        Some("set-sandbox") => args.len() == 3 && matches!(args[2].as_str(), "on" | "off"),
+        Some("set-sandbox") => {
+            matches!(args.len(), 2 | 4)
+                && matches!(args[1].as_str(), "true" | "false")
+                && !(args.len() == 2 && args[1] == "true")
+                && (args.len() == 2 || (args[2] == "--release" && !args[3].starts_with('-')))
+        }
+        Some("set-egress") => {
+            args.len() >= 4
+                && args[1] == "--release"
+                && (args[3..] == ["--clear"]
+                    || (args.len() >= 5
+                        && (args.len() - 3).is_multiple_of(2)
+                        && args[3..].as_chunks::<2>().0.iter().all(|pair| {
+                            pair[0] == "--allow-host"
+                                && !pair[1].is_empty()
+                                && !pair[1].starts_with('-')
+                        })))
+        }
         _ => false,
     }
 }
@@ -30,15 +48,58 @@ pub(super) fn run(
     };
     let op = args[0].as_str();
     if project
-        && (op == "allow" || (op == "set-auto-install" && args[1] == "on") || op == "set-sandbox")
+        && (op == "allow"
+            || (op == "set-auto-install" && args[1] == "on")
+            || matches!(op, "set-sandbox" | "set-egress"))
     {
         return Err("project configuration cannot relax execution policy".into());
     }
-    if op == "set-sandbox" && !valid_release_id(&args[1]) {
+    if op == "set-sandbox" && args.len() == 2 && args[1] == "false" {
+        return Err("sandbox opt-out requires an approved immutable release".into());
+    }
+    let release_scoped = op == "set-egress" || (op == "set-sandbox" && args.len() == 4);
+    if release_scoped && !valid_release_id(&args[2 + usize::from(op == "set-sandbox")]) {
         return Err("invalid release ID".into());
     }
-    if op == "set-sandbox" && args[2] == "off" {
-        return Err("sandbox opt-out requires an approved immutable release".into());
+    // Keep the verified installation stable until its receipt is persisted.
+    let _transaction = if release_scoped {
+        Some(super::acquire::transaction_lock(
+            &ctx.home.join(".noko/plugins"),
+        )?)
+    } else {
+        None
+    };
+    let approval = if (op == "set-sandbox" && args[1] == "false")
+        || (op == "set-egress" && args[3] != "--clear")
+    {
+        let release = if op == "set-sandbox" {
+            &args[3]
+        } else {
+            &args[2]
+        };
+        Some(
+            approval_for_install(ctx, working_dir, release, op, args).map_err(|error| {
+                if error == "approval requires a verified installed release" {
+                    if op == "set-sandbox" {
+                        "sandbox opt-out requires an approved immutable release".to_owned()
+                    } else {
+                        "egress approval requires an approved immutable release".to_owned()
+                    }
+                } else {
+                    error
+                }
+            })?,
+        )
+    } else {
+        None
+    };
+    if release_scoped {
+        let (kind, release) = if op == "set-sandbox" {
+            (noko_plugin::approval::ApprovalKind::Unsandboxed, &args[3])
+        } else {
+            (noko_plugin::approval::ApprovalKind::Egress, &args[2])
+        };
+        return noko_plugin::approval::write_receipt(&path, &kind, release, approval);
     }
     if op == "show" {
         let user = read(&ctx.home.join(".noko/config.toml"))?;
@@ -78,20 +139,94 @@ pub(super) fn run(
         "set-auto-install" => {
             exec.insert("auto_install".into(), Value::Boolean(args[1] == "on"));
         }
-        "set-sandbox" => {
-            let releases = exec
-                .entry("unsandboxed_releases")
-                .or_insert_with(|| Value::Array(Vec::new()))
-                .as_array_mut()
-                .ok_or("invalid unsandboxed_releases")?;
-            if releases.iter().any(|v| !v.is_str()) {
-                return Err("invalid unsandboxed_releases".into());
-            }
-            releases.retain(|v| v.as_str() != Some(&args[1]));
-        }
         _ => return Err("invalid plugin config operation".into()),
     }
     write_private(&path, render(&root)?.as_bytes()).map_err(|e| e.to_string())
+}
+
+fn release_id_text(release: &noko_plugin::approval::ReleaseId) -> String {
+    format!(
+        "{}@{}+sha256:{}",
+        release.plugin, release.version, release.artifact_sha256
+    )
+}
+
+fn approval_for_install(
+    ctx: &Composition,
+    work: &Path,
+    release: &str,
+    op: &str,
+    args: &[String],
+) -> Result<noko_plugin::approval::ApprovalReceipt, String> {
+    use noko_plugin::{
+        approval::{self, ApprovalKind, ApprovalReceipt},
+        manifest::PluginId,
+        registry::{PluginSource, PluginStore},
+    };
+    let plugin_text = release.split_once('@').ok_or("invalid release ID")?.0;
+    let plugin = PluginId::parse(plugin_text).map_err(|e| e.to_string())?;
+    let local_root = work.join(".noko/plugins");
+    if super::store_exists(&local_root)
+        && PluginStore::open(&local_root)
+            .map_err(|e| e.to_string())?
+            .read()
+            .map_err(|e| e.to_string())?
+            .get(&plugin)
+            .is_some()
+    {
+        return Err("project plugin cannot receive execution approval".into());
+    }
+    let root = ctx.home.join(".noko/plugins");
+    let store = PluginStore::open(&root)
+        .map_err(|_| "approval requires a verified installed release".to_owned())?;
+    let snapshot = store.read().map_err(|e| e.to_string())?;
+    let record = snapshot
+        .get(&plugin)
+        .ok_or("approval requires a verified installed release")?;
+    if record.source_kind() != PluginSource::Installed {
+        return Err("approval requires a verified installed release".into());
+    }
+    let path = root
+        .join("verified-releases")
+        .join(format!("{}.json", plugin.as_str()));
+    let verified = approval::read_verified_installation(&path)
+        .map_err(|_| "approval requires a verified installed release".to_owned())?;
+    if verified.record != *record
+        || release_id_text(&verified.release_id) != release
+        || verified.signature_sha256.len() != 64
+        || !verified
+            .signature_sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("approval requires a verified installed release".into());
+    }
+    let digest = approval::installed_dir_digest(record.root_path())?;
+    if digest != verified.installed_dir_digest
+        || store.read().map_err(|e| e.to_string())?.get(&plugin) != Some(record)
+    {
+        return Err("installed release changed since verification".into());
+    }
+    let (kind, egress_hosts) = if op == "set-sandbox" {
+        (ApprovalKind::Unsandboxed, Vec::new())
+    } else {
+        (
+            ApprovalKind::Egress,
+            args[3..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| pair[1].clone())
+                .collect(),
+        )
+    };
+    Ok(ApprovalReceipt {
+        release_id: verified.release_id,
+        installed_dir_digest: digest,
+        approved_at: chrono::Utc::now(),
+        kind,
+        egress_hosts,
+    })
 }
 
 fn valid_release_id(value: &str) -> bool {
@@ -105,50 +240,6 @@ fn valid_release_id(value: &str) -> bool {
         && semver::Version::parse(version).is_ok()
         && digest.len() == 64
         && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn effective(
-    mut user: Map<String, Value>,
-    project: &Map<String, Value>,
-) -> Result<Map<String, Value>, String> {
-    let local = project
-        .get("plugin")
-        .and_then(Value::as_table)
-        .and_then(|p| p.get("exec"))
-        .and_then(Value::as_table);
-    let exec = table(table(&mut user, "plugin")?, "exec")?;
-    if let Some(local) = local {
-        if let Some(value) = local.get("denied_commands") {
-            let project_rules = value.as_array().ok_or("invalid denied_commands")?;
-            let rules = exec
-                .entry("denied_commands")
-                .or_insert_with(|| Value::Array(Vec::new()))
-                .as_array_mut()
-                .ok_or("invalid denied_commands")?;
-            for rule in project_rules {
-                let text = rule
-                    .as_str()
-                    .filter(|s| valid_rule(s))
-                    .ok_or("invalid denied_commands")?;
-                if !rules.iter().any(|existing| existing.as_str() == Some(text)) {
-                    rules.push(Value::String(text.to_owned()));
-                }
-            }
-        }
-        if let Some(value) = local.get("auto_install") {
-            let enabled = value.as_bool().ok_or("invalid auto_install")?;
-            if !enabled {
-                exec.insert("auto_install".into(), Value::Boolean(false));
-            }
-        }
-    }
-    if exec
-        .get("auto_install")
-        .is_some_and(|value| !value.is_bool())
-    {
-        return Err("invalid auto_install".into());
-    }
-    Ok(user)
 }
 
 pub(super) fn denials(ctx: &Composition, working_dir: &Path) -> Result<Vec<String>, String> {
@@ -173,16 +264,6 @@ pub(super) fn denials(ctx: &Composition, working_dir: &Path) -> Result<Vec<Strin
             })
             .collect()
     })
-}
-
-fn valid_rule(rule: &str) -> bool {
-    !rule.is_empty()
-        && rule.split(' ').all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
 }
 
 fn table<'a>(
@@ -270,7 +351,7 @@ pub(super) fn catalog_trust(
             .map_err(|e| e.to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if keys.is_empty() {
+    if keys.is_empty() && registry_id != noko_pkg::trust_root::OFFICIAL_REGISTRY_ID {
         return Err("catalog requires publisher keys".into());
     }
     Ok(Some(CatalogConfig {

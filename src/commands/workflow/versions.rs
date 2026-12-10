@@ -12,6 +12,7 @@ use noko_registry::{
     wfhistory::{
         identity::{BundleIdentity, HistoryScope, HistorySourceKind},
         root::open_history_root,
+        snapshots::{SnapshotError, is_safe_snapshot_cursor},
     },
 };
 use std::{future::Future, pin::Pin};
@@ -21,16 +22,37 @@ struct Versions {
     args: Vec<String>,
     output: String,
     yes: bool,
+    limit: usize,
+    before: Option<String>,
 }
 pub(super) fn parse(action: &str, argv: &[String]) -> Parsed {
     let mut scanner = Scanner::new(argv);
     let mut args = Vec::new();
     let mut output = "text".to_string();
     let mut yes = false;
+    let mut limit = 100;
+    let mut before = None;
     while let Some(token) = scanner.next_token() {
         match token {
             Token::Positional(v) => args.push(v),
             Token::LongFlag(flag) if flag == "yes" && action == "restore" => yes = true,
+            Token::LongFlag(flag) if flag == "before-snapshot" && action == "versions" => {
+                let value = scanner
+                    .consume_value(true)
+                    .map_err(|e| UsageError(e.to_string()))?;
+                before = Some(value);
+            }
+            Token::LongFlag(flag) if flag == "limit" && action == "versions" => {
+                let value = scanner
+                    .consume_value(true)
+                    .map_err(|e| UsageError(e.to_string()))?;
+                limit = value
+                    .parse::<usize>()
+                    .map_err(|_| UsageError("invalid limit".into()))?;
+                if !(1..=1000).contains(&limit) {
+                    return Err(UsageError("invalid limit".into()));
+                }
+            }
             Token::LongFlag(flag) if flag == "output" => {
                 output = scanner
                     .consume_value(true)
@@ -58,6 +80,8 @@ pub(super) fn parse(action: &str, argv: &[String]) -> Parsed {
         args,
         output,
         yes,
+        limit,
+        before,
     }))
 }
 impl Invocation for Versions {
@@ -67,6 +91,15 @@ impl Invocation for Versions {
         _: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(async move {
+            if self
+                .before
+                .as_deref()
+                .is_some_and(|id| !is_safe_snapshot_cursor(id))
+            {
+                eprintln!("invalid snapshot cursor");
+                return ExitStatus::Failure;
+            }
+            let mut error_status = ExitStatus::Failure;
             let result = (|| -> Result<serde_json::Value, String> {
                 let home = ctx.app_root.join("workflows");
                 let registry = MutableRegistry::with_history_home(
@@ -74,7 +107,11 @@ impl Invocation for Versions {
                     ctx.app_root.join("tmp"),
                     ctx.app_root.clone(),
                 );
-                let catalog = Catalog::new(ctx.cwd.clone(), home, registry.clone());
+                let catalog = crate::composition::parents::with_installed_parents(
+                    Catalog::new(ctx.cwd.clone(), home, registry.clone()),
+                    &ctx.app_root,
+                    &ctx.cwd,
+                );
                 let query = WorkflowQuery {
                     name: self.args[0].clone(),
                     scope: WorkflowScope::Auto,
@@ -107,8 +144,13 @@ impl Invocation for Versions {
                 match self.action.as_str() {
                     "versions" => serde_json::to_value(
                         store
-                            .list_bundles(&target, 1000, None)
-                            .map_err(|e| e.to_string())?,
+                            .list_bundles(&target, self.limit, self.before.as_deref())
+                            .map_err(|e| {
+                                if matches!(e, SnapshotError::NotFound) {
+                                    error_status = ExitStatus::Usage;
+                                }
+                                e.to_string()
+                            })?,
                     )
                     .map_err(|e| e.to_string()),
                     "show" => serde_json::to_value(
@@ -172,7 +214,11 @@ impl Invocation for Versions {
             match result {
                 Ok(v) => {
                     if self.output == "json" {
-                        println!("{v}");
+                        if self.action == "versions" {
+                            println!("{}", serde_json::json!({"snapshots": v}));
+                        } else {
+                            println!("{v}");
+                        }
                     } else {
                         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
                     }
@@ -180,7 +226,7 @@ impl Invocation for Versions {
                 }
                 Err(e) => {
                     eprintln!("{e}");
-                    ExitStatus::Failure
+                    error_status
                 }
             }
         })

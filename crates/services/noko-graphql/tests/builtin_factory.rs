@@ -300,6 +300,7 @@ impl ExecutionFactory for Base {
 }
 fn input(name: &str) -> ExecuteWorkflowInput {
     ExecuteWorkflowInput {
+        topic: None,
         workflow_name: name.into(),
         runtime_variables: None,
         instance_identity: None,

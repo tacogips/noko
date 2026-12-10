@@ -59,25 +59,38 @@ pub async fn run(
             return error("CSV path is required");
         }
     }
-    if args.starts_with(&["emails".into(), "send".into()])
-        || args.starts_with(&["emails".into(), "batch".into()])
-    {
-        let Some(index) = args.iter().position(|arg| arg == "--json") else {
-            return error("JSON input is required");
+    let operation = match (
+        args.first().map(String::as_str),
+        args.get(1).map(String::as_str),
+    ) {
+        (Some("emails"), Some("send")) => Some("emails send"),
+        (Some("emails"), Some("batch")) => Some("emails batch"),
+        (Some("broadcasts"), Some("create")) => Some("broadcasts create"),
+        (Some("broadcasts"), Some("update")) => Some("broadcasts update"),
+        (Some("broadcasts"), Some("send")) => Some("broadcasts send"),
+        (Some("contacts"), Some("create")) => Some("contacts create"),
+        (Some("contacts"), Some("update")) => Some("contacts update"),
+        (Some("contact-properties"), Some("create")) => Some("contact-properties create"),
+        (Some("contact-properties"), Some("update")) => Some("contact-properties update"),
+        (Some("automations"), Some("create")) => Some("automations create"),
+        (Some("automations"), Some("update")) => Some("automations update"),
+        _ => None,
+    };
+    if let Some(operation) = operation {
+        let input = match args.iter().rposition(|arg| arg == "--json") {
+            Some(index) => match args.get(index + 1) {
+                Some(input) => input.as_str(),
+                None => return error("JSON input is required"),
+            },
+            None if operation.starts_with("emails ") => return error("JSON input is required"),
+            None => "{}",
         };
-        let Some(input) = args.get(index + 1) else {
-            return error("JSON input is required");
-        };
-        let Ok(value) = serde_json::from_str(input) else {
-            return error("Invalid JSON input");
-        };
-        let result = if args[1] == "send" {
-            noko_plugin_resend_write::validate_email(&value)
-        } else {
-            noko_plugin_resend_write::validate_batch(&value)
-        };
-        if result.is_err() {
-            return error("Invalid email input");
+        if noko_plugin_resend_write::validate_payload(operation, input).is_err() {
+            return error(if operation.starts_with("emails ") {
+                "Invalid email input"
+            } else {
+                "Invalid input"
+            });
         }
     }
     noko_plugin_resend_cli::run_with_body(&args, env, &operations, upload).await
@@ -119,6 +132,75 @@ mod tests {
         .await;
         assert_ne!(result.code, 0);
         assert!(result.stderr.contains("Invalid email input"));
+    }
+
+    #[tokio::test]
+    async fn email_payload_is_forwarded_verbatim_and_missing_subject_never_dispatches() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_string, method, path},
+        };
+        let server = MockServer::start().await;
+        let body = r#"{ "from":"sender@example.invalid", "to":["recipient@example.invalid"], "subject":"Hello", "text":"Hi", "headers":{"X-Mixed-Key":"v", "x-Other":"w"}, "variables":{"CustomerID":"A"}, "unknownProviderField":{"KeepCase":1} }"#;
+        let response = r#"  { "id": "example", "UnknownField": {"MixedKey": 1} }  "#;
+        Mock::given(method("POST"))
+            .and(path("/emails"))
+            .and(body_string(body))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(response, "application/json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let env = std::collections::BTreeMap::from([
+            ("RESEND_BASE_URL".into(), server.uri()),
+            ("RESEND_API_KEY".into(), "re_offline_fixture_input".into()),
+        ]);
+        let out = run(
+            &["emails".into(), "send".into(), "--json".into(), body.into()],
+            &env,
+        )
+        .await;
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert_eq!(out.stdout, format!("{response}\n"));
+
+        let missing =
+            r#"{"from":"sender@example.invalid","to":["recipient@example.invalid"],"text":"Hi"}"#;
+        let out = run(
+            &[
+                "emails".into(),
+                "send".into(),
+                "--json".into(),
+                missing.into(),
+            ],
+            &env,
+        )
+        .await;
+        assert_eq!(out.code, 2);
+        assert!(out.stderr.contains("Invalid email input"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        // The validator and the runner must agree on which --json is sent:
+        // a flag consumed as another option's value is refused, never sent.
+        for smuggled in [
+            vec!["--json", missing, "--idempotency-key", "--json", body],
+            vec!["--json", body, "--json", body],
+        ] {
+            let mut argv: Vec<String> = vec!["emails".into(), "send".into()];
+            argv.extend(smuggled.iter().map(|s| (*s).to_owned()));
+            let out = run(&argv, &env).await;
+            assert_eq!(out.code, 2, "{smuggled:?}");
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        let no_credentials = run(
+            &[
+                "emails".into(),
+                "send".into(),
+                "--json".into(),
+                missing.into(),
+            ],
+            &std::collections::BTreeMap::new(),
+        )
+        .await;
+        assert_eq!(no_credentials.code, 2);
+        assert!(no_credentials.stderr.contains("Invalid email input"));
     }
 
     #[tokio::test]

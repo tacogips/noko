@@ -1,6 +1,9 @@
-//! Guarded SQLite compaction and deferred container maintenance.
+//! Guarded SQLite compaction and container maintenance.
 use super::{Command, Composition, UsageError};
 use std::path::PathBuf;
+
+#[path = "storage_container.rs"]
+mod storage_container;
 
 pub(super) fn validate(command: &Command) -> Result<(), UsageError> {
     if !command.positional.is_empty() {
@@ -11,6 +14,21 @@ pub(super) fn validate(command: &Command) -> Result<(), UsageError> {
         .is_some_and(|v| !matches!(v, "json" | "text"))
     {
         return Err(UsageError("--output must be text or json".into()));
+    }
+    if command.operation == "container"
+        && let Some(value) = command.value("keep-storage-mib")
+    {
+        if !command.options.contains_key("reclaim") {
+            return Err(UsageError("--keep-storage-mib requires --reclaim".into()));
+        }
+        if !value
+            .parse::<u64>()
+            .is_ok_and(|n| (1..=10_485_760).contains(&n))
+        {
+            return Err(UsageError(
+                "--keep-storage-mib must be between 1 and 10485760".into(),
+            ));
+        }
     }
     if command.operation == "compact" {
         for key in [
@@ -31,11 +49,13 @@ pub(super) fn validate(command: &Command) -> Result<(), UsageError> {
     Ok(())
 }
 
-pub(super) fn run(command: &Command, ctx: &Composition) -> Result<(), String> {
+pub(super) async fn run(
+    command: &Command,
+    ctx: &Composition,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
     if command.operation == "container" {
-        return Err(super::runtime_error(
-            "storage container is unavailable: container storage maintenance is deferred to IMPL-11",
-        ));
+        return storage_container::run(command, ctx, cancel).await;
     }
     let roots: Vec<PathBuf> = [
         ("session-store", "sessions"),

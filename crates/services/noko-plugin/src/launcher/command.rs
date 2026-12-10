@@ -1,11 +1,11 @@
 //! CLI launches that do not receive host IPC capabilities.
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use noko_procrun::{OutputCallback, ProcrunError, RunResult, SystemProcessRunner};
 use noko_sandbox::{
-    HostPaths, NetworkPolicy, SandboxBackend, SandboxIpcProfile, SandboxPolicy,
-    prepare_plugin_command_launch,
+    HostPaths, NetworkPolicy, PreparedPluginCommandLaunch, SandboxBackend, SandboxIpcProfile,
+    SandboxPolicy,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -16,16 +16,26 @@ use super::{
 };
 use crate::{
     invocation::InvocationEntry,
-    manifest::SandboxMode,
+    manifest::{CommandCwdAccess, CommandStdin, SandboxMode},
     resolution::{PluginResolver, ResolvedCommand, ResolvedWorkflowAction},
 };
+
+/// A caller-authorized working directory mount.
+#[derive(Debug, Clone)]
+pub struct CommandCwdGrant {
+    pub path: PathBuf,
+    pub writable: bool,
+}
 
 /// Arguments and streaming options for a CLI launch.
 pub struct CommandLaunchOptions<'a> {
     pub arguments: &'a [String],
     pub timeout: Duration,
     pub stdin: Vec<u8>,
+    /// An incrementally consumed source, used only by commands declaring stream mode.
+    pub stdin_stream: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
     pub output: Option<OutputCallback>,
+    pub cwd: Option<CommandCwdGrant>,
 }
 
 /// The confined command's exit status.
@@ -52,8 +62,18 @@ impl PluginLauncher<'_> {
         if !command.command().host_scopes.is_empty() {
             return Err(PluginLaunchError::HostScopesRequireIpc);
         }
-        if options.stdin.len() > MAX_ACTION_STDIN_BYTES {
+        if options.stdin.len() > MAX_ACTION_STDIN_BYTES
+            || (options.stdin_stream.is_some() && !options.stdin.is_empty())
+            || (options.stdin_stream.is_some()
+                && command.command().stdin != Some(CommandStdin::Stream))
+            || command.command().stdin == Some(CommandStdin::Tty)
+        {
             return Err(PluginLaunchError::InvalidInput);
+        }
+        if options.cwd.as_ref().is_some_and(|cwd| cwd.writable)
+            && command.command().cwd_access != Some(CommandCwdAccess::Write)
+        {
+            return Err(PluginLaunchError::GrantDenied);
         }
         let entry = Entry {
             registration: InvocationEntry::for_resolved_command(command),
@@ -66,6 +86,7 @@ impl PluginLauncher<'_> {
             storage: command.storage_paths().clone(),
             event: None,
             build_runtime: None,
+            build_digest: None,
         };
         self.launch_cli(entry, options, cancel, || {
             command
@@ -83,7 +104,13 @@ impl PluginLauncher<'_> {
             {
                 return Err(PluginLaunchError::EntryUnavailable);
             }
-            Ok(())
+            self.check_pinned_digest(
+                command.plugin_id(),
+                command.pinned_executable(),
+                command
+                    .executable_digest()
+                    .map_err(|_| PluginLaunchError::EntryUnavailable)?,
+            )
         })
         .await
     }
@@ -105,8 +132,11 @@ impl PluginLauncher<'_> {
         if !authorized.resolved.declared_host_scopes().is_empty() {
             return Err(PluginLaunchError::HostScopesRequireIpc);
         }
-        if options.stdin.len() > MAX_ACTION_STDIN_BYTES {
+        if options.stdin.len() > MAX_ACTION_STDIN_BYTES || options.stdin_stream.is_some() {
             return Err(PluginLaunchError::InvalidInput);
+        }
+        if options.cwd.as_ref().is_some_and(|cwd| cwd.writable) {
+            return Err(PluginLaunchError::GrantDenied);
         }
         let resolver = PluginResolver::new(self.stores, self.admission);
         let Ok(ResolvedWorkflowAction::External(action)) =
@@ -130,6 +160,7 @@ impl PluginLauncher<'_> {
             storage: action.storage_paths().clone(),
             event: None,
             build_runtime: None,
+            build_digest: None,
         };
         self.launch_cli(entry, options, cancel, || {
             action
@@ -152,7 +183,14 @@ impl PluginLauncher<'_> {
             {
                 return Err(PluginLaunchError::EntryUnavailable);
             }
-            self.check_authorized(&current, authorized)
+            self.check_authorized(&current, authorized)?;
+            self.check_pinned_digest(
+                action.plugin_id(),
+                action.pinned_executable(),
+                action
+                    .executable_digest()
+                    .map_err(|_| PluginLaunchError::EntryUnavailable)?,
+            )
         })
         .await
     }
@@ -174,20 +212,25 @@ impl PluginLauncher<'_> {
         command.output_limit = None;
         command.stdout_limit = Some(0);
         command.stderr_limit = Some(0);
-        command.stdin = Some(options.stdin);
+        if let Some(stream) = options.stdin_stream {
+            command.stdin_stream = Some(stream);
+        } else {
+            command.stdin = Some(options.stdin);
+        }
         let variables = command_environment(&entry)?;
         let host = HostPaths {
             app_root: self.host.app_root.clone(),
             owner_home: self.host.owner_home.clone(),
             state_dir: entry.storage.state.clone(),
         };
-        let policy = SandboxPolicy {
+        let mut policy = SandboxPolicy {
             backend: SandboxBackend::Auto,
             ipc: SandboxIpcProfile::GeneralCommand,
             network: NetworkPolicy::Denied,
             working_dir: entry.root.clone(),
             read_paths: vec![entry.executable.clone()],
             write_paths: vec![entry.storage.config.clone(), entry.storage.state.clone()],
+            deny_write_paths: Vec::new(),
             credential_paths: Vec::new(),
             environment: [(
                 "PATH".to_owned(),
@@ -196,6 +239,13 @@ impl PluginLauncher<'_> {
             .into_iter()
             .collect(),
         };
+        if let Some(cwd) = &options.cwd {
+            policy.read_paths.push(cwd.path.clone());
+            if cwd.writable {
+                policy.write_paths.push(cwd.path.clone());
+            }
+        }
+        let cwd = options.cwd.map(|grant| grant.path);
         let cancel = cancel.child_token();
         let _cancel_on_drop = cancel.clone().drop_guard();
         supervise::check_time(&cancel, deadline)?;
@@ -203,13 +253,14 @@ impl PluginLauncher<'_> {
             let cancel = cancel.clone();
             let identity = entry.identity;
             async move {
-                prepare_plugin_command_launch(
+                PreparedPluginCommandLaunch::prepare_with_cwd(
                     &policy,
                     &host,
                     command,
                     identity,
                     &SystemProcessRunner,
                     cancel,
+                    cwd.as_deref(),
                 )
                 .await
             }
@@ -220,11 +271,34 @@ impl PluginLauncher<'_> {
             _ = tokio::time::sleep_until(deadline) => { cancel.cancel(); let _ = preparation.await; return Err(PluginLaunchError::Timeout); }
             result = &mut preparation => result.map_err(|_| PluginLaunchError::sandbox_blocked("preparation task failed"))?.map_err(PluginLaunchError::SandboxPreparation)?,
         };
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
         if let Some(hook) = self.after_prepare {
             hook();
         }
         revalidate()?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let mut matched = false;
+            for store in self.stores {
+                let snapshot = store
+                    .read()
+                    .map_err(|_| PluginLaunchError::EntryUnavailable)?;
+                if let Some(expected) = snapshot
+                    .get(entry.registration.plugin_id())
+                    .and_then(|record| record.binary_digest(&entry.executable))
+                {
+                    if Some(*expected.as_bytes()) != prepared.executable_digest() {
+                        return Err(PluginLaunchError::EntryUnavailable);
+                    }
+                    matched = true;
+                }
+            }
+            if !matched {
+                return Err(PluginLaunchError::EntryUnavailable);
+            }
+        }
+        self.notify_migrated(entry.registration.plugin_id())?;
+        let _permit = (self.authorizer)(&entry.executable)?;
         supervise::check_time(&cancel, deadline)?;
         let child = prepared.run_with_command_environment(
             variables,

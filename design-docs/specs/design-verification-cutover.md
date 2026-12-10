@@ -284,14 +284,14 @@ flowchart LR
 1. **Executable Lean 4 Oracle (`formal/Oracle/Main.lean`)**:
    - Built as a Lake executable (`[[lean_exe]] name = "noko-oracle"` added in Phase 9, never shipped to end users).
    - Speaks line-delimited JSONL over stdin/stdout:
-     - Request: `{"id": 1, "module": "Core.NodeStallWatchdog", "fn": "decideStallAction", "args": [...]}`
+     - Request: `{"id": 1, "module": "Core.NodeStallWatchdog", "fn": "decideStallAction", "args": {...}}`
      - Reply: `{"id": 1, "ok": true, "result": ...}` or `{"id": 1, "ok": false, "error": "..."}`
    - Exact integer discipline: `Int64`/`UInt64` values requiring full precision serialize as canonical base-10 strings; map keys serialize sorted lexicographically.
    - Dispatches every modeled pure decision function across all 10 `NokoSpec` domain namespaces (`Foundation`, `Protocol`, `Agents`, `Plugins.Google`, `Plugins.Productivity`, `Plugins.SocialWebApple`, `Core`, `Runtime`, `Services`, `Desktop`, `Audit`).
 2. **Two-Tier Differential Testing (`crates/tooling/noko-formal-harness`)**:
    - **Always-On Committed Vectors (`cargo nextest run`)**: Runs in every developer shell and CI runner even without Lean installed. Replays `>= 200` boundary and randomized vectors per modeled function from `testdata/formal/<namespace>.jsonl` against the corresponding Rust crate functions.
    - **Live Oracle `proptest` (`NOKO_FORMAL_ORACLE=1 cargo nextest run`, `mise run formal:test`)**: Maintains a bounded pool of persistent `noko-oracle` worker processes, runs seeded `proptest` generators (`256` cases local, `1_000` cases CI) for every modeled function, and fails immediately on any mismatch with minimal shrunk counterexample output.
-   - **Relational Store Differential (`noko-formal-harness::storediff`)**: Executes deterministic `Op` sequences against BOTH a real `rusqlite` SQLite database (`noko-store-sqlite`, `noko-work`, `noko-specialist`, `noko-bot`, `noko-ask`, `noko-memory`) and the Lean `Common.Rel` oracle, projecting all SQLite tables into canonical sorted `LogicalSnapshot` maps after each operation and asserting exact agreement on error class and post-op state, plus independent migration verification (`migrate_N_to_N1`) from immutable pre-migration fixtures.
+   - **Relational Store Differential (`noko-formal-harness::storediff`)**: Executes deterministic `Op` sequences against BOTH a real `rusqlite` SQLite database (`noko-store-sqlite`, `noko-work`, `noko-specialist`, retained bot primitives, `noko-memory`) and the Lean `Common.Rel` oracle, projecting all SQLite tables into canonical sorted `LogicalSnapshot` maps after each operation and asserting exact agreement on error class and post-op state, plus independent migration verification (`migrate_N_to_N1`) from immutable pre-migration fixtures. `noko-memory` has no Lean model; its checks do not claim Lean differential parity.
 3. **Staleness & Three-Part Formal Integrity Gates (Executable at `GATE-0` and Extended in Phase 9 `mise run formal:verify`)**:
    - **Vector Staleness Gate (Phase 9+)**: `testdata/formal/manifest.sha256.json` records SHA-256 digests of every Lean model definition, oracle codec, and vector generator; editing a Lean model without regenerating committed vectors fails `mise run formal:verify`.
    - **Check A — Strict Logical Axiom Audit (`Lean.collectAxioms`)**: Preserves the protected three-axiom allowlist `{propext, Classical.choice, Quot.sound}` from [design-lean-verification.md](design-lean-verification.md) §1 (`line 16`) without silently broadening it. Collects logical axiom dependencies of every user theorem across all `NokoSpec.*` modules and fails if `sorryAx`, any custom `axiom`, or any axiom outside `{propext, Classical.choice, Quot.sound}` appears. **Historical baseline prerequisite (`W8-REC-06`, resolved 2026-12-02)**: Three preexisting Wave 4 `bv_decide` theorems in `formal/NokoSpec/Plugins/SocialWebApple/WebPublicIpGuard.lean:228-264` (`ipv4_private_loopback_linklocal_cgnat_blocked`, `ipv6_loopback_ula_linklocal_doc_blocked`, `ipv4_mapped_ipv6_matches_ipv4`) currently depend on native certificate axioms (`._native.bv_decide.ax_1_6` / `._native.bv_decide.ax_1_7`), causing the strict `GATE-0` audit to exit non-zero until resolved by explicit owner-scope authorization (Section 8 `W8-REC-06`). **Explicit limitation**: `Lean.collectAxioms` / `#print axioms` checks logical proof dependencies ONLY and does **not** detect `@[implemented_by ...]` or `@[extern ...]` executable overrides (which can make `#eval` disagree with a `rfl`-proved theorem while reporting zero axioms).
@@ -301,19 +301,26 @@ flowchart LR
      - **Phase 9 Extension (`formal/Audit.lean` in `p9-lean-oracle-differential-tests.md`)**: Promotes the `GATE-0` meta-verifier into a persistent Lake check covering BOTH `NokoSpec.*` AND `Oracle.*` and runs the scoped `NokoSpec.AuditFixture` negative regression test automatically in `mise run formal:verify`.
    - **Check C — Proof-Placeholder Tactic Check (`sorry` & `admit` tactics, distinguishing preexisting `Foundation.Routine.admit`)**:
      - `cd formal && lake build` with `-DwarningAsError=true` rejects ANY `sorry` or `admit` tactic in ANY module (including `Routine.lean`, because Lean 4 elaborates tactic `admit` to `sorryAx` and promotes the warning to a hard build error).
-     - Source scans require exit status `1` (strictly no matches; exit `0` match or exit `>= 2` scanner error fails immediately under `set -euo pipefail`) across both `grep -rnE '\bsorry\b' NokoSpec NokoSpec.lean` and `rg -n --glob '!Routine.lean' '\badmit\b' NokoSpec NokoSpec.lean` (exact runnable block in Section 7 `GATE-0` step 2).
-     - Preexisting Wave 1 `formal/NokoSpec/Foundation/Routine.lean:65` defines the pure overlap-policy domain function `def admit (r : ResolvedOverlap) (s : OverlapState) : OverlapState × OverlapDecision` (NOT the `admit` tactic; verified `sorryAx`-free by `-DwarningAsError=true` and Check A `Lean.collectAxioms`). All Wave 8+ modules are prohibited from naming functions `admit`.
+     - `formal/scripts/scan-sources.py` rejects `sorry` and `admit` tactics in every source file and fails on scanner errors. Identifiers named `admit` remain permitted.
+     - The pure overlap-policy function `Foundation.Routine.admit` is an identifier, not a tactic, and is also checked by the build and Check A.
+
+Under D25, O5 covers retained Riela interop surfaces: session and resume,
+registry recovery, history snapshots, package installs, and file compatibility.
+Captured fixtures carry provenance and replay offline; live capture is a manual
+step requiring Riela. Superseded Ask and flat bot CRUD are outside this scope.
 
 ### 4.2 Optional Aeneas Pure-Kernel Verification Boundary
 
 While the mandatory CI/cutover gate relies on Lean 4 proofs + JSONL oracle + `proptest` + `storediff`, `noko` defines an explicit, **opt-in** **Aeneas** (`Charon` MIR -> `Aeneas` Lean 4) verification boundary for small, zero-`unsafe`, allocation-bounded pure Rust decision kernels where direct source-to-proof equivalence adds high security assurance:
 
 - **Admissible Aeneas Kernel Subset** (strictly pure safe Rust: no `unsafe`, no `async`/Tokio, no `dyn Trait`, no interior mutability, no I/O):
-  1. `noko-fsafe::lexical` (`valid_rel`, `clean`, `trim_root`, `check_owner_policy`)
-  2. `noko-httpx::classify` & `noko-retry::backoff` (`classify_failure`, `decide_write_retry`, `next_delay`)
-  3. `noko-runner::watchdog_policy` (`decide_stall_action`, `decide_delivery_failure_action`, `resolve_stall_policy`)
-  4. `noko-publicweb::ip_guard` (`is_public_ipv4`, `is_public_ipv6`, `check_all_addrs`)
-  5. `noko-server::scope_policy` (`required_scope`, `authorize_document`)
+  1. `noko_fsafe::path` in `crates/foundation/noko-fsafe/src/path.rs`.
+  2. `noko_httpx::dispatch` and `noko_retry::jitter` in `crates/foundation/noko-httpx/src/dispatch.rs` and `crates/foundation/noko-retry/src/jitter.rs`.
+  3. Stall decisions and policy in `crates/core/noko-runner/src/stall/decision.rs` and `crates/core/noko-workflow/src/model/policy.rs`.
+  4. IP guards in `crates/services/noko-publicweb/src/address.rs` and `crates/plugins/web/core/src/ssrf.rs`.
+  5. Scope selection in `crates/services/noko-graphql/src/authorization.rs`.
+
+  The exact items and current extraction limitations are recorded in `formal/aeneas/kernels.toml`.
 - **Explicit Non-Aeneas Boundary**: Async Tokio orchestration, `rusqlite` / SQLite WAL durability, POSIX syscalls (`rustix`/`libc`), HTTP/TLS/GraphQL stacks (`reqwest`/`hyper`/`axum`/`async-graphql`), GPUI rendering, and macOS AppKit/Swift helpers stay outside Aeneas and are verified via `noko-formal-harness`, fault injection, and cross-platform integration suites.
 - **Execution Gate**: Opt-in via `mise run formal:aeneas` (`NOKO_FORMAL_AENEAS=1`) using pinned `charon`/`aeneas` toolchain revisions; never blocks standard Rust/Lean builds when Aeneas is not installed.
 
@@ -332,7 +339,7 @@ While the mandatory CI/cutover gate relies on Lean 4 proofs + JSONL oracle + `pr
    - **`requiredDefectIds` independent extraction**: `noko-audit` parses each authoritative defect source directly: (1) `vemna/design-docs/user-qa/qa-upstream-findings.md` (`F1`–`F11`, `P1`–`P17`), (2) every `D21`-ruled row of `design-docs/specs/design-aiagents-acp.md` §6 (`W2-D21-01`..`W2-D21-10`, including `W2-D21-08` Codex `--ephemeral` thread-storage isolation), (3) `design-docs/specs/design-plugins-google-productivity.md` §5 (`D21-01`..`D21-12`), (4) `design-docs/specs/design-plugins-social-web-apple.md` §8 (`W4-D21-01`..`W4-D21-12`), (5) `design-docs/specs/design-workflow-runner.md` §12 (`U-P4-01`..`U-P4-10`), (6) `design-docs/specs/design-work-pkg-registry.md` §9 (`D21-W6-01`..`D21-W6-10`), (7) `design-docs/specs/design-server-cli-bots-ask.md` §11 (`U-P6-01`..`U-P6-11`, `U-P7-01`..`U-P7-13`), and (8) `design-docs/specs/design-gpui-desktop.md` §8 (`U-P8-01`..`U-P8-04`). Deleting a row from `defects.toml` or omitting a bullet in any summary cannot drop its independently required ID.
 2. **Machine-Checked Traceability Ledger (`testdata/audit/traceability.toml`)**:
    - Every item in `requiredIds` MUST appear **exactly once** with a valid `Disposition` (`noDuplicateRowIds` AND `exactlyOneValidRow` enforced; both missing required IDs and duplicate row IDs fail `noko-audit`).
-   - Binding **"Implemented & Verified" rule**: Any row marked `ported`, `replaced`, or `remediated` MUST name existing Rust target path(s), an owning plan file, and passing `cargo nextest` test identifier(s). Any row marked `excluded` MUST carry a typed `ExclusionReason` from the closed vocabulary (`kaiba`, `monja`, `cShim`, `tauriWailsWebView`, `deadAppKit`, `deprecatedAlias`, `appleStandaloneOnlyD16`, `deadGraphqlStub`).
+   - Binding **"Implemented & Verified" rule**: Any row marked `ported`, `replaced`, or `remediated` MUST name existing Rust target path(s), an owning plan file, and passing `cargo nextest` test identifier(s). Any row marked `excluded` MUST carry a typed `ExclusionReason` from the closed vocabulary (`kaiba`, `monja`, `cShim`, `tauriWailsWebView`, `deadAppKit`, `deprecatedAlias`, `appleStandaloneOnlyD16`, `deadGraphqlStub`, `supersededD25`, `deferredPhase8`), as ratified by D-P10-EXCL. The last two reasons are valid only for excluded rows.
    - **Mandatory Phase 10 Negative Regression Tests**: `p10-cutover-verification.md` tests that (a) deleting a single leaf CLI row (e.g., `cli:voice devices`) fails `noko-audit`, (b) deleting a single retained desktop HTTP host capability row (e.g., `hostweb:machine-apikey-graphql`) fails `noko-audit`, (c) duplicating any `TraceRow.id` fails `noko-audit`, (d) deleting a single `P`-series defect row (e.g., `P2`) from `defects.toml` fails `noko-audit`, and (e) deleting a single wave-specific defect row (e.g., `W2-D21-08`, Codex `--ephemeral`) from `defects.toml` leaves its independently required ID uncovered and fails `noko-audit`.
 3. **Defect, Gap & Drift Registers (`testdata/audit/{defects,gaps,drift}.toml`)**:
    - Every ID in `requiredDefectIds` (`F1`–`F11`, `P1`–`P17`, and Wave 2–8 D21 defects) MUST appear **exactly once** in `defects.toml` with a valid `DefectRow` (`remediationRef` and `verifierRef` non-empty; `waivedByOwner` rows must cite an explicit owner decision ID in `remediationRef` and a tracking/verification reference in `verifierRef`).
@@ -355,7 +362,7 @@ Wired via `formal/NokoSpec/Audit.lean` and `formal/NokoSpec.lean`. Compiles clea
 - `SourceOrigin := riela | vemna | both`
 - `AuditCategory := subsystem | cliCommand | workflowFeature | officialPlugin | desktopView | upstreamDefect`
 - `Disposition := ported | replaced | remediated | excluded`
-- `ExclusionReason := kaiba | monja | cShim | tauriWailsWebView | deadAppKit | deprecatedAlias | appleStandaloneOnlyD16 | deadGraphqlStub`
+- `ExclusionReason := kaiba | monja | cShim | tauriWailsWebView | deadAppKit | deprecatedAlias | appleStandaloneOnlyD16 | deadGraphqlStub | supersededD25 | deferredPhase8` (D-P10-EXCL; the last two reasons apply only to excluded rows)
 - `TraceRow { id : String, origin : SourceOrigin, category : AuditCategory, disposition : Disposition, exclusionReason : Option ExclusionReason, rustTargets : List String, planRef : Option String, testEvidence : List String, leanSpec : Option String }`
 - `DefectStatus := remediated | waivedByOwner`, `DefectRow { id, upstreamRef : String, status : DefectStatus, remediationRef, verifierRef : String }`
 - `GapSeverity := blocker | major | minor`, `GapStatus := open | fixed | accepted`, `GapRow { id : String, severity : GapSeverity, status : GapStatus }`

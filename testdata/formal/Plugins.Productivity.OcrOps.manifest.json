@@ -1,0 +1,38 @@
+{
+  "module": "Plugins.Productivity.OcrOps",
+  "seeds": {
+    "claimsValid": "12a2f2dd985769783f86deba6b17c4e5",
+    "deleteAllows": "791c4b74e18703c91a15654397ce7d64",
+    "diagnosticBearerContext": "b97ede61766780317ee79afb644795e6",
+    "diagnosticBearerMessage": "78d425720c5b35fec7893372bf545fb3",
+    "diagnosticSensitiveKey": "cae184ae6a15e00a3ab3498ac02b4b1e",
+    "discoveryExtraMethodAccepted": "bc6478aed010acad99b6b1a808aed79d",
+    "errorEnvelopeOutcome": "c2806de74bbbe2e6377e886394daa116",
+    "executableAllows": "84cc7b05bfdef7309f9214ba52690365",
+    "selectProvider": "1cc744314ecc576123c3bbbd4bd739b6",
+    "serviceAccountAllowed": "69b5453c848ff904321266ee4bd5a29d",
+    "trustedTokenUri": "46e2e415116270d0dc336c5f001f0004",
+    "validPathParameter": "3c50dc34546c08deac4702f97cc6a7de"
+  },
+  "counts": {
+    "claimsValid": 200,
+    "deleteAllows": 3,
+    "diagnosticBearerContext": 200,
+    "diagnosticBearerMessage": 200,
+    "diagnosticSensitiveKey": 200,
+    "discoveryExtraMethodAccepted": 2,
+    "errorEnvelopeOutcome": 6,
+    "executableAllows": 16,
+    "selectProvider": 9,
+    "serviceAccountAllowed": 200,
+    "trustedTokenUri": 200,
+    "validPathParameter": 200
+  },
+  "vectorsSha256": "e22a45ab75e302d602b9be796afc583b396a6955af1fbbe1fc971c0525ab34fd",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_gp/ocr_ops.rs": "12fbf0eabb8de2789cd9e0bd0ac1ebe9bc67651063d435561872588a1eab17e4",
+    "formal/NokoSpec/Plugins/Productivity/OcrOps.lean": "152b3be93825f3a51b5324281ca447a5186caa7a4c0f7cb02af84d1c0afe0bb2",
+    "formal/Oracle/Groups/PluginsGP/Codecs/OcrOps.lean": "1d581b630d05260422b0a5274aa38098365672f6cfe3a2cf9b5a3c1beac710bc",
+    "formal/Oracle/Groups/PluginsGP/OcrOps.lean": "771330f0d715b9e3ba6d77089e6ca91309339d3b2c9dfd858d6eae928e1dd07a"
+  }
+}

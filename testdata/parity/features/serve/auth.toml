@@ -1,0 +1,89 @@
+id = "feat-serve-auth"
+products = ["riela", "noko"]
+netguard = "sandbox"
+ports = ["api"]
+fixture = "fixtures/serve"
+# Noko refuses group/other-readable credential trees; the harness sets the modes.
+private_fixture_dirs = ["home"]
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "daemon-start"
+args = ["serve", "--host", "127.0.0.1", "--port", "${port:api}"]
+env = { HOME = "${fixture}/home" }
+timeout_ms = 15000
+ready_port = "${port:api}"
+
+[[steps]]
+kind = "http"
+method = "POST"
+url = "http://127.0.0.1:${port:api}/graphql"
+headers = { Authorization = "Bearer riela_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
+body = '{"query":"{ __typename }"}'
+timeout_ms = 5000
+
+[[steps]]
+kind = "http"
+method = "POST"
+url = "http://127.0.0.1:${port:api}/graphql"
+headers = { Authorization = "Bearer riela_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" }
+body = '{"query":"mutation { __typename }"}'
+timeout_ms = 5000
+
+[[steps]]
+kind = "http"
+method = "POST"
+url = "http://127.0.0.1:${port:api}/graphql"
+body = '{"query":"{ __typename }"}'
+timeout_ms = 5000
+
+[[steps]]
+kind = "http"
+method = "GET"
+url = "http://127.0.0.1:${port:api}/api/v1/workflows/sources"
+headers = { Authorization = "Bearer riela_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
+timeout_ms = 5000
+
+[[steps]]
+kind = "http"
+method = "GET"
+url = "http://127.0.0.1:${port:api}/api/v1/settings/api-keys"
+headers = { Authorization = "Bearer riela_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" }
+timeout_ms = 5000
+
+[[steps]]
+kind = "http"
+method = "GET"
+url = "http://127.0.0.1:${port:api}/api/v1/workflows/sources"
+timeout_ms = 5000
+
+[[steps]]
+kind = "shutdown"
+signal = "TERM"
+port = "${port:api}"
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/api_responses"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/api_responses"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/3/api_responses/0/status"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/4/api_responses"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/5/api_responses/0/status"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/6/api_responses/0/status"
+rule = "equivalent"

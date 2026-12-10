@@ -1,0 +1,24 @@
+[package]
+name = "noko-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+crossterm = { workspace = true }
+ratatui = { workspace = true }
+noko-redact = { version = "0.1", path = "../../foundation/noko-redact" }
+noko-tasks = { version = "0.1", path = "../../services/noko-tasks" }
+noko-app-core = { version = "0.1", path = "../../app/noko-app-core" }
+noko-orchestrator = { version = "0.1", path = "../../services/noko-orchestrator" }
+noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
+tokio = { workspace = true, features = ["sync", "macros", "rt"] }
+tokio-util = { workspace = true }
+serde_json = { workspace = true }
+noko-acp = { version = "0.1", path = "../../sdk/noko-acp" }
+url = { workspace = true }

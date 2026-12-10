@@ -19,7 +19,10 @@ const MOCK_TOKEN: &str = "fixture-gcal-token-not-valid";
 const LIST_PATH: &str = "/calendar/v3/users/me/calendarList";
 
 fn limited_calendar_list() -> Result<Url, ReadError> {
-    let mut url = endpoint(&["users", "me", "calendarList"])?;
+    let mut url = endpoint(
+        &Url::parse(super::BASE).unwrap(),
+        &["users", "me", "calendarList"],
+    )?;
     url.query_pairs_mut()
         .append_pair("maxResults", "1")
         .append_pair("fields", "kind");
@@ -190,4 +193,77 @@ async fn live_gcal_calendar_list() {
         response.get("kind").and_then(Value::as_str) == Some("calendar#calendarList"),
         "live Calendar list response has an invalid shape"
     );
+}
+
+#[tokio::test]
+async fn configured_reader_calls_loopback() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(header(
+            "authorization",
+            "Bearer fixture-gcal-token-not-valid",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": []})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let reader =
+        CalendarReader::with_loopback_base_url(&format!("{}/calendar/v3/", server.uri())).unwrap();
+    assert_eq!(
+        reader
+            .calendar_list(MOCK_TOKEN, &CancellationToken::new())
+            .await
+            .unwrap(),
+        json!({"items": []})
+    );
+}
+
+#[test]
+fn configured_reader_rejects_unsafe_urls() {
+    for url in [
+        "http://example.com/",
+        "http://localhost/",
+        "http://localhost.evil.example/",
+        "http://127.0.0.1@evil.example/",
+        "https://example.com\\@evil.example/",
+        "https://user@example.com/",
+        "https://example.com/?q=1",
+        "ftp://localhost/",
+    ] {
+        assert!(CalendarReader::with_loopback_base_url(url).is_err());
+    }
+    assert!(CalendarReader::with_loopback_base_url("http://[::1]:1234/calendar/v3/").is_ok());
+    assert!(CalendarReader::with_base_url("https://example.com/calendar/v3/").is_err());
+}
+
+#[tokio::test]
+async fn provider_credentials_are_scrubbed_from_json_and_failure_is_typed() {
+    for (token, body, succeeds) in [
+        (
+            MOCK_TOKEN,
+            format!(r#"{{"id":"{MOCK_TOKEN}{MOCK_TOKEN}"}}"#),
+            true,
+        ),
+        ("null", "null".to_owned(), false),
+        ("0", "0".to_owned(), false),
+        ("1", "1".to_owned(), false),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        let reader =
+            CalendarReader::with_loopback_base_url(&format!("{}/calendar/v3/", server.uri()))
+                .unwrap();
+        let result = reader.calendar_list(token, &CancellationToken::new()).await;
+        if succeeds {
+            let text = result.unwrap().to_string();
+            assert!(!text.contains(token));
+            assert!(text.contains("[REDACTED]"));
+        } else {
+            assert!(matches!(result, Err(ReadError::Redaction(_))));
+        }
+    }
 }

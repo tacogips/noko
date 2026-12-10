@@ -1,0 +1,20 @@
+{
+  "main-worker": {
+    "provider": "scenario-mock",
+    "model": "synthetic",
+    "when": {
+      "always": true
+    },
+    "payload": {
+      "text": "synthetic",
+      "number": 42,
+      "boolean": true,
+      "null_value": null,
+      "items": [
+        "one",
+        "two"
+      ],
+      "grapheme": "ab"
+    }
+  }
+}

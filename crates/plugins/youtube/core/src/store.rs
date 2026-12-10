@@ -34,6 +34,16 @@ impl TokenStore {
         )
     }
 
+    /// Remove saved credentials after validating the private file.
+    pub fn remove(&self) -> Result<(), String> {
+        self.read()
+            .map_err(|_| "unable to read saved credentials".to_owned())?;
+        let root = noko_fsafe::Root::open(&self.directory, true, None)
+            .map_err(|_| "unable to open credential directory".to_owned())?;
+        root.remove_file("tokens.json")
+            .map_err(|_| "unable to remove saved credentials".to_owned())
+    }
+
     /// Create a private directory and atomically write its token file.
     pub fn write(&self, bytes: &[u8]) -> Result<(), noko_fsafe::FsafeError> {
         noko_fsafe::ensure_private_dir(&self.directory, &noko_fsafe::PrivateDirOptions::default())?;

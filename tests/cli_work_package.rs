@@ -237,6 +237,47 @@ fn package_registry_add() {
 }
 
 #[test]
+fn package_conditional_sources_and_registry_operands() {
+    let root = tempfile::tempdir().unwrap();
+    fixture(root.path());
+    let missing = run(root.path(), &["package", "install"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("missing package source"));
+    let conflicting = run(
+        root.path(),
+        &["package", "install", "fixture", "--source", "fixture"],
+    );
+    assert!(!conflicting.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflicting.stderr).contains("expected one local package source")
+    );
+    succeeds(&run(
+        root.path(),
+        &["package", "install", "--source", "fixture"],
+    ));
+
+    let missing_id = run(root.path(), &["package", "registry", "add"]);
+    assert!(!missing_id.status.success());
+    assert!(String::from_utf8_lossy(&missing_id.stderr).contains("expected registry ID"));
+    let missing_url = run(root.path(), &["package", "registry", "add", "local"]);
+    assert!(!missing_url.status.success());
+    assert!(String::from_utf8_lossy(&missing_url.stderr).contains("expected registry URL"));
+    succeeds(&run(
+        root.path(),
+        &[
+            "package",
+            "registry",
+            "add",
+            "--registry",
+            "local",
+            "--registry-url",
+            "https://github.com/example/registry",
+            "--check",
+        ],
+    ));
+}
+
+#[test]
 fn package_search() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.path().join(".noko/workflow-packages")).unwrap();

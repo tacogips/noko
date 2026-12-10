@@ -19,6 +19,26 @@ pub struct PinnedTrees {
     pub noko: PathBuf,
     pub companions: Vec<TreePin>,
 }
+impl PinnedTrees {
+    /// Resolve portable upstream paths against an explicitly supplied absolute root.
+    pub fn resolve_tree_roots(&mut self, root: Option<&Path>) -> Result<(), AuditError> {
+        for pin in std::iter::once(&mut self.riela)
+            .chain(std::iter::once(&mut self.vemna))
+            .chain(self.companions.iter_mut())
+        {
+            if let Ok(relative) = pin.path.strip_prefix("<VEMNA_ROOT>") {
+                let root = root.filter(|p| p.is_absolute()).ok_or_else(|| {
+                    AuditError(
+                        "--vemna-root must be an absolute path when trees.json uses <VEMNA_ROOT>"
+                            .into(),
+                    )
+                })?;
+                pin.path = root.join(relative);
+            }
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Debug, Default)]
 pub struct Ledgers {
     pub rows: Vec<TraceRow>,
@@ -32,7 +52,7 @@ pub struct GateEvidence {
     pub archtest_clean: bool,
     pub supply_chain_clean: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct AuditReport {
     pub ready: bool,
     pub missing_ids: Vec<String>,
@@ -44,6 +64,10 @@ pub struct AuditReport {
     pub open_blocker_ids: Vec<String>,
     pub pending_drift_trees: Vec<String>,
     pub failed_gates: Vec<String>,
+    pub unverified_target_ids: Vec<String>,
+    pub unverified_plan_ids: Vec<String>,
+    pub unverified_test_ids: Vec<String>,
+    pub invalid_waiver_ids: Vec<String>,
 }
 #[derive(Debug)]
 pub struct AuditError(pub String);
@@ -506,6 +530,27 @@ pub fn audit(
     }))
 }
 
+/// Audit pinned sources and verify file-backed ledger evidence.
+pub fn audit_with_evidence(
+    trees: &PinnedTrees,
+    ledgers: &Ledgers,
+    gates: &GateEvidence,
+    path: &std::ffi::OsStr,
+    evidence: &crate::EvidenceInputs,
+) -> Result<AuditReport, AuditError> {
+    let mut report = audit(trees, ledgers, gates, path)?;
+    let findings = crate::evidence::verify(&trees.noko, ledgers, evidence)?;
+    report.unverified_target_ids = findings.targets;
+    report.unverified_plan_ids = findings.plans;
+    report.unverified_test_ids = findings.tests;
+    report.invalid_waiver_ids = findings.waivers;
+    report.ready &= report.unverified_target_ids.is_empty()
+        && report.unverified_plan_ids.is_empty()
+        && report.unverified_test_ids.is_empty()
+        && report.invalid_waiver_ids.is_empty();
+    Ok(report)
+}
+
 fn report(snapshot: AuditSnapshot) -> AuditReport {
     fn sorted_unique(mut ids: Vec<String>) -> Vec<String> {
         ids.sort();
@@ -594,6 +639,10 @@ fn report(snapshot: AuditSnapshot) -> AuditReport {
         open_blocker_ids,
         pending_drift_trees,
         failed_gates,
+        unverified_target_ids: Vec::new(),
+        unverified_plan_ids: Vec::new(),
+        unverified_test_ids: Vec::new(),
+        invalid_waiver_ids: Vec::new(),
     }
 }
 
@@ -753,6 +802,11 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let json = fs::read_to_string(root.join("testdata/audit/trees.json")).expect("tree pins");
         let mut trees: PinnedTrees = serde_json::from_str(&json).expect("valid tree pins");
+        trees
+            .resolve_tree_roots(Some(
+                &root.join("../vemna").canonicalize().expect("upstream root"),
+            ))
+            .expect("resolve pins");
         trees.noko = root;
         let git = test_git();
         let ids = extract_required_defect_ids(&trees, git.parent().unwrap().as_os_str())

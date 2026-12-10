@@ -96,6 +96,15 @@ pub trait AdditionalRoutes: Send + Sync + 'static {
     async fn handle(&self, request: AdditionalRequest<'_>) -> Option<Response>;
 }
 
+/// Host-supplied console bootstrap metadata.
+#[derive(Clone, Debug, Default)]
+pub struct BootstrapSource {
+    pub profile: String,
+    pub capabilities: Vec<String>,
+    pub configured_port: Option<u16>,
+    pub revision: u64,
+}
+
 /// Injected services and host policy for the HTTP listener.
 pub struct HttpApplication {
     admission: ServerAdmission,
@@ -104,6 +113,9 @@ pub struct HttpApplication {
     additional: Option<Arc<dyn AdditionalRoutes>>,
     plugin_routes: Option<Arc<dyn PluginRoutes>>,
     identity: ServerIdentity,
+    bootstrap: BootstrapSource,
+    localhost_alias: Option<(String, String)>,
+    plugin_only: bool,
 }
 
 impl HttpApplication {
@@ -120,7 +132,35 @@ impl HttpApplication {
             additional: None,
             plugin_routes: None,
             identity,
+            bootstrap: BootstrapSource::default(),
+            localhost_alias: None,
+            plugin_only: false,
         }
+    }
+
+    /// Supply profile, capability and configuration state for the bootstrap response.
+    #[must_use]
+    pub fn with_bootstrap_source(mut self, source: BootstrapSource) -> Self {
+        self.bootstrap = source;
+        self
+    }
+
+    /// Restrict this transport to authenticated plugin invocation operations.
+    #[must_use]
+    pub fn plugin_only(mut self) -> Self {
+        self.plugin_only = true;
+        self
+    }
+
+    /// Allow the localhost DNS origin on a loopback listener, for WebAuthn.
+    /// The host must only call this for a listener bound to loopback.
+    #[must_use]
+    pub fn with_localhost_alias(mut self, port: u16) -> Self {
+        self.localhost_alias = Some((
+            format!("localhost:{port}"),
+            format!("http://localhost:{port}"),
+        ));
+        self
     }
 
     #[must_use]
@@ -144,6 +184,7 @@ impl HttpApplication {
 #[derive(Clone)]
 pub(super) struct Connection {
     pub peer: SocketAddr,
+    pub bound_port: Option<u16>,
     pub deadline: Instant,
     pub cancelled: CancellationToken,
 }
@@ -185,9 +226,16 @@ impl HttpApplication {
             .and_then(|value| value.parse::<u64>().ok())
             .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
             .unwrap_or(0);
+        let alias = self.localhost_alias.as_ref().filter(|(authority, _)| {
+            parts
+                .headers
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok())
+                == Some(authority.as_str())
+        });
         let gate = GateConfig {
-            authority: &self.admission.authority,
-            origin: &self.admission.origin,
+            authority: alias.map_or(&self.admission.authority, |(authority, _)| authority),
+            origin: alias.map_or(&self.admission.origin, |(_, origin)| origin),
             csrf_token: &self.admission.csrf_token,
         };
         let admitted = match admit(
@@ -206,6 +254,9 @@ impl HttpApplication {
             }
         };
         let route = admitted.route;
+        if self.plugin_only && route != Route::Graphql && !is_plugin_api(&admitted.components) {
+            return reject(StatusCode::NOT_FOUND, "not_found", Some(route));
+        }
         if route == Route::Graphql
             && !json_type(
                 parts
@@ -316,17 +367,45 @@ impl HttpApplication {
                 }
             };
         }
+        if route == Route::Api
+            && admitted.method == crate::RequestMethod::Get
+            && admitted.components == ["api", "v1", "bootstrap"]
+        {
+            let Ok(token) = std::str::from_utf8(&self.admission.csrf_token) else {
+                return reject(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "bootstrap_unavailable",
+                    Some(route),
+                );
+            };
+            let bound_port = connection.bound_port;
+            let configured_port = self.bootstrap.configured_port.or(bound_port);
+            let mut response = json_response(
+                StatusCode::OK,
+                json!({
+                    "apiVersion": "v1", "hostKind": "server", "csrfToken": token,
+                    "profile": self.bootstrap.profile, "capabilities": self.bootstrap.capabilities,
+                    "revision": self.bootstrap.revision,
+                    "server": {
+                        "revision": self.bootstrap.revision, "isEnabled": true,
+                        "configuredPort": configured_port, "boundPort": bound_port,
+                        "restartRequired": configured_port != bound_port, "state": "running"
+                    }
+                }),
+                Some(route),
+            );
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return response;
+        }
         match route {
             Route::Health => {
                 json_response(StatusCode::OK, json!({"serviceName":"noko"}), Some(route))
             }
             Route::Graphql => {
                 let Some(principal) = principal else {
-                    return reject(
-                        StatusCode::UNAUTHORIZED,
-                        "authentication_required",
-                        Some(route),
-                    );
+                    return reject(StatusCode::UNAUTHORIZED, "invalid_api_key", Some(route));
                 };
                 self.graphql(principal, &payload, identity).await
             }
@@ -347,6 +426,11 @@ impl HttpApplication {
                 };
                 match response {
                     Some(response) => harden(response, Some(route)),
+                    None if matches!(route, Route::Api | Route::Auth) => json_response(
+                        StatusCode::NOT_FOUND,
+                        json!({"error":{"code":"not_found","message":"Unknown API route"},"revision":2}),
+                        Some(route),
+                    ),
                     None => reject(StatusCode::NOT_FOUND, "not_found", Some(route)),
                 }
             }
@@ -359,7 +443,7 @@ impl HttpApplication {
         headers: &HeaderMap,
         authenticated: &mut bool,
     ) -> Result<GraphqlPrincipal, Rejection> {
-        let unauthorized = || Rejection::new(StatusCode::UNAUTHORIZED, "authentication_required");
+        let unauthorized = || Rejection::new(StatusCode::UNAUTHORIZED, "invalid_api_key");
         if let Some(token) = admitted.bearer {
             match self.principals.plugin_token(token).await {
                 PluginAuthentication::Verified(principal) => {
@@ -390,12 +474,18 @@ impl HttpApplication {
                 }
                 PluginAuthentication::Unrecognized => {}
             }
+            if self.plugin_only {
+                return Err(unauthorized());
+            }
             return self
                 .principals
                 .client_token(token)
                 .await
                 .map(|principal| GraphqlPrincipal::authenticated(principal, true))
                 .ok_or_else(unauthorized);
+        }
+        if self.plugin_only {
+            return Err(unauthorized());
         }
         if admitted.browser {
             return self

@@ -11,6 +11,16 @@ pub struct RecordVersion {
     pub record: MemoryRecord,
 }
 
+/// Complete selector for retiring history under an optimistic head fence.
+pub struct RetirementScope<'a> {
+    pub record_id: i64,
+    pub workflow_id: &'a str,
+    pub node_id: &'a str,
+    pub tags: &'a [String],
+    pub through_version: i64,
+    pub expected_head_version: i64,
+}
+
 pub(super) fn migrate(tx: &Transaction<'_>, memory_id: &str) -> Result<(), MemoryError> {
     tx.execute_batch("CREATE TABLE IF NOT EXISTS memory_record_versions (record_id INTEGER NOT NULL, version INTEGER NOT NULL, parent_version INTEGER, record_json TEXT NOT NULL, PRIMARY KEY(record_id,version)); CREATE TABLE IF NOT EXISTS memory_record_version_state (record_id INTEGER PRIMARY KEY, current_version INTEGER NOT NULL, revision INTEGER NOT NULL, last_version INTEGER NOT NULL);")?;
     let mut statement = tx.prepare("SELECT e.id,e.workflow_id,d.node_id,d.registered_at,d.tags,d.related_ids,d.files,e.data FROM memory_entries e JOIN memory_record_details d ON d.entry_id=e.id")?;
@@ -104,6 +114,39 @@ fn apply(tx: &Transaction<'_>, record: &MemoryRecord) -> Result<(), MemoryError>
     Ok(())
 }
 impl MemoryStore<'_> {
+    /// Retire history only when the current record matches every supplied selector.
+    pub fn retire_scoped(
+        &self,
+        id: &MemoryId,
+        scope: &RetirementScope<'_>,
+        dry_run: bool,
+    ) -> Result<usize, MemoryError> {
+        if scope.workflow_id.is_empty()
+            || scope.node_id.is_empty()
+            || scope.tags.is_empty()
+            || scope.tags.iter().any(String::is_empty)
+        {
+            return Err(MemoryError::Query("incomplete retirement scope".into()));
+        }
+        let mut conn = self.open(id, false)?.ok_or(MemoryError::InvalidId)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = state(&tx, scope.record_id, scope.expected_head_version)?;
+        let record = fetch(&tx, scope.record_id, current)?.record;
+        if record.workflow_id != scope.workflow_id
+            || record.node_id.as_deref() != Some(scope.node_id)
+            || !scope.tags.iter().all(|tag| record.tags.contains(tag))
+        {
+            return Err(MemoryError::Query(
+                "retirement scope does not match record".into(),
+            ));
+        }
+        let count: i64 = tx.query_row("SELECT count(*) FROM memory_record_versions WHERE record_id=?1 AND version<=?2 AND version<>?3", params![scope.record_id, scope.through_version, current], |r| r.get(0))?;
+        if !dry_run {
+            tx.execute("DELETE FROM memory_record_versions WHERE record_id=?1 AND version<=?2 AND version<>?3", params![scope.record_id, scope.through_version, current])?;
+        }
+        tx.commit()?;
+        Ok(count as usize)
+    }
     /// List newest snapshots of a single record, applying the record filter before the limit.
     pub fn list_history(
         &self,

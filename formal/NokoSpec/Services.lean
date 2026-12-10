@@ -11,4 +11,6 @@ import NokoSpec.Services.PublicWebPolicy
 import NokoSpec.Services.RetainedScopePolicy
 import NokoSpec.Services.ServerAuthSandbox
 import NokoSpec.Services.ServingAdmission
+import NokoSpec.Services.AutonomousTaskPool
+import NokoSpec.Services.TuiBotOrchestrator
 import NokoSpec.Services.TaskKnowledgeModel

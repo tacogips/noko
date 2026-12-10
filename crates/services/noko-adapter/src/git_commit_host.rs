@@ -22,6 +22,11 @@ pub trait GitCommitAuthority: Send + Sync {
         authored: PluginAuthoredContext<'_>,
         record: &GitAttemptRecord,
     ) -> bool;
+
+    /// Re-validate the claim and the staged attempt under the repository lock,
+    /// immediately before the repository mutation. A claim fenced after
+    /// `authorize` returned must make this false (D-P11-XWF-R4-ACCEPT).
+    fn recheck_before_mutation(&self, record: &GitAttemptRecord) -> bool;
 }
 
 /// Explicit host-provisioned authority; no field is sourced from workflow input.
@@ -155,6 +160,8 @@ impl GitCommitPort for GitCommitHost {
             let reserved = self.reserved.clone();
             let git = self.git.clone();
             let host_identity = self.identity.clone();
+            let authority = Arc::clone(&self.authority);
+            let recheck_record = record.clone();
             let deadline = tokio::time::Instant::now() + timeout;
             let wall_deadline =
                 chrono::Utc::now() + preflight!(chrono::Duration::from_std(timeout));
@@ -199,6 +206,11 @@ impl GitCommitPort for GitCommitHost {
                                 identity: &host_identity,
                                 base_capability_digest: &grant_base,
                             };
+                            // The claim may have been fenced since `authorize`: recheck
+                            // under the repository lock, before any ref mutation.
+                            if !authority.recheck_before_mutation(&recheck_record) {
+                                return Err(noko_gitexec::CommitError::Binding);
+                            }
                             finalize_commit_with_bootstrap(
                                 &locked,
                                 &mut backend,

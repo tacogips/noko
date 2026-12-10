@@ -61,6 +61,9 @@ pub struct InstallPlan {
     pub dependencies: BTreeMap<String, Vec<String>>,
     pub order: Vec<String>,
     pub changes: Vec<Change>,
+    /// Manifest registries of installed dependencies the plan was checked
+    /// against, keyed by package identity. Empty unless an upsert needed them.
+    pub retained_registries: BTreeMap<String, String>,
 }
 
 fn require_lock_size(bytes: &[u8]) -> Result<(), PlanError> {
@@ -184,6 +187,7 @@ fn entry(candidate: &Candidate<'_>) -> Result<(LockEntry, Vec<Requirement>), Pla
         version,
         kind,
         registry: candidate.registry.clone().or(registry),
+        branch: candidate.branch.clone(),
         integrity: Some(ManifestIntegrity {
             algorithm: "sha256".into(),
             format: Some(INTEGRITY_FORMAT.into()),
@@ -261,13 +265,33 @@ pub fn plan_upsert(
     existing: &LockFile,
     candidates: &[Candidate<'_>],
 ) -> Result<InstallPlan, PlanError> {
+    plan_upsert_retaining(existing, candidates, &BTreeMap::new())
+}
+
+fn manifest_registry(inspection: &PackageInspection) -> Option<&str> {
+    let (_, workflow) = inspection.manifests().workflow.as_ref()?;
+    workflow.registry.as_deref()
+}
+
+/// [`plan_upsert`] with the manifest registries of installed dependencies that
+/// are not candidates. The caller must have verified each against its lock pin.
+///
+/// A required registry names either the identity recorded in the lock or, as in
+/// Riela, the registry declared by the dependency's own manifest. A required
+/// branch binds only a dependency acquired by this plan: as in Riela, an
+/// installed dependency satisfies any pin and callers may report a difference.
+pub(crate) fn plan_upsert_retaining(
+    existing: &LockFile,
+    candidates: &[Candidate<'_>],
+    retained_registries: &BTreeMap<String, String>,
+) -> Result<InstallPlan, PlanError> {
     let mut lock = existing.clone();
     let mut incoming = BTreeMap::new();
-    let mut branches = BTreeMap::new();
+    let mut declared = BTreeMap::new();
     for candidate in candidates {
         let (entry, requirements) = entry(candidate)?;
         let name = entry.name.clone();
-        branches.insert(name.clone(), candidate.branch.clone());
+        declared.insert(name.clone(), manifest_registry(candidate.inspection));
         if incoming
             .insert(name.clone(), (entry, requirements))
             .is_some()
@@ -287,14 +311,16 @@ pub fn plan_upsert(
                     package: id.clone(),
                     dependency: req.package_id.clone(),
                 })?;
+            let manifest = match declared.get(&req.package_id) {
+                Some(registry) => *registry,
+                None => retained_registries.get(&req.package_id).map(String::as_str),
+            };
+            let acquired = incoming.contains_key(&req.package_id);
             if req.kind.is_some_and(|kind| kind != dep.kind)
-                || req
-                    .registry
-                    .as_ref()
-                    .is_some_and(|registry| dep.registry.as_ref() != Some(registry))
-                || req.branch.as_ref().is_some_and(|branch| {
-                    branches.get(&req.package_id).and_then(Option::as_ref) != Some(branch)
+                || req.registry.as_deref().is_some_and(|registry| {
+                    dep.registry.as_deref() != Some(registry) && manifest != Some(registry)
                 })
+                || (acquired && req.branch.is_some() && req.branch != dep.branch)
             {
                 return Err(PlanError::Conflict(req.package_id.clone()));
             }
@@ -314,6 +340,7 @@ pub fn plan_upsert(
         dependencies,
         order,
         changes,
+        retained_registries: retained_registries.clone(),
     })
 }
 
@@ -345,6 +372,7 @@ pub fn plan_remove(existing: &LockFile, package: &str) -> Result<InstallPlan, Pl
         dependencies,
         order,
         changes: vec![Change::Remove(package.into())],
+        retained_registries: BTreeMap::new(),
     })
 }
 
@@ -454,5 +482,6 @@ fn plan_ci_selection(
         dependencies,
         order,
         changes,
+        retained_registries: BTreeMap::new(),
     })
 }

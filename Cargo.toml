@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/foundation/*", "crates/foundation/noko-workspace-hack", "crates/sdk/*", "crates/ai-agents/*", "crates/core/*", "crates/services/noko-sandbox", "crates/services/noko-plugin", "crates/services/noko-publicweb", "crates/services/noko-graphql", "crates/services/noko-server", "crates/services/noko-hook", "crates/services/noko-telemetry", "crates/services/noko-adapter", "crates/tooling/*", "crates/plugins/*/*", "bins/*", "crates/app/*", "crates/services/noko-events", "crates/services/noko-chat", "crates/services/noko-tasks", "crates/services/noko-knowledge", "crates/services/noko-search", "crates/services/noko-modelcatalog"]
+members = ["crates/foundation/*", "crates/foundation/noko-workspace-hack", "crates/sdk/*", "crates/ai-agents/*", "crates/core/*", "crates/services/noko-sandbox", "crates/services/noko-plugin", "crates/services/noko-publicweb", "crates/services/noko-graphql", "crates/services/noko-server", "crates/services/noko-hook", "crates/services/noko-telemetry", "crates/services/noko-adapter", "crates/tooling/*", "crates/plugins/*/*", "bins/*", "crates/app/*", "crates/tui/*", "crates/services/noko-events", "crates/services/noko-chat", "crates/services/noko-tasks", "crates/services/noko-knowledge", "crates/services/noko-search", "crates/services/noko-modelcatalog", "crates/services/noko-bot", "crates/services/noko-orchestrator", "crates/services/noko-mesh"]
 default-members = [
     ".",
     "crates/foundation/noko-buildinfo",
@@ -15,6 +15,7 @@ default-members = [
     "crates/sdk/noko-oauth",
     "crates/sdk/noko-google-auth",
     "crates/tooling/noko-archtest",
+    "crates/tooling/noko-formal-harness",
     "crates/foundation/noko-sqlitex",
     "crates/foundation/noko-procrun",
     "crates/foundation/noko-kinko",
@@ -51,12 +52,16 @@ default-members = [
     "crates/services/noko-telemetry",
     "crates/services/noko-adapter",
     "crates/app/noko-app-core",
+    "crates/tui/noko-tui",
     "crates/services/noko-events",
     "crates/services/noko-chat",
     "crates/services/noko-tasks",
     "crates/services/noko-knowledge",
     "crates/services/noko-search",
     "crates/services/noko-modelcatalog",
+    "crates/services/noko-bot",
+    "crates/services/noko-orchestrator",
+    "crates/services/noko-mesh",
 ]
 
 [workspace.package]
@@ -73,6 +78,11 @@ unsafe_code = "forbid"
 all = "deny"
 
 [workspace.dependencies]
+ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm"] }
+crossterm = { version = "=0.29.0" }
+yamux = { version = "=0.13.10" }
+# PDF read/manipulation (owner request 2026-12-03; pinned, no default features; see D-P11-PDF).
+lopdf = { version = "=0.47.0", default-features = false }
 tantivy = { version = "=0.27.0", default-features = false, features = ["mmap"] }
 icu_normalizer = { version = "=2.3.0" }
 miniz_oxide = { version = "=0.8.9" }
@@ -121,8 +131,8 @@ rcgen = { version = "=0.13.2", default-features = false, features = ["ring"] }
 rustix = { version = "=1.1.6" }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "=1.16.0" }
-serde = { version = "=1.0.229" }
-serde_json = { version = "=1.0.154" }
+serde = { version = "=1.0.230" }
+serde_json = { version = "=1.0.157" }
 tempfile = { version = "=3.27.0" }
 thiserror = { version = "=2.0.21" }
 tokio = { version = "=1.54.1" }
@@ -143,6 +153,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[features]
+voice-test-support = []
 
 [lints]
 workspace = true
@@ -171,6 +184,12 @@ name = "noko"
 path = "src/lib.rs"
 
 [dependencies]
+noko-tasks = { version = "0.1", path = "crates/services/noko-tasks" }
+noko-knowledge = { version = "0.1", path = "crates/services/noko-knowledge" }
+noko-search = { version = "0.1", path = "crates/services/noko-search" }
+noko-bot = { version = "0.1", path = "crates/services/noko-bot" }
+noko-orchestrator = { version = "0.1", path = "crates/services/noko-orchestrator" }
+noko-mesh = { version = "0.1", path = "crates/services/noko-mesh" }
 noko-workspace-hack = { version = "0.1", path = "crates/foundation/noko-workspace-hack" }
 
 noko-cliargs = { version = "0.1", path = "crates/foundation/noko-cliargs" }
@@ -204,11 +223,13 @@ noko-sandbox = { version = "0.1", path = "crates/services/noko-sandbox" }
 noko-plugin = { version = "0.1", path = "crates/services/noko-plugin" }
 noko-hook = { version = "0.1", path = "crates/services/noko-hook" }
 async-graphql.workspace = true
+axum.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 toml.workspace = true
 semver = "=1.0.28"
 noko-app-core = { version = "0.1", path = "crates/app/noko-app-core" }
+noko-tui = { version = "0.1", path = "crates/tui/noko-tui" }
 noko-events = { version = "0.1", path = "crates/services/noko-events" }
 noko-chat = { version = "0.1", path = "crates/services/noko-chat" }
 noko-modelcatalog = { version = "0.1", path = "crates/services/noko-modelcatalog" }
@@ -222,6 +243,8 @@ ring.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
+crossterm.workspace = true
 noko-graphql = { path = "crates/services/noko-graphql", features = ["test-support"] }
+ratatui.workspace = true
 tempfile.workspace = true
 wiremock.workspace = true

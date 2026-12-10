@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+formal-hooks = []
+
 [lints]
 workspace = true
 
@@ -13,6 +16,7 @@ workspace = true
 noko-clock = { path = "../../../foundation/noko-clock" }
 noko-fsafe = { path = "../../../foundation/noko-fsafe" }
 noko-httpx = { path = "../../../foundation/noko-httpx" }
+noko-redact = { path = "../../../foundation/noko-redact" }
 noko-tool-kit = { path = "../../../sdk/noko-tool-kit" }
 base64 = { workspace = true }
 bytes = { workspace = true }

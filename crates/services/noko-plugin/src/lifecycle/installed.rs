@@ -11,15 +11,26 @@ use url::Url;
 
 use crate::{
     manifest::{BuildHook, Executable, PluginId, PluginManifest},
-    registry::{ManifestDigest, PluginRecord, PluginSource, RegistryError},
+    registry::{ManifestDigest, PluginRecord, PluginSource, RegistryError, RegistrySnapshot},
 };
 
 use super::{LifecycleError, ManifestHeader, PluginLifecycle};
 use journal::{Change, Inode, Journal, PREFIX, STAGE, identity_at, open_installed};
 
+type StagedDigestResult = (
+    Inode,
+    ManifestDigest,
+    std::collections::BTreeMap<std::path::PathBuf, ManifestDigest>,
+);
+
 /// Reports that the supervised build did not complete successfully.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BuildHookFailure;
+#[derive(Debug)]
+pub enum BuildHookFailure {
+    /// The build did not complete successfully.
+    Failed,
+    /// The build encountered a registry access failure.
+    Registry(RegistryError),
+}
 
 /// An admitted build step inside the exact private install staging directory.
 pub struct StagedPluginBuild<'a> {
@@ -27,6 +38,7 @@ pub struct StagedPluginBuild<'a> {
     header: &'a ManifestHeader,
     index: usize,
     hook: &'a BuildHook,
+    registry: &'a RegistrySnapshot,
 }
 
 impl StagedPluginBuild<'_> {
@@ -36,6 +48,11 @@ impl StagedPluginBuild<'_> {
 
     pub fn manifest(&self) -> &PluginManifest {
         &self.header.manifest
+    }
+
+    /// Registry state captured under the transaction lock before this build.
+    pub fn registry_snapshot(&self) -> &RegistrySnapshot {
+        self.registry
     }
 
     pub fn hook(&self) -> &BuildHook {
@@ -78,6 +95,7 @@ pub trait ConfinedBuildRunner {
     fn run_confined(&self, staging_root: &Path, hook: &BuildHook) -> Result<(), BuildHookFailure>;
 
     /// Receive the capability for the exact staging directory created by the installer.
+    /// Use its registry snapshot instead of reopening the transaction-locked store.
     fn run_staged(&self, stage: StagedPluginBuild<'_>) -> Result<(), BuildHookFailure> {
         self.run_confined(stage.path(), stage.hook())
     }
@@ -139,6 +157,7 @@ impl PluginLifecycle<'_> {
         when: DateTime<Utc>,
         options: InstallOptions<'_>,
     ) -> Result<PluginRecord, LifecycleError> {
+        self.migrate_legacy(id)?;
         self.replace_local(source, Some(id), when, options, None)
     }
 
@@ -153,31 +172,39 @@ impl PluginLifecycle<'_> {
     }
 
     fn remove_installed(&self, id: &PluginId, purge: bool) -> Result<PluginRecord, LifecycleError> {
-        let result = self.store.update_installed(|scope, snapshot| {
-            let installed = open_installed(scope)?;
-            journal::recover(scope, &installed, snapshot, self.store.path())?;
-            let before = snapshot.get(id).ok_or(LifecycleError::NotRegistered)?;
-            if before.source_kind() != PluginSource::Installed {
-                return Err(LifecycleError::WrongSourceKind);
-            }
-            let live = self.verify_installed(before, &installed)?;
-            let purge = purge
-                .then(|| purge::Purge::capture(scope, id))
-                .transpose()?;
-            let (_container, mut operation) =
-                start(scope, &installed, id, Some(before.clone()), Some(live))?;
-            operation.change = Change::Ready {
-                after: None,
-                stage: None,
-            };
-            operation.purge = purge;
-            operation.write(scope)?;
-            operation.publish(scope, &installed)?;
-            snapshot.remove(id).ok_or(LifecycleError::NotRegistered)
-        });
+        let result = self.store.update_installed_and_finalize(
+            |scope, snapshot| {
+                let installed = open_installed(scope)?;
+                journal::recover(scope, &installed, snapshot, self.store.path())?;
+                let before = snapshot.get(id).ok_or(LifecycleError::NotRegistered)?;
+                if before.source_kind() != PluginSource::Installed {
+                    return Err(LifecycleError::WrongSourceKind);
+                }
+                let live = self.verify_installed(before, &installed)?;
+                let purge = purge
+                    .then(|| purge::Purge::capture(scope, id))
+                    .transpose()?;
+                let (_container, mut operation) =
+                    start(scope, &installed, id, Some(before.clone()), Some(live))?;
+                operation.change = Change::Ready {
+                    after: None,
+                    stage: None,
+                };
+                operation.purge = purge;
+                operation.write(scope)?;
+                operation.publish(scope, &installed)?;
+                snapshot.remove(id).ok_or(LifecycleError::NotRegistered)
+            },
+            |scope, snapshot| self.finalize_installed(scope, snapshot),
+        );
         let record = self.complete(result)?;
         if record.source_uri().scheme() == "https" {
-            self.store.suppress_auto_install(id)?;
+            // The uninstall is already committed; a suppression failure must not report it as failed.
+            if let Err(error) = self.store.suppress_auto_install(id) {
+                eprintln!(
+                    "warning: plugin {id} was uninstalled but auto-install suppression could not be recorded: {error}"
+                );
+            }
         }
         Ok(record)
     }
@@ -251,67 +278,94 @@ impl PluginLifecycle<'_> {
                 .map_err(|_| LifecycleError::InvalidSource)?,
         };
 
-        let result = self.store.update_installed(|scope, snapshot| {
-            let installed = open_installed(scope)?;
-            journal::recover(scope, &installed, snapshot, self.store.path())?;
-            let before = match (update_id, snapshot.get(id)) {
-                (None, None) => None,
-                (None, Some(_)) => return Err(LifecycleError::AlreadyRegistered),
-                (Some(_), None) => return Err(LifecycleError::NotRegistered),
-                (Some(_), Some(record)) if record.source_kind() != PluginSource::Installed => {
-                    return Err(LifecycleError::WrongSourceKind);
+        let result = self.store.update_installed_and_finalize(
+            |scope, snapshot| {
+                let installed = open_installed(scope)?;
+                journal::recover(scope, &installed, snapshot, self.store.path())?;
+                let before = match (update_id, snapshot.get(id)) {
+                    (None, None) => None,
+                    (None, Some(_)) => return Err(LifecycleError::AlreadyRegistered),
+                    (Some(_), None) => return Err(LifecycleError::NotRegistered),
+                    (Some(_), Some(record)) if record.source_kind() != PluginSource::Installed => {
+                        return Err(LifecycleError::WrongSourceKind);
+                    }
+                    (Some(_), Some(record)) => Some(record.clone()),
+                };
+                let live = before
+                    .as_ref()
+                    .map(|record| self.verify_installed(record, &installed))
+                    .transpose()?;
+                if identity_at(&installed, id.as_str())? != live {
+                    return Err(LifecycleError::AmbiguousInstalledTransaction);
                 }
-                (Some(_), Some(record)) => Some(record.clone()),
-            };
-            let live = before
-                .as_ref()
-                .map(|record| self.verify_installed(record, &installed))
-                .transpose()?;
-            if identity_at(&installed, id.as_str())? != live {
-                return Err(LifecycleError::AmbiguousInstalledTransaction);
-            }
 
-            let mut replacement = match &before {
-                Some(record) => {
-                    let mut replacement = record.clone();
-                    let when = if when == record.updated_at() {
-                        when.checked_add_signed(TimeDelta::nanoseconds(1))
-                            .ok_or(RegistryError::InvalidRecord)?
-                    } else {
-                        when
-                    };
-                    replacement.refresh_installed(source_uri, header.digest, when)?;
-                    replacement
+                let mut replacement = match &before {
+                    Some(record) => {
+                        let mut replacement = record.clone();
+                        let when = if when == record.updated_at() {
+                            when.checked_add_signed(TimeDelta::nanoseconds(1))
+                                .ok_or(RegistryError::InvalidRecord)?
+                        } else {
+                            when
+                        };
+                        replacement.refresh_installed(source_uri, header.digest, when)?;
+                        replacement
+                    }
+                    None => PluginRecord::installed(
+                        id.clone(),
+                        self.store.path(),
+                        source_uri,
+                        when,
+                        header.digest,
+                    )?,
+                };
+                self.store.prepare_data_dirs_locked(id)?;
+                let (container, mut operation) =
+                    start(scope, &installed, id, before.clone(), live)?;
+                let (staged, digest, binary_digests) = self.stage(
+                    header,
+                    &container,
+                    options,
+                    replacement.root_path(),
+                    snapshot,
+                )?;
+                // Keep the old published tree and trust on digest drift. The journal is
+                // still in its preparing state, so recovery discards this staged tree.
+                if before.as_ref().is_some_and(|record| {
+                    record
+                        .trust_tier()
+                        .is_some_and(|tier| tier > super::PluginTrustTier::Read)
+                        && !record.matches_binary_digests(&binary_digests)
+                }) {
+                    return Err(LifecycleError::ApprovedExecutableChanged);
                 }
-                None => PluginRecord::installed(
-                    id.clone(),
-                    self.store.path(),
-                    source_uri,
-                    when,
-                    header.digest,
-                )?,
-            };
-            self.store.prepare_data_dirs_locked(id)?;
-            let (container, mut operation) = start(scope, &installed, id, before.clone(), live)?;
-            let (staged, digest) = self.stage(header, &container, options)?;
-            if digest != replacement.manifest_digest() {
-                return Err(LifecycleError::RegistrationChanged);
-            }
-            operation.change = Change::Ready {
-                after: Some(Box::new(replacement.clone())),
-                stage: Some(staged),
-            };
-            operation.write(scope)?;
-            operation.publish(scope, &installed)?;
+                replacement.set_binary_policy(
+                    before
+                        .as_ref()
+                        .and_then(|record| record.trust_tier())
+                        .unwrap_or(super::PluginTrustTier::Read),
+                    binary_digests,
+                );
+                if digest != replacement.manifest_digest() {
+                    return Err(LifecycleError::RegistrationChanged);
+                }
+                operation.change = Change::Ready {
+                    after: Some(Box::new(replacement.clone())),
+                    stage: Some(staged),
+                };
+                operation.write(scope)?;
+                operation.publish(scope, &installed)?;
 
-            if let Some(record) = snapshot.get_mut(id) {
-                std::mem::swap(record, &mut replacement);
-                Ok(record.clone())
-            } else {
-                snapshot.insert(replacement.clone())?;
-                Ok(replacement)
-            }
-        });
+                if let Some(record) = snapshot.get_mut(id) {
+                    std::mem::swap(record, &mut replacement);
+                    Ok(record.clone())
+                } else {
+                    snapshot.insert(replacement.clone())?;
+                    Ok(replacement)
+                }
+            },
+            |scope, snapshot| self.finalize_installed(scope, snapshot),
+        );
         self.complete(result)
     }
 
@@ -320,7 +374,9 @@ impl PluginLifecycle<'_> {
         source: &ManifestHeader,
         container: &Container,
         options: InstallOptions<'_>,
-    ) -> Result<(Inode, ManifestDigest), LifecycleError> {
+        final_root: &Path,
+        registry: &RegistrySnapshot,
+    ) -> Result<StagedDigestResult, LifecycleError> {
         container.require_identity()?;
         source.root.require_current()?;
         let source_root = source.root.root();
@@ -351,8 +407,12 @@ impl PluginLifecycle<'_> {
                         header: &staged_manifest,
                         index,
                         hook,
+                        registry,
                     })
-                    .map_err(|_| LifecycleError::BuildFailed)?;
+                    .map_err(|error| match error {
+                        BuildHookFailure::Failed => LifecycleError::BuildFailed,
+                        BuildHookFailure::Registry(error) => LifecycleError::Registry(error),
+                    })?;
                 if ManifestDigest::of(&staged_manifest.pin.read_manifest()?) != source.digest {
                     return Err(LifecycleError::RegistrationChanged);
                 }
@@ -369,7 +429,11 @@ impl PluginLifecycle<'_> {
         stage.sync_tree("", SyncMode::FullBarrier)?;
         container.root().sync_dir(SyncMode::FullBarrier)?;
         let admitted = self.admission.admit(&path)?;
-        Ok((stage.identity().into(), admitted.manifest_digest()))
+        Ok((
+            stage.identity().into(),
+            admitted.manifest_digest(),
+            admitted.binary_digests(final_root)?,
+        ))
     }
 
     fn verify_installed(
@@ -399,6 +463,17 @@ impl PluginLifecycle<'_> {
             return Err(LifecycleError::AmbiguousInstalledTransaction);
         }
         Ok(tree.identity().into())
+    }
+
+    fn finalize_installed(
+        &self,
+        scope: &Root,
+        snapshot: &RegistrySnapshot,
+    ) -> Result<(), LifecycleError> {
+        let installed = open_installed(scope)
+            .map_err(|error| LifecycleError::InstalledRecoveryRequired(Box::new(error)))?;
+        journal::recover(scope, &installed, snapshot, self.store.path())
+            .map_err(|error| LifecycleError::InstalledRecoveryRequired(Box::new(error)))
     }
 
     fn complete<T>(&self, operation: Result<T, LifecycleError>) -> Result<T, LifecycleError> {

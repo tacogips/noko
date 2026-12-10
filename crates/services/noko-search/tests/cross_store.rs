@@ -52,6 +52,7 @@ impl Fixture {
                 allow_delegate_nodes: None,
                 sandbox_ceiling: TopicSandboxCeiling::default(),
                 preferred_workflows: vec![],
+                autonomous_pool: None,
             })
             .unwrap();
         let topic = create(WorkItemKind::Topic, None, "topic");
@@ -180,6 +181,7 @@ fn authorized_scope_across_both_stores() {
             allow_delegate_nodes: None,
             sandbox_ceiling: TopicSandboxCeiling::default(),
             preferred_workflows: vec![],
+            autonomous_pool: None,
         })
         .unwrap();
     let topic = fixture
@@ -246,7 +248,7 @@ fn incremental_sync_after_mutations() {
         .unwrap();
     fixture
         .tasks
-        .retitle_item(&fixture.task, "retitled task")
+        .retitle_item(&fixture.task, "retitled task", 0)
         .unwrap();
     index
         .sync_from_stores(&fixture.tasks, &fixture.knowledge)
@@ -290,6 +292,7 @@ fn nearest_primary_topic_controls_task_scope() {
             allow_delegate_nodes: None,
             sandbox_ceiling: TopicSandboxCeiling::default(),
             preferred_workflows: vec![],
+            autonomous_pool: None,
         })
         .unwrap();
     let create = |kind, parent, title: &str| {

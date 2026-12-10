@@ -1,0 +1,16 @@
+id = "standalone-probe"
+name = "Apple parity standalone bridge"
+version = "0.1.0"
+min_noko_version = "0.1.0"
+description = "Test-only bridge to standalone tools"
+platforms = ["darwin-arm64"]
+
+[[commands]]
+name = "standalone-probe"
+executable = "standalone-probe"
+host_scopes = []
+
+[[commands]]
+name = "standalone-reader-probe"
+executable = "standalone-reader-probe"
+host_scopes = []

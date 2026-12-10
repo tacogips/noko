@@ -93,11 +93,16 @@ fn workflow_scope(scope: &str) -> WorkflowScope {
     }
 }
 fn key(ctx: &Composition, id: &str) -> String {
-    format!("{}:{id}", ctx.cwd.display())
+    format!(
+        "{:?}:{}:{id}",
+        super::profile::current_root(),
+        ctx.cwd.display()
+    )
 }
 fn active(run: &Run) -> bool {
     matches!(run.status.as_str(), "starting" | "running")
 }
+
 fn response(run: &Run) -> Value {
     json!({"sessionId":run.session,"status":run.status,"exitCode":run.exit_code,"reason":run.reason})
 }
@@ -274,6 +279,7 @@ fn validate(
         .map_or_else(|| ctx.cwd.clone(), |p| ctx.cwd.join(p));
     let store = LocalSessionStore::open(None, ctx).map_err(|e| e.to_string())?;
     let config = LocalExecutionConfig {
+        sandbox_policy: None,
         working_dir,
         store,
         artifact_root: ctx.app_root.join("artifacts"),
@@ -313,8 +319,9 @@ async fn launch_instance(
     let (vars, patches) = input;
     let (execution, name, _) = factory.prepare(&ctx, config, &overrides).await?;
     let (tx, mut rx) = tokio::sync::oneshot::channel();
-    let launch = execution.launch(
+    let launch = execution.launch_for_serve(
         ExecuteWorkflowInput {
+            topic: None,
             workflow_name: name,
             runtime_variables: WorkflowJsonObject::new(vars),
             instance_identity: None,
@@ -427,6 +434,7 @@ async fn run(
         serde_json::to_value(&def.configuration.node_patches).map_err(|e| e.to_string())?;
     let store = LocalSessionStore::open(None, &ctx).map_err(|e| e.to_string())?;
     let config = LocalExecutionConfig {
+        sandbox_policy: None,
         working_dir,
         store,
         artifact_root: ctx.app_root.join("artifacts"),
@@ -642,6 +650,32 @@ pub(crate) async fn handle_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn instance_run_keys_are_isolated_by_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let ctx = Composition {
+            parity_overrides: Default::default(),
+            env: Default::default(),
+            home: root.join("home"),
+            cwd: root.join("work"),
+            app_root: root.join("app"),
+            executable: root.join("noko"),
+        };
+        let default = key(&ctx, "same-instance");
+        let a = super::super::profile::scope(Some(root.join("a")), async {
+            key(&ctx, "same-instance")
+        })
+        .await;
+        let b = super::super::profile::scope(Some(root.join("b")), async {
+            key(&ctx, "same-instance")
+        })
+        .await;
+        assert_ne!(default, a);
+        assert_ne!(default, b);
+        assert_ne!(a, b);
+    }
 
     #[test]
     fn completed_retention_evicts_oldest_past_one_hundred() {

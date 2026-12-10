@@ -1,0 +1,11 @@
+{
+  "mode": "strict",
+  "nodes": {
+    "wait": [
+      {
+        "delayMs": 60000,
+        "output": {}
+      }
+    ]
+  }
+}

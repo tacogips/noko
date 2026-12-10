@@ -124,7 +124,7 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
         help: wants_help,
     };
     if !wants_help
-        && !matches!(top, TopLevel::Doctor | TopLevel::Storage)
+        && !matches!(top, TopLevel::Doctor | TopLevel::Storage | TopLevel::Gc)
         && command.value("output") == Some("text")
     {
         return Err(UsageError(
@@ -149,7 +149,13 @@ pub(crate) fn help(top: TopLevel) -> &'static str {
             "Usage: noko doctor [storage] [--scope SCOPE] [--working-dir PATH] [--top N] [--output text|json]"
         }
         TopLevel::Storage => "Usage: noko storage {compact|container} [arguments]",
-        TopLevel::Gc => "Usage: noko gc [--scope SCOPE] [--dry-run] [arguments]",
+        TopLevel::Gc => {
+            "Usage: noko gc [--scope user|project|all] [--session-store DIR] [--dry-run] [arguments]\n  \
+             --session-store DIR without --scope processes only that store; --scope all also\n  \
+             processes the user and project stores. --session-store with --scope user|project\n  \
+             is a usage error. Artifact directories that the store does not own are kept and\n  \
+             listed in targets[].skippedArtifacts; their cleanup stays pending."
+        }
         _ => unreachable!("incorrect command module"),
     }
 }
@@ -161,11 +167,12 @@ impl Command {
             .map(String::as_str)
     }
     fn print_help(&self) {
-        if self.operation.is_empty()
-            && matches!(
-                self.top,
-                TopLevel::Memory | TopLevel::Cache | TopLevel::Storage
-            )
+        if matches!(self.top, TopLevel::Gc)
+            || (self.operation.is_empty()
+                && matches!(
+                    self.top,
+                    TopLevel::Memory | TopLevel::Cache | TopLevel::Storage
+                ))
         {
             println!("{}", help(self.top));
             return;
@@ -202,7 +209,7 @@ impl Invocation for Command {
                 TopLevel::Memory => memory::run(&self, ctx),
                 TopLevel::Cache => cache::run(&self, ctx),
                 TopLevel::Gc => gc::run(&self, ctx),
-                TopLevel::Storage => storage::run(&self, ctx),
+                TopLevel::Storage => storage::run(&self, ctx, _cancel).await,
                 _ => Err(format!(
                     "{} {} is not available in this build",
                     self.top.name(),
@@ -211,6 +218,7 @@ impl Invocation for Command {
             };
             match result {
                 Ok(()) => ExitStatus::Success,
+                Err(error) if error == "storage: low" => ExitStatus::child(3),
                 Err(error) => {
                     if let Some(message) = error.strip_prefix("runtime: ") {
                         eprintln!("{message}");

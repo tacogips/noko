@@ -1,0 +1,12 @@
+{
+  "checksum" : "7cb1842c02e1221a1a83e239c6baf11f",
+  "checksumAlgorithm" : "md5",
+  "description" : "Riela workflow package for worker-only-single-step",
+  "name" : "interop-dep",
+  "registry" : "local",
+  "tags" : [
+    "workflow"
+  ],
+  "version" : "0.1.0",
+  "workflowDirectory" : "."
+}

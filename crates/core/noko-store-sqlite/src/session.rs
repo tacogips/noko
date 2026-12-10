@@ -3,6 +3,7 @@ pub(crate) mod admission;
 mod budget;
 mod continuation;
 mod rerun;
+mod rerun_commit;
 use crate::{
     journal,
     policy::{SnapshotMeta, TerminalWriteInput, decide_terminal_write},
@@ -26,6 +27,26 @@ use std::sync::Mutex;
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS workflow_runtime_snapshots (session_id TEXT PRIMARY KEY, root_session_id TEXT NOT NULL, parent_session_id TEXT, header_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS workflow_serve_admissions (session_id TEXT PRIMARY KEY NOT NULL);
+CREATE TRIGGER IF NOT EXISTS workflow_serve_admissions_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_serve_admissions WHERE session_id=OLD.session_id; END;
+CREATE TABLE IF NOT EXISTS workflow_monitor_authority (
+    session_id TEXT PRIMARY KEY NOT NULL,
+    epoch INTEGER NOT NULL CHECK(epoch >= 0),
+    active INTEGER NOT NULL CHECK(active IN (0, 1)),
+    intervention_count INTEGER NOT NULL CHECK(intervention_count >= 0),
+    restart_count INTEGER NOT NULL CHECK(restart_count >= 0)
+);
+CREATE TRIGGER IF NOT EXISTS workflow_monitor_authority_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_monitor_authority WHERE session_id=OLD.session_id; END;
+CREATE TABLE IF NOT EXISTS workflow_monitor_drains (session_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, snapshot_header TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS workflow_monitor_restarts (session_id TEXT NOT NULL, epoch INTEGER NOT NULL, successor_id TEXT NOT NULL UNIQUE, PRIMARY KEY(session_id,epoch));
+CREATE TABLE IF NOT EXISTS workflow_monitor_escalations (
+    session_id TEXT PRIMARY KEY NOT NULL,
+    epoch INTEGER NOT NULL,
+    escalation_count INTEGER NOT NULL CHECK(escalation_count > 0),
+    reason TEXT NOT NULL,
+    snapshot_header TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS workflow_monitor_escalations_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_monitor_escalations WHERE session_id=OLD.session_id; END;
 CREATE TABLE IF NOT EXISTS workflow_runtime_executions (session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, root_session_id TEXT NOT NULL, payload_sha256 TEXT NOT NULL, PRIMARY KEY(session_id,ordinal));
 CREATE TABLE IF NOT EXISTS workflow_runtime_payloads (root_session_id TEXT NOT NULL, sha256 TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(root_session_id,sha256));
 CREATE TABLE IF NOT EXISTS workflow_runtime_payload_refs (root_session_id TEXT NOT NULL, parent_sha256 TEXT NOT NULL, child_sha256 TEXT NOT NULL, PRIMARY KEY(root_session_id,parent_sha256,child_sha256));
@@ -392,114 +413,6 @@ fn read_review_receipt(
     json.map(|value| serde_json::from_str(&value).map_err(backend))
         .transpose()
 }
-impl RerunStore for SqliteStore {
-    fn commit_rerun(&self, commit: &RerunCommit) -> Result<(), StoreError> {
-        self.commit_owned_rerun(commit, ExpectedAdmission::Unchecked, None)
-    }
-}
-
-enum ExpectedAdmission<'a> {
-    Unchecked,
-    Exact(Option<&'a Value>),
-}
-
-impl SqliteStore {
-    /// Recheck the admission observed by the caller before copying it to the rerun.
-    pub fn commit_rerun_with_admission(
-        &self,
-        commit: &RerunCommit,
-        expected_admission: Option<&Value>,
-    ) -> Result<(), StoreError> {
-        self.commit_owned_rerun(commit, ExpectedAdmission::Exact(expected_admission), None)
-    }
-
-    /// Commit a rerun with a separately supplied destination admission.
-    pub fn commit_rerun_with_destination_admission(
-        &self,
-        commit: &RerunCommit,
-        expected_source_admission: Option<&Value>,
-        destination_admission: Option<&Value>,
-    ) -> Result<(), StoreError> {
-        self.commit_owned_rerun(
-            commit,
-            ExpectedAdmission::Exact(expected_source_admission),
-            Some(destination_admission),
-        )
-    }
-
-    fn commit_owned_rerun(
-        &self,
-        commit: &RerunCommit,
-        expected_admission: ExpectedAdmission<'_>,
-        destination_admission: Option<Option<&Value>>,
-    ) -> Result<(), StoreError> {
-        if commit.owner.is_empty() || commit.workflow_name.is_empty() {
-            return Err(StoreError::InvalidId);
-        }
-        if commit.expected_source.session_id == commit.destination.session_id
-            || commit.expected_source.workflow_id != commit.destination.workflow_id
-        {
-            return Err(StoreError::InvocationConflict);
-        }
-        self.immediate_transaction(|tx| {
-            let (workflow_name, source) =
-                load_owned(tx, &commit.expected_source.session_id, &commit.owner)?
-                    .ok_or(StoreError::NotFound)?;
-            if workflow_name != commit.workflow_name || source != commit.expected_source {
-                return Err(StoreError::InvocationConflict);
-            }
-            crate::attempt_proof::require_settled(tx, &source.session_id, &commit.owner)?;
-            // A nonterminal source may still own live work, including a run
-            // interrupted before a durable shutdown witness was introduced.
-            // Never infer quiescence from the absence of a newer fence record.
-            if !source.status.is_terminal() {
-                return Err(StoreError::InvocationConflict);
-            }
-            let source_admission = admission::read(tx, &source.session_id)?;
-            // Version 2 timeout runs predate a durable shutdown proof. Even a
-            // terminal snapshot cannot establish that their worker stopped.
-            if source_admission
-                .as_ref()
-                .is_some_and(|record| match record.get("version") {
-                    None => true,
-                    Some(version) if version.as_u64() == Some(1) => false,
-                    Some(version) if matches!(version.as_u64(), Some(2 | 3)) => {
-                        record.get("defaultTimeoutMs") != Some(&Value::Null)
-                    }
-                    Some(_) => true,
-                })
-            {
-                return Err(StoreError::InvocationConflict);
-            }
-            if let ExpectedAdmission::Exact(expected) = expected_admission
-                && source_admission.as_ref() != expected
-            {
-                return Err(StoreError::InvocationConflict);
-            }
-            rerun::validate_read_set(tx, commit, &source).map_err(|error| match error {
-                StoreError::InvocationConflict if commit.preserve_history => {
-                    StoreError::InvalidHistory("rerun history changed or cannot be verified".into())
-                }
-                other => other,
-            })?;
-            create_owned(
-                tx,
-                &commit.destination,
-                &commit.owner,
-                &commit.workflow_name,
-            )?;
-            match destination_admission {
-                None => admission::copy(tx, &source.session_id, &commit.destination.session_id),
-                Some(Some(value)) => admission::insert(
-                    tx,
-                    &commit.destination.session_id,
-                    &admission::encode(value)?,
-                ),
-                Some(None) => Ok(()),
-            }
-        })
-    }
-}
 impl SnapshotLoader for SqliteStore {
     fn load_snapshot(&self, id: &SessionId) -> Result<SessionSnapshot, StoreError> {
         SessionStore::load(self, id)
@@ -760,6 +673,20 @@ pub(crate) fn save_claimed_authorized(
     conn.execute("INSERT INTO workflow_runtime_snapshots VALUES(?1,?2,?3,?4) ON CONFLICT(session_id) DO UPDATE SET root_session_id=excluded.root_session_id,parent_session_id=excluded.parent_session_id,header_json=excluded.header_json", params![snap.session_id.as_str(), snap.root_session_id.as_str(), snap.parent_session_id.as_ref().map(SessionId::as_str), json]).map_err(backend)?;
     if snap.status.is_terminal() {
         conn.execute("UPDATE workflow_inbound_receipt_state SET terminal_at=COALESCE(terminal_at, unixepoch()), outcome=CASE WHEN outcome='pending' THEN 'no_effect' ELSE outcome END WHERE session_id=?1", [snap.session_id.as_str()]).map_err(backend)?;
+        if snap.status != noko_session::SessionStatus::Completed {
+            // A root that ended without completing leaves no consumer for a callee's
+            // committed handover request: retire it in this same settlement.
+            let has_table: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_handover_requests')",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(backend)?;
+            if has_table {
+                conn.execute("UPDATE work_handover_requests SET consumed=1,payload_json=json_set(payload_json,'$.cancelled',json('true')) WHERE session_id=?1 AND consumed=0", [snap.session_id.as_str()]).map_err(backend)?;
+            }
+        }
     }
     let prefix = stored
         .as_ref()

@@ -6,10 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+formal-hooks = []
+
 [lints]
 workspace = true
 
 [dependencies]
+noko-redact = { path = "../../../foundation/noko-redact" }
+noko-plugin-gcal-core = { path = "../core" }
 noko-httpx = { path = "../../../foundation/noko-httpx" }
 bytes = { workspace = true }
 chrono = { workspace = true }

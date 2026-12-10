@@ -1,0 +1,81 @@
+# Owner-run evidence only. Empty command lists require an owner-defined procedure.
+
+[[case]]
+id = "V1"
+description = "gcloud login via inherited terminal"
+commands = [["gcloud", "auth", "login"]]
+kinko_secrets = []
+gates = []
+status = "not-run"
+
+[[case]]
+id = "V2"
+description = "Codex live turn, private home, MCP and tool policy"
+commands = []
+kinko_secrets = []
+gates = []
+status = "not-run"
+
+[[case]]
+id = "V3"
+description = "One call per HTTP vendor"
+commands = [["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-ai-agents", "--test", "models_anthropic", "live_anthropic_model_listing", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-ai-agents", "--test", "models_cursor", "live_cursor_model_listing", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-ai-agents", "--test", "models_gemini", "live_gemini_model_listing", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-ai-agents", "--test", "models_openai", "live_openai_model_listing", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-ai-agents", "--test", "models_openrouter", "live_openrouter_model_listing", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-ai-agents", "--test", "synthesis_live", "--", "--ignored", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-ai-agents", "--test", "typesafe_wire", "live_typesafe_decides_a_synthetic_question", "--", "--ignored", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-publicweb", "--test", "discovery_live", "live_publicweb_exa_discovery", "--", "--ignored", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-publicweb", "--test", "discovery_providers_live", "--", "--ignored", "--nocapture"]]
+kinko_secrets = ["NOKO_TEST_ANTHROPIC_API_KEY", "NOKO_TEST_CURSOR_API_KEY", "NOKO_TEST_GEMINI_API_KEY", "NOKO_TEST_OPENAI_API_KEY", "NOKO_TEST_OPENROUTER_API_KEY", "NOKO_TEST_OPENAI_TTS_API_KEY", "NOKO_TEST_ELEVENLABS_TTS_API_KEY", "NOKO_TEST_ELEVENLABS_TTS_VOICE", "NOKO_TEST_VOICEVOX_TTS_ENDPOINT", "TYPESAFE_API_KEY", "NOKO_TEST_PUBLICWEB_EXA_API_KEY"]
+gates = ["NOKO_TEST_LIVE_ANTHROPIC", "NOKO_TEST_LIVE_CURSOR", "NOKO_TEST_LIVE_GEMINI", "NOKO_TEST_LIVE_OPENAI", "NOKO_TEST_LIVE_OPENROUTER", "NOKO_TEST_LIVE_ELEVENLABS_TTS", "NOKO_TEST_LIVE_OPENAI_TTS", "NOKO_TEST_LIVE_VOICEVOX_TTS", "NOKO_TEST_LIVE_TYPESAFE", "NOKO_TEST_LIVE_PUBLICWEB_EXA", "NOKO_TEST_LIVE_DISCOVERY_BING", "NOKO_TEST_LIVE_DISCOVERY_DUCKDUCKGO", "NOKO_TEST_LIVE_DISCOVERY_GITHUB", "NOKO_TEST_LIVE_DISCOVERY_HN"]
+status = "not-run"
+
+[[case]]
+id = "V4"
+description = "Each unit existing token, login and read"
+commands = [["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-gocr-read", "--test", "gocr_readiness", "live_gocr_processor_list_readiness", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-gdocs-read", "--test", "gdocs_live", "live_gdocs_document_readiness", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-gdocs-read", "--test", "gdrive_live", "live_gdrive_file_readiness", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-gdocs-read", "--test", "gsheets_live", "live_gsheets_spreadsheet_readiness", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-gmarketing-read", "--test", "gmarketing_live", "live_gmarketing_analytics_metadata", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-gservice-read", "--test", "gservice_live", "live_gservice_service_state", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-meta-read", "--test", "meta_marketing_live", "live_meta_marketing_ad_accounts_readiness", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-resend-cli", "--test", "runner", "live_resend_domains_smoke", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-resend-core", "--test", "readiness", "live_resend_readiness_smoke", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-s3-backend-upstream", "--test", "s3_live", "live_s3_head_object_readiness", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-thread-cli-reader", "--test", "live_readiness", "live_me_read_only_smoke", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-thread-read", "--test", "thread_live", "live_thread_profile_readiness", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-tiktok-read", "--test", "tiktok_live", "live_tiktok_advertiser_readiness", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-web-collect", "--test", "live_hacker_news", "live_hacker_news_ranking_smoke", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-web-collect", "--test", "live_hacker_news_algolia", "live_hacker_news_algolia_search_smoke", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-web-collect", "--test", "live_web_rss", "live_web_rss_atom_readiness", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-web-scrape", "--test", "live_firecrawl", "live_firecrawl_credit_usage_readiness", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-web-scrape", "--test", "live_public_fetch", "live_public_fetch_no_content", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-web-scrape", "--test", "live_zenrows", "live_zenrows_subscription_readiness", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-wrike-core", "--test", "wrike_live", "live_wrike_contact_readiness", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-x-read", "--test", "live_account_me", "live_x_account_me_smoke", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-x-read", "--test", "live_following_timeline", "live_x_following_smoke", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-x-read", "--test", "live_following_timeline", "live_x_user_posts_smoke", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-x-read", "--test", "live_recent_search", "live_x_recent_search_smoke", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-youtube-read", "--test", "youtube_live", "live_youtube_channels_readiness", "--", "--ignored", "--exact", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-ganalytics-read", "--lib", "live_ga_account_summaries", "--", "--ignored", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-gcal-read", "--lib", "live_gcal_calendar_list", "--", "--ignored", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-gmail-core", "--lib", "live_gmail_profile", "--", "--ignored", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-instagram-read", "--test", "instagram_live", "--", "--ignored", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-notion-read", "--test", "notion_live", "--", "--ignored", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-plugin-webhooky-stream", "--test", "webhooky_live", "--", "--ignored", "--nocapture"], ["mise", "exec", "--", "cargo", "test", "--locked", "--offline", "-p", "noko-server", "--test", "builtin_host", "live_home_assistant", "--", "--ignored", "--nocapture"]]
+kinko_secrets = ["NOKO_TEST_FIRECRAWL_API_KEY", "NOKO_TEST_GDOCS_ACCESS_TOKEN", "NOKO_TEST_GDOCS_DOCUMENT_ID", "NOKO_TEST_GDRIVE_ACCESS_TOKEN", "NOKO_TEST_GDRIVE_FILE_ID", "NOKO_TEST_GMARKETING_ACCESS_TOKEN", "NOKO_TEST_GOCR_ACCESS_TOKEN", "NOKO_TEST_GOCR_PROJECT_ID", "NOKO_TEST_GSERVICE_ACCESS_TOKEN", "NOKO_TEST_GSERVICE_PROJECT_NUMBER", "NOKO_TEST_GSHEETS_ACCESS_TOKEN", "NOKO_TEST_GSHEETS_SPREADSHEET_ID", "NOKO_TEST_META_MARKETING_ACCESS_TOKEN", "NOKO_TEST_RESEND_API_KEY", "NOKO_TEST_S3_ACCESS_KEY_ID", "NOKO_TEST_S3_BUCKET", "NOKO_TEST_S3_REGION", "NOKO_TEST_S3_SECRET_ACCESS_KEY", "NOKO_TEST_THREAD_ACCESS_TOKEN", "NOKO_TEST_TIKTOK_ACCESS_TOKEN", "NOKO_TEST_TIKTOK_ADVERTISER_ID", "NOKO_TEST_WRIKE_ACCESS_TOKEN", "NOKO_TEST_X_BEARER_TOKEN", "NOKO_TEST_X_USER_BEARER_TOKEN", "NOKO_TEST_YOUTUBE_ACCESS_TOKEN", "NOKO_TEST_ZENROWS_API_KEY", "NOKO_TEST_GA_ACCESS_TOKEN", "NOKO_TEST_GCAL_ACCESS_TOKEN", "NOKO_TEST_GMAIL_ACCESS_TOKEN", "NOKO_TEST_INSTAGRAM_ACCESS_TOKEN", "NOKO_TEST_NOTION_ACCESS_TOKEN", "NOKO_TEST_WEBHOOKY_BASE_URL", "NOKO_TEST_WEBHOOKY_ALLOWED_AUTHORITY", "NOKO_TEST_WEBHOOKY_FETCH_UUID", "NOKO_TEST_WEBHOOKY_CREDENTIAL", "NOKO_TEST_HOME_ASSISTANT_ENTITY", "NOKO_TEST_HOME_ASSISTANT_URL", "NOKO_TEST_HOME_ASSISTANT_TOKEN"]
+gates = ["NOKO_TEST_LIVE_FIRECRAWL", "NOKO_TEST_LIVE_GDOCS", "NOKO_TEST_LIVE_GDRIVE", "NOKO_TEST_LIVE_GMARKETING", "NOKO_TEST_LIVE_GOCR", "NOKO_TEST_LIVE_GSERVICE", "NOKO_TEST_LIVE_GSHEETS", "NOKO_TEST_LIVE_HN", "NOKO_TEST_LIVE_HN_ALGOLIA", "NOKO_TEST_LIVE_META_MARKETING", "NOKO_TEST_LIVE_RESEND", "NOKO_TEST_LIVE_S3", "NOKO_TEST_LIVE_THREAD", "NOKO_TEST_LIVE_TIKTOK", "NOKO_TEST_LIVE_WEB_FETCH", "NOKO_TEST_LIVE_WEB_RSS", "NOKO_TEST_LIVE_WRIKE", "NOKO_TEST_LIVE_X", "NOKO_TEST_LIVE_X_ACCOUNT", "NOKO_TEST_LIVE_X_FOLLOWING", "NOKO_TEST_LIVE_X_USER_POSTS", "NOKO_TEST_LIVE_YOUTUBE", "NOKO_TEST_LIVE_ZENROWS", "NOKO_TEST_LIVE_GA", "NOKO_TEST_LIVE_GCAL", "NOKO_TEST_LIVE_GMAIL", "NOKO_TEST_LIVE_INSTAGRAM", "NOKO_TEST_LIVE_NOTION", "NOKO_TEST_LIVE_WEBHOOKY", "NOKO_TEST_LIVE_HOME_ASSISTANT"]
+status = "not-run"
+
+[[case]]
+id = "V5"
+description = "Telegram, Discord and Slack event sources"
+commands = []
+kinko_secrets = []
+gates = []
+status = "not-run"
+
+[[case]]
+id = "V6"
+description = "Homebrew install and operation"
+commands = []
+kinko_secrets = []
+gates = []
+status = "not-run"
+
+[[case]]
+id = "V7"
+description = "Signing and notarization"
+commands = []
+kinko_secrets = []
+gates = []
+status = "not-run"
+
+[[case]]
+id = "V8"
+description = "Linux root and non-root, archive and sandbox"
+commands = []
+kinko_secrets = []
+gates = []
+status = "not-run"
+
+[[case]]
+id = "V9"
+description = "Apple standalone tools and permissions"
+commands = []
+kinko_secrets = []
+gates = []
+status = "not-run"
+
+[[case]]
+id = "V10"
+description = "Running Riela interoperability and Riela-built images"
+commands = []
+kinko_secrets = []
+gates = []
+status = "not-run"

@@ -7,7 +7,6 @@ use noko_plugin_x_core::error::XErrorCode;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use url::Url;
 
 /// A validated social operation. The acting user is resolved from the credential.
 #[derive(Debug, Clone)]
@@ -142,13 +141,10 @@ pub(crate) async fn resolve_user(
     token: &str,
     timeout: Duration,
 ) -> Result<String, XErrorCode> {
-    let base = Url::parse(base_url).map_err(|_| XErrorCode::ValidationError)?;
+    let base = noko_httpx::validate_endpoint(base_url).map_err(|_| XErrorCode::ValidationError)?;
     let host = base.host_str().ok_or(XErrorCode::ValidationError)?;
     if !((base.scheme() == "https" && host == "api.x.com" && base.port().is_none())
-        || (base.scheme() == "http"
-            && host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())))
+        || (base.scheme() == "http" && crate::is_loopback_origin(&base)))
         || !base.username().is_empty()
         || base.password().is_some()
         || base.query().is_some()

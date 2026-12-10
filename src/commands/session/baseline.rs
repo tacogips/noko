@@ -91,10 +91,7 @@ pub(super) fn run(command: &Command, store: &LocalSessionStore) -> Result<ExitSt
                 .into_iter()
                 .flat_map(|gate| gate.blocking_findings)
                 .collect();
-            println!(
-                "{}",
-                serde_json::to_string(&findings).map_err(|e| e.to_string())?
-            );
+            println!("{}", serde_json::json!({"findings": findings}));
             Ok(ExitStatus::Success)
         }
         "diff" => {

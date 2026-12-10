@@ -1,9 +1,22 @@
 use crate::{KnowledgeError, Result, SqliteKnowledgeStore, notes::change};
 use ring::digest::{SHA256, digest};
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use std::fmt::Write as _;
 pub(crate) fn attach(
     store: &SqliteKnowledgeStore,
+    bytes: &[u8],
+    media_type: &str,
+) -> Result<String> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let hash = attach_in_transaction(store, &tx, bytes, media_type)?;
+    tx.commit()?;
+    Ok(hash)
+}
+
+pub(crate) fn attach_in_transaction(
+    store: &SqliteKnowledgeStore,
+    tx: &Connection,
     bytes: &[u8],
     media_type: &str,
 ) -> Result<String> {
@@ -15,8 +28,6 @@ pub(crate) fn attach(
     for byte in digest(&SHA256, bytes).as_ref() {
         write!(&mut hash, "{byte:02x}").map_err(|_| KnowledgeError::Invalid("digest"))?;
     }
-    let mut db = store.lock()?;
-    let tx = db.transaction()?;
     let exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM attachments WHERE sha256=?1)",
         [&hash],
@@ -33,13 +44,12 @@ pub(crate) fn attach(
             params![hash, bytes.len() as i64, media_type],
         )?;
         change(
-            &tx,
+            tx,
             "attachment",
             &hash,
             "create",
             &store.clock.now().to_rfc3339(),
         )?;
     }
-    tx.commit()?;
     Ok(hash)
 }

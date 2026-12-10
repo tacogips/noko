@@ -3,7 +3,7 @@ use super::Command;
 use crate::composition::Composition;
 use noko_clock::SystemClock;
 use noko_memory::store::{
-    MemoryId, MemoryStore,
+    MemoryId, MemoryStore, RetirementScope,
     records::{RecordInput, RecordQuery, RecordQueryLimits},
 };
 use serde_json::{Value, json};
@@ -102,7 +102,10 @@ pub(super) fn run(cmd: &Command, ctx: &Composition) -> Result<(), String> {
             .map_err(super::runtime_error)?;
             emit(&record)
         }
-        "load" | "search" | "metadata" | "tags" | "related-ids" => {
+        "metadata" => emit(
+            &json!({"memoryId": id.as_str(), "databasePath": root.join(format!("{}.sqlite", id.as_str()))}),
+        ),
+        "load" | "search" | "tags" | "related-ids" => {
             if cmd.value("payload-json").is_some() || cmd.value("payload-file").is_some() {
                 return Err("payload filters are not supported for queries".into());
             }
@@ -136,13 +139,57 @@ pub(super) fn run(cmd: &Command, ctx: &Composition) -> Result<(), String> {
             }
             .map_err(super::runtime_error)?;
             match cmd.operation.as_str() {
-                "tags" => emit(&records.into_iter().flat_map(|r| r.tags).collect::<BTreeSet<_>>()),
-                "related-ids" => emit(&records.into_iter().flat_map(|r| r.related_record_ids).collect::<BTreeSet<_>>()),
-                "metadata" => emit(&records.into_iter().map(|r| json!({"recordId":r.record_id,"workflowId":r.workflow_id,"nodeId":r.node_id,"registeredAt":r.registered_at,"tags":r.tags,"relatedRecordIds":r.related_record_ids,"files":r.files})).collect::<Vec<_>>()),
-                _ => emit(&records),
+                "tags" => emit(&json!({"tags": records
+                        .into_iter()
+                        .flat_map(|r| r.tags)
+                        .collect::<BTreeSet<_>>()})),
+                "related-ids" => emit(&json!({"relatedIds": records
+                        .into_iter()
+                        .flat_map(|r| r.related_record_ids)
+                        .collect::<BTreeSet<_>>()})),
+                _ => emit(&json!({"records": records})),
             }
         }
-        "history" | "show-version" | "restore-version" | "retire-history" | "undo" | "redo" => {
+        "retire-history" => {
+            let complete_scope = cmd
+                .value("memory-root")
+                .is_some_and(|path| PathBuf::from(path).is_absolute())
+                && [
+                    "record-id",
+                    "workflow-id",
+                    "node-id",
+                    "tag",
+                    "expected-head-version",
+                    "through-version",
+                ]
+                .iter()
+                .all(|key| cmd.value(key).is_some_and(|value| !value.is_empty()));
+            if !complete_scope {
+                return Err(super::runtime_error(
+                    "retire-history requires explicit absolute --memory-root, --record-id, --workflow-id, --node-id, --tag, --expected-head-version and --through-version",
+                ));
+            }
+            let tags = values(cmd, "tag");
+            let scope = RetirementScope {
+                record_id: required(cmd, "record-id")?
+                    .parse()
+                    .map_err(|_| "invalid --record-id")?,
+                workflow_id: required(cmd, "workflow-id")?,
+                node_id: required(cmd, "node-id")?,
+                tags: &tags,
+                through_version: required(cmd, "through-version")?
+                    .parse()
+                    .map_err(|_| "invalid --through-version")?,
+                expected_head_version: required(cmd, "expected-head-version")?
+                    .parse()
+                    .map_err(|_| "invalid --expected-head-version")?,
+            };
+            let count = store
+                .retire_scoped(&id, &scope, cmd.options.contains_key("dry-run"))
+                .map_err(super::runtime_error)?;
+            emit(&json!({"retired": count}))
+        }
+        "history" | "show-version" | "restore-version" | "undo" | "redo" => {
             for key in [
                 "diff-against",
                 "history-retention",
@@ -175,7 +222,7 @@ pub(super) fn run(cmd: &Command, ctx: &Composition) -> Result<(), String> {
                     let versions = store
                         .list_history_before(&id, record_id, limit, before)
                         .map_err(super::runtime_error)?;
-                    emit(&versions)
+                    emit(&json!({"versions": versions}))
                 }
                 "show-version" => emit(
                     &store
@@ -221,21 +268,6 @@ pub(super) fn run(cmd: &Command, ctx: &Composition) -> Result<(), String> {
                             required(cmd, "expected-head-version")?
                                 .parse()
                                 .map_err(|_| "invalid --expected-head-version")?,
-                        )
-                        .map_err(super::runtime_error)?,
-                ),
-                "retire-history" => emit(
-                    &store
-                        .retire_through(
-                            &id,
-                            record_id,
-                            required(cmd, "through-version")?
-                                .parse()
-                                .map_err(|_| "invalid --through-version")?,
-                            required(cmd, "expected-head-version")?
-                                .parse()
-                                .map_err(|_| "invalid --expected-head-version")?,
-                            cmd.options.contains_key("dry-run"),
                         )
                         .map_err(super::runtime_error)?,
                 ),

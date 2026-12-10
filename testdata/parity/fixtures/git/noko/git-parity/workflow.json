@@ -1,0 +1,43 @@
+{
+  "id": "git-parity",
+  "nodes": [
+    {
+      "id": "publish",
+      "kind": "plugin",
+      "pluginId": "noko/git-publish-branch",
+      "version": "1",
+      "config": {
+        "allowCreateBranch": true
+      }
+    },
+    {
+      "id": "push",
+      "kind": "plugin",
+      "pluginId": "noko/git-push",
+      "version": "1",
+      "config": {
+        "allowPush": true,
+        "expectedCommitHashTemplate": "{{inbox.latest.output.payload.git.headCommit}}"
+      }
+    }
+  ],
+  "steps": [
+    {
+      "id": "publish",
+      "nodeId": "publish"
+    },
+    {
+      "id": "push",
+      "nodeId": "push"
+    }
+  ],
+  "transitions": [
+    {
+      "fromStepId": "publish",
+      "target": {
+        "kind": "local",
+        "toStepId": "push"
+      }
+    }
+  ]
+}

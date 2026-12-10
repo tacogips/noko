@@ -53,6 +53,11 @@ use noko_workflow::{
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+#[path = "native_execution/call.rs"]
+mod call;
+#[path = "native_execution/resume.rs"]
+mod resume;
+
 fn private_directory(path: &Path) -> PathBuf {
     DirBuilder::new().mode(0o700).create(path).unwrap();
     path.canonicalize().unwrap()
@@ -105,6 +110,9 @@ impl noko_adapter::LinuxBrokerPort for UnusedBrokerPort {
 }
 
 impl NativeHost for FixtureHost {
+    fn allow_legacy_unqualified_inputs(&self) -> bool {
+        true
+    }
     #[cfg(target_os = "linux")]
     fn linux_broker(
         &self,
@@ -165,6 +173,7 @@ impl NativeHost for FixtureHost {
                     working_dir: self.root.join("work"),
                     read_paths: vec![],
                     write_paths: vec![],
+                    deny_write_paths: Vec::new(),
                     credential_paths: vec![],
                     environment: Default::default(),
                 },
@@ -218,6 +227,23 @@ impl MonitoredStdioExecutor for Observations {
 }
 
 impl StepExecutionDriver for Observations {
+    fn execute_with_publication<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        execution: &'a ExecutionId,
+        cancel: CancellationToken,
+        output: &'a dyn MonitoredOutput,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        // Stage through the caller's publication policy, which records the route.
+        Box::pin(async move {
+            let staged = self
+                .execute_and_validate(step, snapshot, execution, cancel)
+                .await?;
+            Ok(output.validate_and_stage(step, staged.accepted_output)?)
+        })
+    }
+
     fn execute_and_validate<'a>(
         &'a self,
         step: &'a ValidatedStep,
@@ -291,11 +317,15 @@ struct BaseFactory(Arc<Observations>);
 impl ExecutionFactory for BaseFactory {
     fn resolve(&self, name: &str, _: Option<&str>) -> Result<TrustedWorkflow, ExecutionRejection> {
         let (kind, payload) = match name {
+            "host-command-timeout" => (
+                "command",
+                json!({"nodeType":"command","command":{"executable":"/bin/cat"},"timeoutMs":1000}),
+            ),
             "command-selectorless" => (
                 "command",
                 json!({"nodeType":"command","command":{"executable":"/bin/cat"},"sandbox":{"backend":"container"}}),
             ),
-            "ordinary-only" | "command-concrete" => (
+            "ordinary-only" | "command-concrete" | "command-call" => (
                 "command",
                 json!({"nodeType":"command","command":{"executable":"/bin/cat"},"sandbox":{"backend":"container","container":{"runtime":"docker","image":"fixture:local","runnerPath":"/opt/noko-fixture/container"}}}),
             ),
@@ -313,7 +343,16 @@ impl ExecutionFactory for BaseFactory {
             ),
             _ => unreachable!("unconfigured fixture workflow"),
         };
-        let definition = if name == "ordinary-only" {
+        let definition = if name == "command-call" {
+            json!({"id":"native-fixture", "nodes":[
+                {"id":"ordinary","kind":"agent"}, {"id":"native","kind":kind}
+            ], "steps":[
+                {"id":"ordinary","nodeId":"ordinary","transitions":[{"toStepId":"native"}]},
+                {"id":"native","nodeId":"native","transitions":[
+                    {"toStepId":"work","toWorkflowId":"native-callee","resumeStepId":"ordinary"}
+                ]}
+            ]})
+        } else if name == "ordinary-only" {
             json!({"id":"native-fixture", "nodes":[
                 {"id":"ordinary","kind":"agent"}, {"id":"native","kind":kind}
             ], "steps":[{"id":"ordinary","nodeId":"ordinary"}]})
@@ -336,9 +375,9 @@ impl ExecutionFactory for BaseFactory {
     fn driver(
         &self,
         workflow: &ValidatedWorkflow,
-        _: &NodePayloads,
+        payloads: &NodePayloads,
     ) -> Result<DispatchDriver, ExecutionRejection> {
-        Ok(DispatchDriver {
+        let driver = DispatchDriver {
             workflow: Arc::new(workflow.clone()),
             nodes: [
                 (NodeId::new("ordinary").unwrap(), DispatchNode::Monitored),
@@ -352,7 +391,13 @@ impl ExecutionFactory for BaseFactory {
             plugin_executor: None,
             projector: Arc::new(FixtureOutput),
             distributed: None,
-        })
+        };
+        // A calling workflow needs the local publication receipts.
+        if call::calls(workflow) {
+            Ok(driver.with_local_routes(payloads).unwrap())
+        } else {
+            Ok(driver)
+        }
     }
 
     fn monitored_driver(
@@ -495,6 +540,54 @@ async fn authenticated_d22_admission_preserves_base_routes_and_fails_closed() {
     assert_eq!(seen.fallback_launches.load(Ordering::SeqCst), 0);
 }
 
+/// P7-11: the rejection of an authored host command node names the node and the
+/// rule instead of the timeout route that exposed it.
+#[tokio::test]
+async fn host_command_node_rejection_names_the_node_and_rule() {
+    let root = FixtureRoot::new();
+    for name in ["db", "app", "owner-home", "state", "work"] {
+        private_directory(&root.0.join(name));
+    }
+    let store = Arc::new(SqliteStore::from_database(
+        schema::open(&root.0.join("db")).unwrap(),
+    ));
+    let seen = Arc::new(Observations::default());
+    let provider = Arc::new(SqliteExecutionProvider::new(
+        store,
+        Arc::new(NativeDispatchFactory::new(
+            Arc::new(BaseFactory(seen.clone())),
+            Arc::new(FixtureHost {
+                root: root.0.clone(),
+                seen: seen.clone(),
+            }),
+        )),
+        Arc::new(SystemClock),
+    ));
+    let schema = Schema::build(
+        ExecutionQuery(provider.clone()),
+        ExecutionMutation(provider),
+        EmptySubscription,
+    )
+    .finish();
+    let response = schema
+        .execute(authorized_request("host-command-timeout"))
+        .await;
+    assert_code(&response, "INVALID_EXECUTION");
+    let message = &response.errors[0].message;
+    assert!(
+        message.starts_with("Command node native is rejected"),
+        "{message}"
+    );
+    assert!(
+        message.contains("host command nodes are not executed"),
+        "{message}"
+    );
+    assert!(message.contains("P7-11"), "{message}");
+    assert!(seen.ordinary_sessions.lock().unwrap().is_empty());
+    assert_eq!(seen.native_inputs.load(Ordering::SeqCst), 0);
+    assert_eq!(seen.subprocesses.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn direct_payload_mismatch_is_rejected_before_host_binding() {
     let root = FixtureRoot::new();
@@ -629,7 +722,13 @@ async fn composed_native_routes_preserve_exact_direct_claim_authority() {
             ).map_err(|error| noko_session::StoreError::Backend(error.to_string()))
         }).collect()
     }).unwrap();
-    assert_eq!(identities, vec![Some("fixture-direct".into()), None]);
+    assert_eq!(
+        identities,
+        vec![
+            Some("fixture-direct".into()),
+            Some("noko:dispatch:v1".into())
+        ]
+    );
     let claimed: bool = store
         .immediate_transaction(|tx| {
             tx.connection()
@@ -641,10 +740,9 @@ async fn composed_native_routes_preserve_exact_direct_claim_authority() {
                 .map_err(|error| noko_session::StoreError::Backend(error.to_string()))
         })
         .unwrap();
-    assert!(
-        !claimed,
-        "native adapter does not inherit direct driver authority"
-    );
+    // The container command is run by the host dispatch table under the claim,
+    // so it is resumable; it does not take the direct driver's identity.
+    assert!(claimed, "a container command run must be claimed");
     assert_eq!(seen.subprocesses.load(Ordering::SeqCst), 0);
 
     let apple = schema.execute(authorized_request("command-default")).await;
@@ -669,37 +767,18 @@ async fn composed_native_routes_preserve_exact_direct_claim_authority() {
         EmptySubscription,
     )
     .finish();
-    let _ = wrong_schema
+    // An unrelated registered driver cannot claim the ordinary monitored step,
+    // and a run that cannot be claimed cannot resume, so it is not launched.
+    let refused = wrong_schema
         .execute(authorized_request("ordinary-only"))
         .await;
-    let id = seen.ordinary_sessions.lock().unwrap().pop().unwrap();
-    let (_, snapshot) = store
-        .load_owned_snapshot(&id, "fixture-owner")
-        .unwrap()
-        .unwrap();
-    let executions = snapshot
-        .executions
-        .iter()
-        .map(|entry| entry.execution_id.clone())
-        .collect::<Vec<_>>();
+    assert_code(&refused, "INVALID_EXECUTION");
     assert!(
-        !store
-            .direct_route_history_matches(&id, "fixture-owner", &executions, "fixture-direct")
-            .unwrap()
+        refused.errors[0]
+            .message
+            .contains("cannot run under a durable claim"),
+        "{}",
+        refused.errors[0].message
     );
-    let claimed: bool = store
-        .immediate_transaction(|tx| {
-            tx.connection()
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM workflow_claim_protocol WHERE session_id=?1)",
-                    [id.as_str()],
-                    |row| row.get(0),
-                )
-                .map_err(|error| noko_session::StoreError::Backend(error.to_string()))
-        })
-        .unwrap();
-    assert!(
-        !claimed,
-        "an unrelated registered driver cannot acquire a claim"
-    );
+    assert!(seen.ordinary_sessions.lock().unwrap().is_empty());
 }

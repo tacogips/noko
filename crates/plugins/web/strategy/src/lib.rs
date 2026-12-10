@@ -26,12 +26,23 @@ pub enum StrategyError {
     InvalidUrl,
     #[error("invalid date")]
     InvalidDate,
+    #[error("LLM extraction failed")]
+    LlmFailed,
 }
 
 /// Reject DTD and entity declarations before parsing an RSS or Atom document.
 pub fn validate_feed_xml(xml: &str) -> Result<(), StrategyError> {
     let upper = xml.to_ascii_uppercase();
-    if upper.contains("<!DOCTYPE") || upper.contains("<!ENTITY") {
+    if [
+        "<!DOCTYPE",
+        "<!ENTITY",
+        "<!ELEMENT",
+        "<!ATTLIST",
+        "<!NOTATION",
+    ]
+    .iter()
+    .any(|marker| upper.contains(marker))
+    {
         return Err(StrategyError::ForbiddenXmlDeclaration);
     }
     Ok(())
@@ -132,6 +143,13 @@ mod tests {
             validate_feed_xml("<!ENTITY a 'x'>"),
             Err(StrategyError::ForbiddenXmlDeclaration)
         );
+        for marker in [
+            "<!element a ANY>",
+            "<!ATTLIST a b CDATA #IMPLIED>",
+            "<!NOTATION n SYSTEM 'x'>",
+        ] {
+            assert!(validate_feed_xml(marker).is_err(), "{marker}");
+        }
         assert!(validate_feed_xml("<rss><channel/></rss>").is_ok());
     }
     #[test]

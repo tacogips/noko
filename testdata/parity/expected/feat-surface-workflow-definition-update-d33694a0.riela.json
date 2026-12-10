@@ -1,0 +1,110 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-workflow-definition-update-d33694a0",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "manifest-package/nodes/node-main-worker.json": "6197f612108943c37fc11731884b5f29912a32fed963f2ea6fcedf8b68e38aa6",
+          "manifest-package/riela-package.json": "c07697f139fc0dc741a28a8a23c82dc2163ce8e351af1a6b255e17ea5e6792aa",
+          "manifest-package/workflow.json": "9f13358744bba01f434e74e191b73ba0f37a2f3bf9666e9a73eb985a2667f568",
+          "noko/synthetic-worker/mock-scenario.json": "9f885bb74279119cd84f96e1290714ed068c46555f8faf8c29ef2a678928e5d6",
+          "noko/synthetic-worker/nodes/node-main-worker.json": "7e2da4e26e326983759356ea7e59f4b1046af591615ef67945311eee39ac5634",
+          "noko/synthetic-worker/workflow.json": "53835db10fd5e469565cca69c0225dfddb804697c33c0e87d14ae5696ec90457",
+          "riela/synthetic-worker/mock-scenario.json": "f0e5a38122513082695f9656b7a6a002bd13bc4a2731f92ab242f2ae0fca8905",
+          "riela/synthetic-worker/nodes/node-main-worker.json": "6197f612108943c37fc11731884b5f29912a32fed963f2ea6fcedf8b68e38aa6",
+          "riela/synthetic-worker/workflow.json": "9f13358744bba01f434e74e191b73ba0f37a2f3bf9666e9a73eb985a2667f568"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"activationState\":\"active\",\"inputPath\":\"${fixture}\\/riela\\/synthetic-worker\",\"mutable\":true,\"overwritten\":false,\"provenance\":\"mutable\",\"scope\":\"user\",\"sourceKind\":\"workflow\",\"workflowDirectory\":\"${home}\\/.riela\\/temporary-workflows\\/synthetic-worker\",\"workflowId\":\"synthetic-worker\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "activationState": "active",
+            "inputPath": "${fixture}/riela/synthetic-worker",
+            "mutable": true,
+            "overwritten": false,
+            "provenance": "mutable",
+            "scope": "user",
+            "sourceKind": "workflow",
+            "workflowDirectory": "${home}/.riela/temporary-workflows/synthetic-worker",
+            "workflowId": "synthetic-worker"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\n  \"audit\" : {\n    \"actor\" : {\n      \"id\" : \"<user>\",\n      \"kind\" : \"cli\"\n    },\n    \"afterDigest\" : \"ac7a8305d0c121bc5118eabc7729b38f64fbfe12000c6719530c9d5cf1fb4202\",\n    \"approvalState\" : \"applied\",\n    \"auditId\" : \"defa-182672e5-a9ba-4c4a-8f4a-3348216dcfa0\",\n    \"createdAt\" : \"2026-12-10T05:26:02Z\",\n    \"createdOrder\" : 1,\n    \"diff\" : [\n\n    ],\n    \"evidence\" : [\n\n    ],\n    \"operation\" : \"import\",\n    \"reason\" : \"initial import from ${home}/.riela/temporary-workflows/synthetic-worker\",\n    \"retained\" : true,\n    \"versionId\" : \"defv-b98c2ff2-2d08-4795-8c04-66755aba546c\",\n    \"workflowName\" : \"synthetic-worker\"\n  },\n  \"diff\" : [\n\n  ],\n  \"outcome\" : \"seeded\",\n  \"version\" : {\n    \"actor\" : {\n      \"id\" : \"<user>\",\n      \"kind\" : \"cli\"\n    },\n    \"createdAt\" : \"2026-12-10T05:26:02Z\",\n    \"documentDigest\" : \"ac7a8305d0c121bc5118eabc7729b38f64fbfe12000c6719530c9d5cf1fb4202\",\n    \"operation\" : \"import\",\n    \"provenance\" : \"mutable\",\n    \"sourceDirectory\" : \"${home}/.riela/temporary-workflows/synthetic-worker\",\n    \"sourceScope\" : \"user\",\n    \"versionId\" : \"defv-b98c2ff2-2d08-4795-8c04-66755aba546c\",\n    \"workflowName\" : \"synthetic-worker\"\n  }\n}\n",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 1,
+        "exit_class": "failure",
+        "stdout": "{\n  \"accepted\" : false,\n  \"error\" : {\n    \"code\" : \"invalid_patch\",\n    \"message\" : \"could not read or decode patch: Error Domain=NSCocoaErrorDomain Code=260 \\\"The file “[]” couldn’t be opened because there is no such file.\\\" UserInfo={NSFilePath=${fixture}/[], NSURL=file://${fixture}/%5B%5D, NSUnderlyingError=0xa030180f0 {Error Domain=NSPOSIXErrorDomain Code=2 \\\"No such file or directory\\\"}}\"\n  }\n}\n",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "manifest-package/nodes/node-main-worker.json": "6197f612108943c37fc11731884b5f29912a32fed963f2ea6fcedf8b68e38aa6",
+          "manifest-package/riela-package.json": "c07697f139fc0dc741a28a8a23c82dc2163ce8e351af1a6b255e17ea5e6792aa",
+          "manifest-package/workflow.json": "9f13358744bba01f434e74e191b73ba0f37a2f3bf9666e9a73eb985a2667f568",
+          "noko/synthetic-worker/mock-scenario.json": "9f885bb74279119cd84f96e1290714ed068c46555f8faf8c29ef2a678928e5d6",
+          "noko/synthetic-worker/nodes/node-main-worker.json": "7e2da4e26e326983759356ea7e59f4b1046af591615ef67945311eee39ac5634",
+          "noko/synthetic-worker/workflow.json": "53835db10fd5e469565cca69c0225dfddb804697c33c0e87d14ae5696ec90457",
+          "riela/synthetic-worker/mock-scenario.json": "f0e5a38122513082695f9656b7a6a002bd13bc4a2731f92ab242f2ae0fca8905",
+          "riela/synthetic-worker/nodes/node-main-worker.json": "6197f612108943c37fc11731884b5f29912a32fed963f2ea6fcedf8b68e38aa6",
+          "riela/synthetic-worker/workflow.json": "9f13358744bba01f434e74e191b73ba0f37a2f3bf9666e9a73eb985a2667f568"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

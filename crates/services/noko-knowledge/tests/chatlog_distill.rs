@@ -38,6 +38,16 @@ fn archive(store: &SqliteKnowledgeStore) -> NoteId {
         })
         .unwrap()
 }
+
+#[test]
+fn chat_log_archive_is_idempotent_by_thread() {
+    let (_dir, store) = setup();
+    let first = archive(&store);
+    let second = archive(&store);
+    assert_eq!(first, second);
+    assert_eq!(store.list_notes().unwrap().len(), 1);
+    assert_eq!(store.get_note(first).unwrap().unwrap().revision, 1);
+}
 fn request(source: NoteId) -> DistillRequest {
     DistillRequest {
         source_chat_log: source,

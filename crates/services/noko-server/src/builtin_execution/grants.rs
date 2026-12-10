@@ -21,6 +21,8 @@ pub struct WorkflowGrants {
     pub workflow_ops: Option<crate::workflow_ops::WorkflowOpsGrant>,
     /// Exact catalog-bound Git commit authority.
     pub git_commit: Option<GitCommitGrant>,
+    /// An operator's opt-in commit and push authority for a local run.
+    pub local_git: Option<LocalGitGrant>,
     /// Explicitly admitted transport; absent by default.
     pub git_transport: Option<GitTransportGrant>,
     /// Trusted fresh apply policy for this exact invocation.
@@ -37,6 +39,8 @@ pub struct WorkflowGrants {
     pub sdk_workers: BTreeMap<sdk_worker::SdkWorkerKind, sdk_worker::SdkWorkerGrant>,
     /// Host-owned TypeSafe decision authority.
     pub typesafe: Option<typesafe_binding::TypeSafeGrant>,
+    /// Host-owned OpenRouter decision authority.
+    pub openrouter_decisions: Option<openrouter_decisions_binding::OpenRouterDecisionsGrant>,
 }
 
 /// Explicit host-provisioned transport resources for one owner and catalog revision.

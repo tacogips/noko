@@ -1,0 +1,144 @@
+# macos-aarch64 baseline: 20 isolated release samples per scenario.
+# Limits are three times the measured median, rounded upward to 0.001 ms.
+# Excluded examples have zero budgets until their conformance scope becomes in-scope.
+
+[[budget]]
+# Measured median 6.321313 ms × 3.
+id = "help"
+scenario = "help"
+metric = "wall_ms_p95"
+budget = 18.964
+platform = "macos-aarch64"
+samples = 20
+
+[[budget]]
+# Measured median 4.793479 ms × 3.
+id = "validate"
+scenario = "validate"
+metric = "wall_ms_p95"
+budget = 14.381
+platform = "macos-aarch64"
+samples = 20
+
+[[budget]]
+# Measured median 18.400667 ms × 3.
+id = "example-agent"
+scenario = "example-agent"
+metric = "wall_ms_p95"
+budget = 55.203
+platform = "macos-aarch64"
+samples = 20
+
+[[budget]]
+# At least three times the retained 20-sample median (21.2163335 ms).
+id = "example-branch"
+scenario = "example-branch"
+metric = "wall_ms_p95"
+budget = 63.650
+platform = "macos-aarch64"
+samples = 20
+
+[[budget]]
+# At least three times the retained 20-sample median (12.352771 ms). This measures the documented exit-125 isolation-failure path.
+id = "example-container"
+scenario = "example-container"
+metric = "wall_ms_p95"
+budget = 37.059
+platform = "macos-aarch64"
+samples = 20
+
+[[budget]]
+# Measured median 28.937708 ms × 3.
+id = "example-convergence"
+scenario = "example-convergence"
+metric = "wall_ms_p95"
+budget = 86.814
+platform = "macos-aarch64"
+samples = 20
+
+[[budget]]
+# Measured median 23.817813 ms × 3.
+id = "example-event"
+scenario = "example-event"
+metric = "wall_ms_p95"
+budget = 71.454
+platform = "macos-aarch64"
+samples = 20
+
+[[budget]]
+# Measured median 19.903750 ms × 3.
+id = "example-linear"
+scenario = "example-linear"
+metric = "wall_ms_p95"
+budget = 59.712
+platform = "macos-aarch64"
+samples = 20
+
+[[budget]]
+id = "example-plugin"
+scenario = "example-plugin"
+metric = "wall_ms_p95"
+budget = 0.0
+platform = "macos-aarch64"
+samples = 20
+
+[[budget]]
+id = "example-subworkflow"
+scenario = "example-subworkflow"
+metric = "wall_ms_p95"
+budget = 0.0
+platform = "macos-aarch64"
+samples = 20
+
+[[budget]]
+id = "example-watchdog"
+scenario = "example-watchdog"
+metric = "wall_ms_p95"
+budget = 0.0
+platform = "macos-aarch64"
+samples = 20
+
+[[budget]]
+# At least three times the retained 20-sample median (28.142625 ms).
+id = "serve"
+scenario = "serve"
+metric = "startup_ms"
+budget = 84.428
+platform = "macos-aarch64"
+samples = 20
+
+[[budget]]
+# Measured median 0.484646 ms; 10 ms minimum floor.
+id = "graphql"
+scenario = "graphql"
+metric = "wall_ms_p95"
+budget = 10.000
+platform = "macos-aarch64"
+samples = 20
+
+[[budget]]
+# Measured median 142.819000 ms × 3.
+id = "plugin-spawn"
+scenario = "plugin-spawn"
+metric = "wall_ms_p95"
+budget = 428.458
+platform = "macos-aarch64"
+samples = 20
+
+[[budget]]
+# Measured median 9064.000000 KiB × 3.
+id = "help-rss"
+scenario = "help"
+metric = "rss_kib_max"
+budget = 27192.000
+platform = "macos-aarch64"
+samples = 20
+
+[[budget]]
+# Measured median 9992.000000 KiB × 3.
+id = "validate-rss"
+scenario = "validate"
+metric = "rss_kib_max"
+budget = 29976.000
+platform = "macos-aarch64"
+samples = 20

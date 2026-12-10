@@ -106,6 +106,7 @@ fn setup_inner_with_duplicate(
             payload: json!({}),
             created_order: 1,
             created_at: staged.created_at,
+            transition_condition: None,
         });
     }
     staged.executions[0].accepted_output = Some(json!({}));
@@ -202,6 +203,53 @@ fn skipped() -> LocalFanoutReceipt {
         failure_kind: None,
         blocked_by: vec!["a".into()],
     }
+}
+
+#[test]
+fn shared_workspace_annotation_survives_publication_and_read() {
+    let (root, active, mut wave) = setup_inner(FanoutFailurePolicy::CollectAll, false, false);
+    for branch in &mut wave.branches {
+        branch.reservation.metadata["sharedWorkspace"] = json!(true);
+    }
+    let store = open(&root);
+    let claim = attempt_proof::ClaimedStore::bind(&store, &active, "owner", "generation").unwrap();
+    claim.pin_local_fanout(&active, &wave).unwrap();
+    for branch in &wave.branches {
+        claim
+            .reserve_local_fanout(&active, &wave, &branch.reservation.key)
+            .unwrap();
+    }
+    record(&store, &active, &wave, 0, LocalFanoutStatus::Completed);
+    record(&store, &active, &wave, 1, LocalFanoutStatus::Completed);
+    let mut next = active.clone();
+    next.current_step_id = Some(wave.join.clone());
+    next.executions[0].status = ExecutionStatus::Completed;
+    next.executions[0].completed_at = Some(next.created_at);
+    next.executions[0]
+        .metadata
+        .as_object_mut()
+        .unwrap()
+        .remove("pendingRoutePublication");
+    claim.publish_local_fanout(&active, &next, &wave).unwrap();
+    let delivered = store.load(&active.session_id).unwrap();
+    let join = &delivered.messages[0].payload["fanoutJoin"];
+    assert_eq!(
+        join["writeOwnership"],
+        json!({"mode":"shared-workspace", "isolated":false})
+    );
+    assert_eq!(
+        &store
+            .read_local_fanout_join(
+                &active.workflow_id,
+                &active.session_id,
+                &wave.execution,
+                &wave.group,
+                &wave.join
+            )
+            .unwrap()
+            .unwrap(),
+        join
+    );
 }
 
 #[test]

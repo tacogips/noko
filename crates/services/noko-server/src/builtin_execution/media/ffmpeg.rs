@@ -394,6 +394,60 @@ mod tests {
         assert!(classify_exit(0).is_ok());
     }
 
+    #[tokio::test]
+    async fn container_exit_status_reaches_media_caller() {
+        use std::{future::Future, pin::Pin};
+        struct ExitRunner(i32);
+        impl super::super::container::MediaContainerRunner for ExitRunner {
+            fn run(
+                &self,
+                _: ToolInvocation,
+                _: CancellationToken,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<RunResult, noko_sandbox::OciRunError>> + Send + '_>,
+            > {
+                Box::pin(async move {
+                    Ok(RunResult {
+                        exit_code: self.0,
+                        stdout: vec![0xff, 0xd8],
+                        ..RunResult::default()
+                    })
+                })
+            }
+        }
+        for (code, expected_process_exit) in [(1, true), (125, false)] {
+            let tool = AdmittedTool::test_tool("/usr/bin/ffmpeg");
+            let runner: Arc<dyn super::super::container::MediaContainerRunner> =
+                Arc::new(ExitRunner(code));
+            let cancel = CancellationToken::new();
+            let result = run_frame(Execution {
+                tool: &tool,
+                runner: &runner,
+                custody: Arc::new(()),
+                cancel: &cancel,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                timeout: Duration::from_secs(5),
+                input: InputMount {
+                    path: PathBuf::from("/tmp/input"),
+                    identity: noko_fsafe::Identity { dev: 1, ino: 1 },
+                },
+                operation: Operation::Jpeg {
+                    timestamp: 0.0,
+                    width: 640,
+                    last_retry: false,
+                },
+            })
+            .await;
+            assert_eq!(
+                matches!(result, Err(RunError::ProcessExit)),
+                expected_process_exit
+            );
+            if !expected_process_exit {
+                assert!(matches!(result, Err(RunError::Unsafe(_))));
+            }
+        }
+    }
+
     #[test]
     fn video_sampling_uses_interval_and_hash_geometry() {
         let gray = build(Operation::Gray {

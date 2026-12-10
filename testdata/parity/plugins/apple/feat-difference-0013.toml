@@ -1,0 +1,26 @@
+id = "feat-difference-0013"
+products = ["noko", "riela"]
+netguard = "sandbox"
+fixture = "fixtures/plug-other-b3"
+private_fixture_dirs = ["home", "home/.noko"]
+mocks = []
+normalize = []
+[env]
+HOME = "${fixture}/home"
+[[steps]]
+kind = "cli"
+args = ["plugin", "list"]
+args_noko = ["workflow", "usage", "apple-clock-alarm-create", "--output", "json"]
+args_riela = ["node", "list", "apple", "--output", "json"]
+difference = "DIFF-PLUG-APPLE-D16-STANDALONE"
+timeout_ms = 30000
+[[compare]]
+projection = "/steps/0/exit"
+rule = "noko-contract"
+[[compare]]
+projection = "/steps/0/stdout"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/0/stderr"
+rule = "noko-contract"

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 fn instance(id: &str) -> ProviderInstance {
     ProviderInstance {
+        label: None,
         id: ProviderId::parse(id).unwrap(),
         driver: ExecutionBackend::Codex,
         kind: ProviderKind::CliAgent {
@@ -54,6 +55,23 @@ fn rejects_custom_model_default() {
 }
 
 #[test]
+fn rejects_duplicate_custom_model_ids() {
+    let mut provider = instance("my-codex");
+    let model = CustomModel {
+        id: "example".into(),
+        label: "Example".into(),
+        options: BTreeMap::new(),
+    };
+    provider.custom_models.push(model.clone());
+    assert!(provider.validate().is_ok());
+    provider.custom_models.push(model);
+    assert_eq!(
+        provider.validate().unwrap_err().to_string(),
+        "custom_model_duplicate"
+    );
+}
+
+#[test]
 fn no_opencode_backend() {
     assert!(serde_json::from_str::<ExecutionBackend>("\"opencode\"").is_err());
 }
@@ -85,10 +103,16 @@ fn cursor_only_via_acp() {
                 );
                 let same_acp = matches!(
                     driver,
-                    ExecutionBackend::CursorAcp | ExecutionBackend::KiroAcp
+                    ExecutionBackend::CursorAcp
+                        | ExecutionBackend::KiroAcp
+                        | ExecutionBackend::OpenCodeAcp
+                        | ExecutionBackend::PiRpc
                 ) && matches!(
                     other_driver,
-                    ExecutionBackend::CursorAcp | ExecutionBackend::KiroAcp
+                    ExecutionBackend::CursorAcp
+                        | ExecutionBackend::KiroAcp
+                        | ExecutionBackend::OpenCodeAcp
+                        | ExecutionBackend::PiRpc
                 );
                 if !same_cli && !same_acp {
                     assert_eq!(
@@ -118,4 +142,96 @@ fn kiro_catalog_default_and_provider() {
             .any(|(b, kind)| *b == ExecutionBackend::KiroAcp
                 && matches!(kind, ProviderKind::AcpAgent { launcher: None }))
     );
+}
+
+#[test]
+fn openrouter_decisions_driver_defaults_and_models() {
+    use noko_modelcatalog::DecisionEngine;
+    let kind: ProviderKind = serde_json::from_value(serde_json::json!({
+        "DecisionEngine": { "engine": "OpenRouterDecisions", "question_kinds": ["Noul", "Choice", "Score"] }
+    })).unwrap();
+    assert!(
+        matches!(&kind, ProviderKind::DecisionEngine { engine: DecisionEngine::OpenRouterDecisions, api_key_env, .. } if api_key_env.as_str() == "OPENROUTER_API_KEY")
+    );
+    let mut provider = instance("decision-provider");
+    provider.driver = ExecutionBackend::OpenRouter;
+    provider.kind = kind;
+    assert!(provider.validate().is_ok());
+    for driver in ExecutionBackend::ALL {
+        if driver != ExecutionBackend::OpenRouter {
+            provider.driver = driver;
+            assert_eq!(
+                provider.validate().unwrap_err().to_string(),
+                "provider_kind_mismatch"
+            );
+        }
+    }
+    let models = noko_modelcatalog::manifest_models();
+    for (id, kinds, extractions) in [
+        ("perplexity/pplx-decider-v1.3", "Noul,Choice,Score", "true"),
+        (
+            "perplexity/pplx-decider-flash-v1.3",
+            "Noul,Choice,Score",
+            "true",
+        ),
+        (
+            "~perplexity/pplx-decider-flash-latest",
+            "Noul,Choice,Score",
+            "true",
+        ),
+        ("typesafe/jev-1.13", "Noul,Choice,Score,Box", "false"),
+        ("typesafe/jev-1.14", "Noul,Choice,Score,Box", "false"),
+    ] {
+        let model = models
+            .iter()
+            .find(|model| model.backend == ExecutionBackend::OpenRouter && model.id == id)
+            .unwrap();
+        assert_eq!(
+            model.options.get("decision_engine").map(String::as_str),
+            Some("openrouter")
+        );
+        assert_eq!(
+            model.options.get("question_kinds").map(String::as_str),
+            Some(kinds)
+        );
+        assert_eq!(
+            model.options.get("allow_extractions").map(String::as_str),
+            Some(extractions)
+        );
+    }
+}
+
+#[test]
+fn opencode_catalog_default_and_provider() {
+    assert_eq!(ExecutionBackend::OpenCodeAcp.id(), "opencode-acp");
+    assert_eq!(
+        serde_json::to_string(&ExecutionBackend::OpenCodeAcp).unwrap(),
+        "\"opencode-acp\""
+    );
+    assert_eq!(
+        ExecutionBackend::OpenCodeAcp.acp_default_model(),
+        Some("opencode")
+    );
+    assert!(ProviderId::parse("opencode-acp").is_err());
+    assert!(
+        noko_modelcatalog::manifest_models()
+            .iter()
+            .any(|m| m.backend == ExecutionBackend::OpenCodeAcp && m.id == "opencode")
+    );
+    assert!(
+        noko_modelcatalog::builtin_providers()
+            .iter()
+            .any(|(b, kind)| *b == ExecutionBackend::OpenCodeAcp
+                && matches!(kind, ProviderKind::AcpAgent { launcher: None }))
+    );
+}
+
+#[test]
+fn legacy_provider_without_label_deserializes() {
+    let original = instance("legacy");
+    let mut value = serde_json::to_value(&original).unwrap();
+    value.as_object_mut().unwrap().remove("label");
+    let restored: ProviderInstance = serde_json::from_value(value).unwrap();
+    assert_eq!(restored.label, None);
+    assert_eq!(restored.custom_models, original.custom_models);
 }

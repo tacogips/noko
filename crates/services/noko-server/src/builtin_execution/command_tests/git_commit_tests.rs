@@ -146,6 +146,9 @@ impl ProcessRunner for Fake {
 
 struct NoAuthority;
 impl GitCommitAuthority for NoAuthority {
+    fn recheck_before_mutation(&self, _: &GitAttemptRecord) -> bool {
+        false
+    }
     fn authorize(
         &self,
         _: &PluginExecutionRequest,

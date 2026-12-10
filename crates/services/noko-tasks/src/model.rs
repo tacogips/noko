@@ -15,21 +15,29 @@ pub enum WorkItemKind {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KanbanStatus {
+    Proposed,
     Backlog,
     Todo,
     InProgress,
     WaitingUser,
-    Review,
+    PendingReview,
+    ApprovedForMerge,
+    VerifyingIntegration,
+    Blocked,
     Done,
     Cancelled,
 }
 impl KanbanStatus {
-    pub const ORDER: [Self; 7] = [
+    pub const ORDER: [Self; 11] = [
+        Self::Proposed,
         Self::Backlog,
         Self::Todo,
         Self::InProgress,
         Self::WaitingUser,
-        Self::Review,
+        Self::PendingReview,
+        Self::ApprovedForMerge,
+        Self::VerifyingIntegration,
+        Self::Blocked,
         Self::Done,
         Self::Cancelled,
     ];

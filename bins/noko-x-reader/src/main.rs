@@ -25,21 +25,85 @@ mod collect;
 mod digest;
 mod read_runtime;
 mod sdk_query;
+mod stream;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (result, pretty) = dispatch_command(&args).await;
-    if result.code == 0 {
-        if pretty {
-            println!("{:#}", result.output);
-        } else {
-            println!("{}", result.output);
+    if args
+        .last()
+        .is_some_and(|arg| matches!(arg.as_str(), "-h" | "--help" | "help"))
+    {
+        if args.len() > 1 {
+            let command = args[..args.len() - 1]
+                .iter()
+                .take_while(|arg| !arg.starts_with('-'))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !command.is_empty() {
+                println!("Usage: {} {command} [OPTIONS]", env!("CARGO_PKG_NAME"));
+                return;
+            }
         }
+        println!(
+            "Usage: noko-x-reader <COMMAND> [OPTIONS]\n\nCommands: graphql query, sdk-query, collect, digest, stream sample, stream filtered, capabilities list, health, version"
+        );
+        return;
+    }
+    if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
+        println!("{}", noko_plugin_x_cli::READER_HELP);
+        return;
+    }
+    match noko_plugin_x_cli::reader_stream(&args) {
+        Ok(Some(noko_plugin_x_cli::ReaderStream::Help)) => {
+            println!("{}", noko_plugin_x_cli::STREAM_HELP);
+            return;
+        }
+        Ok(Some(command)) => match stream::run(command).await {
+            Ok(()) => return,
+            Err(outcome) => {
+                eprintln!("{}", outcome.output);
+                std::process::exit(outcome.code);
+            }
+        },
+        Err(outcome) => {
+            eprintln!("{}", outcome.output);
+            std::process::exit(outcome.code);
+        }
+        Ok(None) => {}
+    }
+    let (result, pretty) = dispatch_command(&args).await;
+    let serialized = if pretty && result.code == 0 {
+        format!("{:#}", result.output)
     } else {
-        eprintln!("{}", result.output);
+        result.output.to_string()
+    };
+    let token = bearer_token();
+    let output = match scrub_output(&serialized, token.as_ref().map(Secret::expose)) {
+        Ok(output) => output,
+        Err(_) => {
+            eprintln!("response redaction failed");
+            std::process::exit(2);
+        }
+    };
+    if result.code == 0 {
+        println!("{output}");
+    } else {
+        eprintln!("{output}");
     }
     std::process::exit(result.code);
+}
+
+fn scrub_output(
+    output: &str,
+    token: Option<&str>,
+) -> Result<String, noko_redact::RedactionFailure> {
+    let mut redactor = noko_redact::Redactor::with_min_secret_len(1);
+    if let Some(token) = token {
+        redactor.register_exact_secret(token);
+    }
+    redactor.scrub_json_response(output)
 }
 
 async fn dispatch_command(args: &[String]) -> (Outcome, bool) {

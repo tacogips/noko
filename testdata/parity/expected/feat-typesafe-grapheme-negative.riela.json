@@ -1,0 +1,238 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-typesafe-grapheme-negative",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 1,
+        "exit_class": "failure",
+        "stdout": "{\"error\":\"validationRejected(\\\"output contract $.grapheme must have length <= 1\\\")\",\"exitCode\":1,\"failureKind\":\"adapterFailure\",\"persistedSession\":true,\"sessionId\":\"primitive-output-session-1\",\"sessionStore\":\"${case_tmp}\\/sessions\",\"status\":\"failed\",\"target\":\"primitive-output\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "error": "validationRejected(\"output contract $.grapheme must have length <= 1\")",
+            "exitCode": 1,
+            "failureKind": "adapterFailure",
+            "persistedSession": true,
+            "sessionId": "primitive-output-session-1",
+            "sessionStore": "${case_tmp}/sessions",
+            "status": "failed",
+            "target": "primitive-output"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "[{\"currentStepId\":\"main-worker\",\"executionCount\":2,\"failureKind\":\"adapterFailure\",\"rootSessionId\":\"primitive-output-session-1\",\"sessionId\":\"primitive-output-session-1\",\"sessionStore\":\"${case_tmp}\\/sessions\",\"status\":\"failed\",\"updatedAt\":\"2026-12-10T05:26:19Z\",\"workflowName\":\"primitive-output\"}]\n",
+        "stderr": "",
+        "events": [
+          [
+            {
+              "currentStepId": "main-worker",
+              "executionCount": 2,
+              "failureKind": "adapterFailure",
+              "rootSessionId": "primitive-output-session-1",
+              "sessionId": "primitive-output-session-1",
+              "sessionStore": "${case_tmp}/sessions",
+              "status": "failed",
+              "updatedAt": "2026-12-10T05:26:19Z",
+              "workflowName": "primitive-output"
+            }
+          ]
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"currentStepId\":\"main-worker\",\"executionCount\":2,\"executions\":[{\"adapterOutput\":{\"completionPassed\":true,\"model\":\"synthetic\",\"provider\":\"scenario-mock\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"codex-agent\",\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:26:19Z\",\"executionId\":\"main-worker-attempt-1-exec-1\",\"failureReason\":\"output contract $.grapheme must have length <= 1\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6\",\"payloadDigest\":\"4998a6ad7dbfa8d88f44a284e26dafe935f27b473b367f739ff3837180942d3d\",\"variablesDigest\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"workflowDigest\":\"72f8dedeff762adcdf82307b0225655074cd789476c8a2a442858ad782b9764c\"},\"arguments\":{},\"freshPromptText\":\"Return the synthetic result.\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"main-worker\",\"workflowExecutionId\":\"${step:1:/0/sessionId}\"},\"availableMemories\":{\"node\":[],\"workflow\":[]},\"memoryCommandHelp\":\"\",\"nodeId\":\"main-worker\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"main-worker\",\"workflowExecutionId\":\"${step:1:/0/sessionId}\"}},\"workflowDescription\":\"Mock structured output containing four primitive JSON types.\",\"workflowId\":\"primitive-output\"},\"promptText\":\"Return the synthetic result.\",\"resumedPromptText\":\"Return the synthetic result.\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[],\\\"messages\\\":[],\\\"sourceStepIds\\\":[],\\\"stepId\\\":\\\"main-worker\\\",\\\"workflowExecutionId\\\":\\\"${step:1:/0/sessionId}\\\"}}\\n\\nRequired output contract: your output payload must be one JSON object satisfying the following authored JSON Schema.\\nReturn the object directly, without Markdown fences or explanatory prose, unless the task requires routing metadata.\\nWhen routing metadata is required, use {\\\"when\\\": {\\\"condition\\\": true}, \\\"payload\\\": {...}}; the schema applies to payload, not the routing envelope.\\n{\\\"additionalProperties\\\":false,\\\"properties\\\":{\\\"boolean\\\":{\\\"const\\\":true,\\\"type\\\":\\\"boolean\\\"},\\\"grapheme\\\":{\\\"maxLength\\\":1,\\\"minLength\\\":1,\\\"type\\\":\\\"string\\\"},\\\"items\\\":{\\\"items\\\":{\\\"type\\\":\\\"string\\\"},\\\"maxItems\\\":2,\\\"minItems\\\":2,\\\"type\\\":\\\"array\\\",\\\"uniqueItems\\\":true},\\\"null_value\\\":{\\\"type\\\":\\\"null\\\"},\\\"number\\\":{\\\"maximum\\\":100,\\\"minimum\\\":1,\\\"type\\\":\\\"number\\\"},\\\"text\\\":{\\\"enum\\\":[\\\"synthetic\\\"],\\\"maxLength\\\":20,\\\"minLength\\\":1,\\\"pattern\\\":\\\"^[a-z]+$\\\",\\\"type\\\":\\\"string\\\"}},\\\"required\\\":[\\\"text\\\",\\\"number\\\",\\\"boolean\\\",\\\"null_value\\\",\\\"items\\\",\\\"grapheme\\\"],\\\"type\\\":\\\"object\\\"}\"},\"nodeId\":\"main-worker\",\"status\":\"failed\",\"stepId\":\"main-worker\",\"updatedAt\":\"2026-12-10T05:26:19Z\"},{\"adapterOutput\":{\"completionPassed\":true,\"model\":\"synthetic\",\"provider\":\"scenario-mock\",\"when\":{\"always\":true}},\"attempt\":2,\"backend\":\"codex-agent\",\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:26:19Z\",\"executionId\":\"main-worker-attempt-2-exec-2\",\"failureReason\":\"output contract $.grapheme must have length <= 1\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6\",\"payloadDigest\":\"4998a6ad7dbfa8d88f44a284e26dafe935f27b473b367f739ff3837180942d3d\",\"variablesDigest\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"workflowDigest\":\"72f8dedeff762adcdf82307b0225655074cd789476c8a2a442858ad782b9764c\"},\"arguments\":{},\"freshPromptText\":\"Return the synthetic result.\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"main-worker\",\"workflowExecutionId\":\"${step:1:/0/sessionId}\"},\"availableMemories\":{\"node\":[],\"workflow\":[]},\"memoryCommandHelp\":\"\",\"nodeId\":\"main-worker\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"main-worker\",\"workflowExecutionId\":\"${step:1:/0/sessionId}\"}},\"workflowDescription\":\"Mock structured output containing four primitive JSON types.\",\"workflowId\":\"primitive-output\"},\"promptText\":\"Return the synthetic result.\",\"resumedPromptText\":\"Return the synthetic result.\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[],\\\"messages\\\":[],\\\"sourceStepIds\\\":[],\\\"stepId\\\":\\\"main-worker\\\",\\\"workflowExecutionId\\\":\\\"${step:1:/0/sessionId}\\\"}}\\n\\nRequired output contract: your output payload must be one JSON object satisfying the following authored JSON Schema.\\nReturn the object directly, without Markdown fences or explanatory prose, unless the task requires routing metadata.\\nWhen routing metadata is required, use {\\\"when\\\": {\\\"condition\\\": true}, \\\"payload\\\": {...}}; the schema applies to payload, not the routing envelope.\\n{\\\"additionalProperties\\\":false,\\\"properties\\\":{\\\"boolean\\\":{\\\"const\\\":true,\\\"type\\\":\\\"boolean\\\"},\\\"grapheme\\\":{\\\"maxLength\\\":1,\\\"minLength\\\":1,\\\"type\\\":\\\"string\\\"},\\\"items\\\":{\\\"items\\\":{\\\"type\\\":\\\"string\\\"},\\\"maxItems\\\":2,\\\"minItems\\\":2,\\\"type\\\":\\\"array\\\",\\\"uniqueItems\\\":true},\\\"null_value\\\":{\\\"type\\\":\\\"null\\\"},\\\"number\\\":{\\\"maximum\\\":100,\\\"minimum\\\":1,\\\"type\\\":\\\"number\\\"},\\\"text\\\":{\\\"enum\\\":[\\\"synthetic\\\"],\\\"maxLength\\\":20,\\\"minLength\\\":1,\\\"pattern\\\":\\\"^[a-z]+$\\\",\\\"type\\\":\\\"string\\\"}},\\\"required\\\":[\\\"text\\\",\\\"number\\\",\\\"boolean\\\",\\\"null_value\\\",\\\"items\\\",\\\"grapheme\\\"],\\\"type\\\":\\\"object\\\"}\"},\"nodeId\":\"main-worker\",\"status\":\"failed\",\"stepId\":\"main-worker\",\"updatedAt\":\"2026-12-10T05:26:19Z\"}],\"failureKind\":\"adapterFailure\",\"failureReason\":\"validationRejected(\\\"output contract $.grapheme must have length <= 1\\\")\",\"instanceConfiguration\":{},\"instanceIdentity\":\"default\",\"instanceKind\":\"default\",\"loopEvidenceRecorded\":false,\"reviewFindingCount\":0,\"reviewFindings\":[],\"rootSessionId\":\"${step:1:/0/sessionId}\",\"sessionId\":\"${step:1:/0/sessionId}\",\"status\":\"failed\",\"workflowName\":\"primitive-output\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "currentStepId": "main-worker",
+            "executionCount": 2,
+            "executions": [
+              {
+                "adapterOutput": {
+                  "completionPassed": true,
+                  "model": "synthetic",
+                  "provider": "scenario-mock",
+                  "when": {
+                    "always": true
+                  }
+                },
+                "attempt": 1,
+                "backend": "codex-agent",
+                "backendWorkingDirectory": "${fixture}",
+                "createdAt": "2026-12-10T05:26:19Z",
+                "executionId": "main-worker-attempt-1-exec-1",
+                "failureReason": "output contract $.grapheme must have length <= 1",
+                "inputSnapshot": {
+                  "_rielaHistoryContract": {
+                    "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+                    "payloadDigest": "4998a6ad7dbfa8d88f44a284e26dafe935f27b473b367f739ff3837180942d3d",
+                    "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                    "workflowDigest": "72f8dedeff762adcdf82307b0225655074cd789476c8a2a442858ad782b9764c"
+                  },
+                  "arguments": {},
+                  "freshPromptText": "Return the synthetic result.",
+                  "mergedVariables": {
+                    "_rielaInput": {
+                      "communicationIds": [],
+                      "messages": [],
+                      "sourceStepIds": [],
+                      "stepId": "main-worker",
+                      "workflowExecutionId": "${step:1:/0/sessionId}"
+                    },
+                    "availableMemories": {
+                      "node": [],
+                      "workflow": []
+                    },
+                    "memoryCommandHelp": "",
+                    "nodeId": "main-worker",
+                    "nodeKind": "worker",
+                    "runtimeVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [],
+                        "messages": [],
+                        "sourceStepIds": [],
+                        "stepId": "main-worker",
+                        "workflowExecutionId": "${step:1:/0/sessionId}"
+                      }
+                    },
+                    "workflowDescription": "Mock structured output containing four primitive JSON types.",
+                    "workflowId": "primitive-output"
+                  },
+                  "promptText": "Return the synthetic result.",
+                  "resumedPromptText": "Return the synthetic result.",
+                  "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"main-worker\",\"workflowExecutionId\":\"${step:1:/0/sessionId}\"}}\n\nRequired output contract: your output payload must be one JSON object satisfying the following authored JSON Schema.\nReturn the object directly, without Markdown fences or explanatory prose, unless the task requires routing metadata.\nWhen routing metadata is required, use {\"when\": {\"condition\": true}, \"payload\": {...}}; the schema applies to payload, not the routing envelope.\n{\"additionalProperties\":false,\"properties\":{\"boolean\":{\"const\":true,\"type\":\"boolean\"},\"grapheme\":{\"maxLength\":1,\"minLength\":1,\"type\":\"string\"},\"items\":{\"items\":{\"type\":\"string\"},\"maxItems\":2,\"minItems\":2,\"type\":\"array\",\"uniqueItems\":true},\"null_value\":{\"type\":\"null\"},\"number\":{\"maximum\":100,\"minimum\":1,\"type\":\"number\"},\"text\":{\"enum\":[\"synthetic\"],\"maxLength\":20,\"minLength\":1,\"pattern\":\"^[a-z]+$\",\"type\":\"string\"}},\"required\":[\"text\",\"number\",\"boolean\",\"null_value\",\"items\",\"grapheme\"],\"type\":\"object\"}"
+                },
+                "nodeId": "main-worker",
+                "status": "failed",
+                "stepId": "main-worker",
+                "updatedAt": "2026-12-10T05:26:19Z"
+              },
+              {
+                "adapterOutput": {
+                  "completionPassed": true,
+                  "model": "synthetic",
+                  "provider": "scenario-mock",
+                  "when": {
+                    "always": true
+                  }
+                },
+                "attempt": 2,
+                "backend": "codex-agent",
+                "backendWorkingDirectory": "${fixture}",
+                "createdAt": "2026-12-10T05:26:19Z",
+                "executionId": "main-worker-attempt-2-exec-2",
+                "failureReason": "output contract $.grapheme must have length <= 1",
+                "inputSnapshot": {
+                  "_rielaHistoryContract": {
+                    "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+                    "payloadDigest": "4998a6ad7dbfa8d88f44a284e26dafe935f27b473b367f739ff3837180942d3d",
+                    "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                    "workflowDigest": "72f8dedeff762adcdf82307b0225655074cd789476c8a2a442858ad782b9764c"
+                  },
+                  "arguments": {},
+                  "freshPromptText": "Return the synthetic result.",
+                  "mergedVariables": {
+                    "_rielaInput": {
+                      "communicationIds": [],
+                      "messages": [],
+                      "sourceStepIds": [],
+                      "stepId": "main-worker",
+                      "workflowExecutionId": "${step:1:/0/sessionId}"
+                    },
+                    "availableMemories": {
+                      "node": [],
+                      "workflow": []
+                    },
+                    "memoryCommandHelp": "",
+                    "nodeId": "main-worker",
+                    "nodeKind": "worker",
+                    "runtimeVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [],
+                        "messages": [],
+                        "sourceStepIds": [],
+                        "stepId": "main-worker",
+                        "workflowExecutionId": "${step:1:/0/sessionId}"
+                      }
+                    },
+                    "workflowDescription": "Mock structured output containing four primitive JSON types.",
+                    "workflowId": "primitive-output"
+                  },
+                  "promptText": "Return the synthetic result.",
+                  "resumedPromptText": "Return the synthetic result.",
+                  "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"main-worker\",\"workflowExecutionId\":\"${step:1:/0/sessionId}\"}}\n\nRequired output contract: your output payload must be one JSON object satisfying the following authored JSON Schema.\nReturn the object directly, without Markdown fences or explanatory prose, unless the task requires routing metadata.\nWhen routing metadata is required, use {\"when\": {\"condition\": true}, \"payload\": {...}}; the schema applies to payload, not the routing envelope.\n{\"additionalProperties\":false,\"properties\":{\"boolean\":{\"const\":true,\"type\":\"boolean\"},\"grapheme\":{\"maxLength\":1,\"minLength\":1,\"type\":\"string\"},\"items\":{\"items\":{\"type\":\"string\"},\"maxItems\":2,\"minItems\":2,\"type\":\"array\",\"uniqueItems\":true},\"null_value\":{\"type\":\"null\"},\"number\":{\"maximum\":100,\"minimum\":1,\"type\":\"number\"},\"text\":{\"enum\":[\"synthetic\"],\"maxLength\":20,\"minLength\":1,\"pattern\":\"^[a-z]+$\",\"type\":\"string\"}},\"required\":[\"text\",\"number\",\"boolean\",\"null_value\",\"items\",\"grapheme\"],\"type\":\"object\"}"
+                },
+                "nodeId": "main-worker",
+                "status": "failed",
+                "stepId": "main-worker",
+                "updatedAt": "2026-12-10T05:26:19Z"
+              }
+            ],
+            "failureKind": "adapterFailure",
+            "failureReason": "validationRejected(\"output contract $.grapheme must have length <= 1\")",
+            "instanceConfiguration": {},
+            "instanceIdentity": "default",
+            "instanceKind": "default",
+            "loopEvidenceRecorded": false,
+            "reviewFindingCount": 0,
+            "reviewFindings": [],
+            "rootSessionId": "${step:1:/0/sessionId}",
+            "sessionId": "${step:1:/0/sessionId}",
+            "status": "failed",
+            "workflowName": "primitive-output"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "retention/automatic.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "retention/last-run.json": "eca857cde3ed5e232ea45f0a89f3023b32a827502cb9f1f01825ce0d905ce116",
+          "retention/storage-maintenance.json": "7cc3c3b19ee721ebd3be03b27482e4080ac87de0dc1e7dfb1839f53c31a7315d",
+          "runtime-records/.riela/runtime-schema.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "runtime-records/execution-locks/primitive-output-session-1.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "runtime-records/runtime-message-log.sqlite": "2a024daa4f6f8535db227dc871ba80e91cfe8e5e031708972449de11be22d1eb",
+          "runtime-records/runtime-message-log.sqlite-shm": "fd4c9fda9cd3f9ae7c962b0ddf37232294d55580e1aa165aa06129b8549389eb",
+          "runtime-records/runtime-message-log.sqlite-wal": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

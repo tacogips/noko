@@ -1,7 +1,8 @@
 //! Graph checks correspond to Lean's `add_work_edge_rejects_self_loop`,
 //! `add_work_edge_rejects_state_bounded_cycle`, and `add_work_edge_enforces_location_cap`.
 use crate::{
-    CreateWorkItem, SqliteTaskStore, TaskError, TopicId, WorkItem, WorkItemId, WorkItemKind,
+    CreateWorkItem, KanbanStatus, SqliteTaskStore, TaskError, TopicId, WorkItem, WorkItemId,
+    WorkItemKind,
 };
 use noko_sqlitex::TransactionBehavior;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -47,6 +48,36 @@ pub(crate) fn fetch(conn: &Connection, id: &WorkItemId) -> Result<WorkItem, Task
     )
     .optional()?
     .ok_or(TaskError::NotFound)
+}
+
+pub(crate) fn find_topic(
+    conn: &Connection,
+    config: &TopicId,
+) -> Result<Option<WorkItem>, TaskError> {
+    Ok(conn.query_row(
+        r#"SELECT id,kind,title,status,revision,created_at,updated_at FROM work_items WHERE kind = '"Topic"' AND topic_config_id = ?1 AND topic_config_id IS NOT NULL"#,
+        [config.as_str()], decode,
+    ).optional()?)
+}
+
+pub(crate) fn list_items(
+    store: &SqliteTaskStore,
+    status: Option<KanbanStatus>,
+) -> Result<Vec<WorkItem>, TaskError> {
+    let db = store.lock()?;
+    let (sql, value) = match status {
+        Some(status) => (
+            "SELECT id,kind,title,status,revision,created_at,updated_at FROM work_items WHERE status = ?1 ORDER BY id",
+            Some(serde_json::to_string(&status)?),
+        ),
+        None => (
+            "SELECT id,kind,title,status,revision,created_at,updated_at FROM work_items WHERE ?1 IS NULL ORDER BY id",
+            None,
+        ),
+    };
+    let mut stmt = db.connection().prepare(sql)?;
+    let rows = stmt.query_map([value], decode)?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 pub(crate) fn primary_ancestor_topic(
@@ -165,7 +196,7 @@ pub(crate) fn add_location(
             if exists {
                 return Ok(());
             }
-            if count >= 20 {
+            if count >= crate::MAX_ITEM_LOCATIONS {
                 return Err(TaskError::LocationLimitExceeded);
             }
             insert_edge(c, id, parent, count == 0)?;
@@ -228,6 +259,9 @@ pub(crate) fn create_topic_item(
     store
         .lock()?
         .with_transaction(TransactionBehavior::Immediate, |tx| {
+            if let Some(existing) = find_topic(tx.connection(), config)? {
+                return Ok(existing);
+            }
             let result = insert(tx.connection(), item, now)?;
             associate(tx.connection(), &result.id, config)?;
             Ok(result)
@@ -264,17 +298,25 @@ pub(crate) fn retitle_item(
     store: &SqliteTaskStore,
     item: &WorkItemId,
     title: &str,
+    expected_revision: u64,
 ) -> Result<WorkItem, TaskError> {
+    if title.trim().is_empty() {
+        return Err(TaskError::InvalidInput("title must not be empty".into()));
+    }
+    let expected = i64::try_from(expected_revision).map_err(|_| TaskError::RevisionConflict)?;
     let now = store.clock.now().to_rfc3339();
     store
         .lock()?
         .with_transaction(TransactionBehavior::Immediate, |tx| {
             let conn = tx.connection();
             fetch(conn, item)?;
-            conn.execute(
-                "UPDATE work_items SET title=?1,revision=revision+1,updated_at=?2 WHERE id=?3",
-                params![title, now, item.0.to_string()],
+            let changed = conn.execute(
+                "UPDATE work_items SET title=?1,revision=revision+1,updated_at=?2 WHERE id=?3 AND revision=?4",
+                params![title, now, item.0.to_string(), expected],
             )?;
+            if changed == 0 {
+                return Err(TaskError::RevisionConflict);
+            }
             fetch(conn, item)
         })
 }

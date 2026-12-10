@@ -1,0 +1,81 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-package-registry-list",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "marker": "2e872263e12593bf0c92feeb8cad3a84609a638af7515696ed3356631249a6d8"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "registered package registry: synthetic\n",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"registries\":[{\"defaultBranch\":\"main\",\"id\":\"synthetic\",\"registeredAt\":\"2026-06-16T00:00:00Z\",\"updatedAt\":\"2026-06-16T00:00:00Z\",\"url\":\"https:\\/\\/github.com\\/example\\/synthetic\"}]}\n",
+        "stderr": "",
+        "events": [
+          {
+            "registries": [
+              {
+                "defaultBranch": "main",
+                "id": "synthetic",
+                "registeredAt": "2026-06-16T00:00:00Z",
+                "updatedAt": "2026-06-16T00:00:00Z",
+                "url": "https://github.com/example/synthetic"
+              }
+            ]
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "marker": "2e872263e12593bf0c92feeb8cad3a84609a638af7515696ed3356631249a6d8",
+          "registries.json": "79ff22d944bebcbba70524ef33378de8b023e1477bc9912f3b8776f33ac1cca1"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

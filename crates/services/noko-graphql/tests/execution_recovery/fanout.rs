@@ -22,6 +22,7 @@ fn recovery_selects_republished_local_and_external_fanout() {
             target_step_id: StepId::new("entry").unwrap(),
             external: None,
             read_only: true,
+            cross_workflow: false,
         }),
         ..Default::default()
     };

@@ -84,18 +84,29 @@ fn assert_not_admitted(output: &Output) {
     );
 }
 
+/// Item 4: the failure names the missing runner, never a placeholder path or
+/// the generic execution failure.
+fn assert_missing_runner(output: &Output) {
+    assert_not_admitted(output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no Apple container runner"), "{stderr}");
+    assert!(stderr.contains("[sandbox.apple_container]"), "{stderr}");
+    assert!(!stderr.contains("/noko-apple-container"), "{stderr}");
+    assert!(!stderr.contains("Workflow execution failed"), "{stderr}");
+}
+
 #[test]
 fn run_apple_default_without_admission_exit_125() {
     let h = Harness::new();
     h.register_apple();
-    assert_not_admitted(&h.run(DEFAULT_WORKFLOW));
+    assert_missing_runner(&h.run(DEFAULT_WORKFLOW));
     h.assert_no_session();
 }
 
 #[test]
 fn run_apple_concrete_runtime_without_admission_exit_125() {
     let h = Harness::new();
-    assert_not_admitted(&h.run(CONCRETE_WORKFLOW));
+    assert_missing_runner(&h.run(CONCRETE_WORKFLOW));
     h.assert_no_session();
 }
 

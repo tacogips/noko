@@ -1,0 +1,16 @@
+{
+  "baseline_matches": false,
+  "design_baseline": "53f3a229",
+  "digests": {
+    "crates/tooling/noko-formal-harness/src/interop/normalize.rs": "9b351f481ea9eb5f2853963711536bd9e3898689c248ac9f491e5e1c77c4be5b",
+    "scripts/interop/capture.sh": "52870b630f67642905448433de94ef63984d545a91336e5c5898101259b71d60",
+    "scripts/interop/scenarios/history.sh": "b8264e00266c9842700b722068ab1b0bbdc150e28584879c80e20539153b082a",
+    "scripts/interop/scenarios/package.sh": "c0fffe4566b40b988c129fc557c438fc1de62a6c126717761c6952f068fb4c9f",
+    "scripts/interop/scenarios/session.sh": "18568e198f827a53c4da3f2f773a37f16ca4f538147e5511f4fbe01abec9d2c5"
+  },
+  "noko_version": "noko 0.1.0 (aarch64-apple-darwin, rust, 8c991eee9092)",
+  "riela_binary": "/opt/homebrew/Caskroom/riela/0.3.13/riela",
+  "riela_binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+  "riela_commit": "1ef4e014f076884356fb6bab608ac72bef31b64c",
+  "riela_version": "0.3.13"
+}

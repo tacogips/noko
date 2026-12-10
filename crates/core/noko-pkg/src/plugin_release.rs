@@ -51,6 +51,7 @@ pub struct VerifiedPluginRelease {
     manifest: String,
     archive: ArchiveEntry,
     catalog_serial: u64,
+    signature_sha256: [u8; 32],
 }
 
 impl VerifiedPluginRelease {
@@ -74,6 +75,10 @@ impl VerifiedPluginRelease {
     }
     pub fn archive(&self) -> &ArchiveEntry {
         &self.archive
+    }
+    /// SHA-256 digest of the successfully verified signature bytes.
+    pub fn signature_sha256(&self) -> [u8; 32] {
+        self.signature_sha256
     }
     pub fn catalog_serial(&self) -> u64 {
         self.catalog_serial
@@ -238,6 +243,11 @@ fn verify_item(item: &Value, trust: &CatalogTrust) -> Result<VerifiedPluginRelea
     if release.registry_id != trust.registry_id {
         return Err(ReleaseError::RegistryMismatch);
     }
+    if release.registry_id != crate::trust_root::OFFICIAL_REGISTRY_ID
+        && crate::trust_root::RESERVED_OFFICIAL_IDS.contains(&release.plugin_id.as_str())
+    {
+        return Err(ReleaseError::RegistryMismatch);
+    }
     if release.target != "any"
         && release.target != format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
     {
@@ -259,36 +269,59 @@ fn verify_item(item: &Value, trust: &CatalogTrust) -> Result<VerifiedPluginRelea
     if release.archive_sha256 != archive.archive_sha256 {
         return Err(ReleaseError::ArchiveMismatch);
     }
-    if release.catalog_serial < trust.min_serial {
+    if release.catalog_serial
+        < trust.min_serial.max(
+            if trust.registry_id == crate::trust_root::OFFICIAL_REGISTRY_ID {
+                crate::trust_root::OFFICIAL_MIN_SERIAL
+            } else {
+                0
+            },
+        )
+    {
         return Err(ReleaseError::Rollback);
     }
-    let message = format!(
-        "noko-plugin-release-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
-        release.registry_id,
-        release.plugin_id,
-        release.version,
-        release.target,
-        release.manifest_sha256,
-        release.archive_sha256,
-        release.catalog_serial
-    );
-    let trusted = release.signatures.iter().any(|sig| {
-        if sig.algorithm != "ed25519" {
-            return false;
-        }
-        let Ok(bytes) = decode_hex::<64>(&sig.signature) else {
-            return false;
-        };
-        trust.keys.iter().any(|key| {
-            key.key_id == sig.key_id
-                && signature::UnparsedPublicKey::new(&signature::ED25519, key.bytes)
-                    .verify(message.as_bytes(), &bytes)
-                    .is_ok()
-        })
-    });
-    if !trusted {
-        return Err(ReleaseError::Untrusted);
+    let message = crate::release_sign::ReleaseMetadata {
+        registry_id: release.registry_id.clone(),
+        plugin_id: release.plugin_id.clone(),
+        version: release.version.clone(),
+        target: release.target.clone(),
+        manifest_sha256: release.manifest_sha256.clone(),
+        archive_sha256: release.archive_sha256.clone(),
+        catalog_serial: release.catalog_serial,
     }
+    .canonical_bytes()?;
+    // An operator-supplied CatalogTrust must never replace the official anchor.
+    let official;
+    let trust = if trust.registry_id == crate::trust_root::OFFICIAL_REGISTRY_ID {
+        official = crate::trust_root::official_trust();
+        &official
+    } else {
+        trust
+    };
+    let verified_signature = release
+        .signatures
+        .iter()
+        .find_map(|sig| {
+            if sig.algorithm != "ed25519" {
+                return None;
+            }
+            let Ok(bytes) = decode_hex::<64>(&sig.signature) else {
+                return None;
+            };
+            trust
+                .keys
+                .iter()
+                .any(|key| {
+                    key.key_id == sig.key_id
+                        && signature::UnparsedPublicKey::new(&signature::ED25519, key.bytes)
+                            .verify(&message, &bytes)
+                            .is_ok()
+                })
+                .then_some(bytes)
+        })
+        .ok_or(ReleaseError::Untrusted)?;
+    let mut signature_sha256 = [0; 32];
+    signature_sha256.copy_from_slice(digest::digest(&digest::SHA256, &verified_signature).as_ref());
     Ok(VerifiedPluginRelease {
         registry_id: release.registry_id,
         plugin_id: release.plugin_id,
@@ -298,6 +331,7 @@ fn verify_item(item: &Value, trust: &CatalogTrust) -> Result<VerifiedPluginRelea
         manifest: release.manifest,
         archive,
         catalog_serial: release.catalog_serial,
+        signature_sha256,
     })
 }
 

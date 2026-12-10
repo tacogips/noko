@@ -5,16 +5,17 @@ use std::{path::Path, sync::Arc};
 
 use noko_procrun::CommandSpec;
 use noko_sandbox::{
-    ContainerInventory, ContainerRegistry, ContainerRuntime, EnvMap, NetworkPolicy, SandboxBackend,
-    WorkflowContainer, validate_sandbox_policy,
+    ContainerInventory, ContainerRegistry, ContainerRuntime, EnvMap, GuestSettings, NetworkPolicy,
+    SandboxBackend, WorkflowContainer, container_node_settings, validate_sandbox_policy,
 };
 use noko_workflow::{
+    guest_bundle::{GUEST_BUNDLE_ROOT, GuestBundle, bundle_relative},
     instance::sandbox::{Backend, Network, Sandbox},
     model::execution::{decode_command, decode_container},
 };
 use serde_json::Value;
 
-use crate::{NativeAdapter, NativeHostConfig};
+use crate::{NativeAdapter, NativeHostConfig, stdio_framing::StdioKind};
 
 /// Rejection while binding a native node to host authority.
 #[derive(Debug, PartialEq, Eq)]
@@ -23,6 +24,8 @@ pub enum NativeBindError {
     AppleContainerUnsupported,
     /// The node or host policy failed validation.
     Invalid(String),
+    /// A `container` node type also set `sandbox.container`: two selectors name the runtime.
+    ConflictingContainerSelectors,
 }
 
 impl From<String> for NativeBindError {
@@ -42,6 +45,9 @@ impl std::fmt::Display for NativeBindError {
         match self {
             Self::AppleContainerUnsupported => f.write_str("Apple Container is not admitted"),
             Self::Invalid(message) => f.write_str(message),
+            Self::ConflictingContainerSelectors => f.write_str(
+                "nodeType 'container' conflicts with sandbox.container: set only one container selector",
+            ),
         }
     }
 }
@@ -117,6 +123,7 @@ fn bind_native_node_inner(
         .and_then(Value::as_str)
         .ok_or("node type required")?;
     let registry = || ContainerRegistry::load(&config.host.app_root).map_err(|e| e.to_string());
+    let templated;
     let (target, path, args, environment, dir) = match kind {
         "container" => {
             if config.policy.backend != SandboxBackend::Container
@@ -146,8 +153,14 @@ fn bind_native_node_inner(
                 apple_admitted,
             )?;
             if sandbox.as_ref().is_some_and(|s| s.container.is_some()) {
-                return Err("multiple container selectors are unsupported".into());
+                return Err(NativeBindError::ConflictingContainerSelectors);
             }
+            // The authored limits and guest paths; the working directory is
+            // inside the image, so it is no host policy path.
+            let (limits, guest) = container_node_settings(&execution, config.container_limits)?;
+            config.container_limits = limits;
+            templated = true;
+            let target = target.with_guest(guest);
             let (path, args) = execution
                 .command
                 .split_first()
@@ -157,7 +170,7 @@ fn bind_native_node_inner(
                 path.clone(),
                 args.to_vec(),
                 execution.environment,
-                execution.working_directory,
+                None::<String>,
             )
         }
         "command" => {
@@ -191,12 +204,21 @@ fn bind_native_node_inner(
             if (config.policy.backend == SandboxBackend::Container) != target.is_some() {
                 return Err("container policy and declaration disagree".into());
             }
+            // Arguments and environment values of a container command are
+            // templates, as in Riela; the executable never is.
+            templated = target.is_some();
+            let (target, directory) = deliver_bundle(
+                payload,
+                target,
+                &execution.executable,
+                execution.working_directory,
+            )?;
             (
                 target,
                 execution.executable,
                 execution.arguments,
                 execution.environment,
-                execution.working_directory,
+                directory,
             )
         }
         _ => return Err("unsupported native node type".into()),
@@ -225,7 +247,7 @@ fn bind_native_node_inner(
     }) {
         return Err("sandbox read-only and writable paths overlap".into());
     }
-    let admitted = (config.command)();
+    let mut admitted = (config.command)();
     if admitted.path != Path::new(&path)
         || admitted.args != args
         || admitted
@@ -234,6 +256,15 @@ fn bind_native_node_inner(
             .is_some_and(|dir| dir != &config.policy.working_dir)
     {
         return Err("guest command differs from host admission".into());
+    }
+    // Only arguments and environment values are rendered.
+    if templated && admitted.path.as_os_str().to_string_lossy().contains("{{") {
+        return Err("the container executable cannot be a template".into());
+    }
+    // A container guest may name an executable the image resolves, such as
+    // `node`; the launcher's own command has an absolute path.
+    if kind == "container" && !admitted.path.is_absolute() {
+        admitted.path = Path::new("/").join(&admitted.path);
     }
     admitted.validate().map_err(|e| e.to_string())?;
     #[cfg(unix)]
@@ -263,7 +294,47 @@ fn bind_native_node_inner(
         spec
     });
     config.container = target;
-    Ok(NativeAdapter::new(config))
+    let adapter = NativeAdapter::new(config);
+    Ok(match (templated, kind) {
+        (true, "container") => adapter.with_kind(StdioKind::Container).with_templates(),
+        (true, _) => adapter.with_templates(),
+        (false, _) => adapter,
+    })
+}
+
+/// Attach the verified bundle files of a command payload to its container.
+/// The returned directory is the remaining host working directory, if any.
+fn deliver_bundle(
+    payload: &Value,
+    target: Option<noko_sandbox::ResolvedContainer>,
+    executable: &str,
+    directory: Option<String>,
+) -> Result<(Option<noko_sandbox::ResolvedContainer>, Option<String>), NativeBindError> {
+    let in_bundle = |path: &str| path == GUEST_BUNDLE_ROOT || bundle_relative(path).is_some();
+    let bundle = GuestBundle::from_payload(payload).map_err(|error| error.to_string())?;
+    let Some(bundle) = bundle else {
+        if in_bundle(executable) || directory.as_deref().is_some_and(in_bundle) {
+            return Err("the command names bundle files that were not admitted".into());
+        }
+        return Ok((target, directory));
+    };
+    let target = target.ok_or("bundle files are delivered only into a container")?;
+    if target.runtime() == ContainerRuntime::AppleContainer {
+        return Err("bundle files are delivered only through Docker or Podman".into());
+    }
+    if bundle_relative(executable).is_some_and(|path| bundle.file(path).is_none()) {
+        return Err("the command executable is not an admitted bundle file".into());
+    }
+    let (guest_directory, host_directory) = match directory {
+        Some(path) if in_bundle(&path) => (Some(path), None),
+        other => (None, other),
+    };
+    let guest = GuestSettings {
+        working_dir: guest_directory,
+        bundle: Some(Arc::new(bundle)),
+        ..target.guest().clone()
+    };
+    Ok((Some(target.with_guest(guest)), host_directory))
 }
 
 fn resolved(

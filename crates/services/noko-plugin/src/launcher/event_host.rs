@@ -32,19 +32,27 @@ pub struct EventPluginHost {
     stores: Vec<PluginStore>,
     admission: PluginAdmission,
     host: PluginLaunchHost,
+    authorizer: Arc<EventLaunchAuthorizer>,
 }
+
+/// Authorizes an event executable under its declared host scopes.
+pub type EventLaunchAuthorizer = dyn Fn(&PluginId, &std::path::Path, &[String]) -> Result<Box<dyn Send>, PluginLaunchError>
+    + Send
+    + Sync;
 impl EventPluginHost {
     pub fn new(
         registry: PluginInvocationRegistry,
         stores: Vec<PluginStore>,
         admission: PluginAdmission,
         host: PluginLaunchHost,
+        authorizer: Arc<EventLaunchAuthorizer>,
     ) -> Self {
         Self {
             registry,
             stores,
             admission,
             host,
+            authorizer,
         }
     }
     pub fn registry(&self) -> &PluginInvocationRegistry {
@@ -110,8 +118,23 @@ impl EventPluginHost {
                     }
                 }
             });
-            let launcher =
-                PluginLauncher::new(&self.registry, &stores, &self.admission, &self.host);
+            let scopes = admitted
+                .manifest()
+                .events()
+                .iter()
+                .find(|event| event.name == request.hook)
+                .ok_or(PluginLaunchError::EntryUnavailable)?
+                .host_scopes
+                .clone();
+            let authorize =
+                |path: &std::path::Path| (self.authorizer)(&request.plugin, path, &scopes);
+            let launcher = PluginLauncher::new(
+                &self.registry,
+                &stores,
+                &self.admission,
+                &self.host,
+                &authorize,
+            );
             runtime.block_on(launcher.run_event_stream_inner(
                 store,
                 &request.plugin,

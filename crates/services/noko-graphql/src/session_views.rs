@@ -48,6 +48,32 @@ pub trait SessionViewSource: Send + Sync + 'static {
     ) -> Result<serde_json::Value, SessionViewError>;
 }
 
+/// Host-provided session list projection.
+pub trait SessionListSource: Send + Sync + 'static {
+    fn list(&self, input: serde_json::Value) -> Result<serde_json::Value, SessionViewError>;
+}
+/// Request-scoped session list source.
+pub struct SessionListProvider(pub Arc<dyn SessionListSource>);
+
+pub(crate) fn map_view_error(error: SessionViewError) -> async_graphql::Error {
+    async_graphql::Error::new(error.message).extend_with(|_, ext| ext.set("code", error.code))
+}
+
+pub(crate) fn check_view_access(ctx: &Context<'_>, scope: Scope) -> async_graphql::Result<()> {
+    let principal = ctx.data::<ExecutionPrincipal>()?;
+    let authenticated = ctx
+        .data_opt::<crate::operator::OperatorAuthentication>()
+        .is_some_and(|a| a.0);
+    if (!principal.locally_trusted() && !authenticated)
+        || principal.id().trim().is_empty()
+        || !principal.scope().allows(scope)
+    {
+        return Err(async_graphql::Error::new("scope_insufficient")
+            .extend_with(|_, ext| ext.set("code", "scope_insufficient")));
+    }
+    Ok(())
+}
+
 /// Request-scoped local session source.
 pub struct SessionViewProvider(pub Arc<dyn SessionViewSource>);
 
@@ -60,11 +86,7 @@ impl SessionViewQuery {
         session_id: &str,
         include_children: bool,
     ) -> async_graphql::Result<Json<serde_json::Value>> {
-        let principal = ctx.data::<ExecutionPrincipal>()?;
-        if !principal.locally_trusted() || !principal.scope().allows(Scope::Read) {
-            return Err(async_graphql::Error::new("scope_insufficient")
-                .extend_with(|_, ext| ext.set("code", "scope_insufficient")));
-        }
+        check_view_access(ctx, Scope::Read)?;
         ctx.data::<SessionViewProvider>()?
             .0
             .view(action, session_id, include_children)
@@ -78,6 +100,21 @@ impl SessionViewQuery {
 
 #[Object]
 impl SessionViewQuery {
+    async fn workflow_sessions(
+        &self,
+        ctx: &Context<'_>,
+        workflow: Option<String>,
+        status: Option<String>,
+        limit: Option<i32>,
+    ) -> async_graphql::Result<Json<serde_json::Value>> {
+        check_view_access(ctx, Scope::Read)?;
+        ctx.data::<SessionListProvider>()?
+            .0
+            .list(serde_json::json!({"workflow":workflow,"status":status,"limit":limit}))
+            .map(Json)
+            .map_err(map_view_error)
+    }
+
     async fn workflow_session(
         &self,
         ctx: &Context<'_>,
@@ -129,6 +166,44 @@ mod tests {
                 });
             }
             Ok(serde_json::json!({"action": format!("{action:?}"), "children": include_children}))
+        }
+    }
+
+    struct ListSource;
+    impl SessionListSource for ListSource {
+        fn list(&self, input: serde_json::Value) -> Result<serde_json::Value, SessionViewError> {
+            Ok(input)
+        }
+    }
+
+    #[tokio::test]
+    async fn all_session_queries_dispatch() {
+        let schema = Schema::new(SessionViewQuery, EmptyMutation, EmptySubscription);
+        for (query, field) in [
+            (
+                r#"{ workflowSessions(workflow: "flow") }"#,
+                "workflowSessions",
+            ),
+            (
+                r#"{ workflowSession(sessionId: "found") }"#,
+                "workflowSession",
+            ),
+            (r#"{ sessionHealth(sessionId: "found") }"#, "sessionHealth"),
+            (
+                r#"{ sessionProgress(sessionId: "found") }"#,
+                "sessionProgress",
+            ),
+        ] {
+            let result = schema
+                .execute(
+                    Request::new(query)
+                        .data(ExecutionPrincipal::for_test("owner", Scope::Read, true))
+                        .data(SessionViewProvider(Arc::new(Source)))
+                        .data(SessionListProvider(Arc::new(ListSource))),
+                )
+                .await;
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert!(result.data.into_json().unwrap()[field].is_object());
         }
     }
 

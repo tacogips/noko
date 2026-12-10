@@ -8,7 +8,7 @@ use std::{
         fs::{MetadataExt, PermissionsExt},
         net::UnixListener,
     },
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
@@ -50,6 +50,7 @@ impl Fixture {
             working_dir: work,
             read_paths: vec![],
             write_paths: vec![],
+            deny_write_paths: Vec::new(),
             credential_paths: vec![],
             environment: Default::default(),
         };
@@ -140,7 +141,10 @@ async fn exit_status_and_environment_are_confined() {
     );
     let (bytes, callback) = stdout_capture();
     let result = fixture
-        .run(CommandSpec::new("/usr/bin/env"), Some(callback))
+        .run(
+            CommandSpec::new(fixture.script("environment", "exec /usr/bin/env")),
+            Some(callback),
+        )
         .await
         .unwrap();
     assert_eq!(result.exit_code, 0);
@@ -174,13 +178,86 @@ async fn stdin_round_trips_and_large_output_streams_intact() {
     let fixture = Fixture::new();
     for input in [b"fixture stdin\n".to_vec(), vec![b'x'; 2 * 1024 * 1024]] {
         let (bytes, callback) = stdout_capture();
-        let mut command = CommandSpec::new("/bin/cat");
+        let mut command = CommandSpec::new(fixture.script("cat", "exec /bin/cat"));
         command.stdin = Some(input.clone());
         command.output_limit = None;
         let result = fixture.run(command, Some(callback)).await.unwrap();
         assert_eq!(result.exit_code, 0);
         assert_eq!(*bytes.lock().unwrap(), input);
     }
+}
+
+#[tokio::test]
+async fn explicit_cwd_read_grant_is_confined() {
+    let mut fixture = Fixture::new();
+    let cwd = fixture._temp.path().canonicalize().unwrap().join("granted");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join("data"), b"cwd grant\n").unwrap();
+    fixture.policy.read_paths.push(cwd.clone());
+    let script = fixture.script("read-cwd", "/bin/cat data");
+    let metadata = fs::metadata(&script).unwrap();
+    let runner = SystemProcessRunner;
+    let prepared = noko_sandbox::PreparedPluginCommandLaunch::prepare_with_cwd(
+        &fixture.policy,
+        &fixture.host,
+        CommandSpec::new(script),
+        Identity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        },
+        &runner,
+        CancellationToken::new(),
+        Some(&cwd),
+    )
+    .await
+    .unwrap();
+    let (bytes, callback) = stdout_capture();
+    let result = prepared
+        .run_with_command_environment(vec![], Some(callback), &runner, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(*bytes.lock().unwrap(), b"cwd grant\n");
+}
+
+#[tokio::test]
+async fn read_grant_around_plugin_root_keeps_it_read_only() {
+    let mut fixture = Fixture::new();
+    let cwd = fixture._temp.path().canonicalize().unwrap().join("project");
+    fs::create_dir(&cwd).unwrap();
+    let plugin_root = cwd.join("plugin");
+    fs::rename(&fixture.policy.working_dir, &plugin_root).unwrap();
+    fixture.policy.working_dir = plugin_root.clone();
+    fixture.policy.read_paths.push(cwd.clone());
+    fs::write(cwd.join("data"), b"cwd grant\n").unwrap();
+    let script = fixture.script(
+        "read-cwd",
+        "if echo blocked > plugin/blocked 2>/dev/null; then exit 42; fi\n/bin/cat data",
+    );
+    let metadata = fs::metadata(&script).unwrap();
+    let runner = SystemProcessRunner;
+    let prepared = noko_sandbox::PreparedPluginCommandLaunch::prepare_with_cwd(
+        &fixture.policy,
+        &fixture.host,
+        CommandSpec::new(script),
+        Identity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        },
+        &runner,
+        CancellationToken::new(),
+        Some(&cwd),
+    )
+    .await
+    .unwrap();
+    let (bytes, callback) = stdout_capture();
+    let result = prepared
+        .run_with_command_environment(vec![], Some(callback), &runner, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(*bytes.lock().unwrap(), b"cwd grant\n");
+    assert!(!plugin_root.join("blocked").exists());
 }
 
 #[tokio::test]
@@ -230,7 +307,8 @@ async fn tcp_and_plugin_socket_connections_are_denied() {
     let fixture = Fixture::new();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let mut tcp = CommandSpec::new("/usr/bin/nc");
+    let nc = fixture.script("nc", "exec /usr/bin/nc \"$@\"");
+    let mut tcp = CommandSpec::new(nc.clone());
     tcp.args = vec![
         "-z".into(),
         "-w".into(),
@@ -244,7 +322,7 @@ async fn tcp_and_plugin_socket_connections_are_denied() {
     fs::create_dir(socket.parent().unwrap()).unwrap();
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let mut unix = CommandSpec::new("/usr/bin/nc");
+    let mut unix = CommandSpec::new(nc);
     unix.args = vec![
         "-U".into(),
         "-w".into(),
@@ -258,11 +336,12 @@ async fn tcp_and_plugin_socket_connections_are_denied() {
 #[tokio::test]
 async fn sleep_obeys_deadline() {
     let fixture = Fixture::new();
-    let mut command = CommandSpec::new("/bin/sleep");
+    let sleep = fixture.script("sleep", "exec /bin/sleep \"$@\"");
+    let mut command = CommandSpec::new(&sleep);
     command.args.push("30".into());
     let deadline = SystemTime::now() + Duration::from_secs(12);
     command.deadline = Some(deadline.into());
-    let metadata = fs::metadata(Path::new("/bin/sleep")).unwrap();
+    let metadata = fs::metadata(&sleep).unwrap();
     let runner = SystemProcessRunner;
     let prepared = prepare_plugin_command_launch(
         &fixture.policy,
@@ -287,4 +366,43 @@ async fn sleep_obeys_deadline() {
         .await;
     assert!(matches!(result, Err(ProcrunError::Timeout)));
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn state_writer_cannot_replace_another_launchs_staged_executable() {
+    use noko_sandbox::StagedExecutable;
+
+    let fixture = Fixture::new();
+    let victim = fixture.script("victim", "printf verified");
+    let metadata = fs::metadata(&victim).unwrap();
+    let staged = StagedExecutable::create(
+        &victim,
+        Identity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        },
+        &fixture.host.app_root,
+    )
+    .unwrap();
+    let attacker = fixture.script(
+        "attacker",
+        "printf permitted > \"$2/written\"\nrm -f \"$1\" 2>/dev/null || true\nprintf swapped > \"$1\" 2>/dev/null || true\nexit 0",
+    );
+    let mut command = CommandSpec::new(attacker);
+    command
+        .args
+        .push(staged.path().to_str().unwrap().to_owned());
+    command
+        .args
+        .push(fixture.host.state_dir.to_str().unwrap().to_owned());
+    let result = fixture.run(command, None).await.unwrap();
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(
+        fs::read(fixture.host.state_dir.join("written")).unwrap(),
+        b"permitted"
+    );
+    assert_eq!(
+        fs::read(staged.path()).unwrap(),
+        b"#!/bin/sh\nprintf verified\n"
+    );
 }

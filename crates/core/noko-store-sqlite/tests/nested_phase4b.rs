@@ -65,6 +65,7 @@ fn message(key: &InvocationKey) -> WorkflowMessage {
         payload: json!({"result": 1}),
         created_order: 1,
         created_at: Utc.timestamp_opt(1, 0).unwrap(),
+        transition_condition: None,
     }
 }
 
@@ -399,4 +400,22 @@ fn strict_read_only_reads_live_wal_without_mutating_root() {
     drop(read_only);
     assert_eq!(files(), before);
     drop(writer);
+}
+
+#[test]
+fn delivered_invocation_rejects_child_effects() {
+    let root = tempfile::tempdir().unwrap();
+    let req = reservation();
+    let store = open(&root);
+    store.reserve(&req).unwrap();
+    store
+        .transaction(|tx| {
+            noko_store_sqlite::journal::advance(tx, &req.key, NestedInvocationPhase::Delivered)?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        store.ensure_child_allowed(&req.key),
+        Err(StoreError::InvocationConflict)
+    ));
 }

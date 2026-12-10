@@ -9,6 +9,7 @@ pub(crate) fn initialize(c: &Connection) -> Result<()> {
  CREATE TABLE IF NOT EXISTS libraries(name TEXT PRIMARY KEY);
  CREATE TABLE IF NOT EXISTS notebooks(library TEXT NOT NULL REFERENCES libraries(name), name TEXT NOT NULL, PRIMARY KEY(library,name));
  CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY, library TEXT NOT NULL, notebook TEXT NOT NULL, title TEXT NOT NULL, slug TEXT NOT NULL, body_markdown TEXT NOT NULL, provenance TEXT NOT NULL, read_only INTEGER NOT NULL, category TEXT NOT NULL, revision INTEGER NOT NULL, topic TEXT, FOREIGN KEY(library,notebook) REFERENCES notebooks(library,name));
+ CREATE INDEX IF NOT EXISTS notes_lookup_key ON notes(library,notebook,topic,slug,category);
  CREATE TABLE IF NOT EXISTS note_tags(note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, class TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(note_id,class,value));
  CREATE TABLE IF NOT EXISTS note_links(src TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, dst TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, kind TEXT NOT NULL CHECK(kind IN ('link','derived-from')), PRIMARY KEY(src,dst,kind));
  CREATE TABLE IF NOT EXISTS attachments(sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL, media_type TEXT NOT NULL);

@@ -122,6 +122,7 @@ fn encoded_input_key_is_never_emitted_as_an_issued_token() {
         "api-keys create",
         true,
         false,
-    );
+    )
+    .unwrap();
     assert!(!output.contains("custom"));
 }

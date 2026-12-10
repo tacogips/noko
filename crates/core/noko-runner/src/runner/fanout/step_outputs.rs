@@ -13,6 +13,26 @@ pub fn configure_local_wave(
     parent: &SessionSnapshot,
     callee: Option<&noko_session::PinnedCallee>,
 ) -> Result<(), WaveError> {
+    configure(wave, declaration, parent, callee, false)
+}
+
+/// Pin a cross-workflow call, which has its own depth bound and output mapping.
+pub(crate) fn configure_cross_wave(
+    wave: &mut LocalFanoutWave,
+    declaration: &FanoutDeclaration,
+    parent: &SessionSnapshot,
+    callee: &noko_session::PinnedCallee,
+) -> Result<(), WaveError> {
+    configure(wave, declaration, parent, Some(callee), true)
+}
+
+fn configure(
+    wave: &mut LocalFanoutWave,
+    declaration: &FanoutDeclaration,
+    parent: &SessionSnapshot,
+    callee: Option<&noko_session::PinnedCallee>,
+    cross_workflow: bool,
+) -> Result<(), WaveError> {
     let variables = parent
         .variables
         .as_object()
@@ -67,6 +87,26 @@ pub fn configure_local_wave(
     }
     let declaration_digest = noko_session::dispatch_digest(&declaration_json);
     let variables_digest = noko_session::dispatch_digest(&parent.variables);
+    let chain = super::external::external_nested::chain(parent)
+        .map_err(|_| WaveError::InvalidBranchInput)?;
+    let depth = if callee.is_some() {
+        chain.len() + 1
+    } else {
+        chain.len().max(1)
+    };
+    let maximum = if callee.is_some() && !cross_workflow {
+        noko_session::MAX_EXTERNAL_DEPTH
+    } else {
+        noko_session::MAX_CROSS_WORKFLOW_DEPTH
+    };
+    if depth > maximum as usize {
+        return Err(WaveError::InvalidBranchInput);
+    }
+    let parent_pin_digest = if depth > 1 {
+        Some(noko_session::dispatch_digest(&serde_json::json!(chain)))
+    } else {
+        None
+    };
     for branch in &mut wave.branches {
         let metadata = &branch.reservation.metadata;
         let read_ids = |key: &str| -> Result<Vec<String>, WaveError> {
@@ -92,7 +132,17 @@ pub fn configure_local_wave(
             variables_digest: variables_digest.clone(),
             step_outputs: outputs.clone(),
             declaration_digest: declaration_digest.clone(),
+            shared_workspace: declaration
+                .write_ownership
+                .as_ref()
+                .is_some_and(|ownership| {
+                    ownership.mode
+                        == noko_workflow::fanout::FanoutWriteOwnershipMode::SharedWorkspace
+                }),
+            cross_workflow,
             callee: callee.cloned(),
+            depth: depth as u32,
+            parent_pin_digest: parent_pin_digest.clone(),
         };
         branch.reservation.metadata = dispatch.to_metadata();
     }
@@ -165,5 +215,50 @@ mod tests {
             configure_local_wave(&mut wave, &decl, &parent, None),
             Err(WaveError::MissingStepOutput)
         ));
+    }
+    #[test]
+    fn shared_workspace_is_pinned_in_dispatch() {
+        let (parent, mut wave, mut decl) = setup();
+        decl.write_ownership = Some(noko_workflow::fanout::FanoutWriteOwnership {
+            mode: noko_workflow::fanout::FanoutWriteOwnershipMode::SharedWorkspace,
+            paths: vec![],
+            directories: vec![],
+        });
+        configure_local_wave(&mut wave, &decl, &parent, None).unwrap();
+        let dispatch = noko_session::LocalFanoutDispatch::from_metadata(
+            &wave.branches[0].reservation.metadata,
+        )
+        .unwrap();
+        assert!(dispatch.shared_workspace);
+    }
+    #[test]
+    fn external_nested_dispatch_pins_depth_and_parent_chain_digest() {
+        let (mut parent, mut wave, decl) = setup();
+        let pin = noko_session::PinnedCallee {
+            workflow_id: WorkflowId::new("outer").unwrap(),
+            entry_step_id: StepId::new("entry").unwrap(),
+            definition_digest: "a".repeat(64),
+            authority: "owner".into(),
+        };
+        parent.metadata = json!({"externalRootWorkflowId":"root", "externalPinChain":[pin]});
+        let next = noko_session::PinnedCallee {
+            workflow_id: WorkflowId::new("inner").unwrap(),
+            entry_step_id: StepId::new("entry").unwrap(),
+            definition_digest: "b".repeat(64),
+            authority: "owner".into(),
+        };
+        configure_local_wave(&mut wave, &decl, &parent, Some(&next)).unwrap();
+        let dispatch = noko_session::LocalFanoutDispatch::from_metadata(
+            &wave.branches[0].reservation.metadata,
+        )
+        .unwrap();
+        assert_eq!(dispatch.depth, 2);
+        assert_eq!(
+            dispatch.parent_pin_digest,
+            Some(noko_session::dispatch_digest(
+                &parent.metadata["externalPinChain"]
+            ))
+        );
+        assert_eq!(dispatch.callee, Some(next));
     }
 }

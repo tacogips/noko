@@ -35,6 +35,7 @@ impl Fixture {
             working_dir: work,
             read_paths: vec![],
             write_paths: vec![],
+            deny_write_paths: Vec::new(),
             credential_paths: vec![],
             environment: HashMap::new(),
         };
@@ -117,6 +118,57 @@ fn routes_rules_to_exact_roots_and_safe_literals() {
     assert!(!profile.contains("mach-lookup"));
     assert!(literal(Path::new("/invalid\nfixture")).is_err());
     assert!(literal(Path::new("not-absolute")).is_err());
+}
+
+#[test]
+fn nested_write_denies_are_rendered_after_write_grants() {
+    let mut fixture = Fixture::new();
+    let deny = fixture.policy.working_dir.join("config");
+    fixture.policy.deny_write_paths.push(deny.clone());
+    let profile = fixture.profile();
+    let allow = format!(
+        "(allow file-write* (subpath {}))",
+        literal(&fixture.policy.working_dir).unwrap()
+    );
+    let deny_rule = format!("(deny file-write* (subpath {}))", literal(&deny).unwrap());
+    assert!(profile.find(&deny_rule).unwrap() > profile.find(&allow).unwrap());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn real_seatbelt_denies_nested_writes_and_allows_sibling() {
+    let mut fixture = Fixture::new();
+    let root = fixture.policy.working_dir.clone();
+    for name in ["config", "config.worktree"] {
+        fs::write(root.join(name), b"original").unwrap();
+    }
+    for name in ["hooks", "info", "objects"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    fixture.policy.deny_write_paths = ["config", "config.worktree", "hooks", "info"]
+        .into_iter()
+        .map(|name| root.join(name))
+        .collect();
+    for path in [
+        root.join("config"),
+        root.join("config.worktree"),
+        root.join("hooks/new"),
+        root.join("info/new"),
+    ] {
+        let result = fixture
+            .run("/usr/bin/touch", &[path.to_str().unwrap()])
+            .await;
+        assert_ne!(result.exit_code, 0, "{}", path.display());
+    }
+    let sibling = root.join("objects/new");
+    assert_eq!(
+        fixture
+            .run("/usr/bin/touch", &[sibling.to_str().unwrap()])
+            .await
+            .exit_code,
+        0
+    );
+    assert!(sibling.exists());
 }
 
 #[cfg(unix)]
@@ -295,6 +347,7 @@ async fn real_seatbelt_only_plugin_profile_reaches_the_dedicated_local_socket() 
         loop {
             match peer.accept() {
                 Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
                     stream.write_all(b"invented plugin reply\n").unwrap();
                     return;
                 }
@@ -384,4 +437,30 @@ fn general_command_denies_ipc_and_network_and_retains_owner_denies() {
             "(deny network-outbound (local unix-socket (literal {path})))"
         )));
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn system_curl_reaches_loopback_when_egress_is_allowed() {
+    use std::io::{Read as _, Write as _};
+    let mut fixture = Fixture::new();
+    fixture.policy.network = NetworkPolicy::EgressAllowed;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/probe", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 1024];
+        let _ = stream.read(&mut request).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .unwrap();
+    });
+    let result = fixture
+        .run(
+            "/usr/bin/curl",
+            &["--silent", "--show-error", "--noproxy", "*", &url],
+        )
+        .await;
+    assert_eq!(result.stdout, b"ok", "{result:?}");
+    server.join().unwrap();
 }

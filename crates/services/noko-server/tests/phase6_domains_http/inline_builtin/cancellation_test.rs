@@ -23,6 +23,9 @@ struct NativeFixture {
     unverified: bool,
 }
 impl NativeHost for NativeFixture {
+    fn allow_legacy_unqualified_inputs(&self) -> bool {
+        true
+    }
     fn inputs(&self, _: &NodeId) -> Result<NativeInputs, ExecutionRejection> {
         let mut inventory = ContainerInventory::default();
         inventory
@@ -58,6 +61,7 @@ impl NativeHost for NativeFixture {
                     working_dir: self.root.join("work"),
                     read_paths: vec![],
                     write_paths: vec![],
+                    deny_write_paths: Vec::new(),
                     credential_paths: vec![],
                     environment: Default::default(),
                 },
@@ -406,7 +410,15 @@ async fn cancellation_fixture(unverified: bool) {
         native: noko_server::builtin_execution::NativeServerConfig {
             #[cfg(target_os = "linux")]
             linux_brokers: BTreeMap::new(),
-            nodes: [(native_id, second.config)].into_iter().collect(),
+            nodes: [(
+                noko_server::builtin_execution::NativeNodeKey {
+                    workflow: WorkflowId::new("default").unwrap(),
+                    node: native_id,
+                },
+                second.config,
+            )]
+            .into_iter()
+            .collect(),
             inventory: native
                 .inputs(&NodeId::new("native").unwrap())
                 .unwrap()

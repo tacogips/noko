@@ -48,6 +48,7 @@ fn real_store_tasks_follow_primary_topic_and_paging_and_graph() {
                 allow_delegate_nodes: None,
                 sandbox_ceiling: TopicSandboxCeiling::default(),
                 preferred_workflows: vec![],
+                autonomous_pool: None,
             })
             .unwrap();
         store.set_topic_config(&item, config).unwrap();

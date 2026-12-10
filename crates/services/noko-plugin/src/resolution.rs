@@ -52,6 +52,14 @@ impl ResolvedWorkflowAction {
             Self::External(action) => action.workflow_id(),
         }
     }
+
+    /// Published input schema for built-in actions, if one exists.
+    pub fn builtin_input_schema(&self) -> Option<serde_json::Value> {
+        match self {
+            Self::Builtin(id) => catalog::builtin_input_schema(id),
+            Self::External(_) => None,
+        }
+    }
 }
 
 /// A manifest-pinned external workflow action, independent of caller arguments.
@@ -92,6 +100,16 @@ impl ResolvedAction {
 
     pub(crate) fn executable_identity(&self) -> noko_fsafe::Identity {
         self.executable_identity
+    }
+
+    pub(crate) fn executable_digest(
+        &self,
+    ) -> Result<crate::registry::ManifestDigest, PluginResolutionError> {
+        self.admitted
+            .action(self.action_name())
+            .ok_or(PluginResolutionError::RegistrationUnavailable)?
+            .binary_digest()
+            .map_err(|_| PluginResolutionError::RegistrationUnavailable)
     }
 
     pub(crate) fn storage_paths(&self) -> &PluginStoragePaths {
@@ -182,6 +200,14 @@ impl ResolvedCommand {
 
     pub(crate) fn executable_identity(&self) -> noko_fsafe::Identity {
         self.executable.identity()
+    }
+
+    pub(crate) fn executable_digest(
+        &self,
+    ) -> Result<crate::registry::ManifestDigest, PluginResolutionError> {
+        self.executable
+            .binary_digest()
+            .map_err(|_| PluginResolutionError::RegistrationUnavailable)
     }
 
     pub(crate) fn plugin_root(&self) -> &Path {
@@ -395,6 +421,12 @@ impl<'a> PluginResolver<'a> {
         } else {
             PluginResolutionError::NotFound
         })?;
+        if record.trust_tier().is_none() {
+            PluginLifecycle::new(store, self.admission)
+                .migrate_legacy(record.id())
+                .map_err(|_| PluginResolutionError::RegistrationUnavailable)?;
+            return self.resolve_command(name);
+        }
         let admitted = PluginLifecycle::new(store, self.admission)
             .admit_record(record)
             .map_err(|_| PluginResolutionError::RegistrationUnavailable)?;
@@ -425,8 +457,7 @@ impl<'a> PluginResolver<'a> {
         input: &str,
         manifest_action: bool,
     ) -> Result<ResolvedWorkflowAction, PluginResolutionError> {
-        let slug = canonical_slug(input)?;
-        let workflow_id = format!("noko/{slug}");
+        let workflow_id = canonical_workflow_id(input)?;
         if !(manifest_action && workflow_id == "noko/web-collect")
             && let Ok(index) = BUILTIN_WORKFLOW_IDS.binary_search(&workflow_id.as_str())
         {
@@ -442,7 +473,13 @@ impl<'a> PluginResolver<'a> {
             .map(|store| read_registry(store).map(|snapshot| (store, snapshot)))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let selected = self.find_candidate(slug, &snapshots)?;
+        let selected = self.find_candidate(&workflow_id, &snapshots)?;
+        if selected.record.trust_tier().is_none() {
+            PluginLifecycle::new(selected.store, self.admission)
+                .migrate_legacy(selected.record.id())
+                .map_err(|_| PluginResolutionError::RegistrationUnavailable)?;
+            return self.resolve_inner(input, manifest_action);
+        }
         require_official_binding(&workflow_id, selected.record.id(), &selected.action)?;
         let admitted = PluginLifecycle::new(selected.store, self.admission)
             .admit_record(selected.record)
@@ -481,7 +518,7 @@ impl<'a> PluginResolver<'a> {
 
     fn find_candidate<'b>(
         &self,
-        slug: &str,
+        workflow_id: &str,
         snapshots: &'b [(&'a PluginStore, RegistrySnapshot)],
     ) -> Result<Candidate<'b>, PluginResolutionError> {
         let mut selected = None;
@@ -497,7 +534,7 @@ impl<'a> PluginResolver<'a> {
                     }
                 };
                 for (action_index, action) in manifest.actions().iter().enumerate() {
-                    if !action_matches(action, slug) {
+                    if !action_matches(action, workflow_id) {
                         continue;
                     }
                     if !record.enabled() {
@@ -534,11 +571,11 @@ fn read_registry(store: &PluginStore) -> Result<RegistrySnapshot, PluginResoluti
         .map_err(|_| PluginResolutionError::RegistryUnavailable)
 }
 
-fn action_matches(action: &Action, slug: &str) -> bool {
+fn action_matches(action: &Action, workflow_id: &str) -> bool {
     action
         .workflow_ids
         .iter()
-        .any(|id| canonical_slug(id).is_ok_and(|id| id == slug))
+        .any(|id| canonical_workflow_id(id).is_ok_and(|id| id == workflow_id))
 }
 
 /// Validate that a catalogued official workflow is bound to its designated action.
@@ -547,11 +584,12 @@ pub fn require_official_binding(
     id: &PluginId,
     action: &Action,
 ) -> Result<(), PluginResolutionError> {
-    if let Some(expected) = catalog::official_binding(workflow_id)
+    let canonical = canonical_workflow_id(workflow_id)?;
+    if let Some(expected) = catalog::official_binding(&canonical)
         && (id.as_str() != expected.plugin_id
             || action.name != expected.action
             || action.executable.shipped_binary_name() != Some(expected.executable)
-            || (workflow_id == "noko/web-collect" && !action.args.is_empty())
+            || (canonical == "noko/web-collect" && !action.args.is_empty())
             || action.host_scopes.len() != expected.declared_host_scopes.len()
             || !expected
                 .declared_host_scopes
@@ -561,6 +599,29 @@ pub fn require_official_binding(
         return Err(PluginResolutionError::OfficialBindingMismatch);
     }
     Ok(())
+}
+
+fn canonical_workflow_id(input: &str) -> Result<String, PluginResolutionError> {
+    let Some((namespace, slug)) = input.split_once('/') else {
+        return canonical_slug(input).map(|slug| format!("noko/{slug}"));
+    };
+    if matches!(namespace, "noko" | "riela" | "vemna" | "kaiba" | "apple") {
+        return canonical_slug(input).map(|slug| format!("noko/{slug}"));
+    }
+    let valid = |part: &str| {
+        part.len() <= 63
+            && part
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    if !valid(namespace) || !valid(slug) {
+        return Err(PluginResolutionError::InvalidIdentifier);
+    }
+    Ok(input.to_owned())
 }
 
 fn canonical_slug(input: &str) -> Result<&str, PluginResolutionError> {

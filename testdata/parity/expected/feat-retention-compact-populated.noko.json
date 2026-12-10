@@ -1,0 +1,1 @@
+{"/steps/2/stdout":"{\"applied\":false,\"stores\":[{\"bytes\":364544,\"freelist_count\":0,\"page_count\":89,\"path\":\"${fixture}/sessions/runtime-message-log.sqlite\",\"reclaimable_bytes\":0}]}\n"}

@@ -125,6 +125,12 @@ pub struct Command {
     pub host_scopes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
+    /// Input handling declared by the command; absent means buffered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin: Option<CommandStdin>,
+    /// Working directory access requested by the command; absent means read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd_access: Option<CommandCwdAccess>,
     /// Global flag grammar used to authorize subcommand paths.
     #[serde(
         default,
@@ -132,6 +138,23 @@ pub struct Command {
         deserialize_with = "deserialize_flags"
     )]
     pub flags: Option<Vec<CommandFlag>>,
+}
+
+/// Input mode requested by a plugin command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommandStdin {
+    Buffered,
+    Stream,
+    Tty,
+}
+
+/// Working directory access requested by a plugin command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommandCwdAccess {
+    Read,
+    Write,
 }
 
 fn deserialize_flags<'de, D>(deserializer: D) -> Result<Option<Vec<CommandFlag>>, D::Error>
@@ -439,4 +462,53 @@ pub fn command_allowed(command: &Command, argv: &[String], denials: &[String]) -
                 .zip(&rule[1..])
                 .all(|(arg, part)| arg == part)
     })
+}
+
+/// Minimum tier needed by declared host scopes and working-directory access.
+pub fn required_trust_tier<'a>(
+    scopes: impl IntoIterator<Item = &'a str>,
+    write_cwd: bool,
+) -> Result<crate::registry::PluginTrustTier, ManifestError> {
+    use crate::registry::PluginTrustTier;
+    let mut tier = if write_cwd {
+        PluginTrustTier::Write
+    } else {
+        PluginTrustTier::Read
+    };
+    for scope in scopes {
+        let parts: Vec<_> = scope.split(':').collect();
+        let needed = match parts.as_slice() {
+            [resource, "read"] if !resource.is_empty() => PluginTrustTier::Read,
+            [resource, "write"] if !resource.is_empty() => PluginTrustTier::Write,
+            [resource, "emit", target] if !resource.is_empty() && !target.is_empty() => {
+                PluginTrustTier::Emit
+            }
+            _ => {
+                return Err(ManifestError::InvalidField {
+                    field: "host_scopes",
+                });
+            }
+        };
+        tier = tier.max(needed);
+    }
+    Ok(tier)
+}
+
+impl PluginManifest {
+    /// Minimum tier for all entry points in the manifest.
+    pub fn required_trust_tier(&self) -> Result<crate::registry::PluginTrustTier, ManifestError> {
+        let scopes = self
+            .actions()
+            .iter()
+            .flat_map(|entry| &entry.host_scopes)
+            .chain(self.commands().iter().flat_map(|entry| &entry.host_scopes))
+            .chain(self.events().iter().flat_map(|entry| &entry.host_scopes))
+            .chain(self.startup().iter().flat_map(|entry| &entry.host_scopes))
+            .map(String::as_str);
+        let write_cwd = self
+            .commands()
+            .iter()
+            .any(|entry| entry.cwd_access == Some(CommandCwdAccess::Write));
+        required_trust_tier(scopes, write_cwd)
+    }
 }

@@ -1,0 +1,1136 @@
+schema = 1
+
+# note: design-verification-cutover.md section 2.1 and D-P10-EXCL.
+[[row]]
+id = "subsystem:CRielaPrivateWorker"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "c_shim"
+rust_targets = []
+test_evidence = []
+
+# note: design-verification-cutover.md section 2.1 and D-P10-EXCL.
+[[row]]
+id = "subsystem:CRielaPublicWeb"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "c_shim"
+rust_targets = []
+test_evidence = []
+
+# note: design-verification-cutover.md section 2.1 and D-P10-EXCL.
+[[row]]
+id = "subsystem:CRielaSQLite3"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "c_shim"
+rust_targets = []
+test_evidence = []
+
+# note: design-verification-cutover.md section 2.1 and D-P10-EXCL.
+[[row]]
+id = "subsystem:CRielaXML2"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "c_shim"
+rust_targets = []
+test_evidence = []
+
+# note: design-verification-cutover.md section 2.1 and D-P10-EXCL.
+[[row]]
+id = "subsystem:RielaApp"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# note: design-verification-cutover.md section 2.1 and D-P10-EXCL.
+[[row]]
+id = "subsystem:RielaKaibaAddons"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "kaiba"
+rust_targets = []
+test_evidence = []
+
+# note: design-verification-cutover.md section 2.1 and D-P10-EXCL.
+[[row]]
+id = "subsystem:RielaKaibaSupport"
+origin = "riela"
+category = "subsystem"
+disposition = "excluded"
+exclusion_reason = "kaiba"
+rust_targets = []
+test_evidence = []
+
+# note: design-verification-cutover.md section 2.1 and D-P10-EXCL.
+[[row]]
+id = "unit:noko-app"
+origin = "vemna"
+category = "official_plugin"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# note: design-verification-cutover.md section 2.1 and D-P10-EXCL.
+[[row]]
+id = "binary:noko-app"
+origin = "vemna"
+category = "official_plugin"
+disposition = "excluded"
+exclusion_reason = "deferred_phase8"
+rust_targets = []
+test_evidence = []
+
+# note: design-verification-cutover.md section 2.1 and D-P10-EXCL.
+[[row]]
+id = "binary:noko-google-marketing-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "excluded"
+exclusion_reason = "deprecated_alias"
+rust_targets = []
+test_evidence = []
+
+# note: design-verification-cutover.md section 2.1; P7-10 nextest.log.
+[[row]]
+id = "subsystem:RielaEvents"
+lean_spec = "NokoSpec.Foundation.Cron"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-events"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-events::serve_cron_file file_change_detects_modify_once"]
+
+# note: design-verification-cutover.md section 2.1; P11-IMPL11-NATIVE/nextest-native-repair.log.
+[[row]]
+id = "subsystem:RielaAdapters"
+lean_spec = "NokoSpec.Services.ServerAuthSandbox"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-adapter"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-adapter native::state_lease_tests::native_state_lease_retains_suspended_state_until_terminal"]
+
+# note: design-verification-cutover.md section 2.1; P11-E5-CLI-R/check-plugin-nextest.log.
+[[row]]
+id = "subsystem:RielaAddons"
+lean_spec = "NokoSpec.Services.PluginSystem"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-plugin"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-plugin launcher::supervise::tests::stream_lease_guard_revokes_on_task_panic"]
+
+# note: design-verification-cutover.md section 2.1; P11-E5-CLI-R/check-plugin-nextest.log.
+[[row]]
+id = "subsystem:RielaAddonSupport"
+lean_spec = "NokoSpec.Services.PluginSystem"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-plugin"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-plugin launcher::supervise::tests::stream_lease_guard_revokes_on_task_panic"]
+
+# note: design-verification-cutover.md section 2.1; P7-20b3/graphql.log.
+[[row]]
+id = "subsystem:RielaGraphQL"
+lean_spec = "NokoSpec.Services.ServerAuthSandbox"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-graphql"]
+plan_ref = "impl-plans/active/p6-server-http-graphql.md"
+test_evidence = ["noko-graphql execution::launch::inbound::tests::linked_launch_rejects_inbound_event"]
+
+# note: design-verification-cutover.md section 2.1; server-agent-check.log.
+[[row]]
+id = "subsystem:RielaServer"
+lean_spec = "NokoSpec.Services.ServerAuthSandbox"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-server"]
+plan_ref = "impl-plans/active/p6-server-http-graphql.md"
+test_evidence = ["noko-server workflow_ops::local_apply::tests::local_apply_maps_only_definition_conflict_to_rejection"]
+
+# note: design-verification-cutover.md section 2.1; P7-H1/nextest.log.
+[[row]]
+id = "subsystem:RielaWork"
+lean_spec = "NokoSpec.Runtime.WorkRuntime"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/core/noko-work"]
+plan_ref = "impl-plans/active/p5-work-runtime.md"
+test_evidence = ["noko-work handover::continuation::tests::exact_classification_and_legacy_empty_packets"]
+
+# note: design-verification-cutover.md section 2.1; P7-H1/nextest.log.
+[[row]]
+id = "subsystem:RielaWorkflowRegistry"
+lean_spec = "NokoSpec.Runtime.PkgRegistryResolve"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/core/noko-registry"]
+plan_ref = "impl-plans/active/p5-pkg-registry.md"
+test_evidence = ["noko-registry bundle::noderef::tests::resolves_local_overrides_and_rejects_cycles_and_disabled"]
+
+# note: design-verification-cutover.md section 2.1; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "subsystem:RielaHook"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/services/noko-hook"]
+plan_ref = "impl-plans/active/p6-server-http-graphql.md"
+test_evidence = ["noko-hook tests::controls_context_and_errors"]
+
+# note: design-verification-cutover.md section 2.1; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "subsystem:RielaObservability"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/core/noko-observe"]
+plan_ref = "impl-plans/active/p4-specialist-surface-observe.md"
+test_evidence = ["noko-observe::observe activity_boundaries_and_correlation"]
+
+# note: The desktop specification describes the legacy viewer state machine; the replacement evidence covers observability, not GPUI behavior (design-verification-cutover.md section 2.1).
+[[row]]
+id = "subsystem:RielaViewer"
+lean_spec = "NokoSpec.Desktop.GpuiStateMachine"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/core/noko-observe"]
+plan_ref = "impl-plans/active/p4-specialist-surface-observe.md"
+test_evidence = ["noko-observe::observe activity_boundaries_and_correlation"]
+
+# note: impl-plans/active/p2-aiagents-agent-cli-embed.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "unit:noko-ai-agents"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-ai-agents", "crates/ai-agents/noko-ai-agents"]
+plan_ref = "impl-plans/active/p2-aiagents-agent-cli-embed.md"
+test_evidence = ["noko-ai-agents driver::acp_external::readonly_tests::readonly_permission_fails_closed_for_mutation"]
+
+# note: impl-plans/active/p3-plugin-s3-anydoc.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "unit:noko-anydoc"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-anydoc", "crates/plugins/anydoc"]
+plan_ref = "impl-plans/active/p3-plugin-s3-anydoc.md"
+test_evidence = ["noko-anydoc::cli csv_conversion_and_detect_use_fixture"]
+
+# note: impl-plans/active/p3-apple-macos.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "unit:noko-apple"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-apple", "crates/plugins/apple"]
+plan_ref = "impl-plans/active/p3-apple-macos.md"
+test_evidence = ["noko-apple::cli bundle_plist_has_expected_identifier"]
+
+# note: impl-plans/active/p3-plugin-gmail.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "unit:noko-gmail"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-gmail-draft", "crates/plugins/gmail"]
+plan_ref = "impl-plans/active/p3-plugin-gmail.md"
+test_evidence = ["noko-gmail-draft::cli_end_to_end denied_tier_is_checked_before_credentials"]
+
+# note: impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "unit:noko-google-analytics"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-analytics-writer", "crates/plugins/google-analytics"]
+plan_ref = "impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md"
+test_evidence = ["noko-google-analytics-writer::cli help_and_version_have_no_gateway_wording"]
+
+# note: impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "unit:noko-google-calendar"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-calendar-reader", "crates/plugins/google-calendar"]
+plan_ref = "impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md"
+test_evidence = ["noko-google-calendar-reader::capabilities reader_denies_raw_post_to_free_busy"]
+
+# note: impl-plans/active/p3-plugin-ocr-youtube.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "unit:noko-google-document-ocr"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-document-ocr", "crates/plugins/google-document-ocr"]
+plan_ref = "impl-plans/active/p3-plugin-ocr-youtube.md"
+test_evidence = ["noko-google-document-ocr::bin/noko-google-document-ocr input::tests::file_input_reads_data_and_rejects_symlinks"]
+
+# note: impl-plans/active/p3-plugin-gmarketing-gservice.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "unit:noko-google-marketing"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-marketing-admin", "crates/plugins/google-marketing"]
+plan_ref = "impl-plans/active/p3-plugin-gmarketing-gservice.md"
+test_evidence = ["noko-google-marketing-admin::bin/noko-google-marketing-admin tests::link_plan_needs_no_credentials"]
+
+# note: impl-plans/active/p3-plugin-gmarketing-gservice.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "unit:noko-google-service"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-service-admin", "crates/plugins/google-service"]
+plan_ref = "impl-plans/active/p3-plugin-gmarketing-gservice.md"
+test_evidence = ["noko-google-service-admin::bin/noko-google-service-admin tests::every_admin_command_reaches_the_concrete_handler"]
+
+# note: impl-plans/active/p3-plugin-x-instagram.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "unit:noko-instagram"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-instagram-reader", "crates/plugins/instagram"]
+plan_ref = "impl-plans/active/p3-plugin-x-instagram.md"
+test_evidence = ["noko-instagram-reader::instagram_workflow translates_validated_reads_and_filters_auth_fields"]
+
+# note: impl-plans/active/p3-plugin-meta-tiktok.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "unit:noko-meta-marketing"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-meta-marketing-trusted-head-broker", "crates/plugins/meta-marketing"]
+plan_ref = "impl-plans/active/p3-plugin-meta-tiktok.md"
+test_evidence = ["noko-meta-marketing-trusted-head-broker::peer broker_rejects_unexpected_writer_uid"]
+
+# note: impl-plans/active/p3-plugin-notion-wrike.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "unit:noko-notion"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-notion-reader", "crates/plugins/notion"]
+plan_ref = "impl-plans/active/p3-plugin-notion-wrike.md"
+test_evidence = ["noko-notion-reader::bin/noko-notion-reader test_resolvers::tests::finds_matching_live_page_and_follows_cursor"]
+
+# note: impl-plans/active/p3-plugin-s3-anydoc.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "unit:noko-s3"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-s3", "crates/plugins/s3"]
+plan_ref = "impl-plans/active/p3-plugin-s3-anydoc.md"
+test_evidence = ["noko-s3::cli manifest_pins_distinct_entry_points"]
+
+# note: impl-plans/active/p3-plugin-notion-wrike.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "unit:noko-wrike"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-wrike-admin", "crates/plugins/wrike"]
+plan_ref = "impl-plans/active/p3-plugin-notion-wrike.md"
+test_evidence = ["noko-wrike-admin::composition bin::tests::embedded_schema_matches_tier"]
+
+# note: impl-plans/active/p3-plugin-x-instagram.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "unit:noko-x"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-x-reader", "crates/plugins/x"]
+plan_ref = "impl-plans/active/p3-plugin-x-instagram.md"
+test_evidence = ["noko-x-reader::entry canonical_graphql_entry_preflights_before_attempting_a_request"]
+
+# note: impl-plans/active/p3-plugin-ocr-youtube.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "unit:noko-youtube"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-youtube", "crates/plugins/youtube"]
+plan_ref = "impl-plans/active/p3-plugin-ocr-youtube.md"
+test_evidence = ["noko-youtube::auth_dispatch write_reports_credential_resolution_failure_before_dispatch"]
+
+# note: impl-plans/active/p2-aiagents-agent-cli-embed.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-ai-agents"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-ai-agents", "crates/ai-agents/noko-ai-agents"]
+plan_ref = "impl-plans/active/p2-aiagents-agent-cli-embed.md"
+test_evidence = ["noko-ai-agents driver::acp_external::readonly_tests::readonly_permission_fails_closed_for_mutation"]
+
+# note: impl-plans/active/p3-plugin-s3-anydoc.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-anydoc"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-anydoc", "crates/plugins/anydoc"]
+plan_ref = "impl-plans/active/p3-plugin-s3-anydoc.md"
+test_evidence = ["noko-anydoc::cli csv_conversion_and_detect_use_fixture"]
+
+# note: impl-plans/active/p3-apple-macos.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-apple"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-apple", "crates/plugins/apple"]
+plan_ref = "impl-plans/active/p3-apple-macos.md"
+test_evidence = ["noko-apple::cli bundle_plist_has_expected_identifier"]
+
+# note: impl-plans/active/p3-apple-macos.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-apple-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-apple-reader", "crates/plugins/apple"]
+plan_ref = "impl-plans/active/p3-apple-macos.md"
+test_evidence = ["noko-apple-reader::cli cache_prune_removes_owned_files"]
+
+# note: impl-plans/active/p3-plugin-gmail.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-gmail-draft"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-gmail-draft", "crates/plugins/gmail"]
+plan_ref = "impl-plans/active/p3-plugin-gmail.md"
+test_evidence = ["noko-gmail-draft::cli_end_to_end denied_tier_is_checked_before_credentials"]
+
+# note: impl-plans/active/p3-plugin-gmail.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-gmail-message-box"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-gmail-message-box", "crates/plugins/gmail"]
+plan_ref = "impl-plans/active/p3-plugin-gmail.md"
+test_evidence = ["noko-gmail-message-box::cli_end_to_end denied_tier_is_checked_before_credentials"]
+
+# note: impl-plans/active/p3-plugin-gmail.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-gmail-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-gmail-reader", "crates/plugins/gmail"]
+plan_ref = "impl-plans/active/p3-plugin-gmail.md"
+test_evidence = ["noko-gmail-reader::cli_end_to_end denied_tier_is_checked_before_credentials"]
+
+# note: impl-plans/active/p3-plugin-gmail.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-gmail-sender"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-gmail-sender", "crates/plugins/gmail"]
+plan_ref = "impl-plans/active/p3-plugin-gmail.md"
+test_evidence = ["noko-gmail-sender::cli_end_to_end denied_tier_is_checked_before_credentials"]
+
+# note: impl-plans/active/p3-plugin-gmail.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-gmail-threads"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-gmail-threads", "crates/plugins/gmail"]
+plan_ref = "impl-plans/active/p3-plugin-gmail.md"
+test_evidence = ["noko-gmail-threads::cli_end_to_end denied_tier_is_checked_before_credentials"]
+
+# note: impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-google-analytics-writer"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-analytics-writer", "crates/plugins/google-analytics"]
+plan_ref = "impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md"
+test_evidence = ["noko-google-analytics-writer::cli help_and_version_have_no_gateway_wording"]
+
+# note: impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-google-calendar-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-calendar-reader", "crates/plugins/google-calendar"]
+plan_ref = "impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md"
+test_evidence = ["noko-google-calendar-reader::capabilities reader_denies_raw_post_to_free_busy"]
+
+# note: impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-google-calendar-writer"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-calendar-writer", "crates/plugins/google-calendar"]
+plan_ref = "impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md"
+test_evidence = ["noko-google-calendar-writer::capabilities typed_and_raw_commands_reach_local_mock"]
+
+# note: impl-plans/active/p3-plugin-ocr-youtube.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-google-document-ocr"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-document-ocr", "crates/plugins/google-document-ocr"]
+plan_ref = "impl-plans/active/p3-plugin-ocr-youtube.md"
+test_evidence = ["noko-google-document-ocr::bin/noko-google-document-ocr input::tests::file_input_reads_data_and_rejects_symlinks"]
+
+# note: impl-plans/active/p3-plugin-ocr-youtube.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-google-document-ocr-deleter"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-document-ocr-deleter", "crates/plugins/google-document-ocr"]
+plan_ref = "impl-plans/active/p3-plugin-ocr-youtube.md"
+test_evidence = ["noko-google-document-ocr-deleter::bin/noko-google-document-ocr-deleter input::tests::file_input_reads_data_and_rejects_symlinks"]
+
+# note: impl-plans/active/p3-plugin-ocr-youtube.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-google-document-ocr-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-document-ocr-reader", "crates/plugins/google-document-ocr"]
+plan_ref = "impl-plans/active/p3-plugin-ocr-youtube.md"
+test_evidence = ["noko-google-document-ocr-reader::bin/noko-google-document-ocr-reader input::tests::file_input_reads_data_and_rejects_symlinks"]
+
+# note: impl-plans/active/p3-plugin-ocr-youtube.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-google-document-ocr-writer"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-document-ocr-writer", "crates/plugins/google-document-ocr"]
+plan_ref = "impl-plans/active/p3-plugin-ocr-youtube.md"
+test_evidence = ["noko-google-document-ocr-writer::bin/noko-google-document-ocr-writer input::tests::file_input_reads_data_and_rejects_symlinks"]
+
+# note: impl-plans/active/p3-plugin-gmarketing-gservice.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-google-marketing-admin"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-marketing-admin", "crates/plugins/google-marketing"]
+plan_ref = "impl-plans/active/p3-plugin-gmarketing-gservice.md"
+test_evidence = ["noko-google-marketing-admin::bin/noko-google-marketing-admin tests::link_plan_needs_no_credentials"]
+
+# note: impl-plans/active/p3-plugin-gmarketing-gservice.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-google-marketing-deleter"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-marketing-deleter", "crates/plugins/google-marketing"]
+plan_ref = "impl-plans/active/p3-plugin-gmarketing-gservice.md"
+test_evidence = ["noko-google-marketing-deleter::bin/noko-google-marketing-deleter tests::removal_plan_needs_no_credentials"]
+
+# note: impl-plans/active/p3-plugin-gmarketing-gservice.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-google-marketing-writer"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-marketing-writer", "crates/plugins/google-marketing"]
+plan_ref = "impl-plans/active/p3-plugin-gmarketing-gservice.md"
+test_evidence = ["noko-google-marketing-writer::bin/noko-google-marketing-writer tests::campaign_plan_needs_no_credentials_and_apply_needs_confirmation"]
+
+# note: impl-plans/active/p3-plugin-gmarketing-gservice.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-google-service-admin"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-service-admin", "crates/plugins/google-service"]
+plan_ref = "impl-plans/active/p3-plugin-gmarketing-gservice.md"
+test_evidence = ["noko-google-service-admin::bin/noko-google-service-admin tests::every_admin_command_reaches_the_concrete_handler"]
+
+# note: impl-plans/active/p3-plugin-gmarketing-gservice.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-google-service-auth"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-service-auth", "crates/plugins/google-service"]
+plan_ref = "impl-plans/active/p3-plugin-gmarketing-gservice.md"
+test_evidence = ["noko-google-service-auth::bin/noko-google-service-auth auth::tests::every_auth_and_oauth_command_reaches_the_concrete_handler"]
+
+# note: impl-plans/active/p3-plugin-gmarketing-gservice.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-google-service-writer"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-service-writer", "crates/plugins/google-service"]
+plan_ref = "impl-plans/active/p3-plugin-gmarketing-gservice.md"
+test_evidence = ["noko-google-service-writer::dispatch_wire failures_and_redirect_are_redacted_and_never_retried"]
+
+# note: impl-plans/active/p3-plugin-x-instagram.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-instagram-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-instagram-reader", "crates/plugins/instagram"]
+plan_ref = "impl-plans/active/p3-plugin-x-instagram.md"
+test_evidence = ["noko-instagram-reader::instagram_workflow translates_validated_reads_and_filters_auth_fields"]
+
+# note: impl-plans/active/p3-plugin-meta-tiktok.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-meta-marketing-trusted-head-broker"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-meta-marketing-trusted-head-broker", "crates/plugins/meta-marketing"]
+plan_ref = "impl-plans/active/p3-plugin-meta-tiktok.md"
+test_evidence = ["noko-meta-marketing-trusted-head-broker::peer broker_rejects_unexpected_writer_uid"]
+
+# note: impl-plans/active/p3-plugin-meta-tiktok.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-meta-marketing-writer"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-meta-marketing-writer", "crates/plugins/meta-marketing"]
+plan_ref = "impl-plans/active/p3-plugin-meta-tiktok.md"
+test_evidence = ["noko-meta-marketing-writer::version version_flags_print_build_version"]
+
+# note: impl-plans/active/p3-plugin-notion-wrike.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-notion-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-notion-reader", "crates/plugins/notion"]
+plan_ref = "impl-plans/active/p3-plugin-notion-wrike.md"
+test_evidence = ["noko-notion-reader::bin/noko-notion-reader test_resolvers::tests::finds_matching_live_page_and_follows_cursor"]
+
+# note: impl-plans/active/p3-plugin-notion-wrike.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-notion-writer"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-notion-writer", "crates/plugins/notion"]
+plan_ref = "impl-plans/active/p3-plugin-notion-wrike.md"
+test_evidence = ["noko-notion-writer::bin/noko-notion-writer tests::legacy_operations_require_host_roots"]
+
+# note: impl-plans/active/p3-plugin-s3-anydoc.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-s3"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-s3", "crates/plugins/s3"]
+plan_ref = "impl-plans/active/p3-plugin-s3-anydoc.md"
+test_evidence = ["noko-s3::cli manifest_pins_distinct_entry_points"]
+
+# note: impl-plans/active/p3-plugin-notion-wrike.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-wrike-admin"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-wrike-admin", "crates/plugins/wrike"]
+plan_ref = "impl-plans/active/p3-plugin-notion-wrike.md"
+test_evidence = ["noko-wrike-admin::composition bin::tests::embedded_schema_matches_tier"]
+
+# note: impl-plans/active/p3-plugin-notion-wrike.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-wrike-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-wrike-reader", "crates/plugins/wrike"]
+plan_ref = "impl-plans/active/p3-plugin-notion-wrike.md"
+test_evidence = ["noko-wrike-reader::composition bin::tests::embedded_schema_matches_tier"]
+
+# note: impl-plans/active/p3-plugin-notion-wrike.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-wrike-writer"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-wrike-writer", "crates/plugins/wrike"]
+plan_ref = "impl-plans/active/p3-plugin-notion-wrike.md"
+test_evidence = ["noko-wrike-writer::composition bin::tests::embedded_schema_matches_tier"]
+
+# note: impl-plans/active/p3-plugin-x-instagram.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-x-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-x-reader", "crates/plugins/x"]
+plan_ref = "impl-plans/active/p3-plugin-x-instagram.md"
+test_evidence = ["noko-x-reader::entry canonical_graphql_entry_preflights_before_attempting_a_request"]
+
+# note: impl-plans/active/p3-plugin-x-instagram.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-x-writer"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-x-writer", "crates/plugins/x"]
+plan_ref = "impl-plans/active/p3-plugin-x-instagram.md"
+test_evidence = ["noko-x-writer::articles article_draft_plain_and_rich_use_exact_requests_and_projection"]
+
+# note: impl-plans/active/p3-plugin-ocr-youtube.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-youtube"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-youtube", "crates/plugins/youtube"]
+plan_ref = "impl-plans/active/p3-plugin-ocr-youtube.md"
+test_evidence = ["noko-youtube::auth_dispatch write_reports_credential_resolution_failure_before_dispatch"]
+
+# note: impl-plans/active/p3-plugin-ocr-youtube.md; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "binary:noko-youtube-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-youtube-reader", "crates/plugins/youtube"]
+plan_ref = "impl-plans/active/p3-plugin-ocr-youtube.md"
+test_evidence = ["noko-youtube-reader::commands collect_only_uses_allowlisted_credentials"]
+
+# note: impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md; target/IMPL-07/evidence/P11-E5-SECRETS/gdocs-writer-output-focused-nextest.log.
+[[row]]
+id = "binary:noko-google-docs-writer"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-docs-writer", "crates/plugins/google-documents"]
+plan_ref = "impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md"
+test_evidence = ["noko-google-docs-writer::bin/noko-google-docs-writer write_handler::tests::writer_safeguards_fail_before_transport"]
+
+# note: impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md; target/IMPL-07/evidence/P11-E5-SECRETS/gdocs-writer-output-focused-nextest.log.
+[[row]]
+id = "binary:noko-google-drive-writer"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-drive-writer", "crates/plugins/google-documents"]
+plan_ref = "impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md"
+test_evidence = ["noko-google-drive-writer::bin/noko-google-drive-writer write_handler::tests::spreadsheet_confirmation_is_required_before_transport"]
+
+# note: impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md; target/IMPL-07/evidence/P11-E5-SECRETS/gdocs-writer-output-focused-nextest.log.
+[[row]]
+id = "binary:noko-google-sheet-writer"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-sheet-writer", "crates/plugins/google-documents"]
+plan_ref = "impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md"
+test_evidence = ["noko-google-sheet-writer::bin/noko-google-sheet-writer write_handler::tests::spreadsheet_confirmation_is_required_before_transport"]
+
+# note: impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md; target/IMPL-07/evidence/P11-E5-SECRETS/gdocs-loopback-nextest.log.
+[[row]]
+id = "binary:noko-google-docs-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-docs-reader", "crates/plugins/google-documents"]
+plan_ref = "impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md"
+test_evidence = ["noko-google-docs-reader::bin/noko-google-docs-reader read_handler::tests::data_filter_input_file_populates_plan_body"]
+
+# note: impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md; target/IMPL-07/evidence/P11-E5-SECRETS/gdocs-loopback-nextest.log.
+[[row]]
+id = "unit:noko-google-documents"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-docs-reader", "crates/plugins/google-documents"]
+plan_ref = "impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md"
+test_evidence = ["noko-google-docs-reader::bin/noko-google-docs-reader read_handler::tests::data_filter_input_file_populates_plan_body"]
+
+# note: impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md; target/IMPL-07/evidence/P11-CAP-GDOCS-CLI/readers-nextest.log.
+[[row]]
+id = "binary:noko-google-drive-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-drive-reader", "crates/plugins/google-documents"]
+plan_ref = "impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md"
+test_evidence = ["noko-google-drive-reader::bin/noko-google-drive-reader read_handler::tests::missing_resource_identifier_is_rejected_before_transport"]
+
+# note: impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md; target/IMPL-07/evidence/P11-CAP-GDOCS-CLI/readers-nextest.log.
+[[row]]
+id = "binary:noko-google-sheet-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-sheet-reader", "crates/plugins/google-documents"]
+plan_ref = "impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md"
+test_evidence = ["noko-google-sheet-reader::bin/noko-google-sheet-reader read_handler::tests::missing_resource_identifier_is_rejected_before_transport"]
+
+# note: impl-plans/active/p3-plugin-x-instagram.md; target/IMPL-07/evidence/P11-E5-SECRETS/instagram-writer-mock-nextest.log.
+[[row]]
+id = "binary:noko-instagram-writer"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-instagram-writer", "crates/plugins/instagram"]
+plan_ref = "impl-plans/active/p3-plugin-x-instagram.md"
+test_evidence = ["noko-instagram-writer::webhook_confirmation subscription_mutations_require_confirmation_before_configuration"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md; target/IMPL-07/evidence/P7-20b3/nextest_targeted_retry1.log.
+[[row]]
+id = "unit:noko"
+origin = "vemna"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["src/cli"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_graphql gql_help_uses_invoked_alias"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md; target/IMPL-07/evidence/P7-20b3/nextest_targeted_retry1.log.
+[[row]]
+id = "binary:noko"
+origin = "vemna"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["src/cli"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_graphql gql_help_uses_invoked_alias"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md; target/IMPL-07/evidence/P7-20b3/nextest_targeted_retry1.log.
+[[row]]
+id = "subsystem:RielaCLI"
+lean_spec = "NokoSpec.Foundation.CliArgs"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["src/cli"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_graphql gql_help_uses_invoked_alias"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md; target/IMPL-07/evidence/P7-20b3/nextest_targeted_retry1.log.
+[[row]]
+id = "subsystem:RielaCLIExecutable"
+lean_spec = "NokoSpec.Foundation.CliArgs"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["src/cli"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_graphql gql_help_uses_invoked_alias"]
+
+# note: design-verification-cutover.md section 2.1; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "subsystem:RielaCore"
+lean_spec = "NokoSpec.Core.WorkflowGraph"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/core/noko-workflow"]
+plan_ref = "impl-plans/active/p4-workflow-model-validate.md"
+test_evidence = ["noko-workflow decode::tests::toml_values_and_datetime_rejection"]
+
+# note: design-verification-cutover.md section 2.1; P11-E5-CLI-R/check-plugin-nextest.log.
+[[row]]
+id = "subsystem:RielaAddonWorkerExecutable"
+lean_spec = "NokoSpec.Services.PluginSystem"
+origin = "riela"
+category = "subsystem"
+disposition = "replaced"
+rust_targets = ["crates/services/noko-plugin"]
+plan_ref = "impl-plans/active/p6-plugin-host-catalog.md"
+test_evidence = ["noko-plugin launcher::supervise::tests::stream_lease_guard_revokes_on_task_panic"]
+
+# note: impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md; targeted-nextest.log.
+[[row]]
+id = "binary:noko-google-analytics-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-analytics-reader", "crates/plugins/google-analytics"]
+plan_ref = "impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md"
+test_evidence = ["noko-google-analytics-reader::invalid_origin base_url_flag_is_rejected_before_dispatch"]
+
+# note: impl-plans/active/p3-plugin-gmarketing-gservice.md; targeted-nextest.log.
+[[row]]
+id = "binary:noko-google-service-deleter"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-service-deleter", "crates/plugins/google-service"]
+plan_ref = "impl-plans/active/p3-plugin-gmarketing-gservice.md"
+test_evidence = ["noko-google-service-deleter::base_url base_url_override_is_rejected_before_dispatch"]
+
+# note: impl-plans/active/p3-plugin-web-webhooky.md; targeted-nextest.log.
+[[row]]
+id = "binary:noko-webhooky"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-webhooky", "crates/plugins/webhooky"]
+plan_ref = "impl-plans/active/p3-plugin-web-webhooky.md"
+test_evidence = ["noko-webhooky::invalid_origin environment_origin_rejects_untrusted_urls_before_connecting"]
+
+# note: impl-plans/active/p3-plugin-web-webhooky.md; targeted-nextest.log.
+[[row]]
+id = "unit:noko-webhooky"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-webhooky", "crates/plugins/webhooky"]
+plan_ref = "impl-plans/active/p3-plugin-web-webhooky.md"
+test_evidence = ["noko-webhooky::invalid_origin environment_origin_rejects_untrusted_urls_before_connecting"]
+
+# note: impl-plans/active/p3-plugin-gmarketing-gservice.md; targeted-nextest.log.
+[[row]]
+id = "binary:noko-google-service-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-service-reader", "crates/plugins/google-service"]
+plan_ref = "impl-plans/active/p3-plugin-gmarketing-gservice.md"
+test_evidence = ["noko-google-service-reader::base_url base_url_override_is_rejected_before_dispatch"]
+
+# note: impl-plans/active/p3-plugin-resend-thread.md; targeted-nextest.log.
+[[row]]
+id = "binary:noko-resend-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-resend-reader", "crates/plugins/resend"]
+plan_ref = "impl-plans/active/p3-plugin-resend-thread.md"
+test_evidence = ["noko-resend-reader::invalid_origin rejects_unsafe_environment_origins_before_dispatch"]
+
+# note: impl-plans/active/p3-plugin-resend-thread.md; targeted-nextest.log.
+[[row]]
+id = "unit:noko-resend"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-resend-reader", "crates/plugins/resend"]
+plan_ref = "impl-plans/active/p3-plugin-resend-thread.md"
+test_evidence = ["noko-resend-reader::invalid_origin rejects_unsafe_environment_origins_before_dispatch"]
+
+# note: impl-plans/active/p3-plugin-meta-tiktok.md; targeted-nextest.log.
+[[row]]
+id = "binary:noko-tiktok-business-writer"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-tiktok-business-writer", "crates/plugins/tiktok-business"]
+plan_ref = "impl-plans/active/p3-plugin-meta-tiktok.md"
+test_evidence = ["noko-tiktok-business-writer::help help_succeeds_before_argument_parsing"]
+
+# note: impl-plans/active/p3-plugin-meta-tiktok.md; targeted-nextest.log.
+[[row]]
+id = "unit:noko-tiktok-business"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-tiktok-business-writer", "crates/plugins/tiktok-business"]
+plan_ref = "impl-plans/active/p3-plugin-meta-tiktok.md"
+test_evidence = ["noko-tiktok-business-writer::help help_succeeds_before_argument_parsing"]
+
+# note: impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md; targeted-nextest.log.
+[[row]]
+id = "binary:noko-google-analytics-admin"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-google-analytics-admin", "crates/plugins/google-analytics"]
+plan_ref = "impl-plans/active/p3-plugin-ganalytics-gdocs-gcal.md"
+test_evidence = ["noko-google-analytics-admin::invalid_origin base_url_flag_is_rejected_before_dispatch"]
+
+# note: impl-plans/active/p3-plugin-resend-thread.md; targeted-nextest.log.
+[[row]]
+id = "binary:noko-resend-writer"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-resend-writer", "crates/plugins/resend"]
+plan_ref = "impl-plans/active/p3-plugin-resend-thread.md"
+test_evidence = ["noko-resend-writer::invalid_origin rejects_unsafe_environment_origins_before_dispatch"]
+
+# note: impl-plans/active/p3-plugin-meta-tiktok.md; targeted-nextest.log.
+[[row]]
+id = "binary:noko-tiktok-business-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-tiktok-business-reader", "crates/plugins/tiktok-business"]
+plan_ref = "impl-plans/active/p3-plugin-meta-tiktok.md"
+test_evidence = ["noko-tiktok-business-reader::help help_succeeds_before_argument_parsing"]
+
+# note: impl-plans/active/p3-plugin-web-webhooky.md; targeted-nextest.log.
+[[row]]
+id = "binary:noko-web"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-web", "crates/plugins/web"]
+plan_ref = "impl-plans/active/p3-plugin-web-webhooky.md"
+test_evidence = ["noko-web::invalid_origin hosted_environment_origins_reject_unsafe_urls"]
+
+# note: impl-plans/active/p3-plugin-web-webhooky.md; targeted-nextest.log.
+[[row]]
+id = "unit:noko-web"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-web", "crates/plugins/web"]
+plan_ref = "impl-plans/active/p3-plugin-web-webhooky.md"
+test_evidence = ["noko-web::invalid_origin hosted_environment_origins_reject_unsafe_urls"]
+
+# note: design-verification-cutover.md section 2.1; P7-E90-GATE/nextest-workspace-verified.log.
+[[row]]
+id = "subsystem:RielaAppSupport"
+lean_spec = "NokoSpec.Desktop.GpuiStateMachine"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/app/noko-app-core"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-app-core::paths rejects_symlinked_app_root"]
+
+# note: Owning plan and targeted-nextest.log.
+[[row]]
+id = "subsystem:RielaJavaScript"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/foundation/noko-jsengine"]
+plan_ref = "impl-plans/active/p0-14-noko-jsengine.md"
+test_evidence = ["noko-jsengine::filters strict_boolean_and_binding"]
+
+# note: Owning plan and targeted-nextest.log.
+[[row]]
+id = "subsystem:RielaSQLite"
+lean_spec = "NokoSpec.Common.Rel"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["crates/foundation/noko-sqlitex", "crates/core/noko-store-sqlite"]
+plan_ref = "impl-plans/active/p4-session-store.md"
+test_evidence = ["noko-store-sqlite::schema new_store_initializes_generation_fourteen"]
+
+# note: Owning plan and targeted-nextest.log.
+[[row]]
+id = "subsystem:RielaVersion"
+origin = "riela"
+category = "subsystem"
+disposition = "ported"
+rust_targets = ["src"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_help version_prints_and_exits_zero"]
+
+# note: Owning plan and targeted-nextest.log.
+[[row]]
+id = "unit:noko-thread"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-thread-reader", "bins/noko-thread-writer", "crates/plugins/thread"]
+plan_ref = "impl-plans/active/p3-plugin-resend-thread.md"
+test_evidence = ["noko-plugin-thread-read::profile profile_read_returns_synthetic_identity"]
+
+# note: Owning plan and targeted-nextest.log.
+[[row]]
+id = "binary:noko-thread-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-thread-reader", "crates/plugins/thread"]
+plan_ref = "impl-plans/active/p3-plugin-resend-thread.md"
+test_evidence = ["noko-plugin-thread-cli-reader tests::local_commands_and_invalid_input"]
+
+# note: Owning plan and targeted-nextest.log.
+[[row]]
+id = "binary:noko-thread-writer"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-thread-writer", "crates/plugins/thread"]
+plan_ref = "impl-plans/active/p3-plugin-resend-thread.md"
+test_evidence = ["noko-plugin-thread-cli-writer tests::writer_help_and_tier_isolation"]
+
+# note: Owning plan and targeted-nextest.log.
+[[row]]
+id = "binary:noko-meta-marketing-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-meta-marketing-reader", "crates/plugins/meta-marketing"]
+plan_ref = "impl-plans/active/p3-plugin-meta-tiktok.md"
+test_evidence = ["noko-plugin-meta-cli-reader tests::ads_commands_are_restricted_to_reviewed_operations_and_numeric_ids", "noko-plugin-meta-read collect::tests::rejects_embedded_credential_in_cursor"]
+
+# note: Owning plan and targeted-nextest.log.
+[[row]]
+id = "binary:noko-meta-marketing-deleter"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-meta-marketing-deleter", "crates/plugins/meta-marketing"]
+plan_ref = "impl-plans/active/p3-plugin-meta-tiktok.md"
+test_evidence = ["noko-plugin-meta-cli-deleter tests::typed_confirmation_is_checked_before_credentials", "noko-plugin-meta-deleter tests::delete_once_sends_one_exact_request_and_bounds_responses"]
+
+# note: Phase 11 owner; targeted-nextest.log.
+[[row]]
+id = "unit:noko-pdf"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-pdf", "bins/noko-pdf-reader", "crates/plugins/pdf"]
+plan_ref = "impl-plans/active/p11-plugin-pdf.md"
+test_evidence = ["noko-pdf::cli full_operations_preserve_input"]
+
+# note: Phase 11 owner; targeted-nextest.log.
+[[row]]
+id = "binary:noko-pdf"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-pdf", "crates/plugins/pdf"]
+plan_ref = "impl-plans/active/p11-plugin-pdf.md"
+test_evidence = ["noko-pdf::cli full_operations_preserve_input"]
+
+# note: Phase 11 owner; targeted-nextest.log.
+[[row]]
+id = "binary:noko-pdf-reader"
+origin = "vemna"
+category = "official_plugin"
+disposition = "ported"
+rust_targets = ["bins/noko-pdf-reader", "crates/plugins/pdf"]
+plan_ref = "impl-plans/active/p11-plugin-pdf.md"
+test_evidence = ["noko-pdf-reader::cli reader_commands_and_worker_limits"]

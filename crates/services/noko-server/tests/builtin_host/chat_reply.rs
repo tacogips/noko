@@ -203,6 +203,7 @@ async fn scenario(outcome: Outcome, concurrent: bool, crash_resume: bool) {
     );
     let principal = ExecutionPrincipal::for_test("owner-a", noko_graphql::Scope::Operate, true);
     let input = ExecuteWorkflowInput {
+        topic: None,
         workflow_name: "fixture".into(),
         runtime_variables: None,
         instance_identity: None,

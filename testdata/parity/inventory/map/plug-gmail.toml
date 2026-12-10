@@ -1,0 +1,89 @@
+# Select pinned inventory rows for this plugin family.
+
+[[mapping]]
+id = "binary:noko-gmail-draft"
+scenarios = ["plug-binary-noko-gmail-draft-f2d0da5e"]
+
+[[mapping]]
+id = "binary:noko-gmail-message-box"
+scenarios = ["plug-binary-noko-gmail-message-box-9a967296"]
+
+[[mapping]]
+id = "binary:noko-gmail-reader"
+scenarios = ["plug-binary-noko-gmail-reader-8621ce98"]
+
+[[mapping]]
+id = "binary:noko-gmail-sender"
+scenarios = ["plug-binary-noko-gmail-sender-53b5810e"]
+
+[[mapping]]
+id = "binary:noko-gmail-threads"
+scenarios = ["plug-binary-noko-gmail-threads-38587a52"]
+
+[[mapping]]
+id = "plugin:gmail:actions:collect"
+scenarios = ["plug-plugin-gmail-actions-collect-91626b00"]
+
+[[mapping]]
+id = "plugin:gmail:actions:digest"
+scenarios = ["plug-plugin-gmail-actions-digest-82b2121a"]
+
+[[mapping]]
+id = "plugin:gmail:actions:draft"
+scenarios = ["plug-plugin-gmail-actions-draft-066256d8"]
+
+[[mapping]]
+id = "plugin:gmail:actions:message-box"
+scenarios = ["plug-plugin-gmail-actions-message-box-65608d0f"]
+
+[[mapping]]
+id = "plugin:gmail:actions:read"
+scenarios = ["plug-plugin-gmail-actions-read-30744d55"]
+
+[[mapping]]
+id = "plugin:gmail:actions:send"
+scenarios = ["plug-plugin-gmail-actions-send-239e688d"]
+
+[[mapping]]
+id = "plugin:gmail:actions:threads"
+scenarios = ["plug-plugin-gmail-actions-threads-593a6480"]
+
+[[mapping]]
+id = "plugin:gmail:commands:gmail-draft"
+scenarios = ["plug-plugin-gmail-commands-gmail-draft-62c40699"]
+
+[[mapping]]
+id = "plugin:gmail:commands:gmail-message-box"
+scenarios = ["plug-plugin-gmail-commands-gmail-message-box-2b653404"]
+
+[[mapping]]
+id = "plugin:gmail:commands:gmail-reader"
+scenarios = ["plug-plugin-gmail-commands-gmail-reader-a334e801"]
+
+[[mapping]]
+id = "plugin:gmail:commands:gmail-sender"
+scenarios = ["plug-plugin-gmail-commands-gmail-sender-2c1400f2"]
+
+[[mapping]]
+id = "plugin:gmail:commands:gmail-threads"
+scenarios = ["plug-plugin-gmail-commands-gmail-threads-21ff80d9"]
+
+[[mapping]]
+id = "tool:noko-gmail-draft"
+scenarios = ["plug-tool-noko-gmail-draft-3936ce2e"]
+
+[[mapping]]
+id = "tool:noko-gmail-message-box"
+scenarios = ["plug-tool-noko-gmail-message-box-d56e3175"]
+
+[[mapping]]
+id = "tool:noko-gmail-reader"
+scenarios = ["plug-tool-noko-gmail-reader-4e6209a6"]
+
+[[mapping]]
+id = "tool:noko-gmail-sender"
+scenarios = ["plug-tool-noko-gmail-sender-7cd90671"]
+
+[[mapping]]
+id = "tool:noko-gmail-threads"
+scenarios = ["plug-tool-noko-gmail-threads-439d073e"]

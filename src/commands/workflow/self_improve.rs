@@ -158,10 +158,10 @@ impl Invocation for SelfImprove {
                 ctx.app_root.join("tmp"),
                 ctx.app_root.clone(),
             );
-            let catalog = Arc::new(Catalog::new(
-                ctx.cwd.clone(),
-                home.clone(),
-                registry.clone(),
+            let catalog = Arc::new(crate::composition::parents::with_installed_parents(
+                Catalog::new(ctx.cwd.clone(), home.clone(), registry.clone()),
+                &ctx.app_root,
+                &ctx.cwd,
             ));
             let service = Arc::new(RegistryService::with_shared_catalog(
                 registry.clone(),

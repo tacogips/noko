@@ -1,0 +1,1 @@
+{"id":"branch","nodes":[{"id":"start","kind":"agent"},{"id":"approved","kind":"agent"},{"id":"other","kind":"agent"}],"transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"approved","condition":"payload.decision == \"approved\""}},{"fromStepId":"start","target":{"kind":"local","toStepId":"other","condition":"payload.decision == \"rejected\""}}]}

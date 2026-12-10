@@ -141,20 +141,32 @@ impl PosixBackend {
             body,
         })
     }
-    fn conditions(
+    pub(crate) fn conditions(
         etag: Option<&EntityTag>,
         m: Option<&EntityTag>,
         n: Option<&EntityTag>,
     ) -> Result<(), BackendError> {
-        if m.is_some() && m != etag {
+        if m.is_some_and(|tag| {
+            if tag.as_str() == "*" {
+                etag.is_none()
+            } else {
+                Some(tag) != etag
+            }
+        }) {
             return Err(BackendError::PreconditionFailed);
         }
-        if n.is_some() && n == etag {
+        if n.is_some_and(|tag| {
+            if tag.as_str() == "*" {
+                etag.is_some()
+            } else {
+                Some(tag) == etag
+            }
+        }) {
             return Err(BackendError::PreconditionFailed);
         }
         Ok(())
     }
-    fn write_conditions(
+    pub(crate) fn write_conditions(
         &self,
         bucket: &BucketName,
         key: &ObjectKey,
@@ -218,19 +230,20 @@ impl Backend for PosixBackend {
     ) -> BackendFuture<'a, GetObjectResult> {
         Box::pin(async move {
             self.check_open()?;
-            let mut result = self.read(bucket, key)?;
-            if conditions
-                .if_match
-                .as_ref()
-                .is_some_and(|tag| Some(tag) != result.metadata.etag.as_ref())
-            {
+            let mut result = match self.read(bucket, key) {
+                Err(BackendError::NoSuchKey) if conditions.if_match.is_some() => {
+                    return Err(BackendError::PreconditionFailed);
+                }
+                other => other?,
+            };
+            if conditions.if_match.as_ref().is_some_and(|tag| {
+                tag.as_str() != "*" && Some(tag) != result.metadata.etag.as_ref()
+            }) {
                 return Err(BackendError::PreconditionFailed);
             }
-            if conditions
-                .if_none_match
-                .as_ref()
-                .is_some_and(|tag| Some(tag) == result.metadata.etag.as_ref())
-            {
+            if conditions.if_none_match.as_ref().is_some_and(|tag| {
+                tag.as_str() == "*" || Some(tag) == result.metadata.etag.as_ref()
+            }) {
                 return Err(BackendError::NotModified);
             }
             if let Some(range) = range {
@@ -253,7 +266,16 @@ impl Backend for PosixBackend {
             self.check_open()?;
             self.write_conditions(&request.bucket, &request.key, &request.conditions)?;
             let (parent, leaf) = self.mapper.parent(&request.bucket, &request.key, true)?;
-            self.commit.commit(&parent, &leaf, &request.body)?;
+            if request
+                .conditions
+                .if_none_match
+                .as_ref()
+                .is_some_and(|tag| tag.as_str() == "*")
+            {
+                self.commit.commit_new(&parent, &leaf, &request.body)?;
+            } else {
+                self.commit.commit(&parent, &leaf, &request.body)?;
+            }
             Ok(self.read(&request.bucket, &request.key)?.metadata)
         })
     }

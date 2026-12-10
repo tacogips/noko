@@ -10,6 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+noko-plugin-apple-core = { path = "../core" }
 base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
@@ -36,6 +37,9 @@ serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+noko-procrun = { path = "../../../foundation/noko-procrun" }
 
 [dev-dependencies]
 proptest = { workspace = true }

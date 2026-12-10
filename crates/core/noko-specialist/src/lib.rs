@@ -9,3 +9,8 @@ pub mod monitor;
 pub mod router;
 pub mod status_reply;
 pub mod store;
+pub mod transport_store;
+
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub use dispatch::formal_hooks;

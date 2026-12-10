@@ -328,3 +328,34 @@ fn apple_container_is_rejected_at_binding_for_both_node_forms() {
         assert_eq!(error, NativeBindError::AppleContainerUnsupported);
     }
 }
+
+#[test]
+fn a_container_node_type_with_sandbox_container_names_the_conflicting_selectors() {
+    let f = Fixture::new();
+    let (config, inventory) = setup(&f);
+    let node = json!({
+        "nodeType":"container",
+        "container":{"command":["/bin/cat"]},
+        "sandbox":{"backend":"container","container":{"profile":"one"}}
+    });
+    assert_eq!(
+        bind_native_node(&node, config, &EnvMap::new(), &inventory).err(),
+        Some(NativeBindError::ConflictingContainerSelectors)
+    );
+}
+
+#[test]
+fn a_templated_container_executable_is_rejected_whether_absolute_or_not() {
+    for program in ["/bin/{{input.name}}", "{{input.name}}"] {
+        let f = Fixture::new();
+        let (mut config, inventory) = setup(&f);
+        config.command = Arc::new(move || CommandSpec::new(program));
+        let node = json!({"nodeType":"container","container":{"command":[program]}});
+        assert_eq!(
+            bind_native_node(&node, config, &EnvMap::new(), &inventory).err(),
+            Some(NativeBindError::Invalid(
+                "the container executable cannot be a template".into()
+            ))
+        );
+    }
+}

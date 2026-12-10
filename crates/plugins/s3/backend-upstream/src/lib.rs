@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub mod formal_hooks;
+
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, header};
 use hyper::body::Incoming;
@@ -40,16 +44,9 @@ impl UpstreamBackend {
         max_xml_bytes: usize,
         max_object_bytes: u64,
     ) -> Result<Self, BackendError> {
-        let endpoint = Url::parse(&config.endpoint).map_err(|_| BackendError::InvalidArgument)?;
-        if !matches!(endpoint.scheme(), "https" | "http")
-            || endpoint.host_str().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-            || max_xml_bytes == 0
-            || max_object_bytes == 0
-        {
+        let endpoint = noko_httpx::validate_endpoint(&config.endpoint)
+            .map_err(|_| BackendError::InvalidArgument)?;
+        if max_xml_bytes == 0 || max_object_bytes == 0 {
             return Err(BackendError::InvalidArgument);
         }
         if endpoint.scheme() == "http"
@@ -225,7 +222,9 @@ impl UpstreamBackend {
             version: None,
         })
     }
-    fn conditions(conditions: &ReadConditions) -> Vec<(http::header::HeaderName, String)> {
+    pub(crate) fn conditions(
+        conditions: &ReadConditions,
+    ) -> Vec<(http::header::HeaderName, String)> {
         let mut result = Vec::new();
         if let Some(value) = &conditions.if_match {
             result.push((header::IF_MATCH, value.as_str().to_owned()));

@@ -8,12 +8,10 @@ use noko_plugin_x_core::{
 };
 use serde_json::{Value, json};
 use std::{
-    io::Read,
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio_util::sync::CancellationToken;
-use url::Url;
 
 /// Credentials are never logged or included in diagnostics.
 pub struct Credentials {
@@ -38,15 +36,12 @@ pub async fn request(
 ) -> Result<Value, XErrorCode> {
     let (query, form) = parameters;
     let (content_type, body) = payload;
-    let base = Url::parse(base).map_err(|_| XErrorCode::ValidationError)?;
+    let base = noko_httpx::validate_endpoint(base).map_err(|_| XErrorCode::ValidationError)?;
     let host = base.host_str().ok_or(XErrorCode::ValidationError)?;
     if !((base.scheme() == "https"
         && matches!(host, "api.x.com" | "upload.twitter.com")
         && base.port().is_none())
-        || (base.scheme() == "http"
-            && host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())))
+        || (base.scheme() == "http" && crate::is_loopback_origin(&base)))
         || !base.username().is_empty()
         || base.password().is_some()
         || base.query().is_some()
@@ -187,108 +182,22 @@ pub async fn upload_posts(
             "video" => "TweetVideo",
             _ => "TweetImage",
         };
-        let size = file.size.to_string();
-        let form = [
-            ("command", "INIT"),
-            ("total_bytes", size.as_str()),
-            ("media_type", mime),
-            ("media_category", category),
-        ];
-        let mut response = request(
+        let mut transport = crate::upload::LegacyTransport {
             base,
-            creds,
+            credentials: creds,
             timeout,
-            "POST",
-            "/1.1/media/upload.json",
-            (&[], &form),
-            (
-                Some("application/x-www-form-urlencoded"),
-                encode_request_query(&form).into_bytes(),
-            ),
+            category,
+            mime,
+        };
+        let id = crate::upload::upload_chunked(
+            &mut file.reader,
+            &mut transport,
+            file.size,
+            mime,
+            crate::upload::DEFAULT_UPLOAD_LIMIT,
+            1024 * 1024,
         )
         .await?;
-        let id = response
-            .get("media_id_string")
-            .or_else(|| response.get("media_id"))
-            .and_then(crate::attachments::provider_id)
-            .ok_or(XErrorCode::UpstreamFailure)?;
-        let mut left = file.size;
-        let mut index = 0_u32;
-        while left > 0 {
-            let n =
-                usize::try_from(left.min(1024 * 1024)).map_err(|_| XErrorCode::ValidationError)?;
-            let mut data = vec![0; n];
-            file.reader
-                .read_exact(&mut data)
-                .map_err(|_| XErrorCode::ValidationError)?;
-            let boundary = format!("noko-{}", uuid::Uuid::new_v4().simple());
-            if data
-                .windows(boundary.len())
-                .any(|v| v == boundary.as_bytes())
-            {
-                return Err(XErrorCode::ValidationError);
-            }
-            let mut body = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"command\"\r\n\r\nAPPEND\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"media_id\"\r\n\r\n{id}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"segment_index\"\r\n\r\n{index}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"media\"; filename=\"media\"\r\nContent-Type: {mime}\r\n\r\n").into_bytes();
-            body.extend_from_slice(&data);
-            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-            request(
-                base,
-                creds,
-                timeout,
-                "POST",
-                "/1.1/media/upload.json",
-                (&[], &[]),
-                (
-                    Some(&format!("multipart/form-data; boundary={boundary}")),
-                    body,
-                ),
-            )
-            .await?;
-            left -= n as u64;
-            index = index.checked_add(1).ok_or(XErrorCode::ValidationError)?;
-        }
-        let form = [("command", "FINALIZE"), ("media_id", id.as_str())];
-        response = request(
-            base,
-            creds,
-            timeout,
-            "POST",
-            "/1.1/media/upload.json",
-            (&[], &form),
-            (
-                Some("application/x-www-form-urlencoded"),
-                encode_request_query(&form).into_bytes(),
-            ),
-        )
-        .await?;
-        for attempt in 0..=10 {
-            let Some(info) = response.get("processing_info") else {
-                break;
-            };
-            match info.get("state").and_then(Value::as_str) {
-                Some("succeeded") => break,
-                Some("pending" | "in_progress") if attempt < 10 => {
-                    let delay = info
-                        .get("check_after_secs")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(1)
-                        .clamp(1, 5);
-                    tokio::time::sleep(Duration::from_secs(delay)).await;
-                    let query = [("command", "STATUS"), ("media_id", id.as_str())];
-                    response = request(
-                        base,
-                        creds,
-                        timeout,
-                        "GET",
-                        "/1.1/media/upload.json",
-                        (&query, &[]),
-                        (None, vec![]),
-                    )
-                    .await?;
-                }
-                _ => return Err(XErrorCode::UpstreamFailure),
-            }
-        }
         if let Some(alt) = &input.alt_text {
             let data = serde_json::to_vec(&json!({"media_id":id,"alt_text":{"text":alt}}))
                 .map_err(|_| XErrorCode::InternalError)?;
@@ -320,7 +229,7 @@ mod tests {
     async fn failures_stop_later_oauth1_stages_and_sign_wire_parameters() {
         for failure in 0..5 {
             let server = MockServer::start().await;
-            for (index, command) in ["INIT", "APPEND", "FINALIZE"].into_iter().enumerate() {
+            for (index, command) in crate::upload::STAGE_COMMANDS.into_iter().enumerate() {
                 let template = if index == failure {
                     ResponseTemplate::new(500)
                 } else {

@@ -124,7 +124,8 @@ pub(super) fn run(cmd: &Command, ctx: &Composition) -> Result<(), String> {
                 ttl_seconds: number(cmd, "ttl-seconds", 86_400)?,
                 max_bytes: number(cmd, "max-bytes", 268_435_456)?,
             };
-            emit(&store.configure(id, policy, now).map_err(cache_error)?)
+            let stats = store.configure(id, policy, now).map_err(cache_error)?;
+            emit(&serde_json::json!({"deletedCount": 0, "results": [], "stats": stats}))
         }
         "put" => {
             if cmd.value("request-file").is_some() {
@@ -199,7 +200,10 @@ pub(super) fn run(cmd: &Command, ctx: &Composition) -> Result<(), String> {
                     .map_err(cache_error)?,
             )
         }
-        "prune" => emit(&store.prune(id, now).map_err(cache_error)?),
+        "prune" => {
+            let stats = store.prune(id, now).map_err(cache_error)?;
+            emit(&serde_json::json!({"deletedCount": 0, "results": [], "stats": stats}))
+        }
         _ => Err("unknown cache operation".into()),
     }
 }

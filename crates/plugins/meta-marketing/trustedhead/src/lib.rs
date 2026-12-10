@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 //! Trusted-head protocol and authenticated Unix client.
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 #[cfg(unix)]
 pub mod server;
 

@@ -1,0 +1,58 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-impl11-takeover-early-failure",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 1,
+        "exit_class": "failure",
+        "stdout": "",
+        "stderr": "task handover GraphQL request failed with HTTP 401\n",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [
+          {
+            "body_digest": "4cac4575772c2d67d0a35e01c9ef814bbf4b364b3c1a3b7d9a8bd09ca956b44c",
+            "headers": {
+              "accept": "<redacted>",
+              "accept-encoding": "<redacted>",
+              "accept-language": "<redacted>",
+              "connection": "<redacted>",
+              "content-length": "<redacted>",
+              "content-type": "<redacted>",
+              "host": "<redacted>",
+              "user-agent": "<redacted>"
+            },
+            "method": "POST",
+            "path": "/",
+            "query": null
+          }
+        ],
+        "mock_trace_delta": [
+          {
+            "body_digest": "4cac4575772c2d67d0a35e01c9ef814bbf4b364b3c1a3b7d9a8bd09ca956b44c",
+            "headers": {
+              "accept": "<redacted>",
+              "accept-encoding": "<redacted>",
+              "accept-language": "<redacted>",
+              "connection": "<redacted>",
+              "content-length": "<redacted>",
+              "content-type": "<redacted>",
+              "host": "<redacted>",
+              "user-agent": "<redacted>"
+            },
+            "method": "POST",
+            "path": "/",
+            "query": null
+          }
+        ],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

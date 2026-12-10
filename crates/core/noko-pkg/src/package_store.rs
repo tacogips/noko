@@ -5,7 +5,8 @@ mod recovery;
 mod staging;
 
 pub use operations::{
-    InstallSource, OperationOptions, OperationResult, PackageStore, ReplayRequests,
+    InstallSource, LockMigration, MigratedEntry, OperationOptions, OperationResult, PackageStore,
+    ReplayRequests, SkippedEntry,
 };
 pub use staging::{
     StageInput, StageMode, StageOptions, StagedBatch, StagedPackage, StagedSkill, stage_upserts,
@@ -104,6 +105,11 @@ pub enum StoreError {
     AlreadyInstalled(String),
     #[error("installed package not found: {0}")]
     NotInstalled(String),
+    #[error(
+        "installed dependency is missing or does not match the lock: {0} \
+         (repair it with `noko package install {0} --overwrite`, adding --scope user for the user scope)"
+    )]
+    DependencyMismatch(String),
     #[error("pending package transaction")]
     PendingPackageTransaction,
     #[error("package store changed during operation")]
@@ -158,6 +164,17 @@ impl LockSnapshot {
         Ok(install_plan::plan_upsert(
             &self.decoded_or_default()?,
             candidates,
+        )?)
+    }
+    fn plan_upsert_retaining(
+        &self,
+        candidates: &[Candidate<'_>],
+        retained_registries: &std::collections::BTreeMap<String, String>,
+    ) -> Result<InstallPlan, StoreError> {
+        Ok(install_plan::plan_upsert_retaining(
+            &self.decoded_or_default()?,
+            candidates,
+            retained_registries,
         )?)
     }
     pub fn plan_remove(&self, package: &str) -> Result<InstallPlan, StoreError> {

@@ -150,6 +150,12 @@ impl Invocation for Command {
                         for item in value.as_array().into_iter().flatten() {
                             println!("{item}");
                         }
+                    } else if self.op == "list" && self.option("output") == Some("json") {
+                        println!("{}", serde_json::json!({"events": value}));
+                    } else if self.op == "schedules list" && self.option("output") == Some("json") {
+                        println!("{}", serde_json::json!({"schedules": value}));
+                    } else if self.op == "replies" && self.option("output") == Some("json") {
+                        println!("{}", serde_json::json!({"replies": value}));
                     } else {
                         println!("{value}");
                     }

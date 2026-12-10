@@ -80,8 +80,8 @@ Run in foreground:
 2. `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-anydoc-core -p noko-plugin-anydoc-native -p noko-plugin-anydoc-external -p noko-plugin-anydoc-cli -p noko-anydoc --all-targets --locked -- -D warnings` -> exit 0.
 3. `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-anydoc-core -p noko-plugin-anydoc-native -p noko-plugin-anydoc-external -p noko-plugin-anydoc-cli -p noko-anydoc --locked` -> exit 0.
 
-- [ ] All 4 Anydoc library crates and `bins/noko-anydoc` implemented (`< 1000` lines/file, `unsafe_code = "forbid"`).
-- [ ] All 12-format native fixtures, all 5 deterministic OS race tests (asserting hook firing + zero converter invocations), workflow converter-authority tests, and Lean-invariant tests pass under `--locked`; Progress Log updated.
+- [x] All 4 Anydoc library crates and `bins/noko-anydoc` implemented (`< 1000` lines/file, `unsafe_code = "forbid"`).
+- [x] Synthetic fixtures exercise all 12 native format enums; all 5 deterministic OS race tests (asserting hook firing + zero converter invocations), workflow converter-authority tests, and Lean-invariant tests pass under `--locked`; Progress Log updated. Full format fidelity remains scoped by the open criterion below.
 
 ---
 
@@ -97,3 +97,29 @@ Run in foreground:
 ### Session: 2026-11-29 (continuation 1)
 - Added fd-relative reader with race hooks and tests, an operator-exec backend, initial native ZIP/DEFLATE and format extractors, and workflow validation and envelope helpers.
 - Acceptance remains open: standalone and workflow execution are not wired; real-format conversion fidelity, particularly OLE, PDF streams and spreadsheet shared strings, remains incomplete. Native fixtures and execution bounds require further work. External failure/cancellation cleanup requires tests.
+
+### Session: 2026-12-03 (P11-FIX-BIN-ANYDOC)
+- Wired the standalone binary to CLI dispatch for conversion, detection, format listing and workflow conversion, using bounded root-relative reads and the native or operator-selected external engine. Added the fixed workflow action argument to the plugin manifest.
+- Added binary fixture coverage for help, formats, invalid arguments, CSV conversion and detection, and workflow conversion with a rejected converter override. This plugin has no credential or tier contract.
+- Locked offline binary and CLI nextest, strict Clippy, package formatting, architecture tests and Hakari verification passed; release build and smoke evidence are recorded under `target/IMPL-07/evidence/P11-FIX-BIN-ANYDOC/`. The broader pre-existing native-format fidelity and acceptance items above remain open.
+
+### Session: 2026-12-03 (P11-FIX-ANYDOC-COMPLETE)
+- Routed runtime converter selection through the core policy and added binary coverage for the plugin-mode gate, root containment, and a test-owned operator converter.
+- Verified the existing deterministic reader race tests assert hook execution and zero engine invocations on rejection. Added external converter cleanup coverage for failures and cancellation.
+- Added synthetic compressed PDF and spreadsheet fixtures, bounded PDF Flate stream extraction, and worksheet shared-string index resolution.
+- Added structured synthetic archive fixtures and bounded OLE parsing with DOC piece-table and PPT text-atom fixtures. Native fidelity acceptance remains open: broader OLE encodings and layouts, PDF text handling, spreadsheet XML variants, and complete representative packaging need further work; these fixtures do not establish full fidelity.
+- [x] Deterministic reader race suite covers hook firing and zero engine calls for each rejection.
+- [x] External cleanup tests cover process failure, invalid output, cancellation, and dropping a pending conversion.
+- [ ] Native-format fidelity acceptance for all 12 formats: BIFF8 `.xls` compound workbooks return `Unsupported`; PDF hexadecimal text strings and ToUnicode CMaps are not decoded; other PDF filters and spreadsheet/OLE layout variants remain outside the exercised fixture coverage.
+
+### Session: 2026-12-03 (P11-FIX-ANYDOC-COMPLETE review repair)
+- Repaired PDF nested stream dictionaries, unsupported-filter stream handling, and `TJ` literal concatenation; added a synthetic image and compressed-text fixture.
+- RTF now skips destination groups and decodes Windows-1252 hex and Unicode escapes; added a synthetic font/color table fixture. Compound BIFF8 `.xls` is explicitly rejected as `Unsupported`, with a regression fixture. DOC compressed pieces now decode Windows-1252.
+- Tightened external cleanup and symlink error assertions and removed an unreachable CLI guard. Native fidelity remains open for the named limitations above.
+- Verification: `target/IMPL-07/evidence/P11-FIX-ANYDOC-COMPLETE/repair-verified-anydoc-nextest.log`, `repair-verified-clippy.log`, `repair-verified-fmt-check.log`, and `repair-verified-archtest-nextest.log` (all in the same evidence directory; each `EXIT_STATUS=0`). The fixture criterion covers the explicitly supported cases and does not assert full native fidelity.
+
+### Session: 2026-12-03 (P11-FIX-ANYDOC-COMPLETE second review repair)
+- Fixed styled empty spreadsheet cells, formula cached values and inline strings; restricted row parsing to sheet data and sorted numbered worksheet parts numerically. Added a synthetic workbook regression fixture.
+- Skipped identified PDF font, image, cross-reference, object and metadata streams; added a synthetic compressed binary resource fixture alongside text content.
+- Decoded decimal and hexadecimal XML character references in a single pass, with invalid scalar rejection and exact paragraph tag matching; added a synthetic EPUB fixture. Cleared pending RTF surrogates on group exit.
+- Native fidelity remains open for the concrete limitations listed above. Verification evidence is recorded under `target/IMPL-07/evidence/P11-FIX-ANYDOC-COMPLETE/review2-*.log`.

@@ -79,26 +79,33 @@ while IFS= read -r ignored; do :; done
 struct Server(Child);
 impl Server {
     fn start(home: &Path) -> Self {
+        Self::start_profile(home, "default")
+    }
+    fn start_profile(home: &Path, profile: &str) -> Self {
         let home = home.canonicalize().unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_noko"))
             .args(["serve", "--port", "0"])
+            .args(["--profile", profile])
             .env("HOME", &home)
             .env("NOKO_CODEX_AGENT_EXECUTABLE", home.join("slow-codex"))
             .current_dir(&home)
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::from(
+                std::fs::File::create(home.join("test-server.stderr")).unwrap(),
+            ))
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(90);
-        while !home.join(".noko/nokoapp/control.sock").exists() {
+        let root = home.join(".noko/nokoapp");
+        let socket = if profile == "default" {
+            root.join("control.sock")
+        } else {
+            root.join("profiles").join(profile).join("control.sock")
+        };
+        while !socket.exists() {
             if let Some(status) = child.try_wait().unwrap() {
-                let mut error = String::new();
-                child
-                    .stderr
-                    .take()
-                    .unwrap()
-                    .read_to_string(&mut error)
-                    .unwrap();
+                let error =
+                    std::fs::read_to_string(home.join("test-server.stderr")).unwrap_or_default();
                 panic!("server exited {status} before control socket appeared: {error}");
             }
             assert!(Instant::now() < deadline, "server did not start");
@@ -187,6 +194,17 @@ fn instance_list_scope_all() {
         list.contains("project-one") && list.contains("user-one"),
         "{list}"
     );
+    let list = success(
+        home.path(),
+        &["instance", "list", "--scope", "all", "--output", "json"],
+    );
+    let envelope: serde_json::Value = serde_json::from_str(&list).unwrap();
+    let rows = envelope["instances"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row.to_string().contains("project-one"))
+    );
+    assert!(rows.iter().any(|row| row.to_string().contains("user-one")));
 }
 #[test]
 fn instance_env_values_never_printed() {
@@ -277,6 +295,8 @@ fn instance_definition_is_owner_private() {
 #[test]
 fn instance_reload_without_app_returns_app_not_running() {
     let home = test_home();
+    fixture(home.path());
+    create(home.path(), "alpha");
     let output = run(home.path(), &["instance", "reload", "alpha"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(
@@ -364,8 +384,12 @@ fn instance_wait_ends_when_server_shuts_down() {
             .args(["instance", "run", "alpha", "--wait"])
             .env("HOME", home.path())
             .current_dir(home.path())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(
+                std::fs::File::create(home.path().join("test-client.stdout")).unwrap(),
+            ))
+            .stderr(Stdio::from(
+                std::fs::File::create(home.path().join("test-client.stderr")).unwrap(),
+            ))
             .spawn()
             .unwrap(),
     );
@@ -373,7 +397,11 @@ fn instance_wait_ends_when_server_shuts_down() {
     while !home.path().join("agent-started").exists() {
         assert!(
             client.0.try_wait().unwrap().is_none(),
-            "client exited before workflow started"
+            "client exited before workflow started; executions: {}; stdout: {}; client: {}; server: {}",
+            String::from_utf8_lossy(&run(home.path(), &["instance", "executions", "alpha"]).stdout),
+            std::fs::read_to_string(home.path().join("test-client.stdout")).unwrap_or_default(),
+            std::fs::read_to_string(home.path().join("test-client.stderr")).unwrap_or_default(),
+            std::fs::read_to_string(home.path().join("test-server.stderr")).unwrap_or_default()
         );
         assert!(Instant::now() < deadline, "workflow did not start");
         thread::sleep(Duration::from_millis(25));
@@ -415,14 +443,25 @@ fn disconnected_wait_does_not_block_server_shutdown() {
             .args(["instance", "run", "alpha", "--wait"])
             .env("HOME", home.path())
             .current_dir(home.path())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(
+                std::fs::File::create(home.path().join("test-client.stdout")).unwrap(),
+            ))
+            .stderr(Stdio::from(
+                std::fs::File::create(home.path().join("test-client.stderr")).unwrap(),
+            ))
             .spawn()
             .unwrap(),
     );
     let deadline = Instant::now() + Duration::from_secs(30);
     while !home.path().join("agent-started").exists() {
-        assert!(client.0.try_wait().unwrap().is_none());
+        assert!(
+            client.0.try_wait().unwrap().is_none(),
+            "executions: {}; stdout: {}; client: {}; server: {}",
+            String::from_utf8_lossy(&run(home.path(), &["instance", "executions", "alpha"]).stdout),
+            std::fs::read_to_string(home.path().join("test-client.stdout")).unwrap_or_default(),
+            std::fs::read_to_string(home.path().join("test-client.stderr")).unwrap_or_default(),
+            std::fs::read_to_string(home.path().join("test-server.stderr")).unwrap_or_default()
+        );
         assert!(Instant::now() < deadline, "workflow did not start");
         thread::sleep(Duration::from_millis(25));
     }
@@ -501,6 +540,8 @@ fn instance_run_wait_maps_mock_suspended_response_to_exit_code() {
     use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 
     let home = test_home();
+    fixture(home.path());
+    create(home.path(), "alpha");
     let root = home.path().join(".noko/nokoapp");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -604,7 +645,11 @@ fn instance_executions_and_cancel_via_control_socket() {
     let session = launched["sessionId"].as_str().unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     while !home.path().join("agent-started").exists() {
-        assert!(Instant::now() < deadline, "synthetic agent did not start");
+        assert!(
+            Instant::now() < deadline,
+            "synthetic agent did not start; server: {}",
+            std::fs::read_to_string(home.path().join("test-server.stderr")).unwrap_or_default()
+        );
         thread::sleep(Duration::from_millis(25));
     }
     let overlap = run(home.path(), &["instance", "run", "alpha"]);
@@ -674,11 +719,107 @@ fn instance_executions_and_cancel_via_control_socket() {
     );
 }
 #[test]
-fn instance_server_option_rejected_exit_2() {
+fn instance_invalid_server_option_rejected_exit_2() {
     let home = test_home();
     let output = run(
         home.path(),
-        &["instance", "run", "alpha", "--server", "http://localhost"],
+        &["instance", "run", "alpha", "--server", "http://example.com"],
     );
     assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn missing_named_profile_instance_is_reported_before_connecting() {
+    let home = test_home();
+    let output = run(
+        home.path(),
+        &["instance", "run", "missing", "--profile", "named"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("instance_not_found"));
+}
+
+#[test]
+fn named_profile_local_instance_and_environment_operations() {
+    let home = test_home();
+    fixture(home.path());
+    let _server = Server::start_profile(home.path(), "team");
+    success(
+        home.path(),
+        &[
+            "instance",
+            "create",
+            "alpha",
+            "--workflow",
+            "fixture",
+            "--profile",
+            "team",
+        ],
+    );
+    let output = success(
+        home.path(),
+        &["instance", "run", "alpha", "--wait", "--profile", "team"],
+    );
+    let output: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(output["status"], "completed", "{output}");
+    let executions = success(
+        home.path(),
+        &["instance", "executions", "alpha", "--profile", "team"],
+    );
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&executions)
+            .unwrap()
+            .as_array()
+            .is_some_and(|entries| !entries.is_empty())
+    );
+    let status = success(
+        home.path(),
+        &[
+            "environment",
+            "status",
+            "--instance",
+            "alpha",
+            "--profile",
+            "team",
+            "--output",
+            "json",
+        ],
+    );
+    assert!(serde_json::from_str::<serde_json::Value>(&status).unwrap()["generation"].is_u64());
+}
+
+#[test]
+fn remote_bootstrap_profile_conflict_exits_one() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    let home = test_home();
+    let token = home.path().join("token");
+    std::fs::write(&token, "synthetic-token").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 4096];
+        let count = stream.read(&mut request).unwrap();
+        assert!(String::from_utf8_lossy(&request[..count]).starts_with("GET /api/v1/bootstrap "));
+        let body = r#"{"profile":"other"}"#;
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    });
+    let output = run(
+        home.path(),
+        &[
+            "instance",
+            "run",
+            "alpha",
+            "--server",
+            &url,
+            "--auth-token-file",
+            token.to_str().unwrap(),
+            "--profile",
+            "team",
+        ],
+    );
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("profile_conflict"));
 }

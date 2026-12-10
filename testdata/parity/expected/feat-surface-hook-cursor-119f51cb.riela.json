@@ -1,0 +1,83 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-hook-cursor-119f51cb",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "payload.json": "d2632c9f3d31f88ea3406379055a648e625e05170b8bf31ac2ca83d98c0235a3"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 1,
+        "exit_class": "failure",
+        "stdout": "{\"command\":\"cursor\",\"error\":\"invalid hook vendor 'cursor'\",\"exitCode\":1,\"scope\":\"hook\",\"target\":\"${fixture}\\/payload.json\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "cursor",
+            "error": "invalid hook vendor 'cursor'",
+            "exitCode": 1,
+            "scope": "hook",
+            "target": "${fixture}/payload.json"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "payload.json": "d2632c9f3d31f88ea3406379055a648e625e05170b8bf31ac2ca83d98c0235a3"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 1,
+        "exit_class": "failure",
+        "stdout": "{\"command\":\"cursor\",\"error\":\"Unknown option '--invalid-option'\",\"exitCode\":1,\"scope\":\"hook\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "cursor",
+            "error": "Unknown option '--invalid-option'",
+            "exitCode": 1,
+            "scope": "hook"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

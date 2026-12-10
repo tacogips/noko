@@ -153,10 +153,10 @@ pub fn require_recovery(tx: &Tx<'_>, key: &InvocationKey) -> Result<NestedInvoca
     advance(tx, key, NestedInvocationPhase::RecoveryRequired)
 }
 
-/// Reject execution for an invocation fenced for recovery.
+/// Reject execution after delivery or when fenced for recovery.
 pub fn ensure_child_allowed(tx: &Tx<'_>, key: &InvocationKey) -> Result<(), StoreError> {
     let entry = load(tx, key)?.ok_or(StoreError::NotFound)?;
-    if entry.is_fenced() {
+    if entry.is_fenced() || entry.phase == NestedInvocationPhase::Delivered {
         Err(StoreError::InvocationConflict)
     } else {
         Ok(())

@@ -1,0 +1,15 @@
+{
+  "/steps/2/api_responses/0/body/data": {
+    "configuration": {
+      "appearance": {
+        "colorScheme": "light"
+      },
+      "profile": "default",
+      "profiles": [
+        "default"
+      ],
+      "revision": 0
+    }
+  },
+  "/steps/3/api_responses/0/body/errors/0/message": "Unknown field \"invalidParityField\" on type \"Configuration\"."
+}

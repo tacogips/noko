@@ -1,0 +1,33 @@
+{
+  "module": "Core.SessionStore",
+  "seeds": {
+    "SessionStatus.isTerminal": "441cd15b394b7bbcc68b6c9b8161b4e5",
+    "canCreateFreshStore": "ef6ba1c3542663e1308b8430374b51f7",
+    "currentGeneration": "290bc8674593424e7d436dd14c585bbf",
+    "decideDiscard": "9cd60467ce9ee3b6f056173400c01045",
+    "decideFamilyDeletion": "493ba6586b9118e9460bc3c7c8abb543",
+    "decideTerminalWrite": "48d769dd58ff958b70717c303dc3333d",
+    "hasCompletePath": "1c4117d29b12e2cccbf1f6dad9a47681",
+    "registeredSources": "ca0cce81e32067034addc8f35ab028c7",
+    "reopenOrphanSidecars": "131693dbd092b001a95c883bbe6e5e47"
+  },
+  "counts": {
+    "SessionStatus.isTerminal": 6,
+    "canCreateFreshStore": 4,
+    "currentGeneration": 1,
+    "decideDiscard": 200,
+    "decideFamilyDeletion": 200,
+    "decideTerminalWrite": 200,
+    "hasCompletePath": 200,
+    "registeredSources": 1,
+    "reopenOrphanSidecars": 192
+  },
+  "vectorsSha256": "c22a8751433e8b577c6448654d53ab6864d7f27603c1b7735a6ad93ada3f0136",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/core/session_store.rs": "b6d97edf2cef01ad58c43b575677290b6aab0f08bb05530b03d59934e8a9d9ef",
+    "formal/NokoSpec/Core/SessionStore.lean": "2004f78da133bb87314814322085fe2c770805a2d9042d518550acbba5619b27",
+    "formal/Oracle/Groups/Core/Codecs.lean": "f79ff0a9039ea8463915bc32e4f5fdb029094db00d9dcf6a9ab07336859900ab",
+    "formal/Oracle/Groups/Core/Codecs/SessionStore.lean": "4d735d4ed099ec56c606a76d6fe360cac34f12d876a05ebf8b018c2faab07a88",
+    "formal/Oracle/Groups/Core/SessionStore.lean": "fc9b91e99b6d7a5d6a63cbbd3f993b0641a7ac1f14834c57e03f8b02cdfa33af"
+  }
+}

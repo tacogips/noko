@@ -1,0 +1,17 @@
+{
+  "workflowId": "primitive-output",
+  "description": "Mock structured output containing four primitive JSON types.",
+  "entryStepId": "main-worker",
+  "steps": [
+    {
+      "id": "main-worker",
+      "nodeId": "main-worker"
+    }
+  ],
+  "nodeRegistry": [
+    {
+      "id": "main-worker",
+      "nodeFile": "nodes/node-main-worker.json"
+    }
+  ]
+}

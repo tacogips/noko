@@ -1,5 +1,9 @@
 //! Host-only inbound execution entry point.
 use super::*;
+use noko_runner::runner::execution::StepExecutionDriver;
+
+#[path = "git_diagnostic.rs"]
+mod git_diagnostic;
 
 impl SqliteExecutionProvider {
     pub async fn execute_inbound_workflow(
@@ -46,10 +50,32 @@ impl SqliteExecutionProvider {
             controls,
             LaunchLineage::root(),
             options,
+            false,
         )
         .await
     }
 
+    /// Execute a workflow launched by the serve host, atomically admitting it to monitoring.
+    pub async fn execute_serve_workflow_with_options(
+        &self,
+        principal: &ExecutionPrincipal,
+        input: ExecuteWorkflowInput,
+        options: ExecuteWorkflowOptionsInput,
+        controls: LaunchControls,
+    ) -> Result<ExecuteWorkflowPayload, ExecutionRejection> {
+        self.execute_with_lineage(
+            principal,
+            input,
+            None,
+            controls,
+            LaunchLineage::root(),
+            options,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)] // Host admission and lineage are independent controls.
     pub(super) async fn execute_with_lineage(
         &self,
         principal: &ExecutionPrincipal,
@@ -58,6 +84,7 @@ impl SqliteExecutionProvider {
         controls: LaunchControls,
         lineage: LaunchLineage,
         options: ExecuteWorkflowOptionsInput,
+        serve_admission: bool,
     ) -> Result<ExecuteWorkflowPayload, ExecutionRejection> {
         validate_linked_event(&lineage, event.is_some())?;
         let parent = lineage
@@ -79,9 +106,72 @@ impl SqliteExecutionProvider {
                 "Execution override is not supported",
             ));
         }
-        let mut trusted = self
-            .factory
-            .resolve(&input.workflow_name, input.instance_identity.as_deref())?;
+        let (mut trusted, instance_digest) = self.factory.resolve_with_instance_digest(
+            &input.workflow_name,
+            input.instance_identity.as_deref(),
+        )?;
+        if serve_admission {
+            let pool = trusted
+                .definition
+                .authored()
+                .defaults
+                .autonomous_pool
+                .as_ref();
+            if let Some(pool) = pool {
+                pool.validate_non_host()
+                    .map_err(|message| reject("INVALID_EXECUTION", message))?;
+                if pool.enabled.unwrap_or(true) {
+                    return Err(reject(
+                        "AUTONOMY_NOT_AVAILABLE",
+                        "autonomous pools are not available in this release",
+                    ));
+                }
+            }
+            // No pool can be running while production autonomy is deferred.
+            if input.topic.is_some() {
+                return Err(reject(
+                    "TOPIC_POOL_NOT_ENABLED",
+                    "topic autonomous pool is not enabled",
+                ));
+            }
+        } else if input.topic.is_some() {
+            return Err(reject("INVALID_EXECUTION", "topic requires a serve launch"));
+        }
+        if !serve_admission {
+            noko_workflow::model::validate_direct_run_pool(
+                trusted
+                    .definition
+                    .authored()
+                    .defaults
+                    .autonomous_pool
+                    .as_ref(),
+            )
+            .map_err(|message| reject("INVALID_EXECUTION", message))?;
+        }
+        if trusted.max_loop_iterations == 0 {
+            trusted.max_loop_iterations = trusted.definition.effective_loop_limit();
+        }
+        let instance_binding = match (
+            input.instance_identity.as_deref(),
+            instance_digest.as_deref(),
+        ) {
+            (None, None) => None,
+            (Some(identity), Some(digest))
+                if !identity.is_empty() && launch_overrides::valid_instance_digest(digest) =>
+            {
+                Some(launch_overrides::instance_binding(
+                    identity, digest, &trusted,
+                ))
+            }
+            _ => return Err(unavailable()),
+        };
+        let external_callees = if let Some(preflight) = &self.external_callee_preflight {
+            preflight
+                .prepare(principal, &trusted.definition, false)
+                .await?
+        } else {
+            None
+        };
         let launch_overrides =
             launch_overrides::LaunchOverrides::parse(&input, &options, &trusted)?;
         trusted.payloads = launch_overrides.apply_payloads(&trusted.payloads)?;
@@ -130,6 +220,19 @@ impl SqliteExecutionProvider {
             max_steps,
             default_timeout_ms,
         );
+        // Bind monitoring to the validated launch definition, not the mutable catalog.
+        admission["monitorPolicy"] =
+            serde_json::to_value(&trusted.definition.authored().defaults.monitor_instance)
+                .map_err(|_| reject("INVALID_EXECUTION", "Invalid monitor policy"))?;
+        admission["monitorWorkflow"] = serde_json::to_value(trusted.definition.authored())
+            .map_err(|_| reject("INVALID_EXECUTION", "Invalid monitor workflow"))?;
+        if let Some(binding) = &instance_binding {
+            admission["instanceBinding"] = binding.clone();
+        }
+        let artifact_binding = self.factory.artifact_binding(&trusted)?;
+        if let Some(binding) = &artifact_binding {
+            admission["artifactBinding"] = binding.clone();
+        }
         if !launch_overrides.is_default() {
             admission["launchOverrides"] = launch_overrides.to_json();
             admission["launchOverridesSha256"] = json!(launch_overrides.digest());
@@ -151,7 +254,7 @@ impl SqliteExecutionProvider {
             max_steps,
             max_loop_iterations: effective_loop_iterations,
             stall_recovery: stall_recovery.as_ref(),
-            supports_live_cross_workflow: false,
+            supports_live_cross_workflow: self.local_routes,
         };
         let runner = WorkflowRunner::default();
         let validated = runner
@@ -185,6 +288,7 @@ impl SqliteExecutionProvider {
             event.as_ref(),
             &id,
         )?;
+        let before_override = driver.monitored.clone();
         let effective_stall = stall_recovery
             .as_ref()
             .map(|policy| {
@@ -197,7 +301,33 @@ impl SqliteExecutionProvider {
             default_timeout_ms,
             &driver,
         )
-        .map_err(|_| reject("INVALID_EXECUTION", "Workflow timeout route is unsupported"))?;
+        .map_err(|_| {
+            reject(
+                "INVALID_EXECUTION",
+                &timeout_route_rejection(&validated.workflow, &trusted.payloads, &driver),
+            )
+        })?;
+        // Callee preflight, entry and timeout routes are proven for the whole
+        // reachable graph before any session exists, so a failing callee at any
+        // depth leaves none behind.
+        // A host command node is refused here whether or not it declares a
+        // timeout or calls a workflow, so the refusal names the rule (P7-11,
+        // D-P11-BUNDLE-CMD) before any session exists.
+        if let Some(message) =
+            host_command_rejection(&validated.workflow, &trusted.payloads, &driver)
+        {
+            return Err(reject("INVALID_EXECUTION", &message));
+        }
+        if calls_workflows(&validated.workflow) || fans_out_externally(&validated.workflow) {
+            admit_callees(
+                &runner,
+                &validated.workflow,
+                external_callees
+                    .as_deref()
+                    .or_else(|| driver.external_callees()),
+                default_timeout_ms,
+            )?;
+        }
         let session = id.as_str().to_owned();
         let workflow = validated
             .workflow
@@ -222,6 +352,12 @@ impl SqliteExecutionProvider {
             "loopOverride": loop_config,
             "defaultTimeoutMs": default_timeout_ms,
         });
+        if let Some(binding) = instance_binding {
+            witness["instanceBinding"] = binding;
+        }
+        if let Some(binding) = artifact_binding {
+            witness["artifactBinding"] = binding;
+        }
         if !launch_overrides.is_default() {
             witness["launchOverrides"] = launch_overrides.to_json();
         }
@@ -234,6 +370,9 @@ impl SqliteExecutionProvider {
         let mut metadata = json!({"_nokoRecoveryWitness": witness, "_nokoLoopOverrideVersion": loop_config, "_nokoDefaultTimeoutVersion": 1});
         if !launch_overrides.is_default() {
             metadata["_nokoLaunchOverridesVersion"] = json!(1);
+        }
+        if launch_overrides.disable_default_loop_guard {
+            metadata[noko_runner::loop_guard::DISABLE_DEFAULT_GUARD_KEY] = json!(true);
         }
         if let Some(entry) = &launch_overrides.entry_step {
             metadata["_nokoEntryStep"] = json!(entry);
@@ -266,23 +405,53 @@ impl SqliteExecutionProvider {
             recovery_lineage: None,
             metadata: metadata.clone(),
         };
+        let run_registration = self.run_registration(&before_override, &driver);
         let gather = self.factory.gather_route_witness(&driver);
-        let claimed_launch = lock.is_some()
-            && validated.workflow.steps.iter().all(|step| {
-                self.direct_driver.as_ref().is_some_and(|registration| {
+        let calls = calls_workflows(&validated.workflow);
+        let claimable = |step: &noko_workflow::validate::ValidatedStep| {
+            super::route_witness::claims_by_dispatch(calls, &driver, step)
+                || run_registration.as_ref().is_some_and(|registration| {
                     self.factory.selects_registered_driver(
                         &driver,
                         step,
                         &initial_snapshot,
                         &registration.driver,
                     )
-                }) || matches!(
+                })
+                || matches!(
                     driver.nodes.get(&step.step.node_id),
                     Some(DispatchNode::Projection)
-                ) || gather
+                )
+                || gather
                     .as_ref()
                     .is_some_and(|witness| witness.matches(&driver, step))
-            });
+        };
+        let unclaimable = validated
+            .workflow
+            .steps
+            .iter()
+            .find(|step| !claimable(step));
+        let claimed_launch = lock.is_some() && unclaimable.is_none();
+        // A run that cannot be claimed cannot be resumed after a crash, and a
+        // cross-workflow call journals its callee under the caller's claim.
+        if let Some(step) = unclaimable.filter(|_| lock.is_some() || calls) {
+            return Err(reject(
+                "INVALID_EXECUTION",
+                &format!(
+                    "Step '{}' ({} node '{}') cannot run under a durable claim on this host, so \
+                     the run could not be resumed after a crash and is not launched: this host \
+                     has no claimed driver for it",
+                    step.step.id.as_str(),
+                    // Reaching here means the gather had no host grant.
+                    if super::route_witness::is_array_gather(step) {
+                        "array-gather add-on without a host grant"
+                    } else {
+                        super::route_witness::step_kind(&driver, step)
+                    },
+                    step.step.node_id.as_str(),
+                ),
+            ));
+        }
         let cancel = controls
             .cancel
             .map_or_else(CancellationToken::new, |p| p.child_token());
@@ -315,8 +484,15 @@ impl SqliteExecutionProvider {
         let store = self.store.clone();
         let clock = self.clock.clone();
         let owner = principal.id().to_owned();
-        let direct_driver = self.direct_driver.clone();
+        let direct_driver = run_registration.clone();
+        let local_routes = self.local_routes;
         let factory = self.factory.clone();
+        // Read before the driver and session identity move into the run task.
+        let git_steps = git_diagnostic::git_steps(&validated.workflow);
+        let repository = driver
+            .fanout_workspace_root()
+            .map(std::path::Path::to_path_buf);
+        let failed_session = id.clone();
         let task = tokio::spawn(async move {
             let _guard = _guard;
             let _lock = lock;
@@ -330,6 +506,7 @@ impl SqliteExecutionProvider {
                 inbound: event.as_ref(),
                 receipt_error: Mutex::new(None),
                 lineage: parent,
+                serve_admission,
             };
             let context = ValidationContext {
                 catalog: &trusted.catalog,
@@ -344,16 +521,21 @@ impl SqliteExecutionProvider {
                 max_steps,
                 max_loop_iterations: effective_loop_iterations,
                 stall_recovery: stall_recovery.as_ref(),
-                supports_live_cross_workflow: false,
+                supports_live_cross_workflow: local_routes,
             };
             let witness_driver = super::route_witness::WitnessDriver {
                 driver: &driver,
+                external_callees: external_callees.as_deref(),
                 registration: direct_driver.as_deref(),
                 gather: gather.as_ref(),
                 fanout_cap: launch_overrides.max_concurrency.map(|cap| cap as usize),
                 factory: factory.as_ref(),
                 store: store.store,
                 owner: &owner,
+                limits: noko_runner::runner::execution::CalleeLaunchLimits {
+                    max_steps,
+                    max_loop_iterations: loop_override,
+                },
             };
             let runtime = SequentialRun {
                 default_step_timeout_ms: default_timeout_ms,
@@ -404,13 +586,19 @@ impl SqliteExecutionProvider {
                     .run_sequential_with_initial_state_published(
                         request,
                         &context,
-                        id,
+                        id.clone(),
                         &runtime,
                         (variables, metadata),
                         &store,
                     )
                     .await
             };
+            if store
+                .load(&id)
+                .is_ok_and(|snapshot| snapshot.status.is_terminal())
+            {
+                factory.complete_session(&id);
+            }
             let _ = completion_tx.send(true);
             let receipt_error = store.receipt_error.lock().ok().and_then(|failure| *failure);
             (result, receipt_error)
@@ -418,7 +606,21 @@ impl SqliteExecutionProvider {
         let (result, receipt_error) = task
             .await
             .map_err(|_| reject("EXECUTION_FAILED", "Workflow execution failed"))?;
-        let snapshot = result.map_err(|_| {
+        let snapshot = result.map_err(|error| {
+            if let Some(message) = git_diagnostic::timed_out(
+                &*self.store,
+                &failed_session,
+                &git_steps,
+                repository.as_deref(),
+            ) {
+                return reject("EXECUTION_FAILED", &message);
+            }
+            if let noko_runner::runner::execution::SequentialRunError::Step(failure) = &error
+                && failure.kind == noko_session::FailureKind::PolicyBlocked
+                && failure.message == "external_callee_cycle"
+            {
+                return reject("external_callee_cycle", "External workflow cycle rejected");
+            }
             receipt_error.map_or_else(
                 || reject("EXECUTION_FAILED", "Workflow execution failed"),
                 |code| reject(code, "Inbound receipt admission failed"),
@@ -439,6 +641,57 @@ impl SqliteExecutionProvider {
     }
 }
 
+/// Reject a launch, rerun or Work admission whose callee graph the runner would
+/// refuse. It has no side effects.
+pub fn admit_callees(
+    runner: &WorkflowRunner,
+    workflow: &noko_workflow::validate::ValidatedWorkflow,
+    resolver: Option<&dyn noko_runner::runner::fanout::external::ExternalCalleeResolver>,
+    default_timeout_ms: Option<u64>,
+) -> Result<(), ExecutionRejection> {
+    use noko_runner::runner::execution::SequentialRunError;
+    noko_runner::runner::fanout::external::admit_launch_callees(
+        runner,
+        workflow,
+        resolver,
+        default_timeout_ms,
+    )
+    .map_err(|error| {
+        let reason = match error {
+            SequentialRunError::Step(failure) => failure.message,
+            other => other.to_string(),
+        };
+        if reason == "external_callee_cycle" {
+            return reject("external_callee_cycle", "External workflow cycle rejected");
+        }
+        reject(
+            "INVALID_EXECUTION",
+            &format!("external callee admission failed: {reason}"),
+        )
+    })
+}
+
+pub(crate) fn calls_workflows(workflow: &noko_workflow::validate::ValidatedWorkflow) -> bool {
+    workflow.definition.transitions().iter().any(|edge| {
+        matches!(
+            edge.target,
+            noko_workflow::model::TransitionTarget::CrossWorkflow { .. }
+        )
+    })
+}
+
+pub(crate) fn fans_out_externally(workflow: &noko_workflow::validate::ValidatedWorkflow) -> bool {
+    workflow.definition.transitions().iter().any(|edge| {
+        matches!(
+            edge.target,
+            noko_workflow::model::TransitionTarget::Fanout {
+                external_workflow_id: Some(_),
+                ..
+            }
+        )
+    })
+}
+
 fn validate_linked_event(
     lineage: &LaunchLineage,
     has_event: bool,
@@ -450,6 +703,75 @@ fn validate_linked_event(
         ));
     }
     Ok(())
+}
+
+/// The ratified refusal of a host command node that has no execution route.
+fn host_command_rejection(
+    workflow: &noko_workflow::validate::ValidatedWorkflow,
+    payloads: &noko_workflow::validate::NodePayloads,
+    driver: &dyn noko_runner::runner::execution::StepExecutionDriver,
+) -> Option<String> {
+    let authored = workflow.definition.authored();
+    let command = workflow.steps.iter().find(|step| {
+        let id = &step.step.node_id;
+        let payload = payloads.get(id);
+        let node = authored
+            .nodes
+            .iter()
+            .chain(&authored.node_registry)
+            .find(|node| &node.id == id);
+        let is_command = node
+            .is_some_and(|node| matches!(node.kind, noko_workflow::model::NodeKind::Command(_)))
+            || payload
+                .and_then(|value| value.get("nodeType"))
+                .and_then(serde_json::Value::as_str)
+                == Some("command");
+        let sandboxed = payload
+            .and_then(|value| value.pointer("/sandbox/backend"))
+            .and_then(serde_json::Value::as_str)
+            == Some("container");
+        is_command && !sandboxed && !driver.supports_workflow_step_timeout(workflow, step)
+    });
+    command.map(|step| {
+        format!(
+            "Command node {} is rejected: authored host command nodes are not executed \
+             (ratified rule P7-11); use a container node, or set the command node's \
+             sandbox.backend to \"container\"",
+            step.step.node_id.as_str()
+        )
+    })
+}
+
+/// Explain a timeout route rejection. Authored host command nodes have no
+/// execution route (ratified rule P7-11), so name the node instead of reporting
+/// the timeout that happened to expose it.
+fn timeout_route_rejection(
+    workflow: &noko_workflow::validate::ValidatedWorkflow,
+    payloads: &noko_workflow::validate::NodePayloads,
+    driver: &dyn noko_runner::runner::execution::StepExecutionDriver,
+) -> String {
+    let git = workflow
+        .steps
+        .iter()
+        .find_map(|step| match &step.plugin_target {
+            Some(noko_workflow::plugin::AuthorizedPluginTarget::BuiltIn { canonical_id })
+                if canonical_id.as_str().starts_with("noko/git-")
+                    && !driver.supports_workflow_step_timeout(workflow, step) =>
+            {
+                Some((step.step.id.as_str(), canonical_id.as_str()))
+            }
+            _ => None,
+        });
+    match host_command_rejection(workflow, payloads, driver) {
+        Some(message) => message,
+        None => match git {
+            Some((step, add_on)) => format!(
+                "Workflow timeout route is unsupported: step {step} runs {add_on}, which has no \
+                 step timeout contract yet; remove nodeTimeoutMs and timeoutMs for git steps"
+            ),
+            None => "Workflow timeout route is unsupported".into(),
+        },
+    }
 }
 
 #[cfg(test)]

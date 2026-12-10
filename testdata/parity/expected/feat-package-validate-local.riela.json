@@ -1,0 +1,53 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-package-validate-local",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"command\":\"validate\",\"destinationDirectory\":\"${fixture}\\/synthetic-package\",\"dryRun\":false,\"message\":\"package validation passed\",\"packages\":[{\"backends\":[],\"description\":\"Riela workflow package for synthetic-worker\",\"issues\":[],\"kind\":\"workflow\",\"name\":\"synthetic-package\",\"packageDirectory\":\"${fixture}\\/synthetic-package\",\"requiredEnvironment\":[],\"tags\":[\"workflow\"],\"valid\":true,\"version\":\"0.1.0\",\"workflowDirectory\":\".\",\"workflowIds\":[\"synthetic-package\"]}],\"scope\":\"package\",\"target\":\"${fixture}\\/synthetic-package\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "validate",
+            "destinationDirectory": "${fixture}/synthetic-package",
+            "dryRun": false,
+            "message": "package validation passed",
+            "packages": [
+              {
+                "backends": [],
+                "description": "Riela workflow package for synthetic-worker",
+                "issues": [],
+                "kind": "workflow",
+                "name": "synthetic-package",
+                "packageDirectory": "${fixture}/synthetic-package",
+                "requiredEnvironment": [],
+                "tags": [
+                  "workflow"
+                ],
+                "valid": true,
+                "version": "0.1.0",
+                "workflowDirectory": ".",
+                "workflowIds": [
+                  "synthetic-package"
+                ]
+              }
+            ],
+            "scope": "package",
+            "target": "${fixture}/synthetic-package"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

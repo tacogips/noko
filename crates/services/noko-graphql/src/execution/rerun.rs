@@ -1,5 +1,6 @@
 //! Owner-bound ordinary rerun admission and execution.
 use super::*;
+use noko_runner::runner::execution::StepExecutionDriver;
 use noko_runner::runner::rerun::{history, reachable_steps};
 use noko_session::{ExecutionStatus, MessageLifecycleStatus, RerunCommit};
 use noko_workflow::{
@@ -18,11 +19,45 @@ fn rerun_history_error(error: StoreError) -> ExecutionRejection {
 }
 
 impl SqliteExecutionProvider {
+    /// Run a rerun admitted by the long-lived serve host.
+    pub async fn rerun_for_serve(
+        &self,
+        principal: &ExecutionPrincipal,
+        input: RerunSessionInput,
+        options: RerunSessionOptionsInput,
+    ) -> Result<SessionMutationPayload, ExecutionRejection> {
+        self.rerun_owned(principal, input, options, true, None)
+            .await
+    }
+
+    /// Launch a fenced serve monitor successor with a redacted handover.
+    pub async fn rerun_for_monitor(
+        &self,
+        principal: &ExecutionPrincipal,
+        input: RerunSessionInput,
+        epoch: i64,
+        handover: String,
+    ) -> Result<SessionMutationPayload, ExecutionRejection> {
+        if !principal.locally_trusted() {
+            return Err(unavailable());
+        }
+        self.rerun_owned(
+            principal,
+            input,
+            RerunSessionOptionsInput::default(),
+            true,
+            Some((epoch, handover)),
+        )
+        .await
+    }
+
     pub(super) async fn rerun_owned(
         &self,
         principal: &ExecutionPrincipal,
         input: RerunSessionInput,
         options: RerunSessionOptionsInput,
+        serve_admission: bool,
+        monitor: Option<(i64, String)>,
     ) -> Result<SessionMutationPayload, ExecutionRejection> {
         let source_id = SessionId::new(&input.session_id).map_err(|_| unavailable())?;
         let source_lock = self.acquire_lock(source_id.as_str()).await?;
@@ -74,6 +109,9 @@ impl SqliteExecutionProvider {
             .resolve(&name, instance)
             .map_err(|_| unavailable())?;
         validate_source_admission(admission.as_ref(), &trusted)?;
+        if trusted.max_loop_iterations == 0 {
+            trusted.max_loop_iterations = trusted.definition.effective_loop_limit();
+        }
         let launch_overrides =
             launch_overrides::recover(&source.metadata, witness, admission.as_ref())?;
         if let Some(overrides) = &launch_overrides {
@@ -90,6 +128,10 @@ impl SqliteExecutionProvider {
         )?;
         let default_timeout_ms =
             recover_default_timeout(&source.metadata, witness, admission.as_ref())?;
+        let loop_override = loop_config
+            .as_ref()
+            .and_then(|config| config.get("input"))
+            .and_then(serde_json::Value::as_u64);
         if default_timeout_ms.is_some()
             && admission
                 .as_ref()
@@ -134,7 +176,7 @@ impl SqliteExecutionProvider {
             max_steps: source_max_steps,
             max_loop_iterations: effective_loop_iterations,
             stall_recovery: stall.as_ref(),
-            supports_live_cross_workflow: false,
+            supports_live_cross_workflow: self.local_routes,
         };
         let runner = WorkflowRunner::default();
         let validated = runner
@@ -144,12 +186,18 @@ impl SqliteExecutionProvider {
             || validated.workflow.definition.authored().id != source.workflow_id
             || witness.get("definition") != expected.get("definition")
             || witness.get("payloads") != expected.get("payloads")
-            || validated
-                .workflow
-                .definition
-                .transitions()
-                .iter()
-                .any(|t| !matches!(t.target, TransitionTarget::Local { .. }))
+            || validated.workflow.definition.transitions().iter().any(|t| {
+                !matches!(
+                    t.target,
+                    TransitionTarget::Local { .. }
+                        | TransitionTarget::Fanout { .. }
+                        | TransitionTarget::CrossWorkflow {
+                            entry_step_id: Some(_),
+                            resume_step_id: Some(_),
+                            ..
+                        }
+                )
+            })
         {
             return Err(unavailable());
         }
@@ -159,6 +207,7 @@ impl SqliteExecutionProvider {
         let mut driver = self
             .admitted_driver(&validated.workflow, &trusted.payloads, &owner)
             .map_err(|_| unavailable())?;
+        let before_override = driver.monitored.clone();
         if let Some(policy) = &stall {
             let effective = self
                 .override_driver(&validated.workflow, &mut driver, &trusted.payloads, policy)
@@ -175,6 +224,29 @@ impl SqliteExecutionProvider {
         if *witness != expected {
             return Err(unavailable());
         }
+        // A rerun calls its targets again, as Riela does, so the whole callee
+        // graph is admitted before the destination session exists.
+        let calls = calls_workflows(&validated.workflow);
+        let resolves_callees = calls || fans_out_externally(&validated.workflow);
+        let external_callees = match &self.external_callee_preflight {
+            Some(preflight) if resolves_callees => {
+                preflight
+                    .prepare(principal, &trusted.definition, false)
+                    .await?
+            }
+            _ => None,
+        };
+        if resolves_callees {
+            admit_callees(
+                &runner,
+                &validated.workflow,
+                external_callees
+                    .as_deref()
+                    .or_else(|| driver.external_callees()),
+                default_timeout_ms,
+            )?;
+        }
+        let gather = self.factory.gather_route_witness(&driver);
         let mut messages = Vec::new();
         if let Some(index) = source.executions.iter().rposition(|e| e.step_id == target) {
             let execution = &source.executions[index];
@@ -275,8 +347,13 @@ impl SqliteExecutionProvider {
                 .map_err(|_| unavailable())?;
         let mut variables = source.variables.clone();
         let mut metadata = source.metadata.clone();
+        noko_runner::loop_guard::clear_session_state(&mut metadata);
         history::apply_review_overlay(&mut variables, &mut metadata, review.variables)
             .map_err(|_| unavailable())?;
+        if let Some((_, handover)) = &monitor {
+            variables = json!({"_nokoMonitorHandover": handover});
+            messages.clear();
+        }
         if options.max_steps.is_some() {
             metadata["_nokoRecoveryWitness"]["maxSteps"] = json!(max_steps);
         }
@@ -308,8 +385,67 @@ impl SqliteExecutionProvider {
             recovery_lineage: Some(lineage),
             metadata,
         };
+        // The destination launches claimed like a fresh run, so that it resumes
+        // after a crash; a call or a fanout wave is also journaled under that
+        // claim. Both need the same claimable steps as a launch.
+        let run_registration = self.run_registration(&before_override, &driver);
+        let unclaimable_step = validated.workflow.steps.iter().find(|step| {
+            !({
+                super::route_witness::claims_by_dispatch(calls, &driver, step)
+                    || run_registration.as_ref().is_some_and(|registration| {
+                        self.factory.selects_registered_driver(
+                            &driver,
+                            step,
+                            &destination,
+                            &registration.driver,
+                        )
+                    })
+                    || matches!(
+                        driver.nodes.get(&step.step.node_id),
+                        Some(DispatchNode::Projection)
+                    )
+                    || gather
+                        .as_ref()
+                        .is_some_and(|witness| witness.matches(&driver, step))
+            })
+        });
+        let claimable = self.locks.is_some() && unclaimable_step.is_none();
+        if !claimable && self.locks.is_some() && !calls {
+            // A rerun that cannot be claimed cannot be resumed after a crash.
+            let named = unclaimable_step
+                .map(|step| {
+                    format!(
+                        "Step '{}' ({} node '{}'): ",
+                        step.step.id.as_str(),
+                        super::route_witness::step_kind(&driver, step),
+                        step.step.node_id.as_str(),
+                    )
+                })
+                .unwrap_or_default();
+            return Err(reject(
+                "INVALID_EXECUTION",
+                &format!(
+                    "{named}This rerun cannot run under a durable claim on this host, so it \
+                     could not be resumed after a crash and is not launched: this host has no \
+                     claimed driver for every step"
+                ),
+            ));
+        }
+        if calls && !claimable {
+            return Err(reject(
+                "INVALID_EXECUTION",
+                "Cross-workflow transitions need a claimed run: this host has no claimed \
+                 driver for every caller agent step",
+            ));
+        }
+        let generation = claimable.then(|| uuid::Uuid::new_v4().to_string());
         let cancel = CancellationToken::new();
         let (completion_tx, completion) = watch::channel(false);
+        let live_id = if monitor.is_some() {
+            destination_id.as_str().to_owned()
+        } else {
+            input.session_id.clone()
+        };
         {
             let mut runs = self.runs.lock().map_err(|_| unavailable())?;
             if runs.contains_key(&input.session_id) {
@@ -352,17 +488,47 @@ impl SqliteExecutionProvider {
                     workflow_name: name,
                 }
             };
-            self.store
-                .commit_rerun_with_destination_admission(
-                    &commit,
-                    admission.as_ref(),
-                    destination_admission.as_ref(),
-                )
-                .map_err(rerun_history_error)?;
+            if let Some(generation) = &generation {
+                self.store
+                    .commit_claimed_rerun(
+                        &commit,
+                        admission.as_ref(),
+                        destination_admission.as_ref(),
+                        serve_admission,
+                        monitor.as_ref().map(|(epoch, _)| *epoch),
+                        generation,
+                    )
+                    .map_err(rerun_history_error)?;
+            } else if let Some((epoch, _)) = &monitor {
+                self.store
+                    .commit_monitor_rerun(
+                        &commit,
+                        admission.as_ref(),
+                        destination_admission.as_ref(),
+                        *epoch,
+                    )
+                    .map_err(rerun_history_error)?;
+            } else if serve_admission {
+                self.store
+                    .commit_serve_rerun_with_destination_admission(
+                        &commit,
+                        admission.as_ref(),
+                        destination_admission.as_ref(),
+                    )
+                    .map_err(rerun_history_error)?;
+            } else {
+                self.store
+                    .commit_rerun_with_destination_admission(
+                        &commit,
+                        admission.as_ref(),
+                        destination_admission.as_ref(),
+                    )
+                    .map_err(rerun_history_error)?;
+            }
             destination = commit.destination;
             destinations.insert(input.session_id.clone(), destination_id.as_str().into());
             runs.insert(
-                input.session_id.clone(),
+                live_id.clone(),
                 LiveRun {
                     owner: principal.id().to_owned(),
                     workflow: input.workflow_id.clone(),
@@ -373,12 +539,40 @@ impl SqliteExecutionProvider {
         }
         let guard = LiveGuard {
             runs: self.runs.clone(),
-            id: input.session_id.clone(),
+            id: live_id,
         };
         let destinations = self.rerun_destinations.clone();
         let source_key = input.session_id.clone();
         let store = self.store.clone();
         let clock = self.clock.clone();
+        let factory = self.factory.clone();
+        let direct_driver = run_registration.clone();
+        let local_routes = self.local_routes;
+        let owner_id = principal.id().to_owned();
+        let monitor_response = if monitor.is_some() {
+            let lineage = destination
+                .recovery_lineage
+                .as_ref()
+                .ok_or_else(unavailable)?;
+            Some(SessionMutationPayload {
+                result: ControlPlaneResult {
+                    accepted: true,
+                    status: "found".into(),
+                    diagnostics: vec![],
+                },
+                session_id: Some(destination.session_id.as_str().into()),
+                status: Some("running".into()),
+                lineage: Some(SessionLineage {
+                    session_id: destination.session_id.as_str().into(),
+                    parent_session_id: lineage.parent_session_id.clone(),
+                    root_session_id: lineage.root_session_id.clone().ok_or_else(unavailable)?,
+                    entry_mode: "rerun".into(),
+                    source_step_id: lineage.source_step_id.clone(),
+                }),
+            })
+        } else {
+            None
+        };
         let task = tokio::spawn(async move {
             let _source_lock = source_lock;
             let _destination_lock = destination_lock;
@@ -396,32 +590,85 @@ impl SqliteExecutionProvider {
                 max_steps,
                 max_loop_iterations: effective_loop_iterations,
                 stall_recovery: stall.as_ref(),
-                supports_live_cross_workflow: false,
+                supports_live_cross_workflow: local_routes,
             };
+            let max_concurrency = launch_overrides.as_ref().and_then(|o| o.max_concurrency);
             let capped = launch_overrides::CappedDriver {
                 inner: &driver,
-                cap: launch_overrides
-                    .as_ref()
-                    .and_then(|o| o.max_concurrency)
-                    .map_or(usize::MAX, |n| n as usize),
+                cap: max_concurrency.map_or(usize::MAX, |n| n as usize),
+            };
+            // A claimed attempt also records the route that recovery authenticates.
+            let witness_driver = super::route_witness::WitnessDriver {
+                driver: &driver,
+                external_callees: external_callees.as_deref(),
+                registration: direct_driver.as_deref(),
+                gather: gather.as_ref(),
+                fanout_cap: max_concurrency.map(|n| n as usize),
+                factory: factory.as_ref(),
+                store: store.as_ref(),
+                owner: &owner_id,
+                limits: noko_runner::runner::execution::CalleeLaunchLimits {
+                    max_steps,
+                    max_loop_iterations: loop_override,
+                },
+            };
+            let selected: &dyn StepExecutionDriver = if generation.is_some() {
+                &witness_driver
+            } else {
+                &capped
             };
             let runtime = SequentialRun {
                 default_step_timeout_ms: default_timeout_ms,
                 store: store.as_ref(),
                 clock,
-                driver: &capped,
+                driver: selected,
                 observers: &[],
                 cancel,
             };
-            let result = runner
-                .run_sequential_rerun_published(
-                    request,
-                    &context,
-                    destination,
-                    &runtime,
-                    store.as_ref(),
-                )
-                .await;
+            let result = match &generation {
+                Some(generation) => {
+                    let outcome = async {
+                        let claim = noko_store_sqlite::attempt_proof::ClaimedStore::bind(
+                            store.as_ref(),
+                            &destination,
+                            &owner_id,
+                            generation,
+                        )?;
+                        runner
+                            .run_sequential_claimed_rerun(
+                                request,
+                                &context,
+                                destination,
+                                &runtime,
+                                store.as_ref(),
+                                &claim,
+                            )
+                            .await
+                    }
+                    .await;
+                    if outcome.is_err() {
+                        // Releases only an undispatched reservation.
+                        let _ = noko_store_sqlite::attempt_proof::release_reserved(
+                            store.as_ref(),
+                            &destination_id,
+                            &owner_id,
+                            generation,
+                        );
+                    }
+                    outcome
+                }
+                None => {
+                    runner
+                        .run_sequential_rerun_published(
+                            request,
+                            &context,
+                            destination,
+                            &runtime,
+                            store.as_ref(),
+                        )
+                        .await
+                }
+            };
             let result = match result {
                 Ok(snapshot) => Ok(snapshot),
                 Err(_) => store.load(&destination_id).and_then(|snapshot| {
@@ -432,12 +679,21 @@ impl SqliteExecutionProvider {
                     }
                 }),
             };
+            if store
+                .load(&destination_id)
+                .is_ok_and(|snapshot| snapshot.status.is_terminal())
+            {
+                factory.complete_session(&destination_id);
+            }
             let _ = completion_tx.send(true);
             if let Ok(mut map) = destinations.lock() {
                 map.remove(&source_key);
             }
             result
         });
+        if let Some(response) = monitor_response {
+            return Ok(response);
+        }
         let snapshot = task
             .await
             .map_err(|_| unavailable())?

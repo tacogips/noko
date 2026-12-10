@@ -5,9 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+formal-hooks = []
+
 [dependencies]
 noko-adapter = { path = "../noko-adapter" }
 noko-redact = { path = "../../foundation/noko-redact" }
+noko-gitexec = { path = "../../core/noko-gitexec" }
 noko-ai-agents = { path = "../../ai-agents/noko-ai-agents" }
 noko-sandbox = { path = "../noko-sandbox" }
 noko-procrun = { path = "../../foundation/noko-procrun" }
@@ -57,7 +61,6 @@ rustix = { workspace = true, features = ["fs"] }
 wiremock.workspace = true
 noko-graphql = { path = "../noko-graphql", features = ["test-support"] }
 noko-adapter = { path = "../noko-adapter", features = ["test-support"] }
-noko-gitexec = { path = "../../core/noko-gitexec" }
 tempfile.workspace = true
 
 [lints]

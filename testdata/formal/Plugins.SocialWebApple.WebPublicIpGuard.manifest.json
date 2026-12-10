@@ -1,0 +1,34 @@
+{
+  "module": "Plugins.SocialWebApple.WebPublicIpGuard",
+  "seeds": {
+    "checkAllAddrs": "568f78ecf8d4c35237eded1820616d3b",
+    "evalBackendRequest": "6714efef90f72aba5dfc7d454ca724fa",
+    "evalHop": "2f32817c573241845a2d9c6b9bf7d472",
+    "extractMappedIPv4": "cf88fa7a69407b2c90f75cc975c8fc55",
+    "isIPv4Mapped": "be05a2be914bfcf69b68d8f5d758de1b",
+    "isPublicIPv4": "7a2cf06fcb42e0a7fff6bba959e47743",
+    "isPublicIPv6": "b1aebc44d109cc8d9cbdc689c8bb2b41",
+    "isPublicIp": "0572f35a1796a3927cecde0f99b189d2",
+    "mkIPv4Mapped": "670e3ae7c98a2e49f1d24815464b1c2d",
+    "stripCrossOriginHeaders": "83b1e51cf31db251ae49209a65841a3e"
+  },
+  "counts": {
+    "checkAllAddrs": 212,
+    "evalBackendRequest": 200,
+    "evalHop": 200,
+    "extractMappedIPv4": 200,
+    "isIPv4Mapped": 200,
+    "isPublicIPv4": 200,
+    "isPublicIPv6": 200,
+    "isPublicIp": 208,
+    "mkIPv4Mapped": 200,
+    "stripCrossOriginHeaders": 200
+  },
+  "vectorsSha256": "a9653437c9ac15af11b3c9a7f434fcea32f9a4cd98fb65330c7d38807ffc1538",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_swa/web_public_ip_guard.rs": "3528bd4d82c899c6017f305c9432a4993872f6d5bd77fb58a8352e8d2b507e7c",
+    "formal/NokoSpec/Plugins/SocialWebApple/WebPublicIpGuard.lean": "4111da03ffb6a9ecf5401f8a32d408b21e1c3b81fe27a12e208bdf312e353b72",
+    "formal/Oracle/Groups/PluginsSWA/Codecs/WebPublicIpGuard.lean": "1c3f95813d0838d28c1630e2329f0e623366ec0d07bfa3dc6cc6b06ac80886e0",
+    "formal/Oracle/Groups/PluginsSWA/WebPublicIpGuard.lean": "a71cda0988100f01e781f66ee1679d76ba8d9ef138d94fb9c0b3671195b6e03f"
+  }
+}

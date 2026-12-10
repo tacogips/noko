@@ -1,6 +1,22 @@
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+/// Why an ACP agent cannot load the session a step asked to resume.
+pub const RESUME_REFUSED_LOAD_SESSION: &str =
+    "ACP agent does not advertise loadSession; the session cannot be resumed";
+/// Why a Codex thread cannot be resumed once it was started ephemeral.
+pub const RESUME_REFUSED_EPHEMERAL: &str = "ephemeral sessions cannot resume";
+
+/// The fixed text of a refused resume, when `message` is one. These texts never
+/// carry vendor output, so a host may show them where it hides other
+/// invalid-parameter messages.
+#[must_use]
+pub fn resume_refusal(message: &str) -> Option<&'static str> {
+    [RESUME_REFUSED_LOAD_SESSION, RESUME_REFUSED_EPHEMERAL]
+        .into_iter()
+        .find(|reason| *reason == message)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeKeptReason {
     UntrustedSource,

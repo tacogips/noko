@@ -59,14 +59,45 @@ fn inventory_and_scope_match_the_formal_table_bijectively() {
         .iter()
         .map(|field| ((field.kind, field.name), field.scope))
         .collect();
-    assert_eq!(root_fields().len(), 63);
+    assert_eq!(root_fields().len(), 76);
     assert_eq!(inventory.len(), root_fields().len());
-    assert_eq!(inventory, formal);
+    assert!(
+        formal
+            .iter()
+            .all(|(field, scope)| inventory.get(field) == Some(scope))
+    );
+
+    let additions = [
+        (Query, "loopEvidence", Read),
+        (Query, "loopSessions", Read),
+        (Query, "loopWorkflowStats", Read),
+        (Query, "loopEvidenceDiff", Read),
+        (Query, "workflowSessions", Read),
+        (Query, "workflowSession", Read),
+        (Query, "sessionProgress", Read),
+        (Query, "sessionHealth", Read),
+        (Query, "workflowInstances", Read),
+        (Query, "workflowInstance", Read),
+        (Mutation, "createWorkflowInstance", Operate),
+        (Mutation, "updateWorkflowInstance", Operate),
+        (Mutation, "deleteWorkflowInstance", Operate),
+    ]
+    .into_iter()
+    .map(|(kind, name, scope)| ((kind, name), scope))
+    .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        inventory
+            .iter()
+            .filter(|(key, _)| !formal.contains_key(key))
+            .map(|(key, value)| (*key, *value))
+            .collect::<BTreeMap<_, _>>(),
+        additions
+    );
 
     let counts = [
-        (Query, Read, 19),
+        (Query, Read, 29),
         (Query, Admin, 0),
-        (Mutation, Operate, 30),
+        (Mutation, Operate, 33),
         (Mutation, Admin, 14),
     ];
     for (kind, scope, expected) in counts {
@@ -94,35 +125,28 @@ fn published_inventory_matches_the_current_catalog_with_planned_differences() {
             _ => None,
         })
         .collect();
-    let inventory: BTreeSet<_> = root_fields()
-        .iter()
+    let inventory: BTreeSet<_> = HostSurfaceProfile::ServeMachine
+        .roots()
+        .chain(HostSurfaceProfile::ServeBrowser.roots())
+        .chain(HostSurfaceProfile::NokoApp.roots())
         .map(|field| (field.kind, field.name))
         .collect();
-    let excluded = [
-        (RootKind::Mutation, "createWorkflowInstance"),
-        (RootKind::Mutation, "deleteWorkflowInstance"),
-        (RootKind::Mutation, "replayCommunication"),
-        (RootKind::Mutation, "retryCommunicationDelivery"),
-        (RootKind::Mutation, "sendManagerMessage"),
-        (RootKind::Mutation, "updateWorkflowInstance"),
-        (RootKind::Query, "loopEvidence"),
-        (RootKind::Query, "loopEvidenceDiff"),
-        (RootKind::Query, "loopSessions"),
-        (RootKind::Query, "loopWorkflowStats"),
-        (RootKind::Query, "managerSession"),
-        (RootKind::Query, "sessionHealth"),
-        (RootKind::Query, "sessionProgress"),
-        (RootKind::Query, "workflowInstance"),
-        (RootKind::Query, "workflowInstances"),
-        (RootKind::Query, "workflowSession"),
-        (RootKind::Query, "workflowSessions"),
-    ];
+    let excluded: [(RootKind, &str); 0] = [];
     let new_plugins = [
         (RootKind::Query, "plugin"),
         (RootKind::Query, "plugins"),
         (RootKind::Mutation, "enablePlugin"),
         (RootKind::Mutation, "disablePlugin"),
         (RootKind::Mutation, "runPluginAction"),
+    ];
+    // Operator controls are host-only additions, not entries in the legacy catalog.
+    let operator = [
+        (RootKind::Query, "environmentStatus"),
+        (RootKind::Query, "instanceExecutions"),
+        (RootKind::Mutation, "environmentReload"),
+        (RootKind::Mutation, "instanceCancel"),
+        (RootKind::Mutation, "instanceReload"),
+        (RootKind::Mutation, "instanceRun"),
     ];
     assert_eq!(
         catalog
@@ -136,10 +160,19 @@ fn published_inventory_matches_the_current_catalog_with_planned_differences() {
             .difference(&catalog)
             .copied()
             .collect::<BTreeSet<_>>(),
-        BTreeSet::from(new_plugins)
+        new_plugins
+            .into_iter()
+            .chain(operator)
+            .collect::<BTreeSet<_>>()
     );
     for (kind, name) in excluded {
         assert_eq!(required_scope(kind, name), None);
+    }
+    for (kind, name) in operator {
+        assert_eq!(
+            HostSurfaceProfile::ServeBrowser.required_scope(kind, name),
+            Some(Scope::Operate)
+        );
     }
     for (kind, name) in new_plugins {
         assert_eq!(root_field(kind, name).unwrap().domain, Domain::Plugins);
@@ -152,12 +185,26 @@ fn profiles_mount_exact_domain_and_scope_boundaries() {
     use HostSurfaceProfile::*;
 
     let expectations: [(HostSurfaceProfile, &[Domain], usize, usize); 4] = [
-        (ServeMachine, &[Console, Configuration], 15, 34),
-        (ServeBrowser, &[Routine], 17, 39),
-        (CliLibrary, &[Console, Configuration], 18, 34),
-        (NokoApp, &[TaskHandover], 17, 39),
+        (ServeMachine, &[Console, Configuration], 26, 40),
+        (ServeBrowser, &[Routine], 30, 49),
+        (CliLibrary, &[Console, Configuration], 26, 40),
+        (NokoApp, &[TaskHandover], 28, 45),
     ];
     for (profile, omitted, queries, mutations) in expectations {
+        assert_eq!(
+            profile.required_scope(RootKind::Query, "managerSession"),
+            Some(Scope::Read)
+        );
+        for name in [
+            "sendManagerMessage",
+            "replayCommunication",
+            "retryCommunicationDelivery",
+        ] {
+            assert_eq!(
+                profile.required_scope(RootKind::Mutation, name),
+                Some(Scope::Operate)
+            );
+        }
         assert_eq!(
             profile
                 .roots()
@@ -173,13 +220,12 @@ fn profiles_mount_exact_domain_and_scope_boundaries() {
             mutations
         );
         for name in ["workflowSession", "sessionHealth", "sessionProgress"] {
-            let expected = (profile == CliLibrary).then_some(Scope::Read);
+            let expected = Some(Scope::Read);
             assert_eq!(profile.required_scope(RootKind::Query, name), expected);
-            assert_eq!(
+            assert!(
                 profile
                     .roots()
                     .any(|root| root.kind == RootKind::Query && root.name == name),
-                profile == CliLibrary,
                 "{profile:?} {name}"
             );
             assert_eq!(

@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "support/short_socket.rs"]
+mod short_socket;
 use serde_json::Value;
 use std::{
     path::Path,
@@ -11,7 +13,7 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         Self {
-            root: tempfile::tempdir().unwrap(),
+            root: short_socket::home(),
         }
     }
     fn command(&self, args: &[&str]) -> Output {
@@ -251,6 +253,22 @@ fn installed_plugin_action_runs_end_to_end() {
     assert_eq!(value["output"], serde_json::json!({"value":42}));
 }
 
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn standalone_workflow_runs_installed_plugin_with_scoped_listener() {
+    let h = Harness::new();
+    h.install();
+    let flow = h.root.path().join(".noko/workflows/fixture");
+    std::fs::create_dir_all(&flow).unwrap();
+    std::fs::write(flow.join("workflow.json"), r#"{"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"fixture-action/run","config":{}}],"steps":[{"id":"run","nodeId":"run"}]}"#).unwrap();
+    let output = h.command(&["run", "fixture", "--output", "json"]);
+    assert!(output.status.success(), "{output:?}");
+    // One-shot hosting is silent: callers parse stderr as the error object.
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("Plugin API:"));
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["status"], "completed", "{value}");
+}
+
 mod registry_tests {
     use noko_pkg::archive::{ArchiveMethod, pack_package_archive};
     use ring::{
@@ -462,7 +480,8 @@ mod registry_tests {
                 ],
             );
             assert!(output.status.success(), "{output:?}");
-            let ids: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let ids: Vec<String> = serde_json::from_value(value["nodes"].clone()).unwrap();
             assert!(ids.iter().any(|id| id == "noko/fixture-read"), "{ids:?}");
         }
     }
@@ -493,7 +512,8 @@ mod registry_tests {
                 ],
             );
             assert!(output.status.success(), "{output:?}");
-            let ids: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let ids: Vec<String> = serde_json::from_value(value["nodes"].clone()).unwrap();
             assert!(ids.iter().any(|id| id == "noko/fixture-read"), "{ids:?}");
         }
     }

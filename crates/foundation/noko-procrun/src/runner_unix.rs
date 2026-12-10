@@ -207,7 +207,7 @@ pub(crate) async fn run_with_owner(
 }
 
 async fn run_tracked(
-    spec: CommandSpec,
+    mut spec: CommandSpec,
     cancel: CancellationToken,
     shutdown: &mut ShutdownProof,
     owner: &mut Option<UnverifiedProcess>,
@@ -230,12 +230,17 @@ async fn run_tracked(
     let pid = Pid::from_raw(child.id().ok_or(ProcrunError::OwnershipLost)? as i32)
         .ok_or(ProcrunError::OwnershipLost)?;
     let stdin = child.stdin.take();
-    let input = spec.stdin.clone();
+    let input = spec.stdin.take();
+    let stream = spec.stdin_stream.take();
     let writer = tokio::spawn(async move {
-        if let (Some(mut stdin), Some(data)) = (stdin, input) {
-            for part in data.chunks(16384) {
-                if stdin.write_all(part).await.is_err() {
-                    break;
+        if let Some(mut stdin) = stdin {
+            if let Some(mut stream) = stream {
+                let _ = tokio::io::copy(&mut stream, &mut stdin).await;
+            } else if let Some(data) = input {
+                for part in data.chunks(16384) {
+                    if stdin.write_all(part).await.is_err() {
+                        break;
+                    }
                 }
             }
         }

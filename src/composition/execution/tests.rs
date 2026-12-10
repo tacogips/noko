@@ -109,6 +109,7 @@ impl ExecutionFactory for Factory {
 }
 fn input() -> ExecuteWorkflowInput {
     ExecuteWorkflowInput {
+        topic: None,
         workflow_name: "fixture".into(),
         runtime_variables: None,
         instance_identity: None,
@@ -136,6 +137,7 @@ fn setup_with_delay(
     let root = root.canonicalize().unwrap();
     let root = root.as_path();
     let ctx = Composition {
+        parity_overrides: Default::default(),
         env: Default::default(),
         home: root.into(),
         cwd: root.into(),
@@ -210,7 +212,7 @@ fn count(store: &noko_store_sqlite::SqliteStore, table: &str) -> i64 {
 async fn local_launch_rejects_unsupported_fanout_before_session() {
     let temp = tempfile::tempdir().unwrap();
     let workflow = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/run/fanout_write_ownership/workflow.json"
+        "../../../tests/fixtures/run/fanout_write_ownership/rejections/isolated/workflow.json"
     ))
     .unwrap();
     let (execution, store) = setup(temp.path(), workflow);
@@ -237,11 +239,17 @@ async fn local_fresh_launch_is_generation_claimed() {
 }
 
 mod build;
+mod cross_workflow;
+mod git_grant;
 mod linked;
 mod overrides;
+mod run_smoke;
 
 mod inbound;
 
 #[cfg(target_os = "macos")]
 #[path = "tests/apple_local.rs"]
 mod apple_local;
+
+#[path = "tests/attachment.rs"]
+mod attachment;

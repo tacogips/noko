@@ -5,20 +5,21 @@ namespace Oracle.Groups.Core.LoopPolicy
 open Lean Oracle NokoSpec.Core.LoopPolicy
 
 private def convergenceHandler (j : Json) : Except String Json := do
-  Codec.object ["hasReviewGate", "authoredEnabled", "authoredMaxVisits", "authoredMaxRepeated"] j
-  let gate ← j.getObjValAs? Bool "hasReviewGate"
+  Codec.object ["hasLoopBlock", "authoredEnabled", "disableDefault", "authoredMaxVisits", "authoredMaxRepeated"] j
+  let hasLoop ← j.getObjValAs? Bool "hasLoopBlock"
   let enabled ← Codec.optional (fun x => fromJson? x : Json → Except String Bool) (← j.getObjVal? "authoredEnabled")
+  let disable ← j.getObjValAs? Bool "disableDefault"
   let visits ← Codec.u64 (← j.getObjVal? "authoredMaxVisits")
   let repeated ← Codec.u64 (← j.getObjVal? "authoredMaxRepeated")
-  let result := effectiveConvergencePolicy gate enabled visits repeated
+  let result := effectiveConvergencePolicy hasLoop enabled disable visits repeated
   return match result with
-    | .inactive => Json.mkObj [("kind", toJson "inactive"), ("fields", Json.mkObj [])]
+    | .authoredInactive => Json.mkObj [("kind", toJson "authoredInactive"), ("fields", Json.mkObj [])]
     | .disabled => Json.mkObj [("kind", toJson "disabled"), ("fields", Json.mkObj [])]
-    | .authored v r => Json.mkObj [("kind", toJson "authored"), ("fields", Json.mkObj [("maxVisits", Codec.encodeU64 v), ("maxRepeated", Codec.encodeU64 r)])]
+    | .declared v r => Json.mkObj [("kind", toJson "declared"), ("fields", Json.mkObj [("maxVisits", Codec.encodeU64 v), ("maxRepeated", Codec.encodeU64 r)])]
     | .defaultPolicy v r => Json.mkObj [("kind", toJson "defaultPolicy"), ("fields", Json.mkObj [("maxVisits", Codec.encodeU64 v), ("maxRepeated", Codec.encodeU64 r)])]
 
-private def convergenceArgs (gate : Bool) : Json := Json.mkObj
-  [("hasReviewGate", toJson gate), ("authoredEnabled", .null), ("authoredMaxVisits", toJson "8"), ("authoredMaxRepeated", toJson "3")]
+private def convergenceArgs (hasLoop : Bool) : Json := Json.mkObj
+  [("hasLoopBlock", toJson hasLoop), ("authoredEnabled", .null), ("disableDefault", toJson false), ("authoredMaxVisits", toJson "8"), ("authoredMaxRepeated", toJson "3")]
 
 private def budgetHandler (j : Json) : Except String Json := do
   Codec.object ["cfg", "usage"] j
@@ -88,10 +89,10 @@ def entries : List OracleEntry := [
   ⟨"Core.LoopPolicy", "matchesProcessToken", ``NokoSpec.Core.LoopPolicy.matchesProcessToken, tokenHandler 3,
     [(tokenArgs "noko" "cmd" "echo;NOKO --help", toJson true), (tokenArgs "noko" "cmd" "my_noko_tool", toJson false),
      (tokenArgs "noko" "cmd" "xNOKOy", toJson false), (tokenArgs "" "cmd" "noko", toJson false)]⟩,
-  -- LoopPolicy.lean:13: a gate without an authored setting gives (4, 2); no gate is inactive.
+  -- No loop block selects the default (4, 2); a loop block without convergence is inactive.
   ⟨"Core.LoopPolicy", "effectiveConvergencePolicy", ``NokoSpec.Core.LoopPolicy.effectiveConvergencePolicy, convergenceHandler,
-    [(convergenceArgs true, Json.mkObj [("kind", toJson "defaultPolicy"), ("fields", Json.mkObj [("maxVisits", toJson "4"), ("maxRepeated", toJson "2")])]),
-     (convergenceArgs false, kindObject "inactive")]⟩,
+    [(convergenceArgs false, Json.mkObj [("kind", toJson "defaultPolicy"), ("fields", Json.mkObj [("maxVisits", toJson "4"), ("maxRepeated", toJson "2")])]),
+     (convergenceArgs true, kindObject "authoredInactive")]⟩,
   -- LoopPolicy.lean:81: 4 > 3 triggers tokens; missing token usage does not trigger any budget.
   ⟨"Core.LoopPolicy", "checkBudget", ``NokoSpec.Core.LoopPolicy.checkBudget, budgetHandler,
     [(budgetArgs (toJson "4"), kindObject "tokensExceeded"),

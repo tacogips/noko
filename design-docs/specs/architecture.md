@@ -191,6 +191,7 @@ Per **D20**, all 20 former integration domains (including **Webhooky** and **Any
 | `web` | `noko-web` (`noko-plugin-web-core`, `noko-plugin-web-cli`, `bins/noko-web`) | Official plugin + standalone CLI (macOS + Linux); owns web extraction strategy lifecycle (`config init`, `fetch` with `--learn-if-missing` / `--relearn-on-failure`, `strategy list|show|delete|learn|update`), persistent strategy store (versioned rules and success/failure counters), LLM-assisted strategy learning, and scraping/REST fetch built atop the shared SSRF-guarded `noko-httpx` transport boundary (distinct from Layer 5 `noko-publicweb`) |
 | `webhooky` | `noko-webhooky` | Official plugin + standalone CLI (macOS + Linux, `D20`); standalone webhook relay client and `noko-events` inbound JSONL stream producer (owned and supervised by `noko-events` during `noko events serve`) |
 | `anydoc` | `noko-anydoc` | Official plugin + standalone CLI (macOS + Linux, `D20`); native Rust document conversion (with `NOKO_ANYDOC_BIN` fallback when configured) |
+| `pdf` | `noko-pdf`, `noko-pdf-reader` | Tier-isolated PDF tools; see [PDF plugin design](design-plugin-pdf.md). |
 | `resend` | `noko-resend-reader`, `-writer` | Official plugin + standalone CLI (macOS + Linux) |
 | `thread` | `noko-thread-reader`, `-writer` | Official plugin + standalone CLI (macOS + Linux) |
 | `instagram` | `noko-instagram-reader`, `-writer` | Official plugin + standalone CLI (macOS + Linux) |

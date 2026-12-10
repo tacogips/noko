@@ -25,6 +25,7 @@ fn absence_check_matches_only_recorded_attempts() {
 }
 
 #[tokio::test]
+#[ignore = "requires an explicitly configured Apple Container runtime"]
 async fn live_apple_container_end_to_end() {
     let log = std::env::var_os("NOKO_LIVE_APPLE_CONTAINER_LOG")
         .map(PathBuf::from)
@@ -192,6 +193,7 @@ async fn live(evidence: &mut String) -> Result<(), String> {
         working_dir: work.clone(),
         read_paths: vec![readonly_dir],
         write_paths: vec![],
+        deny_write_paths: Vec::new(),
         credential_paths: vec![],
         environment: HashMap::from([("NOKO_LIVE_TEST".into(), "synthetic-value".into())]),
     };

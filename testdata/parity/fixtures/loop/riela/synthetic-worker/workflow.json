@@ -1,0 +1,30 @@
+{
+  "workflowId": "synthetic-worker",
+  "description": "Synthetic single-worker parity fixture.",
+  "entryStepId": "main-worker",
+  "nodes": [
+    {
+      "id": "main-worker",
+      "nodeFile": "nodes/node-main-worker.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "main-worker",
+      "nodeId": "main-worker",
+      "role": "worker"
+    }
+  ],
+  "defaults": {
+    "maxLoopIterations": 3,
+    "nodeTimeoutMs": 120000
+  },
+  "loop": {
+    "gates": [
+      {
+        "id": "review",
+        "stepId": "main-worker"
+      }
+    ]
+  }
+}

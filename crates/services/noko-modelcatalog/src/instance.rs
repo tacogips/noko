@@ -1,6 +1,6 @@
 use crate::{ApiWire, CatalogError, DecisionEngine, ExecutionBackend, ProviderKind};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -83,6 +83,8 @@ pub struct CustomModel {
 pub struct ProviderInstance {
     pub id: ProviderId,
     pub driver: ExecutionBackend,
+    #[serde(default)]
+    pub label: Option<String>,
     pub kind: ProviderKind,
     pub env: Vec<EnvVarName>,
     pub custom_models: Vec<CustomModel>,
@@ -93,11 +95,22 @@ impl ProviderInstance {
         for name in &self.env {
             EnvVarName::parse(name.as_str())?;
         }
-        if let ProviderKind::ApiKey { api_key_env, .. } = &self.kind {
+        if let ProviderKind::ApiKey { api_key_env, .. }
+        | ProviderKind::DecisionEngine { api_key_env, .. } = &self.kind
+        {
             EnvVarName::parse(api_key_env.as_str())?;
+        }
+        if self.label.as_ref().is_some_and(|v| v.trim().is_empty())
+            || self.custom_models.iter().any(|m| m.id.trim().is_empty())
+        {
+            return Err(CatalogError::Validation("provider_label_or_model_invalid"));
         }
         if self.custom_models.iter().any(|m| m.id == "default") {
             return Err(CatalogError::Validation("custom_model_default"));
+        }
+        let mut model_ids = BTreeSet::new();
+        if self.custom_models.iter().any(|m| !model_ids.insert(&m.id)) {
+            return Err(CatalogError::Validation("custom_model_duplicate"));
         }
         let compatible = matches!(
             (&self.driver, &self.kind),
@@ -107,7 +120,10 @@ impl ProviderInstance {
                     | ExecutionBackend::Antigravity,
                 ProviderKind::CliAgent { .. }
             ) | (
-                ExecutionBackend::CursorAcp | ExecutionBackend::KiroAcp,
+                ExecutionBackend::CursorAcp
+                    | ExecutionBackend::KiroAcp
+                    | ExecutionBackend::OpenCodeAcp
+                    | ExecutionBackend::PiRpc,
                 ProviderKind::AcpAgent { .. }
             ) | (
                 ExecutionBackend::OpenAi,
@@ -131,6 +147,12 @@ impl ProviderInstance {
                 ExecutionBackend::OpenRouter,
                 ProviderKind::ApiKey {
                     wire: ApiWire::OpenRouterChat,
+                    ..
+                }
+            ) | (
+                ExecutionBackend::OpenRouter,
+                ProviderKind::DecisionEngine {
+                    engine: DecisionEngine::OpenRouterDecisions,
                     ..
                 }
             ) | (

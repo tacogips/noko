@@ -144,3 +144,14 @@ fn malformed_suppression_is_an_error() {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(f.store.auto_install_suppressed(&id()).is_err());
 }
+
+#[test]
+fn suppression_failure_after_committed_uninstall_still_reports_success() {
+    let f = Fixture::new(MANIFEST);
+    f.install(digest()).unwrap();
+    let path = f.store.path().join("auto-install-suppressed.json");
+    fs::write(&path, b"{broken").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    f.lifecycle().uninstall(&id()).unwrap();
+    assert!(f.store.read().unwrap().get(&id()).is_none());
+}

@@ -16,6 +16,9 @@ def vendorCodec : Codec.ObjectCodec Vendor := Codec.variant
     | .anthropic => ("anthropic", Json.mkObj [])
     | .gemini => ("gemini", Json.mkObj [])
     | .openrouter => ("openrouter", Json.mkObj [])
+    | .kiroAcp => ("kiroAcp", Json.mkObj [])
+    | .openCodeAcp => ("openCodeAcp", Json.mkObj [])
+    | .piRpc => ("piRpc", Json.mkObj [])
   ) [
     ⟨"claudeCode", [], fun _ => pure .claudeCode⟩,
     ⟨"codex", [], fun _ => pure .codex⟩,
@@ -26,7 +29,10 @@ def vendorCodec : Codec.ObjectCodec Vendor := Codec.variant
     ⟨"openai", [], fun _ => pure .openai⟩,
     ⟨"anthropic", [], fun _ => pure .anthropic⟩,
     ⟨"gemini", [], fun _ => pure .gemini⟩,
-    ⟨"openrouter", [], fun _ => pure .openrouter⟩]
+    ⟨"openrouter", [], fun _ => pure .openrouter⟩,
+    ⟨"kiroAcp", [], fun _ => pure .kiroAcp⟩,
+    ⟨"openCodeAcp", [], fun _ => pure .openCodeAcp⟩,
+    ⟨"piRpc", [], fun _ => pure .piRpc⟩]
 
 def driverTargetCodec : Codec.ObjectCodec DriverTarget := Codec.variant
   (fun v => match v with
@@ -40,6 +46,9 @@ def driverTargetCodec : Codec.ObjectCodec DriverTarget := Codec.variant
     | .anthropic => ("anthropic", Json.mkObj [])
     | .gemini => ("gemini", Json.mkObj [])
     | .openrouter => ("openrouter", Json.mkObj [])
+    | .kiroAcp => ("kiroAcp", Json.mkObj [])
+    | .openCodeAcp => ("openCodeAcp", Json.mkObj [])
+    | .piRpc => ("piRpc", Json.mkObj [])
   ) [
     ⟨"claudeCode", [], fun _ => pure .claudeCode⟩,
     ⟨"codex", [], fun _ => pure .codex⟩,
@@ -50,7 +59,10 @@ def driverTargetCodec : Codec.ObjectCodec DriverTarget := Codec.variant
     ⟨"openai", [], fun _ => pure .openai⟩,
     ⟨"anthropic", [], fun _ => pure .anthropic⟩,
     ⟨"gemini", [], fun _ => pure .gemini⟩,
-    ⟨"openrouter", [], fun _ => pure .openrouter⟩]
+    ⟨"openrouter", [], fun _ => pure .openrouter⟩,
+    ⟨"kiroAcp", [], fun _ => pure .kiroAcp⟩,
+    ⟨"openCodeAcp", [], fun _ => pure .openCodeAcp⟩,
+    ⟨"piRpc", [], fun _ => pure .piRpc⟩]
 
 def permissionPolicyCodec : Codec.ObjectCodec PermissionPolicy := Codec.variant
   (fun v => match v with

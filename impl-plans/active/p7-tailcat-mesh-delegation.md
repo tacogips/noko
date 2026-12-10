@@ -1,6 +1,6 @@
 # Phase 7 Tailcat Node-Bot Mesh and Unidirectional Delegation Implementation Plan
 
-**Status**: Planning (Phase 7 `IMPL-07` extension waves, after core CLI waves and before `IMPL-09`; gated on design closure)
+**Status**: Ready
 **Design Reference**: [design-distributed-tailcat-p2p.md](../../design-docs/specs/design-distributed-tailcat-p2p.md), [design-bot-drone-orchestration.md](../../design-docs/specs/design-bot-drone-orchestration.md) (§7–§8, §10), [decisions.md](../../design-docs/specs/decisions.md) (`D17`, `D19`, `D21`, `D22`, `D24`, `D25`)
 **Created**: 2026-12-01
 **Last Updated**: 2026-12-01
@@ -24,20 +24,21 @@ Implement the machine-to-machine **Node Bot** (`noko-mesh`, `crates/services/nok
 
 | ID | Deliverable | Depends on | Parallelizable | Status |
 |----|-------------|------------|----------------|--------|
-| M1 | Yamux framing, stream-class budgets (`control` vs `data`/`artifact`) & `agent/hello` epoch fencing | `noko-store-sqlite`, `noko-clock` | Yes | NOT_STARTED |
-| M2 | Heartbeat liveness watchdog (`Online -> Suspected -> Offline`) & bounded durable outbox | M1 | No | NOT_STARTED |
-| M3 | `node/telemetry` (CPU/RAM/disk/slots + `noko-ai-agents` quota headroom + capability/auth tags) | `noko-ai-agents`, M1 | Yes | NOT_STARTED |
-| M4 | Multi-factor Placement Scheduler (hard filter + soft score + optimistic slot reservation + spillover) | M3, `noko-tasks` | No | NOT_STARTED |
-| M5 | Content-addressed `workflow/bundle.push`, Sub-Node `D24` policy ceiling & declarative tool gate | M1, `noko-workflow`, `noko-sandbox` | Yes | NOT_STARTED |
-| M6 | Unidirectional `drone/delegate` (`max_hops = 1`), `drone/progress`, `drone/escalate`, `drone/result` | M2, M4, M5, `noko-orchestrator` | No | NOT_STARTED |
-| M7 | Topic git workspace sync (`PreSyncedCheckout`, `GitRemoteRef`, `GitBundleDelta`) & integration tests | M6, `noko-procrun`, `noko-fsafe` | No | NOT_STARTED |
+| M1 (P7-E14/P7-E16/P7-E22) | Yamux framing, stream-class budgets (`control` vs `data`/`artifact`) & `agent/hello` epoch fencing | `noko-store-sqlite`, `noko-clock` | Yes | NOT_STARTED |
+| M2 (P7-E15) | Heartbeat liveness watchdog (`Online -> Suspected -> Offline`) & bounded durable outbox | M1 | No | NOT_STARTED |
+| M3 (P7-E23) | `node/telemetry` (CPU/RAM/disk/slots + `noko-ai-agents` quota headroom + capability/auth tags) | `noko-ai-agents`, M1 | Yes | NOT_STARTED |
+| M4 (P7-E23) | Multi-factor Placement Scheduler (hard filter + soft score + optimistic slot reservation + spillover) | M3, `noko-tasks` | No | NOT_STARTED |
+| M5 (P7-E32) | Content-addressed `workflow/bundle.push`, Sub-Node `D24` policy ceiling & declarative tool gate | M1, `noko-workflow`, `noko-sandbox` | Yes | NOT_STARTED |
+| M6 (P7-E33/P7-E34) | Unidirectional `drone/delegate` (`max_hops = 1`), `drone/progress`, `drone/escalate`, `drone/result` | M2, M4, M5, `noko-orchestrator` | No | NOT_STARTED |
+| M7 (P7-E42/P7-E52) | Topic git workspace sync (`PreSyncedCheckout`, `GitBundleDelta`; GitRemoteRef deferred P7-ED1) & integration tests | M6, `noko-procrun`, `noko-fsafe` | No | NOT_STARTED |
 
 ---
 
 ## Modules and Public Interfaces
 
 ```text
-crates/services/noko-mesh/src/{lib,transport,framing,handshake,heartbeat,outbox,telemetry,scheduler,bundle,delegate,sync}.rs
+crates/services/noko-mesh/src/{transport,framing,rpc,identity,handshake,heartbeat,outbox,telemetry,scheduler,bundle,delegate_main,delegate_sub,sync,node}.rs
+src/composition/mesh.rs
 ```
 
 ### 1. Transport, Fencing, and Unidirectional Role Enforcement
@@ -128,3 +129,27 @@ pub trait NodeMeshService: Send + Sync {
 ## 2026-12-02 evidence reconciliation
 
 Phase 7 core Rust and Lean gates are recorded in `target/IMPL-07/evidence/P7-90/` and `P7-90-FIX1/`. Task-specific extension evidence is not present in those gate logs; unchecked criteria remain open pending attribution. Deferred to IMPL-11: GitRemoteRef synchronization, remote multi-client Main Bot access, non-CLI escalation channels, and declarative Sub tool setup. Lindera awaits an approved vendored dictionary.
+
+## Phase 7 extension mapping (2026-12-04)
+
+**M1**: P7-E14/P7-E16/P7-E22, **M2**: P7-E15, **M3**: P7-E23, **M4**: P7-E23, **M5**: P7-E32, **M6**: P7-E33/P7-E34, **M7**: P7-E42/P7-E52. Composition belongs to the root package: `src/composition/{drones,bots,mesh,stores,relevance}.rs`. Extension implementation and the P7-E90 gate remain pending.
+
+## P7-E90-IMPL progress (2026-12-04)
+
+E90 implementation review found the delegate test already split below the size limit; mesh wire and uncertain-delivery carry-overs remain open pending targeted verification. Static scan evidence: `target/IMPL-07/evidence/P7-E90-IMPL/static.log`. The quiescent P7-E90-GATE is separate and remains pending.
+
+A direct Linux bubblewrap mount check passed in the isolated Lima guest: `target/IMPL-07/evidence/P7-E90-IMPL/bubblewrap-lima.log`. This does not establish the required cross-platform parity or hard-link protections.
+
+The E90 vector inventory still identifies missing `lean_md_vectors_bundle_publish` from P7-E32; the gate remains blocked. The four non-vector extension checks passed before the SDL set was pinned (`target/IMPL-07/evidence/P7-E90-IMPL/extension-four-final.log`); the pinned SDL check passed afterward (`extension-sdl-final.log`).
+
+## P7-E90-B progress (2026-12-04)
+
+Mesh wire and artifact handling, admission and placement reservation, listen policy, migration pinning, and authenticated attempt reconciliation received targeted changes. The remote query confirms accepted attempts; absent attempts remain uncertain because rejections are not durably recorded. The receive temporary file still requires a reopen because `noko-fsafe` does not provide an exclusive writable descriptor.
+
+Focused loopback and migration checks passed in `target/IMPL-07/evidence/P7-E90-B/query-nextest-retry.log`; the bundle internal-error regression passed in `bundle-internal-test.log`. Package-wide verification and the separate quiescent extension gate remain necessary; see the P7-E90-B evidence directory for final check statuses.
+
+Final targeted checks passed: mesh nextest 233 passed and 1 skipped (`verify-mesh-nextest-retry.log`), orchestrator nextest 189 passed (`verify-orchestrator-nextest.log`), architecture nextest 28 passed (`verify-archtest-nextest.log`), strict clippy (`verify-mesh-clippy-retry.log`, `verify-orchestrator-clippy.log`) and package formatting checks (`verify-mesh-fmt-final.log`, `verify-orchestrator-fmt.log`), all with exit status 0 under `target/IMPL-07/evidence/P7-E90-B/`. The earlier mesh nextest failure was a stale uppercase digest assertion and was fixed before the passing rerun.
+
+## P7-E90-GATE progress (2026-12-04)
+
+The quiescent gate checks passed, including workspace build, strict Clippy, locked offline nextest, extension and merge-gate tests, Hakari, audit, architecture, static checks, and both 20-run stress checks. Formal verification and formal registry, manifest, and replay checks passed after scoped coverage exclusions; see `target/IMPL-07/P7-E90/formal-review-repair-final.log` and `formal-registry-manifest-replay-verified.log`. Evidence and remaining follow-ups are recorded in `target/IMPL-07/nonblocking.md`; this gate does not complete outstanding feature or cross-platform parity work.

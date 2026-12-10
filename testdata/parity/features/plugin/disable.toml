@@ -1,0 +1,65 @@
+id = "feat-surface-plugin-disable-8ddaa059"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/plugin"
+mocks = []
+normalize = []
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = [".noko/plugins/registry.json", ".riela/plugins/registry.json"]
+timeout_ms = 10000
+[[steps]]
+kind = "cli"
+difference = "DIFF-PLUGIN-COMMAND-ABSENT"
+args = ["plugin", "install", "${fixture}/synthetic"]
+timeout_ms = 10000
+[[steps]]
+kind = "cli"
+args = ["plugin", "disable", "parity-synthetic"]
+timeout_ms = 10000
+[[steps]]
+kind = "cli"
+difference = "DIFF-PLUGIN-INVALID-OPTION"
+args = ["plugin", "disable", "--invalid-parity-option"]
+timeout_ms = 10000
+[[steps]]
+kind = "cli"
+# Read-back lists all plugins: the operation uses the fixture path or fixed parity-synthetic name, and returns no ID consumed by list.
+args = ["plugin", "list"]
+timeout_ms = 10000
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = [".noko/plugins/registry.json", ".riela/plugins/registry.json"]
+timeout_ms = 10000
+[[compare]]
+projection = "/steps/1/exit"
+projection_riela = "/steps/1/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/2/exit"
+projection_riela = "/steps/2/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/3/exit"
+projection_riela = "/steps/3/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/4/exit"
+projection_riela = "/steps/4/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/4/stdout"
+projection_riela = "/steps/4/exit"
+rule = "noko-contract"
+
+[[compare]]
+# Registry contents include per-run paths; the before snapshot and list read-back are stable.
+projection = "/steps/0/fs_snapshot"
+projection_riela = "/steps/0/fs_snapshot"
+rule = "noko-contract"

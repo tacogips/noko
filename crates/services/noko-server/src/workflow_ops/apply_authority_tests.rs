@@ -49,6 +49,7 @@ fn fixture() -> (Document, SessionSnapshot) {
         payload,
         created_order: 0,
         created_at: time,
+        transition_condition: None,
     };
     let context = json!({"status":"ok"});
     let proposal = json!({"patch":[]});

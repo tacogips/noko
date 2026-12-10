@@ -1,6 +1,8 @@
 //! Settle already-pinned local waves without replaying child work.
+use super::change_tracking::{BranchChanges, WaveTracking};
 use super::fanout_publication::FanoutOutcome;
 use super::*;
+use crate::runner::fanout::change_evidence::reduce_failure_description;
 use crate::runner::fanout::external::CalleeAdmissionError;
 use crate::runner::fanout::policy::{self, BranchOutcome, JoinDecision};
 use noko_session::{LocalFanoutReceipt, LocalFanoutStatus};
@@ -19,6 +21,8 @@ pub(super) async fn drive_pinned(
     claim: &dyn noko_session::ClaimedSessionStore,
     runtime: &SequentialRun<'_>,
     pre_resolved: Option<&crate::runner::fanout::external::ResolvedCallee>,
+    inherited: Option<&BranchChanges>,
+    stop_before: Option<&StepId>,
 ) -> Result<FanoutOutcome, SequentialRunError> {
     let fanout = publication
         .fanout
@@ -61,8 +65,19 @@ pub(super) async fn drive_pinned(
         }
         let dispatch =
             noko_session::LocalFanoutDispatch::from_metadata(&branch.reservation.metadata)?;
-        if dispatch.callee.as_ref().map(|p| &p.workflow_id) != fanout.external.as_ref()
+        let chain = crate::runner::fanout::external::external_nested::chain(snapshot)?;
+        let depth = if dispatch.callee.is_some() {
+            chain.len() + 1
+        } else {
+            chain.len().max(1)
+        };
+        let parent_digest =
+            (depth > 1).then(|| noko_session::dispatch_digest(&serde_json::json!(chain)));
+        if dispatch.depth as usize != depth
+            || dispatch.parent_pin_digest != parent_digest
+            || dispatch.callee.as_ref().map(|p| &p.workflow_id) != fanout.external.as_ref()
             || dispatch.declaration_digest != digest
+            || dispatch.cross_workflow != fanout.cross_workflow
         {
             claim.fence_local_fanout(snapshot, &wave, "fanout_declaration_drift")?;
             return Err(SequentialRunError::Publication(
@@ -122,7 +137,9 @@ pub(super) async fn drive_pinned(
                 &snapshot.workflow_id,
                 &snapshot.session_id,
                 &fanout.declaration,
+                fanout.cross_workflow,
                 runtime.default_step_timeout_ms,
+                runtime.driver.callee_launch_limits(),
             ) {
                 Ok(resolved) => Some(resolved),
                 Err(SequentialRunError::CalleeAdmission(reason)) => {
@@ -137,11 +154,40 @@ pub(super) async fn drive_pinned(
     };
     let resolved = pre_resolved.or(resolved.as_ref());
     claim.verify_local_fanout_wave(snapshot, &wave)?;
+    if fanout.cross_workflow
+        && let Some(child) = claim.unsettled_local_fanout_descendant(snapshot, &wave)?
+    {
+        return super::cross_workflow::fail_unsettled(
+            publication,
+            snapshot,
+            index,
+            claim,
+            runtime,
+            &wave,
+            &child,
+        );
+    }
     let graph = crate::runner::fanout::dependencies::PinnedGraph {
         branches,
         completed_branch_ids_digest: None,
     };
     let policy = wave.failure_policy.unwrap_or(FanoutFailurePolicy::FailFast);
+    let publication_failure = |failure: crate::runner::fanout::change_evidence::SnapshotFailure| {
+        SequentialRunError::Publication(failure.to_string())
+    };
+    let tracking = WaveTracking::bind(
+        runtime,
+        &fanout.declaration,
+        &snapshot.session_id,
+        &execution,
+        graph
+            .branches
+            .iter()
+            .map(|branch| (branch.index, branch.id.as_str(), &branch.item)),
+    )
+    .map_err(publication_failure)?;
+    // A cross-workflow callee stays inside its caller's tracked branch.
+    let inherited = inherited.filter(|_| fanout.cross_workflow);
     let mut attempted = std::collections::BTreeSet::new();
     let mut observed_fail_fast = false;
     let outcomes = loop {
@@ -271,6 +317,8 @@ pub(super) async fn drive_pinned(
             selected,
             policy,
             failed,
+            tracking.as_ref(),
+            inherited,
         )
         .await?;
         // Allow cancellation to be observed after the durable round before admitting more children.
@@ -287,15 +335,33 @@ pub(super) async fn drive_pinned(
     if runtime.cancel.is_cancelled() {
         return Err(StoreError::CancellationPending.into());
     }
+    let evidence = tracking
+        .as_ref()
+        .map(WaveTracking::reduce)
+        .transpose()
+        .map_err(publication_failure)?;
+    let branches_failed = matches!(decision, JoinDecision::Failed { .. });
+    let reduction = evidence
+        .as_ref()
+        .and_then(reduce_failure_description)
+        .filter(|_| policy != FanoutFailurePolicy::CollectPartial);
     let mut next = snapshot.clone();
     let source = &mut next.executions[index];
-    let failed = matches!(decision, JoinDecision::Failed { .. });
-    source.status = if failed {
+    let failed = branches_failed || reduction.is_some();
+    if !branches_failed && let Some(reason) = reduction {
+        source.failure_reason = Some(format!(
+            "fanout '{group}' dispatch failed: fanout change evidence reduction failed: {reason}"
+        ));
+    }
+    // Riela accepts the caller output before it dispatches a cross-workflow call,
+    // so a failed callee fails the session and leaves the source step completed.
+    let step_failed = failed && !fanout.cross_workflow;
+    source.status = if step_failed {
         ExecutionStatus::Failed
     } else {
         ExecutionStatus::Completed
     };
-    source.failure_kind = failed.then_some(FailureKind::FanoutDispatchFailed);
+    source.failure_kind = step_failed.then_some(FailureKind::FanoutDispatchFailed);
     source.completed_at = Some(runtime.clock.now());
     if let Some(metadata) = source.metadata.as_object_mut() {
         metadata.remove("pendingRoutePublication");
@@ -307,8 +373,35 @@ pub(super) async fn drive_pinned(
     } else {
         next.current_step_id = Some(wave.join.clone());
     }
+    // A call resuming at the join of its own local branch ends that branch.
+    let ends_branch = !failed && fanout.cross_workflow && stop_before == Some(&wave.join);
+    if ends_branch {
+        next.executions[index].set_completes_root_without_output(true);
+        next.status = SessionStatus::Completed;
+    }
     next.updated_at = runtime.clock.now();
-    claim.publish_local_fanout(snapshot, &next, &wave)?;
+    if failed && fanout.cross_workflow {
+        next.executions[index].failure_reason =
+            Some(super::cross_workflow::callee_failure(&wave, runtime)?);
+    }
+    match (&evidence, publication.accepted_review.as_ref()) {
+        (Some(evidence), None) => {
+            claim.publish_local_fanout_with_evidence(snapshot, &next, &wave, evidence)?;
+        }
+        (None, Some(receipt)) => {
+            claim.publish_reviewed_local_fanout(snapshot, &next, &wave, receipt)?;
+        }
+        (None, None) => claim.publish_local_fanout(snapshot, &next, &wave)?,
+        (Some(_), Some(_)) => {
+            return Err(SequentialRunError::Publication(
+                "unsupported fanout route".into(),
+            ));
+        }
+    }
     *snapshot = runtime.store.load(&snapshot.session_id)?;
-    Ok(FanoutOutcome::Advanced)
+    Ok(if ends_branch {
+        FanoutOutcome::Terminal
+    } else {
+        FanoutOutcome::Advanced
+    })
 }

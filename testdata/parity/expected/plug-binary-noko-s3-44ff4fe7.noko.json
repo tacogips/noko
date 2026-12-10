@@ -1,0 +1,4 @@
+{
+  "/steps/1/exit": 0,
+  "/steps/1/stdout": "Usage: noko-s3 <serve|check> --config <path>\nPlugin mode uses its owner configuration.\n"
+}

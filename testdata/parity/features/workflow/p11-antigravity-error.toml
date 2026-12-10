@@ -1,0 +1,20 @@
+# D-P11-ANTIGRAVITY: a failed agy result with an unsuccessful exit fails the run
+# on both products.
+id = "feat-p11-antigravity-error"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/p11-antigravity"
+mocks = []
+normalize = []
+
+[env]
+RIELA_ANTIGRAVITY_AGENT_EXECUTABLE = "${fixture}/error-agent.sh"
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "run", "antigravity-run", "--workflow-definition-dir", "${fixture}/shared", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+timeout_ms = 60000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"

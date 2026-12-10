@@ -25,26 +25,27 @@ pub trait SharedNodeSource {
     /// Materialize assets against the referenced workflow before overlay merging.
     /// Sources without an origin-aware reader reject external assets.
     fn materialize_node(&self, _workflow_id: &str, node: Value) -> Result<Value, NodeRefError> {
-        fn contains_asset(value: &Value) -> bool {
+        fn contains_asset(value: &Value, parent: &str) -> bool {
             match value {
                 Value::Object(map) => map.iter().any(|(key, child)| {
-                    matches!(
-                        key.as_str(),
-                        "promptTemplateFile"
-                            | "systemPromptTemplateFile"
-                            | "sessionStartPromptTemplateFile"
-                            | "executable"
-                            | "scriptPath"
-                            | "workingDirectory"
-                            | "containerfilePath"
-                            | "contextPath"
-                    ) || contains_asset(child)
+                    !crate::bundle::resolved::is_guest_path(parent, key)
+                        && (matches!(
+                            key.as_str(),
+                            "promptTemplateFile"
+                                | "systemPromptTemplateFile"
+                                | "sessionStartPromptTemplateFile"
+                                | "executable"
+                                | "scriptPath"
+                                | "workingDirectory"
+                                | "containerfilePath"
+                                | "contextPath"
+                        ) || contains_asset(child, key))
                 }),
-                Value::Array(items) => items.iter().any(contains_asset),
+                Value::Array(items) => items.iter().any(|item| contains_asset(item, parent)),
                 _ => false,
             }
         }
-        if contains_asset(&node) {
+        if contains_asset(&node, "") {
             Err(NodeRefError::Source(
                 "shared asset origin unavailable".into(),
             ))

@@ -1,0 +1,150 @@
+{
+  "baseline_digest": "0f403733d87fc57f5da17f59fa2079016ffb866eb47f8334ad7ef106fa950552",
+  "evidence": {
+    "case_id": "plug-plugin-gmail-commands-gmail-reader-a334e801",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          ".noko/config.toml": "90afd964b181f33069786b8be9434891de1647c9e6dc3eb59e027bbeae7a920c"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"command\":\"install\",\"error\":\"3 unexpected arguments: 'plugin', 'install', '${fixture}\\/plugin'\",\"exitCode\":2,\"scope\":\"plugin\",\"target\":\"${fixture}\\/plugin\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "install",
+            "error": "3 unexpected arguments: 'plugin', 'install', '${fixture}/plugin'",
+            "exitCode": 2,
+            "scope": "plugin",
+            "target": "${fixture}/plugin"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"command\":\"exec\",\"error\":\"4 unexpected arguments: 'plugin', 'exec', 'gmail-reader', '--help'\",\"exitCode\":2,\"scope\":\"plugin\",\"target\":\"gmail-reader\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "exec",
+            "error": "4 unexpected arguments: 'plugin', 'exec', 'gmail-reader', '--help'",
+            "exitCode": 2,
+            "scope": "plugin",
+            "target": "gmail-reader"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"command\":\"disable\",\"error\":\"3 unexpected arguments: 'plugin', 'disable', 'gmail'\",\"exitCode\":2,\"scope\":\"plugin\",\"target\":\"gmail\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "disable",
+            "error": "3 unexpected arguments: 'plugin', 'disable', 'gmail'",
+            "exitCode": 2,
+            "scope": "plugin",
+            "target": "gmail"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"command\":\"enable\",\"error\":\"3 unexpected arguments: 'plugin', 'enable', 'gmail'\",\"exitCode\":2,\"scope\":\"plugin\",\"target\":\"gmail\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "enable",
+            "error": "3 unexpected arguments: 'plugin', 'enable', 'gmail'",
+            "exitCode": 2,
+            "scope": "plugin",
+            "target": "gmail"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"command\":\"uninstall\",\"error\":\"3 unexpected arguments: 'plugin', 'uninstall', 'gmail'\",\"exitCode\":2,\"scope\":\"plugin\",\"target\":\"gmail\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "uninstall",
+            "error": "3 unexpected arguments: 'plugin', 'uninstall', 'gmail'",
+            "exitCode": 2,
+            "scope": "plugin",
+            "target": "gmail"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          ".noko/config.toml": "90afd964b181f33069786b8be9434891de1647c9e6dc3eb59e027bbeae7a920c"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

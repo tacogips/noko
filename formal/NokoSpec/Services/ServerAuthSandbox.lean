@@ -190,6 +190,42 @@ def containerRuntimeAdmitted (rt : ContainerRuntime) (os : HostOs) (appleAdmitte
   | .docker, .linux | .podman, .linux => true
   | _, _ => false
 
+/-- The mountless route (D-P11-CONTAINER-FIELDS-ACCEPT, D-P11-LINUX-MOUNTLESS): Docker on
+macOS Docker Desktop, and Docker or Podman on Linux without a host mount broker. It shares
+no host path with the container (zero host bind mounts) and refuses a plugin IPC socket.
+Apple Container is never on this route, and Podman is not admitted on macOS. -/
+def mountlessAdmitted (rt : ContainerRuntime) (os : HostOs) (hostBinds : Nat)
+    (pluginIpc : Bool) : Bool :=
+  (match rt, os with
+   | .docker, .macos => true
+   | .docker, .linux => true
+   | .podman, .linux => true
+   | _, _ => false) && hostBinds == 0 && !pluginIpc
+
+theorem mountless_requires_zero_host_binds (rt : ContainerRuntime) (os : HostOs) (n : Nat)
+    (p : Bool) (h : mountlessAdmitted rt os n p = true) : n = 0 := by
+  unfold mountlessAdmitted at h
+  cases rt <;> cases os <;> simp_all
+
+theorem mountless_rejects_plugin_ipc (rt : ContainerRuntime) (os : HostOs) (n : Nat) :
+    mountlessAdmitted rt os n true = false := by
+  simp [mountlessAdmitted]
+
+theorem mountless_never_apple (os : HostOs) (n : Nat) (p : Bool) :
+    mountlessAdmitted .appleContainer os n p = false := by
+  simp [mountlessAdmitted]
+
+theorem mountless_podman_not_on_macos (n : Nat) (p : Bool) :
+    mountlessAdmitted .podman .macos n p = false := by
+  simp [mountlessAdmitted]
+
+theorem mountless_docker_macos_admitted :
+    mountlessAdmitted .docker .macos 0 false = true := by decide
+
+theorem mountless_unbrokered_linux_admitted (rt : ContainerRuntime) (h : rt ≠ .appleContainer) :
+    mountlessAdmitted rt .linux 0 false = true := by
+  cases rt <;> simp_all [mountlessAdmitted]
+
 structure AppleCliFacts where
   absolute : Bool
   machO : Bool

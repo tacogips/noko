@@ -2,6 +2,7 @@
 //! Tier-neutral local CLI preparation.
 use noko_plugin_ganalytics_core::{
     preflight::{PreparedGraphql, prepare},
+    scopes::ScopeRequirement,
     tiers::Tier,
 };
 use noko_tool_kit::catalog::Catalog;
@@ -55,6 +56,11 @@ fn read_once(path: &str) -> Result<String, String> {
 
 /// Prepare a supported command before any credential bootstrap.
 pub fn prepare_command(args: &[String], catalog: &Catalog, tier: Tier) -> Result<Command, String> {
+    if args.windows(2).any(|pair| {
+        matches!(pair[0].as_str(), "--variables" | "--variables-file") && pair[1].starts_with("--")
+    }) {
+        return Err("Option requires a value.".into());
+    }
     for arg in args {
         let flag = arg.split('=').next().unwrap_or(arg);
         if FORBIDDEN_FLAGS.contains(&flag) {
@@ -107,6 +113,43 @@ pub async fn run<F>(
 where
     F: FnOnce(&str) -> noko_tool_kit::graphql::ResolverMap,
 {
+    let (status, output) = run_inner(args, env, catalog, tier, version, make_resolvers).await;
+    match scrub_output(&output, env) {
+        Ok(output) => (status, output),
+        Err(_) => (2, "Unable to safely redact output.".into()),
+    }
+}
+
+fn scrub_output(
+    output: &str,
+    env: &noko_tool_kit::EnvMap,
+) -> Result<String, noko_redact::RedactionFailure> {
+    let mut redactor = noko_redact::Redactor::with_min_secret_len(1);
+    for (key, value) in env {
+        if (key.contains("GOOGLE") || key.contains("ANALYTICS"))
+            && (key.ends_with("_TOKEN") || key.ends_with("_SECRET"))
+        {
+            redactor.register_exact_secret(value);
+        }
+    }
+    if serde_json::from_str::<Value>(output).is_ok() {
+        redactor.scrub_json_response(output)
+    } else {
+        redactor.scrub_response(output)
+    }
+}
+
+async fn run_inner<F>(
+    args: &[String],
+    env: &noko_tool_kit::EnvMap,
+    catalog: Catalog,
+    tier: Tier,
+    version: &str,
+    make_resolvers: F,
+) -> (i32, String)
+where
+    F: FnOnce(&str) -> noko_tool_kit::graphql::ResolverMap,
+{
     let command = match prepare_command(args, &catalog, tier) {
         Ok(command) => command,
         Err(message) => return (2, message),
@@ -127,6 +170,28 @@ where
                 Ok(Some((ExternalSource::AccessToken, token))) if !token.is_empty() => token,
                 _ => return (3, "An Analytics access token is required.".into()),
             };
+            // The caller must supply the scopes associated with the supplied token.
+            // A missing scope list is not evidence that any permission was granted.
+            let granted: Vec<String> = env
+                .get("NOKO_GOOGLE_ANALYTICS_GRANTED_SCOPES")
+                .map(|value| value.split_whitespace().map(str::to_owned).collect())
+                .unwrap_or_default();
+            // The shared Google auth SDK defines the complete grant for each tier.
+            // Requiring that grant avoids guessing individual provider operation scopes.
+            let role = match tier {
+                Tier::Reader => noko_google_auth::product::GoogleRole::Reader,
+                Tier::Writer => noko_google_auth::product::GoogleRole::Writer,
+                Tier::Admin => noko_google_auth::product::GoogleRole::Admin,
+            };
+            let allowed = ScopeRequirement::AnalyticsReadonly.is_satisfied(&granted)
+                && noko_google_auth::product::scopes_for(GoogleProduct::Analytics, role, None)
+                    .is_some_and(|required| required.iter().all(|scope| granted.contains(scope)));
+            if !allowed {
+                return (
+                    3,
+                    "Analytics granted scope metadata does not authorize the operation.".into(),
+                );
+            }
             let runtime = match noko_tool_kit::graphql::Runtime::new(
                 catalog.clone(),
                 catalog,
@@ -140,6 +205,34 @@ where
             match serde_json::to_string(&result) {
                 Ok(output) => (status, output),
                 Err(_) => (70, "Unable to serialize the result.".into()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    proptest::proptest! {
+        #[test]
+        fn repeated_credentials_are_removed(secret in "[a-z]{3,10}") {
+            let mut env = noko_tool_kit::EnvMap::new();
+            env.insert("NOKO_GOOGLE_ANALYTICS_ACCESS_TOKEN".into(), secret.clone());
+            let overlapping = format!("{secret}x");
+            env.insert("NOKO_GOOGLE_ANALYTICS_CLIENT_SECRET".into(), overlapping.clone());
+            let input = format!("before:{overlapping}{secret}{secret}:after");
+            let output = super::scrub_output(&input, &env).expect("safe output");
+            proptest::prop_assert!(!output.contains(&secret));
+            proptest::prop_assert!(!output.contains(&overlapping));
+            proptest::prop_assert!(output.contains("[REDACTED]"));
+
+            for scalar in ["null", "0", "1"] {
+                let mut env = noko_tool_kit::EnvMap::new();
+                env.insert("NOKO_GOOGLE_ANALYTICS_ACCESS_TOKEN".into(), scalar.into());
+                let input = serde_json::json!({"value": format!("before {scalar}{scalar} after")}).to_string();
+                let output = super::scrub_output(&input, &env).expect("safe scalar string");
+                proptest::prop_assert!(!output.contains(scalar));
+                let bare = format!(r#"{{"value":{scalar}}}"#);
+                proptest::prop_assert!(super::scrub_output(&bare, &env).is_err());
             }
         }
     }

@@ -26,6 +26,10 @@ pub(super) async fn run(
         (args.scope.is_some(), "--scope"),
         (args.resume_session_id.is_some(), "--resume-session-id"),
         (args.retry_failed_step, "--retry-failed-step"),
+        (
+            !args.acknowledge_interrupted.is_empty(),
+            "--acknowledge-interrupted",
+        ),
         (args.from_registry, "--from-registry"),
         (
             args.agent_silence_warning_ms.is_some(),
@@ -99,7 +103,7 @@ pub(super) async fn run(
     };
     let stall = &args.stall;
     let stall_json = (stall != &Default::default()).then(|| json!({"enabled":stall.enabled,"checkIntervalSeconds":stall.check_interval_seconds,"stallThresholdSeconds":stall.stall_threshold_seconds,"nudgeGraceSeconds":stall.nudge_grace_seconds,"strategy":stall.strategy.map(|s| match s { noko_workflow::model::StallStrategy::Nudge => "NUDGE", noko_workflow::model::StallStrategy::Rerun => "RERUN" }),"nudgePrompt":stall.nudge_prompt,"maxNudges":stall.max_nudges,"maxHandoverRestarts":stall.max_handover_restarts}));
-    let body = json!({"query":"mutation Run($input: ExecuteWorkflowInput!, $options: ExecuteWorkflowOptionsInput) { executeWorkflow(input: $input, options: $options) { sessionId status exitCode } }", "variables":{"input":{"workflowName":args.workflow_ref,"runtimeVariables":variables,"nodePatch":args.node_patch,"maxSteps":args.max_steps,"maxConcurrency":args.max_concurrency,"maxLoopIterations":args.max_loop_iterations,"disableDefaultLoopGuard":args.disable_default_loop_guard.then_some(true),"defaultTimeoutMs":args.default_timeout_ms,"stallRecovery":stall_json},"options":{"entryStep":args.entry_step}}}).to_string().into_bytes();
+    let body = json!({"query":"mutation Run($input: ExecuteWorkflowInput!, $options: ExecuteWorkflowOptionsInput) { executeWorkflow(input: $input, options: $options) { sessionId status exitCode } }", "variables":{"input":{"workflowName":args.workflow_ref,"topic":args.topic,"runtimeVariables":variables,"nodePatch":args.node_patch,"maxSteps":args.max_steps,"maxConcurrency":args.max_concurrency,"maxLoopIterations":args.max_loop_iterations,"disableDefaultLoopGuard":args.disable_default_loop_guard.then_some(true),"defaultTimeoutMs":args.default_timeout_ms,"stallRecovery":stall_json},"options":{"entryStep":args.entry_step}}}).to_string().into_bytes();
     let client = HttpxClient::new(ClientOptions {
         timeout: Some(Duration::from_secs(30)),
         redirect: RedirectPolicy::RefuseRedirects,
@@ -146,6 +150,16 @@ pub(super) async fn run(
         .and_then(|v| v.as_array())
         .filter(|v| !v.is_empty())
     {
+        for code in ["AUTONOMY_NOT_AVAILABLE", "TOPIC_POOL_NOT_ENABLED"] {
+            if errors.iter().any(|error| {
+                error
+                    .pointer("/extensions/code")
+                    .and_then(|value| value.as_str())
+                    == Some(code)
+            }) {
+                return fail(code, ExitStatus::Failure);
+            }
+        }
         let unsupported = errors.iter().any(|e| {
             e.pointer("/extensions/code").and_then(|v| v.as_str()) == Some("UNSUPPORTED_OVERRIDE")
         });

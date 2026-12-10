@@ -8,6 +8,11 @@ fn pinned_trees() -> PinnedTrees {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let pins = fs::read_to_string(root.join("testdata/audit/trees.json")).expect("tree pins");
     let mut trees: PinnedTrees = serde_json::from_str(&pins).expect("valid tree pins");
+    trees
+        .resolve_tree_roots(Some(
+            &root.join("../vemna").canonicalize().expect("upstream root"),
+        ))
+        .expect("resolve pins");
     trees.noko = root;
     trees
 }

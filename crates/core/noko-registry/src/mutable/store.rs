@@ -37,6 +37,8 @@ pub enum MutableError {
     Invalid,
     #[error("mutable registry requires transaction recovery")]
     RecoveryRequired,
+    #[error("unauthenticated Riela backup preserved at {0}; resolve it before retrying recovery")]
+    RielaBackupQuarantined(PathBuf),
     #[error("REGISTRY_CONFLICT")]
     RegistryConflict,
     #[error("operation identity conflicts with an existing receipt")]
@@ -45,6 +47,12 @@ pub enum MutableError {
     WouldBlock,
     #[error("workflow changed before launch")]
     RevisionChangedBeforeLaunch,
+    #[error(
+        "derived (object-form extends) workflows cannot be registered as mutable; keep it as a \
+         file workflow under the project or user workflows directory, or run it with \
+         --workflow-definition-dir"
+    )]
+    DerivedUnsupported,
 }
 
 /// A mutable result and the revisions required for a deferred launch.

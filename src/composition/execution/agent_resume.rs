@@ -1,6 +1,7 @@
 //! Resolve an owned backend conversation receipt before launch.
 use super::{host_overrides::AgentResume, owner::local_owner};
 use crate::composition::session_store::LocalSessionStore;
+use noko_runner::dispatch::VENDOR_SESSION_EVENT_KIND;
 use noko_session::SessionId;
 use noko_workflow::model::{NodeId, WorkflowDefinition};
 
@@ -64,6 +65,9 @@ pub(super) fn resolve(
     let id = events
         .iter()
         .rev()
+        // Other receipts may carry live follow-up identities, which no vendor
+        // accepts as a conversation id.
+        .filter(|v| v.get("kind").and_then(|v| v.as_str()) == Some(VENDOR_SESSION_EVENT_KIND))
         .find_map(|v| {
             v.get("backendSessionId")
                 .and_then(|v| v.as_str())

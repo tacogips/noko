@@ -43,6 +43,7 @@ pub struct PermissionBridge {
     pub v2: bool,
     pub clock: Arc<dyn Clock>,
     pub cancel_grace: Duration,
+    pub allowed_tool_kinds: std::collections::BTreeSet<String>,
 }
 
 impl PermissionBridge {
@@ -54,6 +55,61 @@ impl PermissionBridge {
 }
 
 impl ClientHandle for PermissionBridge {
+    fn allows_tool_kind(&self, kind: &str) -> bool {
+        self.allowed_tool_kinds.contains(kind)
+    }
+
+    fn request_question(
+        &self,
+        cancel: CancellationToken,
+        prompt: String,
+        options: Vec<String>,
+    ) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async move {
+            if self.mode == PermissionMode::None || cancel.is_cancelled() {
+                return None;
+            }
+            let permit = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return None,
+                permit = self.state.permission_slot.acquire() => permit.ok()?,
+            };
+            if self.state.permission_abandoned.load(Ordering::Acquire) || cancel.is_cancelled() {
+                return None;
+            }
+            self.state_update("requires_action");
+            let req_cancel = CancellationToken::new();
+            let call = self.state.conn.call(
+                &req_cancel,
+                "session/request_question",
+                json!({"sessionId": self.session_id, "prompt": prompt, "options": options}),
+            );
+            tokio::pin!(call);
+            let reply = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    req_cancel.cancel();
+                    tokio::select! {
+                        result = &mut call => Some(result),
+                        () = self.clock.sleep(self.cancel_grace) => { self.state.permission_abandoned.store(true, Ordering::Release); None }
+                    }
+                },
+                result = &mut call => Some(result),
+            };
+            self.state_update("running");
+            drop(permit);
+            if cancel.is_cancelled() {
+                return None;
+            }
+            reply.and_then(Result::ok).and_then(|value| {
+                value
+                    .get("answer")
+                    .and_then(|v| v.as_str().or_else(|| v.get("Text").and_then(Value::as_str)))
+                    .map(str::to_owned)
+            })
+        })
+    }
+
     fn request_permission(
         &self,
         cancel: CancellationToken,

@@ -291,3 +291,158 @@ async fn full_application_routes_local_execution_and_enforces_owner() {
     stop.cancel();
     server.await.unwrap().unwrap();
 }
+
+struct InstanceFactory(Factory);
+impl ExecutionFactory for InstanceFactory {
+    fn resolve(
+        &self,
+        name: &str,
+        instance: Option<&str>,
+    ) -> Result<TrustedWorkflow, ExecutionRejection> {
+        if instance.is_some_and(|identity| identity != "alpha") {
+            return Err(ExecutionRejection {
+                code: "NOT_FOUND".into(),
+                message: "Unknown instance".into(),
+            });
+        }
+        self.0.resolve(name, None)
+    }
+
+    fn resolve_with_instance_digest(
+        &self,
+        name: &str,
+        instance: Option<&str>,
+    ) -> Result<(TrustedWorkflow, Option<String>), ExecutionRejection> {
+        Ok((
+            self.resolve(name, instance)?,
+            instance.map(|_| "a".repeat(64)),
+        ))
+    }
+
+    fn driver(
+        &self,
+        workflow: &ValidatedWorkflow,
+        payloads: &NodePayloads,
+    ) -> Result<DispatchDriver, ExecutionRejection> {
+        self.0.driver(workflow, payloads)
+    }
+}
+
+#[tokio::test]
+async fn api_key_http_instance_recovery_is_denied_by_local_trust_gate() {
+    use noko_server::{
+        HostPrincipalSources,
+        api_keys::{ApiKeyIssue, ApiKeyStore, KeyPurpose},
+    };
+    use noko_session::{SessionStatus, SessionStore};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Arc::new(SqliteStore::from_database(schema::open(&root).unwrap()));
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let lock_dir = root.join("locks");
+    std::fs::create_dir(&lock_dir).unwrap();
+    let locks = Arc::new(noko_graphql::execution::SessionExecutionLockRegistry::new(
+        noko_fsafe::Root::open(&lock_dir, true, None).unwrap(),
+        root.join("runtime-message-log.sqlite"),
+    ));
+    let execution = Arc::new(
+        SqliteExecutionProvider::new(
+            store.clone(),
+            Arc::new(InstanceFactory(Factory(clock.clone()))),
+            clock.clone(),
+        )
+        .with_local_routes()
+        .with_execution_locks(locks),
+    );
+    let keys = Arc::new(ApiKeyStore::new(&root).unwrap());
+    let key = keys
+        .issue(
+            ApiKeyIssue {
+                name: "instance recovery fixture".into(),
+                purpose: KeyPurpose::Client,
+                worker_id: None,
+                scope: Scope::Operate,
+                expires_at: None,
+            },
+            clock.now(),
+        )
+        .unwrap();
+    let principals = Arc::new(HostPrincipalSources::new(
+        noko_plugin::invocation::PluginInvocationRegistry::new(),
+        keys,
+        clock,
+        std::time::Instant::now,
+    ));
+    let graph = Arc::new(GraphqlSchema::with_full_providers(
+        HostSurfaceProfile::ServeBrowser,
+        GraphqlProviderBundle {
+            registry: Arc::new(Registry::default()),
+            plugins: Arc::new(GraphPlugin::default()),
+            routines: Arc::new(RoutineProvider::new(
+                store.clone(),
+                root.join("events"),
+                root.to_str().unwrap().to_owned(),
+                None,
+                None,
+            )),
+            definition: Arc::new(DefinitionProvider::new(
+                store.clone(),
+                Arc::new(Authority(Mutex::new(vec![]))),
+            )),
+            handover: Arc::new(Provider::default()),
+            execution,
+            console: Arc::new(Console),
+            configuration: Arc::new(Config),
+            providers: Arc::new(full_profiles::Domains::default()),
+        },
+        false,
+    ));
+    let app = Arc::new(HttpApplication::new(
+        ServerAdmission {
+            authority: "localhost".into(),
+            origin: "http://localhost".into(),
+            csrf_token: b"csrf".to_vec(),
+            anonymous_scope: Some(Scope::Read),
+        },
+        graph,
+        principals,
+        ServerIdentity::new(uuid::Uuid::new_v4(), "Fixture").unwrap(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let server = tokio::spawn(serve(
+        listener,
+        app,
+        ConnectionLimits::default(),
+        stop.clone(),
+    ));
+    let auth = format!("Authorization: Bearer {}\r\n", key.token.as_str());
+    let (_, launched) = post(address, &auth, "mutation { executeWorkflow(input: {workflowName: \"trusted\", instanceIdentity: \"alpha\"}) { sessionId status } }").await;
+    assert!(launched.get("errors").is_none(), "{launched}");
+    let id = SessionId::new(
+        launched["data"]["executeWorkflow"]["sessionId"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut snapshot = store.load(&id).unwrap();
+    snapshot.status = SessionStatus::Running;
+    snapshot.current_step_id = Some(StepId::new("wait").unwrap());
+    snapshot.executions.truncate(1);
+    snapshot.messages.clear();
+    store.save(&snapshot).unwrap();
+    let query = format!(
+        "mutation {{ resumeSession(input: {{workflowId: \"fixture\", sessionId: \"{}\"}}) {{ sessionId status }} }}",
+        id.as_str()
+    );
+    let (_, response) = post(address, &auth, &query).await;
+    assert_eq!(
+        response["errors"][0]["extensions"]["code"], "scope_insufficient",
+        "{response}"
+    );
+    assert_eq!(store.load(&id).unwrap(), snapshot);
+    stop.cancel();
+    server.await.unwrap().unwrap();
+}

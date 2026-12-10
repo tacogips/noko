@@ -21,6 +21,7 @@ fn lock(digest: &str) -> LockEntry {
         version: Some("1.0.0".into()),
         kind: PackageKind::Plugin,
         registry: None,
+        branch: None,
         integrity: Some(ManifestIntegrity {
             algorithm: "sha256".into(),
             format: Some(INTEGRITY_FORMAT.into()),

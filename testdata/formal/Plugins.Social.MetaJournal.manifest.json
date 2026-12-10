@@ -1,0 +1,23 @@
+{
+  "module": "Plugins.Social.MetaJournal",
+  "seeds": {
+    "casHead": "922197433708ee5670efa3c9102d185d",
+    "durableReplay": "2df311047cf0ded302b9e3ed385b2402",
+    "recoverPending": "654e7b19f7bcc55c33d82a5560c5a142",
+    "rotationCheckpoint": "bd2b4db251aa26b701ed376beb4801a5",
+    "transition": "3267c66c57d13a8753e71d46753db65d"
+  },
+  "counts": {
+    "casHead": 4,
+    "durableReplay": 200,
+    "recoverPending": 3,
+    "rotationCheckpoint": 3,
+    "transition": 40
+  },
+  "vectorsSha256": "8f6528e1bb6ae5309f01494e1f14c146c88de2adce5983974669642f39d4e061",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_social/meta_journal.rs": "6d02ce24ac84b708835d3157a5b673da51f2097185df9d3de4b73fd1f74e3e98",
+    "formal/NokoSpec/Plugins/Social/MetaJournal.lean": "d955c1889799dcdd254c37ffdeb993a6c0052674919b28f0f6c8ff1c481b9cb3",
+    "formal/Oracle/Groups/PluginsSocial/MetaJournal.lean": "21acab3b77946a3603962e4a34ac01a94184d0630f7baa6daef1476b86953672"
+  }
+}

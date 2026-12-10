@@ -1,0 +1,20 @@
+{
+  "module": "Plugins.SocialWebApple.XAuthorCollection",
+  "seeds": {
+    "canSearch": "9b3981e732e2c5a0f8fedaafdf2bc126",
+    "reusableCoverage": "6e880ad5fa4850558eb309030da3bb72",
+    "savedSince": "0412c909155328a661b845de253ea533"
+  },
+  "counts": {
+    "canSearch": 8,
+    "reusableCoverage": 5,
+    "savedSince": 6
+  },
+  "vectorsSha256": "bd669444406998c112ea4e26cba88417a714994f7777c6f1805fd6df629727ef",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_swa/x_author_collection.rs": "15c16aa7b832b2c7e5c5285dfb4e8ca5702c48f785f84767595ce6bb92723f1a",
+    "formal/NokoSpec/Plugins/SocialWebApple/XAuthorCollection.lean": "3a3b83c3149b5fbf084622c50cede15f12656caf1f92729e2c35b4aa95e15ddd",
+    "formal/Oracle/Groups/PluginsSWA/Codecs/XAuthorCollection.lean": "14e817027fccc2871cb11d9d5e72111e16f33b377a5cc37fa5c1a007cca099b0",
+    "formal/Oracle/Groups/PluginsSWA/XAuthorCollection.lean": "8a54c5eb0f6e3a4f71c1554a7d943fb2e1be8fcff0765632820e393fa8c8a869"
+  }
+}

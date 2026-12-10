@@ -18,7 +18,7 @@ structure StallConfig where
   maxHandoverRestarts : Nat
   deriving Repr
 
-def defaultConfig : StallConfig := ⟨true, 30, 180, 90, .nudge, 2, 2⟩
+def defaultConfig : StallConfig := ⟨false, 30, 180, 90, .nudge, 2, 2⟩
 
 structure StallState where
   idleSeconds : Nat

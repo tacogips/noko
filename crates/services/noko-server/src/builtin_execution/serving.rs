@@ -50,8 +50,12 @@ where
     if !ingress.uses_store(&store) {
         return Err(CatalogServeError::Configuration(invalid()));
     }
+    let catalog = ports.factory.clone();
     let (application, _, factory) = crate::HttpApplication::catalog_execution_parts(ports)
         .map_err(CatalogServeError::Configuration)?;
+    let factory = crate::work_execution::with_catalog_callees(factory, &catalog);
+    // Bound before the listener runs, so admission preflights with this catalog.
+    ingress.bind_callee_preflight(factory.clone());
     let executor = crate::work_execution::ClaimedWorkExecutor {
         factory,
         host,

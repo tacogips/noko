@@ -75,7 +75,10 @@ fn parse_options(options: &[String]) -> Result<Options, String> {
             i += 1;
             continue;
         }
-        let value = options.get(i + 1).ok_or("option requires a value")?;
+        let value = options
+            .get(i + 1)
+            .filter(|value| !value.starts_with("--"))
+            .ok_or("option requires a value")?;
         match flag {
             "--api-version" => {
                 parsed.version = match value.as_str() {
@@ -140,6 +143,7 @@ fn parse_options(options: &[String]) -> Result<Options, String> {
     Ok(parsed)
 }
 
+#[allow(unexpected_cfgs)] // The loopback seam is only enabled in the full binary.
 async fn dispatch(tier: Executable, method_id: &str, options: &[String]) -> Result<String, String> {
     if method_id == "auth" {
         return hosted_auth(options).await;
@@ -204,7 +208,18 @@ async fn dispatch(tier: Executable, method_id: &str, options: &[String]) -> Resu
         noko_plugin_gocr_core::host_for_location(&options.location).map_err(str::to_owned)?;
     let path = noko_plugin_gocr_core::expand_path(&spec.path, &paths, &options.location)
         .map_err(str::to_owned)?;
-    let url = format!("https://{host}/{}", path.trim_start_matches('/'));
+    #[allow(unused_mut)]
+    let mut url = format!("https://{host}/{}", path.trim_start_matches('/'));
+    #[cfg(feature = "loopback-test")]
+    if let Ok(origin) = std::env::var("NOKO_GOCR_TEST_LOOPBACK") {
+        let parsed = noko_httpx::validate_endpoint(&origin).map_err(|_| "invalid loopback origin")?;
+        if parsed.scheme() != "http" || parsed.host_str() != Some("127.0.0.1")
+            || !parsed.username().is_empty() || parsed.password().is_some()
+            || parsed.query().is_some() || parsed.fragment().is_some() || parsed.path() != "/" {
+            return Err("invalid loopback origin".into());
+        }
+        url = format!("{origin}/{}", path.trim_start_matches('/'));
+    }
     let http_method = http::Method::from_bytes(spec.http_method.as_bytes())
         .map_err(|_| "invalid request method")?;
     let env: noko_tool_kit::EnvMap = std::env::vars().collect();
@@ -242,8 +257,10 @@ async fn dispatch(tier: Executable, method_id: &str, options: &[String]) -> Resu
             };
             pages.push(page);
             if next.is_empty() {
-                return serde_json::to_string(&pages)
-                    .map_err(|_| "invalid provider response".into());
+                let output = serde_json::to_string(&pages)
+                    .map_err(|_| "invalid provider response")?;
+                return scrub_output(&output, token.expose_secret())
+                    .map_err(|_| redaction_error(token.expose_secret()));
             }
             if pages.len() >= 10_000 {
                 return Err("page limit exceeded".into());
@@ -339,7 +356,8 @@ async fn dispatch(tier: Executable, method_id: &str, options: &[String]) -> Resu
                 if operation.get("error").is_some_and(|value| !value.is_null()) {
                     return Err("operation failed".into());
                 }
-                return Ok(text);
+                return scrub_output(&text, token.expose_secret())
+                    .map_err(|_| redaction_error(token.expose_secret()));
             }
             if operation.get("error").is_some_and(|value| !value.is_null()) {
                 return Err("invalid operation response".into());
@@ -364,6 +382,22 @@ async fn dispatch(tier: Executable, method_id: &str, options: &[String]) -> Resu
         options.timeout,
     )
     .await
+    .and_then(|output| scrub_output(&output, token.expose_secret()).map_err(|_| redaction_error(token.expose_secret())))
+}
+
+fn redaction_error(token: &str) -> String {
+    let diagnostic = serde_json::json!({"ok":false,"error":{"code":"REDACTION_FAILURE","message":"Unable to safely render output","exitCode":2}}).to_string();
+    if token.is_empty() || !diagnostic.contains(token) {
+        "redaction failed".into()
+    } else {
+        "redaction failed silent".into()
+    }
+}
+
+fn scrub_output(output: &str, token: &str) -> Result<String, noko_redact::RedactionFailure> {
+    let mut redactor = noko_redact::Redactor::with_min_secret_len(1);
+    redactor.register_exact_secret(token);
+    redactor.scrub_json_response(output)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -538,6 +572,9 @@ fn main() {
             }
         }
         Err(message) => {
+            if message == "redaction failed silent" {
+                std::process::exit(2);
+            }
             let unknown = serde_json::from_str::<serde_json::Value>(&message)
                 .ok()
                 .and_then(|v| {
@@ -547,7 +584,11 @@ fn main() {
                 })
                 .unwrap_or(false);
             let (code, exit, safe_message) =
-                if message.contains("unavailable") || message.contains("denied") {
+                if message == "redaction failed" {
+                    ("REDACTION_FAILURE", 2, "Unable to safely render output")
+                } else if message == "invalid loopback origin" {
+                    ("invalid_argument", 2, "Invalid loopback origin")
+                } else if message.contains("unavailable") || message.contains("denied") {
                     ("CAPABILITY_DENIED", 5, "Capability denied")
                 } else if message.contains("authentication") {
                     ("AUTH_REQUIRED", 4, "Authentication required")

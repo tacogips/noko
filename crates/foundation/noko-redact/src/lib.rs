@@ -1,8 +1,10 @@
 //! Secret redaction for text, bytes, and structured JSON.
 
 mod json;
+mod response;
 mod stream;
 
+pub use response::RedactionFailure;
 pub use stream::StreamingRedactor;
 
 use std::fmt;
@@ -74,6 +76,21 @@ impl Redactor {
         for value in values {
             self.register_secret(value);
         }
+    }
+
+    /// Registers an explicitly supplied credential, including whitespace-only values.
+    /// Empty credentials are ignored because they occur at every position.
+    pub fn register_exact_secret(&mut self, secret: impl Into<String>) {
+        let secret = secret.into();
+        if !secret.is_empty() && !self.secrets.contains(&secret) {
+            self.secrets.push(secret);
+            self.secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        }
+    }
+
+    /// Adds registered secrets from another redactor, retaining this minimum length.
+    pub fn include_secrets_from(&mut self, other: &Self) {
+        self.register_env_values(other.secrets.iter().cloned());
     }
 
     /// Replaces registered secrets in valid UTF-8 text.

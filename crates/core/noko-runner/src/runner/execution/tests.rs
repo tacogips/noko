@@ -1,4 +1,6 @@
 use super::*;
+mod riela_defaults;
+mod riela_resume;
 use noko_clock::FakeClock;
 use noko_session::MemStore;
 use noko_workflow::{
@@ -563,7 +565,7 @@ fn authored_default_and_step_timeouts_work_without_override() {
         (json!({"id":"s", "nodeId":"n", "timeoutMs": 15}), 15),
     ] {
         let wf = WorkflowDefinition::materialize(serde_json::from_value(json!({
-            "id":"demo", "defaults":{"timeoutMs":45}, "nodes":[{"id":"n", "kind":"agent"}], "steps":[step]
+            "id":"demo", "defaults":{"nodeTimeoutMs":45, "maxLoopIterations":3}, "nodes":[{"id":"n", "kind":"agent"}], "steps":[step]
         })).unwrap()).unwrap();
         let mut req = request(&payloads, false, None);
         req.definition = wf;

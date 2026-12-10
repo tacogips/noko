@@ -1,0 +1,19 @@
+id = "feat-surface-specialist-serve-27692ad4"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "features/rest-specialist/fixture"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["specialist", "serve", "--once", "--mock-scenario", "${fixture}/scenario.json", "--state-root", "state"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/0/stdout"
+rule = "equivalent"

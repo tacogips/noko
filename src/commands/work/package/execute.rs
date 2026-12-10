@@ -1,4 +1,5 @@
 use super::*;
+use crate::composition::parents::InstalledParentResolver;
 use noko_pkg::runner::{
     self, PackageSource, RunEnvironment, RunOptions, WorkflowExecutor, WorkflowRunOutcome,
 };
@@ -24,7 +25,7 @@ impl WorkflowExecutor for RuntimeExecutor<'_> {
                     .components()
                     .any(|c| matches!(c, std::path::Component::ParentDir))
             {
-                return Err("workflow definition directory must be relative".into());
+                return Err(super::support::DEFINITION_DIR_ERROR.into());
             }
             let base = base.canonicalize().map_err(|e| e.to_string())?;
             let result = base.join(path).canonicalize().map_err(|e| e.to_string())?;
@@ -58,6 +59,7 @@ impl WorkflowExecutor for RuntimeExecutor<'_> {
             .map(|relative| home.join(relative))
             .unwrap_or_else(|_| self.ctx.app_root.clone());
         let runtime_context = Composition {
+            parity_overrides: self.ctx.parity_overrides.clone(),
             env: self.ctx.env.clone(),
             home,
             cwd,
@@ -95,10 +97,12 @@ impl Command {
         cancel: &CancellationToken,
     ) -> Result<ExitStatus, String> {
         let name = self.one()?;
-        let path = cwd.join(name);
-        let (root, _) = scope(ctx, cwd, self.option("scope"))?;
-        let reader =
-            noko_pkg::installed::InstalledReader::new(root.join("packages"), cwd.to_path_buf());
+        let path = typed_path(cwd, name)?;
+        let target = scope(ctx, cwd, self.option("scope"))?;
+        let reader = noko_pkg::installed::InstalledReader::new(
+            target.root.join("packages"),
+            target.lock_root,
+        );
         let source = if path.is_dir() {
             PackageSource::Directory(&path)
         } else if path.is_file() {
@@ -126,11 +130,16 @@ impl Command {
             command: self,
             cancel: cancel.clone(),
         };
-        let result = if self.operation == "run" {
-            runner::run(source, &options, &environment, &mut executor)
-        } else {
-            runner::temp_run(source, &options, &environment, &mut executor)
-        };
+        // A derived workflow's parent may live in another installed user package.
+        // The resolver keeps that parent's snapshot until the run has finished.
+        let parents = InstalledParentResolver::new(&ctx.app_root, cwd);
+        let result = runner::run_with_resolver(
+            source,
+            &options,
+            &environment,
+            &mut executor,
+            Some(&parents),
+        );
         if let Some(error) = result.error {
             eprintln!("package: {error}");
         }

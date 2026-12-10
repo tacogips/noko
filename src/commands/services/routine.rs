@@ -17,7 +17,7 @@ struct Command {
 }
 
 pub(crate) fn help(_: TopLevel) -> &'static str {
-    "Usage: noko routine <create|list|inspect|enable|disable|complete|set-overlap-policy|delete> [options]\n\nOptions: --routine-store --name --task --schedule --every --workflow --completion-criteria --timezone --deactivate-workflow-on-completion --instruction --event-root --working-dir --status --limit --note --overlap-policy --max-queued-runs --max-concurrent-runs --clear-overlap-policy"
+    "Usage: noko routine <create|list|inspect|enable|disable|complete|set-overlap-policy|delete> [options]\n\nOptions: --routine-store --name --task --schedule --every --workflow --completion-criteria --timezone --deactivate-workflow-on-completion --instruction --event-root --working-dir --status --limit --output json --note --overlap-policy --max-queued-runs --max-concurrent-runs --clear-overlap-policy"
 }
 
 pub(crate) fn parse(_: TopLevel, argv: &[String]) -> Parsed {
@@ -57,7 +57,7 @@ pub(crate) fn parse(_: TopLevel, argv: &[String]) -> Parsed {
             continue;
         }
         let allowed = match arg.as_str() {
-            "--routine-store" => true,
+            "--routine-store" | "--event-root" | "--working-dir" => true,
             "--name"
             | "--task"
             | "--schedule"
@@ -66,10 +66,8 @@ pub(crate) fn parse(_: TopLevel, argv: &[String]) -> Parsed {
             | "--completion-criteria"
             | "--timezone"
             | "--deactivate-workflow-on-completion"
-            | "--instruction"
-            | "--event-root"
-            | "--working-dir" => action == "create",
-            "--status" | "--limit" => action == "list",
+            | "--instruction" => action == "create",
+            "--status" | "--limit" | "--output" => action == "list",
             "--note" => action == "complete",
             "--overlap-policy" | "--max-queued-runs" | "--max-concurrent-runs" => {
                 matches!(action.as_str(), "create" | "set-overlap-policy")
@@ -96,6 +94,11 @@ pub(crate) fn parse(_: TopLevel, argv: &[String]) -> Parsed {
     }
     if command.help {
         return Ok(Box::new(command));
+    }
+    if let Some(value) = command.options.get("--output")
+        && value != "json"
+    {
+        return Err(UsageError("--output must be json".into()));
     }
     let has = |key| command.options.contains_key(key);
     if matches!(action.as_str(), "create" | "list") == command.id.is_some() {
@@ -169,7 +172,7 @@ impl Invocation for Command {
                 .options
                 .get("--routine-store")
                 .map(|p| resolve(&working, p));
-            match schema::run(ctx, query, variables, store.as_deref(), event_root).await {
+            match schema::run(ctx, query, variables, store.as_deref(), event_root, &self).await {
                 Ok(status) => status,
                 Err(error) => {
                     eprintln!("{error}");

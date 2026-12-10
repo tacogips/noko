@@ -15,20 +15,26 @@ use noko_graphql::{
 };
 use noko_runner::{
     preflight::{PreflightError, PreflightRequest, preflight},
-    runner::WorkflowRunner,
+    runner::{
+        WorkflowRunner, execution::StepExecutionDriver, fanout::external::WithExternalCallees,
+    },
 };
-use noko_session::SessionSnapshot;
+use noko_session::{SessionId, SessionSnapshot, SessionStore};
 use noko_store_sqlite::SqliteStore;
 use noko_workflow::validate::ValidationContext;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+mod callees;
+pub use callees::{HandoverRoutes, bind_callee_handover, with_catalog_callees};
 mod claimed_ports;
 pub use claimed_ports::{TakeoverGrant, admit_start, prepare_takeover};
 #[cfg(all(test, unix))]
 #[path = "work_execution/claimed_ports_tests.rs"]
 mod claimed_ports_tests;
 mod handover_request;
+mod preflight;
+pub use preflight::admit_work_callees;
 #[cfg(test)]
 #[path = "work_execution/handover_request_tests.rs"]
 mod handover_request_tests;
@@ -91,46 +97,81 @@ impl ClaimedWorkExecutor {
             max_steps: None,
             max_loop_iterations: workflow.max_loop_iterations,
             stall_recovery: None,
-            supports_live_cross_workflow: false,
+            // A call needs a host callee resolver and local routes; the runner
+            // refuses the run before its first step without a resolver.
+            supports_live_cross_workflow: true,
         };
         let validated = preflight(make_request(), &context)?;
         let mut driver = self
             .factory
             .driver(&validated.workflow, &workflow.payloads)
             .map_err(WorkExecutionError::Catalog)?;
-        if let Some(fallback) = driver.plugin_executor.take() {
-            driver.plugin_executor = Some(Arc::new(handover_request::WorkHandoverExecutor {
-                fallback,
-                store: self.store.clone(),
-                clock: self.clock.clone(),
-                binding: attempt.binding.clone(),
-                owner: attempt.owner.clone(),
-                generation: attempt.generation.clone(),
-                credential_digest: noko_work::workstore::lease::credential_digest(&attempt.credential),
-                workflow: validated.workflow.definition.authored().id.clone(),
-                evidence: serde_json::json!({"workflow": workflow.definition.authored(), "payloads": workflow.payloads}).to_string(),
-            }));
+        let callees = self
+            .factory
+            .claimed_callees()
+            .filter(|_| callees::calls_workflows(&validated.workflow));
+        if callees.is_some() {
+            driver = callees::local_driver(driver, &workflow.payloads)
+                .map_err(WorkExecutionError::Catalog)?;
+            driver.output = Arc::new(HandoverRoutes {
+                inner: driver.output.clone(),
+                claimed_only: false,
+            });
         }
-        let driver = Arc::new(driver);
+        let handover = |fallback| {
+            handover_request::WorkHandoverExecutor {
+            fallback,
+            store: self.store.clone(),
+            clock: self.clock.clone(),
+            binding: attempt.binding.clone(),
+            owner: attempt.owner.clone(),
+            generation: attempt.generation.clone(),
+            credential_digest: noko_work::workstore::lease::credential_digest(&attempt.credential),
+            workflow: validated.workflow.definition.authored().id.clone(),
+            evidence: serde_json::json!({"workflow": workflow.definition.authored(), "payloads": workflow.payloads}).to_string(),
+        }
+        };
+        // Called workflows record their requests against the same attempt.
+        let root_handover = Arc::new(handover(
+            Arc::new(callees::NoPlugins) as Arc<dyn noko_session::PluginExecutor>
+        ));
+        if let Some(fallback) = driver.plugin_executor.take() {
+            driver.plugin_executor = Some(Arc::new(handover(fallback)));
+        }
+        let driver: Arc<dyn StepExecutionDriver> = match callees {
+            Some(resolver) => Arc::new(WithExternalCallees {
+                inner: driver,
+                resolver,
+            }),
+            None => Arc::new(driver),
+        };
         let capability = self
             .host
             .register(attempt.binding.clone())
             .map_err(WorkExecutionError::Registration)?;
+        let session = SessionId::new(&attempt.binding.session_id).ok();
         let publisher =
             RuntimeEvidencePublisher::new(capability, attempt.binding, self.store.clone());
-        Ok(publisher
-            .run_claimed_suspendable(
-                &WorkflowRunner::default(),
-                make_request(),
-                &context,
-                self.clock.clone(),
-                driver.as_ref(),
-                cancel,
-                attempt.credential,
-                &attempt.owner,
-                &attempt.generation,
-            )
-            .await?)
+        let runner = WorkflowRunner::default();
+        let run = publisher.run_claimed_suspendable(
+            &runner,
+            make_request(),
+            &context,
+            self.clock.clone(),
+            driver.as_ref(),
+            cancel,
+            attempt.credential,
+            &attempt.owner,
+            &attempt.generation,
+        );
+        let result = callees::ROOT_HANDOVER.scope(root_handover, run).await;
+        if let Some(session) = session
+            && let Ok(snapshot) = self.store.load(&session)
+            && snapshot.status.is_terminal()
+        {
+            self.factory.complete_session(&session);
+        }
+        Ok(result?)
     }
 }
 
@@ -142,6 +183,7 @@ pub struct WorkLauncher {
     human_authority: Option<Arc<dyn HumanFullRerunAuthority>>,
     takeover_inflight: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     local_host: Option<String>,
+    callees: preflight::CalleeCatalog,
 }
 
 /// Host-installed authority for authenticated human decisions. Request data must not
@@ -162,6 +204,7 @@ struct QueuedWork {
 pub struct WorkIngress {
     receiver: tokio::sync::mpsc::Receiver<QueuedWork>,
     store: Arc<SqliteStore>,
+    callees: preflight::CalleeCatalog,
 }
 
 /// Reserve bounded in-process capacity before admitting any durable work.
@@ -181,6 +224,7 @@ pub fn work_channel_with_human_authority(
     human_authority: Option<Arc<dyn HumanFullRerunAuthority>>,
 ) -> (WorkLauncher, WorkIngress) {
     let (sender, receiver) = tokio::sync::mpsc::channel(capacity.get());
+    let callees = preflight::CalleeCatalog::default();
     (
         WorkLauncher {
             sender,
@@ -188,8 +232,13 @@ pub fn work_channel_with_human_authority(
             human_authority,
             takeover_inflight: Arc::default(),
             local_host: None,
+            callees: callees.clone(),
         },
-        WorkIngress { receiver, store },
+        WorkIngress {
+            receiver,
+            store,
+            callees,
+        },
     )
 }
 
@@ -224,6 +273,8 @@ pub enum WorkAdmissionError {
     Unavailable,
     #[error("human rerun authority denied")]
     Unauthorized,
+    #[error("callee preflight failed: {0}")]
+    Callees(String),
     #[error("work admission failed: {0}")]
     Admission(#[from] noko_session::StoreError),
 }
@@ -278,6 +329,11 @@ impl WorkLauncher {
             .sender
             .try_reserve()
             .map_err(|_| WorkAdmissionError::Unavailable)?;
+        // Before the transaction: a refused start leaves no row and no decision.
+        self.preflight_callees(
+            input.snapshot.workflow_id.as_str(),
+            Some(input.workflow_evidence),
+        )?;
         let (attempt, predecessor) = self.store.immediate_transaction(|tx| {
             let mut predecessor = None;
             if let Some(decision) = decision {
@@ -319,6 +375,7 @@ impl WorkIngress {
         executor: ClaimedWorkExecutor,
         shutdown: CancellationToken,
     ) {
+        self.bind_callee_preflight(executor.factory.clone());
         loop {
             let work = tokio::select! {
                 biased;

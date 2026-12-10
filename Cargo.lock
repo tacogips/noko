@@ -78,6 +78,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloc-no-stdlib"
+version = "2.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
+dependencies = [
+ "alloc-no-stdlib",
+]
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -97,6 +112,15 @@ name = "anyhow"
 version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
+
+[[package]]
+name = "approx"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab112f0a86d568ea0e627cc1d6be74a1e9cd55214684db5561995f6dad897c6"
+dependencies = [
+ "num-traits",
+]
 
 [[package]]
 name = "ar_archive_writer"
@@ -143,7 +167,7 @@ dependencies = [
  "asn1-rs-derive",
  "asn1-rs-impl",
  "displaydoc",
- "nom",
+ "nom 7.1.3",
  "num-traits",
  "rusticata-macros",
  "thiserror 2.0.21",
@@ -329,6 +353,8 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "itoa",
  "matchit",
  "memchr",
@@ -337,6 +363,7 @@ dependencies = [
  "pin-project-lite",
  "serde_core",
  "sync_wrapper",
+ "tokio",
  "tower",
  "tower-layer",
  "tower-service",
@@ -637,6 +664,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "brotli-decompressor"
+version = "5.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
+]
+
+[[package]]
 name = "bs58"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -650,6 +687,12 @@ name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
+
+[[package]]
+name = "by_address"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64fa3c856b712db6612c019f14756e64e4bcea13337a6b33b696333a9eaa2d06"
 
 [[package]]
 name = "bytemuck"
@@ -729,6 +772,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "castaway"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dec551ab6e7578819132c713a93c022a05d60159dc86e7a7050223577484c55a"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "cbc"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -759,7 +811,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
 dependencies = [
- "nom",
+ "nom 7.1.3",
 ]
 
 [[package]]
@@ -865,6 +917,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "compact_str"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9dfdd1c2274d9aa354115b09dc9a901d6c5576818cdf70d14cae2bdb47df00ab"
+dependencies = [
+ "castaway",
+ "cfg-if",
+ "itoa",
+ "rustversion",
+ "ryu",
+ "static_assertions",
+]
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -890,6 +956,15 @@ name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
+name = "convert_case"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "633458d4ef8c78b72454de2d54fd6ab2e60f9e02be22f3c6104cdc8a4e0fceb9"
+dependencies = [
+ "unicode-segmentation",
+]
 
 [[package]]
 name = "core-foundation-sys"
@@ -975,6 +1050,33 @@ name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
+name = "crossterm"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8b9f2e4c67f833b660cdb0a3523065869fb35570177239812ed4c905aeff87b"
+dependencies = [
+ "bitflags",
+ "crossterm_winapi",
+ "derive_more",
+ "document-features",
+ "mio",
+ "parking_lot",
+ "rustix",
+ "signal-hook",
+ "signal-hook-mio",
+ "winapi",
+]
+
+[[package]]
+name = "crossterm_winapi"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "acdd7c62a3665c7f6830a51635d9ac9b23ed385797f70a83bb8bafe9c572ab2b"
+dependencies = [
+ "winapi",
+]
 
 [[package]]
 name = "crunchy"
@@ -1251,7 +1353,7 @@ checksum = "07da5016415d5a3c4dd39b11ed26f915f52fc4e0dc197d87908bc916e51bc1a6"
 dependencies = [
  "asn1-rs",
  "displaydoc",
- "nom",
+ "nom 7.1.3",
  "num-bigint 0.4.8",
  "num-traits",
  "rusticata-macros",
@@ -1292,6 +1394,7 @@ version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "799a97264921d8623a957f6c3b9011f3b5492f557bbb7a5a19b7fa6d06ba8dcb"
 dependencies = [
+ "convert_case",
  "proc-macro2",
  "quote",
  "rustc_version",
@@ -1320,6 +1423,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "document-features"
+version = "0.2.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4b8a88685455ed29a21542a33abd9cb6510b6b129abadabdcef0f4c55bc8f61"
+dependencies = [
+ "litrs",
 ]
 
 [[package]]
@@ -1370,10 +1482,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "ecdsa"
-version = "0.17.0"
+name = "ecb"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "26f2a8b3e564eba0877223dc343703ad0385794e882e6d13f3a4dd5c6b1f41ac"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
+name = "ecdsa"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest",
@@ -1590,6 +1711,17 @@ name = "flagset"
 version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
+
+[[package]]
+name = "flate2"
+version = "1.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+dependencies = [
+ "crc32fast",
+ "miniz_oxide 0.9.1",
+ "zlib-rs",
+]
 
 [[package]]
 name = "float16"
@@ -2228,6 +2360,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "indoc"
+version = "2.0.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a37b2691796cffeb8a8cd305ac66e65841559f147f4e63231d0eafa4db5384d1"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "inout"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2235,6 +2376,19 @@ checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
  "block-padding",
  "hybrid-array",
+]
+
+[[package]]
+name = "instability"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c3b5acc1e2fd9375041a388da33d1eb8aed5f7a8c0dd3543e3ea2805adfbe20"
+dependencies = [
+ "darling 0.24.1",
+ "indoc",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2407,6 +2561,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kasuari"
+version = "0.4.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72f14c90e40a6133f4805b83542a7ed7364f56070b447f56e7f4e90297122209"
+dependencies = [
+ "hashbrown 0.17.2",
+ "portable-atomic",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kbkdf"
 version = "0.1.0-rc.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2461,6 +2626,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "line-clipping"
+version = "0.3.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e752191d037c44ad111a8caa762921926658402f01cc1253f7bef2020ece4f5e"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2471,6 +2645,12 @@ name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
+
+[[package]]
+name = "litrs"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "lock_api"
@@ -2486,6 +2666,33 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "lopdf"
+version = "0.47.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6ad532ff9262dd4bfd6e085400cbb39959d48cb8d08518b01b68f77bdf6feca"
+dependencies = [
+ "aes",
+ "bitflags",
+ "brotli-decompressor",
+ "cbc",
+ "ecb",
+ "encoding_rs",
+ "flate2",
+ "getrandom 0.4.3",
+ "indexmap 2.14.2",
+ "itoa",
+ "log",
+ "md-5",
+ "nom 8.0.0",
+ "rand 0.10.4",
+ "rangemap",
+ "sha2",
+ "stringprep",
+ "thiserror 2.0.21",
+ "weezl",
+]
 
 [[package]]
 name = "lru"
@@ -2512,6 +2719,16 @@ name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
+
+[[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest",
+]
 
 [[package]]
 name = "md5"
@@ -2574,12 +2791,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
+ "simd-adler32",
+]
+
+[[package]]
 name = "mio"
 version = "1.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20521a903f02b0a573cd6840e9d0a5a0cc043d361fe924092cd70f8556cc9c4a"
 dependencies = [
  "libc",
+ "log",
  "wasi",
  "windows-sys 0.61.2",
 ]
@@ -2632,15 +2860,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "nohash-hasher"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
+
+[[package]]
 name = "noko"
 version = "0.1.0"
 dependencies = [
  "async-graphql",
+ "axum",
  "chrono",
  "chrono-tz",
+ "crossterm",
  "noko-adapter",
  "noko-ai-agents",
  "noko-app-core",
+ "noko-bot",
  "noko-buildinfo",
  "noko-chat",
  "noko-cliargs",
@@ -2653,10 +2890,13 @@ dependencies = [
  "noko-hook",
  "noko-httpx",
  "noko-kinko",
+ "noko-knowledge",
  "noko-loop",
  "noko-memory",
+ "noko-mesh",
  "noko-modelcatalog",
  "noko-observe",
+ "noko-orchestrator",
  "noko-pkg",
  "noko-plugin",
  "noko-procrun",
@@ -2665,14 +2905,18 @@ dependencies = [
  "noko-retention",
  "noko-runner",
  "noko-sandbox",
+ "noko-search",
  "noko-server",
  "noko-session",
  "noko-specialist",
  "noko-store-sqlite",
  "noko-surface",
+ "noko-tasks",
+ "noko-tui",
  "noko-work",
  "noko-workflow",
  "noko-workspace-hack",
+ "ratatui",
  "ring",
  "semver",
  "serde",
@@ -2711,6 +2955,7 @@ dependencies = [
  "noko-acp",
  "noko-adapter",
  "noko-ai-agents",
+ "noko-app-core",
  "noko-clock",
  "noko-cron",
  "noko-fsafe",
@@ -2762,6 +3007,7 @@ dependencies = [
  "noko-procrun",
  "noko-redact",
  "noko-retry",
+ "noko-workflow",
  "noko-workspace-hack",
  "proptest",
  "ring",
@@ -2794,6 +3040,7 @@ dependencies = [
 name = "noko-anydoc"
 version = "0.1.0"
 dependencies = [
+ "noko-plugin-anydoc-cli",
  "noko-workspace-hack",
  "serde_json",
  "tempfile",
@@ -2810,8 +3057,10 @@ dependencies = [
  "noko-clock",
  "noko-flock",
  "noko-fsafe",
+ "noko-orchestrator",
  "noko-procrun",
  "noko-redact",
+ "noko-tasks",
  "noko-workspace-hack",
  "serde",
  "serde_json",
@@ -2826,6 +3075,10 @@ dependencies = [
 name = "noko-apple"
 version = "0.1.0"
 dependencies = [
+ "noko-plugin-apple-cli-full",
+ "noko-plugin-apple-filestore",
+ "noko-plugin-apple-native",
+ "noko-plugin-apple-notifier-helper",
  "noko-workspace-hack",
  "serde_json",
  "tempfile",
@@ -2838,6 +3091,9 @@ dependencies = [
 name = "noko-apple-reader"
 version = "0.1.0"
 dependencies = [
+ "noko-plugin-apple-cli-reader",
+ "noko-plugin-apple-native",
+ "noko-plugin-apple-notifier-helper",
  "noko-workspace-hack",
  "serde_json",
  "tempfile",
@@ -2862,10 +3118,31 @@ dependencies = [
 name = "noko-audit"
 version = "0.1.0"
 dependencies = [
+ "noko-audit",
  "noko-workspace-hack",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
+ "toml",
+]
+
+[[package]]
+name = "noko-bot"
+version = "0.1.0"
+dependencies = [
+ "noko-clock",
+ "noko-fsafe",
+ "noko-redact",
+ "noko-sqlitex",
+ "noko-workspace-hack",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -3011,6 +3288,200 @@ dependencies = [
 ]
 
 [[package]]
+name = "noko-formal-harness"
+version = "0.1.0"
+dependencies = [
+ "async-graphql",
+ "async-graphql-parser",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "http",
+ "hyper",
+ "lopdf",
+ "noko-acp",
+ "noko-ai-agents",
+ "noko-archtest",
+ "noko-cliargs",
+ "noko-clock",
+ "noko-cron",
+ "noko-dirtxn",
+ "noko-distributed",
+ "noko-events",
+ "noko-flock",
+ "noko-fsafe",
+ "noko-google-auth",
+ "noko-graphql",
+ "noko-httpx",
+ "noko-knowledge",
+ "noko-loop",
+ "noko-memory",
+ "noko-oauth",
+ "noko-orchestrator",
+ "noko-pkg",
+ "noko-plugin",
+ "noko-plugin-anydoc-cli",
+ "noko-plugin-anydoc-core",
+ "noko-plugin-anydoc-external",
+ "noko-plugin-anydoc-native",
+ "noko-plugin-apple-calendar",
+ "noko-plugin-apple-cli-full",
+ "noko-plugin-apple-clock",
+ "noko-plugin-apple-config",
+ "noko-plugin-apple-core",
+ "noko-plugin-apple-filestore",
+ "noko-plugin-apple-gql",
+ "noko-plugin-apple-mail",
+ "noko-plugin-apple-native",
+ "noko-plugin-apple-notes",
+ "noko-plugin-apple-notifications",
+ "noko-plugin-apple-notifier-helper",
+ "noko-plugin-apple-osa",
+ "noko-plugin-apple-phone",
+ "noko-plugin-apple-read",
+ "noko-plugin-apple-schema",
+ "noko-plugin-apple-write",
+ "noko-plugin-apple-writeretry",
+ "noko-plugin-ganalytics-admin",
+ "noko-plugin-ganalytics-cli",
+ "noko-plugin-ganalytics-core",
+ "noko-plugin-ganalytics-read",
+ "noko-plugin-ganalytics-write",
+ "noko-plugin-gcal-cli",
+ "noko-plugin-gcal-core",
+ "noko-plugin-gcal-read",
+ "noko-plugin-gcal-write",
+ "noko-plugin-gdocs-core",
+ "noko-plugin-gdocs-read",
+ "noko-plugin-gdocs-write",
+ "noko-plugin-gmail-core",
+ "noko-plugin-gmail-draft",
+ "noko-plugin-gmail-ingest",
+ "noko-plugin-gmail-mailbox",
+ "noko-plugin-gmail-outbound",
+ "noko-plugin-gmail-read",
+ "noko-plugin-gmail-send",
+ "noko-plugin-gmarketing-admin",
+ "noko-plugin-gmarketing-cli",
+ "noko-plugin-gmarketing-core",
+ "noko-plugin-gmarketing-read",
+ "noko-plugin-gmarketing-remove",
+ "noko-plugin-gmarketing-write",
+ "noko-plugin-gocr-auth",
+ "noko-plugin-gocr-cli",
+ "noko-plugin-gocr-core",
+ "noko-plugin-gocr-delete",
+ "noko-plugin-gocr-read",
+ "noko-plugin-gocr-write",
+ "noko-plugin-gservice-admin",
+ "noko-plugin-gservice-cli",
+ "noko-plugin-gservice-core",
+ "noko-plugin-gservice-read",
+ "noko-plugin-gservice-remove",
+ "noko-plugin-gservice-write",
+ "noko-plugin-instagram-cli",
+ "noko-plugin-instagram-cli-reader",
+ "noko-plugin-instagram-cli-writer",
+ "noko-plugin-instagram-core",
+ "noko-plugin-instagram-read",
+ "noko-plugin-instagram-webhook",
+ "noko-plugin-instagram-write",
+ "noko-plugin-meta-catalog",
+ "noko-plugin-meta-cli-deleter",
+ "noko-plugin-meta-cli-reader",
+ "noko-plugin-meta-cli-writer",
+ "noko-plugin-meta-core",
+ "noko-plugin-meta-journal",
+ "noko-plugin-meta-read",
+ "noko-plugin-meta-trustedhead",
+ "noko-plugin-meta-write",
+ "noko-plugin-notion-cli",
+ "noko-plugin-notion-core",
+ "noko-plugin-notion-read",
+ "noko-plugin-notion-write",
+ "noko-plugin-pdf-cli",
+ "noko-plugin-pdf-core",
+ "noko-plugin-pdf-read",
+ "noko-plugin-pdf-write",
+ "noko-plugin-resend-cli",
+ "noko-plugin-resend-core",
+ "noko-plugin-resend-read",
+ "noko-plugin-resend-write",
+ "noko-plugin-s3-app",
+ "noko-plugin-s3-authz",
+ "noko-plugin-s3-backend-posix",
+ "noko-plugin-s3-backend-smb",
+ "noko-plugin-s3-backend-upstream",
+ "noko-plugin-s3-config",
+ "noko-plugin-s3-core",
+ "noko-plugin-s3-credfile",
+ "noko-plugin-s3-pagetoken",
+ "noko-plugin-s3-protocol",
+ "noko-plugin-s3-server",
+ "noko-plugin-s3-sigv4",
+ "noko-plugin-thread-cli",
+ "noko-plugin-thread-core",
+ "noko-plugin-thread-read",
+ "noko-plugin-thread-write",
+ "noko-plugin-tiktok-core",
+ "noko-plugin-tiktok-read",
+ "noko-plugin-tiktok-write",
+ "noko-plugin-web-cli",
+ "noko-plugin-web-collect",
+ "noko-plugin-web-core",
+ "noko-plugin-web-llm",
+ "noko-plugin-web-rest",
+ "noko-plugin-web-scrape",
+ "noko-plugin-web-strategy",
+ "noko-plugin-webhooky-cli",
+ "noko-plugin-webhooky-core",
+ "noko-plugin-webhooky-stream",
+ "noko-plugin-webhooky-verify",
+ "noko-plugin-wrike-admin",
+ "noko-plugin-wrike-core",
+ "noko-plugin-wrike-read",
+ "noko-plugin-wrike-write",
+ "noko-plugin-x-cli",
+ "noko-plugin-x-core",
+ "noko-plugin-x-read",
+ "noko-plugin-x-write",
+ "noko-plugin-youtube-cli",
+ "noko-plugin-youtube-core",
+ "noko-plugin-youtube-read",
+ "noko-plugin-youtube-write",
+ "noko-publicweb",
+ "noko-registry",
+ "noko-retention",
+ "noko-retry",
+ "noko-routine",
+ "noko-runner",
+ "noko-sandbox",
+ "noko-search",
+ "noko-server",
+ "noko-session",
+ "noko-specialist",
+ "noko-store-sqlite",
+ "noko-tasks",
+ "noko-tool-kit",
+ "noko-tui",
+ "noko-work",
+ "noko-workflow",
+ "noko-workspace-hack",
+ "proptest",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "url",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
 name = "noko-fsafe"
 version = "0.1.0"
 dependencies = [
@@ -3053,6 +3524,9 @@ dependencies = [
  "noko-oauth",
  "noko-plugin-gmail-cli",
  "noko-plugin-gmail-core",
+ "noko-plugin-gmail-draft",
+ "noko-plugin-gmail-outbound",
+ "noko-plugin-gmail-read",
  "noko-redact",
  "noko-tool-kit",
  "noko-workspace-hack",
@@ -3075,6 +3549,8 @@ dependencies = [
  "noko-oauth",
  "noko-plugin-gmail-cli",
  "noko-plugin-gmail-core",
+ "noko-plugin-gmail-ingest",
+ "noko-plugin-gmail-read",
  "noko-redact",
  "noko-tool-kit",
  "noko-workspace-hack",
@@ -3101,6 +3577,7 @@ dependencies = [
  "noko-plugin",
  "noko-plugin-gmail-cli",
  "noko-plugin-gmail-core",
+ "noko-plugin-gmail-read",
  "noko-redact",
  "noko-retry",
  "noko-sandbox",
@@ -3128,6 +3605,10 @@ dependencies = [
  "noko-oauth",
  "noko-plugin-gmail-cli",
  "noko-plugin-gmail-core",
+ "noko-plugin-gmail-draft",
+ "noko-plugin-gmail-outbound",
+ "noko-plugin-gmail-read",
+ "noko-plugin-gmail-send",
  "noko-redact",
  "noko-tool-kit",
  "noko-workspace-hack",
@@ -3150,6 +3631,8 @@ dependencies = [
  "noko-oauth",
  "noko-plugin-gmail-cli",
  "noko-plugin-gmail-core",
+ "noko-plugin-gmail-mailbox",
+ "noko-plugin-gmail-read",
  "noko-redact",
  "noko-tool-kit",
  "noko-workspace-hack",
@@ -3169,16 +3652,17 @@ dependencies = [
  "noko-google-auth",
  "noko-httpx",
  "noko-oauth",
+ "noko-plugin-ganalytics-admin",
  "noko-plugin-ganalytics-cli",
  "noko-plugin-ganalytics-core",
  "noko-plugin-ganalytics-read",
+ "noko-plugin-ganalytics-write",
  "noko-redact",
  "noko-tool-kit",
  "noko-workspace-hack",
  "tempfile",
  "tokio",
  "tokio-util",
- "wiremock",
 ]
 
 [[package]]
@@ -3216,6 +3700,7 @@ dependencies = [
  "noko-plugin-ganalytics-cli",
  "noko-plugin-ganalytics-core",
  "noko-plugin-ganalytics-read",
+ "noko-plugin-ganalytics-write",
  "noko-redact",
  "noko-tool-kit",
  "noko-workspace-hack",
@@ -3291,6 +3776,7 @@ dependencies = [
  "noko-oauth",
  "noko-plugin-gdocs-cli",
  "noko-plugin-gdocs-core",
+ "noko-plugin-gdocs-read",
  "noko-redact",
  "noko-tool-kit",
  "noko-workspace-hack",
@@ -3312,6 +3798,7 @@ dependencies = [
  "noko-oauth",
  "noko-plugin-gdocs-cli",
  "noko-plugin-gdocs-core",
+ "noko-plugin-gdocs-write",
  "noko-redact",
  "noko-tool-kit",
  "noko-workspace-hack",
@@ -3429,6 +3916,7 @@ dependencies = [
  "noko-oauth",
  "noko-plugin-gdocs-cli",
  "noko-plugin-gdocs-core",
+ "noko-plugin-gdocs-read",
  "noko-redact",
  "noko-tool-kit",
  "noko-workspace-hack",
@@ -3450,6 +3938,7 @@ dependencies = [
  "noko-oauth",
  "noko-plugin-gdocs-cli",
  "noko-plugin-gdocs-core",
+ "noko-plugin-gdocs-write",
  "noko-redact",
  "noko-tool-kit",
  "noko-workspace-hack",
@@ -3674,6 +4163,7 @@ dependencies = [
  "noko-oauth",
  "noko-plugin-gdocs-cli",
  "noko-plugin-gdocs-core",
+ "noko-plugin-gdocs-read",
  "noko-redact",
  "noko-tool-kit",
  "noko-workspace-hack",
@@ -3695,6 +4185,7 @@ dependencies = [
  "noko-oauth",
  "noko-plugin-gdocs-cli",
  "noko-plugin-gdocs-core",
+ "noko-plugin-gdocs-write",
  "noko-redact",
  "noko-tool-kit",
  "noko-workspace-hack",
@@ -3735,6 +4226,7 @@ dependencies = [
  "noko-workspace-hack",
  "ring",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -3915,6 +4407,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "noko-mesh"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "noko-clock",
+ "noko-flock",
+ "noko-fsafe",
+ "noko-orchestrator",
+ "noko-procrun",
+ "noko-redact",
+ "noko-sandbox",
+ "noko-sqlitex",
+ "noko-tasks",
+ "noko-workflow",
+ "noko-workspace-hack",
+ "ring",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "yamux",
+]
+
+[[package]]
 name = "noko-meta-marketing-deleter"
 version = "0.1.0"
 dependencies = [
@@ -4046,7 +4570,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "wiremock",
 ]
 
 [[package]]
@@ -4092,6 +4615,78 @@ dependencies = [
 ]
 
 [[package]]
+name = "noko-orchestrator"
+version = "0.1.0"
+dependencies = [
+ "noko-bot",
+ "noko-clock",
+ "noko-flock",
+ "noko-fsafe",
+ "noko-knowledge",
+ "noko-modelcatalog",
+ "noko-procrun",
+ "noko-redact",
+ "noko-sandbox",
+ "noko-search",
+ "noko-sqlitex",
+ "noko-tasks",
+ "noko-workflow",
+ "noko-workspace-hack",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "noko-parity"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "hyper",
+ "noko-audit",
+ "noko-surface",
+ "noko-workspace-hack",
+ "regex",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "noko-pdf"
+version = "0.1.0"
+dependencies = [
+ "noko-plugin-pdf-cli",
+ "noko-plugin-pdf-cli-full",
+ "noko-plugin-pdf-core",
+ "noko-workspace-hack",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "noko-pdf-reader"
+version = "0.1.0"
+dependencies = [
+ "noko-plugin-pdf-cli",
+ "noko-plugin-pdf-cli-reader",
+ "noko-plugin-pdf-core",
+ "noko-workspace-hack",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "noko-pkg"
 version = "0.1.0"
 dependencies = [
@@ -4101,7 +4696,7 @@ dependencies = [
  "http",
  "http-body-util",
  "icu_normalizer",
- "miniz_oxide",
+ "miniz_oxide 0.8.9",
  "noko-clock",
  "noko-dirtxn",
  "noko-flock",
@@ -4173,6 +4768,9 @@ dependencies = [
  "libc",
  "noko-fsafe",
  "noko-plugin-anydoc-core",
+ "noko-plugin-anydoc-external",
+ "noko-plugin-anydoc-native",
+ "noko-procrun",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -4324,6 +4922,9 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "noko-plugin-apple-config",
+ "noko-plugin-apple-core",
+ "noko-plugin-apple-native",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -4359,6 +4960,13 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "noko-plugin-apple-config",
+ "noko-plugin-apple-core",
+ "noko-plugin-apple-filestore",
+ "noko-plugin-apple-gql",
+ "noko-plugin-apple-native",
+ "noko-plugin-apple-schema",
+ "noko-tool-kit",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -4394,6 +5002,17 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "noko-plugin-apple-cli",
+ "noko-plugin-apple-config",
+ "noko-plugin-apple-core",
+ "noko-plugin-apple-filestore",
+ "noko-plugin-apple-gql",
+ "noko-plugin-apple-native",
+ "noko-plugin-apple-phone",
+ "noko-plugin-apple-read",
+ "noko-plugin-apple-schema",
+ "noko-plugin-apple-write",
+ "noko-tool-kit",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -4429,6 +5048,15 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "noko-plugin-apple-cli",
+ "noko-plugin-apple-config",
+ "noko-plugin-apple-core",
+ "noko-plugin-apple-filestore",
+ "noko-plugin-apple-gql",
+ "noko-plugin-apple-native",
+ "noko-plugin-apple-read",
+ "noko-plugin-apple-schema",
+ "noko-tool-kit",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -4464,6 +5092,10 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "noko-plugin-apple-config",
+ "noko-plugin-apple-core",
+ "noko-plugin-apple-osa",
+ "noko-plugin-apple-writeretry",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -4616,6 +5248,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "noko-plugin-apple-core",
+ "noko-tool-kit",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -4651,6 +5285,12 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "noko-plugin-apple-config",
+ "noko-plugin-apple-core",
+ "noko-plugin-apple-filestore",
+ "noko-plugin-apple-osa",
+ "noko-plugin-apple-writeretry",
+ "noko-sqlitex",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -4688,6 +5328,7 @@ dependencies = [
  "libc",
  "noko-clock",
  "noko-plugin-apple-core",
+ "noko-plugin-apple-osa",
  "noko-procrun",
  "noko-redact",
  "noko-workspace-hack",
@@ -4726,6 +5367,11 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "noko-plugin-apple-config",
+ "noko-plugin-apple-core",
+ "noko-plugin-apple-filestore",
+ "noko-plugin-apple-osa",
+ "noko-plugin-apple-writeretry",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -4761,6 +5407,14 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "noko-plugin-apple-config",
+ "noko-plugin-apple-core",
+ "noko-plugin-apple-filestore",
+ "noko-plugin-apple-native",
+ "noko-plugin-apple-notifier-helper",
+ "noko-plugin-apple-osa",
+ "noko-procrun",
+ "noko-sqlitex",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -4796,6 +5450,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "noko-plugin-apple-core",
+ "noko-procrun",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -4872,6 +5528,9 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "noko-plugin-apple-config",
+ "noko-plugin-apple-core",
+ "noko-plugin-apple-native",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -4907,6 +5566,10 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "noko-plugin-apple-config",
+ "noko-plugin-apple-core",
+ "noko-plugin-apple-filestore",
+ "noko-plugin-apple-native",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -4942,6 +5605,19 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "noko-plugin-apple-calendar",
+ "noko-plugin-apple-clock",
+ "noko-plugin-apple-config",
+ "noko-plugin-apple-core",
+ "noko-plugin-apple-filestore",
+ "noko-plugin-apple-gql",
+ "noko-plugin-apple-mail",
+ "noko-plugin-apple-native",
+ "noko-plugin-apple-notes",
+ "noko-plugin-apple-notifications",
+ "noko-plugin-apple-permissions",
+ "noko-plugin-apple-phone",
+ "noko-plugin-apple-schema",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -4977,6 +5653,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "noko-plugin-apple-core",
+ "noko-plugin-apple-gql",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -5012,6 +5690,21 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "noko-plugin-apple-calendar",
+ "noko-plugin-apple-clock",
+ "noko-plugin-apple-config",
+ "noko-plugin-apple-core",
+ "noko-plugin-apple-filestore",
+ "noko-plugin-apple-gql",
+ "noko-plugin-apple-mail",
+ "noko-plugin-apple-native",
+ "noko-plugin-apple-notes",
+ "noko-plugin-apple-notifications",
+ "noko-plugin-apple-permissions",
+ "noko-plugin-apple-phone",
+ "noko-plugin-apple-read",
+ "noko-plugin-apple-schema",
+ "noko-plugin-apple-writeretry",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -5083,6 +5776,10 @@ dependencies = [
  "bytes",
  "chrono",
  "http",
+ "noko-httpx",
+ "noko-plugin-ganalytics-core",
+ "noko-plugin-ganalytics-write",
+ "noko-tool-kit",
  "noko-workspace-hack",
  "proptest",
  "rand_core 0.9.5",
@@ -5197,6 +5894,10 @@ dependencies = [
  "bytes",
  "chrono",
  "http",
+ "noko-httpx",
+ "noko-plugin-ganalytics-core",
+ "noko-plugin-ganalytics-read",
+ "noko-tool-kit",
  "noko-workspace-hack",
  "proptest",
  "rand_core 0.9.5",
@@ -5279,7 +5980,10 @@ dependencies = [
  "bytes",
  "http",
  "noko-httpx",
+ "noko-plugin-gcal-core",
+ "noko-redact",
  "noko-workspace-hack",
+ "proptest",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -5297,6 +6001,8 @@ dependencies = [
  "chrono",
  "http",
  "noko-httpx",
+ "noko-plugin-gcal-core",
+ "noko-redact",
  "noko-workspace-hack",
  "serde_json",
  "thiserror 2.0.21",
@@ -5415,11 +6121,17 @@ dependencies = [
  "bytes",
  "http",
  "noko-httpx",
+ "noko-plugin-gdocs-core",
+ "noko-redact",
  "noko-workspace-hack",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "url",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]
@@ -5498,6 +6210,11 @@ dependencies = [
  "bytes",
  "chrono",
  "http",
+ "noko-httpx",
+ "noko-plugin-gmail-core",
+ "noko-plugin-gmail-outbound",
+ "noko-plugin-gmail-read",
+ "noko-tool-kit",
  "noko-workspace-hack",
  "proptest",
  "rand_core 0.9.5",
@@ -5521,6 +6238,9 @@ dependencies = [
  "bytes",
  "chrono",
  "http",
+ "noko-httpx",
+ "noko-plugin-gmail-core",
+ "noko-tool-kit",
  "noko-workspace-hack",
  "proptest",
  "rand_core 0.9.5",
@@ -5544,6 +6264,9 @@ dependencies = [
  "bytes",
  "chrono",
  "http",
+ "noko-httpx",
+ "noko-plugin-gmail-core",
+ "noko-tool-kit",
  "noko-workspace-hack",
  "proptest",
  "rand_core 0.9.5",
@@ -5616,6 +6339,12 @@ dependencies = [
  "bytes",
  "chrono",
  "http",
+ "noko-httpx",
+ "noko-plugin-gmail-core",
+ "noko-plugin-gmail-draft",
+ "noko-plugin-gmail-outbound",
+ "noko-plugin-gmail-read",
+ "noko-tool-kit",
  "noko-workspace-hack",
  "proptest",
  "rand_core 0.9.5",
@@ -5911,6 +6640,7 @@ dependencies = [
  "http",
  "noko-clock",
  "noko-httpx",
+ "noko-redact",
  "noko-workspace-hack",
  "proptest",
  "rand_core 0.9.5",
@@ -6243,11 +6973,13 @@ dependencies = [
  "hyper",
  "hyper-util",
  "noko-clock",
+ "noko-fsafe",
  "noko-httpx",
  "noko-kinko",
  "noko-plugin-instagram-cli",
  "noko-plugin-instagram-core",
  "noko-plugin-instagram-read",
+ "noko-plugin-instagram-webhook",
  "noko-procrun",
  "noko-redact",
  "noko-tool-kit",
@@ -6294,6 +7026,7 @@ dependencies = [
  "noko-kinko",
  "noko-plugin-instagram-cli",
  "noko-plugin-instagram-core",
+ "noko-plugin-instagram-webhook",
  "noko-plugin-instagram-write",
  "noko-procrun",
  "noko-redact",
@@ -6338,6 +7071,7 @@ dependencies = [
  "hyper-util",
  "noko-clock",
  "noko-httpx",
+ "noko-redact",
  "noko-tool-kit",
  "noko-workspace-hack",
  "proptest",
@@ -6526,7 +7260,6 @@ dependencies = [
 name = "noko-plugin-meta-cli-broker"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "bytes",
  "chrono",
  "form_urlencoded",
@@ -6813,7 +7546,6 @@ dependencies = [
 name = "noko-plugin-meta-read"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "bytes",
  "chrono",
  "form_urlencoded",
@@ -6942,6 +7674,7 @@ dependencies = [
  "noko-clock",
  "noko-httpx",
  "noko-plugin-notion-core",
+ "noko-redact",
  "noko-tool-kit",
  "noko-workspace-hack",
  "proptest",
@@ -7047,6 +7780,79 @@ dependencies = [
 ]
 
 [[package]]
+name = "noko-plugin-pdf-cli"
+version = "0.1.0"
+dependencies = [
+ "noko-fsafe",
+ "noko-plugin-pdf-core",
+ "noko-plugin-pdf-read",
+ "noko-redact",
+ "noko-workspace-hack",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "noko-plugin-pdf-cli-full"
+version = "0.1.0"
+dependencies = [
+ "noko-plugin-pdf-cli",
+ "noko-plugin-pdf-core",
+ "noko-plugin-pdf-write",
+ "noko-workspace-hack",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "noko-plugin-pdf-cli-reader"
+version = "0.1.0"
+dependencies = [
+ "noko-plugin-pdf-cli",
+ "noko-plugin-pdf-core",
+ "noko-workspace-hack",
+]
+
+[[package]]
+name = "noko-plugin-pdf-core"
+version = "0.1.0"
+dependencies = [
+ "lopdf",
+ "noko-fsafe",
+ "noko-workspace-hack",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "noko-plugin-pdf-read"
+version = "0.1.0"
+dependencies = [
+ "lopdf",
+ "noko-plugin-pdf-core",
+ "noko-workspace-hack",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "noko-plugin-pdf-write"
+version = "0.1.0"
+dependencies = [
+ "lopdf",
+ "noko-plugin-pdf-core",
+ "noko-plugin-pdf-read",
+ "noko-workspace-hack",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "noko-plugin-resend-cli"
 version = "0.1.0"
 dependencies = [
@@ -7063,6 +7869,7 @@ dependencies = [
  "noko-httpx",
  "noko-kinko",
  "noko-plugin-resend-core",
+ "noko-plugin-resend-model",
  "noko-procrun",
  "noko-redact",
  "noko-workspace-hack",
@@ -7301,6 +8108,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "noko-plugin-resend-model",
  "noko-plugin-resend-read",
  "noko-workspace-hack",
  "proptest",
@@ -7457,6 +8265,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "noko-fsafe",
+ "noko-plugin-s3-config",
  "noko-plugin-s3-core",
  "noko-workspace-hack",
  "proptest",
@@ -7541,6 +8350,12 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "noko-buildinfo",
+ "noko-plugin-s3-app",
+ "noko-plugin-s3-config",
+ "noko-plugin-s3-core",
+ "noko-plugin-s3-credfile",
+ "noko-plugin-s3-server",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -7577,6 +8392,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "noko-fsafe",
+ "noko-httpx",
  "noko-plugin-s3-core",
  "noko-workspace-hack",
  "proptest",
@@ -7978,6 +8794,7 @@ dependencies = [
  "hyper-util",
  "noko-clock",
  "noko-httpx",
+ "noko-redact",
  "noko-tool-kit",
  "noko-workspace-hack",
  "proptest",
@@ -8187,6 +9004,7 @@ dependencies = [
  "noko-clock",
  "noko-fsafe",
  "noko-httpx",
+ "noko-redact",
  "noko-tool-kit",
  "noko-workspace-hack",
  "proptest",
@@ -8314,10 +9132,12 @@ dependencies = [
  "noko-plugin-web-collect",
  "noko-plugin-web-core",
  "noko-plugin-web-learn",
+ "noko-plugin-web-llm",
  "noko-plugin-web-rest",
  "noko-plugin-web-scrape",
  "noko-plugin-web-store",
  "noko-plugin-web-strategy",
+ "noko-redact",
  "noko-sqlitex",
  "noko-workspace-hack",
  "proptest",
@@ -8402,6 +9222,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "noko-fsafe",
+ "noko-httpx",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -8482,6 +9303,7 @@ dependencies = [
  "noko-fsafe",
  "noko-plugin-web-core",
  "noko-procrun",
+ "noko-redact",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -8563,6 +9385,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "noko-fsafe",
+ "noko-httpx",
  "noko-plugin-web-core",
  "noko-workspace-hack",
  "proptest",
@@ -8680,6 +9503,7 @@ dependencies = [
  "noko-plugin-webhooky-core",
  "noko-plugin-webhooky-stream",
  "noko-plugin-webhooky-verify",
+ "noko-redact",
  "noko-sqlitex",
  "noko-workspace-hack",
  "proptest",
@@ -8721,6 +9545,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "noko-redact",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -8757,7 +9582,9 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "noko-httpx",
  "noko-plugin-webhooky-core",
+ "noko-redact",
  "noko-workspace-hack",
  "proptest",
  "rand 0.9.5",
@@ -9435,6 +10262,7 @@ dependencies = [
 name = "noko-runner"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "noko-clock",
  "noko-distributed",
@@ -9461,6 +10289,13 @@ dependencies = [
 name = "noko-s3"
 version = "0.1.0"
 dependencies = [
+ "noko-plugin-s3-backend-posix",
+ "noko-plugin-s3-backend-smb",
+ "noko-plugin-s3-backend-upstream",
+ "noko-plugin-s3-cli",
+ "noko-plugin-s3-config",
+ "noko-plugin-s3-core",
+ "noko-plugin-s3-credfile",
  "noko-workspace-hack",
  "serde_json",
  "tempfile",
@@ -9653,7 +10488,10 @@ name = "noko-tasks"
 version = "0.1.0"
 dependencies = [
  "noko-clock",
+ "noko-flock",
  "noko-sqlitex",
+ "noko-tasks",
+ "noko-workflow",
  "noko-workspace-hack",
  "rusqlite",
  "serde",
@@ -9778,6 +10616,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "noko-tui"
+version = "0.1.0"
+dependencies = [
+ "crossterm",
+ "noko-acp",
+ "noko-app-core",
+ "noko-orchestrator",
+ "noko-redact",
+ "noko-tasks",
+ "noko-workspace-hack",
+ "ratatui",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
 name = "noko-web"
 version = "0.1.0"
 dependencies = [
@@ -9786,6 +10642,7 @@ dependencies = [
  "noko-plugin-web-collect",
  "noko-plugin-web-core",
  "noko-plugin-web-learn",
+ "noko-plugin-web-llm",
  "noko-plugin-web-rest",
  "noko-plugin-web-scrape",
  "noko-plugin-web-store",
@@ -9803,12 +10660,14 @@ dependencies = [
 name = "noko-webhooky"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "noko-plugin-webhooky-cli",
  "noko-plugin-webhooky-core",
  "noko-plugin-webhooky-stream",
  "noko-plugin-webhooky-verify",
  "noko-sqlitex",
  "noko-workspace-hack",
+ "ring",
  "serde_json",
  "tokio",
  "tokio-util",
@@ -9843,6 +10702,7 @@ dependencies = [
 name = "noko-workflow"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "chrono-tz",
  "noko-clock",
@@ -9851,6 +10711,7 @@ dependencies = [
  "noko-routine",
  "noko-workspace-hack",
  "proptest",
+ "ring",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -9863,21 +10724,27 @@ name = "noko-workspace-hack"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
+ "axum",
  "bit-set",
  "bit-vec",
  "bitflags",
  "block-buffer",
  "bytes",
  "chrono",
+ "cipher",
  "const-oid",
+ "crc32fast",
  "crypto-common",
  "ctutils",
  "deranged",
+ "derive_more",
+ "derive_more-impl",
  "digest",
  "displaydoc",
  "either",
  "fastrand",
  "form_urlencoded",
+ "futures",
  "futures-channel",
  "futures-executor",
  "futures-io",
@@ -9894,6 +10761,7 @@ dependencies = [
  "icu_properties",
  "icu_provider",
  "indexmap 2.14.2",
+ "itertools 0.14.0",
  "itertools 0.15.0",
  "litemap",
  "memchr",
@@ -9922,6 +10790,7 @@ dependencies = [
  "slab",
  "smallvec",
  "stable_deref_trait",
+ "strum 0.28.0",
  "subtle",
  "syn 2.0.119",
  "syn 3.0.10",
@@ -10024,9 +10893,11 @@ dependencies = [
  "noko-plugin-x-cli",
  "noko-plugin-x-core",
  "noko-plugin-x-read",
+ "noko-redact",
  "noko-sqlitex",
  "noko-tool-kit",
  "noko-workspace-hack",
+ "proptest",
  "serde_json",
  "tempfile",
  "tokio",
@@ -10044,6 +10915,7 @@ dependencies = [
  "noko-plugin-x-cli",
  "noko-plugin-x-core",
  "noko-plugin-x-write",
+ "noko-redact",
  "noko-workspace-hack",
  "serde_json",
  "tempfile",
@@ -10067,6 +10939,7 @@ dependencies = [
  "noko-redact",
  "noko-tool-kit",
  "noko-workspace-hack",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -10087,6 +10960,7 @@ dependencies = [
  "noko-redact",
  "noko-tool-kit",
  "noko-workspace-hack",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -10101,6 +10975,15 @@ checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
 dependencies = [
  "memchr",
  "minimal-lexical",
+]
+
+[[package]]
+name = "nom"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df9761775871bdef83bee530e60050f7e54b1105350d6884eb0fb4f46c2f9405"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -10344,9 +11227,9 @@ dependencies = [
 
 [[package]]
 name = "p521"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ad64cc32c2dc466317c12ee5853e61f159f9eab1fe7efade0395dc2e7b43449"
+checksum = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
 dependencies = [
  "base16ct",
  "ecdsa",
@@ -10354,6 +11237,39 @@ dependencies = [
  "primefield",
  "primeorder",
  "sha2",
+]
+
+[[package]]
+name = "palette"
+version = "0.7.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ddeed8580d347d2abf3dcf06a5f0b3dc020258338526b277847cd4248a70fc64"
+dependencies = [
+ "approx",
+ "libm",
+ "palette_derive",
+ "palette_math",
+]
+
+[[package]]
+name = "palette_derive"
+version = "0.7.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88537020289b719d81be994ccf1bbf4990f477e2f69ee52fe3e45f43a02e56be"
+dependencies = [
+ "by_address",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "palette_math"
+version = "0.7.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e6eb142958d64335fb0e345c5b9ead2ecd6fc438c307e9d7d3c4fd428dbaf12"
+dependencies = [
+ "libm",
 ]
 
 [[package]]
@@ -10551,9 +11467,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs1"
@@ -10882,6 +11798,78 @@ dependencies = [
 ]
 
 [[package]]
+name = "rangemap"
+version = "1.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2d43a8c8c74056248124068fde0df374d1ddf9039e747d190f01c36faeaab08"
+
+[[package]]
+name = "ratatui"
+version = "0.30.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3274ba0a2c5e1bcad2a2005d20f4dc59dad26b2eb0940fb094500dba4099d57d"
+dependencies = [
+ "instability",
+ "ratatui-core",
+ "ratatui-crossterm",
+ "ratatui-widgets",
+ "serde",
+]
+
+[[package]]
+name = "ratatui-core"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cbb175c433c8e28a809d1f5773a2ae96e68c0ce40db865cbab1020bf33ae479c"
+dependencies = [
+ "bitflags",
+ "compact_str",
+ "hashbrown 0.17.2",
+ "itertools 0.14.0",
+ "kasuari",
+ "lru",
+ "palette",
+ "serde",
+ "strum 0.28.0",
+ "thiserror 2.0.21",
+ "unicode-segmentation",
+ "unicode-truncate",
+ "unicode-width",
+]
+
+[[package]]
+name = "ratatui-crossterm"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "567584a3b0e6a8203c23de40b4861497266725eb5363dbfd18a1edd603cca9f0"
+dependencies = [
+ "cfg-if",
+ "crossterm",
+ "instability",
+ "ratatui-core",
+]
+
+[[package]]
+name = "ratatui-widgets"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66e3d19bcc9130ca376277d93b60767ff121ace3be06f5f95f81dd68956407d1"
+dependencies = [
+ "bitflags",
+ "hashbrown 0.17.2",
+ "indoc",
+ "instability",
+ "itertools 0.14.0",
+ "line-clipping",
+ "ratatui-core",
+ "serde",
+ "strum 0.28.0",
+ "time",
+ "unicode-segmentation",
+ "unicode-width",
+]
+
+[[package]]
 name = "rayon"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11070,7 +12058,7 @@ version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf0c4a6ece9950b9abdb62b1cfcf2a68b3b67a10ba445b3bb85be2a293d0632"
 dependencies = [
- "nom",
+ "nom 7.1.3",
 ]
 
 [[package]]
@@ -11258,9 +12246,9 @@ dependencies = [
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -11287,18 +12275,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -11307,9 +12295,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -11427,6 +12415,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d881a16cf4426aa584979d30bd82cb33429027e42122b169753d6ef1085ed6e2"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
+
+[[package]]
+name = "signal-hook-mio"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b75a19a7a740b25bc7944bdee6172368f988763b744e3d4dfe753f6b4ece40cc"
+dependencies = [
+ "libc",
+ "mio",
+ "signal-hook",
+]
+
+[[package]]
 name = "signal-hook-registry"
 version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11445,6 +12454,12 @@ dependencies = [
  "digest",
  "rand_core 0.10.1",
 ]
+
+[[package]]
+name = "simd-adler32"
+version = "0.3.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "simdutf8"
@@ -11588,6 +12603,17 @@ dependencies = [
  "phf_shared 0.14.0",
  "proc-macro2",
  "quote",
+]
+
+[[package]]
+name = "stringprep"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b4df3d392d81bd458a8a621b8bffbd2302a12ffe288a9d931670948749463b1"
+dependencies = [
+ "unicode-bidi",
+ "unicode-normalization",
+ "unicode-properties",
 ]
 
 [[package]]
@@ -11810,7 +12836,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ef6729a14fc5c5a662ee549a176640743577ef35c70ae7e86f0ca07fa83d161"
 dependencies = [
  "fnv",
- "nom",
+ "nom 7.1.3",
  "ordered-float",
  "serde",
  "serde_json",
@@ -11861,7 +12887,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -12066,6 +13092,7 @@ checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
 dependencies = [
  "bytes",
  "futures-core",
+ "futures-io",
  "futures-sink",
  "futures-util",
  "libc",
@@ -12147,6 +13174,7 @@ dependencies = [
  "futures-util",
  "pin-project-lite",
  "sync_wrapper",
+ "tokio",
  "tower-layer",
  "tower-service",
 ]
@@ -12249,10 +13277,54 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
+name = "unicode-bidi"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
+
+[[package]]
+name = "unicode-properties"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
+
+[[package]]
+name = "unicode-segmentation"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
+
+[[package]]
+name = "unicode-truncate"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16b380a1238663e5f8a691f9039c73e1cdae598a30e9855f541d29b08b53e9a5"
+dependencies = [
+ "itertools 0.14.0",
+ "unicode-segmentation",
+ "unicode-width",
+]
+
+[[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "universal-hash"
@@ -12421,6 +13493,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-time"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "web_atoms"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12468,7 +13550,7 @@ dependencies = [
  "crypto-glue",
  "der-parser",
  "hex",
- "nom",
+ "nom 7.1.3",
  "rand 0.10.4",
  "rand_chacha 0.10.0",
  "serde",
@@ -12505,6 +13587,12 @@ checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]
+
+[[package]]
+name = "weezl"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4ca08e5ef825b65b056d9efbd95c8750683f0a6d0466d02e96dc2e4e360f3d2"
 
 [[package]]
 name = "winapi"
@@ -12773,7 +13861,7 @@ dependencies = [
  "data-encoding",
  "der-parser",
  "lazy_static",
- "nom",
+ "nom 7.1.3",
  "oid-registry",
  "rusticata-macros",
  "thiserror 2.0.21",
@@ -12785,6 +13873,22 @@ name = "xsum"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0637d3a5566a82fa5214bae89087bc8c9fb94cd8e8a3c07feb691bb8d9c632db"
+
+[[package]]
+name = "yamux"
+version = "0.13.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1991f6690292030e31b0144d73f5e8368936c58e45e7068254f7138b23b00672"
+dependencies = [
+ "futures",
+ "log",
+ "nohash-hasher",
+ "parking_lot",
+ "pin-project",
+ "rand 0.9.5",
+ "static_assertions",
+ "web-time",
+]
 
 [[package]]
 name = "yasna"
@@ -12914,6 +14018,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
 
 [[package]]
 name = "zmij"

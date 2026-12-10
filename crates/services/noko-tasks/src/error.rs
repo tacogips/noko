@@ -18,6 +18,12 @@ pub enum TaskError {
     InvalidInput(String),
     #[error("store lock poisoned")]
     LockPoisoned,
+    #[error("another task store owns the outbox authority")]
+    OutboxAuthorityHeld,
+    #[error("outbox authority lock: {0}")]
+    OutboxAuthorityIo(#[source] std::io::Error),
+    #[error("outbox authority lock: {0}")]
+    OutboxAuthorityLock(#[from] noko_flock::FlockError),
     #[error(transparent)]
     Sqlitex(#[from] noko_sqlitex::SqlitexError),
     #[error(transparent)]

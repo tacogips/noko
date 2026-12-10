@@ -28,7 +28,7 @@ impl AuthenticatedOwner {
     /// Mint an owner after transport authentication.
     #[doc(hidden)]
     pub fn __mint(id: String, _: MintKey) -> Result<Self, OwnerError> {
-        if id.is_empty() {
+        if id.trim().is_empty() {
             Err(OwnerError)
         } else {
             Ok(Self { id })
@@ -46,5 +46,8 @@ mod tests {
     #[test]
     fn authenticated_owner_rejects_empty() {
         assert!(AuthenticatedOwner::__mint(String::new(), MintKey::__new()).is_err());
+        for blank in [" ", "\t\n", "  "] {
+            assert!(AuthenticatedOwner::__mint(blank.into(), MintKey::__new()).is_err());
+        }
     }
 }

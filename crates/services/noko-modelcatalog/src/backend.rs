@@ -7,6 +7,9 @@ pub enum ExecutionBackend {
     Codex,
     CursorAcp,
     KiroAcp,
+    #[serde(rename = "opencode-acp")]
+    OpenCodeAcp,
+    PiRpc,
     Antigravity,
     OpenAi,
     Anthropic,
@@ -15,11 +18,13 @@ pub enum ExecutionBackend {
     TypeSafe,
 }
 impl ExecutionBackend {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::ClaudeCode,
         Self::Codex,
         Self::CursorAcp,
         Self::KiroAcp,
+        Self::OpenCodeAcp,
+        Self::PiRpc,
         Self::Antigravity,
         Self::OpenAi,
         Self::Anthropic,
@@ -32,6 +37,8 @@ impl ExecutionBackend {
         match self {
             Self::CursorAcp => Some("cursor"),
             Self::KiroAcp => Some("kiro"),
+            Self::OpenCodeAcp => Some("opencode"),
+            Self::PiRpc => Some("pi"),
             _ => None,
         }
     }
@@ -41,6 +48,8 @@ impl ExecutionBackend {
             Self::Codex => "codex",
             Self::CursorAcp => "cursor-acp",
             Self::KiroAcp => "kiro-acp",
+            Self::OpenCodeAcp => "opencode-acp",
+            Self::PiRpc => "pi-rpc",
             Self::Antigravity => "antigravity",
             Self::OpenAi => "openai",
             Self::Anthropic => "anthropic",
@@ -60,8 +69,10 @@ pub enum ApiWire {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecisionEngine {
     TypeSafe,
+    OpenRouterDecisions,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "ProviderKindInput")]
 pub enum ProviderKind {
     CliAgent {
         binary: String,
@@ -77,7 +88,6 @@ pub enum ProviderKind {
     DecisionEngine {
         engine: DecisionEngine,
         question_kinds: Vec<String>,
-        #[serde(default = "typesafe_api_key_env")]
         api_key_env: crate::EnvVarName,
     },
 }
@@ -85,4 +95,58 @@ pub enum ProviderKind {
 pub(crate) fn typesafe_api_key_env() -> crate::EnvVarName {
     crate::EnvVarName::parse("TYPESAFE_API_KEY")
         .unwrap_or_else(|_| unreachable!("static environment name"))
+}
+
+#[derive(Deserialize)]
+enum ProviderKindInput {
+    CliAgent {
+        binary: String,
+    },
+    AcpAgent {
+        launcher: Option<std::path::PathBuf>,
+    },
+    ApiKey {
+        base_url: String,
+        api_key_env: crate::EnvVarName,
+        wire: ApiWire,
+    },
+    DecisionEngine {
+        engine: DecisionEngine,
+        question_kinds: Vec<String>,
+        #[serde(default)]
+        api_key_env: Option<crate::EnvVarName>,
+    },
+}
+
+impl From<ProviderKindInput> for ProviderKind {
+    fn from(value: ProviderKindInput) -> Self {
+        match value {
+            ProviderKindInput::CliAgent { binary } => Self::CliAgent { binary },
+            ProviderKindInput::AcpAgent { launcher } => Self::AcpAgent { launcher },
+            ProviderKindInput::ApiKey {
+                base_url,
+                api_key_env,
+                wire,
+            } => Self::ApiKey {
+                base_url,
+                api_key_env,
+                wire,
+            },
+            ProviderKindInput::DecisionEngine {
+                engine,
+                question_kinds,
+                api_key_env,
+            } => Self::DecisionEngine {
+                engine,
+                question_kinds,
+                api_key_env: api_key_env.unwrap_or_else(|| match engine {
+                    DecisionEngine::TypeSafe => typesafe_api_key_env(),
+                    DecisionEngine::OpenRouterDecisions => {
+                        crate::EnvVarName::parse("OPENROUTER_API_KEY")
+                            .unwrap_or_else(|_| unreachable!("static environment name"))
+                    }
+                }),
+            },
+        }
+    }
 }

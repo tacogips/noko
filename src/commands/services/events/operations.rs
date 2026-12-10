@@ -36,10 +36,15 @@ fn dispatcher(
     ctx: &Composition,
     cfg: &ValidatedConfig,
     allow_reply: bool,
-) -> LocalEventDispatcher {
+) -> Result<LocalEventDispatcher, String> {
+    let persona_grants =
+        crate::composition::events_dispatch::persona_grants::load(&ctx.home, &Default::default())
+            .map_err(str::to_owned)?;
     let path = |key| cmd.option(key).map(|p| ctx.cwd.join(p));
-    LocalEventDispatcher {
+    Ok(LocalEventDispatcher {
+        persona_grants,
         ctx: Arc::new(Composition {
+            parity_overrides: Default::default(),
             env: ctx.env.clone(),
             home: ctx.home.clone(),
             cwd: ctx.cwd.clone(),
@@ -61,7 +66,7 @@ fn dispatcher(
         replay_nonce: None,
         serve_plugins: Arc::new(OnceLock::new()),
         reply_environment: std::sync::RwLock::new(Default::default()),
-    }
+    })
 }
 fn log(root: &Path) -> Result<ReceiptLog, String> {
     ReceiptLog::open(root, "receipts.jsonl").map_err(|e| e.to_string())
@@ -166,11 +171,16 @@ pub(super) async fn run(
                 &std::fs::read(ctx.cwd.join(file)).map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?;
+            let payload_event_id = payload
+                .get("eventId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
             let envelope =
                 serde_json::from_value::<EventEnvelope>(payload.clone()).unwrap_or_else(|_| {
                     EventEnvelope {
                         source_id: source.into(),
-                        event_id: unique_id(),
+                        event_id: payload_event_id.unwrap_or_else(unique_id),
                         payload,
                         occurred_at: chrono::Utc::now().timestamp(),
                     }
@@ -179,9 +189,24 @@ pub(super) async fn run(
                 return Err("event source does not match".into());
             }
             validate::validate_envelope(&envelope).map_err(|e| e.message)?;
-            let dispatch = dispatcher(cmd, ctx, &cfg, false);
+            let dispatch = dispatcher(cmd, ctx, &cfg, false)?;
+            let previous = if root.join("receipts.jsonl").exists() {
+                log(&root)?.read_all().map_err(|e| e.to_string())?
+            } else {
+                Vec::new()
+            };
             let mut receipts = Vec::new();
             for rule in cfg.0.rules.iter().filter(|r| r.source == source) {
+                if let Some(receipt) = previous.iter().find(|receipt| {
+                    receipt.envelope.source_id == source
+                        && receipt.event_id == envelope.event_id
+                        && receipt.rule_id == rule.id
+                }) {
+                    let mut item = value(receipt)?;
+                    item["duplicate"] = json!(true);
+                    receipts.push(item);
+                    continue;
+                }
                 let outcome = dispatch
                     .dispatch(&envelope, rule)
                     .await
@@ -194,13 +219,15 @@ pub(super) async fn run(
                     outcome,
                 };
                 log(&root)?.append(&receipt).map_err(|e| e.to_string())?;
-                receipts.push(receipt);
+                let mut item = value(&receipt)?;
+                item["duplicate"] = json!(false);
+                receipts.push(item);
             }
             Ok((value(&receipts)?, true))
         }
         "replay" => {
             let log = log(&root)?;
-            let mut dispatch = dispatcher(cmd, ctx, &cfg, false);
+            let mut dispatch = dispatcher(cmd, ctx, &cfg, false)?;
             if !cmd.flag("read-only") {
                 use ring::rand::SecureRandom;
                 let mut nonce = [0; 16];
@@ -218,7 +245,10 @@ pub(super) async fn run(
             )
             .await
             .map_err(|e| e.to_string())?;
-            Ok((value(&receipt)?, true))
+            let mut result = value(&receipt)?;
+            result["replayed"] = json!(!cmd.flag("read-only"));
+            result["original_receipt_id"] = json!(cmd.identity);
+            Ok((result, true))
         }
         "schedules list" | "schedules inspect" | "schedules cancel" => schedules(cmd, &root, cfg),
         "serve" => serve(cmd, ctx, root, cfg, cancel).await,
@@ -370,7 +400,7 @@ async fn serve(
     cancel: CancellationToken,
 ) -> Result<(Value, bool), String> {
     cfg.0.read_only = cmd.flag("read-only") || cmd.flag("dry-run");
-    let inner = dispatcher(cmd, ctx, &cfg, true);
+    let inner = dispatcher(cmd, ctx, &cfg, true)?;
     let serve_plugins = inner.serve_plugins.clone();
     let dispatcher: Arc<dyn EventDispatcher> = if cmd.option("limit").is_some() {
         Arc::new(Limited {

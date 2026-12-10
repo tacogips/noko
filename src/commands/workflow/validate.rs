@@ -5,7 +5,10 @@ use crate::{
     composition::{Composition, execution::resolve},
 };
 use noko_cliargs::{Scanner, Token};
-use noko_registry::catalog::{WorkflowQuery, WorkflowScope};
+use noko_registry::{
+    bundle::resolved::ResolvedBundle,
+    catalog::{WorkflowQuery, WorkflowScope},
+};
 use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin};
 use tokio_util::sync::CancellationToken;
 
@@ -102,29 +105,34 @@ impl Invocation for Validate {
             } else {
                 path
             };
-            let bytes = if path.exists() {
-                std::fs::read(path).map_err(|error| error.to_string())
+            let local = path
+                .exists()
+                .then(|| std::fs::read(path).map_err(|error| error.to_string()));
+            // The catalog bundle is resolved at most once, and only when needed.
+            let cell = std::cell::OnceCell::new();
+            let bundle = || {
+                cell.get_or_init(|| self.resolve_bundle(ctx, &cwd))
+                    .as_ref()
+                    .map_err(Clone::clone)
+            };
+            // A derived workflow is validated after its parent is resolved. An
+            // invalid declaration keeps the local bytes so it reports diagnostics.
+            let mut derived = matches!(&local, Some(Ok(bytes)) if matches!(
+                noko_workflow::inherit::riela::Declaration::parse(bytes),
+                Ok(Some(_))
+            ));
+            let bytes = if let Some(bytes) = local.filter(|_| !derived) {
+                bytes
             } else {
-                let reference =
-                    resolve::classify(&self.reference, self.definition_dir.as_deref(), &cwd);
-                resolve::resolve(reference, &cwd, &ctx.app_root, self.scope)
-                    .map_err(|error| error.to_string())
-                    .and_then(|selected| {
-                        let query = WorkflowQuery {
-                            name: selected.name,
-                            scope: WorkflowScope::Auto,
-                            origin_id: Some(selected.origin),
-                            include_deactivated: false,
-                        };
-                        selected
-                            .catalog
-                            .load_resolved(&query)
-                            .map_err(|error| error.to_string())
-                            .and_then(|(_, bundle)| {
-                                serde_json::to_vec(&bundle.workflow)
-                                    .map_err(|error| error.to_string())
-                            })
-                    })
+                bundle().and_then(|bundle| {
+                    // A registered name has no local file to inspect.
+                    derived = derived
+                        || std::fs::read(
+                            bundle.configured_workflow_directory.join("workflow.json"),
+                        )
+                        .is_ok_and(|bytes| noko_workflow::inherit::riela::is_derived(&bytes));
+                    serde_json::to_vec(&bundle.workflow).map_err(|error| error.to_string())
+                })
             };
             let bytes = match bytes {
                 Ok(bytes) => bytes,
@@ -134,32 +142,16 @@ impl Invocation for Validate {
                 }
             };
             let mut payloads = noko_workflow::validate::NodePayloads::new();
-            if self.host.is_some()
+            if derived
+                || self.host.is_some()
                 || self.strict_host
                 || self
                     .node_patch
                     .as_ref()
                     .is_some_and(|patches| !patches.is_empty())
             {
-                let result = (|| -> Result<_, String> {
-                    let reference =
-                        resolve::classify(&self.reference, self.definition_dir.as_deref(), &cwd);
-                    let selected = resolve::resolve(reference, &cwd, &ctx.app_root, self.scope)
-                        .map_err(|error| error.to_string())?;
-                    let query = WorkflowQuery {
-                        name: selected.name,
-                        scope: WorkflowScope::Auto,
-                        origin_id: Some(selected.origin),
-                        include_deactivated: false,
-                    };
-                    let (_, bundle) = selected
-                        .catalog
-                        .load_resolved(&query)
-                        .map_err(|error| error.to_string())?;
-                    Ok(bundle.node_payloads)
-                })();
-                payloads = match result {
-                    Ok(payloads) => payloads,
+                payloads = match bundle() {
+                    Ok(bundle) => bundle.node_payloads.clone(),
                     Err(error) => {
                         eprintln!("{error}");
                         return ExitStatus::Failure;
@@ -172,9 +164,26 @@ impl Invocation for Validate {
                     return ExitStatus::Failure;
                 }
             }
-            let validation =
-                noko_workflow::validate::validate_authored_bytes(&bytes).and_then(|workflow| {
-                    if !self.executable
+            // Run rejects an agent node that lacks a schema its conditional labels
+            // or plugin templates require, so validation must too. Inline nodes are checked even when no bundle
+            // payloads resolve, as for a standalone workflow file.
+            let schema_payloads = if payloads.is_empty() {
+                bundle()
+                    .map(|bundle| bundle.node_payloads.clone())
+                    .unwrap_or_default()
+            } else {
+                payloads.clone()
+            };
+            let validation = noko_workflow::validate::validate_authored_bytes(&bytes)
+                .and_then(|workflow| {
+                    check_output_schemas(&workflow, &schema_payloads)?;
+                    Ok(workflow)
+                })
+                .and_then(|workflow| {
+                    // As Riela's transformation does, a derived workflow always
+                    // has its transformed graph and payloads validated.
+                    if !derived
+                        && !self.executable
                         && payloads.is_empty()
                         && self.host.is_none()
                         && !self.strict_host
@@ -204,7 +213,8 @@ impl Invocation for Validate {
                             message,
                         }]);
                     }
-                    if !self.executable && self.node_patch.is_none() {
+                    let bind_plugins = self.executable || self.node_patch.is_some();
+                    if !derived && !bind_plugins {
                         return Ok(());
                     }
                     let allowed = noko_server::builtin_execution::LOCAL_DATA_BUILTINS
@@ -216,9 +226,21 @@ impl Invocation for Validate {
                         catalog: &catalog,
                         actions: &[],
                     };
-                    noko_workflow::validate::DefaultValidator
+                    let result = noko_workflow::validate::DefaultValidator
                         .validate_with_payloads(definition, &payloads, &context)
-                        .map(|_| ())
+                        .map(|_| ());
+                    match result {
+                        // Riela's transformation does not resolve plugins.
+                        Err(mut issues) if !bind_plugins => {
+                            issues.retain(|issue| issue.code != "pluginBinding");
+                            if issues.is_empty() {
+                                Ok(())
+                            } else {
+                                Err(issues)
+                            }
+                        }
+                        result => result,
+                    }
                 });
             match validation {
                 Ok(_) => {
@@ -248,6 +270,50 @@ impl Invocation for Validate {
                 }
             }
         })
+    }
+}
+
+impl Validate {
+    fn resolve_bundle(
+        &self,
+        ctx: &Composition,
+        cwd: &std::path::Path,
+    ) -> Result<ResolvedBundle, String> {
+        let reference = resolve::classify(&self.reference, self.definition_dir.as_deref(), cwd);
+        let selected = resolve::resolve(reference, cwd, &ctx.app_root, self.scope)
+            .map_err(|error| error.to_string())?;
+        let query = WorkflowQuery {
+            name: selected.name,
+            scope: WorkflowScope::Auto,
+            origin_id: Some(selected.origin),
+            include_deactivated: false,
+        };
+        let (_, bundle) = selected
+            .catalog
+            .load_resolved(&query)
+            .map_err(|error| error.to_string())?;
+        Ok(bundle)
+    }
+}
+
+fn check_output_schemas(
+    workflow: &noko_workflow::model::AuthoredWorkflow,
+    payloads: &noko_workflow::validate::NodePayloads,
+) -> Result<(), Vec<noko_workflow::validate::ValidationIssue>> {
+    // Materialization problems are reported by the executable checks.
+    let Ok(definition) = noko_workflow::model::WorkflowDefinition::materialize(workflow.clone())
+    else {
+        return Ok(());
+    };
+    let mut issues = noko_workflow::validate::conditional_schema_issues(&definition, payloads);
+    issues.extend(noko_workflow::validate::template_dependency_issues(
+        &definition,
+        payloads,
+    ));
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(issues)
     }
 }
 

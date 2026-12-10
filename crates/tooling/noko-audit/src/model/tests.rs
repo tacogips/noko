@@ -61,8 +61,35 @@ fn valid_rows_follow_lean_option_and_list_rules() {
     }
     r.disposition = Disposition::Excluded;
     assert!(!valid_trace_row(&r));
-    r.exclusion_reason = Some(ExclusionReason::Kaiba);
-    assert!(valid_trace_row(&r));
+    for reason in [
+        ExclusionReason::Kaiba,
+        ExclusionReason::Monja,
+        ExclusionReason::CShim,
+        ExclusionReason::TauriWailsWebView,
+        ExclusionReason::DeadAppKit,
+        ExclusionReason::DeprecatedAlias,
+        ExclusionReason::AppleStandaloneOnlyD16,
+        ExclusionReason::DeadGraphqlStub,
+        ExclusionReason::SupersededD25,
+        ExclusionReason::DeferredPhase8,
+    ] {
+        r.exclusion_reason = Some(reason);
+        assert!(valid_trace_row(&r), "{reason:?}");
+    }
+    for disposition in [
+        Disposition::Ported,
+        Disposition::Replaced,
+        Disposition::Remediated,
+    ] {
+        r.disposition = disposition;
+        for reason in [
+            ExclusionReason::SupersededD25,
+            ExclusionReason::DeferredPhase8,
+        ] {
+            r.exclusion_reason = Some(reason);
+            assert!(!valid_trace_row(&r), "{disposition:?}: {reason:?}");
+        }
+    }
 }
 #[test]
 fn defect_requires_all_four_nonempty_strings_even_for_waiver() {

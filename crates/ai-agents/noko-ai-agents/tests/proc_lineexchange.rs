@@ -14,6 +14,24 @@ use proptest::prelude::*;
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
+async fn wait_for_group_absence(pgid: rustix::process::Pid) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match rustix::process::test_kill_process_group(pgid) {
+                Err(rustix::io::Errno::SRCH) => break,
+                Ok(()) => {}
+                #[cfg(target_os = "macos")]
+                Err(rustix::io::Errno::PERM) => {}
+                Err(error) => panic!("unexpected process group check error: {error}"),
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("process group must be gone");
+}
+
 fn request(script: &str) -> ProcessRequest {
     ProcessRequest {
         executable: "/bin/sh".into(),
@@ -221,19 +239,13 @@ async fn line_exchange_cancel_interrupts_read() {
     assert!(matches!(result, Err(ProcessError::Cancelled)));
     task.await.unwrap();
     #[cfg(unix)]
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while rustix::process::test_kill_process_group(pgid).is_ok() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_group_absence(pgid).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn cancellation_sweeps_term_ignoring_group() {
-    use rustix::process::{Pid, test_kill_process_group};
+    use rustix::process::Pid;
     let dir = tempfile::tempdir().unwrap();
     let pidfile = dir.path().join("pgid");
     let mut req = request("trap '' TERM; sleep 30 & printf '%s' $$ > \"$PIDFILE\"; wait");
@@ -271,13 +283,7 @@ async fn cancellation_sweeps_term_ignoring_group() {
             .unwrap(),
         Err(ProcessError::Cancelled)
     ));
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while test_kill_process_group(pgid).is_ok() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_group_absence(pgid).await;
 }
 
 #[tokio::test]

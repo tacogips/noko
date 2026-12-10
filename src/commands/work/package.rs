@@ -4,7 +4,7 @@ use crate::{cli::exit::ExitStatus, composition::Composition};
 use noko_cliargs::{Scanner, Token};
 use noko_pkg::{
     archive, index, integrity, materialize,
-    package_store::{InstallSource, OperationOptions, PackageStore, StoreConfig},
+    package_store::{InstallSource, OperationOptions, PackageStore, StoreConfig, StoreError},
     registries,
     scanner::{ContainerRequest, Mode},
     skills::SkillScope,
@@ -20,8 +20,13 @@ use tokio_util::sync::CancellationToken;
 mod execute;
 mod local;
 mod publish;
+mod support;
+
+use support::{typed_option, typed_path};
 
 struct Command {
+    /// The command words that selected this group.
+    group: &'static str,
     operation: String,
     args: Vec<String>,
     options: BTreeMap<String, Option<String>>,
@@ -32,7 +37,11 @@ pub(super) fn help() -> &'static str {
     "Usage: noko package <init|pack|validate|install|ci|list|search|status|update|remove|checkout|run|temp-run|publish|registry> [arguments]"
 }
 
-pub(super) fn parse(argv: &[String]) -> Parsed {
+fn registry_help() -> &'static str {
+    "Usage: noko package registry <add|list|remove|index> [arguments]"
+}
+
+pub(super) fn parse(argv: &[String], group: &'static str) -> Parsed {
     let mut scanner = Scanner::new(argv);
     let operation = match scanner.next_token() {
         Some(Token::Positional(value)) => value,
@@ -40,8 +49,12 @@ pub(super) fn parse(argv: &[String]) -> Parsed {
     };
     let registry_action = if operation == "registry" {
         match scanner.next_token() {
-            Some(Token::Positional(action)) => Some(action),
-            _ => return Err(UsageError(help().into())),
+            Some(Token::Positional(action))
+                if matches!(action.as_str(), "add" | "list" | "remove" | "index") =>
+            {
+                Some(action)
+            }
+            _ => return Err(UsageError(registry_help().into())),
         }
     } else {
         None
@@ -76,7 +89,9 @@ pub(super) fn parse(argv: &[String]) -> Parsed {
             Token::AttachedValue { flag, value } => (flag, Some(value)),
             _ => return Err(UsageError(help().into())),
         };
-        if !allowed.contains(&format!("--{name}").as_str()) {
+        if !allowed.contains(&format!("--{name}").as_str())
+            && !(path == "noko package registry list" && name == "output")
+        {
             return Err(UsageError(format!("unknown option --{name}")));
         }
         let value = if bool_option(&name) {
@@ -94,6 +109,13 @@ pub(super) fn parse(argv: &[String]) -> Parsed {
             };
             Some(value)
         };
+        if name == "output"
+            && value
+                .as_deref()
+                .is_some_and(|v| !matches!(v, "text" | "json"))
+        {
+            return Err(UsageError("invalid package output format".into()));
+        }
         if matches!(name.as_str(), "tag" | "backend") {
             repeated
                 .entry(name.clone())
@@ -113,7 +135,14 @@ pub(super) fn parse(argv: &[String]) -> Parsed {
     {
         return Err(UsageError(help().into()));
     }
+    if operation == "registry"
+        && args.first().is_some_and(|action| action == "list")
+        && args.len() != 1
+    {
+        return Err(UsageError(registry_help().into()));
+    }
     Ok(Box::new(Command {
+        group,
         operation,
         args,
         options,
@@ -165,7 +194,7 @@ impl Command {
         let cwd = cwd.canonicalize().map_err(|e| e.to_string())?;
         match self.operation.as_str() {
             "validate" => {
-                let path = cwd.join(self.one()?);
+                let path = typed_path(&cwd, self.one()?)?;
                 let staged;
                 let inspection = if path.is_dir() {
                     integrity::inspect_package(&path).map_err(|e| e.to_string())?
@@ -188,7 +217,10 @@ impl Command {
                     .option("source")
                     .or_else(|| self.args.first().map(String::as_str))
                     .ok_or("missing package source")?;
-                let path = cwd.join(source);
+                let path = typed_path(&cwd, source)?;
+                let target = scope(ctx, &cwd, self.option("scope"))?;
+                // Staging and relative lock references are based here.
+                let base = &target.lock_root;
                 let http = noko_pkg::search::registry_http_client();
                 let selection = noko_pkg::registries::RegistrySelection {
                     registry: self.option("registry").map(str::to_owned),
@@ -196,7 +228,8 @@ impl Command {
                     local_path: self
                         .option("local-path")
                         .or_else(|| self.option("registry-local-path"))
-                        .map(PathBuf::from),
+                        .map(|path| typed_option(&cwd, path))
+                        .transpose()?,
                     ..Default::default()
                 };
                 let discover = || noko_pkg::search::RegistryDiscovery::new(&cwd, &ctx.home, &http);
@@ -221,13 +254,19 @@ impl Command {
                         .iter()
                         .find(|r| r.package.name == source)
                         .ok_or("package not found in registry")?;
-                    local::acquire_registry(record, &cwd, cancel).await?
+                    std::fs::create_dir_all(base).map_err(|e| e.to_string())?;
+                    local::acquire_registry(record, base, cancel).await?
                 } else if path.is_dir() {
-                    materialize::source(&path, &cwd, None).map_err(|e| e.to_string())?
+                    std::fs::create_dir_all(base).map_err(|e| e.to_string())?;
+                    materialize::source(&path, base, None).map_err(|e| e.to_string())?
                 } else {
-                    materialize::archive(&path, &cwd, None, None).map_err(|e| e.to_string())?
+                    std::fs::create_dir_all(base).map_err(|e| e.to_string())?;
+                    materialize::archive(&path, base, None, None).map_err(|e| e.to_string())?
                 };
+                let store = target.store();
                 let mut materialized_sources = vec![materialized];
+                // The branch each source was acquired with, if one was pinned.
+                let mut branches = vec![None::<String>];
                 if !self.flag("no-dependencies") {
                     let mut next = 0;
                     let mut seen = std::collections::BTreeSet::new();
@@ -237,31 +276,50 @@ impl Command {
                         )
                         .map_err(|e| e.to_string())?;
                         next += 1;
-                        if !requirements.is_empty() && registry_records.is_empty() {
-                            registry_records = discover()
-                                .discover(
-                                    noko_pkg::search::DiscoveryCommand::List,
-                                    &selection,
-                                    &Default::default(),
-                                    false,
-                                    cancel,
-                                )
-                                .await
-                                .map_err(|e| e.to_string())?;
-                        }
                         for requirement in requirements {
-                            if !seen.insert(requirement.package_id.clone()) {
+                            if !seen.insert(requirement.package_id.clone())
+                                || dependency_satisfied(
+                                    &store,
+                                    &target.root,
+                                    &requirement.package_id,
+                                )?
+                            {
                                 continue;
                             }
-                            let record = registry_records
+                            // As in Riela, a pinned registry or branch replaces
+                            // the selection this dependency is resolved with.
+                            let mut pinned = selection.clone();
+                            if let Some(registry) = &requirement.registry {
+                                pinned.registry = Some(registry.clone());
+                                pinned.registry_url = None;
+                            }
+                            pinned.branch.clone_from(&requirement.branch);
+                            let reselected = pinned != selection;
+                            let pinned_records;
+                            let records = if reselected || registry_records.is_empty() {
+                                let found = discover()
+                                    .discover(
+                                        noko_pkg::search::DiscoveryCommand::List,
+                                        &pinned,
+                                        &Default::default(),
+                                        false,
+                                        cancel,
+                                    )
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                if reselected {
+                                    pinned_records = found;
+                                    &pinned_records
+                                } else {
+                                    registry_records = found;
+                                    &registry_records
+                                }
+                            } else {
+                                &registry_records
+                            };
+                            let record = records
                                 .iter()
-                                .find(|r| {
-                                    r.package.name == requirement.package_id
-                                        && requirement
-                                            .registry
-                                            .as_ref()
-                                            .is_none_or(|id| id == &r.registry_id)
-                                })
+                                .find(|r| r.package.name == requirement.package_id)
                                 .ok_or_else(|| {
                                     format!(
                                         "dependency not found in registry: {}",
@@ -269,14 +327,12 @@ impl Command {
                                     )
                                 })?;
                             materialized_sources
-                                .push(local::acquire_registry(record, &cwd, cancel).await?);
+                                .push(local::acquire_registry(record, base, cancel).await?);
+                            branches.push(requirement.branch);
                         }
                     }
                 }
-                let (root, skill) = scope(ctx, &cwd, self.option("scope"))?;
-                std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-                let store =
-                    PackageStore::new(StoreConfig::with_lockfile_root(root, cwd.clone()), skill);
+                std::fs::create_dir_all(&target.root).map_err(|e| e.to_string())?;
                 let mode = match self.option("pre-install-check").unwrap_or("off") {
                     "off" => Mode::Off,
                     "warn" => Mode::Warn,
@@ -292,10 +348,11 @@ impl Command {
                 };
                 let inputs: Vec<_> = materialized_sources
                     .iter()
-                    .map(|materialized| InstallSource {
+                    .zip(&branches)
+                    .map(|(materialized, branch)| InstallSource {
                         materialized,
                         expected_digest: materialized.inspection().digest(),
-                        branch: None,
+                        branch: branch.as_deref(),
                     })
                     .collect();
                 let result = store
@@ -309,24 +366,29 @@ impl Command {
                         |_| false,
                     )
                     .map_err(|e| e.to_string())?;
+                support::warn_branch_pins(
+                    &result.lock,
+                    materialized_sources
+                        .iter()
+                        .map(|source| source.inspection()),
+                );
                 for change in result.changes {
                     println!("{change:?}");
                 }
                 Ok(())
             }
             "remove" => {
-                let (root, skill) = scope(ctx, &cwd, self.option("scope"))?;
-                let store =
-                    PackageStore::new(StoreConfig::with_lockfile_root(root, cwd.clone()), skill);
+                let store = scope(ctx, &cwd, self.option("scope"))?.store();
                 store.remove(self.one()?).map_err(|e| e.to_string())?;
                 Ok(())
             }
             "list" | "status" => self.list_status(ctx, &cwd, cancel).await,
             "pack" => {
-                let source = cwd.join(self.one()?);
-                let dest = self
-                    .option("destination")
-                    .map_or_else(|| source.with_extension("nokopkg"), |p| cwd.join(p));
+                let source = typed_path(&cwd, self.one()?)?;
+                let dest = match self.option("destination") {
+                    Some(path) => typed_path(&cwd, path)?,
+                    None => source.with_extension("nokopkg"),
+                };
                 if dest.exists() && !self.flag("overwrite") {
                     return Err("destination exists; use --overwrite".into());
                 }
@@ -357,16 +419,14 @@ impl Command {
             "run" | "temp-run" => unreachable!("run handled by execute"),
             "search" => self.search(ctx, &cwd, cancel).await,
             "registry" => self.registry(&cwd),
-            _ => Err(format!("package {} is not yet available", self.operation)),
+            _ => Err(format!("unsupported package operation: {}", self.operation)),
         }
     }
     fn registry(&self, cwd: &Path) -> Result<(), String> {
         match self.args.first().map(String::as_str) {
             Some("add") => self.registry_add(cwd),
             Some("list") if self.args.len() == 1 => {
-                let base = self
-                    .option("destination")
-                    .map_or_else(|| cwd.to_path_buf(), |p| cwd.join(p));
+                let base = self.registry_base(cwd)?;
                 let config = registries::read_registry_config(&base).map_err(|e| e.to_string())?;
                 if self.flag("check") {
                     registries::select_registries(
@@ -375,11 +435,20 @@ impl Command {
                     )
                     .map_err(|e| e.to_string())?;
                 }
-                for registry in config.registries.into_iter().filter(|r| {
-                    self.option("registry").is_none_or(|id| id == r.id)
-                        && self.option("registry-url").is_none_or(|url| url == r.url)
-                }) {
-                    println!("{} {}", registry.id, registry.url);
+                let rows: Vec<_> = config
+                    .registries
+                    .into_iter()
+                    .filter(|r| {
+                        self.option("registry").is_none_or(|id| id == r.id)
+                            && self.option("registry-url").is_none_or(|url| url == r.url)
+                    })
+                    .collect();
+                if self.option("output") == Some("json") {
+                    println!("{}", serde_json::json!({"registries": rows}));
+                } else {
+                    for registry in rows {
+                        println!("{} {}", registry.id, registry.url);
+                    }
                 }
                 Ok(())
             }
@@ -387,7 +456,7 @@ impl Command {
             Some("index") if self.args.len() == 2 => {
                 if let Some(destination) = self.option("destination") {
                     let generated = index::generate_index(
-                        &cwd.join(&self.args[1]),
+                        &typed_path(cwd, &self.args[1])?,
                         self.option("registry").unwrap_or("local"),
                         self.option("registry-url"),
                     )
@@ -395,7 +464,7 @@ impl Command {
                     let mut bytes =
                         serde_json::to_vec_pretty(&generated).map_err(|e| e.to_string())?;
                     bytes.push(b'\n');
-                    let path = cwd.join(destination);
+                    let path = typed_path(cwd, destination)?;
                     if self.flag("check") {
                         if std::fs::read(path).map_err(|e| e.to_string())? != bytes {
                             return Err("registry index is stale".into());
@@ -406,7 +475,7 @@ impl Command {
                     return Ok(());
                 }
                 index::update_index(
-                    &cwd.join(&self.args[1]),
+                    &typed_path(cwd, &self.args[1])?,
                     self.option("registry").unwrap_or("local"),
                     self.option("registry-url"),
                     if self.flag("check") {
@@ -418,8 +487,13 @@ impl Command {
                 .map_err(|e| e.to_string())?;
                 Ok(())
             }
-            _ => Err("package registry operation is not yet available".into()),
+            _ => Err(registry_help().into()),
         }
+    }
+    /// The directory whose registry configuration a `registry` action uses.
+    fn registry_base(&self, cwd: &Path) -> Result<PathBuf, String> {
+        self.option("destination")
+            .map_or_else(|| Ok(cwd.to_path_buf()), |path| typed_path(cwd, path))
     }
 }
 fn show_inspection(
@@ -438,25 +512,84 @@ fn show_inspection(
     };
     Ok(())
 }
+/// As in Riela, a dependency already installed in the target scope is neither
+/// reacquired nor rewritten (even with `--overwrite`) nor re-walked; the install
+/// planner still checks its kind and registry. A locked dependency whose tree is
+/// missing or no longer matches its pin fails closed.
+fn dependency_satisfied(store: &PackageStore<'_>, root: &Path, name: &str) -> Result<bool, String> {
+    // A scope which was never initialized has nothing installed to read.
+    if !root
+        .join("packages/.packages.lock")
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(false);
+    }
+    let verified = store
+        .read(true, |_, _, guard, snapshot| {
+            let lock = snapshot.decoded_or_default()?;
+            Ok(lock.packages.get(name).map(|entry| {
+                guard
+                    .root()
+                    .open_dir(&index::package_filesystem_key(name))
+                    .ok()
+                    .and_then(|tree| integrity::inspect_pinned_package(&tree).ok())
+                    .is_some_and(|found| {
+                        entry
+                            .trusted_digest()
+                            .is_ok_and(|digest| digest == found.digest())
+                    })
+            }))
+        })
+        .map_err(|e| e.to_string())?;
+    match verified {
+        None => Ok(false),
+        Some(true) => Ok(true),
+        Some(false) => Err(StoreError::DependencyMismatch(name.into()).to_string()),
+    }
+}
+struct PackageScope<'a> {
+    root: PathBuf,
+    /// Where the trusted lockfile lives, and the base of its relative
+    /// `Source`/`Archive` references. As in Riela, the user lockfile does not
+    /// depend on the working directory.
+    lock_root: PathBuf,
+    skill: SkillScope<'a>,
+}
+impl<'a> PackageScope<'a> {
+    fn store(&self) -> PackageStore<'a> {
+        PackageStore::new(
+            StoreConfig::with_lockfile_root(self.root.clone(), self.lock_root.clone()),
+            self.skill,
+        )
+    }
+}
 fn scope<'a>(
     ctx: &'a Composition,
     cwd: &'a Path,
     selected: Option<&str>,
-) -> Result<(PathBuf, SkillScope<'a>), String> {
+) -> Result<PackageScope<'a>, String> {
     match selected.unwrap_or("project") {
-        "project" => Ok((
-            cwd.join(".noko"),
-            SkillScope::Project {
+        "project" => Ok(PackageScope {
+            root: cwd.join(".noko"),
+            lock_root: cwd.to_path_buf(),
+            skill: SkillScope::Project {
                 working_directory: cwd,
             },
-        )),
-        "user" => Ok((
-            ctx.home.join(".noko"),
-            SkillScope::User {
-                home_directory: &ctx.home,
-                codex_home: None,
-            },
-        )),
+        }),
+        "user" => {
+            let root = ctx.home.join(".noko");
+            let target = PackageScope {
+                lock_root: root.clone(),
+                root,
+                skill: SkillScope::User {
+                    home_directory: &ctx.home,
+                    codex_home: None,
+                },
+            };
+            support::migrate_user_lockfile(&target, &ctx.home);
+            Ok(target)
+        }
         _ => Err("scope must be project or user".into()),
     }
 }
@@ -470,8 +603,8 @@ impl Invocation for Command {
             if matches!(self.operation.as_str(), "run" | "temp-run") {
                 let cwd = self
                     .option("working-dir")
-                    .map_or_else(|| ctx.cwd.clone(), |p| ctx.cwd.join(p));
-                return match self.run_package(ctx, &cwd, &cancel) {
+                    .map_or_else(|| Ok(ctx.cwd.clone()), |path| typed_path(&ctx.cwd, path));
+                return match cwd.and_then(|cwd| self.run_package(ctx, &cwd, &cancel)) {
                     Ok(status) => status,
                     Err(error) => {
                         eprintln!("package: {error}");

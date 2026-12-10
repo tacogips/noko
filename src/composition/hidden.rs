@@ -2,10 +2,7 @@
 mod private;
 
 use crate::{cli::exit::ExitStatus, composition::env};
-use noko_sandbox::worker::{
-    WorkerFailure, WorkerFailureCode, WorkerGuestHome, WorkerRecord, WorkerResponse,
-    serve_node_worker,
-};
+use noko_sandbox::worker::{WorkerGuestHome, serve_node_worker};
 use std::io::Read;
 use tokio_util::sync::CancellationToken;
 
@@ -36,6 +33,15 @@ pub(crate) async fn run(word: &str, cancel: CancellationToken) -> ExitStatus {
             };
         }
     };
+    // The opt-in diagnostic lets a supervisor wait until signal handling is
+    // installed before signalling a worker that is blocked reading input.
+    if ctx
+        .env
+        .get("NOKO_WORKER_READY_NOTIFY")
+        .is_some_and(|v| v == "1")
+    {
+        eprintln!("noko worker ready");
+    }
     match word {
         "__noko-node-worker" => {
             let guest = match WorkerGuestHome::verify(&ctx.home, &ctx.env) {
@@ -51,19 +57,11 @@ pub(crate) async fn run(word: &str, cancel: CancellationToken) -> ExitStatus {
                 std::io::Cursor::new(input),
                 std::io::stdout().lock(),
                 cancel,
-                async |_, _| WorkerResponse {
-                    events: vec![],
-                    terminal: WorkerRecord::Failure {
-                        failure: WorkerFailure {
-                            code: WorkerFailureCode::PolicyBlocked,
-                            message: "node worker backend unavailable".into(),
-                            is_retryable: None,
-                            retry_after_seconds: None,
-                        },
-                        vendor_session_id: None,
-                    },
+                async |request, cancel| {
+                    noko_adapter::worker_exec::execute_worker_request(request, cancel, &ctx.home)
+                        .await
                 },
-                |_, _| false,
+                noko_adapter::worker_exec::validate_private_output,
             )
             .await;
             result.map_or_else(

@@ -1,0 +1,36 @@
+{
+  "workflowId": "xwf-calling-callee",
+  "description": "Synthetic cross-workflow fixture",
+  "defaults": {
+    "maxLoopIterations": 2,
+    "nodeTimeoutMs": 60000
+  },
+  "entryStepId": "item",
+  "nodes": [
+    {
+      "id": "item",
+      "nodeFile": "nodes/node-item.json"
+    },
+    {
+      "id": "wrap",
+      "nodeFile": "nodes/node-wrap.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "item",
+      "nodeId": "item",
+      "transitions": [
+        {
+          "toStepId": "work",
+          "toWorkflowId": "xwf-callee",
+          "resumeStepId": "wrap"
+        }
+      ]
+    },
+    {
+      "id": "wrap",
+      "nodeId": "wrap"
+    }
+  ]
+}

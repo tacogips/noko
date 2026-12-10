@@ -1,0 +1,45 @@
+# The surface catalog currently declares this operation blocked; these invocations
+# capture the actual CLI rejection until an API binding supports a lifecycle.
+id = "feat-surface-intent-show-c7859766"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["intent", "show", "parity-missing-intent"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["intent", "show", "parity-missing-intent", "--invalid-option"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit_class"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/1/stdout"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2
+
+[[compare]]
+projection = "/steps/3/exit_class"
+rule = "equivalent"

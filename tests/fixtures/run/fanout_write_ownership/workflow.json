@@ -25,7 +25,8 @@
           "groupId": "wave",
           "itemsFrom": "/items",
           "writeOwnership": {
-            "mode": "read-only"
+            "mode": "disjoint-paths",
+            "paths": ["branch-a", "branch-b"]
           }
         }
       }

@@ -302,7 +302,11 @@ fn session_latest_and_workflow_definition_options_are_present() {
         ("show", false, &["--version", "--field", "--authored"]),
         ("diff", false, &["--from", "--to", "--to-source"]),
         ("update", true, &["--patch", "--file", "--from-file"]),
-        ("update-prompt", true, &["--node", "--text", "--text-file"]),
+        (
+            "update-prompt",
+            true,
+            &["--node", "--field", "--text", "--text-file"],
+        ),
         ("restore", true, &["--version"]),
         ("undo", true, &[]),
         ("redo", true, &[]),
@@ -332,6 +336,20 @@ fn session_latest_and_workflow_definition_options_are_present() {
 
 #[test]
 fn sandbox_run_options_match_command_contract() {
+    let operation = catalog()
+        .iter()
+        .find(|op| op.id == "sandbox.run")
+        .expect("sandbox run operation");
+    if operation
+        .availability
+        .iter()
+        .any(|(surface, availability)| {
+            *surface == SurfaceKind::Cli && matches!(availability, Availability::Blocked { .. })
+        })
+    {
+        assert!(operation.bindings.is_empty());
+        return;
+    }
     let options = cli_options("sandbox.run");
     for option in [
         "--backend",

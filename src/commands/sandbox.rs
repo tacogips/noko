@@ -1,5 +1,6 @@
 //! Container registry and installation commands.
 use super::{Invocation, Parsed, UsageError};
+mod run;
 use crate::{
     cli::{exit::ExitStatus, toplevel::TopLevel},
     composition::{
@@ -29,6 +30,9 @@ struct Command {
 }
 
 pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
+    if top == TopLevel::Sandbox && argv.first().is_some_and(|s| s == "run") {
+        return run::parse(&argv[1..]);
+    }
     let mut scanner = Scanner::new(argv);
     if scanner.next_token() != Some(Token::Positional("container".into())) {
         return Err(UsageError(help(top).into()));
@@ -219,7 +223,11 @@ impl Command {
             }
             "list" => {
                 let profiles: Vec<_> = store.list().iter().map(profile_json).collect();
-                self.emit(serde_json::json!(profiles));
+                if self.value("output") == Some("json") {
+                    self.emit(serde_json::json!({"containers": profiles}));
+                } else {
+                    self.emit(serde_json::json!(profiles));
+                }
             }
             "show" if self.has("resolve") => {
                 let selection = self
@@ -247,9 +255,33 @@ impl Command {
                     cancel,
                 )
                 .await;
-                let resolved = registry
-                    .resolve(&selection, &ctx.env, &inventory)
-                    .map_err(|e| (ExitStatus::ContainerGuard, e.to_string()))?;
+                let resolved =
+                    registry
+                        .resolve(&selection, &ctx.env, &inventory)
+                        .map_err(|error| {
+                            let profile_runtime = |name: &str| store.show(name).map(|p| p.runtime);
+                            let runtime = match (self.positional.first(), store.default_view()) {
+                                (Some(name), _) => profile_runtime(name),
+                                (None, Some(DefaultSelection::Profile(name))) => {
+                                    profile_runtime(&name)
+                                }
+                                (None, Some(DefaultSelection::Runtime { runtime, .. })) => {
+                                    Some(runtime)
+                                }
+                                (None, None) => None,
+                            };
+                            let apple = runtime == Some(ContainerRuntime::AppleContainer);
+                            let message =
+                                if apple && matches!(error, ContainerError::RuntimeUnavailable) {
+                                    format!(
+                                        "Apple container runtime is not admitted: no runner; {}",
+                                        crate::composition::execution::container::APPLE_RUNNER_HELP
+                                    )
+                                } else {
+                                    error.to_string()
+                                };
+                            (ExitStatus::ContainerGuard, message)
+                        })?;
                 if resolved.runtime() == ContainerRuntime::AppleContainer {
                     return Err((
                         ExitStatus::ContainerGuard,

@@ -66,7 +66,7 @@ pub async fn serve_unix(
                 let Ok(credential) = stream.peer_cred() else { continue };
                 let uid = credential.uid();
                 if uid != rustix::process::geteuid().as_raw() { continue; }
-                tasks.spawn(serve_connection(stream, Peer::Unix { uid }, read_timeout, router.clone(), connections.child_token()));
+                tasks.spawn(serve_connection(stream, Peer::Unix { uid }, None, read_timeout, router.clone(), connections.child_token()));
             }
         }
     };

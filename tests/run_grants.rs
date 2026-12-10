@@ -1,4 +1,6 @@
 //! Integration coverage for composition-root provider grants.
+#[path = "support/short_socket.rs"]
+mod short_socket;
 use noko::composition::grants;
 
 use noko_workflow::model::WorkflowId;
@@ -76,7 +78,7 @@ struct CursorWorkflow {
 impl CursorWorkflow {
     fn new(model: Option<&str>) -> Self {
         use std::os::unix::fs::PermissionsExt;
-        let home = tempfile::tempdir().unwrap();
+        let home = short_socket::home();
         let root = home.path().canonicalize().unwrap();
         let workflow = root.join("workflow");
         let app_root = root.join(".noko/nokoapp");

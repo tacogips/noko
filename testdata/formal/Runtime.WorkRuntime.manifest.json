@@ -1,0 +1,32 @@
+{
+  "module": "Runtime.WorkRuntime",
+  "seeds": {
+    "AttemptRec.live": "eac20eee429d0ffc942c1c48a6a43f4a",
+    "DecisionRec.samePayload": "7f70c403beeef65e6179f3afc6f5a75a",
+    "FindingRec.blocking": "b6bdc263661a70aa76e38210c730e778",
+    "TaskState.isTerminal": "a7e8c59e3b3e6e8fbdcf1cf26812d9e1",
+    "evaluateCompletion": "a753d656d9dd70b2236947afd4acb5db",
+    "heartbeat": "baf2018523ffb35d8fb0bb4cbe90e211",
+    "noLive": "5c2a9a462841fb6f7a2dde5aef1724e5",
+    "pendingCancellation": "ff8d62fe0c8d94f6292c9be6c0700988",
+    "singleLive": "593dceaf0cae47fc3524173dfe0b515c"
+  },
+  "counts": {
+    "AttemptRec.live": 200,
+    "DecisionRec.samePayload": 200,
+    "FindingRec.blocking": 12,
+    "TaskState.isTerminal": 11,
+    "evaluateCompletion": 200,
+    "heartbeat": 200,
+    "noLive": 200,
+    "pendingCancellation": 200,
+    "singleLive": 200
+  },
+  "vectorsSha256": "c88eec976fbdbbbb776f72e5bb6ffa379362e85883b1b6f85d5d7701f91d00ca",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/runtime/work_runtime.rs": "b053bacc85b79ec1193c1c6b42cd2011236757eff7cc666b89f86c50802fc63f",
+    "formal/NokoSpec/Runtime/WorkRuntime.lean": "e904ec736171887daaf482001ec3b705e08672569a2b1c307158a262053b814c",
+    "formal/Oracle/Groups/Runtime/Codecs/WorkRuntime.lean": "ae5b6f50722a64fed1b7ae0eba9a2a350396b02dd61af450dc54286c5bd4e172",
+    "formal/Oracle/Groups/Runtime/WorkRuntime.lean": "b661b71acd6f560e7bcbc979413e0c02fe3fd225c1eae57b223916e4f7d36af1"
+  }
+}

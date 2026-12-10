@@ -1,3 +1,5 @@
+mod rootless;
+
 use std::{
     fs::{self, File},
     io::{Seek, Write},
@@ -255,6 +257,13 @@ fn add_docker_host(
     if runtime == ContainerRuntime::Docker
         && let Some(value) = docker_host
     {
+        if let Some(host) = command
+            .args
+            .iter_mut()
+            .find(|arg| arg.starts_with("--host="))
+        {
+            *host = format!("--host={value}");
+        }
         command.env.push(("DOCKER_HOST".into(), value.into()));
     }
 }
@@ -294,13 +303,7 @@ async fn remove(
 ) -> Result<(), OciRunError> {
     let mut command = client(path, runtime, host, docker_host);
     command.deadline = deadline(Duration::from_secs(5));
-    command.args.extend([
-        "rm".into(),
-        "--force".into(),
-        "--volumes".into(),
-        "--".into(),
-        id.to_owned(),
-    ]);
+    command.args.extend(super::removal_arguments(runtime, id));
     let removal = runner.run(command, CancellationToken::new()).await;
     if removal.is_ok_and(|output| !output.signaled && output.exit_code == 0) {
         return Ok(());
@@ -586,6 +589,35 @@ pub(super) async fn run_tool(
         return Err(OciRunError::Process(ProcrunError::Cancelled));
     }
     let runtime = profile.resolved.runtime();
+    let mut rootless_docker = false;
+    if runtime == ContainerRuntime::Docker {
+        let binary = trusted_executable(profile.resolved.runner_path())?;
+        let mut info = client(&binary, runtime, host, profile.docker_host());
+        info.args.extend([
+            "info".into(),
+            "--format".into(),
+            "{{json .SecurityOptions}}".into(),
+        ]);
+        info.deadline = Some(invocation.deadline.into());
+        let security = probe(info, runner, &cancel).await?;
+        rootless_docker = super::rootless_detection::security_is_rootless(&security.stdout)
+            .ok_or_else(|| blocked("Docker security options are malformed"))?;
+        if rootless_docker {
+            let mut context = client(&binary, runtime, host, profile.docker_host());
+            context.args.extend(["context".into(), "inspect".into()]);
+            context.deadline = Some(invocation.deadline.into());
+            let selected = probe(context, runner, &cancel).await?;
+            if !super::rootless_detection::detected(
+                &security.stdout,
+                &selected.stdout,
+                current_euid(),
+            ) {
+                return Err(
+                    blocked("rootless Docker context endpoint could not be verified").into(),
+                );
+            }
+        }
+    }
     let until = deadline(profile.limits.timeout).map_or(invocation.deadline, |d: SystemTime| {
         d.min(invocation.deadline)
     });
@@ -617,6 +649,18 @@ pub(super) async fn run_tool(
         sources.push((path.clone(), *identity));
         pins.push(pin);
     }
+    if rootless_docker {
+        rootless::prove(
+            profile,
+            host,
+            &invocation,
+            &binary,
+            &image_id,
+            runner,
+            &cancel,
+        )
+        .await?;
+    }
     let id = temporary_name(&host.state_dir)?;
     let env_fd = environment_fd(&[])?;
     invocation.deadline = until;
@@ -629,6 +673,7 @@ pub(super) async fn run_tool(
         &image_id,
         mounts,
     )?;
+    profile.add_cgroup_manager(&mut spec.args)?;
     spec.extra_files.push(env_fd);
     add_docker_host(&mut spec, runtime, profile.docker_host());
     if runtime == ContainerRuntime::Podman {
@@ -721,6 +766,7 @@ mod tests {
             working_dir: base.join("work"),
             read_paths: vec![],
             write_paths: vec![],
+            deny_write_paths: Vec::new(),
             credential_paths: vec![],
             environment: Default::default(),
         };

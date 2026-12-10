@@ -36,6 +36,7 @@ pub struct ToolContainerProfile {
     pub(crate) image: ToolImage,
     pub(crate) limits: ContainerLimits,
     pub(crate) docker_host: Option<String>,
+    pub(crate) cgroup_manager: Option<crate::CgroupManager>,
     pub(crate) apple_admission: Option<std::sync::Arc<super::AppleContainerAdmission>>,
 }
 impl std::fmt::Debug for ToolContainerProfile {
@@ -50,6 +51,52 @@ impl std::fmt::Debug for ToolContainerProfile {
     }
 }
 impl ToolContainerProfile {
+    #[cfg(any(target_os = "linux", all(test, unix)))]
+    pub(super) fn add_cgroup_manager(&self, args: &mut Vec<String>) -> Result<(), SandboxError> {
+        if let Some(manager) = self.cgroup_manager {
+            if self.runtime() != ContainerRuntime::Podman {
+                return Err(blocked("cgroup manager requires podman"));
+            }
+            let value = match manager {
+                crate::CgroupManager::Systemd => "systemd",
+                crate::CgroupManager::Cgroupfs => "cgroupfs",
+                crate::CgroupManager::Auto => {
+                    return Err(blocked("automatic cgroup manager was not resolved"));
+                }
+            };
+            args.insert(0, format!("--cgroup-manager={value}"));
+        }
+        Ok(())
+    }
+    /// Override the selected Podman cgroup manager.
+    pub fn with_cgroup_manager(
+        mut self,
+        manager: Option<crate::CgroupManager>,
+    ) -> Result<Self, SandboxError> {
+        if manager.is_some() && self.runtime() != ContainerRuntime::Podman {
+            return Err(blocked("cgroup manager requires podman"));
+        }
+        self.cgroup_manager = manager;
+        Ok(self)
+    }
+
+    /// Whether the host must resolve automatic cgroup selection.
+    pub fn needs_cgroup_session_detection(&self) -> bool {
+        self.cgroup_manager == Some(crate::CgroupManager::Auto)
+    }
+
+    /// Resolve automatic selection using the host composition root's session check.
+    pub fn with_systemd_user_session(mut self, available: bool) -> Self {
+        if self.cgroup_manager == Some(crate::CgroupManager::Auto) {
+            self.cgroup_manager = Some(if available {
+                crate::CgroupManager::Systemd
+            } else {
+                crate::CgroupManager::Cgroupfs
+            });
+        }
+        self
+    }
+
     /// Whether verified Apple Container admission is bound to this profile.
     pub fn is_apple_admitted(&self) -> bool {
         self.apple_admission.is_some()
@@ -108,11 +155,13 @@ impl ToolContainerProfile {
         limits.validate()?;
         let image = ToolImage::parse(resolved.image())
             .map_err(|_| blocked("tool image must be an exact SHA-256 image ID"))?;
+        let cgroup_manager = resolved.cgroup_manager;
         Ok(Self {
             resolved,
             image,
             limits,
             docker_host: None,
+            cgroup_manager,
             apple_admission: None,
         })
     }
@@ -131,11 +180,13 @@ impl ToolContainerProfile {
         limits.validate()?;
         let image = ToolImage::parse(resolved.image())
             .map_err(|_| blocked("tool image must be an exact SHA-256 image ID"))?;
+        let cgroup_manager = resolved.cgroup_manager;
         Ok(Self {
             resolved,
             image,
             limits,
             docker_host: None,
+            cgroup_manager,
             apple_admission: Some(admission),
         })
     }

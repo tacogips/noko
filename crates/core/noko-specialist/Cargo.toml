@@ -9,6 +9,9 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+formal-hooks = []
+
 [dependencies]
 noko-clock = { path = "../../foundation/noko-clock" }
 noko-workflow = { path = "../noko-workflow" }

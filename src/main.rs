@@ -10,7 +10,9 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    runtime
-        .block_on(noko::cli::main_entry(noko::composition::env::args()))
-        .into()
+    let status = runtime.block_on(noko::cli::main_entry(noko::composition::env::args()));
+    // Blocking host tasks cannot be forcibly aborted by Tokio. Bound runtime
+    // shutdown after the command has already requested their cancellation.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    status.into()
 }

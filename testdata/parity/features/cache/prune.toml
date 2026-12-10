@@ -1,0 +1,85 @@
+id = "feat-surface-cache-prune-507138fb"
+# Lowering TTL removes the entry during configure in Riela, before prune.
+# PENDING: the runner has no current-time interpolation; wait without a daemon
+# fails with `no daemon`. Riela put with an expired fetched-at fails with
+# `{"error":"expiredInput(\"sample\")"}`; omitting it fails with
+# `{"error":"cache requires --fetched-at"}`. Residual parity row under
+# D-P11-PARITY-CLOSE (impl-plans/records/p7-decisions.md).
+# A reusable elapsed-time setup is still needed to exercise prune deletion.
+# The fixed fetched-at timestamp expires under the maximum TTL on 2027-12-04;
+# replace it with a runner-supported relative time when available.
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/cache"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["cache", "configure", "parity", "--cache-root", "${case_tmp}/cache", "--ttl-seconds", "31536000", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["cache", "put", "parity", "--cache-root", "${case_tmp}/cache", "--scope", "example", "--key", "sample", "--fetched-at", "2026-12-04T00:00:00.000Z", "--payload-file", "${fixture}/payload.json", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["cache", "configure", "parity", "--cache-root", "${case_tmp}/cache", "--ttl-seconds", "1", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${case_tmp}"
+paths = ["cache/**"]
+exclude = ["**/*.lock", "**/*-journal", "**/*-wal", "**/*-shm"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["cache", "prune", "parity", "--cache-root", "${case_tmp}/cache", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["cache", "get", "parity", "--cache-root", "${case_tmp}/cache", "--scope", "example", "--key", "sample", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${case_tmp}"
+paths = ["cache/**"]
+exclude = ["**/*.lock", "**/*-journal", "**/*-wal", "**/*-shm"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["cache", "prune", "parity", "--unknown-option"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/5/events"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 3
+after_step = 6
+
+[[compare]]
+projection = "/steps/7/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/4/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events"
+rule = "equivalent"

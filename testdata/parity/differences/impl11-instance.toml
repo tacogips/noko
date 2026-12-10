@@ -1,0 +1,12 @@
+[[difference]]
+id = "DIFF-IMPL11-INSTANCE-MOCK-FORMAT"
+case_ids = ["feat-impl11-instance-missing", "feat-impl11-instance-save-then-run", "feat-impl11-instance-scope-user", "feat-impl11-instance-default-identity"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "mock-scenario-schema"
+reason = "The harness requires a difference for args_noko overrides; Riela and Noko use separate synthetic workflow and mock fixture formats. The compared exit classes match in all four cases."
+test = "feat-impl11-instance-default-identity"
+[difference.expected_noko]
+exit_class = "success"
+error_class = ""
+stdout_contract = "Synthetic workflow execution completes when the instance exists."

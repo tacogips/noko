@@ -3,7 +3,7 @@ use crate::composition::{Composition, execution::host, session_store::LocalSessi
 use noko_plugin::invocation::PluginInvocationRegistry;
 use noko_server::builtin_execution::{
     self as execution, AgentRouteSource, InlineCatalogFactory, InlineDispatchPorts,
-    LocalHostConfig, ProviderControls, SqliteBackendEventReceipt, UnroutedOutput,
+    LocalHostConfig, SqliteBackendEventReceipt, UnroutedOutput,
 };
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
@@ -37,6 +37,65 @@ impl RequestExecutionFactory {
         crate::composition::execution::build::build_with_overrides(ctx, config, &overrides)
             .await
             .map_err(|error| error.to_string())
+    }
+}
+
+struct ServeCalleePreflight {
+    context: Composition,
+    catalog: Arc<noko_registry::catalog::Catalog>,
+    allowed: std::collections::BTreeSet<noko_workflow::model::PluginId>,
+    actions: Vec<noko_workflow::validate::ResolvedPluginAction>,
+    working_dir: std::path::PathBuf,
+    store: LocalSessionStore,
+    registry: PluginInvocationRegistry,
+}
+
+impl noko_graphql::execution::ExternalCalleePreflight for ServeCalleePreflight {
+    fn prepare<'a>(
+        &'a self,
+        principal: &'a noko_graphql::execution::ExecutionPrincipal,
+        workflow: &'a noko_workflow::model::WorkflowDefinition,
+        resume: bool,
+    ) -> noko_graphql::execution::ExternalCalleePreflightFuture<'a> {
+        Box::pin(async move {
+            use crate::composition::execution::{
+                build::external::{ExternalInputs, prepare_external_callees_for_principal},
+                host_overrides::{HostOverrides, ServePlugins},
+            };
+            let overrides = HostOverrides {
+                serve_plugins: Some(ServePlugins {
+                    registry: self.registry.clone(),
+                    api_url: None,
+                }),
+                ..HostOverrides::default()
+            };
+            let artifact_root = self.context.app_root.join("artifacts");
+            let preparer = prepare_external_callees_for_principal(
+                ExternalInputs {
+                    ctx: &self.context,
+                    sandbox_policy: None,
+                    catalog: &self.catalog,
+                    allowed: &self.allowed,
+                    actions: &self.actions,
+                    working_dir: &self.working_dir,
+                    store: &self.store,
+                    artifact_root: &artifact_root,
+                    scenario_path: None,
+                    extra_plugins: &[],
+                    overrides: &overrides,
+                },
+                principal.clone(),
+            );
+            if resume {
+                preparer.prepare_resume(workflow).await?;
+            } else {
+                preparer.prepare(workflow).await?;
+            }
+            Ok(Some(preparer.resolver.clone()
+                as Arc<
+                    dyn noko_runner::runner::fanout::external::ExternalCalleeResolver,
+                >))
+        })
     }
 }
 
@@ -77,10 +136,14 @@ pub(crate) async fn build_with_cancel(
         ctx.app_root.join("workflows/temporary-workflows"),
         ctx.app_root.join("tmp"),
     );
-    let catalog = Arc::new(noko_registry::catalog::Catalog::new(
-        working_dir.clone(),
-        ctx.app_root.join("workflows"),
-        mutable.clone(),
+    let catalog = Arc::new(super::parents::with_installed_parents(
+        noko_registry::catalog::Catalog::new(
+            working_dir.clone(),
+            ctx.app_root.join("workflows"),
+            mutable.clone(),
+        ),
+        &ctx.app_root,
+        &working_dir,
     ));
     let mut selectors = BTreeMap::new();
     for entry in catalog.list().map_err(|e| e.to_string())? {
@@ -127,14 +190,17 @@ pub(crate) async fn build_with_cancel(
     }
     let container_registry =
         noko_sandbox::ContainerRegistry::load(&ctx.app_root).map_err(|e| e.to_string())?;
-    for (_, definition, payloads) in &workflows {
-        crate::composition::execution::container::include_explicit_apple(
+    for (name, definition, payloads) in &workflows {
+        if let Err(error) = crate::composition::execution::container::include_explicit_apple(
             ctx,
             definition,
             &container_registry,
             &mut inventory,
             &ctx.env,
-        );
+            &definition.authored().defaults,
+        ) {
+            eprintln!("workflow {name}: {error}");
+        }
         let nodes: Vec<_> = payloads
             .iter()
             .filter_map(|(id, payload)| {
@@ -157,13 +223,16 @@ pub(crate) async fn build_with_cancel(
             let payload_definition =
                 noko_workflow::model::WorkflowDefinition::materialize(authored)
                     .map_err(|_| "invalid native node configuration".to_owned())?;
-            crate::composition::execution::container::include_explicit_apple(
+            if let Err(error) = crate::composition::execution::container::include_explicit_apple(
                 ctx,
                 &payload_definition,
                 &container_registry,
                 &mut inventory,
                 &ctx.env,
-            );
+                &definition.authored().defaults,
+            ) {
+                eprintln!("workflow {name}: {error}");
+            }
         }
     }
     let source = AgentRouteSource::Agents(host::agent_route_host(
@@ -171,41 +240,47 @@ pub(crate) async fn build_with_cancel(
         working_dir.clone(),
         clock.clone(),
         None,
+        None,
     ));
     let receipt = Arc::new(SqliteBackendEventReceipt::new(store.store.clone()));
     let union: Vec<_> = workflows
         .iter()
         .map(|(_, definition, payloads)| (definition.authored(), payloads))
         .collect();
-    let monitored = Arc::new(
+    let mut monitored =
         execution::monitored_routes_union(&source, &union, clock.clone(), receipt.clone())
             .or_else(|error| {
                 eprintln!("workflow monitored routes unavailable: {}", error.message);
                 execution::monitored_routes_union(&source, &[], clock.clone(), receipt.clone())
             })
-            .map_err(|e| e.message)?,
-    );
+            .map_err(|e| e.message)?;
+    host::bind_fanout_workspace(&mut monitored, &working_dir);
+    let monitored = Arc::new(monitored);
     let dynamic_source = source.clone();
     let dynamic_clock = clock.clone();
     let dynamic_receipt = receipt.clone();
-    let allowed = execution::LOCAL_DATA_BUILTINS
-        .iter()
-        .chain(
-            [
-                "noko/typesafe-decision",
-                "noko/cursor-sdk-worker",
-                "noko/kiro-sdk-worker",
-            ]
-            .iter(),
-        )
-        .map(|id| noko_workflow::model::PluginId::new(*id).map_err(|e| e.to_string()))
-        .collect::<Result<_, _>>()?;
+    let dynamic_workspace = working_dir.clone();
+    let allowed: std::collections::BTreeSet<noko_workflow::model::PluginId> =
+        execution::LOCAL_DATA_BUILTINS
+            .iter()
+            .chain(
+                [
+                    "noko/typesafe-decision",
+                    "noko/cursor-sdk-worker",
+                    "noko/kiro-sdk-worker",
+                    "noko/opencode-sdk-worker",
+                    "noko/pi-sdk-worker",
+                ]
+                .iter(),
+            )
+            .map(|id| noko_workflow::model::PluginId::new(*id).map_err(|e| e.to_string()))
+            .collect::<Result<_, _>>()?;
     let (provider_native_nodes, admitted_names) =
         native_nodes(ctx, &catalog, &selectors, &inventory, clock.clone())?;
     selectors.retain(|name, _| admitted_names.contains(name));
     let mut grants = BTreeMap::new();
     for (name, (origin, id)) in &selectors {
-        let needs_typesafe = workflows.iter().any(|(workflow_name, definition, _)| {
+        let needs_decisions = workflows.iter().any(|(workflow_name, definition, _)| {
             workflow_name == name
                 && definition
                     .authored()
@@ -231,29 +306,35 @@ pub(crate) async fn build_with_cancel(
                 origin.clone(),
                 id.clone(),
                 &ctx.app_root,
-                needs_typesafe,
+                needs_decisions,
             )
             .await
             .map_err(|e| e.to_string())?,
         );
     }
+    let actions = Vec::new();
     let factory = Arc::new(InlineCatalogFactory {
-        catalog,
+        catalog: catalog.clone(),
         selectors,
-        plugins: noko_workflow::validate::PluginCatalog { allowed },
-        actions: vec![],
+        plugins: noko_workflow::validate::PluginCatalog {
+            allowed: allowed.clone(),
+        },
+        actions: actions.clone(),
+        // Zero selects each workflow definition's effective limit in InlineCatalogFactory.
         max_loop_iterations: 0,
         ports: InlineDispatchPorts {
             clock: clock.clone(),
             monitored: monitored.clone(),
             monitored_factory: Some(Arc::new(move |w, p| {
-                execution::monitored_routes(
+                let mut driver = execution::monitored_routes(
                     &dynamic_source,
                     w.definition.authored(),
                     p,
                     dynamic_clock.clone(),
                     dynamic_receipt.clone(),
-                )
+                )?;
+                host::bind_fanout_workspace(&mut driver, &dynamic_workspace);
+                Ok(driver)
             })),
             output: Arc::new(UnroutedOutput),
             projector: Arc::new(UnroutedOutput),
@@ -263,7 +344,7 @@ pub(crate) async fn build_with_cancel(
             inputs: BTreeMap::new(),
         },
     });
-    let native = execution::ServerNativeHost::from_host_config(
+    let native = execution::ServerNativeHost::from_qualified_host_config(
         provider_native_nodes,
         inventory.clone(),
         ctx.env.clone(),
@@ -284,30 +365,53 @@ pub(crate) async fn build_with_cancel(
         }
     };
     let native = Arc::new(native);
-    let (provider, _) = execution::catalog_provider(
-        factory.clone(),
+    let composed = execution::catalog_execution_factory_with_instances(
+        factory,
         native,
-        make_ports(
-            ctx,
-            &working_dir,
-            store,
-            registry,
-            clock.clone(),
-            grants.clone(),
-        )?,
-        ProviderControls {
-            local_routes: true,
-            locks: Some(store.locks.clone()),
-            direct_driver: Some(
-                noko_graphql::execution::DirectDriverRegistration::new(
-                    "noko-serve/monitored/v1".into(),
-                    monitored.clone(),
-                )
-                .map_err(str::to_owned)?,
-            ),
-        },
+        make_ports(ctx, &working_dir, store, registry, clock.clone(), grants)?,
+        Some(Arc::new(
+            crate::composition::instances::execution::InstanceProvider {
+                home: ctx.home.clone(),
+                cwd: ctx.cwd.clone(),
+            },
+        )),
     )
     .map_err(|e| e.message)?;
+    let registration = noko_graphql::execution::DirectDriverRegistration::new(
+        "noko-serve/monitored/v1".into(),
+        monitored,
+    )
+    .map_err(str::to_owned)?;
+    let preflight = ServeCalleePreflight {
+        context: Composition {
+            parity_overrides: ctx.parity_overrides.clone(),
+            env: ctx.env.clone(),
+            home: ctx.home.clone(),
+            cwd: ctx.cwd.clone(),
+            app_root: ctx.app_root.clone(),
+            executable: ctx.executable.clone(),
+        },
+        catalog,
+        allowed,
+        actions,
+        working_dir,
+        store: LocalSessionStore {
+            store: store.store.clone(),
+            locks: store.locks.clone(),
+        },
+        registry: registry.clone(),
+    };
+    let provider = Arc::new(
+        noko_graphql::execution::SqliteExecutionProvider::new(
+            store.store.clone(),
+            composed,
+            clock.clone(),
+        )
+        .with_local_routes()
+        .with_execution_locks(store.locks.clone())
+        .with_direct_driver(registration)
+        .with_external_callee_preflight(Arc::new(preflight)),
+    );
     Ok(ExecutionAssembly { clock, provider })
 }
 
@@ -326,7 +430,10 @@ fn make_ports(
         store: store.store.clone(),
         clock,
         stores: host::plugin_stores(ctx, working_dir).map_err(|e| e.to_string())?,
-        admission: Arc::new(host::plugin_admission),
+        admission: {
+            let home = ctx.home.clone();
+            Arc::new(move || host::plugin_admission(&home))
+        },
         grants,
     });
     ports.registry = registry.clone();
@@ -341,7 +448,7 @@ fn native_nodes(
     clock: Arc<dyn noko_clock::Clock>,
 ) -> Result<
     (
-        BTreeMap<noko_workflow::model::NodeId, noko_adapter::NativeHostConfig>,
+        BTreeMap<execution::NativeNodeKey, noko_adapter::NativeHostConfig>,
         std::collections::BTreeSet<String>,
     ),
     String,
@@ -387,7 +494,7 @@ fn native_nodes(
     let app_root = ctx.app_root.canonicalize().map_err(|e| e.to_string())?;
     let state = crate::composition::execution::build::create_native_state(&app_root)?;
     let host = noko_sandbox::HostPaths {
-        state_dir: state.path().to_owned(),
+        state_dir: state,
         app_root: app_root.clone(),
         owner_home: ctx.home.clone(),
     };
@@ -413,8 +520,6 @@ fn native_nodes(
             pool: pool.clone(),
             clock: clock.clone(),
             identity: "noko-serve",
-            #[cfg(target_os = "linux")]
-            linux_broker_nodes: std::collections::BTreeSet::new(),
         };
         match native_nodes::provision(make_input()) {
             Ok(_) => {
@@ -428,10 +533,23 @@ fn native_nodes(
     }
     let nodes = native_nodes::provision_catalog(admitted).map_err(|e| e.to_string())?;
     if let Some(node) = nodes.values().next() {
-        node.lifecycle.retain_resource(state);
+        node.lifecycle
+            .enable_execution_state(app_root.join("native-state"));
     }
     Ok((nodes, names))
 }
+
+#[cfg(test)]
+#[path = "execution_factory_loopback_tests.rs"]
+mod loopback_tests;
+
+#[cfg(test)]
+#[path = "execution_factory_fanout_tests.rs"]
+mod fanout_tests;
+
+#[cfg(test)]
+#[path = "execution_factory_instance_tests.rs"]
+mod instance_tests;
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
@@ -444,7 +562,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn serve_native_state_lives_until_provisioned_nodes_drop() {
+    fn serve_native_state_is_not_allocated_by_provisioning() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let app = root.join("app");
@@ -457,6 +575,7 @@ mod tests {
         std::fs::write(workflow.join("workflow.json"), r#"{"id":"fixture","nodes":[{"id":"n","nodeFile":"node.json"}],"steps":[{"id":"s","nodeId":"n"}]}"#).unwrap();
         std::fs::write(workflow.join("node.json"), r#"{"nodeType":"container","container":{"runtime":"default","command":["/bin/echo","hello"]}}"#).unwrap();
         let ctx = Composition {
+            parity_overrides: Default::default(),
             env: [
                 (
                     "NOKO_DEFAULT_CONTAINER_RUNTIME".into(),
@@ -522,8 +641,7 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
-        assert_eq!(entries.len(), 1);
-        assert!(entries[0].to_string_lossy().starts_with("run-"));
+        assert!(entries.is_empty());
         drop(nodes);
         assert_eq!(std::fs::read_dir(state_root).unwrap().count(), 0);
     }

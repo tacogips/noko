@@ -415,9 +415,11 @@ fn expected_digest(
     package: &PackageInspection,
 ) -> Result<String, IndexError> {
     if let Some((_, workflow)) = &package.manifests().workflow {
+        // A bare Riela digest (no format) is not a v1 digest and is never trusted.
         return workflow
             .integrity
             .as_ref()
+            .filter(|integrity| integrity.format.is_some())
             .map(|integrity| integrity.digest.clone())
             .ok_or_else(|| IndexError::DigestMismatch(workflow.name.clone()));
     }

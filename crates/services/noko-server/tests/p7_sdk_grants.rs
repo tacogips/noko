@@ -282,3 +282,156 @@ fn kiro_grant_rejects_unsafe_launcher() {
     symlink(&launcher, &link).unwrap();
     assert!(!check(link));
 }
+
+#[cfg(unix)]
+#[test]
+fn opencode_grant_requires_safe_launcher_and_catalog_model() {
+    use noko_server::builtin_execution::sdk_worker::{SdkWorkerGrant, SdkWorkerKind, config};
+    use noko_workflow::model::WorkflowId;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let launcher = cwd.join("launcher");
+    std::fs::write(&launcher, "fixture").unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let workflow = WorkflowId::new("fixture").unwrap();
+    let mut grant = SdkWorkerGrant::opencode_acp(
+        workflow.clone(),
+        launcher,
+        cwd,
+        Duration::from_secs(5),
+        1024,
+        1024,
+    );
+    grant.models.insert("opencode".into());
+    grant.default_model = "opencode".into();
+    let authorized = grant
+        .authorize(&workflow, SdkWorkerKind::OpenCode, false)
+        .unwrap();
+    assert!(
+        config::parse(
+            Some("1"),
+            json!({"promptTemplate":"hello", "model":"wrong"})
+                .as_object()
+                .unwrap(),
+            &json!({}),
+            &authorized
+        )
+        .is_err()
+    );
+    grant.acp_launcher = None;
+    assert!(
+        grant
+            .authorize(&workflow, SdkWorkerKind::OpenCode, false)
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn opencode_permission_respects_grant_and_selects_only_allow_once() {
+    use noko_server::builtin_execution::sdk_worker::{
+        SdkWorkerGrant, SdkWorkerKind, config::WorkerConfig, transport,
+    };
+    use noko_workflow::model::WorkflowId;
+    use std::{os::unix::fs::PermissionsExt, sync::Arc};
+
+    for (allowed, expected) in [
+        (None, "cancelled"),
+        (Some("read"), "cancelled"),
+        (Some("execute"), "selected"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let launcher = cwd.join("agent");
+        let script = format!(
+            r#"#!/usr/bin/python3
+import sys,json
+for line in sys.stdin:
+ m=json.loads(line); method=m.get('method')
+ if method=='initialize': result={{'protocolVersion':1}}
+ elif method=='session/new': result={{'sessionId':'s'}}
+ elif method=='session/prompt':
+  print(json.dumps({{'jsonrpc':'2.0','id':77,'method':'session/request_permission','params':{{'sessionId':'s','toolCall':{{'toolCallId':'t','title':'run','kind':'execute'}},'options':[{{'optionId':'always','name':'always','kind':'allow_always'}},{{'optionId':'once','name':'once','kind':'allow_once'}}]}}}}),flush=True)
+  answer=json.loads(sys.stdin.readline())['result']['outcome']
+  assert answer['outcome']=='{expected}'
+  if answer['outcome']=='selected': assert answer['optionId']=='once'
+  print(json.dumps({{'jsonrpc':'2.0','method':'session/update','params':{{'sessionId':'s','update':{{'sessionUpdate':'agent_message_chunk','content':{{'type':'text','text':'ok'}}}}}}}}),flush=True)
+  result={{'stopReason':'end_turn'}}
+ else: continue
+ print(json.dumps({{'jsonrpc':'2.0','id':m['id'],'result':result}}),flush=True)
+"#
+        );
+        std::fs::write(&launcher, script).unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let workflow = WorkflowId::new("fixture").unwrap();
+        let mut grant = SdkWorkerGrant::opencode_acp(
+            workflow.clone(),
+            launcher,
+            cwd,
+            Duration::from_secs(10),
+            1024,
+            1024,
+        );
+        grant.models.insert("opencode".into());
+        grant.default_model = "opencode".into();
+        if let Some(kind) = allowed {
+            grant.allowed_tool_kinds.insert(kind.into());
+        }
+        let authorized = grant
+            .authorize(&workflow, SdkWorkerKind::OpenCode, false)
+            .unwrap();
+        let result = transport::execute(
+            &authorized,
+            WorkerConfig {
+                model: "opencode".into(),
+                prompt: "hello".into(),
+                system_prompt: None,
+                max_tokens: None,
+            },
+            Arc::new(Fake::default()),
+            Arc::new(noko_clock::SystemClock),
+            CancellationToken::new(),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(result.is_ok(), "permission case {allowed:?}: {result:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_worker_requires_verified_host_launcher() {
+    use noko_server::builtin_execution::sdk_worker::{SdkWorkerGrant, SdkWorkerKind};
+    use noko_workflow::model::WorkflowId;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let launcher = cwd.join("pi-launcher");
+    std::fs::write(&launcher, "fixture").unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let workflow = WorkflowId::new("fixture").unwrap();
+    let mut grant = SdkWorkerGrant::pi_rpc(
+        workflow.clone(),
+        launcher,
+        cwd,
+        Duration::from_secs(5),
+        1024,
+        1024,
+    );
+    grant.default_model = "pi".into();
+    grant.models.insert("pi".into());
+    assert!(
+        grant
+            .authorize(&workflow, SdkWorkerKind::Pi, false)
+            .is_some()
+    );
+    grant.acp_launcher = None;
+    assert!(
+        grant
+            .authorize(&workflow, SdkWorkerKind::Pi, false)
+            .is_none()
+    );
+}

@@ -179,6 +179,7 @@ async fn catalog_handover_runs_only_with_admitted_work_authority() {
         .execute_workflow(
             &principal,
             ExecuteWorkflowInput {
+                topic: None,
                 workflow_name: "fixture".into(),
                 runtime_variables: None,
                 instance_identity: None,

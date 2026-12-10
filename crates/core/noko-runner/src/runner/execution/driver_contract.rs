@@ -4,7 +4,7 @@ use super::{
     fanout_publication::{PublishedStepRoute, StepPublication},
 };
 use crate::runner::dispatch::MonitoredOutput;
-use noko_session::{ExecutionId, FailureKind, SessionSnapshot, StepExecution};
+use noko_session::{ExecutionId, FailureKind, SessionId, SessionSnapshot, StepExecution};
 use noko_workflow::{model::StepId, validate::ValidatedStep};
 use serde_json::Value;
 use std::{future::Future, pin::Pin};
@@ -45,9 +45,43 @@ impl From<String> for StepFailure {
         }
     }
 }
+/// Launch overrides Riela passes on to a cross-workflow callee.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CalleeLaunchLimits {
+    pub max_steps: Option<u64>,
+    pub max_loop_iterations: Option<u64>,
+}
+
 /// Host-owned dispatch, validation and publication seam. Implementations must validate
 /// output before returning it from `execute_and_validate` and make publication idempotent.
 pub trait StepExecutionDriver: Send + Sync {
+    /// Host-authorized workspace for fanout change evidence, when available.
+    fn fanout_workspace_root(&self) -> Option<&std::path::Path> {
+        None
+    }
+
+    /// Whether this step dispatches through the host's monitored executor, which
+    /// is the only route a pinned cross-workflow callee can resume after a crash.
+    fn is_monitored_route(&self, _step: &ValidatedStep) -> bool {
+        false
+    }
+
+    /// Whether the host bound this step to a native container adapter. Such a
+    /// step is monitored but never runs on the registered agent driver.
+    fn is_native_route(&self, _step: &ValidatedStep) -> bool {
+        false
+    }
+
+    /// The run loop of `session` has ended, whatever its outcome. A driver drops
+    /// what it kept in memory for the run; a conversation a step reuses lives
+    /// only as long as the run loop that started it.
+    fn end_session_run(&self, _session: &SessionId) {}
+
+    /// Launch overrides that cross-workflow callees of this run inherit.
+    fn callee_launch_limits(&self) -> CalleeLaunchLimits {
+        CalleeLaunchLimits::default()
+    }
+
     /// Trusted external callee resolution capability.
     fn external_callees(
         &self,
@@ -95,6 +129,16 @@ pub trait StepExecutionDriver: Send + Sync {
         execution_id: &'a ExecutionId,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>>;
+    /// Record the route evidence of a claimed git step before it is reserved.
+    fn record_git_route(
+        &self,
+        _step: &ValidatedStep,
+        _snapshot: &SessionSnapshot,
+        _execution_id: &ExecutionId,
+        _claim: &dyn noko_session::ClaimedSessionStore,
+    ) -> Result<(), StepFailure> {
+        Ok(())
+    }
     /// Execute with provenance issued by the runner, when it can authenticate it.
     fn execute_owned<'a>(
         &'a self,
@@ -136,6 +180,25 @@ pub trait StepExecutionDriver: Send + Sync {
         _cancel: CancellationToken,
     ) -> GitAttemptFuture<'a> {
         Box::pin(async { Err(StepFailure::from("Git finalization unsupported".to_owned())) })
+    }
+    /// Execute with an admitted workflow watchdog policy.
+    fn execute_with_stall_policy<'a>(
+        &'a self,
+        _step: &'a ValidatedStep,
+        _snapshot: &'a SessionSnapshot,
+        _execution_id: &'a ExecutionId,
+        _cancel: CancellationToken,
+        _output: Option<&'a dyn MonitoredOutput>,
+        _policy: &'a noko_workflow::model::policy::ResolvedStallPolicy,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        Box::pin(async {
+            Err(StepFailure {
+                kind: FailureKind::PolicyBlocked,
+                message: "monitored driver cannot bind workflow watchdog".into(),
+                rerun_restart: None,
+                teardown: None,
+            })
+        })
     }
     /// Execute with a caller's publication policy when the driver can preserve raw output.
     fn execute_with_publication<'a>(

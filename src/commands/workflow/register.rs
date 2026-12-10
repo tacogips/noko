@@ -71,6 +71,14 @@ impl Invocation for Register {
                     return ExitStatus::Failure;
                 }
             };
+            // A derived declaration is not a complete workflow document.
+            if noko_workflow::inherit::riela::is_derived(&definition) {
+                eprintln!(
+                    "{}",
+                    noko_registry::mutable::MutableError::DerivedUnsupported
+                );
+                return ExitStatus::Failure;
+            }
             let workflow = match noko_workflow::validate::validate_authored_bytes(&definition) {
                 Ok(value) => value,
                 Err(issues) => {

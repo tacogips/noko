@@ -470,3 +470,17 @@ async fn excerpt_redacts_secret_crossing_read_chunk_boundary() {
         .unwrap();
     assert_eq!(excerpt, format!("{}[REDA", "x".repeat(495)));
 }
+
+#[tokio::test]
+async fn excerpt_suppresses_colliding_secret() {
+    let mut redactor = Redactor::with_min_secret_len(1);
+    redactor.register_secret("REDACTED");
+    let excerpt = read_error_excerpt(
+        chunks(vec![Bytes::from_static(b"before REDACTED after")]),
+        &redactor,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(excerpt.is_empty());
+}

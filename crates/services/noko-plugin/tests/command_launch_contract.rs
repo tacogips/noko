@@ -3,8 +3,8 @@
 use noko_plugin::{
     invocation::PluginInvocationRegistry,
     launcher::{
-        AuthorizedAction, CommandLaunchOptions, JsonlStreamOptions, PluginLaunchError,
-        PluginLaunchHost, PluginLauncher,
+        AuthorizedAction, CommandCwdGrant, CommandLaunchOptions, JsonlStreamOptions,
+        PluginLaunchError, PluginLaunchHost, PluginLauncher,
     },
     lifecycle::{PluginAdmission, PluginLifecycle},
     manifest::{MANIFEST_FILE, Platform},
@@ -94,8 +94,101 @@ fn options() -> CommandLaunchOptions<'static> {
         arguments: &[],
         timeout: Duration::from_secs(30),
         stdin: Vec::new(),
+        stdin_stream: None,
         output: None,
+        cwd: None,
     }
+}
+
+#[tokio::test]
+async fn writable_cwd_grant_is_denied_before_execution() {
+    let f = Fixture::new(
+        "",
+        "#!/bin/sh\nprintf marker > \"$NOKO_PLUGIN_STATE_DIR/marker\"\n",
+    );
+    let cwd = f._temp.path().join("cwd");
+    fs::create_dir(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+    let stores = [&f.store];
+    let command = PluginResolver::new(&stores, &f.admission)
+        .resolve_command("fixture-cmd")
+        .unwrap();
+    let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host, &|_| {
+        Ok(Box::new(()) as Box<dyn Send>)
+    });
+    let mut opts = options();
+    opts.cwd = Some(CommandCwdGrant {
+        path: cwd,
+        writable: true,
+    });
+    assert!(matches!(
+        launcher
+            .run_cli_command(&command, opts, CancellationToken::new())
+            .await,
+        Err(PluginLaunchError::GrantDenied)
+    ));
+    assert!(!command.storage_paths().state.join("marker").exists());
+}
+
+#[tokio::test]
+async fn declared_writable_cwd_grant_allows_writing() {
+    let f = Fixture::new(
+        "cwd_access = \"write\"",
+        "#!/bin/sh\nprintf granted > result\n",
+    );
+    let cwd = f._temp.path().join("cwd");
+    fs::create_dir(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+    let stores = [&f.store];
+    let command = PluginResolver::new(&stores, &f.admission)
+        .resolve_command("fixture-cmd")
+        .unwrap();
+    let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host, &|_| {
+        Ok(Box::new(()) as Box<dyn Send>)
+    });
+    let mut opts = options();
+    opts.cwd = Some(CommandCwdGrant {
+        path: cwd.clone(),
+        writable: true,
+    });
+    let result = launcher
+        .run_cli_command(&command, opts, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(fs::read(cwd.join("result")).unwrap(), b"granted");
+}
+
+#[tokio::test]
+async fn read_cwd_grant_sets_working_directory_and_allows_reading() {
+    let f = Fixture::new("", "#!/bin/sh\nexec /bin/cat data.txt\n");
+    let cwd = f._temp.path().join("cwd");
+    fs::create_dir(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+    fs::write(cwd.join("data.txt"), b"cwd fixture contents\n").unwrap();
+    let stores = [&f.store];
+    let command = PluginResolver::new(&stores, &f.admission)
+        .resolve_command("fixture-cmd")
+        .unwrap();
+    let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host, &|_| {
+        Ok(Box::new(()) as Box<dyn Send>)
+    });
+    let data = Arc::new(Mutex::new(Vec::new()));
+    let captured = data.clone();
+    let mut opts = options();
+    opts.cwd = Some(CommandCwdGrant {
+        path: cwd,
+        writable: false,
+    });
+    opts.output = Some(Arc::new(move |_, bytes| {
+        captured.lock().unwrap().extend_from_slice(bytes)
+    }));
+    let exit = launcher
+        .run_cli_command(&command, opts, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(exit.exit_code, 0);
+    assert_eq!(*data.lock().unwrap(), b"cwd fixture contents\n");
 }
 
 #[tokio::test]
@@ -117,7 +210,9 @@ exit 37
     let command = PluginResolver::new(&stores, &f.admission)
         .resolve_command("fixture-cmd")
         .unwrap();
-    let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host);
+    let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host, &|_| {
+        Ok(Box::new(()) as Box<dyn Send>)
+    });
     let data = Arc::new(Mutex::new(Vec::new()));
     let captured = data.clone();
     let mut opts = options();
@@ -144,7 +239,9 @@ async fn scoped_commands_are_rejected_before_the_script_runs() {
     let command = PluginResolver::new(&stores, &f.admission)
         .resolve_command("fixture-cmd")
         .unwrap();
-    let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host);
+    let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host, &|_| {
+        Ok(Box::new(()) as Box<dyn Send>)
+    });
     assert!(matches!(
         launcher
             .run_cli_command(&command, options(), CancellationToken::new())
@@ -161,7 +258,9 @@ async fn command_timeout_and_changed_executable_fail_closed() {
     let command = PluginResolver::new(&stores, &f.admission)
         .resolve_command("fixture-cmd")
         .unwrap();
-    let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host);
+    let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host, &|_| {
+        Ok(Box::new(()) as Box<dyn Send>)
+    });
     assert!(matches!(
         launcher
             .run_cli_command(&command, options(), CancellationToken::new())
@@ -200,7 +299,9 @@ async fn authorized_action_runs_without_ipc() {
         executable: action.pinned_executable(),
         resolved: &action,
     };
-    let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host);
+    let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host, &|_| {
+        Ok(Box::new(()) as Box<dyn Send>)
+    });
     let exit = launcher
         .run_cli_action(&authorized, options(), CancellationToken::new())
         .await
@@ -248,7 +349,9 @@ async fn jsonl_stream_validates_bounds_framing_and_exit() {
         let command = PluginResolver::new(&stores, &f.admission)
             .resolve_command("fixture-cmd")
             .unwrap();
-        let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host);
+        let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host, &|_| {
+            Ok(Box::new(()) as Box<dyn Send>)
+        });
         let result = launcher
             .run_cli_command_jsonl(
                 &command,
@@ -276,7 +379,9 @@ async fn jsonl_stream_reports_cancellation() {
     let command = PluginResolver::new(&stores, &f.admission)
         .resolve_command("fixture-cmd")
         .unwrap();
-    let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host);
+    let launcher = PluginLauncher::new(&f.registry, &stores, &f.admission, &f.host, &|_| {
+        Ok(Box::new(()) as Box<dyn Send>)
+    });
     let cancel = CancellationToken::new();
     let child = cancel.clone();
     let future = launcher.run_cli_command_jsonl(

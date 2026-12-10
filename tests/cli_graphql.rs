@@ -92,7 +92,12 @@ fn graphql_paths_match_catalog() {
             "noko graphql inspect-session",
             "noko graphql workflow-session",
             "noko graphql session-progress",
-            "noko graphql session-health"
+            "noko graphql session-health",
+            "noko graphql manager-session",
+            "noko graphql send-manager-message",
+            "noko graphql replay-communication",
+            "noko graphql retry-communication-delivery",
+            "noko graphql retry-communication",
         ]
         .into_iter()
         .collect()
@@ -385,7 +390,7 @@ fn graphql_session_queries_read_local_store() {
 }
 
 #[test]
-fn graphql_blocked_manager_rows_exit_2() {
+fn graphql_manager_commands_validate_arguments() {
     let home = tempfile::tempdir().unwrap();
     for command in [
         "manager-session",
@@ -396,16 +401,57 @@ fn graphql_blocked_manager_rows_exit_2() {
     ] {
         for alias in ["graphql", "gql"] {
             let output = run(home.path(), &[alias, command]);
-            assert_eq!(output.status.code(), Some(2), "{alias} {command}");
-            assert!(String::from_utf8_lossy(&output.stderr).contains("IMPL-11"));
+            let compatible_failure = matches!(
+                command,
+                "send-manager-message" | "retry-communication" | "retry-communication-delivery"
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(if compatible_failure { 1 } else { 2 }),
+                "{alias} {command}"
+            );
+            if compatible_failure {
+                let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(response["command"], command);
+                assert_eq!(response["scope"], "graphql");
+                assert_eq!(response["exitCode"], 1);
+                assert!(response["error"].as_str().unwrap().contains("requires"));
+                assert!(output.stderr.is_empty());
+            }
         }
+    }
+    for alias in ["graphql", "gql"] {
+        let output = run(
+            home.path(),
+            &[
+                alias,
+                "send-manager-message",
+                "--workflow",
+                "wf",
+                "--execution",
+                "missing",
+                "--message",
+                "hello",
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{alias}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("SESSION_NOT_FOUND"));
     }
 }
 
 #[test]
 fn gql_help_uses_invoked_alias() {
     let home = tempfile::tempdir().unwrap();
-    for args in [vec!["gql", "--help"], vec!["gql", "session", "--help"]] {
+    for args in [
+        vec!["gql", "--help"],
+        vec!["gql", "session", "--help"],
+        vec!["gql", "manager-session", "--help"],
+    ] {
         let output = run(home.path(), &args);
         assert!(output.status.success());
         assert!(
@@ -414,6 +460,12 @@ fn gql_help_uses_invoked_alias() {
                 .contains("Usage: noko gql ")
         );
     }
+    let output = run(home.path(), &["gql", "manager-session", "--help"]);
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("<manager-session-id>")
+    );
 }
 
 #[test]
@@ -454,4 +506,197 @@ fn graphql_execute_runs_catalog_workflow() {
         response["data"]["executeWorkflow"]["exitCode"], 0,
         "{response}"
     );
+}
+
+#[test]
+fn graphql_manager_commands_read_and_requeue_owned_session() {
+    use noko_session::{
+        CommunicationId, MessageDeliveryKind, MessageLifecycleStatus, SessionId, SessionStatus,
+        SessionStore, WorkflowMessage,
+    };
+    use noko_store_sqlite::{SqliteStore, manager_control::ManagerPublication, schema};
+    use serde_json::json;
+
+    for alias in ["graphql", "gql"] {
+        for command in [
+            "replay-communication",
+            "retry-communication",
+            "retry-communication-delivery",
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let flow = home.path().join(".noko/workflows/fixture");
+            std::fs::create_dir_all(&flow).unwrap();
+            std::fs::write(flow.join("workflow.json"), r#"{"id":"fixture","nodes":[{"id":"one","kind":"projection"},{"id":"two","kind":"projection"}],"steps":[{"id":"one","nodeId":"one"},{"id":"two","nodeId":"two"}],"transitions":[{"fromStepId":"one","target":{"kind":"local","toStepId":"two"}}]}"#).unwrap();
+            let launch = run(
+                home.path(),
+                &[
+                    "graphql",
+                    "execute",
+                    "--query",
+                    r#"mutation { executeWorkflow(input: {workflowName: "fixture", maxSteps: 1}) { sessionId status } }"#,
+                ],
+            );
+            let launched: serde_json::Value = serde_json::from_slice(&launch.stdout).unwrap();
+            let id = launched["data"]["executeWorkflow"]["sessionId"]
+                .as_str()
+                .unwrap();
+            let store_path = home
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(".noko/nokoapp/sessions");
+            let path = store_path.to_str().unwrap();
+            let store = SqliteStore::from_database(schema::open(&store_path).unwrap());
+            let session_id = SessionId::new(id).unwrap();
+            let mut snapshot = store.load(&session_id).unwrap();
+            snapshot.status = SessionStatus::Suspended;
+            store.save(&snapshot).unwrap();
+            let origin = snapshot.executions.last().unwrap();
+            let message = WorkflowMessage {
+                communication_id: CommunicationId::new("original").unwrap(),
+                from_step_id: origin.step_id.clone(),
+                to_step_id: snapshot.current_step_id.clone().unwrap(),
+                source_step_execution_id: origin.execution_id.clone(),
+                lifecycle_status: MessageLifecycleStatus::Delivered,
+                delivery_kind: MessageDeliveryKind::Direct,
+                payload: json!({"message":"seed"}),
+                created_order: snapshot
+                    .messages
+                    .iter()
+                    .map(|m| m.created_order)
+                    .max()
+                    .unwrap_or(0)
+                    + 1,
+                created_at: snapshot.updated_at,
+                transition_condition: None,
+            };
+            store
+                .publish_manager_message(&ManagerPublication {
+                    owner: noko_workflow::LOCAL_OWNER,
+                    workflow_id: "fixture",
+                    expected: &snapshot,
+                    operation: "send",
+                    manager_session_id: Some("manager"),
+                    idempotency_key: None,
+                    request: &json!({"message":"seed"}),
+                    message: &message,
+                })
+                .unwrap();
+            let view = run(
+                home.path(),
+                &[alias, "manager-session", "manager", "--session-store", path],
+            );
+            assert!(
+                view.status.success(),
+                "{}",
+                String::from_utf8_lossy(&view.stderr)
+            );
+            let value: serde_json::Value = serde_json::from_slice(&view.stdout).unwrap();
+            assert!(value["session"].is_object());
+            let missing = run(
+                home.path(),
+                &[alias, "manager-session", "missing", "--session-store", path],
+            );
+            assert_eq!(missing.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&missing.stderr).contains("SESSION_NOT_FOUND:"));
+            if command.starts_with("retry") {
+                store
+                    .record_manager_delivery_failure(
+                        &session_id,
+                        noko_workflow::LOCAL_OWNER,
+                        "original",
+                    )
+                    .unwrap();
+            }
+            drop(store);
+            let output = run(
+                home.path(),
+                &[
+                    alias,
+                    command,
+                    "original",
+                    "--workflow",
+                    "fixture",
+                    "--execution",
+                    id,
+                    "--session-store",
+                    path,
+                ],
+            );
+            assert!(
+                output.status.success(),
+                "{alias} {command}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let field = if command == "replay-communication" {
+                "sourceCommunicationId"
+            } else {
+                "communicationId"
+            };
+            assert_eq!(value[field], "original");
+        }
+    }
+}
+
+#[test]
+fn graphql_send_manager_message_wakes_launched_session() {
+    use noko_session::{SessionId, SessionStatus, SessionStore};
+
+    for alias in ["graphql", "gql"] {
+        let home = tempfile::tempdir().unwrap();
+        let flow = home.path().join(".noko/workflows/fixture");
+        std::fs::create_dir_all(&flow).unwrap();
+        std::fs::write(flow.join("workflow.json"), r#"{"id":"fixture","nodes":[{"id":"one","kind":"projection"},{"id":"two","kind":"projection"}],"steps":[{"id":"one","nodeId":"one"},{"id":"two","nodeId":"two"}],"transitions":[{"fromStepId":"one","target":{"kind":"local","toStepId":"two"}}]}"#).unwrap();
+        let store_path = home
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(".noko/nokoapp/sessions");
+        let path = store_path.to_str().unwrap();
+        let launch = run(
+            home.path(),
+            &[
+                "graphql",
+                "execute",
+                "--query",
+                r#"mutation { executeWorkflow(input: {workflowName: "fixture", maxSteps: 1}) { sessionId status } }"#,
+            ],
+        );
+        let launched: serde_json::Value = serde_json::from_slice(&launch.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&launch.stderr)));
+        let id = launched["data"]["executeWorkflow"]["sessionId"]
+            .as_str()
+            .unwrap();
+        let store = noko_store_sqlite::SqliteStore::from_database(
+            noko_store_sqlite::schema::open(&store_path).unwrap(),
+        );
+        let mut snapshot = store.load(&SessionId::new(id).unwrap()).unwrap();
+        snapshot.status = SessionStatus::Suspended;
+        store.save(&snapshot).unwrap();
+        drop(store);
+        let output = run(
+            home.path(),
+            &[
+                alias,
+                "send-manager-message",
+                "--workflow",
+                "fixture",
+                "--execution",
+                id,
+                "--message",
+                "hello",
+                "--session-store",
+                path,
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{alias}: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(result["managerMessageId"].is_string(), "{result}");
+    }
 }

@@ -91,6 +91,7 @@ impl WorkflowRunner {
                 claim: Some(claim),
                 boundary,
                 stop_before: None,
+                changes: None,
             },
             runtime.store.execution_persistence(),
         )
@@ -127,6 +128,7 @@ impl WorkflowRunner {
                 claim: Some(claim),
                 boundary: Some(boundary),
                 stop_before: None,
+                changes: None,
             },
         )
         .await

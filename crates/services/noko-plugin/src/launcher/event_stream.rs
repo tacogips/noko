@@ -149,6 +149,7 @@ impl PluginLauncher<'_> {
             storage: store.paths(plugin),
             event: Some(environment::event_payload(&payload)?),
             build_runtime: None,
+            build_digest: None,
         };
         let launch_options = PluginLaunchOptions {
             arguments: options.arguments,
@@ -178,6 +179,8 @@ impl PluginLauncher<'_> {
             .await?;
         let super::PreparedEntry {
             prepared,
+            #[cfg(target_os = "macos")]
+            staged,
             variables,
             deadline,
             cancel,
@@ -186,6 +189,7 @@ impl PluginLauncher<'_> {
         if !environment::grants_disjoint(&variables, &options.request.environment) {
             return Err(PluginLaunchError::GrantDenied);
         }
+        let permit = (self.authorizer)(&entry.executable)?;
         let lease = self
             .registry
             .issue(registration, Instant::now().into_std())
@@ -194,16 +198,23 @@ impl PluginLauncher<'_> {
             sink: options.on_line,
             max_line_bytes: options.max_line_bytes,
         };
-        tokio::spawn(super::supervise::run_stream(
-            self.registry.clone(),
-            lease,
-            prepared,
-            variables,
-            options.request.environment,
-            output,
-            cancel,
-            deadline,
-        ))
+        let registry = self.registry.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            #[cfg(target_os = "macos")]
+            let _staged = staged;
+            super::supervise::run_stream(
+                registry,
+                lease,
+                prepared,
+                variables,
+                options.request.environment,
+                output,
+                cancel,
+                deadline,
+            )
+            .await
+        })
         .await
         .map_err(|_| PluginLaunchError::ProcessFailed)?
     }

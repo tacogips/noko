@@ -1,0 +1,47 @@
+# PENDING: verify this inventory endpoint against pinned Riela; run 1796405861862040000-50378 reported HTTP 404 Unknown API route for the compared request. For multi-step cases that request is the auth/status read-back, so it does not establish the mutation route behavior. See e5-mismatches.md.
+id = "feat-surface-web-settings-workers-read-a4d10fc3"
+products = ["riela", "noko"]
+netguard = "sandbox"
+ports = ["api"]
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "daemon-start"
+args = ["serve", "--host", "127.0.0.1", "--port", "${port:api}"]
+ready_port = "${port:api}"
+timeout_ms = 15000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = [".riela/**", ".noko/**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "http"
+method = "GET"
+url = "http://127.0.0.1:${port:api}/api/v1/settings/workers"
+timeout_ms = 5000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = [".riela/**", ".noko/**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "shutdown"
+signal = "TERM"
+port = "${port:api}"
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/2/api_responses"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 1
+after_step = 3

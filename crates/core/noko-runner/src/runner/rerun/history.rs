@@ -250,7 +250,7 @@ fn verified_prefix_using(
         return None;
     }
     for pair in path.windows(2) {
-        if !workflow.definition.transitions().iter().any(|transition| &transition.from_step_id == pair[0] && matches!(&transition.target, TransitionTarget::Local { to_step_id, .. } if to_step_id == pair[1])) { return None; }
+        if !workflow.definition.transitions().iter().any(|transition| &transition.from_step_id == pair[0] && matches!(&transition.target, TransitionTarget::Local { to_step_id, .. } | TransitionTarget::CrossWorkflow { resume_step_id: Some(to_step_id), .. } | TransitionTarget::Fanout { join_step_id: to_step_id, .. } if to_step_id == pair[1])) { return None; }
     }
     for (index, execution) in prefix.iter().enumerate() {
         if execution.status != ExecutionStatus::Completed
@@ -519,6 +519,11 @@ pub fn prepare_preserved<S: noko_session::RerunStore + noko_session::SessionStor
             .ok_or_else(invalid)?;
         let mut execution = original.clone();
         execution.execution_id = execution_ids.get(old_id).ok_or_else(invalid)?.clone();
+        // Riela imports no usage: it must not count against this session's budget.
+        execution.tokens = 0;
+        if let Some(metadata) = execution.metadata.as_object_mut() {
+            metadata.remove(crate::usage::USAGE_METADATA_KEY);
+        }
         if let Some(output) = execution
             .accepted_output
             .as_mut()

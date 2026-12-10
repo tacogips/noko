@@ -23,22 +23,7 @@ fn help_stdout_exit_zero_for_every_command() {
 fn global_help_omits_hidden_and_superseded() {
     let output = run(&["--help"]);
     let help = String::from_utf8(output.stdout).expect("UTF-8 help");
-    for word in [
-        "__noko-",
-        "ask",
-        "remote",
-        "bot",
-        "worker",
-        "pairing",
-        "send",
-        "research",
-        "topic",
-        "drone",
-        "mesh",
-        "search",
-        "knowledge",
-        "board",
-    ] {
+    for word in ["__noko-", "ask", "remote", "bot", "worker", "pairing"] {
         assert!(
             help.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
                 .all(|part| part != word),

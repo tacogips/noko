@@ -97,7 +97,7 @@ fn real_knowledge_syncs_and_deletes_notes_across_pages() {
     let mut visible = knowledge
         .upsert_note(common::note("# searchable title\nbody", Some("alpha")))
         .unwrap();
-    knowledge
+    let topicless = knowledge
         .upsert_note(common::note("# searchable hidden", None))
         .unwrap();
     // More than one page of changes, while keeping a single record to avoid large indexes.
@@ -122,8 +122,27 @@ fn real_knowledge_syncs_and_deletes_notes_across_pages() {
     let hits = index.retrieve(&query, &[]).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].doc_key, format!("note:{}", visible.id.0));
+    // A delegated topic-only scope cannot retrieve a topicless local-owner note.
+    query.topic = Some("alpha".into());
+    let delegated_hits = index.retrieve(&query, &[]).unwrap();
+    assert!(
+        delegated_hits
+            .iter()
+            .any(|hit| hit.doc_key == format!("note:{}", visible.id.0))
+    );
+    assert!(
+        delegated_hits
+            .iter()
+            .all(|hit| hit.doc_key != format!("note:{}", topicless.id.0))
+    );
+    query.topic = None;
     query.classes.clear();
     assert_eq!(index.retrieve(&query, &[]).unwrap().len(), 1);
+    query.allowed_topics = vec![noko_search::schema::LOCAL_OWNER_SCOPE.into()];
+    let local_hits = index.retrieve(&query, &[]).unwrap();
+    assert_eq!(local_hits.len(), 1);
+    assert_eq!(local_hits[0].doc_key, format!("note:{}", topicless.id.0));
+    query.allowed_topics = vec!["alpha".into()];
     knowledge
         .delete_note(visible.id, Some(visible.revision), Provenance::Human, false)
         .unwrap();

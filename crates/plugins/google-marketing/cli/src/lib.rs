@@ -70,7 +70,11 @@ pub fn parse_flags(
                     .clone(),
             )
         };
-        if value.as_deref() == Some("") || flags.insert(key.to_owned(), value).is_some() {
+        if value
+            .as_deref()
+            .is_some_and(|v| v.is_empty() || v.starts_with("--"))
+            || flags.insert(key.to_owned(), value).is_some()
+        {
             return Err("Invalid or duplicate flag".into());
         }
         i += 1;
@@ -237,13 +241,56 @@ fn configured_environment(
     Ok(result)
 }
 
+fn scrub_provider_output(
+    output: &str,
+    env: &noko_tool_kit::EnvMap,
+) -> Result<String, noko_redact::RedactionFailure> {
+    let mut redactor = noko_redact::Redactor::with_min_secret_len(1);
+    for name in [
+        "NOKO_GOOGLE_MARKETING_ACCESS_TOKEN",
+        "NOKO_GOOGLE_MARKETING_DEVELOPER_TOKEN",
+    ] {
+        if let Some(secret) = env.get(name) {
+            redactor.register_exact_secret(secret);
+        }
+    }
+    if serde_json::from_str::<serde_json::Value>(output).is_ok() {
+        redactor.scrub_json_response(output)
+    } else {
+        redactor.scrub_response(output)
+    }
+}
+
+async fn handle_safely(
+    handler: &dyn TierHandler,
+    args: &[String],
+    env: &noko_tool_kit::EnvMap,
+) -> Result<String, String> {
+    let result = handler.handle(args, env).await;
+    match result {
+        Ok(output) => {
+            scrub_provider_output(&output, env).map_err(|_| "Response redaction failed".to_owned())
+        }
+        Err(error) => Err(scrub_provider_output(&error, env)
+            .unwrap_or_else(|_| "Response redaction failed".to_owned())),
+    }
+}
+
 /// Run common commands with an explicit environment and tier handler.
+/// Responses that cannot be safely redacted are suppressed with exit code 2.
 pub async fn run_with_env(
     args: &[String],
     env: &noko_tool_kit::EnvMap,
     mode: MarketingMode,
     handler: &dyn TierHandler,
 ) -> noko_tool_kit::RunResult {
+    if let Err(error) = auth::validate_scope_configuration(env) {
+        return noko_tool_kit::RunResult {
+            stdout: vec![],
+            stderr: format!("{error}\n").into_bytes(),
+            exit_code: 2,
+        };
+    }
     let configured = match configured_environment(args, env) {
         Ok(value) => value,
         Err(error) => {
@@ -273,6 +320,13 @@ pub async fn run_with_env(
                 };
             }
         };
+        if let Err(error) = check_allowed(&flags, &["--product", "--profile", "--no-browser"]) {
+            return noko_tool_kit::RunResult {
+                stdout: vec![],
+                stderr: format!("{error}\n").into_bytes(),
+                exit_code: 2,
+            };
+        }
         let product = flags
             .get("--product")
             .and_then(Option::as_deref)
@@ -296,7 +350,7 @@ pub async fn run_with_env(
     let output = match run(args, mode) {
         Ok(output) => Ok(output),
         Err(_) => {
-            let initial = handler.handle(args, env).await;
+            let initial = handle_safely(handler, args, env).await;
             if !env.contains_key("NOKO_GOOGLE_MARKETING_ACCESS_TOKEN")
                 && initial.as_ref().err().is_some_and(|error| {
                     matches!(
@@ -319,7 +373,7 @@ pub async fn run_with_env(
                             "NOKO_GOOGLE_MARKETING_ACCESS_TOKEN".to_owned(),
                             token.expose_secret().to_owned(),
                         );
-                        handler.handle(args, &resolved).await
+                        handle_safely(handler, args, &resolved).await
                     }
                     Err(_) => initial,
                 }
@@ -345,11 +399,97 @@ pub async fn run_with_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+    proptest::proptest! {
+        #[test]
+        fn generated_provider_output_overlap_repetition_and_scalars(part in "[qxyz]{2,8}") {
+            let secret = format!("q{part}q");
+            let overlap = secret[1..].to_owned();
+            let env = noko_tool_kit::EnvMap::from([
+                ("NOKO_GOOGLE_MARKETING_ACCESS_TOKEN".into(), secret.clone()),
+                ("NOKO_GOOGLE_MARKETING_DEVELOPER_TOKEN".into(), overlap.clone()),
+            ]);
+            let input = serde_json::json!({"value": format!("prefix:{secret}{secret}{overlap}:suffix")}).to_string();
+            let output = scrub_provider_output(&input, &env).expect("safe response");
+            proptest::prop_assert!(!output.contains(&secret));
+            proptest::prop_assert!(!output.contains(&overlap));
+            for scalar in ["null", "0", "1"] {
+                let env = noko_tool_kit::EnvMap::from([("NOKO_GOOGLE_MARKETING_ACCESS_TOKEN".into(), scalar.into())]);
+                let input = serde_json::json!({"value": format!("prefix:{scalar}{scalar}:suffix")}).to_string();
+                let output = scrub_provider_output(&input, &env).expect("safe scalar string");
+                proptest::prop_assert!(!output.contains(scalar));
+            }
+            let env = noko_tool_kit::EnvMap::from([("NOKO_GOOGLE_MARKETING_ACCESS_TOKEN".into(), "REDACTED".into())]);
+            let failure = scrub_provider_output(r#"{"value":"REDACTED"}"#, &env);
+            proptest::prop_assert!(failure.is_err());
+        }
+    }
+    #[test]
+    fn provider_responses_scrub_both_tokens_and_fail_closed() {
+        let env = noko_tool_kit::EnvMap::from([
+            (
+                "NOKO_GOOGLE_MARKETING_ACCESS_TOKEN".into(),
+                "access-secret".into(),
+            ),
+            (
+                "NOKO_GOOGLE_MARKETING_DEVELOPER_TOKEN".into(),
+                "dev-secret".into(),
+            ),
+        ]);
+        let output = scrub_provider_output(
+            r#"{"access-secret":"before dev-secretdev-secret after"}"#,
+            &env,
+        )
+        .unwrap();
+        assert!(!output.contains("access-secret"));
+        assert!(!output.contains("dev-secret"));
+        let env = noko_tool_kit::EnvMap::from([(
+            "NOKO_GOOGLE_MARKETING_ACCESS_TOKEN".into(),
+            "null".into(),
+        )]);
+        assert_eq!(
+            scrub_provider_output(r#"{"value":null}"#, &env),
+            Err(noko_redact::RedactionFailure)
+        );
+    }
+
+    #[tokio::test]
+    async fn mocked_handler_echo_is_scrubbed_before_stdout() {
+        struct Echo;
+        impl TierHandler for Echo {
+            fn handle<'a>(
+                &'a self,
+                _: &'a [String],
+                _: &'a noko_tool_kit::EnvMap,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + 'a>>
+            {
+                Box::pin(async { Ok(r#"{"value":"access-secret dev-secret"}"#.into()) })
+            }
+        }
+        let env = noko_tool_kit::EnvMap::from([
+            (
+                "NOKO_GOOGLE_MARKETING_ACCESS_TOKEN".into(),
+                "access-secret".into(),
+            ),
+            (
+                "NOKO_GOOGLE_MARKETING_DEVELOPER_TOKEN".into(),
+                "dev-secret".into(),
+            ),
+        ]);
+        let args = ["google-ads", "accessible-customers"].map(str::to_owned);
+        let output = run_with_env(&args, &env, MarketingMode::Reader, &Echo).await;
+        assert_eq!(output.exit_code, 0);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!stdout.contains("access-secret"));
+        assert!(!stdout.contains("dev-secret"));
+    }
+
     #[test]
     fn strict_flags_reject_missing_values_and_duplicates() {
         assert!(parse_flags(&["--no-browser".into()]).is_ok());
         assert!(parse_flags(&["--no-browser=true".into()]).is_err());
         assert!(parse_flags(&["--product".into()]).is_err());
+        assert!(parse_flags(&["--product".into(), "--other".into()]).is_err());
+        assert!(parse_flags(&["--product=--other".into()]).is_err());
         assert!(parse_flags(&["--product=a".into(), "--product=b".into()]).is_err());
     }
     struct NoHandler;

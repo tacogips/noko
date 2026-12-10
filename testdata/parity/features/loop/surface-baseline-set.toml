@@ -1,0 +1,112 @@
+id = "feat-surface-loop-baseline-set-8ce852fc"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/loop"
+mocks = []
+normalize = []
+
+[env]
+HOME = "${home}"
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["loop", "start", "synthetic-worker", "--workflow-definition-dir", "${fixture}/${product}", "--mock-scenario", "${fixture}/${product}/synthetic-worker/mock-scenario.json", "--session-store", "${home}/.noko/nokoapp/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["loop", "baseline", "set", "synthetic-worker", "${step:1:stdout-line:\"sessionId\":\"([^\"]+)\"}", "--session-store", "${home}/.noko/nokoapp/sessions", "--output", "json"]
+args_noko = ["loop", "baseline", "set", "--session", "${step:1:/sessionId}"]
+difference = "DIFF-LOOP-SESSION-ID"
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["loop", "status", "${step:1:stdout-line:\"sessionId\":\"([^\"]+)\"}", "--session-store", "${home}/.noko/nokoapp/sessions", "--output", "json"]
+args_noko = ["loop", "status", "${step:1:/sessionId}", "--session-store", "${home}/.noko/nokoapp/sessions", "--output", "json"]
+difference = "DIFF-LOOP-SESSION-ID"
+timeout_ms = 30000
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/2/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/2/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/3/events"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 4
+
+# Exercise the populated baseline before removing it in this isolated HOME.
+[[steps]]
+kind = "cli"
+args = ["loop", "baseline", "show", "synthetic-worker", "--session-store", "${home}/.noko/nokoapp/sessions", "--output", "json"]
+args_noko = ["loop", "baseline", "show", "synthetic-worker"]
+difference = "DIFF-LOOP-BASELINE-STORE"
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["loop", "regress", "synthetic-worker", "--session-store", "${home}/.noko/nokoapp/sessions", "--output", "json"]
+args_noko = ["loop", "regress", "synthetic-worker"]
+difference = "DIFF-LOOP-BASELINE-STORE"
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["loop", "baseline", "clear", "synthetic-worker", "--session-store", "${home}/.noko/nokoapp/sessions", "--output", "json"]
+args_noko = ["loop", "baseline", "clear", "synthetic-worker"]
+difference = "DIFF-LOOP-BASELINE-STORE"
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["loop", "baseline", "show", "synthetic-worker", "--session-store", "${home}/.noko/nokoapp/sessions", "--output", "json"]
+args_noko = ["loop", "baseline", "show", "synthetic-worker"]
+difference = "DIFF-LOOP-BASELINE-STORE"
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/5/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/6/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/7/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/8/events"
+rule = "equivalent"
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 4
+after_step = 9

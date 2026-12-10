@@ -78,3 +78,13 @@ Run in foreground:
 - Added a provisional fd-relative backend, durability hooks, recovery, layouts, and focused tests. Scoped formatting and clippy passed; nine locked tests passed on the shared working tree.
 - Implementation remains incomplete: sidecar metadata and checksum verification, owner-policy enforcement, journal durability across power loss, and shared-layout prefix collisions need resolution. The core request has no caller-supplied checksum field; its ownership must be resolved before that validation can be integrated.
 - Formal review and integration remain downstream. Completion criteria remain unchecked.
+
+### Session: 2026-12-04 P11-S3-FIX2
+- Bounded recovery descriptors by re-resolving from the root; added wildcard GET preconditions and create-only publication failure and recovery handling.
+- Verified the 256-descriptor deep-key case, S3 and formal-harness tests, architecture tests, strict clippy, and scoped formatting. Evidence: `target/IMPL-07/evidence/P11-S3-FIX2/`.
+- This closeout does not change the status of the broader plan's outstanding criteria.
+
+### Session: 2026-12-04 P11-S3-FIX2 review repair
+- Replaced root-to-leaf reopening on every directory with a 64-descriptor depth-first window, and bounded recovery depth at 520 based on the maximum valid layout plus margin.
+- Added a 511-directory open-count check and moved the excessive-depth rejection case just above the limit; the existing 256-descriptor valid-key test remains in place.
+- Full closeout verification is recorded under `target/IMPL-07/evidence/P11-S3-FIX2/`; the broader plan's outstanding criteria remain unchanged.

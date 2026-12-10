@@ -14,3 +14,5 @@ pub mod openrouter;
 pub mod proc;
 
 pub mod acp_external;
+
+pub mod pi_rpc;

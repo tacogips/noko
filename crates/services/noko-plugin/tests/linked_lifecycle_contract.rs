@@ -100,6 +100,128 @@ impl Fixture {
 }
 
 #[test]
+fn trust_approval_rejects_changed_executable_contents() {
+    use noko_plugin::registry::PluginTrustTier;
+    let fixture = Fixture::new();
+    let admission = admission(Some(&fixture.binaries));
+    let lifecycle = PluginLifecycle::new(&fixture.store, &admission);
+    let record = lifecycle.link(&fixture.source, time()).unwrap();
+    let admitted = admission.admit(&fixture.source).unwrap();
+    let approved = admitted.current_binary_digests().unwrap();
+    fs::write(fixture.source.join("bin/fixture"), b"#!/bin/sh\nexit 9\n").unwrap();
+    assert!(matches!(
+        lifecycle.set_trust_with_approved_digests(
+            &id(),
+            PluginTrustTier::Write,
+            Some(&record),
+            Some(&approved)
+        ),
+        Err(LifecycleError::RegistrationChanged)
+    ));
+    assert_eq!(fixture.store.read().unwrap().get(&id()), Some(&record));
+}
+
+#[test]
+fn linked_record_pins_executable_contents_and_conservative_tier() {
+    let fixture = Fixture::new();
+    let policy = admission(Some(&fixture.binaries));
+    let record = PluginLifecycle::new(&fixture.store, &policy)
+        .link(&fixture.source, time())
+        .unwrap();
+    let executable = fixture.source.join("bin/fixture");
+    let pinned = record.binary_digest(&executable).unwrap();
+    assert_eq!(
+        record.trust_tier(),
+        Some(noko_plugin::registry::PluginTrustTier::Read)
+    );
+    assert_eq!(pinned, ManifestDigest::of(&fs::read(&executable).unwrap()));
+    fs::write(&executable, b"changed").unwrap();
+    assert_ne!(pinned, ManifestDigest::of(&fs::read(&executable).unwrap()));
+    assert_eq!(
+        fixture
+            .store
+            .read()
+            .unwrap()
+            .get(&id())
+            .unwrap()
+            .binary_digest(&executable),
+        Some(pinned)
+    );
+}
+
+#[test]
+fn legacy_resolution_pins_read_tier_and_current_executable() {
+    use noko_plugin::{registry::PluginTrustTier, resolution::PluginResolver};
+    let fixture = Fixture::new();
+    let policy = admission(Some(&fixture.binaries));
+    let admitted = policy.admit(&fixture.source).unwrap();
+    let legacy = PluginRecord::linked(
+        id(),
+        fixture.source.clone(),
+        time(),
+        admitted.manifest_digest(),
+    )
+    .unwrap();
+    fixture
+        .store
+        .update(|snapshot| snapshot.insert(legacy))
+        .unwrap();
+    PluginResolver::new(&[&fixture.store], &policy)
+        .resolve_manifest_action("noko/fixture-read")
+        .unwrap();
+    let snapshot = fixture.store.read().unwrap();
+    let record = snapshot.get(&id()).unwrap();
+    assert_eq!(record.trust_tier(), Some(PluginTrustTier::Read));
+    let binary = fixture.source.join("bin/fixture");
+    assert_eq!(
+        record.binary_digest(&binary),
+        Some(ManifestDigest::of(&fs::read(&binary).unwrap()))
+    );
+}
+
+#[test]
+fn owner_trust_repins_binary_and_manifest_approval_is_bound() {
+    use noko_plugin::registry::PluginTrustTier;
+    let fixture = Fixture::new();
+    let policy = admission(Some(&fixture.binaries));
+    let lifecycle = PluginLifecycle::new(&fixture.store, &policy);
+    let admitted = policy.admit(&fixture.source).unwrap();
+    assert!(
+        lifecycle
+            .link_with_approved_manifest(
+                &fixture.source,
+                time(),
+                PluginTrustTier::Write,
+                Some(ManifestDigest::of(b"wrong"))
+            )
+            .is_err()
+    );
+    let record = lifecycle
+        .link_with_approved_manifest(
+            &fixture.source,
+            time(),
+            PluginTrustTier::Write,
+            Some(admitted.manifest_digest()),
+        )
+        .unwrap();
+    assert_eq!(record.trust_tier(), Some(PluginTrustTier::Write));
+    let binary = fixture.source.join("bin/fixture");
+    write_executable(&binary);
+    fs::write(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
+    let updated = lifecycle.set_trust(&id(), PluginTrustTier::Read).unwrap();
+    assert_eq!(updated.trust_tier(), Some(PluginTrustTier::Read));
+    assert!(matches!(
+        lifecycle.set_trust_if_unchanged(&id(), PluginTrustTier::Write, Some(&record)),
+        Err(LifecycleError::RegistrationChanged)
+    ));
+    assert_eq!(fixture.store.read().unwrap().get(&id()), Some(&updated));
+    assert_eq!(
+        updated.binary_digest(&binary),
+        Some(ManifestDigest::of(&fs::read(binary).unwrap()))
+    );
+}
+
+#[test]
 fn link_disable_enable_and_unlink_preserve_source_and_retained_data() {
     let fixture = Fixture::new();
     let policy = admission(Some(&fixture.binaries));
@@ -344,4 +466,35 @@ fn manifest_content_is_bounded_and_symlink_manifest_is_refused() {
     fs::write(&external, FIXTURE).unwrap();
     symlink(&external, &manifest).unwrap();
     assert!(policy.admit(&fixture.source).is_err());
+}
+
+#[test]
+fn legacy_write_scope_migrates_to_write_and_marks_notice() {
+    use noko_plugin::{registry::PluginTrustTier, resolution::PluginResolver};
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.source.join(MANIFEST_FILE),
+        FIXTURE.replace("kv:read", "kv:write"),
+    )
+    .unwrap();
+    let policy = admission(Some(&fixture.binaries));
+    let admitted = policy.admit(&fixture.source).unwrap();
+    let legacy = PluginRecord::linked(
+        id(),
+        fixture.source.clone(),
+        time(),
+        admitted.manifest_digest(),
+    )
+    .unwrap();
+    fixture
+        .store
+        .update(|snapshot| snapshot.insert(legacy))
+        .unwrap();
+    PluginResolver::new(&[&fixture.store], &policy)
+        .resolve_manifest_action("noko/fixture-read")
+        .unwrap();
+    let snapshot = fixture.store.read().unwrap();
+    let record = snapshot.get(&id()).unwrap();
+    assert_eq!(record.trust_tier(), Some(PluginTrustTier::Write));
+    assert!(record.trust_tier_migrated());
 }

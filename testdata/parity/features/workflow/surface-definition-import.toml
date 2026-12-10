@@ -1,0 +1,49 @@
+id = "feat-surface-workflow-definition-import-ea2dfad3"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/workflow"
+mocks = []
+normalize = []
+
+[env]
+HOME = "${home}"
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "definition", "import", "synthetic-worker", "--workflow-definition-dir", "${fixture}/riela/synthetic-worker", "--output", "json"]
+args_noko = ["workflow", "definition", "import", "synthetic-worker", "--workflow-definition-dir", "${fixture}/noko", "--output", "json"]
+difference = "DIFF-WORKFLOW-DEFINITION-DIR"
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "definition", "history", "synthetic-worker", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/stdout"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 3

@@ -14,10 +14,17 @@ pub use native_dispatch::{NativeDispatchFactory, NativeHost, NativeInputs};
 mod route_witness;
 pub use route_witness::{CatalogGatherRouteWitness, DirectDriverRegistration};
 
+mod terminal;
+pub use terminal::{resume_refusal, terminal_status};
+
 mod launch;
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub use launch::formal_hooks;
 mod read;
 pub use launch::{
-    ExecutionFactory, LaunchControls, LaunchLineage, SqliteExecutionProvider, TrustedWorkflow,
+    ExecutionFactory, ExternalCalleePreflight, ExternalCalleePreflightFuture, LaunchControls,
+    LaunchLineage, SqliteExecutionProvider, TrustedWorkflow, admit_callees,
 };
 pub use read::SqliteExecutionReader;
 
@@ -79,6 +86,7 @@ pub struct StallRecoveryInput {
 
 #[derive(Clone, InputObject)]
 pub struct ExecuteWorkflowInput {
+    pub topic: Option<String>,
     pub workflow_name: String,
     pub runtime_variables: Option<WorkflowJsonObject>,
     pub instance_identity: Option<String>,
@@ -115,6 +123,12 @@ pub struct ResumeSessionInput {
     pub workflow_id: String,
     pub session_id: String,
     pub manager_session_id: Option<String>,
+}
+#[derive(Clone, Default, InputObject)]
+pub struct ResumeSessionOptionsInput {
+    /// Execution ids of interrupted branch steps whose unknown effect the
+    /// operator accepts; those steps run again.
+    pub acknowledge_interrupted_executions: Option<Vec<String>>,
 }
 #[derive(Clone, InputObject)]
 pub struct StopSessionInput {
@@ -194,6 +208,11 @@ impl ExecutionRejection {
 /// Host provider must enforce persisted ownership, workflow identity and admission.
 #[async_trait]
 pub trait ExecutionProvider: Send + Sync + 'static {
+    /// Access the owner-scoped durable manager journal when supported.
+    fn manager_store(&self) -> Option<Arc<noko_store_sqlite::session::SqliteStore>> {
+        None
+    }
+
     async fn workflow_execution(
         &self,
         principal: &ExecutionPrincipal,
@@ -242,6 +261,23 @@ pub trait ExecutionProvider: Send + Sync + 'static {
         principal: &ExecutionPrincipal,
         input: ResumeSessionInput,
     ) -> Result<SessionMutationPayload, ExecutionRejection>;
+    async fn resume_session_with_options(
+        &self,
+        principal: &ExecutionPrincipal,
+        input: ResumeSessionInput,
+        options: ResumeSessionOptionsInput,
+    ) -> Result<SessionMutationPayload, ExecutionRejection> {
+        if options
+            .acknowledge_interrupted_executions
+            .is_some_and(|ids| !ids.is_empty())
+        {
+            return Err(ExecutionRejection {
+                code: "UNSUPPORTED_OVERRIDE".into(),
+                message: "resume options are unsupported".into(),
+            });
+        }
+        self.resume_session(principal, input).await
+    }
     async fn stop_session(
         &self,
         principal: &ExecutionPrincipal,
@@ -337,9 +373,14 @@ impl ExecutionMutation {
         &self,
         ctx: &Context<'_>,
         input: ResumeSessionInput,
+        options: Option<ResumeSessionOptionsInput>,
     ) -> async_graphql::Result<SessionMutationPayload> {
         self.0
-            .resume_session(principal(ctx, Scope::Operate, true)?, input)
+            .resume_session_with_options(
+                principal(ctx, Scope::Operate, true)?,
+                input,
+                options.unwrap_or_default(),
+            )
             .await
             .map_err(ExecutionRejection::graphql)
     }

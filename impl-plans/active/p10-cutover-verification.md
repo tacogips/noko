@@ -1,8 +1,9 @@
 # Phase 10 Cutover Verification Implementation Plan
 
-**Status**: Ready  
+**Status**: In Progress  
 **Design Reference**: `design-docs/specs/design-verification-cutover.md` §§3–7; `design-docs/specs/decisions.md` D12, D14–D21  
-**Created / Last Updated**: 2026-11-28
+**Created**: 2026-11-28  
+**Last Updated**: 2026-12-06
 
 ## Scope and dependencies
 
@@ -13,11 +14,11 @@ After GATE-0, Phases 0–7 and applicable Phase 9 gates, establish machine-check
 | Task | Deliverables | Depends on | Status |
 |---|---|---|---|
 | C1 | `crates/tooling/noko-audit/`, `testdata/audit/trees.json` | Lean audit model, pinned sources | NOT_STARTED |
-| C2 | `testdata/audit/{traceability,defects,gaps,drift}.toml` and regressions | C1, implementation evidence | NOT_STARTED |
-| C3 | `noko-archtest`, `noko-release-units` gates | implemented surfaces and release catalog | NOT_STARTED |
-| C4 | `examples/`, `containers/`, `docs/` and px-docs gate | CLI and packaging | NOT_STARTED |
-| C5 | platform, security, performance and live evidence | C1–C4, Phase 9 | NOT_STARTED |
-| C6 | Lean traceability, matrix and sign-off | C1–C5 | NOT_STARTED |
+| C2 | `testdata/audit/{traceability,defects,gaps,drift}.toml` and regressions | C1, implementation evidence | IN_PROGRESS |
+| C3 | `noko-archtest`, `noko-release-units` gates | implemented surfaces and release catalog | IN_PROGRESS |
+| C4 | `examples/`, `containers/`, `docs/` and px-docs gate | CLI and packaging | IN_PROGRESS |
+| C5 | platform, security, performance and live evidence | C1–C4, Phase 9 | IN_PROGRESS |
+| C6 | Lean traceability, matrix and sign-off | C1–C5 | IN_PROGRESS |
 
 ## C1: independent completeness engine
 
@@ -139,3 +140,8 @@ mise run check
 
 ### 2026-11-28
 Plan authored for Phase 10; implementation and release verification remain future work after GATE-0 and prior phases.
+
+### 2026-12-06
+C2–C6 have implementation evidence in progress; final current-revision gate results and owner sign-off remain pending. The cutover runner records per-gate evidence and fails closed when evidence is missing or stale.
+
+The 2026-12-06 cutover run failed: the shared build cache produced E0463 errors, ledger omissions remain, formal coverage is incomplete, the Lima guest lock was held, and security and live evidence remain outstanding. See `target/IMPL-07/evidence/P10-C6-MATRIX/matrix-report.txt` and `findings.md`. Focused matrix, Lean-vector and theorem tests passed in an isolated build; this does not establish cutover readiness.

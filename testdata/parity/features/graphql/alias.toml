@@ -1,0 +1,28 @@
+id = "feat-surface-graphql-alias-c710fc15"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/graphql"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["gql", "schema"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["gql", "schema", "--unknown-option"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/0/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"

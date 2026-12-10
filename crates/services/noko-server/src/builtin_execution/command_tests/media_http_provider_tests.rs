@@ -12,6 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Case {
     Success,
+    Isolation,
+    Expired,
     Oversize,
     Redirect,
     ClientError,
@@ -73,7 +75,20 @@ fn serve(
                     })
                     .collect::<Vec<_>>()
             };
+            if case == Case::Isolation {
+                assert!(!headers.contains("unrelated-provider-secret"));
+            }
             let body = &data[end + 4..end + 4 + len];
+            if case == Case::Isolation {
+                for secret in ["unrelated-provider-secret", "speech-secret"] {
+                    assert!(!headers.contains(secret));
+                    assert!(
+                        !body
+                            .windows(secret.len())
+                            .any(|window| window == secret.as_bytes())
+                    );
+                }
+            }
             if is_voicevox && index == 0 {
                 assert_eq!(
                     request,
@@ -136,7 +151,7 @@ fn serve(
                 return;
             }
             let (status, mime, response) = match case {
-                Case::Success => (
+                Case::Success | Case::Isolation => (
                     "200 OK",
                     if is_voicevox {
                         "audio/wav"
@@ -179,6 +194,7 @@ fn serve(
                     b"invalid audio".to_vec(),
                 ),
                 Case::Cancel
+                | Case::Expired
                 | Case::Credential
                 | Case::QueryError
                 | Case::QueryRedirect
@@ -217,11 +233,14 @@ async fn exercise(provider: &str, case: Case) {
     let root = temp.path().canonicalize().unwrap();
     let workflow_dir = root.join("workflows/flow");
     std::fs::create_dir_all(&workflow_dir).unwrap();
-    let config = if provider == "elevenlabs" {
+    let mut config = if provider == "elevenlabs" {
         json!({"provider":provider,"text":"synthetic text","voice":"voice1","maxAttempts":1})
     } else {
         json!({"provider":provider,"text":"synthetic text","speaker":1,"maxAttempts":1})
     };
+    if case == Case::Expired {
+        config["notAfter"] = json!("2000-01-01T00:00:00Z");
+    }
     let mut different = config.clone();
     different["text"] = json!("different text");
     let other = if provider == "elevenlabs" {
@@ -270,7 +289,7 @@ async fn exercise(provider: &str, case: Case) {
         artifacts: Default::default(),
     });
     let owned_bytes = b"ID3fixture";
-    if case == Case::Success {
+    if matches!(case, Case::Success | Case::Isolation) {
         std::fs::write(output_root.join("owned.mp3"), owned_bytes).unwrap();
     }
     let reference = media::MediaArtifactReference {
@@ -311,6 +330,26 @@ async fn exercise(provider: &str, case: Case) {
         default_provider: None,
         timeout: Duration::from_secs(2),
     });
+    if case == Case::Isolation {
+        host.ports
+            .grants
+            .values_mut()
+            .next()
+            .unwrap()
+            .media
+            .as_mut()
+            .unwrap()
+            .providers
+            .insert(
+                Provider::ElevenLabs,
+                MediaProviderGrant {
+                    base_url: format!("http://{address}"),
+                    credential: Some("unrelated-provider-secret".into()),
+                    default_model: None,
+                    models: Default::default(),
+                },
+            );
+    }
     let factory = Arc::new(InlineCatalogFactory {
         catalog,
         selectors: [("flow".into(), (origin, WorkflowId::new("flow").unwrap()))].into(),
@@ -351,7 +390,7 @@ async fn exercise(provider: &str, case: Case) {
     let driver = match composed.driver(&workflow, &trusted.payloads) {
         Ok(driver) if case != Case::Credential => driver,
         Err(error) if case == Case::Credential => {
-            assert_eq!(error.code, "INVALID_EXECUTION");
+            assert_eq!(error.code, "MEDIA_CREDENTIAL_INVALID");
             assert!(!format!("{error:?}").contains("invented-secret"));
             server.abort();
             let _ = server.await;
@@ -395,7 +434,29 @@ async fn exercise(provider: &str, case: Case) {
         recovery_lineage: None,
         metadata: json!({}),
     };
-    if case == Case::Success {
+    if case == Case::Expired {
+        server.abort();
+        let _ = server.await;
+        let outcome = driver
+            .execute_and_validate(
+                &workflow.steps[0],
+                &snapshot,
+                &ExecutionId::new("expired").unwrap(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.accepted_output["textToSpeech"]["status"], "expired");
+        assert!(outcome.accepted_output["textToSpeech"]["artifact"].is_null());
+        assert!(std::fs::read_dir(&output_root).unwrap().next().is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), listener.accept())
+                .await
+                .is_err()
+        );
+        return;
+    }
+    if matches!(case, Case::Success | Case::Isolation) {
         let owner_attachment = match driver
             .nodes
             .get(&noko_workflow::model::NodeId::new("speech-owner").unwrap())
@@ -446,7 +507,7 @@ async fn exercise(provider: &str, case: Case) {
         }
     );
     server.await.unwrap();
-    if case == Case::Success {
+    if matches!(case, Case::Success | Case::Isolation) {
         let output = result.unwrap().accepted_output;
         assert!(!output.to_string().contains("invented-secret"));
         assert_eq!(output["textToSpeech"]["status"], "completed");
@@ -514,6 +575,23 @@ async fn exercise(provider: &str, case: Case) {
             different.accepted_output["textToSpeech"]["artifact"]["filePath"],
             path
         );
+        if case == Case::Isolation {
+            for secret in ["unrelated-provider-secret", "speech-secret"] {
+                assert!(!output.to_string().contains(secret));
+            }
+            for entry in std::fs::read_dir(&output_root).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_file() {
+                    let bytes = std::fs::read(entry.path()).unwrap();
+                    assert!(
+                        !bytes
+                            .windows(b"unrelated-provider-secret".len())
+                            .any(|w| w == b"unrelated-provider-secret")
+                    );
+                }
+            }
+            return;
+        }
         let entries = std::fs::read_dir(&output_root).unwrap().count();
         let error = driver
             .execute_and_validate(
@@ -606,4 +684,14 @@ async fn catalog_dispatch_voicevox_media_http() {
 #[tokio::test]
 async fn media_voicevox_credential_is_rejected() {
     exercise("voicevox", Case::Credential).await;
+}
+
+#[tokio::test]
+async fn media_voicevox_does_not_disclose_unrelated_provider_credential() {
+    exercise("voicevox", Case::Isolation).await;
+}
+
+#[tokio::test]
+async fn expired_media_request_never_dispatches_to_provider() {
+    exercise("voicevox", Case::Expired).await;
 }

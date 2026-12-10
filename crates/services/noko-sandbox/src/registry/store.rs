@@ -220,6 +220,7 @@ fn registration(
         runtime,
         image,
         runner_path,
+        cgroup_manager: None,
     };
     entry.validate()?;
     Ok(entry)

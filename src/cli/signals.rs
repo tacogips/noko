@@ -30,6 +30,22 @@ pub(crate) async fn run_hidden<F: Future<Output = ExitStatus>>(
     run_with_signal_status(future, cancel, ExitStatus::child(130)).await
 }
 
+pub(crate) async fn run_send<F: Future<Output = ExitStatus>>(
+    future: F,
+    cancel: CancellationToken,
+) -> ExitStatus {
+    tokio::pin!(future);
+    tokio::select! {
+        biased;
+        () = signal() => {
+            cancel.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(12), &mut future).await;
+            ExitStatus::Failure
+        }
+        status = &mut future => status,
+    }
+}
+
 async fn run_with_signal_status<F: Future<Output = ExitStatus>>(
     future: F,
     cancel: CancellationToken,
@@ -37,8 +53,9 @@ async fn run_with_signal_status<F: Future<Output = ExitStatus>>(
 ) -> ExitStatus {
     tokio::pin!(future);
     tokio::select! {
-        status = &mut future => status,
+        biased;
         () = signal() => { cancel.cancel(); let _ = tokio::time::timeout(Duration::from_secs(5), &mut future).await; signal_status }
+        status = &mut future => status,
     }
 }
 #[cfg(unix)]

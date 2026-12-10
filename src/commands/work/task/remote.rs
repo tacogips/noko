@@ -1,5 +1,6 @@
 //! Remote task continuation over the authenticated handover API.
 mod client;
+mod release;
 mod renew;
 mod serve;
 use self::client::{Client, ClientError, GraphqlTransport, payload};
@@ -242,6 +243,7 @@ async fn do_takeover(
     };
     let store = LocalSessionStore::open(Some(root), ctx).map_err(failure)?;
     let config = LocalExecutionConfig {
+        sandbox_policy: None,
         working_dir: working_dir.clone(),
         store,
         artifact_root: ctx.app_root.join("artifacts"),
@@ -254,56 +256,79 @@ async fn do_takeover(
         scope,
     };
     let (execution, name, _) = build_for_work(ctx, config).await.map_err(failure)?;
+    // Callees are admitted before the takeover, as `noko run` admits them.
+    let prepared = execution
+        .prepare_work_callees(&name)
+        .await
+        .map_err(|e| failure(e.message))?;
     let data = client.post(TAKEOVER, json!({"input":{"taskId":id,"handoverId":handover_id,"traits":traits,"principal":values.get("principal"),"forceOrphan":flags.contains("force-orphan")}})).await.map_err(client_failure)?;
     let grant = payload(&data, "takeoverTask").map_err(client_failure)?;
     let attempt_id = string(grant, "attemptId")?.to_owned();
     let session_id = string(grant, "sessionId")?.to_owned();
-    let host_id = string(grant, "hostId")?.to_owned();
     let token = string(grant, "heartbeatToken")?.to_owned();
     let fence = grant
         .get("fence")
         .and_then(Value::as_u64)
         .ok_or_else(|| failure("invalid takeover response"))?;
-    let expiry = DateTime::parse_from_rfc3339(string(grant, "expiresAt")?)
-        .map_err(failure)?
-        .with_timezone(&Utc);
-    let interval = grant
-        .get("heartbeatMs")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| failure("invalid takeover response"))?;
     let credential = noko_graphql::handover::decode_lease_token(&token)
         .map_err(|_| failure("invalid takeover credential"))?;
     let snapshot_session = session_id.clone();
-    let binding = noko_graphql::handover::HandoverRuntimeBinding {
-        task_id: id.into(),
-        attempt_id: attempt_id.clone(),
-        session_id,
-        fence,
-        host_id: host_id.clone(),
+    let startup = (|| -> Result<_, String> {
+        let host_id = string(grant, "hostId").map_err(|e| e.message)?.to_owned();
+        let binding = noko_graphql::handover::HandoverRuntimeBinding {
+            task_id: id.into(),
+            attempt_id: attempt_id.clone(),
+            session_id,
+            fence,
+            host_id: host_id.clone(),
+        };
+        let expiry =
+            DateTime::parse_from_rfc3339(string(grant, "expiresAt").map_err(|e| e.message)?)
+                .map_err(|e| e.to_string())?
+                .with_timezone(&Utc);
+        let interval = grant
+            .get("heartbeatMs")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "invalid takeover response".to_owned())?;
+        let attempt = noko_server::work_execution::prepare_takeover(
+            &execution.sqlite_store(),
+            noko_server::work_execution::TakeoverGrant {
+                workflow_name: name,
+                binding,
+                generation: run::random_uuid().map_err(|e| e.to_string())?,
+                credential: credential.clone(),
+            },
+            SystemClock.now(),
+        )
+        .map_err(|e| e.to_string())?;
+        execution
+            .sqlite_store()
+            .immediate_transaction(|tx| {
+                noko_work::workstore::launch::mark_node_started(
+                    tx,
+                    &attempt.binding.session_id,
+                    SystemClock.now(),
+                )
+                .map_err(|error| noko_session::StoreError::Backend(error.to_string()))
+            })
+            .map_err(|e| e.to_string())?;
+        let host =
+            claimed::local_host_runtime(&attempt.owner, id, &host_id).map_err(|e| e.to_string())?;
+        Ok((attempt, host, expiry, interval))
+    })();
+    let (attempt, host, expiry, interval) = match startup {
+        Ok(started) => started,
+        Err(error) => {
+            return Err(release_failure(
+                &execution.sqlite_store(),
+                &snapshot_session,
+                &attempt_id,
+                fence,
+                &credential,
+                error,
+            ));
+        }
     };
-    let attempt = noko_server::work_execution::prepare_takeover(
-        &execution.sqlite_store(),
-        noko_server::work_execution::TakeoverGrant {
-            workflow_name: name,
-            binding,
-            generation: run::random_uuid().map_err(failure)?,
-            credential: credential.clone(),
-        },
-        SystemClock.now(),
-    )
-    .map_err(failure)?;
-    execution
-        .sqlite_store()
-        .immediate_transaction(|tx| {
-            noko_work::workstore::launch::mark_node_started(
-                tx,
-                &attempt.binding.session_id,
-                SystemClock.now(),
-            )
-            .map_err(|error| noko_session::StoreError::Backend(error.to_string()))
-        })
-        .map_err(failure)?;
-    let host = claimed::local_host_runtime(&attempt.owner, id, &host_id).map_err(failure)?;
     let child = cancel.child_token();
     let stop = CancellationToken::new();
     let lost = CancellationToken::new();
@@ -317,27 +342,37 @@ async fn do_takeover(
         child.clone(),
         lost.clone(),
     ));
-    let result = claimed::with_local_routes(execution.claimed_executor(host))
-        .run(attempt, child)
-        .await;
+    let result = claimed::with_local_routes(
+        prepared
+            .as_ref()
+            .unwrap_or(&execution)
+            .claimed_executor(host),
+    )
+    .run(attempt, child)
+    .await;
     stop.cancel();
-    renewal.await.map_err(failure)?;
+    if let Err(error) = renewal.await {
+        return Err(release_failure(
+            &execution.sqlite_store(),
+            &snapshot_session,
+            &attempt_id,
+            fence,
+            &credential,
+            error.to_string(),
+        ));
+    }
     let (snapshot, execution_failed) =
         match claimed::settlement_snapshot(result, &execution.sqlite_store(), &snapshot_session) {
             Ok(settlement) => settlement,
             Err(error) => {
-                if let Err(release) = claimed::release_failed_attempt(
+                return Err(release_failure(
                     &execution.sqlite_store(),
                     &snapshot_session,
                     &attempt_id,
                     fence,
                     &credential,
-                ) {
-                    return Err(failure(format!(
-                        "{error}; failed to release attempt: {release}"
-                    )));
-                }
-                return Err(failure(error));
+                    error,
+                ));
             }
         };
     let data = client.post(REPORT,json!({"input":{"attemptId":attempt_id,"token":token,"snapshot":snapshot,"deliverables":[]}})).await.map_err(client_failure)?;
@@ -362,6 +397,19 @@ async fn do_takeover(
             .and_then(Value::as_str)
             .map(str::to_owned),
     })
+}
+fn release_failure(
+    store: &noko_store_sqlite::SqliteStore,
+    session: &str,
+    attempt: &str,
+    fence: u64,
+    credential: &[u8],
+    error: String,
+) -> Failure {
+    match release::failed_takeover(store, session, attempt, fence, credential) {
+        Ok(()) => failure(error),
+        Err(release) => failure(format!("{error}; failed to release attempt: {release}")),
+    }
 }
 fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, Failure> {
     value

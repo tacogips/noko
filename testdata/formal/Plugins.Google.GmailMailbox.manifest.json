@@ -1,0 +1,41 @@
+{
+  "module": "Plugins.Google.GmailMailbox",
+  "seeds": {
+    "canDeleteLabel": "23e30421ec0d8828e79f402a13b686b0",
+    "confirm": "dbff1039c95a656c6d566c2181021ef3",
+    "confirmedLabelPolicy": "6115c989255b5d4fdf82b747cd3eac8e",
+    "fixedGetAccepted": "a55538c9072398722da0f4412c8a59a0",
+    "ingestFileOutcome": "05defef1b4f1d1d01ce6b10cad4f9e54",
+    "ingestIdsAccepted": "056665ad2e6be7c774986a50679dccb6",
+    "malformedPlannerRejected": "4e9858d4a09fce23bbca0d95658cf8f3",
+    "planLabel": "a157dd722def312f673e1140f2c16ed5",
+    "planMailboxAccepted": "88f97519b702e7f37e9a2269818b39c5",
+    "rateLimited403": "1b666cbce2865c0d5b2c9a12fb79b74a",
+    "readOutcome": "e28ad307633d8a6d0e6dc44dfcc27aee",
+    "readPathAccepted": "ed91ef1aae34fb0d387b1d5d3de00596",
+    "systemLabel": "0afcdf6ff3792cb651102ef54e9ad110",
+    "validIds": "8991f492523673c9b35f73c703140b86"
+  },
+  "counts": {
+    "canDeleteLabel": 200,
+    "confirm": 5,
+    "confirmedLabelPolicy": 200,
+    "fixedGetAccepted": 200,
+    "ingestFileOutcome": 200,
+    "ingestIdsAccepted": 200,
+    "malformedPlannerRejected": 200,
+    "planLabel": 200,
+    "planMailboxAccepted": 200,
+    "rateLimited403": 200,
+    "readOutcome": 200,
+    "readPathAccepted": 200,
+    "systemLabel": 200,
+    "validIds": 200
+  },
+  "vectorsSha256": "458cb86bb785115b8d2b479b645fbb5400a011b50f58b8caf7e43e12fdcd29cc",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_gp/gmail_mailbox.rs": "781007f60e3ba585fe2541238a84ae3d2508d072c19e45cb0f48ead6aa2bc97a",
+    "formal/NokoSpec/Plugins/Google/GmailMailbox.lean": "891e5215c0dfc3a762489cf00bf57127556c749ec081f9279aee771a40593900",
+    "formal/Oracle/Groups/PluginsGP/GmailMailbox.lean": "90125eff1fa30ca9f4111297a3f0db30b536f82a537db88aac87c37e472af4c0"
+  }
+}

@@ -72,6 +72,49 @@ pub struct PinnedCallee {
     pub entry_step_id: StepId,
 }
 
+/// Maximum number of external callee transitions in a dispatch chain.
+pub const MAX_EXTERNAL_DEPTH: u32 = 4;
+
+/// Maximum number of nested callees reached through cross-workflow transitions.
+/// Cycles are allowed up to this bound, as in Riela.
+pub const MAX_CROSS_WORKFLOW_DEPTH: u32 = 8;
+
+/// Group identity of the single-branch wave that carries a cross-workflow call.
+pub const CROSS_WORKFLOW_GROUP: &str = "cross-workflow";
+
+/// Child session metadata flag marking a cross-workflow callee.
+pub const CROSS_WORKFLOW_CALLEE_KEY: &str = "crossWorkflowCallee";
+
+/// Child session metadata flag marking a local fanout branch inside a
+/// cross-workflow callee, whose attempts authenticate under the callee pin.
+pub const CROSS_WORKFLOW_BRANCH_KEY: &str = "crossWorkflowCalleeBranch";
+
+/// Recovery reason of a cross-workflow call whose callee has an attempt without a
+/// proven settlement.
+pub const UNSETTLED_CALLEE_RECOVERY_REASON: &str = "cross_workflow_child_unsettled_attempt";
+
+/// Whether monitored attempts of this session record the pinned callee identity.
+#[must_use]
+pub fn records_callee_route(metadata: &serde_json::Value) -> bool {
+    [CROSS_WORKFLOW_CALLEE_KEY, CROSS_WORKFLOW_BRANCH_KEY]
+        .into_iter()
+        .any(|key| metadata.get(key) == Some(&serde_json::Value::Bool(true)))
+}
+
+/// Route identity recorded for a monitored step of a pinned cross-workflow callee.
+#[must_use]
+pub fn pinned_callee_route_identity(definition_digest: &str) -> String {
+    format!("noko:pinned-callee:v1:{definition_digest}")
+}
+
+fn default_external_depth() -> u32 {
+    1
+}
+
+fn is_default_external_depth(depth: &u32) -> bool {
+    *depth == 1
+}
+
 /// Immutable v2 dispatch metadata pinned for one branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -87,8 +130,24 @@ pub struct LocalFanoutDispatch {
     pub variables_digest: String,
     pub step_outputs: Vec<PinnedStepOutput>,
     pub declaration_digest: String,
+    /// Authored shared-workspace mode, pinned with the dispatch for join replay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_workspace: bool,
+    /// The wave is a cross-workflow call: the callee output maps back to the
+    /// caller resume step instead of a fanout join envelope.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cross_workflow: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callee: Option<PinnedCallee>,
+    /// External dispatch depth; legacy v2 metadata omits this at depth one.
+    #[serde(
+        default = "default_external_depth",
+        skip_serializing_if = "is_default_external_depth"
+    )]
+    pub depth: u32,
+    /// Canonical SHA-256 digest of the parent dispatch's pinned callee chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pin_digest: Option<String>,
 }
 
 /// Digest and size of a selected accepted step output, without its value.
@@ -112,7 +171,24 @@ impl LocalFanoutDispatch {
     pub fn from_metadata(value: &Value) -> Result<Self, StoreError> {
         let dispatch: Self =
             serde_json::from_value(value.clone()).map_err(|_| StoreError::InvocationConflict)?;
+        // External fanout keeps its own bound; a local wave may run inside a
+        // cross-workflow callee and therefore inherits that deeper bound.
+        let maximum = if dispatch.callee.is_some() && !dispatch.cross_workflow {
+            MAX_EXTERNAL_DEPTH
+        } else {
+            MAX_CROSS_WORKFLOW_DEPTH
+        };
         if dispatch.dispatch_version != 2
+            || (dispatch.cross_workflow && dispatch.callee.is_none())
+            || !(1..=maximum).contains(&dispatch.depth)
+            || (dispatch.depth == 1 && dispatch.parent_pin_digest.is_some())
+            || (dispatch.depth > 1 && dispatch.parent_pin_digest.is_none())
+            || dispatch.parent_pin_digest.as_ref().is_some_and(|digest| {
+                digest.len() != 64
+                    || !digest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
             || dispatch.callee.as_ref().is_some_and(|callee| {
                 callee.authority.is_empty()
                     || callee.definition_digest.len() != 64
@@ -258,6 +334,43 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_depth_defaults_and_validates_parent_pin_digest() {
+        let metadata = json!({"groupId":"g", "index":0, "dispatchVersion":2, "branchId":"b", "dependsOn":[], "preCompletedDependsOn":[], "completedBranchIdsDigest":null, "itemVariable":null, "variablesDigest":"v", "stepOutputs":[], "declarationDigest":"d"});
+        let legacy = LocalFanoutDispatch::from_metadata(&metadata).unwrap();
+        assert_eq!(legacy.depth, 1);
+        assert_eq!(legacy.to_metadata(), metadata);
+        let mut nested = metadata;
+        nested["depth"] = json!(2);
+        assert!(LocalFanoutDispatch::from_metadata(&nested).is_err());
+        nested["parentPinDigest"] = json!("a".repeat(64));
+        assert_eq!(
+            LocalFanoutDispatch::from_metadata(&nested)
+                .unwrap()
+                .to_metadata(),
+            nested
+        );
+        // A local wave may run inside a cross-workflow callee.
+        nested["depth"] = json!(MAX_CROSS_WORKFLOW_DEPTH + 1);
+        assert!(LocalFanoutDispatch::from_metadata(&nested).is_err());
+        nested["depth"] = json!(MAX_EXTERNAL_DEPTH + 1);
+        assert!(LocalFanoutDispatch::from_metadata(&nested).is_ok());
+        nested["callee"] = json!({"workflowId":"w", "definitionDigest":"a".repeat(64), "authority":"o", "entryStepId":"e"});
+        assert!(LocalFanoutDispatch::from_metadata(&nested).is_err());
+        nested["crossWorkflow"] = json!(true);
+        assert!(
+            LocalFanoutDispatch::from_metadata(&nested)
+                .unwrap()
+                .cross_workflow
+        );
+        nested.as_object_mut().unwrap().remove("callee");
+        assert!(LocalFanoutDispatch::from_metadata(&nested).is_err());
+        nested.as_object_mut().unwrap().remove("crossWorkflow");
+        nested["depth"] = json!(2);
+        nested["parentPinDigest"] = json!("A".repeat(64));
+        assert!(LocalFanoutDispatch::from_metadata(&nested).is_err());
+    }
+
+    #[test]
     fn callee_journal_preserves_legacy_and_canonicalizes_pinned_identity() {
         let entry = StepId::new("entry").unwrap();
         let join = StepId::new("join").unwrap();
@@ -291,5 +404,26 @@ mod tests {
             dispatch_digest(&json!({"b": 2, "a": 1})),
             "43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777"
         );
+    }
+
+    #[test]
+    fn digest_renders_floats_as_shortest_roundtrip_text() {
+        // Defect P2: REAL-to-text rendering must not depend on a SQLite build; Rust
+        // renders the shortest round-trip form, so the digest bytes are stable.
+        for (value, text) in [
+            (0.1_f64, "0.1"),
+            (1e21_f64, "1e+21"),
+            (1.000_000_000_000_000_2_f64, "1.0000000000000002"),
+        ] {
+            let json_value = json!({ "v": value });
+            let expected = format!("{{\"v\":{text}}}");
+            assert_eq!(serde_json::to_string(&json_value).expect("json"), expected);
+            let digest: String = ring::digest::digest(&ring::digest::SHA256, expected.as_bytes())
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            assert_eq!(dispatch_digest(&json_value), digest);
+        }
     }
 }

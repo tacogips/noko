@@ -8,10 +8,13 @@ platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
 [[startup]]
 name = "serve"
 executable = "noko-s3"
+args = ["serve"]
+host_scopes = []
 
 [[actions]]
 name = "check"
 executable = "noko-s3"
+args = ["check"]
 workflow_ids = ["noko/s3-check"]
 host_scopes = []
 

@@ -69,6 +69,70 @@ pub fn resolve_inbox(snapshot: &SessionSnapshot, step: &StepId) -> Result<Value,
     Ok(Value::Object(result))
 }
 
+/// Inputs a prompt renderer receives for one step, as Riela composes them.
+///
+/// `requestVariables` are the session variables. `resolvedInput` merges the
+/// payload keys of the step's messages in creation order and adds the
+/// `_rielaInput` envelope. Unlike [`resolve_inbox`] nothing is deduplicated;
+/// the renderer applies its own prompt view.
+pub fn resolve_prompt_input(
+    snapshot: &SessionSnapshot,
+    step: &StepId,
+) -> Result<Value, InboxError> {
+    if !snapshot.variables.is_object() {
+        return Err(InboxError::InvalidVariables);
+    }
+    let mut selected: Vec<_> = snapshot
+        .messages
+        .iter()
+        .filter(|message| &message.to_step_id == step)
+        .collect();
+    selected.sort_by(|a, b| {
+        a.created_order
+            .cmp(&b.created_order)
+            .then_with(|| a.communication_id.cmp(&b.communication_id))
+    });
+    let mut merged = Map::new();
+    let mut sources = Vec::<&str>::new();
+    let mut ids = Vec::new();
+    let mut messages = Vec::new();
+    for message in selected {
+        ids.push(json!(message.communication_id));
+        if !sources.contains(&message.from_step_id.as_str()) {
+            sources.push(message.from_step_id.as_str());
+        }
+        if let Some(payload) = message.payload.as_object() {
+            merged.extend(payload.clone());
+        }
+        let mut entry = json!({
+            "communicationId": message.communication_id,
+            "workflowExecutionId": snapshot.session_id,
+            "sourceStepExecutionId": message.source_step_execution_id,
+            "deliveryKind": message.delivery_kind,
+            "lifecycleStatus": message.lifecycle_status,
+            "createdOrder": message.created_order,
+            "fromStepId": message.from_step_id,
+            "toStepId": message.to_step_id,
+            "payload": message.payload,
+        });
+        if let Some(condition) = &message.transition_condition {
+            entry["transitionCondition"] = json!(condition);
+        }
+        messages.push(entry);
+    }
+    let mut envelope = Map::new();
+    envelope.insert("workflowExecutionId".into(), json!(snapshot.session_id));
+    envelope.insert("stepId".into(), json!(step));
+    envelope.insert("communicationIds".into(), Value::Array(ids));
+    envelope.insert("sourceStepIds".into(), json!(sources));
+    if let Some(latest) = messages.last() {
+        envelope.insert("latest".into(), latest.clone());
+    }
+    envelope.insert("messages".into(), Value::Array(messages));
+    merged.insert("_rielaInput".into(), Value::Object(envelope));
+    Ok(json!({"requestVariables": snapshot.variables, "resolvedInput": merged}))
+}
+
 pub use noko_workflow::review_finding::ReviewFinding;
 /// Select a step inbox for projection.
 #[derive(Debug, Clone)]

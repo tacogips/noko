@@ -1,4 +1,8 @@
 //! Review gate parsing and canonical finding fingerprints.
+//!
+//! [`parse_gate`] backs the read-only gate views over trusted review receipts
+//! (`session gates` and the GraphQL loop views). It never drives routing; the
+//! runtime projection is [`crate::gate_visit`].
 use crate::{AcceptWhen, BlockingFinding, GateDecision, GateResult, ReviewFinding, SeverityCounts};
 use serde_json::Value;
 

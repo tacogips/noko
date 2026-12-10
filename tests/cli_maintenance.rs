@@ -14,6 +14,7 @@ fn run(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_noko"))
         .args(args)
         .env("HOME", &home)
+        .env("NOKO_STATE_DIR", home.join("state"))
         .current_dir(&home)
         .output()
         .expect("run noko")
@@ -316,7 +317,7 @@ fn memory_catalog_operations_execute() {
         "one",
     ]);
     let id = saved["recordId"].as_i64().unwrap().to_string();
-    for operation in ["load", "search", "metadata", "tags", "related-ids"] {
+    for operation in ["load", "search", "tags", "related-ids"] {
         let value = invoke(&[
             "memory",
             operation,
@@ -326,7 +327,12 @@ fn memory_catalog_operations_execute() {
             "--record-id",
             &id,
         ]);
-        assert!(value.is_array());
+        let key = match operation {
+            "tags" => "tags",
+            "related-ids" => "relatedIds",
+            _ => "records",
+        };
+        assert!(value[key].is_array());
     }
     invoke(&[
         "memory",
@@ -340,7 +346,7 @@ fn memory_catalog_operations_execute() {
         "{\"value\":2}",
     ]);
     let history = invoke(&["memory", "history", "m", "--record-id", &id]);
-    assert_eq!(history.as_array().unwrap().len(), 2);
+    assert_eq!(history["versions"].as_array().unwrap().len(), 2);
     let shown = invoke(&[
         "memory",
         "show-version",
@@ -381,18 +387,159 @@ fn memory_catalog_operations_execute() {
         "--expected-head-version",
         "2",
     ]);
-    let retired = invoke(&[
+    let metadata = invoke(&[
+        "memory",
+        "metadata",
+        "m",
+        "--memory-root",
+        home.path().to_str().unwrap(),
+    ]);
+    assert_eq!(metadata["memoryId"], "m");
+    assert_eq!(
+        metadata["databasePath"],
+        home.path().join("m.sqlite").to_str().unwrap()
+    );
+    let rejected = run(
+        home.path(),
+        &[
+            "memory",
+            "retire-history",
+            "m",
+            "--record-id",
+            &id,
+            "--through-version",
+            "1",
+            "--expected-head-version",
+            "3",
+        ],
+    );
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("explicit absolute --memory-root"));
+    let scoped = [
         "memory",
         "retire-history",
         "m",
+        "--memory-root",
+        "relative",
         "--record-id",
         &id,
+        "--workflow-id",
+        "w",
+        "--node-id",
+        "n",
+        "--tag",
+        "one",
         "--through-version",
         "1",
         "--expected-head-version",
         "3",
+    ];
+    let relative = run(home.path(), &scoped);
+    assert_eq!(relative.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&relative.stderr).contains("explicit absolute --memory-root"));
+    let history_before = invoke(&["memory", "history", "m", "--record-id", &id]);
+    assert_eq!(history_before["versions"].as_array().unwrap().len(), 3);
+    let history_after = invoke(&["memory", "history", "m", "--record-id", &id]);
+    assert_eq!(history_after, history_before);
+}
+
+#[test]
+fn memory_retirement_enforces_complete_scope_atomically() {
+    let home = TempDir::new().unwrap();
+    let root = home
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(".noko/nokoapp/memory");
+    let root = root.to_str().unwrap();
+    let call = |args: &[&str]| run(home.path(), args);
+    let saved = call(&[
+        "memory",
+        "save",
+        "m",
+        "--workflow-id",
+        "w",
+        "--node-id",
+        "n",
+        "--tag",
+        "one",
+        "--payload-json",
+        "1",
     ]);
-    assert_eq!(retired, 1);
+    success(&saved);
+    let saved: serde_json::Value = serde_json::from_slice(&saved.stdout).unwrap();
+    let id = saved["recordId"].as_i64().unwrap().to_string();
+    success(&call(&[
+        "memory",
+        "update",
+        "m",
+        "--workflow-id",
+        "w",
+        "--record-id",
+        &id,
+        "--tag",
+        "one",
+        "--payload-json",
+        "2",
+    ]));
+    let args = [
+        "memory",
+        "retire-history",
+        "m",
+        "--memory-root",
+        root,
+        "--record-id",
+        &id,
+        "--workflow-id",
+        "w",
+        "--node-id",
+        "n",
+        "--tag",
+        "one",
+        "--expected-head-version",
+        "2",
+        "--through-version",
+        "1",
+    ];
+    let mut mismatch = args;
+    mismatch[11] = "other";
+    assert!(!call(&mismatch).status.success());
+    let history = || {
+        let output = call(&["memory", "history", "m", "--record-id", &id]);
+        success(&output);
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(history()["versions"].as_array().unwrap().len(), 2);
+    let mut preview = args.to_vec();
+    preview.push("--dry-run");
+    success(&call(&preview));
+    assert_eq!(history()["versions"].as_array().unwrap().len(), 2);
+    success(&call(&args));
+    assert_eq!(history()["versions"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn cache_keys_initializes_an_empty_store() {
+    let home = TempDir::new().unwrap();
+    let cache_root = home.path().join("cache-root");
+    let output = run(
+        home.path(),
+        &[
+            "cache",
+            "keys",
+            "new",
+            "--scope",
+            "scope",
+            "--cache-root",
+            cache_root.to_str().unwrap(),
+        ],
+    );
+    success(&output);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        serde_json::json!([])
+    );
+    assert!(cache_root.join("new.cache.sqlite").is_file());
 }
 
 fn cache_catalog_operations_execute() {
@@ -411,7 +558,10 @@ fn cache_catalog_operations_execute() {
     let payload = payload.to_str().unwrap();
     let ids = ids.to_str().unwrap();
     let references = references.to_str().unwrap();
-    invoke(&["cache", "configure", "c"]);
+    let configured = invoke(&["cache", "configure", "c"]);
+    assert_eq!(configured["deletedCount"], 0);
+    assert_eq!(configured["results"], serde_json::json!([]));
+    assert_eq!(configured["stats"]["entryCount"], 0);
     let timestamp = chrono::Utc::now().to_rfc3339();
     invoke(&[
         "cache",
@@ -470,7 +620,9 @@ fn cache_catalog_operations_execute() {
     ]);
     assert_eq!(deleted["deletedCount"], 1);
     let pruned = invoke(&["cache", "prune", "c"]);
-    assert_eq!(pruned["entryCount"], 0);
+    assert_eq!(pruned["deletedCount"], 0);
+    assert_eq!(pruned["results"], serde_json::json!([]));
+    assert_eq!(pruned["stats"]["entryCount"], 0);
 }
 
 #[test]
@@ -487,15 +639,39 @@ fn maintenance_errors_and_group_help() {
     for args in [
         &["gc", "--dry-run=false"][..],
         &["storage", "compact", "--apply=true"][..],
-        &["gc", "--output", "text"][..],
         &["storage", "compact", "--max-batch", "1"][..],
         &["cache", "configure", "c", "--ttl-seconds", "0"][..],
     ] {
         assert_eq!(run(home.path(), args).status.code(), Some(2));
     }
+    for args in [
+        &["storage", "container", "--keep-storage-mib", "1"][..],
+        &[
+            "storage",
+            "container",
+            "--reclaim",
+            "--keep-storage-mib",
+            "0",
+        ][..],
+        &[
+            "storage",
+            "container",
+            "--reclaim",
+            "--keep-storage-mib",
+            "10485761",
+        ][..],
+        &["storage", "container", "--output", "xml"][..],
+    ] {
+        assert_eq!(run(home.path(), args).status.code(), Some(2));
+    }
     let output = run(home.path(), &["storage", "container"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("deferred to IMPL-11"));
+    success(&output);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["diagnostics"]
+            .to_string()
+            .contains("no container runtime found")
+    );
 }
 
 #[test]
@@ -530,4 +706,153 @@ fn memory_head_conflict_is_runtime_failure() {
     );
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("conflict"));
+}
+
+#[test]
+fn container_storage_low_capacity_exits_three_after_report() {
+    let home = TempDir::new().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        .args(["storage", "container"])
+        .env("HOME", home.path().canonicalize().unwrap())
+        .env("PATH", "/nonexistent")
+        .env("NOKO_CONTAINER_MIN_FREE_MIB", "10485760000")
+        .env_remove("NOKO_CONTAINER_BUILD_CACHE_BUDGET_MIB")
+        .env_remove("NOKO_CONTAINER_COMMAND_TIMEOUT_SECONDS")
+        .current_dir(home.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["status"], "low");
+    assert!(
+        report["diagnostics"]
+            .to_string()
+            .contains("no container runtime found")
+    );
+}
+
+#[test]
+fn container_storage_text_output_is_readable() {
+    let home = TempDir::new().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        .args(["storage", "container", "--output", "text"])
+        .env("HOME", home.path().canonicalize().unwrap())
+        .env("PATH", "/nonexistent")
+        .env_remove("NOKO_CONTAINER_MIN_FREE_MIB")
+        .env_remove("NOKO_CONTAINER_BUILD_CACHE_BUDGET_MIB")
+        .env_remove("NOKO_CONTAINER_COMMAND_TIMEOUT_SECONDS")
+        .current_dir(home.path())
+        .output()
+        .unwrap();
+    success(&output);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.starts_with("Container storage: "));
+    assert!(text.contains("bytes available"));
+    assert!(text.contains("no container runtime found"));
+    assert!(!text.contains("\"capacity\":"));
+}
+
+#[test]
+fn container_storage_project_policy_overrides_user_policy() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    for (root, text) in [
+        (
+            home.path(),
+            "[container_storage]\nminimum_free_mib=10\nbuild_cache_budget_mib=30\ncommand_timeout_seconds=90\n",
+        ),
+        (project.path(), "[container_storage]\nminimum_free_mib=20\n"),
+    ] {
+        let config = root.join(".noko/config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::set_permissions(
+            config.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        std::fs::write(&config, text).unwrap();
+        std::fs::set_permissions(
+            config,
+            std::fs::Permissions::from_mode(if root == project.path() { 0o644 } else { 0o600 }),
+        )
+        .unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        .args([
+            "storage",
+            "container",
+            "--working-dir",
+            project.path().to_str().unwrap(),
+        ])
+        .env("HOME", home.path().canonicalize().unwrap())
+        .env("NOKO_CONTAINER_BUILD_CACHE_BUDGET_MIB", "0")
+        .env_remove("NOKO_CONTAINER_MIN_FREE_MIB")
+        .env_remove("NOKO_CONTAINER_COMMAND_TIMEOUT_SECONDS")
+        .current_dir(home.path())
+        .output()
+        .unwrap();
+    success(&output);
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["policy"]["minimumFreeMiB"], 20);
+    assert!(value["policy"].get("buildCacheBudgetMiB").is_none());
+    assert_eq!(value["policy"]["commandTimeoutSeconds"], 90);
+}
+
+fn doctor_with_fake_bwrap(banner: &str) -> serde_json::Value {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempDir::new().unwrap();
+    let bin = home.path().canonicalize().unwrap().join("fakebin");
+    std::fs::create_dir(&bin).unwrap();
+    let script = bin.join("bwrap");
+    std::fs::write(&script, format!("#!/bin/sh\necho '{banner}'\n")).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let canonical = home.path().canonicalize().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        .args(["doctor", "--output", "json"])
+        .env("HOME", &canonical)
+        .env("NOKO_STATE_DIR", canonical.join("state"))
+        .env("PATH", &bin)
+        .current_dir(&canonical)
+        .output()
+        .expect("run noko");
+    success(&output);
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn doctor_reports_detected_bwrap_version_against_the_requirement() {
+    let old = doctor_with_fake_bwrap("bubblewrap 0.9.0");
+    assert_eq!(old["bubblewrap_version"]["required"], "0.13.1");
+    assert_eq!(old["bubblewrap_version"]["detected"], "bubblewrap 0.9.0");
+    assert_eq!(old["bubblewrap_version"]["satisfied"], false);
+    assert!(
+        old["bubblewrap_version"]["advice"]
+            .as_str()
+            .unwrap()
+            .contains("container sandbox backend")
+    );
+    let current = doctor_with_fake_bwrap("bubblewrap 0.13.1");
+    assert_eq!(current["bubblewrap_version"]["satisfied"], true);
+    assert!(current["bubblewrap_version"].get("advice").is_none());
+}
+
+#[test]
+fn gc_output_text_prints_a_human_summary() {
+    let home = TempDir::new().unwrap();
+    let receipts = home.path().join(".noko/nokoapp/events/receipts");
+    std::fs::create_dir_all(&receipts).unwrap();
+    let marker = receipts.join("receipt");
+    std::fs::write(&marker, "preserve").unwrap();
+    make_old(&marker);
+    let output = run(
+        home.path(),
+        &["gc", "--scope", "user", "--dry-run", "--output", "text"],
+    );
+    success(&output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.starts_with("gc (dry run)\n"), "{stdout}");
+    assert!(stdout.contains("would delete: 1"), "{stdout}");
+    assert!(serde_json::from_str::<serde_json::Value>(&stdout).is_err());
+    assert_eq!(std::fs::read(marker).unwrap(), b"preserve");
 }

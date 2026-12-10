@@ -13,6 +13,33 @@ pub(super) enum AppleConfigError {
     Verification(#[source] noko_sandbox::AppleAdmissionError),
 }
 
+/// The CLI that admission verifies: the only Apple Container runner a launch
+/// accepts. `None` when the operator has not enabled Apple Container.
+#[cfg(not(target_os = "macos"))]
+pub(super) fn configured_cli_path(
+    _ctx: &Composition,
+) -> Result<Option<std::path::PathBuf>, AppleConfigError> {
+    Ok(None)
+}
+
+/// The CLI that admission verifies: the only Apple Container runner a launch
+/// accepts. `None` when the operator has not enabled Apple Container.
+#[cfg(target_os = "macos")]
+pub(super) fn configured_cli_path(
+    ctx: &Composition,
+) -> Result<Option<std::path::PathBuf>, AppleConfigError> {
+    let Some(config) = configured(ctx)? else {
+        return Ok(None);
+    };
+    if !config.cli_path.is_absolute() {
+        return Err(AppleConfigError::Malformed);
+    }
+    // An absent binary is kept as written so that admission reports it.
+    Ok(Some(
+        config.cli_path.canonicalize().unwrap_or(config.cli_path),
+    ))
+}
+
 #[cfg(not(target_os = "macos"))]
 pub(super) async fn admission(
     _ctx: &Composition,
@@ -23,11 +50,7 @@ pub(super) async fn admission(
 }
 
 #[cfg(target_os = "macos")]
-pub(super) async fn admission(
-    ctx: &Composition,
-    runner: &dyn ProcessRunner,
-    cancel: CancellationToken,
-) -> Result<Option<Arc<noko_sandbox::AppleContainerAdmission>>, AppleConfigError> {
+fn configured(ctx: &Composition) -> Result<Option<noko_sandbox::AppleCliConfig>, AppleConfigError> {
     let path = ctx.home.join(".noko/config.toml");
     let check = noko_fsafe::OwnerCheck {
         want_dir: false,
@@ -76,10 +99,21 @@ pub(super) async fn admission(
         None => false,
         Some(value) => value.as_bool().ok_or(AppleConfigError::Malformed)?,
     };
-    let config = noko_sandbox::AppleCliConfig {
+    Ok(Some(noko_sandbox::AppleCliConfig {
         cli_path: cli_path.into(),
         allowed_versions: versions,
         trust_admin_group,
+    }))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) async fn admission(
+    ctx: &Composition,
+    runner: &dyn ProcessRunner,
+    cancel: CancellationToken,
+) -> Result<Option<Arc<noko_sandbox::AppleContainerAdmission>>, AppleConfigError> {
+    let Some(config) = configured(ctx)? else {
+        return Ok(None);
     };
     let verified =
         noko_sandbox::AppleContainerAdmission::verify_cli(&config, runner, cancel.clone())
@@ -125,6 +159,7 @@ mod tests {
 
     fn context(root: &Path) -> Composition {
         Composition {
+            parity_overrides: Default::default(),
             env: Default::default(),
             home: root.to_path_buf(),
             cwd: root.to_path_buf(),

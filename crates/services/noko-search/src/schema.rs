@@ -3,8 +3,11 @@ use tantivy::schema::{
 };
 
 /// Current on-disk search schema version.
-// Version 2 invalidates indexes containing task work-item UUID topic facets.
-pub const SCHEMA_VERSION: u32 = 2;
+// Version 3 reindexes topicless documents with the local-owner facet.
+pub const SCHEMA_VERSION: u32 = 3;
+
+/// Authorization scope for documents without a topic.
+pub const LOCAL_OWNER_SCOPE: &str = "owner:local";
 
 #[derive(Clone, Copy)]
 pub(crate) struct SearchSchema {
@@ -51,8 +54,7 @@ impl SearchSchema {
     }
 }
 
-/// Encode an authorized topic as a facet. Topicless documents have no topic facet,
-/// and are therefore excluded unless a future policy defines explicit access.
+/// Encode an authorized topic or local-owner scope as a facet.
 #[must_use]
 pub fn topic_facet(value: &str) -> tantivy::schema::Facet {
     tantivy::schema::Facet::from_path(["topic", value])

@@ -1,0 +1,2 @@
+scope = "excluded"
+reason = "The deterministic scenario backend does not expose a backend session or follow-up sender to observe a nudge."

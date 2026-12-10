@@ -183,6 +183,9 @@ mod persona_router;
 #[path = "builtin_host/chat_reply.rs"]
 mod chat_reply;
 
+#[path = "builtin_host/callee.rs"]
+mod callee;
+
 #[tokio::test]
 #[ignore = "requires NOKO_TEST_LIVE_HOME_ASSISTANT=1 and a dedicated read-only test entity"]
 async fn live_home_assistant_read_only() {

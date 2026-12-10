@@ -1,0 +1,31 @@
+{
+  "baseline_digest": "ea0304a0177eeea8ef297b16a5e64115897798a96d3e317f115dbd4bd3418e64",
+  "evidence": {
+    "case_id": "feat-difference-0039",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 1,
+        "exit_class": "failure",
+        "stdout": "{\"error\":\"notFound(\\\"synthetic-missing\\\", [\\\"\\/tmp\\/noko-parity-26891-15\\/project\\/.riela\\/workflows\\/synthetic-missing\\/workflow.json not found\\\", \\\"\\/private\\/tmp\\/noko-parity-26891-15\\/home\\/.riela\\/workflows\\/synthetic-missing\\/workflow.json not found\\\", \\\"\\/tmp\\/noko-parity-26891-15\\/home\\/.riela\\/temporary-workflows\\/synthetic-missing\\/workflow.json not found\\\"])\",\"exitCode\":1,\"status\":\"failed\",\"target\":\"synthetic-missing\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "error": "notFound(\"synthetic-missing\", [\"${fixture}/.riela/workflows/synthetic-missing/workflow.json not found\", \"${home}/.riela/workflows/synthetic-missing/workflow.json not found\", \"${home}/.riela/temporary-workflows/synthetic-missing/workflow.json not found\"])",
+            "exitCode": 1,
+            "status": "failed",
+            "target": "synthetic-missing"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

@@ -109,6 +109,7 @@ pub(crate) fn validate(
         .any(|b| b.reservation.metadata.get("dispatchVersion").is_some());
     if versioned {
         let mut graph = Vec::with_capacity(wave.branches.len());
+        let mut shared_workspace = None;
         for branch in &wave.branches {
             let dispatch =
                 noko_session::LocalFanoutDispatch::from_metadata(&branch.reservation.metadata)?;
@@ -117,9 +118,11 @@ pub(crate) fn validate(
                 || dispatch.branch_id.is_empty()
                 || dispatch.branch_id.len() > 128
                 || dispatch.depends_on.len() > 255
+                || shared_workspace.is_some_and(|value| value != dispatch.shared_workspace)
             {
                 return Err(invalid());
             }
+            shared_workspace = Some(dispatch.shared_workspace);
             graph.push(noko_workflow::fanout::Branch {
                 id: dispatch.branch_id,
                 depends_on: dispatch.depends_on,
@@ -404,7 +407,11 @@ impl SqliteStore {
                         } else {
                             last.accepted_output.as_ref()
                         };
-                    if last.status != ExecutionStatus::Completed
+                    // A local branch may end at its join on an advisory failure.
+                    if (last.status != ExecutionStatus::Completed
+                        && (callee.is_some()
+                            || last.completes_root_without_output() != Some(true)
+                            || last.status != ExecutionStatus::Failed))
                         || output.is_none()
                         || receipt.output.as_ref() != output
                         || journal::list_by_parent(tx, &child.session_id)?

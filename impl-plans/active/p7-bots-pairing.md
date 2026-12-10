@@ -1,6 +1,6 @@
 # Phase 7 Bot Primitives, Model Catalog and Scope Policy
 
-**Status**: In Progress (D25-Trimmed — B3, B4, B6 superseded by Tailcat Node Bot mesh; retain B2, B5 and B7 for B2/B5; B1 deferred to extension waves)
+**Status**: Ready
 **Design Reference**: [Server and CLI design §§6–7, 9, 11–12](../../design-docs/specs/design-server-cli-bots-ask.md), [decisions D1–D25](../../design-docs/specs/decisions.md), [bot-drone orchestration](../../design-docs/specs/design-bot-drone-orchestration.md), [Tailcat P2P mesh](../../design-docs/specs/design-distributed-tailcat-p2p.md)
 **Created**: 2026-11-28  
 **Last Updated**: 2026-12-02
@@ -13,13 +13,13 @@ Implement the model catalog and exhaustive scope policy over the retained Phase 
 
 | ID | Deliverable | Depends on | Parallelizable | Status |
 |---|---|---|---|---|
-| B1 | Bot store, journal, board and memory (reusable primitives for Main Bot / Topics / Drones) | Foundation, session store | Yes | Deferred to Phase 7 extension waves |
+| B1 (P7-E10/P7-E11) | Bot store, journal, board and memory (reusable primitives for Main Bot / Topics / Drones) | Foundation, session store | Yes | Deferred to Phase 7 extension waves |
 | B2 | Model catalog (`noko-modelcatalog`) | Independent of B1 | Yes | Complete |
 | B3 | ~~Pairing address, identity and code lifecycle~~ | — | — | **SUPERSEDED (D25)** |
 | B4 | ~~Audit, activation and recovery (`rp1.` pairing)~~ | — | — | **SUPERSEDED (D25)** |
 | B5 | Scope policy and SDL bijection (over retained in-scope roots) | Phase 6 executable schema | Yes | Complete |
 | B6 | ~~Remote registry, routing and identity (`noko-remote`)~~ | — | — | **SUPERSEDED (D25)** |
-| B7 | Cross-process fault tests and integration (for B2 and B5 only) | B2, B5 | No | Catalog and retained scope covered; remaining fault tests unverified |
+| B7 (P7-E11 for B1) | Cross-process fault tests and integration (for B2 and B5 only) | B2, B5 | No | Catalog and retained scope covered; remaining fault tests unverified |
 
 B1, bot jobs, suggestions, and bot-specific interfaces and tests below belong to the extension waves and are retained as reference, not core B7 acceptance. AMB-01 is not ratified as written; the owner scope override supersedes it; B1 is in Phase 7 extension waves.
 
@@ -101,3 +101,21 @@ Plan authored; Rust implementation has not started. Dependencies and subsequent 
 ## 2026-12-02 evidence reconciliation
 
 B2: `target/IMPL-07/evidence/P7-04/nextest.log` records 16 passing catalog tests. B5 and the retained-scope portion of B7: `target/IMPL-07/evidence/P7-09/lean.log`, `P7-09/axioms.log`, `crates/services/noko-graphql/tests/retained_scope_policy.rs`, and `P7-11g/nextest.log` cover the retained policy. The broader fault-test criterion remains open pending specific evidence. Phase 7 core gates are in `P7-90/` and `P7-90-FIX1/`. Deferred to IMPL-11: GitRemoteRef synchronization, remote multi-client Main Bot access, non-CLI escalation channels, and declarative Sub tool setup. Lindera awaits an approved vendored dictionary.
+
+## Phase 7 extension mapping (2026-12-04)
+
+**B1**: P7-E10/P7-E11, **B7**: P7-E11 for B1. Composition belongs to the root package: `src/composition/{drones,bots,mesh,stores,relevance}.rs`. Extension implementation and the P7-E90 gate remain pending.
+
+## P7-E90-IMPL progress (2026-12-04)
+
+E90 implementation review leaves bot activity retention and injected-clock carry-overs open pending implementation and targeted verification. Static scan evidence: `target/IMPL-07/evidence/P7-E90-IMPL/static.log`. The quiescent P7-E90-GATE is separate and remains pending.
+
+The unused `noko-flock` dependency was removed. Targeted bot nextest and strict clippy passed; see `target/IMPL-07/evidence/P7-E90-IMPL/bot-dependency-nextest.log` and `bot-dependency-clippy.log`.
+
+## P7-E90-A progress (2026-12-04)
+
+Activity retention and field bounds, injected-clock waits, job ordering, board and memory assertions, and a migration hash pin were added. Bot nextest passed 50 tests, and strict clippy and format checks passed; see `target/IMPL-07/evidence/P7-E90-A/check-agent-bot-nextest-repair.log`, `check-agent-bot-clippy-repair.log`, and `check-agent-bot-fmt-repair.log`, all exit 0. The separate E90 gate remains pending.
+
+## P7-E90-GATE progress (2026-12-04)
+
+The quiescent gate checks passed, including workspace build, strict Clippy, locked offline nextest, extension and merge-gate tests, Hakari, audit, architecture, static checks, and both 20-run stress checks. Formal verification and formal registry, manifest, and replay checks passed after scoped coverage exclusions; see `target/IMPL-07/P7-E90/formal-review-repair-final.log` and `formal-registry-manifest-replay-verified.log`. Evidence and remaining follow-ups are recorded in `target/IMPL-07/nonblocking.md`; this gate does not complete outstanding feature or cross-platform parity work.

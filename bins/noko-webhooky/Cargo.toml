@@ -22,3 +22,5 @@ noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-wo
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+base64 = { workspace = true }
+ring = { workspace = true }

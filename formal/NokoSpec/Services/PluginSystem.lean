@@ -19,7 +19,8 @@ inductive ManifestSandboxField where | mode (value : SandboxMode) | noneRejected
 inductive WorkflowIdKind where | excluded | allowed deriving DecidableEq, BEq
 
 def isExcludedWorkflowId (s : String) : Bool :=
-  ["kaiba/", "noko/apple-", "riela/apple-", "riela/calendar-", "riela/event-"].any (·.isPrefixOf s)
+  ["kaiba/", "noko/apple-", "riela/apple-", "riela/calendar-", "riela/event-",
+    "vemna/apple-", "vemna/calendar-", "vemna/event-"].any (·.isPrefixOf s)
 
 def validPluginId (id : String) : Bool :=
   !id.isEmpty && id.length ≤ 63 && id.toList.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'z') || c == '-') &&
@@ -32,8 +33,15 @@ def validSlug (s : String) : Bool :=
 
 def validWorkflowId (s : String) : Bool :=
   !isExcludedWorkflowId s && (match s.splitOn "/" with
-  | [ns, slug] => (ns == "noko" || ns == "riela") && validSlug slug
+  | [ns, slug] => ["noko", "riela"].contains ns && validSlug slug &&
+      !slug.startsWith "apple-" &&
+      (ns != "riela" || !(slug.startsWith "calendar-" || slug.startsWith "event-"))
   | _ => false)
+
+example : validWorkflowId "foo/apple-x" = false := by native_decide
+example : validWorkflowId "other/run" = false := by native_decide
+example : validWorkflowId "noko/run" = true := by native_decide
+example : validWorkflowId "riela/report" = true := by native_decide
 
 def validExecutable (s : String) : Bool :=
   !s.isEmpty && !s.startsWith "/" && (s.splitOn "..").length == 1 &&
@@ -416,7 +424,8 @@ structure PluginExecConfig where
   deriving DecidableEq
 
 def effectiveExecConfig (userCfg projectCfg : PluginExecConfig) (offlineFlag : Bool) : PluginExecConfig :=
-  { deniedCommands := userCfg.deniedCommands ++ projectCfg.deniedCommands
+  { deniedCommands := projectCfg.deniedCommands.foldl
+      (fun rules rule => if rule ∈ rules then rules else rules ++ [rule]) userCfg.deniedCommands
     sandbox := userCfg.sandbox
     unsandboxedReleases := userCfg.unsandboxedReleases
     autoInstall := userCfg.autoInstall && projectCfg.autoInstall && !offlineFlag }
@@ -437,8 +446,17 @@ theorem effectiveExecConfig_project_cannot_relax_denials
     (vf : List String) (cmdName : String) (argv : List String)
     (h : isDeniedCommand userCfg vf cmdName argv = true) :
     isDeniedCommand (effectiveExecConfig userCfg projectCfg offline) vf cmdName argv = true := by
-  simp only [isDeniedCommand, effectiveExecConfig, List.any_append, Bool.or_eq_true]
-  exact Or.inl h
+  simp only [isDeniedCommand, effectiveExecConfig] at *
+  generalize userCfg.deniedCommands = rules at *
+  induction projectCfg.deniedCommands generalizing rules with
+  | nil => simpa using h
+  | cons rule rest ih =>
+    simp only [List.foldl_cons]
+    apply ih
+    split
+    · exact h
+    · simp only [List.any_append, Bool.or_eq_true]
+      exact Or.inl h
 
 theorem effectiveExecConfig_project_cannot_disable_sandbox
     (userCfg projectCfg : PluginExecConfig) (offline : Bool) :

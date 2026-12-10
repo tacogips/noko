@@ -1,7 +1,13 @@
 //! Trusted host transfer of an existing, credential-bound takeover into ingress.
 use super::{ClaimedWorkAttempt, QueuedWork, WorkAdmissionError, WorkExecutionError, WorkLauncher};
 use noko_session::{SessionSnapshot, StoreError};
-use noko_work::{ids::AttemptId, workstore::report::read_takeover_continuation};
+use noko_work::{
+    ids::AttemptId,
+    workstore::{
+        report::read_takeover_continuation,
+        takeover::{ReleaseInput, release_snapshotless},
+    },
+};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
@@ -63,8 +69,16 @@ impl WorkLauncher {
         {
             return Err(WorkAdmissionError::Unauthorized);
         }
-        self.store
-            .immediate_transaction(|tx| validate_takeover(tx, &attempt, now, false).map(|_| ()))?;
+        let evidence = self.store.immediate_transaction(|tx| {
+            validate_takeover(tx, &attempt, now, false)?;
+            predecessor_evidence(tx, &attempt)
+        })?;
+        // A refused successor is not queued, so it writes no session row, and
+        // the attempt and lease reserved for it are released.
+        if let Err(refusal) = self.preflight_callees(&attempt.workflow_name, evidence.as_ref()) {
+            self.release_refused_successor(&attempt, now)?;
+            return Err(refusal);
+        }
         let (result, receiver) = tokio::sync::oneshot::channel();
         permit.send(QueuedWork {
             predecessor: None,
@@ -74,6 +88,49 @@ impl WorkLauncher {
         });
         Ok(receiver)
     }
+
+    /// Fence the snapshotless successor and return its task and handover to the
+    /// state before the takeover, so a repaired graph can be taken over again.
+    fn release_refused_successor(
+        &self,
+        attempt: &ClaimedWorkAttempt,
+        now: noko_clock::InstantUtc,
+    ) -> Result<(), WorkAdmissionError> {
+        let id = AttemptId::new(&attempt.binding.attempt_id)
+            .map_err(|_| WorkAdmissionError::Unauthorized)?;
+        self.store.immediate_transaction(|tx| {
+            release_snapshotless(
+                tx,
+                ReleaseInput {
+                    attempt_id: &id,
+                    fence: attempt.binding.fence,
+                    lease_credential: &attempt.credential,
+                    now,
+                },
+            )
+            .map_err(|error| StoreError::Backend(format!("refused successor release: {error}")))
+        })?;
+        Ok(())
+    }
+}
+
+/// The workflow evidence the predecessor was admitted with. The successor
+/// inherits it, so an unbound launcher can see that it calls other workflows.
+fn predecessor_evidence(
+    tx: &noko_store_sqlite::Tx<'_>,
+    attempt: &ClaimedWorkAttempt,
+) -> Result<Option<serde_json::Value>, StoreError> {
+    let evidence: Option<String> = tx
+        .connection()
+        .query_row(
+            "SELECT json_extract(d.admission_json,'$.workflowEvidence') FROM work_attempts a JOIN work_attempts s ON s.attempt_id=json_extract(a.payload_json,'$.entry.fromAttemptId') JOIN workflow_execution_admissions d ON d.session_id=s.session_id WHERE a.attempt_id=?1",
+            [&attempt.binding.attempt_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| StoreError::InvocationConflict)?;
+    evidence
+        .map(|evidence| serde_json::from_str(&evidence).map_err(|_| StoreError::InvocationConflict))
+        .transpose()
 }
 
 /// Check the exact durable successor, owner, placement, and admission evidence.

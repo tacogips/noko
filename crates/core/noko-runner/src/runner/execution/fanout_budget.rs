@@ -12,7 +12,7 @@ fn epoch(snapshot: &SessionSnapshot) -> u64 {
         .unwrap_or(0)
 }
 
-pub(super) fn effective_maximum(base: u64, child: &SessionSnapshot) -> u64 {
+pub(crate) fn effective_maximum(base: u64, child: &SessionSnapshot) -> u64 {
     base.saturating_mul(epoch(child).saturating_add(1))
 }
 
@@ -28,7 +28,12 @@ pub(super) fn on_budget_exhausted(snapshot: &mut SessionSnapshot, is_local_fanou
             json!({"reason": "maxStepsExceeded", "epoch": epoch});
     } else {
         snapshot.status = SessionStatus::Failed;
-        snapshot.failure_kind = Some(if is_local_fanout_child {
+        // A cross-workflow callee has no resume epoch: it fails its caller.
+        let cross_callee = snapshot
+            .metadata
+            .get(noko_session::CROSS_WORKFLOW_CALLEE_KEY)
+            == Some(&Value::Bool(true));
+        snapshot.failure_kind = Some(if is_local_fanout_child || cross_callee {
             FailureKind::BudgetExceeded
         } else {
             FailureKind::MaxStepsExceeded

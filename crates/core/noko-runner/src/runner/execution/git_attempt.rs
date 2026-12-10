@@ -36,6 +36,37 @@ pub(super) fn validate(
     }
 }
 
+/// A fresh claimed attempt is staged and settled under its claim. A re-entry
+/// belongs to the store that adopted the interrupted attempt.
+pub(super) fn lineage<'a>(
+    store: &'a dyn noko_session::SessionStore,
+    claim: Option<&'a dyn noko_session::ClaimedSessionStore>,
+    reentry: bool,
+) -> Option<&'a dyn noko_session::GitFinalizationStore> {
+    match claim {
+        Some(claim) if !reentry => claim.git_finalization(),
+        _ => store.git_finalization_store(),
+    }
+}
+
+/// Record the route of a claimed git step, which is dispatched outside
+/// `execute_claimed_owned`.
+pub(super) fn record_route(
+    runtime: &super::SequentialRun<'_>,
+    claim: Option<&dyn noko_session::ClaimedSessionStore>,
+    step: &ValidatedStep,
+    snapshot: &SessionSnapshot,
+    execution: &ExecutionId,
+) -> Result<(), super::SequentialRunError> {
+    if let Some(claim) = claim {
+        runtime
+            .driver
+            .record_git_route(step, snapshot, execution, claim)
+            .map_err(super::SequentialRunError::Step)?;
+    }
+    Ok(())
+}
+
 type DispatchResult = Result<
     (
         super::StagedStepOutput,
@@ -56,21 +87,27 @@ pub(super) fn classify(
     }
     Ok(match result {
         Ok((
-            _,
+            staged,
             Some(
                 disposition @ (GitDisposition::NoEffect
                 | GitDisposition::StoppedUnknown
                 | GitDisposition::Ambiguous),
             ),
-        )) => (
-            Err(super::StepFailure {
-                kind: noko_session::FailureKind::PolicyBlocked,
-                message: "Git finalization did not produce a committed result".into(),
-                rerun_restart: None,
-                teardown: Some(crate::attempt::TeardownResult::NotRequired),
-            }),
-            Some(disposition),
-        ),
+        )) => {
+            let mut message = "Git finalization did not produce a committed result".to_owned();
+            if let Some(reason) = staged.accepted_output.as_str() {
+                message = format!("{message}: {reason}");
+            }
+            (
+                Err(super::StepFailure {
+                    kind: noko_session::FailureKind::PolicyBlocked,
+                    message,
+                    rerun_restart: None,
+                    teardown: Some(crate::attempt::TeardownResult::NotRequired),
+                }),
+                Some(disposition),
+            )
+        }
         other => (other, None),
     })
 }
@@ -97,6 +134,15 @@ mod tests {
         let (result, disposition) = classify(refusal(), false).unwrap();
         assert!(result.is_err());
         assert_eq!(disposition, Some(GitDisposition::NoEffect));
+        let mut explained = refusal();
+        if let Ok((staged, _)) = &mut explained {
+            staged.accepted_output = "synthetic reason".into();
+        }
+        let (result, _) = classify(explained, false).unwrap();
+        assert!(matches!(
+            result,
+            Err(failure) if failure.message.ends_with("committed result: synthetic reason")
+        ));
         assert!(matches!(
             classify(refusal(), true),
             Err(super::super::SequentialRunError::AmbiguousAttempt)

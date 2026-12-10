@@ -8,17 +8,34 @@ import Oracle.Groups.ServicesPlatform.Registry
 import Oracle.Groups.PluginsGP.Registry
 import Oracle.Groups.PluginsSWA.Registry
 
+import Oracle.Groups.PluginsPdf.Registry
+import Oracle.Groups.PluginsApple.Registry
+import Oracle.Groups.PluginsStorage.Registry
+import Oracle.Groups.PluginsSocial.Registry
+import Oracle.Groups.PluginsMessaging.Registry
+import Oracle.Groups.PluginsWeb.Registry
+
 namespace Oracle
 open Lean
 
-def table : List OracleEntry := Groups.Foundation.entries ++ Groups.Core.entries ++
-  Groups.Common.entries ++
-  Groups.Runtime.entries ++
-  Groups.AgentsProtocol.entries ++
-  Groups.ServicesAdmission.entries ++
-  Groups.ServicesPlatform.entries ++
-  Groups.PluginsGP.entries ++
-  Groups.PluginsSWA.entries
+def groupTable : List (String × List OracleEntry) :=
+  [("Foundation", Groups.Foundation.entries),
+   ("Core", Groups.Core.entries),
+   ("Common", Groups.Common.entries),
+   ("Runtime", Groups.Runtime.entries),
+   ("AgentsProtocol", Groups.AgentsProtocol.entries),
+   ("ServicesAdmission", Groups.ServicesAdmission.entries),
+   ("ServicesPlatform", Groups.ServicesPlatform.entries),
+   ("PluginsGP", Groups.PluginsGP.entries),
+   ("PluginsSWA", Groups.PluginsSWA.entries),
+   ("PluginsPdf", Groups.PluginsPdf.entries),
+   ("PluginsApple", Groups.PluginsApple.entries),
+   ("PluginsStorage", Groups.PluginsStorage.entries),
+   ("PluginsSocial", Groups.PluginsSocial.entries),
+   ("PluginsMessaging", Groups.PluginsMessaging.entries),
+   ("PluginsWeb", Groups.PluginsWeb.entries)]
+
+def table : List OracleEntry := groupTable.flatMap Prod.snd
 
 def registry : List (String × String) := table.map fun e => (e.module, e.fn)
 

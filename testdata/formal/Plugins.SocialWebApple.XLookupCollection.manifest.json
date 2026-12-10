@@ -1,0 +1,20 @@
+{
+  "module": "Plugins.SocialWebApple.XLookupCollection",
+  "seeds": {
+    "dispatches": "acf45417e0d8ef5ff6f05e0d6ce059ec",
+    "pendingIds": "d60532f3ac2f7983fdc699bf1b0516b9",
+    "returnedIds": "14560c4b62c65b216369c1867d563cec"
+  },
+  "counts": {
+    "dispatches": 39,
+    "pendingIds": 200,
+    "returnedIds": 200
+  },
+  "vectorsSha256": "607bc92eb2d50c3fcb44ec72b3568d810108c18a90bb1ab71e833eeb2e2719de",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_swa/x_lookup_collection.rs": "182acd27cce6811e40b93381f514af699e02c08f8a3e6f284971b8f109fc925e",
+    "formal/NokoSpec/Plugins/SocialWebApple/XLookupCollection.lean": "7f6b57ba2cf16d291fb358f0cfd74a51993c15a24a9605caf207f90a3d7962c3",
+    "formal/Oracle/Groups/PluginsSWA/Codecs/XLookupCollection.lean": "e5a385a2d9ae8de1914874f95e06cd6a8b49cfa427b402bfc9ef4fc90c107a22",
+    "formal/Oracle/Groups/PluginsSWA/XLookupCollection.lean": "88347981287dd86bb774931e70fd3ba732154dfe7f3a7a8bad8c429af79037cb"
+  }
+}

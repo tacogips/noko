@@ -1,0 +1,31 @@
+{
+  "answers": {
+    "answer": {
+      "confidence": 0.99416872746532,
+      "legend": {
+        "0": "cold",
+        "1": "warm"
+      },
+      "probabilities": {
+        "0": 0.0029156362673399766,
+        "1": 0.9970843637326602
+      },
+      "score": 0.9970843637326602,
+      "type": "score"
+    }
+  },
+  "id": "gen-dec-RECORDED-score",
+  "model": "perplexity/pplx-decider-flash-v1.3-20261112",
+  "provider": "Perplexity",
+  "usage": {
+    "cost": 0,
+    "cost_details": {
+      "upstream_inference_completions_cost": 0,
+      "upstream_inference_cost": 0,
+      "upstream_inference_prompt_cost": 0
+    },
+    "input_tokens": 72,
+    "is_byok": false,
+    "output_tokens": 1
+  }
+}

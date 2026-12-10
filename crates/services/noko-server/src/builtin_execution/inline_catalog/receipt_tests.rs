@@ -245,6 +245,9 @@ impl StepExecutionDriver for Ports {
     }
 }
 impl NativeHost for Ports {
+    fn allow_legacy_unqualified_inputs(&self) -> bool {
+        true
+    }
     fn inputs(&self, _: &NodeId) -> Result<NativeInputs, ExecutionRejection> {
         unreachable!()
     }
@@ -319,7 +322,11 @@ fn production_catalog_factory_reads_exact_persisted_receipt() {
     let catalog = Arc::new(Catalog::new(root.join("project"), root.clone(), registry));
     let factory = Arc::new(InlineCatalogFactory {
         catalog,
-        selectors: Default::default(),
+        selectors: [(
+            "sample".into(),
+            (pin.origin_id.clone(), WorkflowId::new("sample").unwrap()),
+        )]
+        .into(),
         plugins: noko_workflow::validate::PluginCatalog {
             allowed: Default::default(),
         },
@@ -337,6 +344,40 @@ fn production_catalog_factory_reads_exact_persisted_receipt() {
             inputs: Default::default(),
         },
     });
+    struct Instances;
+    impl TrustedInstanceProvider for Instances {
+        fn apply(
+            &self,
+            identity: &str,
+            _: &mut TrustedWorkflow,
+        ) -> Result<String, ExecutionRejection> {
+            if identity != "canonical" {
+                return Err(invalid());
+            }
+            Ok("a".repeat(64))
+        }
+    }
+    let instances = InstanceCatalogFactory {
+        base: factory.clone(),
+        instances: Arc::new(Instances),
+    };
+    let (_, digest) = instances
+        .resolve_with_instance_digest("sample", Some("canonical"))
+        .unwrap();
+    assert_eq!(
+        digest.as_deref(),
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+    assert!(
+        instances
+            .resolve_with_instance_digest("sample", Some("alias"))
+            .is_err()
+    );
+    assert!(
+        instances
+            .resolve_with_instance_digest("sample", Some(""))
+            .is_err()
+    );
     let composed = catalog_execution_factory(factory, Arc::new(Ports), host.ports).unwrap();
     assert_eq!(composed.pin_receipt(&operation).unwrap(), Some(receipt));
     let mut forged = operation.clone();

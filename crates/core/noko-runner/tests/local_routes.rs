@@ -138,10 +138,6 @@ impl Harness {
         }
     }
 
-    fn driver(&self, changed: bool, output: Value) -> DispatchDriver {
-        self.driver_definition(definition(changed), output)
-    }
-
     fn driver_definition(&self, definition: WorkflowDefinition, output: Value) -> DispatchDriver {
         self.unbound_driver(definition, output)
             .with_local_routes(&self.payloads)
@@ -205,11 +201,23 @@ impl Harness {
         resume: bool,
         output: Value,
     ) -> Result<SessionSnapshot, SequentialRunError> {
-        let driver = self.driver(changed, output);
+        self.run_definition(store, session, definition(changed), resume, output)
+            .await
+    }
+
+    async fn run_definition(
+        &self,
+        store: &dyn SessionStore,
+        session: &SessionId,
+        definition: WorkflowDefinition,
+        resume: bool,
+        output: Value,
+    ) -> Result<SessionSnapshot, SequentialRunError> {
+        let driver = self.driver_definition(definition.clone(), output);
         WorkflowRunner::default()
             .run_sequential(
                 PreflightRequest {
-                    definition: definition(changed),
+                    definition,
                     payloads: &self.payloads,
                     fresh: !resume,
                     resume,
@@ -423,12 +431,7 @@ fn unsupported_fanout_is_rejected_when_binding_local_routes() {
         (
             "writeOwnership",
             json!({"mode":"read-only"}),
-            "write_ownership",
-        ),
-        (
-            "changeTracking",
-            json!({"pathsFrom":"/paths"}),
-            "change_tracking",
+            "write_ownership_read_only_violated",
         ),
         ("concurrency", json!(2), "concurrency_requires_read_only"),
     ] {
@@ -443,12 +446,12 @@ fn unsupported_fanout_is_rejected_when_binding_local_routes() {
         let driver = harness.unbound_driver(definition, Value::Null);
         let direct = LocalRoutePublisher::new(Arc::clone(&driver.workflow), &harness.payloads);
         assert!(
-            matches!(direct, Err(LocalRouteError::UnsupportedFanout { ref step, reason: actual }) if step == "start" && actual == reason),
+            matches!(direct, Err(LocalRouteError::UnsupportedFanout { ref step, reason: actual, ref detail }) if step == "start" && actual == reason && detail.contains("node 'branch'")),
             "direct binding: {field}"
         );
         let bound = driver.with_local_routes(&harness.payloads);
         assert!(
-            matches!(bound, Err(LocalRouteError::UnsupportedFanout { ref step, reason: actual }) if step == "start" && actual == reason),
+            matches!(bound, Err(LocalRouteError::UnsupportedFanout { ref step, reason: actual, ref detail }) if step == "start" && actual == reason && detail.contains("node 'branch'")),
             "driver binding: {field}"
         );
     }
@@ -489,6 +492,24 @@ fn unsupported_fanout_is_rejected_when_binding_local_routes() {
     let driver = harness.unbound_driver(definition, Value::Null);
     assert!(LocalRoutePublisher::new(Arc::clone(&driver.workflow), &harness.payloads).is_ok());
     assert!(driver.with_local_routes(&harness.payloads).is_ok());
+}
+
+#[test]
+fn unrelated_fanout_rejection_carries_no_read_only_detail() {
+    let harness = Harness::new();
+    let mut authored = serde_json::to_value(fanout_definition().authored()).unwrap();
+    authored["transitions"][0]["target"]["fanoutDecl"]["writeOwnership"] =
+        json!({"mode":"isolated-workspace"});
+    let definition =
+        WorkflowDefinition::materialize(serde_json::from_value(authored).unwrap()).unwrap();
+    let driver = harness.unbound_driver(definition, Value::Null);
+    let error = LocalRoutePublisher::new(Arc::clone(&driver.workflow), &harness.payloads)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "fanout route is unsupported by local publication: isolated_workspace_unsupported"
+    );
 }
 
 #[test]
@@ -555,8 +576,9 @@ impl noko_session::ClaimedSessionStore for InterruptFanout<'_> {
         g: &str,
         j: &StepId,
         c: &Value,
+        shared_workspace: bool,
     ) -> Result<(), StoreError> {
-        self.0.prepare_empty_fanout(a, e, g, j, c)
+        self.0.prepare_empty_fanout(a, e, g, j, c, shared_workspace)
     }
     fn settle_fanout(
         &self,
@@ -574,7 +596,11 @@ async fn empty_fanout_reopens_and_delivers_once_without_rerunning_source() {
     use noko_store_sqlite::attempt_proof::{ClaimedStore, create_claimed};
     let h = Harness::new();
     let id = SessionId::new("empty-fanout").unwrap();
-    let definition = fanout_definition();
+    let mut authored = serde_json::to_value(fanout_definition().authored()).unwrap();
+    authored["transitions"][0]["target"]["fanoutDecl"]["writeOwnership"] =
+        json!({"mode": "shared-workspace"});
+    let definition =
+        WorkflowDefinition::materialize(serde_json::from_value(authored).unwrap()).unwrap();
     let driver = h.driver_definition(definition.clone(), json!({"items":[]}));
     let time = Utc::now();
     let initial = SessionSnapshot {
@@ -689,8 +715,86 @@ async fn empty_fanout_reopens_and_delivers_once_without_rerunning_source() {
             result.messages[0].payload["fanoutJoin"]["allBranchesCompleted"],
             true
         );
+        assert_eq!(
+            result.messages[0].payload["fanoutJoin"]["writeOwnership"],
+            json!({"mode": "shared-workspace", "isolated": false})
+        );
         assert_eq!(h.calls.load(Ordering::SeqCst), 1);
     }
     let reopened = h.open().load(&id).unwrap();
     assert_eq!(reopened.messages.len(), 1);
+}
+
+/// The routed fixture with its first node of `kind`, optionally review-gated.
+fn start_definition(kind: &str, gated: bool) -> WorkflowDefinition {
+    let mut authored = serde_json::to_value(definition(false).authored()).unwrap();
+    let start = authored["nodes"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .find(|node| node["id"] == "start")
+        .unwrap();
+    start["kind"] = json!(kind);
+    if gated {
+        authored["loop"] = json!({"gates":[{"id":"review","stepId":"start","required":true}]});
+    }
+    WorkflowDefinition::materialize(serde_json::from_value(authored).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_stdio_node_without_output_completes_without_a_schema_check_or_a_route() {
+    let harness = Harness::new();
+    let session = SessionId::new("fixture-no-output").unwrap();
+    let store = harness.open();
+    let complete = harness
+        .run_definition(
+            &store,
+            &session,
+            start_definition("command", false),
+            false,
+            noko_runner::dispatch::stdio::no_output(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(complete.status, SessionStatus::Completed);
+    assert_eq!(complete.executions.len(), 1);
+    assert_eq!(complete.executions[0].accepted_output, Some(json!({})));
+    assert!(complete.messages.is_empty());
+    assert!(complete.current_step_id.is_none());
+}
+
+#[tokio::test]
+async fn the_no_output_marker_cannot_bypass_a_schema_or_a_review_gate() {
+    let harness = Harness::new();
+    let marker = noko_runner::dispatch::stdio::no_output();
+    let mut extended = marker.clone();
+    extended["verdict"] = json!("confirmed");
+    for (name, kind, gated, output) in [
+        ("forged-agent", "agent", false, marker.clone()),
+        ("gated-stdio", "command", true, marker),
+        ("extended-stdio", "command", false, extended),
+    ] {
+        let store = harness.open();
+        let session = SessionId::new(name).unwrap();
+        let result = harness
+            .run_definition(
+                &store,
+                &session,
+                start_definition(kind, gated),
+                false,
+                output,
+            )
+            .await;
+        assert!(
+            matches!(
+                &result,
+                Err(SequentialRunError::Step(e)) if e.kind == FailureKind::InvalidOutput
+            ),
+            "{name}: {result:?}"
+        );
+        let saved = store.load(&session).unwrap();
+        assert_eq!(saved.status, SessionStatus::Failed, "{name}");
+        assert!(saved.messages.is_empty(), "{name}");
+        assert!(saved.executions[0].accepted_output.is_none(), "{name}");
+    }
 }

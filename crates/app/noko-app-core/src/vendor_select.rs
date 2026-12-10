@@ -6,10 +6,14 @@ pub enum SelectedVendor {
     Claude,
     CursorAcp,
     KiroAcp,
+    OpenCodeAcp,
+    PiRpc,
 }
 fn named(name: &str) -> Option<SelectedVendor> {
     match name {
         "kiro" | "kiro-cli" | "kiro-acp" => Some(SelectedVendor::KiroAcp),
+        "opencode" | "opencode-acp" => Some(SelectedVendor::OpenCodeAcp),
+        "pi" | "pi-rpc" => Some(SelectedVendor::PiRpc),
         "codex" => Some(SelectedVendor::Codex),
         "claude" => Some(SelectedVendor::Claude),
         "cursor" | "cursor-agent" | "cursor-acp" => Some(SelectedVendor::CursorAcp),
@@ -24,7 +28,14 @@ pub fn auto_select(
     if let Some(value) = explicit {
         return named(value);
     }
-    for executable in ["codex", "claude", "cursor-agent", "kiro-cli"] {
+    for executable in [
+        "codex",
+        "claude",
+        "cursor-agent",
+        "kiro-cli",
+        "opencode",
+        "pi",
+    ] {
         if path_dirs
             .iter()
             .any(|dir| is_executable(&dir.join(executable)))

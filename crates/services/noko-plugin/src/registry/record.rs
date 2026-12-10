@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fmt,
     path::{Component, Path, PathBuf},
 };
@@ -34,6 +35,11 @@ impl ManifestDigest {
         let mut output = [0; 32];
         output.copy_from_slice(digest.as_ref());
         Self(output)
+    }
+
+    /// Construct a digest from a SHA-256 value computed from a pinned executable.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
     }
 
     /// Return the raw SHA-256 bytes.
@@ -78,11 +84,30 @@ impl fmt::Display for ManifestDigest {
     }
 }
 
+/// Owner-assigned maximum plugin privilege.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum PluginTrustTier {
+    Read,
+    Write,
+    #[serde(alias = "Admin")]
+    Emit,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 /// Persistent metadata for one admitted plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginRecord {
     enabled: bool,
+    #[serde(default)]
+    binary_digests: BTreeMap<PathBuf, ManifestDigest>,
+    #[serde(default)]
+    trust_tier: Option<PluginTrustTier>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    trust_tier_migrated: bool,
     id: PluginId,
     installed_at: DateTime<Utc>,
     manifest_digest: ManifestDigest,
@@ -105,6 +130,9 @@ impl PluginRecord {
         let root_path = installed_path(store_root, &id);
         let record = Self {
             enabled: true,
+            binary_digests: BTreeMap::new(),
+            trust_tier: None,
+            trust_tier_migrated: false,
             id,
             installed_at: when,
             manifest_digest,
@@ -130,6 +158,9 @@ impl PluginRecord {
         validate_source(&source_uri)?;
         Ok(Self {
             enabled: true,
+            binary_digests: BTreeMap::new(),
+            trust_tier: None,
+            trust_tier_migrated: false,
             id,
             installed_at: when,
             manifest_digest,
@@ -138,6 +169,48 @@ impl PluginRecord {
             source_uri,
             updated_at: when,
         })
+    }
+
+    /// Bind an owner-admitted plugin to the exact executable contents and trust tier.
+    pub fn set_binary_policy(
+        &mut self,
+        tier: PluginTrustTier,
+        digests: BTreeMap<PathBuf, ManifestDigest>,
+    ) {
+        self.trust_tier = Some(tier);
+        self.binary_digests = digests;
+    }
+
+    /// Mark a pre-tier record migrated from its previously admitted scopes.
+    pub fn mark_trust_tier_migrated(&mut self) {
+        self.trust_tier_migrated = true;
+    }
+
+    /// Acknowledge the migration notice after informing the owner.
+    pub fn clear_trust_tier_migrated(&mut self) {
+        self.trust_tier_migrated = false;
+    }
+
+    /// Whether this record was migrated from a pre-tier registration.
+    pub fn trust_tier_migrated(&self) -> bool {
+        self.trust_tier_migrated
+    }
+
+    /// Return the owner-assigned tier, if this record has been bound.
+    pub fn trust_tier(&self) -> Option<PluginTrustTier> {
+        self.trust_tier
+    }
+
+    /// Return the digest recorded for an admitted executable.
+    pub fn binary_digest(&self, path: &Path) -> Option<ManifestDigest> {
+        self.binary_digests.get(path).copied()
+    }
+
+    pub(crate) fn matches_binary_digests(
+        &self,
+        digests: &BTreeMap<PathBuf, ManifestDigest>,
+    ) -> bool {
+        self.binary_digests == *digests
     }
 
     /// Plugin storage and registration identifier.

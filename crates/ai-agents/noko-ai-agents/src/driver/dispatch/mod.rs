@@ -17,14 +17,19 @@ use crate::{
         httpturn::{HttpxTransport, StreamingHttpTransport},
         openai::OpenAiDriver,
         openrouter::OpenRouterDriver,
+        pi_rpc::ConfinedPiExecutor,
     },
     executor::{BoxFuture, ClientHandle, Executor, Session},
 };
 
 /// Dispatches each supported vendor to its corresponding driver.
 pub struct MultiVendorExecutor {
+    acp_session_token_limit: Option<u64>,
+    budgeted_session_started: std::sync::atomic::AtomicBool,
     cursor_acp: Option<ConfinedAcpExecutor>,
     kiro_acp: Option<ConfinedAcpExecutor>,
+    opencode_acp: Option<ConfinedAcpExecutor>,
+    pi_rpc: Option<ConfinedPiExecutor>,
     claude_code: ClaudeCodeDriver,
     codex: CodexDriver,
     cursor: CursorDriver,
@@ -40,8 +45,12 @@ impl MultiVendorExecutor {
     /// Constructs drivers sharing a transport and clock.
     pub fn new(transport: Arc<dyn StreamingHttpTransport>, clock: Arc<dyn Clock>) -> Self {
         Self {
+            acp_session_token_limit: None,
+            budgeted_session_started: std::sync::atomic::AtomicBool::new(false),
             cursor_acp: None,
             kiro_acp: None,
+            opencode_acp: None,
+            pi_rpc: None,
             claude_code: ClaudeCodeDriver,
             codex: CodexDriver::new(clock.clone()),
             cursor: CursorDriver,
@@ -56,13 +65,54 @@ impl MultiVendorExecutor {
 
     /// Installs a trusted host-confined Cursor ACP launcher.
     pub fn with_cursor_acp_launcher(mut self, cursor: ConfinedAcpExecutor) -> Self {
-        self.cursor_acp = Some(cursor);
+        self.cursor_acp = Some(match self.acp_session_token_limit {
+            Some(limit) => cursor.with_token_limit(limit),
+            None => cursor,
+        });
         self
     }
 
     /// Installs a trusted host-confined Kiro ACP launcher.
     pub fn with_kiro_acp_launcher(mut self, kiro: ConfinedAcpExecutor) -> Self {
-        self.kiro_acp = Some(kiro);
+        self.kiro_acp = Some(match self.acp_session_token_limit {
+            Some(limit) => kiro.with_token_limit(limit),
+            None => kiro,
+        });
+        self
+    }
+
+    /// Installs a trusted host-confined OpenCode ACP launcher.
+    pub fn with_opencode_acp_launcher(mut self, opencode: ConfinedAcpExecutor) -> Self {
+        self.opencode_acp = Some(match self.acp_session_token_limit {
+            Some(limit) => opencode.with_token_limit(limit),
+            None => opencode,
+        });
+        self
+    }
+
+    /// Restrict this executor to one metered ACP session and its reserved budget.
+    /// A second session, an unsupported vendor, or a zero budget is rejected.
+    /// Configure this before or after installing confined ACP launchers.
+    pub fn with_acp_session_token_limit(mut self, limit: u64) -> Self {
+        self.acp_session_token_limit = Some(limit);
+        self.cursor_acp = self
+            .cursor_acp
+            .take()
+            .map(|driver| driver.with_token_limit(limit));
+        self.kiro_acp = self
+            .kiro_acp
+            .take()
+            .map(|driver| driver.with_token_limit(limit));
+        self.opencode_acp = self
+            .opencode_acp
+            .take()
+            .map(|driver| driver.with_token_limit(limit));
+        self
+    }
+
+    /// Installs a trusted host-confined pi RPC launcher.
+    pub fn with_pi_rpc_launcher(mut self, pi: ConfinedPiExecutor) -> Self {
+        self.pi_rpc = Some(pi);
         self
     }
 
@@ -78,6 +128,30 @@ impl Executor for MultiVendorExecutor {
         config: SessionConfig,
         client: Arc<dyn ClientHandle>,
     ) -> BoxFuture<'_, Result<Box<dyn Session>, AgentError>> {
+        if let Some(limit) = self.acp_session_token_limit {
+            if limit == 0
+                || !matches!(
+                    config.vendor,
+                    Vendor::CursorAcp | Vendor::KiroAcp | Vendor::OpenCodeAcp
+                )
+            {
+                return Box::pin(async {
+                    Err(AgentError::InvalidParams(
+                        "budget requires a positive limit and a confined ACP vendor".into(),
+                    ))
+                });
+            }
+            if self
+                .budgeted_session_started
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                return Box::pin(async {
+                    Err(AgentError::InvalidParams(
+                        "budgeted ACP session already started".into(),
+                    ))
+                });
+            }
+        }
         let driver: &dyn Executor = match config.vendor {
             Vendor::ClaudeCode => &self.claude_code,
             Vendor::Codex => &self.codex,
@@ -98,6 +172,26 @@ impl Executor for MultiVendorExecutor {
                     return Box::pin(async {
                         Err(AgentError::InvalidParams(
                             "Kiro ACP confinement not configured".into(),
+                        ))
+                    });
+                }
+            },
+            Vendor::OpenCodeAcp => match &self.opencode_acp {
+                Some(driver) => driver,
+                None => {
+                    return Box::pin(async {
+                        Err(AgentError::InvalidParams(
+                            "OpenCode ACP confinement not configured".into(),
+                        ))
+                    });
+                }
+            },
+            Vendor::PiRpc => match &self.pi_rpc {
+                Some(driver) => driver,
+                None => {
+                    return Box::pin(async {
+                        Err(AgentError::InvalidParams(
+                            "pi RPC confinement not configured".into(),
                         ))
                     });
                 }

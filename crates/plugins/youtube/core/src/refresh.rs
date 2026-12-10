@@ -1,6 +1,6 @@
 //! Single-flight token refresh with an expiry margin.
-use std::future::Future;
 use noko_oauth::SecretString;
+use std::future::Future;
 use tokio::sync::Mutex;
 
 /// Cached credential and its expiry in Unix seconds.
@@ -24,7 +24,10 @@ impl TokenCache {
         Fut: Future<Output = Result<CachedToken, E>>,
     {
         let mut token = self.token.lock().await;
-        if let Some(current) = token.as_ref().filter(|value| value.expires_at > now.saturating_add(60)) {
+        if let Some(current) = token
+            .as_ref()
+            .filter(|value| value.expires_at > now.saturating_add(60))
+        {
             return Ok(current.access_token.clone());
         }
         let new = refresh().await?;
@@ -43,8 +46,17 @@ mod tests {
     async fn concurrent_calls_share_refresh() {
         let cache = TokenCache::default();
         let calls = AtomicUsize::new(0);
-        let refresh = || async { calls.fetch_add(1, Ordering::SeqCst); Ok::<_, ()>(CachedToken { access_token: SecretString::new("token"), expires_at: 200 }) };
-        let (first, second) = tokio::join!(cache.get_or_refresh(0, refresh), cache.get_or_refresh(0, refresh));
+        let refresh = || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, ()>(CachedToken {
+                access_token: SecretString::new("token"),
+                expires_at: 200,
+            })
+        };
+        let (first, second) = tokio::join!(
+            cache.get_or_refresh(0, refresh),
+            cache.get_or_refresh(0, refresh)
+        );
         assert_eq!(first.unwrap().expose_secret(), "token");
         assert_eq!(second.unwrap().expose_secret(), "token");
         assert_eq!(calls.load(Ordering::SeqCst), 1);

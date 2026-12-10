@@ -245,7 +245,8 @@ pub(super) async fn admit(
     custody: std::sync::Arc<dyn Send + Sync>,
     deadline: std::time::SystemTime,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<(), noko_session::AdapterError> {
+) -> Result<[String; 2], noko_session::AdapterError> {
+    let mut versions = Vec::new();
     for (program, name) in [(ffmpeg, "ffmpeg"), (ffprobe, "ffprobe")] {
         let result = run(
             runner,
@@ -260,6 +261,15 @@ pub(super) async fn admit(
         if !version_banner(&result.stdout, &result.stderr, name) {
             return Err(invalid());
         }
+        let line = std::str::from_utf8(&result.stdout)
+            .map_err(|_| invalid())?
+            .lines()
+            .next()
+            .ok_or_else(invalid)?;
+        if line.len() > 1024 {
+            return Err(invalid());
+        }
+        versions.push(line.to_owned());
     }
     for (arg, kind) in [
         ("-filters", Listing::Filters),
@@ -350,7 +360,7 @@ pub(super) async fn admit(
     if !super::valid_magic("mp3", &result.stdout) {
         return Err(invalid());
     }
-    Ok(())
+    versions.try_into().map_err(|_| invalid())
 }
 
 #[cfg(test)]
@@ -504,6 +514,7 @@ mod suite_tests {
             &CancellationToken::new(),
         )
         .await
+        .map(|_| ())
     }
     #[test]
     fn probe_failure_reports_exit_and_redacts_untrusted_stderr() {
@@ -769,6 +780,70 @@ mod suite_tests {
         assert!(Arc::ptr_eq(&first.unwrap(), &second.unwrap()));
         assert_eq!(slow.inner.calls.load(Ordering::SeqCst), 8);
         assert_eq!(fast.calls.load(Ordering::SeqCst), 8);
+    }
+    #[tokio::test]
+    async fn persistent_media_admission_reopens_and_reprobes_changed_digest() {
+        use super::super::tools::forget_admissions_for_test;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let profile = super::super::tools::ToolProfile::new(&grant('a', &root)).unwrap();
+        let fake = |digest| {
+            Arc::new(Fake {
+                calls: AtomicUsize::new(0),
+                digest,
+                inspections: AtomicUsize::new(0),
+                audio: true,
+                duration: true,
+                failure: None,
+            })
+        };
+        let first = fake('a');
+        profile_admit(&profile, &first, &root).await.unwrap();
+        assert_eq!(first.calls.load(Ordering::SeqCst), 8);
+        forget_admissions_for_test(&root).await;
+        let reopened = fake('a');
+        profile_admit(&profile, &reopened, &root).await.unwrap();
+        assert_eq!(reopened.inspections.load(Ordering::SeqCst), 1);
+        assert_eq!(reopened.calls.load(Ordering::SeqCst), 0);
+        let changed = fake('b');
+        profile_admit(&profile, &changed, &root).await.unwrap();
+        assert_eq!(changed.calls.load(Ordering::SeqCst), 8);
+        let original = fake('a');
+        profile_admit(&profile, &original, &root).await.unwrap();
+        assert_eq!(original.calls.load(Ordering::SeqCst), 0);
+    }
+    #[tokio::test]
+    async fn admission_probes_when_persistent_cache_is_unavailable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for insecure_directory in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let media = root.join("media");
+            std::fs::create_dir(&media).unwrap();
+            std::fs::set_permissions(
+                &media,
+                std::fs::Permissions::from_mode(if insecure_directory { 0o755 } else { 0o700 }),
+            )
+            .unwrap();
+            if !insecure_directory {
+                // A directory at the cache-file path makes the atomic replacement fail.
+                std::fs::create_dir(media.join("probe-cache.json")).unwrap();
+            }
+            let profile = super::super::tools::ToolProfile::new(&grant('a', &root)).unwrap();
+            let runner = Arc::new(Fake {
+                calls: AtomicUsize::new(0),
+                digest: 'a',
+                inspections: AtomicUsize::new(0),
+                audio: true,
+                duration: true,
+                failure: None,
+            });
+            profile_admit(&profile, &runner, &root).await.unwrap();
+            assert_eq!(runner.calls.load(Ordering::SeqCst), 8);
+            profile_admit(&profile, &runner, &root).await.unwrap();
+            assert_eq!(runner.calls.load(Ordering::SeqCst), 8);
+        }
     }
     #[tokio::test]
     async fn failed_runner_results_are_not_cached() {

@@ -1,6 +1,5 @@
 use crate::composition::Composition;
 use std::{
-    collections::BTreeMap,
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -12,7 +11,6 @@ use noko_specialist::{
     status_reply::{self, TaskStatus},
     store::{SpecialistError, SqliteSpecialistStore, TaskState},
 };
-use serde::Deserialize;
 
 pub(super) fn task_by_id(
     tx: &noko_store_sqlite::Tx<'_>,
@@ -93,6 +91,7 @@ impl SpecialistRunner for EnvironmentRunner<'_> {
             )
             .map_err(|e| e.to_string())?;
             let config = crate::composition::execution::build::LocalExecutionConfig {
+                sandbox_policy: None,
                 working_dir: cwd.to_path_buf(),
                 store,
                 artifact_root: self.ctx.app_root.join("artifacts"),
@@ -108,6 +107,7 @@ impl SpecialistRunner for EnvironmentRunner<'_> {
                     .await
                     .map_err(|e| e.to_string())?;
             let input = noko_graphql::execution::ExecuteWorkflowInput {
+                topic: None,
                 workflow_name,
                 runtime_variables: Some(variables),
                 instance_identity: None,
@@ -153,7 +153,7 @@ pub(super) async fn execute(
     run_dispatch(store, id, cwd, runner).await
 }
 
-async fn run_dispatch(
+pub(super) async fn run_dispatch(
     store: &SqliteSpecialistStore<'_>,
     id: &str,
     cwd: &Path,
@@ -221,153 +221,6 @@ async fn run_dispatch(
     )
 }
 
-#[derive(Deserialize)]
-struct Scenario {
-    #[serde(default = "default_provider")]
-    provider: String,
-    events: Vec<Event>,
-}
-fn default_provider() -> String {
-    "mock".into()
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Event {
-    id: String,
-    task_id: String,
-    #[serde(default = "default_provider")]
-    principal: String,
-    #[serde(default)]
-    payload: serde_json::Value,
-    cursor: String,
-}
-
-pub(super) async fn serve(
-    store: &SqliteSpecialistStore<'_>,
-    opts: &BTreeMap<String, String>,
-    cwd: &Path,
-    runner: &dyn SpecialistRunner,
-) -> Result<serde_json::Value, String> {
-    let path = opts.get("mock-scenario").ok_or(
-        "serve requires a mock scenario; live specialist transport/runner service is not available",
-    )?;
-    if !opts.contains_key("once") {
-        return Err("mock transport requires --once".into());
-    }
-    for key in opts.keys() {
-        if ![
-            "mock-scenario",
-            "once",
-            "cursor",
-            "limit",
-            "working-dir",
-            "state-root",
-        ]
-        .contains(&key.as_str())
-        {
-            return Err(format!("--{key} unsupported in mock transport"));
-        }
-    }
-    runner.preflight(cwd)?;
-    let scenario_path = cwd.join(path).canonicalize().map_err(|e| e.to_string())?;
-    let scenario: Scenario =
-        serde_json::from_slice(&std::fs::read(&scenario_path).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-    let path_key = scenario_path.to_str().ok_or("scenario path is not UTF-8")?;
-    let cursor_key = status_reply::deterministic_id(&[&scenario.provider, path_key]);
-    let mut cursor = match opts.get("cursor") {
-        Some(value) => Some(value.clone()),
-        None => store
-            .immediate(|tx| Ok(status_reply::get_cursor_tx(tx, &cursor_key)?))
-            .map_err(|e| e.to_string())?,
-    };
-    let limit = opts
-        .get("limit")
-        .map(|value| {
-            value
-                .parse::<usize>()
-                .map_err(|_| "invalid --limit".to_string())
-        })
-        .transpose()?
-        .unwrap_or(usize::MAX);
-    if let Some(value) = &cursor
-        && !scenario.events.iter().any(|event| &event.cursor == value)
-    {
-        return Err("cursor not found in mock scenario".into());
-    }
-    let mut past_cursor = cursor.is_none();
-    let mut ingested = 0;
-    let mut processed = 0;
-    for event in &scenario.events {
-        if !past_cursor {
-            if cursor.as_deref() == Some(event.cursor.as_str()) {
-                past_cursor = true;
-            }
-            continue;
-        }
-        if processed >= limit {
-            break;
-        }
-        let payload = serde_json::to_string(&event.payload).map_err(|e| e.to_string())?;
-        let created = store
-            .immediate(|tx| {
-                let created = store.ingest_request_tx(
-                    tx,
-                    &event.task_id,
-                    &event.principal,
-                    payload.as_bytes(),
-                    chrono::Utc::now(),
-                )?;
-                status_reply::enqueue_continuation_tx(tx, &event.id, &event.task_id, &payload)?;
-                status_reply::set_cursor_tx(tx, &cursor_key, &event.cursor)?;
-                Ok(created)
-            })
-            .map_err(|e| e.to_string())?;
-        ingested += usize::from(created);
-        processed += 1;
-        cursor = Some(event.cursor.clone());
-    }
-    // Only events at or before the durable cursor belong to this poll's scope.
-    let mut dispatched = 0;
-    let mut delivered = 0;
-    for event in &scenario.events {
-        if dispatched >= limit {
-            break;
-        }
-        let eligible = store.immediate(|tx| {
-            let mut stmt = tx.connection().prepare("SELECT t.state, COALESCE(d.dispatch_id,t.task_id), COALESCE(d.state,'prepared') FROM specialist_tasks t JOIN specialist_continuations c ON c.task_id=t.task_id LEFT JOIN specialist_dispatches d ON d.task_id=t.task_id WHERE t.task_id=?1 AND t.principal=?2 AND c.id=?3")?;
-            let mut rows = stmt.query([&event.task_id, &event.principal, &event.id])?;
-            Ok(match rows.next()? { Some(row) => Some((row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,String>(2)?)), None => None })
-        }).map_err(|e| e.to_string())?;
-        if let Some((state, dispatch_id, dispatch_state)) = eligible {
-            if state == "queued" && dispatch_state == "prepared" {
-                run_dispatch(store, &dispatch_id, cwd, runner).await?;
-                dispatched += 1;
-            }
-            while let Some(head) = store
-                .select_outbox_head(&event.task_id, &event.principal, chrono::Utc::now())
-                .map_err(|e| e.to_string())?
-            {
-                let now = chrono::Utc::now();
-                let generation = store
-                    .begin_delivery(&head, now, now + chrono::Duration::minutes(1))
-                    .map_err(|e| e.to_string())?
-                    .ok_or("delivery fence rejected")?;
-                store
-                    .complete_delivery(head.seq, generation)
-                    .map_err(|e| e.to_string())?;
-                delivered += 1;
-            }
-        }
-        if cursor.as_deref() == Some(event.cursor.as_str()) {
-            break;
-        }
-    }
-    Ok(
-        serde_json::json!({"ingested": ingested, "dispatched": dispatched, "delivered": delivered, "cursor": cursor}),
-    )
-}
-
 pub(super) fn smoke(store: &SqliteSpecialistStore<'_>) -> Result<serde_json::Value, String> {
     // Remove synthetic rows after checking the readback in the same transaction.
     let result = store.immediate(|tx| {
@@ -415,6 +268,7 @@ mod tests {
         )
         .unwrap();
         let ctx = Composition {
+            parity_overrides: Default::default(),
             env: Default::default(),
             home: root.clone(),
             cwd: root.clone(),

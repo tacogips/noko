@@ -12,25 +12,11 @@ use noko_runner::runner::execution::StepExecutionDriver;
 use noko_session::{SessionId, SessionSnapshot, StoreError};
 use std::sync::Arc;
 
-/// Named-instance controls deferred until instance support is available.
+/// Local run controls passed by linked executions.
 #[derive(Default)]
-pub(crate) struct LocalRunOverrides {
-    pub instance_scope: Option<String>,
-    pub save_instance: Option<String>,
-}
+pub(crate) struct LocalRunOverrides {}
 impl LocalRunOverrides {
     pub(crate) fn validate(&self) -> Result<(), ExecutionRejection> {
-        for (set, flag) in [
-            (self.instance_scope.is_some(), "--instance-scope"),
-            (self.save_instance.is_some(), "--save-instance"),
-        ] {
-            if set {
-                return Err(ExecutionRejection {
-                    code: "UNSUPPORTED_OVERRIDE".into(),
-                    message: format!("{flag}: named instances are deferred to IMPL-11"),
-                });
-            }
-        }
         Ok(())
     }
 }
@@ -39,6 +25,8 @@ impl LocalRunOverrides {
 pub(crate) struct LocalResumeOverrides {
     pub max_steps: Option<i32>,
     pub retry_failed_step: bool,
+    /// Interrupted branch executions the operator accepts to run again.
+    pub acknowledge_interrupted: Vec<String>,
 }
 
 pub(crate) struct ResolvedCaller {
@@ -85,6 +73,47 @@ impl LocalExecution {
             store: self.store.store.clone(),
             clock: Arc::new(noko_clock::SystemClock),
         }
+    }
+
+    /// Prepare the cross-workflow and external callees of a claimed work run, as
+    /// a launch does, and admit the whole graph before any row. `None` when the workflow calls no other workflow; else
+    /// the returned execution owns the prepared drivers and must run the attempt.
+    #[allow(dead_code)] // Used by the Work command integration.
+    pub(crate) async fn prepare_work_callees(
+        &self,
+        name: &str,
+    ) -> Result<Option<LocalExecution>, ExecutionRejection> {
+        use noko_workflow::model::TransitionTarget;
+        let Some(preparer) = &self.callee_preparer else {
+            return Ok(None);
+        };
+        let trusted = self.factory.resolve(name, None)?;
+        let calls = trusted.definition.transitions().iter().any(|edge| {
+            matches!(
+                edge.target,
+                TransitionTarget::CrossWorkflow { .. }
+                    | TransitionTarget::Fanout {
+                        external_workflow_id: Some(_),
+                        ..
+                    }
+            )
+        });
+        if !calls {
+            return Ok(None);
+        }
+        let execution = preparer.fork(name).await?;
+        let forked = execution
+            .callee_preparer
+            .as_ref()
+            .ok_or_else(|| ExecutionRejection {
+                code: "INVALID_EXECUTION".into(),
+                message: "callee preparation unavailable".into(),
+            })?;
+        forked.prepare(&trusted.definition).await?;
+        // The claimed run starts after its session row exists, so the checks a
+        // launch makes on the prepared graph run here.
+        noko_server::work_execution::admit_work_callees(execution.factory.as_ref(), name)?;
+        Ok(Some(execution))
     }
 
     #[allow(dead_code)] // Used by the Work command integration.
@@ -183,6 +212,38 @@ impl LocalExecution {
                 None,
                 controls,
                 options,
+            )
+            .await
+    }
+    /// Launch an instance owned by the serve host with atomic monitor admission.
+    pub(crate) async fn launch_for_serve(
+        &self,
+        input: ExecuteWorkflowInput,
+        controls: LaunchControls,
+    ) -> Result<ExecuteWorkflowPayload, ExecutionRejection> {
+        let fork = if let Some(preparer) = &self.callee_preparer {
+            let execution = preparer.fork(&input.workflow_name).await?;
+            let forked = execution
+                .callee_preparer
+                .as_ref()
+                .ok_or_else(|| ExecutionRejection {
+                    code: "INVALID_EXECUTION".into(),
+                    message: "callee preparation unavailable".into(),
+                })?;
+            let trusted = execution.factory.resolve(&input.workflow_name, None)?;
+            forked.prepare(&trusted.definition).await?;
+            Some(execution)
+        } else {
+            None
+        };
+        fork.as_ref()
+            .unwrap_or(self)
+            .provider
+            .execute_serve_workflow_with_options(
+                &local_owner(),
+                input,
+                Default::default(),
+                controls,
             )
             .await
     }
@@ -407,6 +468,18 @@ impl LocalExecution {
         overrides: LocalResumeOverrides,
         controls: LaunchControls,
     ) -> Result<SessionMutationPayload, ExecutionRejection> {
+        // The retry and budget routes end in a rerun or an extension that
+        // carries no acknowledgement, so naming one there would be ignored.
+        if !overrides.acknowledge_interrupted.is_empty()
+            && (overrides.retry_failed_step || overrides.max_steps.is_some())
+        {
+            return Err(ExecutionRejection {
+                code: "UNSUPPORTED_OVERRIDE".into(),
+                message: "acknowledging an interrupted execution cannot be combined with \
+                          retrying a failed step or extending the step budget"
+                    .into(),
+            });
+        }
         if overrides.retry_failed_step || overrides.max_steps.is_some() {
             let id = SessionId::new(&input.session_id).map_err(|_| ExecutionRejection {
                 code: "INVALID_EXECUTION".into(),
@@ -488,18 +561,52 @@ impl LocalExecution {
                 message: message.into(),
             });
         }
-        self.resume(input, controls).await
+        self.resume_acknowledged(input, overrides.acknowledge_interrupted, controls)
+            .await
     }
     pub(crate) async fn resume(
         &self,
         input: ResumeSessionInput,
         controls: LaunchControls,
     ) -> Result<SessionMutationPayload, ExecutionRejection> {
+        self.resume_acknowledged(input, Vec::new(), controls).await
+    }
+    async fn resume_acknowledged(
+        &self,
+        input: ResumeSessionInput,
+        acknowledged: Vec<String>,
+        controls: LaunchControls,
+    ) -> Result<SessionMutationPayload, ExecutionRejection> {
         let fork = self.prepare_session(&input.session_id, true).await?;
         fork.as_ref()
             .unwrap_or(self)
             .provider
-            .resume_controlled(&local_owner(), input, controls)
+            .resume_with_options_controlled(
+                &local_owner(),
+                input,
+                noko_graphql::execution::ResumeSessionOptionsInput {
+                    acknowledge_interrupted_executions: Some(acknowledged),
+                },
+                controls,
+            )
+            .await
+    }
+    #[cfg(test)]
+    pub(crate) async fn stop(
+        &self,
+        workflow_id: &str,
+        session_id: &SessionId,
+    ) -> Result<SessionMutationPayload, ExecutionRejection> {
+        self.provider
+            .stop_session(
+                &local_owner(),
+                noko_graphql::execution::StopSessionInput {
+                    workflow_id: workflow_id.into(),
+                    session_id: session_id.to_string(),
+                    reason: None,
+                    manager_session_id: None,
+                },
+            )
             .await
     }
     #[cfg(test)]
@@ -515,42 +622,10 @@ impl LocalExecution {
         input: RerunSessionInput,
         options: RerunSessionOptionsInput,
     ) -> Result<SessionMutationPayload, ExecutionRejection> {
-        let fork = self.prepare_session(&input.session_id, true).await?;
-        let execution = fork.as_ref().unwrap_or(self);
-        if execution.callee_preparer.is_some() {
-            let id = SessionId::new(&input.session_id).map_err(|_| ExecutionRejection {
-                code: "INVALID_EXECUTION".into(),
-                message: "Invalid session".into(),
-            })?;
-            let (name, _) = execution
-                .store
-                .store
-                .try_load_owned_snapshot(&id, local_owner().id())
-                .map_err(|_| ExecutionRejection {
-                    code: "INVALID_EXECUTION".into(),
-                    message: "Session unavailable".into(),
-                })?
-                .ok_or_else(|| ExecutionRejection {
-                    code: "INVALID_EXECUTION".into(),
-                    message: "Session unavailable".into(),
-                })?;
-            let trusted = execution.factory.resolve(&name, None)?;
-            if trusted.definition.transitions().iter().any(|transition| {
-                matches!(
-                    transition.target,
-                    noko_workflow::model::TransitionTarget::Fanout {
-                        external_workflow_id: Some(_),
-                        ..
-                    }
-                )
-            }) {
-                return Err(ExecutionRejection {
-                    code: "UNSUPPORTED_RERUN".into(),
-                    message: "Rerun of workflows with external fanout is not supported".into(),
-                });
-            }
-        }
-        execution
+        // A rerun creates a session, so its callee graph is admitted strictly.
+        let fork = self.prepare_session(&input.session_id, false).await?;
+        fork.as_ref()
+            .unwrap_or(self)
             .provider
             .rerun_session_with_options(&local_owner(), input, options)
             .await

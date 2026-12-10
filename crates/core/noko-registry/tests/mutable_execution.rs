@@ -258,3 +258,30 @@ fn mutable_execution_rejects_unsafe_executable() {
         assert!(store.open("sample", &|_| true).is_err(), "{executable}");
     }
 }
+
+#[test]
+fn mutable_execution_loads_a_script_without_the_exec_bit() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let registry = base.join("registry");
+    fs::create_dir_all(registry.join(".registry-state/locks")).unwrap();
+    fs::create_dir_all(registry.join(".registry-state/transactions")).unwrap();
+    fs::set_permissions(
+        registry.join(".registry-state"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::create_dir_all(registry.join("sample/scripts")).unwrap();
+    fs::write(registry.join("sample/scripts/run.bash"), "#!/bin/sh\n").unwrap();
+    fs::set_permissions(
+        registry.join("sample/scripts/run.bash"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    // The container's working directory is not a bundle path.
+    let workflow = serde_json::json!({"id":"sample", "nodes":[{"id":"run", "kind":"command", "command":{"scriptPath":"scripts/run.bash"}}, {"id":"box", "kind":"container", "container":{"image":"synthetic", "workingDirectory":"/app"}}]});
+    fs::write(registry.join("sample/workflow.json"), workflow.to_string()).unwrap();
+    let store =
+        MutableRegistry::with_history_home(registry.clone(), base.clone(), history_home(&base));
+    assert!(store.open("sample", &|_| true).is_ok());
+}

@@ -82,8 +82,8 @@ private def templateInput (hasRef bad : Bool) : Json :=
 -- The vendor dispatch is identity by constructor; CLI/MCP/usage and transcription
 -- support are the explicitly enumerated vendor sets in the policy.
 def entries : List OracleEntry := [
-  ⟨"Agents.AgentDriverPolicy", "dispatch", ``NokoSpec.Agents.AgentDriverPolicy.dispatch, dispatchHandler, [(obj [("x", variant "codex")], variant "codex"), (obj [("x", variant "openai")], variant "openai")]⟩,
-  ⟨"Agents.AgentDriverPolicy", "isCLI", ``NokoSpec.Agents.AgentDriverPolicy.isCLI, isCLIHandler, [(obj [("x", variant "codex")], toJson true), (obj [("x", variant "openai")], toJson false)]⟩,
+  ⟨"Agents.AgentDriverPolicy", "dispatch", ``NokoSpec.Agents.AgentDriverPolicy.dispatch, dispatchHandler, [(obj [("x", variant "codex")], variant "codex"), (obj [("x", variant "openai")], variant "openai"), (obj [("x", variant "kiroAcp")], variant "kiroAcp"), (obj [("x", variant "openCodeAcp")], variant "openCodeAcp"), (obj [("x", variant "piRpc")], variant "piRpc")]⟩,
+  ⟨"Agents.AgentDriverPolicy", "isCLI", ``NokoSpec.Agents.AgentDriverPolicy.isCLI, isCLIHandler, [(obj [("x", variant "codex")], toJson true), (obj [("x", variant "openai")], toJson false), (obj [("x", variant "kiroAcp")], toJson true), (obj [("x", variant "openCodeAcp")], toJson true), (obj [("x", variant "piRpc")], toJson true)]⟩,
   ⟨"Agents.AgentDriverPolicy", "supportsMCP", ``NokoSpec.Agents.AgentDriverPolicy.supportsMCP, supportsMCPHandler, [(obj [("x", variant "codex")], toJson true), (obj [("x", variant "openai")], toJson false)]⟩,
   ⟨"Agents.AgentDriverPolicy", "supportsModels", ``NokoSpec.Agents.AgentDriverPolicy.supportsModels, supportsModelsHandler, [(obj [("v", variant "codex")], toJson false), (obj [("v", variant "openai")], toJson true)]⟩,
   ⟨"Agents.AgentDriverPolicy", "supportsUsage", ``NokoSpec.Agents.AgentDriverPolicy.supportsUsage, supportsUsageHandler, [(obj [("x", variant "codex")], toJson true), (obj [("x", variant "openai")], toJson false)]⟩,

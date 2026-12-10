@@ -47,7 +47,6 @@ impl PluginExecutor for FakeGit {
             self.attempts.lock().unwrap().push(record.clone());
             if !self.journal.exists() {
                 std::fs::write(&self.journal, record.binding.execution_id.as_str()).unwrap();
-                assert_eq!(record.binding.route, noko_session::GitRoute::Commit);
                 self.local_effects.fetch_add(1, Ordering::SeqCst);
                 panic!("simulated interruption after durable fake commit");
             }
@@ -81,6 +80,7 @@ impl PluginExecutor for FakeGit {
     }
 }
 struct GitFactory {
+    plugin: &'static str,
     git: Arc<FakeGit>,
     clock: Arc<dyn Clock>,
     direct: Arc<dyn noko_runner::runner::execution::StepExecutionDriver>,
@@ -89,7 +89,7 @@ impl ExecutionFactory for GitFactory {
     fn resolve(&self, _: &str, _: Option<&str>) -> Result<TrustedWorkflow, ExecutionRejection> {
         let definition = serde_json::from_value(json!({
             "id": "fixture",
-            "nodes": [{"id": "n", "kind": "plugin", "pluginId": "noko/git-commit"}],
+            "nodes": [{"id": "n", "kind": "plugin", "pluginId": self.plugin}],
             "steps": [{"id": "step", "nodeId": "n"}],
         }))
         .unwrap();
@@ -105,7 +105,7 @@ impl ExecutionFactory for GitFactory {
             definition,
             payloads: NodePayloads::new(),
             catalog: PluginCatalog {
-                allowed: [PluginId::new("noko/git-commit").unwrap()].into(),
+                allowed: [PluginId::new(self.plugin).unwrap()].into(),
             },
             actions: vec![],
             max_loop_iterations: 0,
@@ -145,7 +145,94 @@ async fn graphql_commit_unknown_observation_retains_custody() {
     run_scenario(true).await;
 }
 
+/// A git step of another route stopped inside its attempt cannot be adopted:
+/// the resume is refused as an interrupted git step, never run again.
+#[tokio::test]
+async fn graphql_push_interrupted_resume_is_refused_as_a_git_step() {
+    let (root, rejection) = interrupted_resume_refusal("noko/git-push").await;
+    let message = rejection.expect("the resume must be refused");
+    assert!(message.contains("interrupted git step"), "{message}");
+    assert!(
+        message.contains("INTERRUPTED_STEP_UNKNOWN_EFFECT"),
+        "{message}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 async fn run_scenario(unknown: bool) {
+    run_scenario_with("noko/git-commit", unknown).await;
+}
+
+async fn interrupted_resume_refusal(plugin: &'static str) -> (std::path::PathBuf, Option<String>) {
+    let root = std::env::temp_dir().join(format!("noko-git-refusal-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = root.canonicalize().unwrap();
+    let locks = root.join("locks");
+    std::fs::create_dir(&locks).unwrap();
+    let registry = Arc::new(SessionExecutionLockRegistry::new(
+        noko_fsafe::Root::open(&locks, true, None).unwrap(),
+        root.join("runtime-message-log.sqlite"),
+    ));
+    let store = Arc::new(SqliteStore::from_database(schema::open(&root).unwrap()));
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let direct: Arc<dyn noko_runner::runner::execution::StepExecutionDriver> =
+        Arc::new(super::resume_fixture_support::Driver {
+            signal: Mutex::new(None),
+            wait: false,
+        });
+    let git = Arc::new(FakeGit {
+        journal: root.join("fake-journal"),
+        attempts: Mutex::new(vec![]),
+        local_effects: AtomicUsize::new(0),
+        remote_effects: AtomicUsize::new(0),
+        unknown: false,
+    });
+    let factory = Arc::new(GitFactory {
+        plugin,
+        git: git.clone(),
+        clock: clock.clone(),
+        direct: direct.clone(),
+    });
+    let build = |store: &Arc<SqliteStore>| {
+        let provider = Arc::new(
+            SqliteExecutionProvider::new(store.clone(), factory.clone(), clock.clone())
+                .with_execution_locks(registry.clone())
+                .with_direct_driver(
+                    DirectDriverRegistration::new("git-fixture-v1".into(), direct.clone()).unwrap(),
+                ),
+        );
+        Schema::build(
+            ExecutionQuery(provider.clone()),
+            ExecutionMutation(provider),
+            EmptySubscription,
+        )
+        .finish()
+    };
+    let api = build(&store);
+    let start = api.execute(Request::new("mutation { executeWorkflow(input: {workflowName: \"trusted\", maxSteps: 1}) { sessionId status } }").data(principal("owner"))).await;
+    assert!(!start.errors.is_empty());
+    let id = git.attempts.lock().unwrap()[0].binding.session_id.clone();
+    drop(api);
+    drop(store);
+    let store = Arc::new(SqliteStore::from_database(schema::open(&root).unwrap()));
+    let api = build(&store);
+    let query = format!(
+        "mutation {{ resumeSession(input: {{workflowId: \"fixture\", sessionId: \"{}\"}}) {{ sessionId status }} }}",
+        id.as_str()
+    );
+    let resumed = api
+        .execute(Request::new(&query).data(principal("owner")))
+        .await;
+    let message = resumed.errors.first().map(|error| format!("{error:?}"));
+    // Nothing ran again.
+    assert_eq!(git.local_effects.load(Ordering::SeqCst), 1);
+    drop(api);
+    drop(store);
+    (root, message)
+}
+
+async fn run_scenario_with(plugin: &'static str, unknown: bool) {
     let root = std::env::temp_dir().join(format!("noko-git-e2e-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -171,6 +258,7 @@ async fn run_scenario(unknown: bool) {
         unknown,
     });
     let factory = Arc::new(GitFactory {
+        plugin,
         git: git.clone(),
         clock: clock.clone(),
         direct: direct.clone(),

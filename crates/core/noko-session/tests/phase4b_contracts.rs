@@ -60,6 +60,7 @@ fn message(key: &InvocationKey) -> WorkflowMessage {
         payload: json!({"result": 1}),
         created_order: 1,
         created_at: Utc.timestamp_opt(1, 0).unwrap(),
+        transition_condition: None,
     }
 }
 
@@ -202,6 +203,10 @@ fn publication_is_atomic_and_delivery_is_idempotent() {
         },
     };
     assert!(store.commit_nested_publication(&deliver).unwrap());
+    assert!(matches!(
+        store.ensure_child_allowed(&request.key),
+        Err(StoreError::InvocationConflict)
+    ));
     let saved = store.load_snapshot(&parent.session_id).unwrap();
     assert_eq!(saved.messages, vec![msg.clone()]);
     assert!(!store.commit_nested_publication(&deliver).unwrap());

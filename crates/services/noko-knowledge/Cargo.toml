@@ -9,6 +9,9 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+formal-hooks = []
+
 [dependencies]
 noko-sqlitex = { path = "../../foundation/noko-sqlitex" }
 noko-fsafe = { path = "../../foundation/noko-fsafe" }

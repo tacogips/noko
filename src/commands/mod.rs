@@ -5,19 +5,30 @@ use crate::{
 };
 use std::{future::Future, pin::Pin};
 use tokio_util::sync::CancellationToken;
+mod board;
 mod call_step;
 mod catalog;
+#[cfg(test)]
+mod conditional_operand_tests;
+mod drone;
 mod exec;
 mod hook;
+mod knowledge;
 mod maintenance;
+mod mesh;
 mod node;
 pub(crate) mod plugin;
+mod research;
 mod rrun;
-mod run;
+pub(crate) mod run;
 mod sandbox;
+mod search;
 mod security;
+mod send;
 mod services;
 mod session;
+mod topic;
+mod tui;
 mod voice;
 mod work;
 mod workflow;
@@ -35,6 +46,15 @@ pub(crate) trait Invocation: Send {
 pub(crate) type Parsed = Result<Box<dyn Invocation>, UsageError>;
 pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
     match top {
+        TopLevel::Tui => tui::parse(top, argv),
+        TopLevel::Send => send::parse(top, argv),
+        TopLevel::Research => research::parse(top, argv),
+        TopLevel::Topic => topic::parse(top, argv),
+        TopLevel::Drone => drone::parse(top, argv),
+        TopLevel::Mesh => mesh::parse(top, argv),
+        TopLevel::Board => board::parse(top, argv),
+        TopLevel::Knowledge => knowledge::parse(top, argv),
+        TopLevel::Search => search::parse(top, argv),
         TopLevel::Run => run::parse(top, argv),
         TopLevel::Node => node::parse(top, argv),
         TopLevel::Workflow => workflow::parse(top, argv),
@@ -65,6 +85,15 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
 }
 pub(crate) fn help(top: TopLevel) -> &'static str {
     match top {
+        TopLevel::Tui => tui::help(top),
+        TopLevel::Send => send::help(top),
+        TopLevel::Research => research::help(top),
+        TopLevel::Topic => topic::help(top),
+        TopLevel::Drone => drone::help(top),
+        TopLevel::Mesh => mesh::help(top),
+        TopLevel::Board => board::help(top),
+        TopLevel::Knowledge => knowledge::help(top),
+        TopLevel::Search => search::help(top),
         TopLevel::Run => run::help(top),
         TopLevel::Node => node::help(top),
         TopLevel::Workflow => workflow::help(top),

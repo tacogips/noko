@@ -3,10 +3,10 @@ use crate::{self as domain, io::Ledgers};
 use serde::{Deserialize, Serialize};
 
 macro_rules! wire_enum {
-    ($name:ident, $domain:ident { $($variant:ident),+ $(,)? }) => {
+    ($name:ident, $domain:ident { $($(#[$attr:meta])* $variant:ident),+ $(,)? }) => {
         #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
-        pub enum $name { $($variant),+ }
+        pub enum $name { $($(#[$attr])* $variant),+ }
         impl From<$name> for domain::$domain {
             fn from(value: $name) -> Self { match value { $($name::$variant => Self::$variant),+ } }
         }
@@ -46,7 +46,9 @@ wire_enum!(
         DeadAppKit,
         DeprecatedAlias,
         AppleStandaloneOnlyD16,
-        DeadGraphqlStub
+        DeadGraphqlStub,
+        SupersededD25,
+        DeferredPhase8
     }
 );
 wire_enum!(
@@ -233,6 +235,19 @@ impl From<Ledgers> for LedgerRows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_exclusion_reasons_round_trip_and_unknown_reason_fails() {
+        for (reason, name) in [
+            (domain::ExclusionReason::SupersededD25, "superseded_d25"),
+            (domain::ExclusionReason::DeferredPhase8, "deferred_phase8"),
+        ] {
+            let json = serde_json::to_string(&Exclusion::from(reason)).expect("serialize");
+            assert_eq!(json, format!("\"{name}\""));
+            let decoded: Exclusion = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(domain::ExclusionReason::from(decoded), reason);
+        }
+        assert!(serde_json::from_str::<Exclusion>("\"unknownReason\"").is_err());
+    }
     #[test]
     fn ledger_json_round_trip_and_unknown_fields() {
         let json = r#"{"rows":[],"defects":[{"id":"d","upstream_ref":"u","status":"waived_by_owner","remediation_ref":"owner","verifier_ref":"v"}],"gaps":[],"drifts":[]}"#;

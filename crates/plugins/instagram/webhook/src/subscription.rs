@@ -5,11 +5,25 @@ use noko_plugin_instagram_core::transport::{LoginMode, execute_once, graph_reque
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+/// Fields supported for account webhook subscriptions.
+pub const SUBSCRIPTION_FIELDS: &[&str] = &[
+    "comments",
+    "mentions",
+    "messages",
+    "messaging_postbacks",
+    "story_insights",
+];
+
 /// Supported account subscription operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubscriptionOperation<'a> {
     List,
+    #[cfg(not(feature = "subscription-write"))]
+    #[doc(hidden)]
+    Lifetime(std::marker::PhantomData<&'a ()>),
+    #[cfg(feature = "subscription-write")]
     Subscribe(&'a [&'a str]),
+    #[cfg(feature = "subscription-write")]
     Unsubscribe,
 }
 
@@ -29,15 +43,16 @@ pub fn subscription_request(
     }
     let (method, body) = match operation {
         SubscriptionOperation::List => (Method::GET, Bytes::new()),
+        #[cfg(not(feature = "subscription-write"))]
+        SubscriptionOperation::Lifetime(_) => return Err("CONFIG_INVALID"),
+        #[cfg(feature = "subscription-write")]
         SubscriptionOperation::Unsubscribe => (Method::DELETE, Bytes::new()),
+        #[cfg(feature = "subscription-write")]
         SubscriptionOperation::Subscribe(fields) => {
             if fields.is_empty()
-                || fields.iter().any(|field| {
-                    field.is_empty()
-                        || !field
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                })
+                || fields
+                    .iter()
+                    .any(|field| !SUBSCRIPTION_FIELDS.contains(field))
             {
                 return Err("CONFIG_INVALID");
             }
@@ -104,6 +119,24 @@ async fn execute_subscription(
 mod tests {
     use super::*;
 
+    #[test]
+    fn list_request_has_no_token_in_uri() {
+        let request = subscription_request(
+            LoginMode::Instagram,
+            "123",
+            "secret",
+            SubscriptionOperation::List,
+        )
+        .expect("request");
+        assert_eq!(request.method(), Method::GET);
+        assert_eq!(
+            request.uri().to_string(),
+            "https://graph.instagram.com/v26.0/123/subscribed_apps"
+        );
+        assert_eq!(request.headers()[header::AUTHORIZATION], "Bearer secret");
+    }
+
+    #[cfg(feature = "subscription-write")]
     #[test]
     fn requests_are_scoped_and_credentials_stay_out_of_uri() {
         let request = subscription_request(

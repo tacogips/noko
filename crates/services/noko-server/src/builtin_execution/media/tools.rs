@@ -2,6 +2,7 @@
 use super::{MediaToolGrant, container::MediaContainerRunner};
 use noko_fsafe::{FileKind, Identity, Root, current_euid};
 use noko_session::AdapterError;
+use std::os::fd::AsFd;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
@@ -37,9 +38,17 @@ pub(super) struct AdmittedTools {
     pub ffprobe: AdmittedTool,
 }
 type AdmissionCell = tokio::sync::OnceCell<Arc<AdmittedTools>>;
-type AdmissionCache = std::collections::HashMap<(String, String), Arc<AdmissionCell>>;
+type AdmissionCache = std::collections::HashMap<(PathBuf, String, String), Arc<AdmissionCell>>;
 static ADMISSIONS: LazyLock<tokio::sync::Mutex<AdmissionCache>> =
     LazyLock::new(|| tokio::sync::Mutex::new(AdmissionCache::new()));
+
+#[cfg(test)]
+pub(super) async fn forget_admissions_for_test(root: &Path) {
+    ADMISSIONS
+        .lock()
+        .await
+        .retain(|(path, _, _), _| path != root);
+}
 
 pub(super) struct AdmissionContext<'a> {
     pub parent: Arc<Root>,
@@ -85,6 +94,16 @@ impl ToolProfile {
     pub fn identity(&self) -> String {
         self.identity.clone()
     }
+    fn admitted_tools(&self) -> AdmittedTools {
+        AdmittedTools {
+            ffmpeg: AdmittedTool {
+                program: self.grant.ffmpeg.clone(),
+            },
+            ffprobe: AdmittedTool {
+                program: self.grant.ffprobe.clone(),
+            },
+        }
+    }
     pub(super) async fn admit(
         &self,
         context: AdmissionContext<'_>,
@@ -111,7 +130,18 @@ impl ToolProfile {
             .inspect(cancel.clone(), deadline)
             .await
             .map_err(|error| AdapterError(format!("media tool unavailable: {error:?}")))?;
-        let key = (self.identity.clone(), inspected);
+        let cache_root = self.grant.host.app_root.clone();
+        let key = (cache_root.clone(), self.identity.clone(), inspected.clone());
+        let lookup_root = cache_root.clone();
+        let lookup_profile = self.identity.clone();
+        let lookup_digest = inspected.clone();
+        let persistent_hit = tokio::task::spawn_blocking(move || {
+            ProbeCache::open(&lookup_root)
+                .and_then(|cache| cache.matches(&lookup_profile, &lookup_digest))
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
         let cell = {
             let mut cached = ADMISSIONS.lock().await;
             if cached.len() >= 128 {
@@ -120,9 +150,12 @@ impl ToolProfile {
             cached.entry(key).or_default().clone()
         };
         let init = cell.get_or_try_init(|| async {
+            if persistent_hit {
+                return Ok(Arc::new(self.admitted_tools()));
+            }
             let stage = Arc::new(SelfTestStage::create(parent, parent_path)?);
             let input = (parent_path.join(&stage.name), stage.identity);
-            super::tool_probe::admit(
+            let versions = super::tool_probe::admit(
                 runner,
                 &self.grant.ffmpeg,
                 &self.grant.ffprobe,
@@ -132,14 +165,18 @@ impl ToolProfile {
                 cancel,
             )
             .await?;
-            Ok::<_, AdapterError>(Arc::new(AdmittedTools {
-                ffmpeg: AdmittedTool {
-                    program: self.grant.ffmpeg.clone(),
-                },
-                ffprobe: AdmittedTool {
-                    program: self.grant.ffprobe.clone(),
-                },
-            }))
+            if cancel.is_cancelled() || SystemTime::now() >= deadline {
+                return Err(invalid());
+            }
+            let store_root = cache_root.clone();
+            let store_profile = self.identity.clone();
+            let store_digest = inspected.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                ProbeCache::open(&store_root)
+                    .and_then(|cache| cache.store(&store_profile, &store_digest, versions))
+            })
+            .await;
+            Ok::<_, AdapterError>(Arc::new(self.admitted_tools()))
         });
         let remaining = deadline
             .duration_since(SystemTime::now())
@@ -150,6 +187,112 @@ impl ToolProfile {
         }
     }
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeEntry {
+    profile: String,
+    image_config_digest: String,
+    versions: [String; 2],
+    probed_unix_seconds: u64,
+}
+
+struct ProbeCache {
+    root: Root,
+}
+impl ProbeCache {
+    fn open(app_root: &Path) -> Result<Self, AdapterError> {
+        let parent = Root::open(app_root, true, None).map_err(|_| invalid())?;
+        if parent.stat_at("media").is_err() {
+            // A concurrent creator may win the race.
+            let _ = parent.mkdir_at("media", 0o700);
+        }
+        let root = parent.open_dir("media").map_err(|_| invalid())?;
+        let info = root.stat_at("").map_err(|_| invalid())?.info;
+        if info.kind != FileKind::Directory
+            || info.uid != current_euid()
+            || info.mode & 0o777 != 0o700
+            || root.has_extended_acl().map_err(|_| invalid())?
+        {
+            return Err(invalid());
+        }
+        Ok(Self { root })
+    }
+    fn entries(&self) -> Vec<ProbeEntry> {
+        self.root
+            .read_private_with_identity("probe-cache.json", 2 * 1024 * 1024)
+            .ok()
+            .and_then(|(bytes, _)| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+    fn write(&self, entries: &[ProbeEntry]) -> Result<(), AdapterError> {
+        let bytes = serde_json::to_vec(entries).map_err(|_| invalid())?;
+        self.root
+            .write_atomic_without_acl("probe-cache.json", &bytes, 0o600)
+            .map_err(|_| invalid())
+    }
+    fn lock(&self) -> Result<noko_flock::LockFile, AdapterError> {
+        let mut retries = 0;
+        let lock = loop {
+            match noko_flock::LockFile::open_at(self.root.as_fd(), "probe-cache.lock") {
+                Ok(lock) => break lock,
+                Err(noko_flock::FlockError::Io(error))
+                    if error.kind() == std::io::ErrorKind::NotFound && retries < 32 =>
+                {
+                    retries += 1;
+                    std::thread::yield_now();
+                }
+                Err(_) => return Err(invalid()),
+            }
+        };
+        lock.lock(noko_flock::LockMode::Exclusive)
+            .map_err(|_| invalid())?;
+        Ok(lock)
+    }
+    fn matches(&self, profile: &str, digest: &str) -> Result<bool, AdapterError> {
+        let _lock = self.lock()?;
+        let mut entries = self.entries();
+        let old_len = entries.len();
+        entries.retain(|entry| entry.profile != profile || entry.image_config_digest == digest);
+        if old_len != entries.len() {
+            self.write(&entries)?;
+        }
+        Ok(entries.iter().any(|entry| {
+            entry.profile == profile
+                && entry.image_config_digest == digest
+                && entry.probed_unix_seconds > 0
+                && entry.versions[0].starts_with("ffmpeg version ")
+                && entry.versions[1].starts_with("ffprobe version ")
+                && entry
+                    .versions
+                    .iter()
+                    .all(|version| version.len() <= 1024 && !version.contains(['\n', '\r']))
+        }))
+    }
+    fn store(
+        &self,
+        profile: &str,
+        digest: &str,
+        versions: [String; 2],
+    ) -> Result<(), AdapterError> {
+        let _lock = self.lock()?;
+        let mut entries = self.entries();
+        entries.retain(|entry| entry.profile != profile);
+        if entries.len() >= 128 {
+            entries.remove(0);
+        }
+        entries.push(ProbeEntry {
+            profile: profile.to_owned(),
+            image_config_digest: digest.to_owned(),
+            versions,
+            probed_unix_seconds: SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(|_| invalid())?
+                .as_secs(),
+        });
+        self.write(&entries)
+    }
+}
+
 struct SelfTestStage {
     parent: Arc<Root>,
     name: String,
@@ -267,3 +410,64 @@ impl Drop for SelfTestStage {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../../tests/support/container_media_tools.rs"]
 mod container_media_tools;
+
+#[cfg(test)]
+mod persistent_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn concurrent_cache_writers_preserve_all_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+        std::thread::scope(|scope| {
+            for index in 0..16 {
+                let root = root.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    let cache = ProbeCache::open(&root).unwrap();
+                    barrier.wait();
+                    cache
+                        .store(
+                            &format!("profile-{index}"),
+                            "sha256:test",
+                            ["ffmpeg version 7".into(), "ffprobe version 7".into()],
+                        )
+                        .unwrap();
+                });
+            }
+        });
+        let cache = ProbeCache::open(&root).unwrap();
+        for index in 0..16 {
+            assert!(
+                cache
+                    .matches(&format!("profile-{index}"), "sha256:test")
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn cache_reopens_and_evicts_old_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cache = ProbeCache::open(&root).unwrap();
+        cache
+            .store(
+                "profile",
+                "sha256:first",
+                ["ffmpeg version 7".into(), "ffprobe version 7".into()],
+            )
+            .unwrap();
+        let path = dir.path().join("media/probe-cache.json");
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let reopened = ProbeCache::open(&root).unwrap();
+        assert!(reopened.matches("profile", "sha256:first").unwrap());
+        assert!(!reopened.matches("profile", "sha256:second").unwrap());
+        assert!(!reopened.matches("profile", "sha256:first").unwrap());
+    }
+}

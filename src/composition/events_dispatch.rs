@@ -1,7 +1,7 @@
 //! Local execution of validated event rules.
 //!
-//! Inbound persona-router authority is deferred to IMPL-11 until a trusted
-//! production grant provider exists. Only exact-receipt chat replies are granted.
+//! Router grants are admitted only from trusted operator configuration.
+pub(crate) mod persona_grants;
 use std::{
     path::PathBuf,
     sync::{Arc, OnceLock, RwLock},
@@ -14,7 +14,7 @@ use noko_graphql::{
     execution::{ExecuteWorkflowInput, LaunchControls, TrustedInboundEvent},
     registry::WorkflowJsonObject,
 };
-use noko_registry::catalog::WorkflowScope;
+use noko_registry::catalog::{WorkflowQuery, WorkflowScope};
 use serde_json::{Value, json};
 
 use super::{
@@ -30,6 +30,7 @@ use super::{
 
 pub(crate) struct LocalEventDispatcher {
     pub ctx: Arc<Composition>,
+    pub persona_grants: persona_grants::Grants,
     pub sources: Vec<EventSourceSpec>,
     pub definition_dir: Option<PathBuf>,
     pub session_store: Option<PathBuf>,
@@ -70,20 +71,22 @@ impl EventDispatcher for LocalEventDispatcher {
             let outcome = self.launch(envelope, rule).await;
             Ok(match outcome {
                 Ok(session_id) => DispatchOutcome::Dispatched { session_id },
-                Err(reason) => DispatchOutcome::Failed {
-                    reason: reason.into(),
-                },
+                Err(reason) => DispatchOutcome::Failed { reason },
             })
         })
     }
 }
 
 impl LocalEventDispatcher {
-    async fn launch(
+    async fn launch(&self, event: &EventEnvelope, rule: &EventRule) -> Result<String, String> {
+        self.launch_inner(event, rule).await
+    }
+
+    async fn launch_inner(
         &self,
         event: &EventEnvelope,
         rule: &EventRule,
-    ) -> Result<String, &'static str> {
+    ) -> Result<String, String> {
         noko_events::validate::validate_envelope(event).map_err(|_| "invalid event envelope")?;
         let source = self
             .sources
@@ -102,13 +105,30 @@ impl LocalEventDispatcher {
         )
         .map_err(|_| "workflow resolution failed")?;
         let owner = local_owner().id().to_owned();
+        let (_, bundle) = selected
+            .catalog
+            .load_resolved(&WorkflowQuery {
+                scope: WorkflowScope::Auto,
+                name: selected.name.clone(),
+                origin_id: Some(selected.origin.clone()),
+                include_deactivated: false,
+            })
+            .map_err(|_| "workflow resolution failed")?;
+        let definition = noko_workflow::model::WorkflowDefinition::materialize(bundle.workflow)
+            .map_err(|_| "workflow resolution failed")?;
+        let authority = if requires_persona_router(&definition) {
+            self.persona_grants
+                .select(&rule.id, selected.id.as_str(), &owner)
+        } else {
+            None
+        };
         let receipt = self.receipt_id(event, rule);
         let reply_environment = self
             .reply_environment
             .read()
             .map_err(|_| "reply authority unavailable")?
             .clone();
-        let (inbound, grant) = inbound_grant(
+        let (mut inbound, mut grant) = inbound_grant(
             self.allow_reply,
             event,
             rule,
@@ -119,6 +139,8 @@ impl LocalEventDispatcher {
             selected.origin,
             selected.id,
         )?;
+        attach_persona_authority(&mut inbound, &mut grant, authority);
+        let has_router_grant = grant.persona_router.is_some();
         let rendered = render(
             &rule.input_template,
             &json!({"event": event, "source": source, "binding": rule}),
@@ -132,6 +154,7 @@ impl LocalEventDispatcher {
         let (execution, workflow_name, _) = build::build_with_overrides(
             &self.ctx,
             LocalExecutionConfig {
+                sandbox_policy: None,
                 working_dir: self.ctx.cwd.clone(),
                 store,
                 artifact_root: self
@@ -153,17 +176,27 @@ impl LocalEventDispatcher {
             build::BuildError::Rejected(rejection)
                 if rejection.code == "PERSONA_ROUTER_UNAVAILABLE" =>
             {
-                "PERSONA_ROUTER_UNAVAILABLE: inbound persona router authority is deferred"
+                format!(
+                    "PERSONA_ROUTER_UNAVAILABLE: no trusted persona-router grant for binding {}",
+                    rule.id
+                )
             }
-            _ => "workflow execution setup failed",
+            build::BuildError::Rejected(rejection) if rejection.code == "INVALID_EXECUTION" => {
+                format!("{}: {}", rejection.code, rejection.message)
+            }
+            _ => "workflow execution setup failed".to_owned(),
         })?;
         let trusted = execution
             .resolve_definition(&workflow_name)
             .map_err(|_| "workflow resolution failed")?;
-        if requires_persona_router(&trusted.definition) {
-            return Err("PERSONA_ROUTER_UNAVAILABLE: inbound persona router authority is deferred");
+        if requires_persona_router(&trusted.definition) && !has_router_grant {
+            return Err(format!(
+                "PERSONA_ROUTER_UNAVAILABLE: no trusted persona-router grant for binding {}",
+                rule.id
+            ));
         }
         let input = ExecuteWorkflowInput {
+            topic: None,
             workflow_name,
             runtime_variables: Some(variables),
             instance_identity: None,
@@ -180,13 +213,7 @@ impl LocalEventDispatcher {
             .launch_inbound(input, inbound, LaunchControls::default())
             .await
             .map(|p| p.session_id)
-            .map_err(|e| match e.code.as_str() {
-                "INVALID_EXECUTION" => "INVALID_EXECUTION: invalid execution",
-                "INBOUND_RECEIPT_CONFLICT" => "INBOUND_RECEIPT_CONFLICT: receipt conflict",
-                "INBOUND_RECEIPT_DUPLICATE" => "INBOUND_RECEIPT_DUPLICATE: duplicate receipt",
-                "EXECUTION_FAILED" => "EXECUTION_FAILED: execution failed",
-                _ => "other execution rejection",
-            })
+            .map_err(|e| format!("{}: {}", e.code, e.message))
     }
 }
 
@@ -208,6 +235,24 @@ pub(crate) fn requires_persona_router(
             };
             plugin.is_some_and(|plugin| plugin.plugin_id.as_str() == "noko/chat-persona-router")
         })
+}
+
+fn attach_persona_authority(
+    inbound: &mut TrustedInboundEvent,
+    grant: &mut InboundGrant,
+    authority: Option<noko_server::builtin_execution::PersonaRouterAuthority>,
+) {
+    if let Some(authority) = authority {
+        inbound.personas = authority
+            .personas
+            .iter()
+            .map(|id| noko_graphql::execution::TrustedInboundPersona {
+                id: id.clone(),
+                scope: authority.scope.clone(),
+            })
+            .collect();
+        grant.persona_router = Some(authority);
+    }
 }
 
 fn execution_overrides(plugins: &OnceLock<ServePlugins>, grant: InboundGrant) -> HostOverrides {
@@ -330,6 +375,101 @@ fn render(value: &Value, context: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dispatch_ignores_router_config_for_unrelated_workflows_and_uses_grants() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let app_root = root.join("app");
+        let workflow = root.join("workflow");
+        for path in [&home, &app_root, &workflow] {
+            std::fs::create_dir(path).unwrap();
+        }
+        std::fs::set_permissions(&app_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config_dir = home.join(".noko");
+        std::fs::create_dir(&config_dir).unwrap();
+        let config = config_dir.join("config.toml");
+        std::fs::write(&config, "[[events.persona_router]]\nbinding='rule'\nworkflow='fixture'\ncaller='local:owner'\ntenant='source'\nscope='rule'\npersonas=['alpha']\n").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let catalog = ["alpha".to_owned()].into();
+        let persona_grants = persona_grants::load(&home, &catalog).unwrap();
+        let dispatcher = LocalEventDispatcher {
+            persona_grants,
+            ctx: Arc::new(Composition {
+                parity_overrides: Default::default(),
+                env: Default::default(),
+                home,
+                cwd: root.clone(),
+                app_root,
+                executable: root.join("noko"),
+            }),
+            sources: vec![
+                serde_json::from_value(json!({"kind":"webhook", "id":"source"})).unwrap(),
+            ],
+            definition_dir: None,
+            session_store: Some(root.join("sessions")),
+            artifact_root: None,
+            scenario: None,
+            scope: WorkflowScope::Auto,
+            read_only: false,
+            allow_reply: false,
+            replay_nonce: None,
+            serve_plugins: Arc::new(OnceLock::new()),
+            reply_environment: RwLock::new(Default::default()),
+        };
+        let event = EventEnvelope {
+            source_id: "source".into(),
+            event_id: "event".into(),
+            occurred_at: 0,
+            payload: json!({"text":"alpha"}),
+        };
+        let mut rule = EventRule {
+            id: "rule".into(),
+            source: "source".into(),
+            workflow: workflow.to_string_lossy().into_owned(),
+            input_template: json!({}),
+        };
+        std::fs::write(
+            workflow.join("workflow.json"),
+            json!({"id":"fixture", "nodes":[{"id":"n", "kind":"plugin", "pluginId":"noko/json-compose", "version":"1", "config":{"payload":{"ok":true}}}], "steps":[{"id":"s", "nodeId":"n"}]}).to_string(),
+        )
+        .unwrap();
+        let unrelated = dispatcher.launch(&event, &rule).await;
+        assert!(
+            unrelated.is_ok(),
+            "unrelated dispatch failed: {unrelated:?}"
+        );
+        std::fs::write(workflow.join("workflow.json"), json!({"id":"fixture", "nodes":[{"id":"n", "kind":"plugin", "pluginId":"noko/chat-persona-router", "version":"1", "config":{"personas":[{"id":"alpha"}], "defaultPersonaId":"alpha"}}], "steps":[{"id":"s", "nodeId":"n"}]}).to_string()).unwrap();
+        let authority = dispatcher
+            .persona_grants
+            .select("rule", "fixture", "local:owner");
+        let source = &dispatcher.sources[0];
+        let (mut inbound, mut grant) = inbound_grant(
+            false,
+            &event,
+            &rule,
+            source,
+            &Default::default(),
+            "local:owner",
+            "receipt".into(),
+            "origin".into(),
+            noko_workflow::model::WorkflowId::new("fixture").unwrap(),
+        )
+        .unwrap();
+        attach_persona_authority(&mut inbound, &mut grant, authority);
+        assert!(grant.persona_router.is_some());
+        assert_eq!(inbound.personas.len(), 1);
+        assert_eq!(inbound.personas[0].id, "alpha");
+        assert_eq!(inbound.personas[0].scope, "rule");
+        rule.id = "other".into();
+        let result = dispatcher.launch(&event, &rule).await;
+        assert!(
+            matches!(result, Err(reason) if reason == "PERSONA_ROUTER_UNAVAILABLE: no trusted persona-router grant for binding other")
+        );
+    }
 
     #[test]
     fn inbound_persona_router_is_rejected_before_launch() {

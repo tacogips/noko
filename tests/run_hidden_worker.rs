@@ -65,17 +65,27 @@ fn node_worker_malformed_stdin_is_protocol_error() {
     assert!(result.stdout.is_empty());
 }
 #[test]
-fn node_worker_valid_request_returns_typed_failure() {
+fn node_worker_runs_command_node() {
     let (_temp, home) = guest();
-    let result = run("__noko-node-worker", &home, NODE_REQUEST);
-    assert!(result.status.success());
-    let reply: Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(reply["kind"], "failure");
-    assert_eq!(reply["failure"]["code"], "policy_blocked");
-    assert_eq!(
-        reply["failure"]["message"],
-        "node worker backend unavailable"
+    let mut request: Value = serde_json::from_str(NODE_REQUEST).unwrap();
+    request["input"]["node"]["nodeType"] = json!("command");
+    request["input"]["node"]["command"] =
+        json!({"executable":"/bin/echo", "arguments":["{\"greeting\":\"hello\"}"]});
+    let result = run("__noko-node-worker", &home, &request.to_string());
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
     );
+    let records: Vec<Value> = result
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect();
+    let reply = records.last().unwrap();
+    assert_eq!(reply["kind"], "result", "{reply}");
+    assert_eq!(reply["output"]["payload"], json!({"greeting":"hello"}));
 }
 #[test]
 fn private_worker_malformed_stdin_is_protocol_error() {
@@ -165,6 +175,7 @@ fn private_worker_expired_deadline_replies_timeout() {
 
 #[test]
 fn hidden_worker_signal_cancels_read() {
+    use std::io::{BufRead, BufReader, Read};
     for mode in ["__noko-private-workflow-worker", "__noko-node-worker"] {
         for signal in ["-INT", "-TERM"] {
             let (_temp, home) = guest();
@@ -172,13 +183,33 @@ fn hidden_worker_signal_cancels_read() {
                 .arg(mode)
                 .env_clear()
                 .env("HOME", &home)
+                .env("NOKO_WORKER_READY_NOTIFY", "1")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
             child.stdin.as_mut().unwrap().write_all(b" ").unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            let stderr = child.stderr.take().unwrap();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let mut ready = String::new();
+                let mut stderr = BufReader::new(stderr);
+                let result = stderr.read_line(&mut ready).map(|_| ready);
+                let _ = ready_tx.send(result);
+                let mut remaining = Vec::new();
+                let _ = stderr.read_to_end(&mut remaining);
+            });
+            let ready = match ready_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                Ok(result) => result.unwrap(),
+                Err(error) => {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    reader.join().unwrap();
+                    panic!("worker readiness failed: {error}");
+                }
+            };
+            assert_eq!(ready.trim(), "noko worker ready");
             let start = std::time::Instant::now();
             assert!(
                 Command::new("kill")
@@ -200,6 +231,7 @@ fn hidden_worker_signal_cancels_read() {
                     panic!("worker did not stop while stdin remained open")
                 }
             };
+            reader.join().unwrap();
             assert_eq!(status.code(), Some(130));
             assert!(start.elapsed() < std::time::Duration::from_secs(3));
         }

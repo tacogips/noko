@@ -30,7 +30,7 @@ impl StreamingHttpTransport for Mock {
                 return Err(TransportFailure::Transport {
                     stage: DispatchStage::BeforeSend,
                     bytes_written: false,
-                    message: "secret-token".into(),
+                    message: "secret-token REDACTED".into(),
                 });
             }
             Ok(BufferedHttpResponse {
@@ -51,7 +51,7 @@ impl StreamingHttpTransport for Mock {
                 return Err(TransportFailure::Transport {
                     stage: DispatchStage::BeforeSend,
                     bytes_written: false,
-                    message: "secret-token".into(),
+                    message: "secret-token REDACTED".into(),
                 });
             }
             let (tx, rx) = tokio::sync::mpsc::channel(1);
@@ -112,6 +112,7 @@ fn config(vendor: Vendor) -> SessionConfig {
         permissions: PermissionMode::None,
         mcp_servers: vec![],
         vendor_session_id: None,
+        session_reuse: false,
         retry: RetryPolicy {
             max_attempts: 1,
             initial_delay_ms: 0,
@@ -799,6 +800,37 @@ async fn streaming_provider_errors_are_redacted_and_preserve_openai_session() {
                 let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
                 assert_eq!(body["previous_response_id"], "old-id");
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn provider_error_paths_suppress_colliding_secret() {
+    for (vendor, body, status, fail) in [
+        (Vendor::CursorApi, "before REDACTED after", 400, false),
+        (
+            Vendor::OpenAi,
+            "data: {\"type\":\"error\",\"message\":\"before REDACTED after\"}\n\n",
+            200,
+            false,
+        ),
+        (Vendor::CursorApi, "", 200, true),
+    ] {
+        let mut cfg = config(vendor);
+        cfg.env.insert(
+            vendor.default_api_key_env().unwrap().into(),
+            "REDACTED".into(),
+        );
+        let mut s = session(vendor, mock(body, status, fail), cfg).await;
+        let err = s
+            .prompt(CancellationToken::new(), input(), &Sink::default())
+            .await
+            .unwrap_err();
+        match err {
+            AgentError::Transport { message, .. } => {
+                assert!(!message.contains("REDACTED"), "{message}")
+            }
+            other => panic!("unexpected error: {other:?}"),
         }
     }
 }

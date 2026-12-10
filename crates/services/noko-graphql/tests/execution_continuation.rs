@@ -43,6 +43,7 @@ fn principal(id: &str) -> Principal {
 }
 fn input() -> ExecuteWorkflowInput {
     ExecuteWorkflowInput {
+        topic: None,
         workflow_name: "trusted".into(),
         runtime_variables: Some(
             noko_graphql::registry::WorkflowJsonObject::new(json!({"answer":42})).unwrap(),
@@ -158,6 +159,7 @@ impl Fixture {
                 .unwrap_or(0)
                 + 1,
             created_at: SystemClock.now(),
+            transition_condition: None,
         };
         self.store
             .append_continuation_message(
@@ -612,4 +614,68 @@ async fn suspend_projection(
         )
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn resume_and_continue_of_a_completed_session_report_it_unchanged() {
+    let fixture = Fixture::new().await;
+    let owner = principal("owner");
+    fixture
+        .provider
+        .continue_session(&owner, fixture.request(json!({})))
+        .await
+        .unwrap();
+    let completed = fixture.store.load(&fixture.snapshot.session_id).unwrap();
+    assert_eq!(completed.status, SessionStatus::Completed);
+
+    let resumed = fixture
+        .provider
+        .resume_session(
+            &owner,
+            noko_graphql::execution::ResumeSessionInput {
+                workflow_id: "fixture".into(),
+                session_id: fixture.snapshot.session_id.to_string(),
+                manager_session_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(resumed.result.accepted);
+    assert_eq!(resumed.status.as_deref(), Some("completed"));
+
+    let empty = fixture
+        .provider
+        .continue_session(&owner, fixture.request(json!({})))
+        .await
+        .unwrap();
+    assert!(empty.accepted);
+    assert_eq!(empty.status, "completed");
+
+    let with_input = fixture
+        .provider
+        .continue_session(&owner, fixture.request(json!({"answer": 1})))
+        .await
+        .unwrap();
+    assert!(!with_input.accepted);
+    assert_eq!(with_input.status, "completed");
+    assert!(with_input.diagnostics[0].contains("not delivered"));
+
+    assert_eq!(
+        fixture.store.load(&fixture.snapshot.session_id).unwrap(),
+        completed
+    );
+    assert!(
+        fixture
+            .provider
+            .resume_session(
+                &principal("other"),
+                noko_graphql::execution::ResumeSessionInput {
+                    workflow_id: "fixture".into(),
+                    session_id: fixture.snapshot.session_id.to_string(),
+                    manager_session_id: None,
+                },
+            )
+            .await
+            .is_err()
+    );
 }

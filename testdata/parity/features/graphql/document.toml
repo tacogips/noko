@@ -1,0 +1,28 @@
+id = "feat-surface-graphql-document-f1c002ee"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/graphql"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["graphql", "document", "--query", "{ __typename }"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["graphql", "document", "--unknown-option"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/0/stdout"
+rule = "equivalent"

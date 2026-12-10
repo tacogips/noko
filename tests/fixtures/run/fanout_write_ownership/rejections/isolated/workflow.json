@@ -1,0 +1,48 @@
+{
+  "id": "fanout_write_ownership",
+  "nodes": [
+    {
+      "id": "start",
+      "kind": "projection"
+    },
+    {
+      "id": "branch",
+      "kind": "projection"
+    },
+    {
+      "id": "finish",
+      "kind": "projection"
+    }
+  ],
+  "transitions": [
+    {
+      "fromStepId": "start",
+      "target": {
+        "kind": "fanout",
+        "targetStepId": "branch",
+        "joinStepId": "finish",
+        "fanoutDecl": {
+          "groupId": "wave",
+          "itemsFrom": "/items",
+          "writeOwnership": {
+            "mode": "isolated-workspace"
+          }
+        }
+      }
+    }
+  ],
+  "steps": [
+    {
+      "id": "start",
+      "nodeId": "start"
+    },
+    {
+      "id": "branch",
+      "nodeId": "branch"
+    },
+    {
+      "id": "finish",
+      "nodeId": "finish"
+    }
+  ]
+}

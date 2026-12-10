@@ -1,6 +1,8 @@
 //! Configured, descriptor-pinned workflow discovery.
+mod parent;
 mod receipt;
 mod resolved;
+mod select;
 pub(crate) mod witness;
 use super::{
     ResolveError, WorkflowCandidate, WorkflowQuery, WorkflowRank, WorkflowScope, resolve_workflow,
@@ -11,7 +13,8 @@ use crate::{
     mutable::{MutableError, MutableRegistry, store::CatalogSession},
 };
 use noko_fsafe::{FileKind, FsafeError, Root};
-use noko_workflow::model::AuthoredWorkflow;
+use noko_workflow::inherit::riela::{DocumentIdentity, authored_identity};
+pub use parent::{DerivedParent, ParentPackages};
 use std::{
     collections::BTreeMap,
     path::{Component, Path, PathBuf},
@@ -134,11 +137,13 @@ pub enum CatalogError {
 /// Filesystem catalog configured for one project and workflow home.
 pub struct Catalog {
     project: PathBuf,
-    home: PathBuf,
+    pub(crate) home: PathBuf,
     registry: MutableRegistry,
     packages: Vec<CatalogPackage>,
     direct: Vec<DirectSource>,
     package_reader: Option<std::sync::Arc<dyn PackageReader>>,
+    parent_packages: Option<std::sync::Arc<dyn ParentPackages>>,
+    project_packages: Option<std::sync::Arc<dyn ParentPackages>>,
     package_locators: Mutex<BTreeMap<(usize, usize), PathBuf>>,
 }
 impl Catalog {
@@ -150,6 +155,8 @@ impl Catalog {
             packages: Vec::new(),
             direct: Vec::new(),
             package_reader: None,
+            parent_packages: None,
+            project_packages: None,
             package_locators: Mutex::default(),
         }
     }
@@ -424,8 +431,7 @@ impl Catalog {
         }
         for direct in &self.direct {
             let root = Root::open(&direct.directory, true, None)?;
-            let workflow: AuthoredWorkflow =
-                serde_json::from_slice(&root.read_file("workflow.json", 16 * 1024 * 1024)?)?;
+            let workflow = authored_identity(&root.read_file("workflow.json", 16 * 1024 * 1024)?)?;
             entries.push(make_entry(
                 direct.name.clone(),
                 workflow.id.as_str().to_owned(),
@@ -538,51 +544,6 @@ impl Catalog {
             return Ok(None);
         }
         Ok(Some(locator))
-    }
-
-    pub(crate) fn resolve_id_locked(
-        &self,
-        session: Option<&CatalogSession<'_>>,
-        workflow_id: &str,
-        origin_id: Option<&str>,
-    ) -> Result<CatalogEntry, CatalogError> {
-        let entries: Vec<_> = self
-            .compact_list_locked(session)?
-            .into_iter()
-            .filter(|entry| {
-                entry.workflow_id == workflow_id && (origin_id.is_none() || entry.origin_known)
-            })
-            .collect();
-        // An unknown origin at the best active rank makes that rank ambiguous.
-        // Surface the unavailable entry before comparing any origin IDs.
-        if origin_id.is_none()
-            && let Some(best) = entries
-                .iter()
-                .filter(|entry| entry.candidate.active)
-                .min_by_key(|entry| (entry.candidate.rank, entry.origin_known))
-            && !best.origin_known
-        {
-            return Ok(best.clone());
-        }
-        // Use the same precedence and integrity checks as the name-based resolver.
-        let candidates: Vec<_> = entries
-            .iter()
-            .map(|entry| WorkflowCandidate {
-                workflow_name: workflow_id.to_owned(),
-                ..entry.candidate.clone()
-            })
-            .collect();
-        let query = WorkflowQuery {
-            scope: WorkflowScope::Auto,
-            name: workflow_id.to_owned(),
-            origin_id: origin_id.map(str::to_owned),
-            include_deactivated: false,
-        };
-        let winner = resolve_workflow(&query, &candidates).map_err(CatalogError::Resolve)?;
-        entries
-            .into_iter()
-            .find(|entry| entry.candidate.origin_id == winner.origin_id)
-            .ok_or(CatalogError::InvalidSource)
     }
 
     /// Visit the pinned installation and its exact workflow directory while the
@@ -738,7 +699,7 @@ impl Catalog {
         } else {
             root.read_file("workflow.json", 16 * 1024 * 1024)?
         };
-        let workflow: AuthoredWorkflow = serde_json::from_slice(&bytes)?;
+        let workflow = authored_identity(&bytes)?;
         if workflow.id.as_str() != entry.workflow_id {
             return Err(CatalogError::InvalidSource);
         }
@@ -754,7 +715,7 @@ fn compact_bundle_data(
         return Err(CompactStorageError::InvalidClosure);
     }
     let definition = root.read_file("workflow.json", 16 * 1024 * 1024)?;
-    let workflow: AuthoredWorkflow = serde_json::from_slice(&definition)?;
+    let workflow = authored_identity(&definition)?;
     if workflow.id.as_str() != entry.workflow_id {
         return Err(CatalogError::InvalidSource.into());
     }
@@ -766,7 +727,7 @@ fn compact_bundle_data(
 fn candidate_directory(
     root: &Root,
     name: &str,
-) -> Result<Option<(Root, AuthoredWorkflow)>, CatalogError> {
+) -> Result<Option<(Root, DocumentIdentity)>, CatalogError> {
     match root.stat_at(name)?.info.kind {
         FileKind::Regular => return Ok(None),
         FileKind::Directory => {}
@@ -781,7 +742,7 @@ fn candidate_directory(
         }
         Err(error) => return Err(error.into()),
     };
-    match serde_json::from_slice(&bytes) {
+    match authored_identity(&bytes) {
         Ok(workflow) => Ok(Some((directory, workflow))),
         Err(_) => Ok(None),
     }

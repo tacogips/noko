@@ -1,0 +1,3 @@
+#!/bin/sh
+# Noko stages the entry point under a neutral name, so the name is literal.
+printf '{"fixture":"%s","status":"ok"}\n' noko-google-drive-writer

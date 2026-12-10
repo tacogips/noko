@@ -74,6 +74,7 @@ fn install_at_lockfile_size(excess: usize) {
             version: Some(String::new()),
             kind: PackageKind::Plugin,
             registry: None,
+            branch: None,
             integrity: None,
             checksum: None,
             checksum_algorithm: None,

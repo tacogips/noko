@@ -1,7 +1,8 @@
 use std::{
-    io::{Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpStream},
     process::{Child, Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -27,9 +28,14 @@ fn reader_process_validates_commands_before_provider_dispatch() {
             json!({"data": null, "errors": [{"message": "missing id"}], "extensions": {}}),
         ),
     ];
+    let home = tempfile::tempdir().unwrap();
     for (args, event, expected) in cases {
         let mut command = Command::new(env!("CARGO_BIN_EXE_noko-notion-reader"));
-        command.env_clear().args(args);
+        command
+            .env_clear()
+            .env("HOME", home.path())
+            .env("NOKO_STATE_DIR", home.path().join("state"))
+            .args(args);
         if let Some(event) = event {
             command.env("NOKO_PLUGIN_EVENT_JSON", event);
         }
@@ -72,25 +78,38 @@ fn query(mut stream: TcpStream, address: SocketAddr, auth: &str) -> String {
 
 #[test]
 fn reader_process_serves_authenticated_loopback_graphql() {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
+    let home = tempfile::tempdir().unwrap();
     let mut server = ReaderServer(
         Command::new(env!("CARGO_BIN_EXE_noko-notion-reader"))
             .env_clear()
+            .env("HOME", home.path())
+            .env("NOKO_STATE_DIR", home.path().join("state"))
             .env(
                 "NOTION_GATEWAY_SERVER_TOKEN",
                 "synthetic-notion-server-token",
             )
-            .args(["serve", "--port", &address.port().to_string()])
+            .args(["serve", "--port", "0"])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("start the Notion reader executable"),
     );
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let stdout = server.0.stdout.take().unwrap();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut line = String::new();
+        let result = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+        let _ = sender.send(result);
+    });
+    let line = receiver
+        .recv_timeout(Duration::from_secs(60))
+        .expect("reader did not report its bound address")
+        .expect("read reader bound address");
+    let address: SocketAddr = line.trim().parse().expect("reader bound address");
+
+    let deadline = Instant::now() + Duration::from_secs(60);
     let stream = loop {
         assert!(
             server.0.try_wait().unwrap().is_none(),
@@ -116,4 +135,20 @@ fn reader_process_serves_authenticated_loopback_graphql() {
         serde_json::from_str::<Value>(body).unwrap(),
         json!({"data": null, "errors": [{"message": "missing id"}], "extensions": {}})
     );
+}
+
+#[test]
+fn redaction_failure_exits_two_without_output() {
+    let home = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_noko-notion-reader"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NOKO_STATE_DIR", home.path().join("state"))
+        .env("NOTION_API_KEY", "null")
+        .args(["findChildPage", r#"{"parentId":"synthetic-page"}"#])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("response redaction failed"));
 }

@@ -187,14 +187,25 @@ fn environment_without_app_returns_app_not_running() {
 }
 
 #[test]
-fn named_profiles_are_rejected_with_usage_exit() {
+fn invalid_profiles_are_rejected_with_usage_exit() {
     let home = test_home();
     for args in [
-        ["environment", "status", "--profile", "named"],
-        ["environment", "reload", "--profile", "named"],
-        ["instance", "list", "--profile", "named"],
+        ["environment", "status", "--profile", "bad/name"],
+        ["environment", "reload", "--profile", "bad/name"],
+        ["instance", "list", "--profile", "bad/name"],
     ] {
         let output = run(home.path(), &args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
     }
+}
+
+#[test]
+fn environment_rejects_non_loopback_http_server() {
+    let home = test_home();
+    let output = run(
+        home.path(),
+        &["environment", "status", "--server", "http://example.test"],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid server URL"));
 }

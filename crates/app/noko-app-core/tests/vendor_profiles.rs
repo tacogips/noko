@@ -63,15 +63,8 @@ fn env_fallback_order() {
 
 #[test]
 fn cursor_selects_acp() {
-    assert_eq!(auto_select(&[], &BTreeMap::new(), Some("opencode")), None);
     assert_eq!(auto_select(&[], &BTreeMap::new(), Some("unknown")), None);
     assert_eq!(auto_select(&[], &BTreeMap::new(), Some("")), None);
-    let tmp = tempfile::tempdir().unwrap();
-    executable(tmp.path(), "opencode");
-    assert_eq!(
-        auto_select(&[tmp.path().into()], &BTreeMap::new(), None),
-        None
-    );
     assert_eq!(
         auto_select(&[], &BTreeMap::new(), Some("cursor")),
         Some(SelectedVendor::CursorAcp)
@@ -136,4 +129,36 @@ fn kiro_selects_acp() {
         auto_select(&[], &BTreeMap::new(), Some("kiro")),
         Some(SelectedVendor::KiroAcp)
     );
+}
+
+#[test]
+fn opencode_selects_acp() {
+    let tmp = tempfile::tempdir().unwrap();
+    executable(tmp.path(), "opencode");
+    assert_eq!(
+        auto_select(&[tmp.path().into()], &BTreeMap::new(), None),
+        Some(SelectedVendor::OpenCodeAcp)
+    );
+    for name in ["opencode", "opencode-acp"] {
+        assert_eq!(
+            auto_select(&[], &BTreeMap::new(), Some(name)),
+            Some(SelectedVendor::OpenCodeAcp)
+        );
+    }
+}
+
+#[test]
+fn pi_selects_rpc() {
+    let tmp = tempfile::tempdir().unwrap();
+    executable(tmp.path(), "pi");
+    assert_eq!(
+        auto_select(&[tmp.path().into()], &BTreeMap::new(), None),
+        Some(SelectedVendor::PiRpc)
+    );
+    for name in ["pi", "pi-rpc"] {
+        assert_eq!(
+            auto_select(&[], &BTreeMap::new(), Some(name)),
+            Some(SelectedVendor::PiRpc)
+        );
+    }
 }

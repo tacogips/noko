@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "support/short_socket.rs"]
+mod short_socket;
 
 use noko_pkg::archive::{ArchiveMethod, pack_package_archive};
 use ring::{
@@ -44,7 +46,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new(extra: &str, archive_manifest_differs: bool, bad_archive: bool, trusted: bool) -> Self {
-        let root = tempfile::tempdir().unwrap();
+        let root = short_socket::home();
         let base = root.path().canonicalize().unwrap();
         let home = base.join("home");
         let work = base.join("work");
@@ -114,6 +116,7 @@ impl Fixture {
         Command::new(env!("CARGO_BIN_EXE_noko"))
             .args(args)
             .env("HOME", &self.home)
+            .env("NOKO_STATE_DIR", self.home.join("state"))
             .env(
                 "NOKO_PLUGIN_REGISTRY_URL",
                 format!("{}/index.json", server.uri()),
@@ -156,11 +159,54 @@ async fn download_installs_and_cleans_stage() {
         fs::metadata(&serial).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    let list = f.run(&server, &["plugin", "list"]);
-    assert!(
-        String::from_utf8_lossy(&list.stdout).contains("fixture"),
-        "{list:?}"
+    let list = || {
+        let output = f.run(&server, &["plugin", "list", "--output", "json"]);
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(
+        list(),
+        json!([{ "name": "fixture", "version": "1.0.0", "state": "enabled", "source": "installed" }])
     );
+    let release = format!("fixture@1.0.0+{}", sha(&f.archive));
+    for value in ["false", "true"] {
+        let result = f.run(
+            &server,
+            &[
+                "plugin",
+                "config",
+                "set-sandbox",
+                value,
+                "--release",
+                &release,
+            ],
+        );
+        assert!(result.status.success(), "{result:?}");
+        let receipts = noko_plugin::approval::read_receipts(
+            &f.home.join(".noko/config.toml"),
+            &noko_plugin::approval::ApprovalKind::Unsandboxed,
+        )
+        .unwrap();
+        assert_eq!(receipts.len(), usize::from(value == "false"));
+    }
+    assert!(
+        f.run(&server, &["plugin", "disable", "fixture"])
+            .status
+            .success()
+    );
+    assert_eq!(list()[0]["state"], "disabled");
+    assert!(
+        f.run(&server, &["plugin", "enable", "fixture"])
+            .status
+            .success()
+    );
+    assert_eq!(list()[0]["state"], "enabled");
+    assert!(
+        f.run(&server, &["plugin", "uninstall", "fixture"])
+            .status
+            .success()
+    );
+    assert_eq!(list(), json!([]));
 }
 
 #[tokio::test(flavor = "multi_thread")]

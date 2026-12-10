@@ -2,19 +2,22 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use noko_acp::{client::ClientHandler, wire::AcpError};
 use noko_ai_agents::{
+    agent::V1_META_KEY,
     executor::{Executor, LiveFollowUp, LiveTurnIdentity},
     inproc::{Host, HostOptions},
     routing::{AcpMcpMode, validate_mcp_servers},
 };
 use noko_redact::Redactor;
-use noko_runner::dispatch::{AttemptExecutionContext, MonitoredNodeAdapter, ObservedBackendEvent};
+use noko_runner::dispatch::{
+    AttemptExecutionContext, MonitoredNodeAdapter, ObservedBackendEvent, VENDOR_SESSION_EVENT_KIND,
+};
 use noko_session::{
     AdapterError, AdapterFuture, BackendSessionId, FollowUpSender, NodeAdapter, NodeOutcome,
     NodePayload, ToolPolicyPreset,
@@ -133,6 +136,7 @@ impl AgentAdapter {
             })
             .map_err(|_| AdapterError("agent attempt generation exhausted".into()))?;
         let observation_failed = CancellationToken::new();
+        let permission_denied = Arc::new(AtomicBool::new(false));
         let lt = PermissionLifetime::new();
         #[cfg(test)]
         {
@@ -151,6 +155,7 @@ impl AgentAdapter {
                 inner: self.handler.clone(),
                 events: ctx.events.clone(),
                 failed: observation_failed.clone(),
+                permission_denied: permission_denied.clone(),
                 event: Arc::new(move |payload| {
                     let body = payload.get("update").unwrap_or(&payload);
                     let kind = body.get("sessionUpdate").and_then(Value::as_str);
@@ -162,7 +167,12 @@ impl AgentAdapter {
                         })
                         .flatten();
                     ObservedBackendEvent {
-                        kind: "agent".into(),
+                        kind: if kind == Some("permission_denied") {
+                            "permission_denied"
+                        } else {
+                            "agent"
+                        }
+                        .into(),
                         is_heartbeat: kind == Some("heartbeat"),
                         backend_session_id: None,
                         streamed_text_delta,
@@ -194,7 +204,12 @@ impl AgentAdapter {
                 .filter(|v| std::path::Path::new(v).is_absolute())
                 .ok_or_else(|| AdapterError("absolute working directory required".into()))?;
             let servers: Vec<Value> = config.mcp_servers.iter().map(|server| json!({"name":server.name,"type":server.server_type,"command":server.command,"args":server.args,"env":server.env.iter_exposed().map(|(name,value)| json!({"name":name,"value":value})).collect::<Vec<_>>()})).collect();
-            let params = json!({"cwd":cwd,"mcpServers":servers});
+            let mut params = json!({"cwd":cwd,"mcpServers":servers});
+            // The agent takes the vendor session to resume from the request,
+            // not from its default configuration.
+            if let Some(resume) = &config.vendor_session_id {
+                params["_meta"] = json!({(V1_META_KEY):{"vendorSessionId":resume}});
+            }
             let session = host
                 .client()
                 .connection()
@@ -233,7 +248,43 @@ impl AgentAdapter {
                     }
                 }
             };
+            if cancel.is_cancelled() {
+                return Err(AdapterError("agent execution cancelled".into()));
+            }
             let meta = &response["_meta"]["agentGateway"];
+            // A turn that ends badly has still consumed what it reports.
+            if let (Some(ctx), Some(usage)) = (ctx, usage_payload(&meta["usage"])) {
+                ctx.events
+                    .on_event(ObservedBackendEvent {
+                        kind: noko_runner::usage::USAGE_EVENT_KIND.into(),
+                        is_heartbeat: false,
+                        backend_session_id: None,
+                        streamed_text_delta: None,
+                        payload: usage,
+                        observed_at: self.options.clock.now(),
+                    })
+                    .await?;
+            }
+            validate_stop_reason(&response, permission_denied.load(Ordering::Acquire))?;
+            // Only a successful turn binds the conversation to resume, and it
+            // does so before any output contract is checked. An unusable id
+            // leaves the turn without a binding.
+            let resumable = meta
+                .get("vendorSessionId")
+                .and_then(Value::as_str)
+                .and_then(|id| BackendSessionId::new(id).ok());
+            if let (Some(ctx), Some(id)) = (ctx, resumable) {
+                ctx.events
+                    .on_event(ObservedBackendEvent {
+                        kind: VENDOR_SESSION_EVENT_KIND.into(),
+                        is_heartbeat: false,
+                        backend_session_id: Some(id),
+                        streamed_text_delta: None,
+                        payload: json!({}),
+                        observed_at: self.options.clock.now(),
+                    })
+                    .await?;
+            }
             let text = meta
                 .get("resultText")
                 .and_then(Value::as_str)
@@ -290,9 +341,53 @@ impl AgentAdapter {
     }
 }
 
+/// The gateway's reported token counts under Riela's usage keys. A reported
+/// total wins; otherwise one is derived only when both directions were
+/// reported. Nothing is reported as zero.
+fn usage_payload(usage: &Value) -> Option<Value> {
+    let count = |name: &str| usage.get(name).and_then(Value::as_u64);
+    let input = count("inputTokens");
+    let output = count("outputTokens");
+    let total = count("totalTokens").or_else(|| {
+        input
+            .zip(output)
+            .map(|(input, output)| input.saturating_add(output))
+    });
+    let payload: serde_json::Map<String, Value> = [
+        ("input_tokens", input),
+        ("output_tokens", output),
+        ("cache_read_input_tokens", count("cachedInputTokens")),
+        ("total_tokens", total),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| value.map(|value| (name.to_owned(), json!(value))))
+    .collect();
+    (!payload.is_empty()).then_some(Value::Object(payload))
+}
+
+fn validate_stop_reason(response: &Value, permission_denied: bool) -> Result<(), AdapterError> {
+    match response.get("stopReason").and_then(Value::as_str) {
+        Some("end_turn") => Ok(()),
+        Some("refusal") => Err(AdapterError("refusal".into())),
+        Some("cancelled") if permission_denied => Err(AdapterError("permission-refused".into())),
+        Some("cancelled") => Err(AdapterError("agent execution cancelled".into())),
+        Some("max_tokens") => Err(AdapterError("agent execution exceeded token limit".into())),
+        Some("max_turn_requests") => Err(AdapterError(
+            "agent execution exceeded turn request limit".into(),
+        )),
+        _ => Err(AdapterError("agent returned an invalid stop reason".into())),
+    }
+}
+
 fn map_error(error: AcpError) -> AdapterError {
     if error.code == -32602 {
-        AdapterError("non-retryable ACP -32602 invalid parameters".into())
+        // Other invalid-parameter messages may echo vendor input and stay hidden.
+        match noko_ai_agents::core::resume_refusal(&error.message) {
+            Some(reason) => AdapterError(format!(
+                "non-retryable ACP -32602 invalid parameters: {reason}"
+            )),
+            None => AdapterError("non-retryable ACP -32602 invalid parameters".into()),
+        }
     } else {
         AdapterError("agent ACP request failed".into())
     }
@@ -364,5 +459,69 @@ impl FollowUpSender for AgentAdapter {
                 .await
                 .map_err(|_| AdapterError("live backend follow-up failed".into()))
         })
+    }
+}
+
+#[cfg(test)]
+mod stop_reason_tests {
+    use super::*;
+
+    #[test]
+    fn only_end_turn_succeeds() {
+        assert!(validate_stop_reason(&json!({"stopReason":"end_turn"}), true).is_ok());
+        assert_eq!(
+            validate_stop_reason(&json!({"stopReason":"refusal"}), true)
+                .unwrap_err()
+                .0,
+            "refusal"
+        );
+        assert_eq!(
+            validate_stop_reason(&json!({"stopReason":"cancelled"}), true)
+                .unwrap_err()
+                .0,
+            "permission-refused"
+        );
+        for (reason, expected) in [
+            ("max_tokens", "agent execution exceeded token limit"),
+            (
+                "max_turn_requests",
+                "agent execution exceeded turn request limit",
+            ),
+            ("cancelled", "agent execution cancelled"),
+            ("unknown", "agent returned an invalid stop reason"),
+        ] {
+            assert_eq!(
+                validate_stop_reason(&json!({"stopReason":reason}), false)
+                    .unwrap_err()
+                    .0,
+                expected,
+                "{reason}"
+            );
+        }
+        assert_eq!(
+            validate_stop_reason(&json!({}), false).unwrap_err().0,
+            "agent returned an invalid stop reason"
+        );
+    }
+}
+
+#[cfg(test)]
+mod usage_payload_tests {
+    use super::*;
+
+    #[test]
+    fn reported_total_wins_over_the_derived_total() {
+        let usage = json!({"inputTokens":7,"outputTokens":3,"totalTokens":42});
+        assert_eq!(usage_payload(&usage).unwrap()["total_tokens"], 42);
+        let usage = json!({"totalTokens":42});
+        assert_eq!(usage_payload(&usage), Some(json!({"total_tokens":42})));
+        let usage = json!({"inputTokens":7,"outputTokens":3});
+        assert_eq!(usage_payload(&usage).unwrap()["total_tokens"], 10);
+        assert_eq!(
+            usage_payload(&json!({"inputTokens":7}))
+                .unwrap()
+                .get("total_tokens"),
+            None
+        );
     }
 }

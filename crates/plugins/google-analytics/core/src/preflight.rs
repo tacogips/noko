@@ -30,7 +30,7 @@ impl PreparedGraphql {
     }
 }
 
-fn selection_depth(fields: &[Field], depth: usize) -> bool {
+pub(crate) fn selection_depth(fields: &[Field], depth: usize) -> bool {
     depth <= 8
         && fields
             .iter()

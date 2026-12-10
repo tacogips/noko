@@ -1,0 +1,23 @@
+[[mapping]]
+id = "surface:sandbox.container.register"
+scenarios = ["feat-surface-sandbox-container-register-c856209c"]
+
+[[mapping]]
+id = "surface:sandbox.container.default"
+scenarios = ["feat-surface-sandbox-container-default-b886845b"]
+
+[[mapping]]
+id = "surface:sandbox.container.list"
+scenarios = ["feat-surface-sandbox-container-list-493097db"]
+
+[[mapping]]
+id = "surface:sandbox.container.show"
+scenarios = ["feat-surface-sandbox-container-show-50f68ff9"]
+
+[[mapping]]
+id = "surface:sandbox.container.remove"
+scenarios = ["feat-surface-sandbox-container-remove-33a08bab"]
+
+[[mapping]]
+id = "surface:setup.container"
+scenarios = ["feat-surface-setup-container-9643f3e9"]

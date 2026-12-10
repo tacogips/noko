@@ -5,6 +5,7 @@ use crate::{
     composition::{Composition, session_store::LocalSessionStore},
 };
 use noko_retention::{
+    artifacts::{SessionArtifacts, owning_store_roots, user_store_roots},
     exec_lock::SessionExecutionLockRegistry,
     executor::{RecoveryError, RetentionRun, SecondaryCleanup, run_retention},
     executor_family::{
@@ -20,9 +21,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Usage error for `--scope`, which other pruning commands accept.
+pub(super) const SCOPE_REJECTED: &str = "session prune does not accept --scope: it processes one \
+store only. Remove --scope and name the store with --session-store DIR (default the user store), \
+or use `noko gc --scope user|project|all` without --session-store";
+
 struct Adapter {
-    artifact: PathBuf,
-    memory: PathBuf,
+    artifacts: SessionArtifacts,
 }
 impl TaskStateReader for Adapter {
     fn sessions(&self, conn: &Connection) -> Result<Vec<SessionMetadata>, FamilyExecutionError> {
@@ -123,36 +128,10 @@ impl SecondaryCleanup for Adapter {
     fn cleanup(&self, session_id: &str) -> Result<bool, RecoveryError> {
         // Artifacts may have a session-named directory. Memory databases are
         // owner-scoped and named by memory ID, not by session; preserve them.
-        Ok(remove_session_directory(&self.artifact, session_id))
+        Ok(self.artifacts.cleanup(session_id))
     }
-}
-fn remove_session_directory(path: &Path, session_id: &str) -> bool {
-    if session_id.is_empty()
-        || !session_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        return false;
-    }
-    let root = match noko_fsafe::Root::open(path, false, None) {
-        Ok(root) => root,
-        Err(noko_fsafe::FsafeError::Io { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            return true;
-        }
-        Err(_) => return false,
-    };
-    match root.stat_at(session_id) {
-        Err(noko_fsafe::FsafeError::Io { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            true
-        }
-        Ok(stat) if stat.info.kind == noko_fsafe::FileKind::Directory => {
-            root.remove_sealed_tree(session_id).is_ok()
-        }
-        _ => false,
+    fn retained(&self, session_id: &str) -> bool {
+        self.artifacts.retained(session_id)
     }
 }
 fn absolute(path: &Path, cwd: &Path) -> PathBuf {
@@ -163,6 +142,7 @@ fn absolute(path: &Path, cwd: &Path) -> PathBuf {
     }
 }
 pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, String> {
+    let user = user_store_roots(&ctx.app_root);
     let default = noko_app_core::paths::HostPaths {
         app_root: ctx.app_root.clone(),
     }
@@ -178,19 +158,29 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
         .map_err(|e| e.to_string())?;
     let registry =
         SessionExecutionLockRegistry::new(lock_root, dir.join("runtime-message-log.sqlite"));
+    // The user and project stores own their layout's roots. Any other store
+    // shares the application roots, where ownership is unknown.
+    let owned = owning_store_roots(&dir, &ctx.app_root, &ctx.home, &ctx.cwd);
+    let roots = owned.as_ref().unwrap_or(&user);
     let artifact = absolute(
         command
             .value("artifact-root")
-            .map_or(ctx.app_root.join("artifacts").as_path(), Path::new),
+            .map_or(roots.artifact_root.as_path(), Path::new),
         &ctx.cwd,
     );
     let memory = absolute(
         command
             .value("memory-root")
-            .map_or(ctx.app_root.join("memory").as_path(), Path::new),
+            .map_or(roots.memory_root.as_path(), Path::new),
         &ctx.cwd,
     );
-    let adapter = Adapter { artifact, memory };
+    let adapter = Adapter {
+        artifacts: SessionArtifacts::new(
+            &dir,
+            artifact.clone(),
+            owned.map(|roots| roots.artifact_root),
+        ),
+    };
     let hours = command
         .value("retention-hours")
         .unwrap_or("24")
@@ -224,8 +214,8 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
         },
         byte_kind: ByteKind::Results,
     };
-    let artifact = adapter.artifact.to_str().ok_or("invalid artifact path")?;
-    let memory = adapter.memory.to_str().ok_or("invalid memory path")?;
+    let artifact = artifact.to_str().ok_or("invalid artifact path")?;
+    let memory = memory.to_str().ok_or("invalid memory path")?;
     let now = chrono::Utc::now();
     let timestamp = now.to_rfc3339();
     let context = FamilyContext {
@@ -248,13 +238,26 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
         dry_run: command.options.contains_key("dry-run"),
     };
     let report = run_retention(&run, &adapter).map_err(|e| e.to_string())?;
-    println!(
-        "{}",
-        serde_json::json!({"dryRun": run.dry_run, "beforeBytes": report.before_bytes, "remainingBytes": report.remaining_bytes, "deletedFamilies": report.deleted_families, "pendingCleanup": report.pending_cleanup_count, "secondaryOwnershipChanged": report.secondary_ownership_changed, "capAchieved": report.cap_achieved})
-    );
+    // A preview runs no cleanup, so list what a live run would keep.
+    if run.dry_run {
+        for session_id in &report.selected_session_ids {
+            adapter.artifacts.note(session_id);
+        }
+    }
+    let kept_pending = adapter
+        .artifacts
+        .note_pending(&dir.join("runtime-message-log.sqlite"))
+        .map_err(|e| e.to_string())?;
+    let mut output = serde_json::json!({"dryRun": run.dry_run, "beforeBytes": report.before_bytes, "remainingBytes": report.remaining_bytes, "deletedFamilies": report.deleted_families, "pendingCleanup": report.pending_cleanup_count, "secondaryOwnershipChanged": report.secondary_ownership_changed, "capAchieved": report.cap_achieved});
+    let skipped = adapter.artifacts.skipped();
+    if !skipped.is_empty() {
+        output["skippedArtifacts"] = serde_json::json!(skipped);
+    }
+    println!("{output}");
+    // Keeping a directory on purpose is not a failed cleanup.
     Ok(
         if report.secondary_ownership_changed > 0
-            || (!run.dry_run && report.pending_cleanup_count > 0)
+            || (!run.dry_run && report.pending_cleanup_count > kept_pending)
         {
             ExitStatus::Failure
         } else {
@@ -265,7 +268,7 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
 
 #[cfg(test)]
 mod tests {
-    use super::{has_active_task, remove_session_directory};
+    use super::has_active_task;
     use noko_store_sqlite::Connection;
 
     #[test]
@@ -278,20 +281,5 @@ mod tests {
         assert!(has_active_task(&conn, "legacy", true).unwrap());
         assert!(!has_active_task(&conn, "done", true).unwrap());
         assert!(has_active_task(&conn, "running", true).unwrap());
-    }
-
-    #[test]
-    fn cleanup_removes_only_the_session_directory() {
-        let temp = tempfile::tempdir().unwrap();
-        let session = temp.path().join("session-one");
-        let other = temp.path().join("session-two");
-        std::fs::create_dir_all(&session).unwrap();
-        std::fs::create_dir_all(&other).unwrap();
-        std::fs::write(session.join("artifact"), b"result").unwrap();
-        assert!(remove_session_directory(temp.path(), "session-one"));
-        assert!(!session.exists());
-        assert!(other.exists());
-        assert!(remove_session_directory(temp.path(), "session-one"));
-        assert!(!remove_session_directory(temp.path(), "../session-two"));
     }
 }

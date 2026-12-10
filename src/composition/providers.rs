@@ -37,6 +37,7 @@ pub(crate) fn vendor_backend(v: noko_ai_agents::core::Vendor) -> Option<catalog:
     match v {
         Vendor::CursorAcp => Some(catalog::ExecutionBackend::CursorAcp),
         Vendor::KiroAcp => Some(catalog::ExecutionBackend::KiroAcp),
+        Vendor::OpenCodeAcp => Some(catalog::ExecutionBackend::OpenCodeAcp),
         Vendor::Cursor | Vendor::CursorApi => None,
         _ => catalog::ExecutionBackend::ALL
             .into_iter()
@@ -104,6 +105,7 @@ pub(crate) fn instance(
         })
         .collect();
     let result = catalog::ProviderInstance {
+        label: None,
         id,
         driver,
         kind: provider_kind,
@@ -148,7 +150,7 @@ impl CatalogProviders {
                 gql::ProviderInstance {
                     instance_id: p.id.to_string(),
                     driver: p.driver.id().into(),
-                    label: None,
+                    label: p.label.clone(),
                     account: None,
                     built_in: false,
                     availability: report.map(|r| {
@@ -277,6 +279,7 @@ impl gql::ProvidersProvider for CatalogProviders {
             || input.label.is_some()
             || input.account.is_some()
             || input.provider_name.is_some()
+            || input.provider_proxy.is_some()
         {
             return Err(gql::ProviderError);
         }
@@ -284,7 +287,7 @@ impl gql::ProvidersProvider for CatalogProviders {
             &input.instance_id,
             input.driver.as_deref().ok_or(gql::ProviderError)?,
             None,
-            input.provider_proxy,
+            None,
             input.api_key_environment,
             input.custom_models.unwrap_or_default(),
         )
@@ -364,13 +367,18 @@ mod tests {
                 .await
                 .is_err()
         );
-        for field in 0..3 {
+        for field in 0..4 {
             let mut input = save.clone();
             input.remote = None;
             match field {
                 0 => input.label = Some("label".into()),
                 1 => input.account = Some("account".into()),
-                _ => input.provider_name = Some("name".into()),
+                2 => input.provider_name = Some("name".into()),
+                _ => {
+                    // An API-key driver, so only the proxy rule (not driver options) can reject.
+                    input.driver = Some("openai".into());
+                    input.provider_proxy = Some("https://proxy.invalid".into());
+                }
             }
             assert!(
                 adapter
@@ -391,6 +399,57 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn non_null_provider_proxy_is_rejected_and_saves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = BTreeMap::new();
+        let adapter = CatalogProviders {
+            registry: catalog::FileProviderRegistry::open(dir.path()).unwrap(),
+            probe: probe(&env),
+            env,
+        };
+        let principal = gql::BotPrincipal {
+            id: "test".into(),
+            locally_trusted: true,
+            scope: noko_graphql::Scope::Admin,
+        };
+        let input = gql::SaveProviderInstanceInput {
+            instance_id: "rejected".into(),
+            driver: Some("openai".into()),
+            label: None,
+            account: None,
+            provider_name: None,
+            provider_proxy: Some("https://proxy.invalid".into()),
+            api_key_environment: None,
+            custom_models: None,
+            remote: None,
+        };
+        // Control: the same driver without a proxy is accepted.
+        let control = gql::SaveProviderInstanceInput {
+            instance_id: "control".into(),
+            provider_proxy: None,
+            ..input.clone()
+        };
+        adapter
+            .save_provider_instance(&principal, control)
+            .await
+            .unwrap();
+        assert!(
+            adapter
+                .save_provider_instance(&principal, input)
+                .await
+                .is_err()
+        );
+        let ids: Vec<String> = adapter
+            .registry
+            .list()
+            .unwrap()
+            .iter()
+            .map(|p| p.id.to_string())
+            .collect();
+        assert_eq!(ids, ["control"]);
     }
 
     #[test]

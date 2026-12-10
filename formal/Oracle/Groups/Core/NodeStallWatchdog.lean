@@ -6,6 +6,9 @@ private def obj := Json.mkObj
 private def config := obj [("enabled", toJson true), ("checkIntervalSeconds", toJson "30"),
   ("stallThresholdSeconds", toJson "180"), ("nudgeGraceSeconds", toJson "90"),
   ("strategy", toJson "nudge"), ("maxNudges", toJson "2"), ("maxHandoverRestarts", toJson "2")]
+private def defaultConfigExample := obj [("enabled", toJson false), ("checkIntervalSeconds", toJson "30"),
+  ("stallThresholdSeconds", toJson "180"), ("nudgeGraceSeconds", toJson "90"),
+  ("strategy", toJson "nudge"), ("maxNudges", toJson "2"), ("maxHandoverRestarts", toJson "2")]
 private def state (idle nudges restarts : String) := obj [("idleSeconds", toJson idle),
   ("idleSinceLastNudgeSeconds", toJson "0"), ("consecutiveNudges", toJson nudges),
   ("handoverRestarts", toJson restarts), ("supportsFollowUp", toJson true),
@@ -49,7 +52,7 @@ private def traceState (nudges restarts : String) (mode prompt : String) : Json 
     ("sessionMode", toJson mode), ("restartPrompt", toJson prompt)]
 private def traceArgs (n : String) : Json := obj [("cfg", config), ("n", toJson n),
   ("st", traceState "0" "0" "reuse" "original")]
--- Default policy is enabled with 30/180/90 seconds and caps of two.
+-- Default policy is disabled with 30/180/90 seconds and caps of two.
 -- Idle 180 reaches the threshold and permits a nudge; idle 179 does not.
 -- Progress during delivery resets nudges; an exhausted restart budget fails.
 -- Applying nudge increments the counter; applying none leaves the state unchanged.
@@ -65,7 +68,7 @@ def entries : List OracleEntry := [
      (obj [("a", toJson (["settledRerun", "unacceptedRunning", "settledHandover"] : List String))], toJson "2")]⟩,
   -- A nullary value has only one possible input; the required examples coincide.
   ⟨"Core.NodeStallWatchdog", "defaultConfig", ``NokoSpec.Core.NodeStallWatchdog.defaultConfig, defaultHandler,
-    [(obj [], config), (obj [], config)]⟩,
+    [(obj [], defaultConfigExample), (obj [], defaultConfigExample)]⟩,
   ⟨"Core.NodeStallWatchdog", "decideStallAction", ``NokoSpec.Core.NodeStallWatchdog.decideStallAction, decideHandler,
     [(obj [("cfg", config), ("st", state "180" "0" "0")], toJson "nudge"),
      (obj [("cfg", config), ("st", state "179" "0" "0")], toJson "none")]⟩,

@@ -1,0 +1,31 @@
+# DIFF-P11-TOKENS-DERIVED-TOTAL: a reported total wins; input plus output is
+# derived only when the backend reports none, as the Claude Code CLI does. The
+# precedence of a reported total is covered by the driver and adapter tests.
+id = "feat-p11-riela-loop-tokens-derived-total"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/p11-parity-fix-tokens"
+mocks = []
+normalize = []
+
+[env]
+RIELA_CLAUDE_CODE_AGENT_EXECUTABLE = "${fixture}/agent.sh"
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "run", "token-totals", "--workflow-definition-dir", "${fixture}/shared", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+timeout_ms = 60000
+
+[[steps]]
+kind = "cli"
+args = ["session", "export", "${step:0:/session/sessionId}", "--session-store", "${case_tmp}/sessions", "--output", "json"]
+timeout_ms = 20000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/events/0/executions/0/metadata/usage/totalTokens"
+projection_riela = "/steps/1/events/0/executions/0/usage/totalTokens"
+rule = "equivalent"

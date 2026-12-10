@@ -1,0 +1,49 @@
+{
+  "module": "Core.NestedFanout",
+  "seeds": {
+    "advancePhase": "09abffa3439c29384adcbff349562de8",
+    "blocked": "a0960ce7d192416abccb32f49659849c",
+    "canRunChildEffect": "1a2a1c48090c7a56bfd2693b206a6875",
+    "classifyFanoutBranchState": "101ff43faa17d3fb3cdeb68fb84bc5d5",
+    "deliverParent": "5c99a908a9473c84608d9bf4a0719a4a",
+    "dependencyWave": "5f4fb22a715d3a537cb991fdf4578678",
+    "effectiveBudget": "6224634952aa0cf321e8d259ba02a856",
+    "inputOrderedOutcomes": "1fb1d6e132817233f22247df1e47566d",
+    "isCompleted": "4631ade113ffd789a797913becd3e8ac",
+    "isFailure": "ac8c4ab47e2481eb88bc39d4637df440",
+    "isPending": "44799d8d6c89b992bc8f5f7744afc983",
+    "itemBranches": "e28ed5088f69a0a0b18af45c2c80001b",
+    "ready": "008a6d0e2c33b88097ea46f9217d5a1f",
+    "receiptFailure": "4af588ce8c3334d19f82c8e2ece89088",
+    "reserve": "dbef25ee6e3714f09f5fe119b3766732",
+    "settle": "48d8764ac3cf584146d932b58b58fa2c",
+    "settleExternal": "8d74e9cadd2fb51613800eff311f30d9"
+  },
+  "counts": {
+    "advancePhase": 16,
+    "blocked": 200,
+    "canRunChildEffect": 4,
+    "classifyFanoutBranchState": 8,
+    "deliverParent": 200,
+    "dependencyWave": 200,
+    "effectiveBudget": 200,
+    "inputOrderedOutcomes": 200,
+    "isCompleted": 8,
+    "isFailure": 8,
+    "isPending": 8,
+    "itemBranches": 200,
+    "ready": 200,
+    "receiptFailure": 5,
+    "reserve": 200,
+    "settle": 200,
+    "settleExternal": 200
+  },
+  "vectorsSha256": "0ce73703e9367c5ab9eef06c98a0d1c725438b5a1d1d83e8d4829c20ef06dbb2",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/core/nested_fanout.rs": "09a82735cf88f73d6cc1c2d36a5a79b2c05641c1cae1d0a55c2c2b82bea14b2b",
+    "formal/NokoSpec/Core/NestedFanout.lean": "06ef460cf016d65375de9e0c9c23227002ac674bee606036212a8c50259c7622",
+    "formal/Oracle/Groups/Core/Codecs.lean": "f79ff0a9039ea8463915bc32e4f5fdb029094db00d9dcf6a9ab07336859900ab",
+    "formal/Oracle/Groups/Core/Codecs/NestedFanout.lean": "624497f2ec0c4378570dcb7eb1f857a8ea7057753a5f2ff94f2cf653baafe021",
+    "formal/Oracle/Groups/Core/NestedFanout.lean": "1d90e21bb5b044fbb361f20a2622aa10a43e990ceb0df89873fca958c06a1605"
+  }
+}

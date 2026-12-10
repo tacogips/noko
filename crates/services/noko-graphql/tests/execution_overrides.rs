@@ -236,6 +236,7 @@ fn principal(id: &str) -> Principal {
 }
 fn input() -> ExecuteWorkflowInput {
     ExecuteWorkflowInput {
+        topic: None,
         workflow_name: "trusted".into(),
         runtime_variables: None,
         instance_identity: None,

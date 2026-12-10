@@ -28,11 +28,26 @@ pub trait EventSink: Send + Sync {
 
 /// Receives permission requests from a session.
 pub trait ClientHandle: Send + Sync {
+    /// Whether this session's host grant permits the given ACP tool kind.
+    fn allows_tool_kind(&self, _kind: &str) -> bool {
+        false
+    }
+
     fn request_permission(
         &self,
         cancel: CancellationToken,
         prompt: PermissionPrompt,
     ) -> BoxFuture<'_, PermissionDecision>;
+
+    /// Ask a free-text question; cancellation or failure returns no answer.
+    fn request_question(
+        &self,
+        _cancel: CancellationToken,
+        _prompt: String,
+        _options: Vec<String>,
+    ) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
 }
 
 /// Identifies one active backend thread and turn.

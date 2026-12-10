@@ -107,6 +107,7 @@ async fn inbound_router_is_bound_to_host_event() {
         .with_local_routes();
     let principal = ExecutionPrincipal::for_test("owner-a", noko_graphql::Scope::Operate, true);
     let input = ExecuteWorkflowInput {
+        topic: None,
         workflow_name: "fixture".into(),
         runtime_variables: None,
         instance_identity: None,

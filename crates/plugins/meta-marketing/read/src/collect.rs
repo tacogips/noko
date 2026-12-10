@@ -46,7 +46,7 @@ pub async fn collect(
     }
 }
 
-fn consume_page(
+pub(crate) fn consume_page(
     body: &[u8],
     version: &str,
     budget: &mut CollectionBudget,

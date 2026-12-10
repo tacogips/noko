@@ -9,9 +9,13 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+mock-provider = []
+
 [dependencies]
 noko-clock = { path = "../../../foundation/noko-clock" }
 noko-httpx = { path = "../../../foundation/noko-httpx" }
+noko-redact = { path = "../../../foundation/noko-redact" }
 noko-tool-kit = { path = "../../../sdk/noko-tool-kit" }
 base64 = { workspace = true }
 bytes = { workspace = true }

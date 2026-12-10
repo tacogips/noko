@@ -1,0 +1,104 @@
+id = "feat-container-execution-apple"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = [".noko/nokoapp/containers.toml"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["sandbox", "container", "register", "sample", "--runtime", "apple-container", "--image", "localhost/noko-media-ffmpeg:local"]
+args_noko = ["sandbox", "container", "register", "sample", "--runtime", "apple-container", "--image", "localhost/noko-media-ffmpeg:local"]
+difference = "DIFF-CONTAINER-REGISTRY-ABSENT"
+timeout_ms = 15000
+
+[[steps]]
+kind = "cli"
+args = ["sandbox", "container", "register", "alternate", "--runtime", "apple-container", "--image", "localhost/noko-media-ffmpeg:local"]
+args_noko = ["sandbox", "container", "register", "alternate", "--runtime", "apple-container", "--image", "localhost/noko-media-ffmpeg:local"]
+difference = "DIFF-CONTAINER-REGISTRY-ABSENT"
+timeout_ms = 15000
+
+[[steps]]
+kind = "cli"
+args = ["sandbox", "container", "default", "sample"]
+args_noko = ["sandbox", "container", "default", "sample"]
+difference = "DIFF-CONTAINER-REGISTRY-ABSENT"
+timeout_ms = 15000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = [".noko/nokoapp/containers.toml"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["sandbox", "run", "--options", "{\"backend\":\"container\",\"container\":{\"runtime\":\"apple-container\",\"image\":\"localhost/noko-media-ffmpeg:local\",\"networkPolicy\":\"denied\"}}", "--", "/usr/bin/ffmpeg", "-version"]
+args_noko = ["sandbox", "run", "--options", "{\"backend\":\"container\",\"container\":{\"runtime\":\"default\"}}", "--", "/usr/bin/ffmpeg", "-version"]
+difference = "DIFF-CONTAINER-EXECUTION-SELECTION"
+env = { PATH = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" }
+timeout_ms = 15000
+
+[[steps]]
+kind = "cli"
+args = ["sandbox", "run", "--options", "{\"backend\":\"container\",\"container\":{\"runtime\":\"apple-container\",\"image\":\"localhost/noko-media-ffmpeg:local\",\"networkPolicy\":\"denied\"}}", "--", "/usr/bin/ffmpeg", "-version"]
+env = { PATH = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" }
+timeout_ms = 15000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = [".noko/nokoapp/containers.toml"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/5/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/5/stdout"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/5/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/6/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/6/stdout"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/6/events"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 4
+after_step = 7
+
+[[compare]]
+projection = "/steps/5/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/5/stdout"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/6/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/6/stdout"
+rule = "noko-contract"

@@ -1,0 +1,81 @@
+id = "feat-surface-cache-configure-9e3c210e"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+[[normalize]]
+path = "/steps/3/fs_snapshot/cache~1parity.cache.sqlite"
+rule = "ephemeral-id"
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${case_tmp}"
+paths = ["cache/**"]
+exclude = ["**/*.lock", "**/*-journal", "**/*-wal", "**/*-shm"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["cache", "configure", "parity", "--cache-root", "${case_tmp}/cache", "--ttl-seconds", "3600", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["cache", "keys", "parity", "--cache-root", "${case_tmp}/cache", "--scope", "example", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${case_tmp}"
+paths = ["cache/**"]
+exclude = ["**/*.lock", "**/*-journal", "**/*-wal", "**/*-shm"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/stdout"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 3
+
+[[steps]]
+kind = "cli"
+args = ["cache", "get", "parity", "--cache-root", "${case_tmp}/cache", "--scope", "example", "--key", "missing", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["cache", "configure", "parity", "--cache-root", "${case_tmp}/cache", "--ttl-seconds", "not-a-number"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/4/events/0/stats/policy"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/5/exit"
+rule = "exit-class"
+
+# The get response includes the persisted policy in stats.policy.
+[[steps]]
+kind = "fs-snapshot"
+root = "${case_tmp}"
+paths = ["cache/**"]
+exclude = ["**/*.lock", "**/*-journal", "**/*-wal", "**/*-shm"]
+timeout_ms = 10000
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 3
+after_step = 6

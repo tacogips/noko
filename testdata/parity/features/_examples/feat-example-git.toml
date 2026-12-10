@@ -1,0 +1,26 @@
+id = "feat-example-git"
+# This exercises runner provisioning only: neither product exposes a common
+# direct CLI command that reads the remote/tracking configuration. Noko has a
+# product-specific git transport plugin, not a shared Riela CLI operation.
+products = ["riela", "noko"]
+netguard = "proxy"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "git-setup"
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["session", "list", "--session-store", "${case_tmp}/sessions", "--output", "json"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "git-inspect"
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+

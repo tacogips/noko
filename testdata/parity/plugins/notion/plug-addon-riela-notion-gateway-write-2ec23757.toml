@@ -1,0 +1,29 @@
+# Riela workflow CLI help provides provenance; dispatch is a Noko-specific contract.
+id = "plug-addon-riela-notion-gateway-write-2ec23757"
+products = ["noko", "riela"]
+netguard = "product"
+fixture = "fixtures/plug-other-a2/notion"
+private_fixture_dirs = ["home", "home/.noko"]
+mocks = []
+normalize = []
+
+[env]
+HOME = "${fixture}/home"
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "install", "${fixture}/plugin"]
+difference = "DIFF-P11-OTHER-A2-ADDON"
+args_riela = ["workflow", "list", "--help"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "action", "notion", "write"]
+difference = "DIFF-P11-OTHER-A2-ADDON"
+args_riela = ["workflow", "list", "--help"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "noko-contract"

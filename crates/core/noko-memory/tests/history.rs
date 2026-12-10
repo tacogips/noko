@@ -1,6 +1,51 @@
 use noko_clock::SystemClock;
-use noko_memory::store::{MemoryId, MemoryStore, records::RecordInput};
+use noko_memory::store::{MemoryId, MemoryStore, RetirementScope, records::RecordInput};
 use serde_json::json;
+
+#[test]
+fn scoped_retirement_rejects_mismatches_and_stale_heads() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = SystemClock;
+    let root = dir.path().canonicalize().unwrap();
+    let store = MemoryStore::new(&root, &clock);
+    let id = MemoryId::new("scoped").unwrap();
+    let input = RecordInput {
+        node_id: Some("n".into()),
+        tags: vec!["one".into()],
+        related_record_ids: vec![],
+        files: None,
+        payload: json!(1),
+    };
+    let record = store.save_record(&id, "w", &input).unwrap();
+    store
+        .update_record(&id, "w", None, record.record_id, &input)
+        .unwrap();
+    let tags = vec!["one".into()];
+    let mut scope = RetirementScope {
+        record_id: record.record_id,
+        workflow_id: "w",
+        node_id: "n",
+        tags: &tags,
+        through_version: 1,
+        expected_head_version: 2,
+    };
+    scope.workflow_id = "other";
+    assert!(store.retire_scoped(&id, &scope, false).is_err());
+    scope.workflow_id = "w";
+    scope.expected_head_version = 1;
+    assert!(store.retire_scoped(&id, &scope, false).is_err());
+    scope.expected_head_version = 2;
+    assert_eq!(
+        store.list_history(&id, record.record_id, 10).unwrap().len(),
+        2
+    );
+    assert_eq!(store.retire_scoped(&id, &scope, true).unwrap(), 1);
+    assert_eq!(store.retire_scoped(&id, &scope, false).unwrap(), 1);
+    assert_eq!(
+        store.list_history(&id, record.record_id, 10).unwrap().len(),
+        1
+    );
+}
 
 #[test]
 fn history_restores_moves_and_checks_revision() {

@@ -1,0 +1,130 @@
+# Explicit item boundary; Jitter::Uniform contains dynamic dispatch and is excluded.
+
+[[kernel]]
+group = "fsafe"
+item = "noko_fsafe::path::valid_rel"
+source = "crates/foundation/noko-fsafe/src/path.rs"
+model = ["NokoSpec.Foundation.Fsafe.validRel"]
+
+[[kernel]]
+group = "fsafe"
+item = "noko_fsafe::path::valid_component"
+source = "crates/foundation/noko-fsafe/src/path.rs"
+model = ["NokoSpec.Foundation.Fsafe.validComponent"]
+
+[[kernel]]
+group = "fsafe"
+item = "noko_fsafe::path::clean_lexical"
+source = "crates/foundation/noko-fsafe/src/path.rs"
+model = ["NokoSpec.Foundation.Fsafe.clean"]
+
+[[kernel]]
+group = "fsafe"
+item = "noko_fsafe::path::trim_root"
+source = "crates/foundation/noko-fsafe/src/path.rs"
+model = ["NokoSpec.Foundation.Fsafe.trimRoot"]
+
+[[kernel]]
+group = "fsafe"
+item = "noko_fsafe::path::check_owner_policy"
+source = "crates/foundation/noko-fsafe/src/path.rs"
+model = ["NokoSpec.Foundation.Fsafe.checkOwnerPolicy"]
+
+# Aeneas translates the dispatch items, but its generated Lean shadows the
+# stage namespace in DispatchFailure and classify; Lake rejects the unmodified
+# output. This requires an extractor or generated-code integration fix.
+[[kernel]]
+group = "httpx_retry"
+item = "noko_httpx::dispatch::DispatchTracker::classify"
+source = "crates/foundation/noko-httpx/src/dispatch.rs"
+model = ["NokoSpec.Foundation.Httpx.classify"]
+
+[[kernel]]
+group = "httpx_retry"
+item = "noko_httpx::dispatch::DispatchFailure::write_retry_decision"
+source = "crates/foundation/noko-httpx/src/dispatch.rs"
+model = ["NokoSpec.Foundation.Httpx.writeRetryDecision"]
+
+[[kernel]]
+group = "httpx_retry"
+item = "noko_retry::jitter::sat_mul_pow2_ms"
+source = "crates/foundation/noko-retry/src/jitter.rs"
+model = ["NokoSpec.Foundation.Retry.satMulPow2"]
+
+[[kernel]]
+group = "httpx_retry"
+item = "noko_retry::jitter::cap_delay_ms"
+source = "crates/foundation/noko-retry/src/jitter.rs"
+model = ["NokoSpec.Foundation.Retry.capDelay"]
+
+[[kernel]]
+group = "httpx_retry"
+item = "noko_retry::jitter::sat_add_ms"
+source = "crates/foundation/noko-retry/src/jitter.rs"
+model = ["NokoSpec.Foundation.Retry.satAdd"]
+
+# Aeneas emits an opaque external StallStrategy equality axiom, so only
+# paths that do not evaluate that axiom can be checked. No existing named
+# pure decision sub-item provides the remaining model; owner ratification
+# of a production hook or a deferred kernel is required.
+[[kernel]]
+group = "stall"
+item = "noko_runner::stall::decision::decide_stall_action"
+source = "crates/core/noko-runner/src/stall/decision.rs"
+model = ["NokoSpec.Core.NodeStallWatchdog.decideStallAction"]
+
+[[kernel]]
+group = "stall"
+item = "noko_runner::stall::decision::decide_delivery_failure_action"
+source = "crates/core/noko-runner/src/stall/decision.rs"
+model = ["NokoSpec.Core.NodeStallWatchdog.decideDeliveryFailureAction"]
+
+# Translation contains opaque iterator and string operations. No existing
+# named axiom-free core has the resolveStallPolicy model. Its generated Lean
+# also fails to build: Iterator instances contain unknown flatten/find_map
+# fields. Owner ratification
+# of a production hook or a deferred kernel is required.
+[[kernel]]
+group = "stall"
+item = "noko_workflow::model::policy::resolve_stall_recovery"
+source = "crates/core/noko-workflow/src/model/policy.rs"
+model = ["NokoSpec.Core.WorkflowValidate.resolveStallPolicy"]
+
+# Translation status: Aeneas rejects array expansion in both address-family
+# branches, including separate is_public_v4 and is_public_v6 extractions.
+# No existing scalar core is available in this source; keep the original item
+# pending an owner-approved narrowing or production hook.
+[[kernel]]
+group = "ip_guard"
+item = "noko_publicweb::address::is_public_ip"
+source = "crates/services/noko-publicweb/src/address.rs"
+model = ["NokoSpec.Services.PublicWebPolicy.isPublicIp"]
+
+# Translation status: IPv4 and IPv6 symbolic translation did not finish in
+# approximately two minutes each; no scalar helper exists in ssrf.rs.
+# check_all_addrs fails on core iterator translation. No item is narrowed.
+[[kernel]]
+group = "ip_guard"
+item = "noko_plugin_web_core::ssrf::is_public_ipv4"
+source = "crates/plugins/web/core/src/ssrf.rs"
+model = ["NokoSpec.Plugins.SocialWebApple.WebPublicIpGuard.isPublicIPv4"]
+
+[[kernel]]
+group = "ip_guard"
+item = "noko_plugin_web_core::ssrf::is_public_ipv6"
+source = "crates/plugins/web/core/src/ssrf.rs"
+model = ["NokoSpec.Plugins.SocialWebApple.WebPublicIpGuard.isPublicIPv6"]
+
+[[kernel]]
+group = "ip_guard"
+item = "noko_plugin_web_core::ssrf::check_all_addrs"
+source = "crates/plugins/web/core/src/ssrf.rs"
+model = ["NokoSpec.Plugins.SocialWebApple.WebPublicIpGuard.checkAllAddrs"]
+
+# Translation status: Aeneas rejects the inventory iterator lifetime and
+# reports an internal error in root_field. No narrower named model selected.
+[[kernel]]
+group = "scope"
+item = "noko_graphql::authorization::required_scope"
+source = "crates/services/noko-graphql/src/authorization.rs"
+model = ["NokoSpec.Services.RetainedScopePolicy.retainedRequiredScope"]

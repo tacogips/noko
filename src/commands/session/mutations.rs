@@ -44,6 +44,17 @@ pub(super) async fn run(command: &Command, ctx: &Composition) -> Result<ExitStat
         .try_load_owned_snapshot(&id, &owner)
         .map_err(|e| e.to_string())?
         .ok_or("session not found")?;
+    // An input-free continue of a finished session needs no workflow source.
+    // Input is passed to the provider, which refuses it with a diagnostic.
+    if command.action == "continue"
+        && command.value("message-json").is_none()
+        && command.value("message-file").is_none()
+        && let Some(reply) = super::terminal::answer(&snapshot)
+    {
+        // Retired messages are reported the same way resume reports them.
+        super::resume::check_not_retired(&store, &id)?;
+        return Ok(super::terminal::print(&reply, true));
+    }
     let scope = match command.value("scope") {
         None => WorkflowScope::Auto,
         Some("project") => WorkflowScope::Project,
@@ -55,6 +66,7 @@ pub(super) async fn run(command: &Command, ctx: &Composition) -> Result<ExitStat
     let execution = build::build(
         ctx,
         LocalExecutionConfig {
+            sandbox_policy: None,
             working_dir: ctx.cwd.clone(),
             store,
             artifact_root: ctx.app_root.join("artifacts"),

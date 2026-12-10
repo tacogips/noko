@@ -136,6 +136,7 @@ async fn catalog_owner_bound_persona_driver_persists_and_denies_wrong_identity()
         true,
     );
     let input = noko_graphql::execution::ExecuteWorkflowInput {
+        topic: None,
         workflow_name: "fixture".into(),
         runtime_variables: None,
         instance_identity: None,

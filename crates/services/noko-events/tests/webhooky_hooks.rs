@@ -263,7 +263,9 @@ async fn plugin_hook_scoped_token_and_event_json() {
     };
     let registry = PluginInvocationRegistry::new();
     let stores = [&store];
-    let launcher = PluginLauncher::new(&registry, &stores, &admission, &host);
+    let launcher = PluginLauncher::new(&registry, &stores, &admission, &host, &|_| {
+        Ok(Box::new(()) as Box<dyn Send>)
+    });
     let mut options = PluginLaunchOptions::isolated(Duration::from_secs(10));
     options.caller_ceiling = ScopeSet::new(["events:emit:fixture"]).unwrap();
     let payload = serde_json::json!({"id":"synthetic"});

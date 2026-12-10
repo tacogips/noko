@@ -252,39 +252,60 @@ pub fn validate_declaration(decl: &FanoutDeclaration) -> Result<(), FanoutError>
         }
         if tracking
             .observation_inline_limit
-            .is_some_and(|value| !(1..=10_000).contains(&value))
+            .is_some_and(|value| value > 10_000)
         {
             return Err(FanoutError::InvalidObservationLimit);
         }
     }
-    if let Some(ownership) = &decl.write_ownership {
-        if ownership.mode == FanoutWriteOwnershipMode::IsolatedWorkspace {
-            return Err(FanoutError::IsolatedWorkspace);
-        }
-        if ownership.mode == FanoutWriteOwnershipMode::DisjointPaths {
-            let mut paths = Vec::new();
-            for raw in ownership.paths.iter().chain(&ownership.directories) {
-                let path = std::path::Path::new(raw);
-                if raw.is_empty()
-                    || raw.contains('\\')
-                    || path.is_absolute()
-                    || path
-                        .components()
-                        .any(|part| !matches!(part, std::path::Component::Normal(_)))
-                {
-                    return Err(FanoutError::InvalidWritePath);
-                }
-                if paths.iter().any(|prior: &&std::path::Path| {
-                    path.starts_with(prior) || prior.starts_with(path)
-                }) {
-                    return Err(FanoutError::OverlappingWritePaths);
-                }
-                paths.push(path);
-            }
-        }
+    if let Some(ownership) = &decl.write_ownership
+        && ownership.mode == FanoutWriteOwnershipMode::DisjointPaths
+    {
+        normalized_write_paths(ownership)?;
     }
     select_wave(&decl.branches, &BTreeSet::new())?;
     Ok(())
+}
+
+/// Validate and normalize the entries of a disjoint write declaration.
+///
+/// Disjoint ownership is advisory unless change tracking is enabled.
+pub fn normalized_write_paths(
+    ownership: &FanoutWriteOwnership,
+) -> Result<Vec<String>, FanoutError> {
+    let mut paths = Vec::new();
+    for raw in ownership.paths.iter().chain(&ownership.directories) {
+        if raw.is_empty()
+            || raw.starts_with('/')
+            || raw.contains('\\')
+            || raw.split('/').any(|part| part == "." || part == "..")
+        {
+            return Err(FanoutError::InvalidWritePath);
+        }
+        let normalized = raw
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("/");
+        if normalized.is_empty() {
+            return Err(FanoutError::InvalidWritePath);
+        }
+        paths.push(normalized);
+    }
+    if paths.is_empty() {
+        return Err(FanoutError::InvalidWritePath);
+    }
+    paths.sort();
+    let mut seen = BTreeSet::new();
+    for path in &paths {
+        if !seen.insert(path.as_str())
+            || path
+                .match_indices('/')
+                .any(|(index, _)| seen.contains(&path[..index]))
+        {
+            return Err(FanoutError::OverlappingWritePaths);
+        }
+    }
+    Ok(paths)
 }
 
 /// Resolve the branch items pointer and require an array.
@@ -481,6 +502,30 @@ mod tests {
             Err(FanoutError::OverlappingWritePaths)
         );
         assert!(validate_declaration(&declaration(vec!["a", "ab"])).is_ok());
+        assert_eq!(
+            validate_declaration(&declaration(vec!["a", "a-b", "a/b"])),
+            Err(FanoutError::OverlappingWritePaths)
+        );
+        for path in ["", ".", "..", "a/./b", "a/../b", "/absolute", "a\\b"] {
+            assert_eq!(
+                validate_declaration(&declaration(vec![path])),
+                Err(FanoutError::InvalidWritePath),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            validate_declaration(&declaration(vec![])),
+            Err(FanoutError::InvalidWritePath)
+        );
+        assert_eq!(
+            validate_declaration(&declaration(vec!["a//b", "a/b/"])),
+            Err(FanoutError::OverlappingWritePaths)
+        );
+        let ownership = declaration(vec!["z", "a//b"]).write_ownership.unwrap();
+        assert_eq!(
+            normalized_write_paths(&ownership).unwrap(),
+            vec!["a/b", "z"]
+        );
     }
     #[test]
     fn snapshot_reduction_is_stable() {

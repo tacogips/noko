@@ -43,6 +43,8 @@ fn vendor_capabilities_and_catalog_are_closed() {
         Vendor::Cursor,
         Vendor::CursorAcp,
         Vendor::KiroAcp,
+        Vendor::OpenCodeAcp,
+        Vendor::PiRpc,
         Vendor::Antigravity,
         Vendor::CursorApi,
         Vendor::OpenAi,
@@ -60,12 +62,16 @@ fn vendor_capabilities_and_catalog_are_closed() {
     for vendor in Vendor::ALL {
         assert_eq!(Vendor::from_str(vendor.as_str()), Ok(vendor));
     }
-    assert_eq!(Vendor::ALL.iter().filter(|v| v.is_cli()).count(), 6);
+    assert_eq!(Vendor::ALL.iter().filter(|v| v.is_cli()).count(), 8);
     assert_eq!(
         Vendor::ALL.iter().filter(|v| v.supports_models()).count(),
         5
     );
     assert!(Vendor::from_str("opencode").is_err());
+    assert_eq!(Vendor::OpenCodeAcp.default_executable(), Some("opencode"));
+    assert_eq!(Vendor::PiRpc.default_executable(), Some("pi"));
+    assert_eq!(Vendor::PiRpc.as_str(), "pi-rpc");
+    assert!(Vendor::PiRpc.is_cli());
     assert_eq!(
         Vendor::Antigravity.pricing_lookup_keys("m"),
         ["gemini/m", "m"]
@@ -322,6 +328,7 @@ async fn scripted_executor_delivers_events_permissions_and_home_kept() {
         permissions: PermissionMode::Ask,
         mcp_servers: vec![],
         vendor_session_id: None,
+        session_reuse: false,
         retry: RetryPolicy {
             max_attempts: 1,
             initial_delay_ms: 0,
@@ -563,6 +570,7 @@ async fn scripted_permission_finishes_cancellation_cleanup_before_returning() {
         permissions: PermissionMode::Ask,
         mcp_servers: vec![],
         vendor_session_id: None,
+        session_reuse: false,
         retry: RetryPolicy {
             max_attempts: 1,
             initial_delay_ms: 0,

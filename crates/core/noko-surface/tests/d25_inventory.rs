@@ -147,3 +147,174 @@ fn check_surface_has_no_violations() {
         .collect();
     assert!(check_surface(SurfaceKind::Cli, &ids).is_empty());
 }
+
+#[test]
+fn extension_rows_present() {
+    let expected: &[(&str, &[&str])] = &[
+        (
+            "send",
+            &[
+                "--topic",
+                "--detach",
+                "--local",
+                "--node",
+                "--workflow",
+                "--after",
+                "--working-dir",
+                "--output",
+            ],
+        ),
+        ("research", &["--topic", "--thread", "--output"]),
+        ("research ask", &["--topic", "--thread", "--output"]),
+        ("research show", &["--output"]),
+        ("research close", &[]),
+        ("research promote", &["--title"]),
+        ("topic list", &[]),
+        ("topic show", &[]),
+        (
+            "topic create",
+            &[
+                "--repo",
+                "--project",
+                "--allow-delegate-tag",
+                "--allow-node",
+                "--local-only",
+                "--sync-mode",
+                "--preferred-workflow",
+            ],
+        ),
+        (
+            "topic set-policy",
+            &[
+                "--allow-delegate-tag",
+                "--allow-node",
+                "--local-only",
+                "--sync-mode",
+                "--preferred-workflow",
+            ],
+        ),
+        ("drone list", &["--topic", "--status", "--output"]),
+        (
+            "drone status",
+            &["--follow", "--output", "--export-workflow"],
+        ),
+        ("drone answer", &["--request", "--option", "--text"]),
+        ("drone cancel", &[]),
+        ("drone approve", &["--reject"]),
+        (
+            "mesh init",
+            &[
+                "--env-id",
+                "--role",
+                "--listen",
+                "--tailscale-socket",
+                "--reset",
+            ],
+        ),
+        ("mesh peer add", &["--peer-id", "--role", "--addr"]),
+        ("mesh peer remove", &[]),
+        ("mesh peer list", &[]),
+        ("mesh serve", &[]),
+        ("mesh nodes", &["--output"]),
+        ("mesh telemetry", &["--output"]),
+        ("mesh delegate-policy set", &["--allow-tags"]),
+        ("mesh delegate-policy show", &[]),
+        (
+            "board list",
+            &["--parent", "--topic", "--status", "--output"],
+        ),
+        ("board show", &["--output"]),
+        (
+            "board create",
+            &["--title", "--parent", "--topic", "--kind", "--status"],
+        ),
+        ("board move", &["--parent", "--root"]),
+        ("board locate", &["--parent"]),
+        ("board unlocate", &["--parent"]),
+        ("board status", &["--expected-revision"]),
+        ("board comment", &["--body", "--reply-to"]),
+        ("board promote", &[]),
+        ("board link", &["--drone", "--note"]),
+        ("board view", &["--output"]),
+        (
+            "knowledge add",
+            &[
+                "--library",
+                "--notebook",
+                "--file",
+                "--stdin",
+                "--topic",
+                "--tag",
+            ],
+        ),
+        ("knowledge show", &["--output"]),
+        (
+            "knowledge list",
+            &[
+                "--library",
+                "--notebook",
+                "--topic",
+                "--category",
+                "--output",
+            ],
+        ),
+        (
+            "knowledge search",
+            &["--topic", "--class", "--limit", "--output"],
+        ),
+        ("knowledge link", &[]),
+        ("knowledge attach", &["--file", "--media-type"]),
+        (
+            "knowledge update",
+            &["--file", "--stdin", "--expected-revision"],
+        ),
+        (
+            "search",
+            &[
+                "--scope",
+                "--topic",
+                "--class",
+                "--limit",
+                "--jev-filter",
+                "--jev-threshold",
+                "--jev-mode",
+                "--output",
+            ],
+        ),
+    ];
+    for (suffix, options) in expected {
+        let path = format!("noko {suffix}");
+        let op = catalog()
+            .iter()
+            .find(|op| cli_binding(op).is_some_and(|(p, _)| p == path))
+            .expect("extension row");
+        assert!(
+            op.availability
+                .contains(&(SurfaceKind::Cli, Availability::Implemented)),
+            "{path}"
+        );
+        assert_eq!(cli_binding(op).expect("CLI binding").1, *options, "{path}");
+    }
+}
+
+#[test]
+fn extension_rows_have_no_remote_or_bot() {
+    let families = [
+        "send",
+        "research",
+        "topic",
+        "drone",
+        "mesh",
+        "board",
+        "knowledge",
+        "search",
+    ];
+    for op in catalog().iter().filter(|op| families.contains(&op.family)) {
+        if let Some((path, options)) = cli_binding(op) {
+            assert!(
+                !options.contains(&"--remote") && !options.contains(&"--bot"),
+                "{path}"
+            );
+        }
+    }
+}

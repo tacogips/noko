@@ -1,13 +1,34 @@
 #![forbid(unsafe_code)]
 
+mod read;
+
+fn scrub_plan(output: &str, token: &str, key: &str) -> Result<String, String> {
+    let mut redactor = noko_redact::Redactor::with_min_secret_len(1);
+    redactor.register_exact_secret(token);
+    redactor.register_exact_secret(key);
+    redactor
+        .scrub_json_response(output)
+        .map_err(|_| "Response redaction failed".to_owned())
+}
+
 struct Handler;
 impl noko_plugin_gservice_cli::TierHandler for Handler {
+    fn credentials(&self) -> Vec<&str> {
+        vec![]
+    }
     fn handle<'a>(
         &'a self,
         args: &'a [String],
         env: &'a noko_tool_kit::EnvMap,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + 'a>> {
         Box::pin(async move {
+            if !matches!(args.first().map(String::as_str), Some("billing"))
+                || !matches!(args.get(1).map(String::as_str), Some("projects"))
+                || !matches!(args.get(2).map(String::as_str), Some("link" | "unlink"))
+            {
+                return noko_plugin_gservice_cli::TierHandler::handle(&read::Handler, args, env)
+                    .await;
+            }
             use noko_plugin_gservice_admin::{BillingPlan, http::BillingHttpClient};
             use noko_plugin_gservice_cli::{
                 access_token, check_allowed, parse_flags, required, serde_json,
@@ -64,7 +85,9 @@ impl noko_plugin_gservice_cli::TierHandler for Handler {
                         )
                         .await
                         .map_err(|_| "Billing plan failed")?;
-                    serde_json::to_string(&plan).map_err(|_| "Billing plan failed".to_owned())
+                    let output = serde_json::to_string(&plan)
+                        .map_err(|_| "Billing plan failed".to_owned())?;
+                    scrub_plan(&output, token, key)
                 }
                 [
                     "billing",
@@ -113,5 +136,96 @@ async fn main() {
     eprint!("{}", String::from_utf8_lossy(&result.stderr));
     if result.exit_code != 0 {
         std::process::exit(result.exit_code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noko_plugin_gservice_cli::{Tier, dispatch, http::Uri, run_with_env};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn billing_plan_output_scrubs_resolved_credentials() {
+        let output = r#"{"project":"fixture-token","signature":"fixture-plan-key"}"#;
+        let clean = scrub_plan(output, "fixture-token", "fixture-plan-key").unwrap();
+        assert!(!clean.contains("fixture-token"));
+        assert!(!clean.contains("fixture-plan-key"));
+        assert!(scrub_plan(output, "R", "fixture-plan-key").is_err());
+    }
+
+    #[tokio::test]
+    async fn every_admin_command_reaches_the_concrete_handler() {
+        let commands = [
+            "services list",
+            "services get",
+            "operations get",
+            "iam permissions test",
+            "api-keys list",
+            "api-keys get",
+            "billing accounts list",
+            "billing accounts get",
+            "billing projects get",
+            "quotas limits list",
+            "quotas usage list",
+            "quotas overrides list",
+            "billing projects link plan",
+            "billing projects link apply",
+            "billing projects unlink plan",
+            "billing projects unlink apply",
+        ];
+        for command in commands {
+            let args: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
+            let result = run_with_env(&args, &Default::default(), Tier::Admin, &Handler).await;
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert_ne!(result.exit_code, 5, "{command}: {error}");
+            assert!(!error.contains("not yet available"), "{command}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_admin_read_routes_and_dispatches_to_a_mock() {
+        let commands = [
+            "services list --project p",
+            "services get --project p --service svc",
+            "operations get --operation op",
+            "iam permissions test --project p --permissions read",
+            "api-keys list --project p",
+            "api-keys get --project p --key key",
+            "billing accounts list",
+            "billing accounts get --account acct",
+            "billing projects get --project p",
+            "quotas limits list --project p --service svc",
+            "quotas usage list --project p --service svc",
+            "quotas overrides list --project p --service svc --metric metric --limit limit",
+        ];
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                br#"{"value":"synthetic-secret"}"#.to_vec(),
+                "application/json",
+            ))
+            .expect(commands.len() as u64)
+            .mount(&server)
+            .await;
+        for command in commands {
+            let args: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
+            let result = run_with_env(&args, &Default::default(), Tier::Admin, &Handler).await;
+            let error = String::from_utf8(result.stderr).unwrap();
+            assert!(
+                error.contains("Authentication required"),
+                "{command}: {error}"
+            );
+            let mut request = read::request(&args, "synthetic-secret").unwrap();
+            let url = format!(
+                "{}{}",
+                server.uri(),
+                request.uri().path_and_query().unwrap()
+            );
+            *request.uri_mut() = url.parse::<Uri>().unwrap();
+            let response = dispatch(request, "synthetic-secret").await.unwrap();
+            assert!(!response.contains("synthetic-secret"));
+            assert!(response.contains("[REDACTED]"));
+        }
     }
 }

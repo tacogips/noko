@@ -2,6 +2,7 @@
 //!
 //! This module only plans a wave. It does not dispatch children or publish a join.
 
+pub mod change_evidence;
 mod child_initial;
 pub(super) mod concurrent;
 pub mod dependencies;

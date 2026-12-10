@@ -1,7 +1,15 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 mod archive;
 mod deflate;
+mod legacy;
+mod pdf_cmap;
+mod pdf_stream;
+mod rtf;
+mod spreadsheet;
 
 use noko_plugin_anydoc_core::{Engine, ErrorKind, Format};
 
@@ -15,9 +23,12 @@ impl Engine for NativeEngine {
 fn convert(input: &[u8], format: Format) -> Result<String, ErrorKind> {
     match format {
         Format::Csv => csv(input),
-        Format::Rtf => rtf(input),
+        Format::Rtf => rtf::extract(input),
         Format::Pdf => pdf(input),
-        Format::Doc | Format::Ppt => legacy(input),
+        Format::Doc | Format::Ppt => legacy::extract(input, format),
+        Format::Excel if input.starts_with(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) => {
+            Err(ErrorKind::Unsupported)
+        }
         Format::Docx
         | Format::Pptx
         | Format::Excel
@@ -36,6 +47,13 @@ fn convert(input: &[u8], format: Format) -> Result<String, ErrorKind> {
                 Format::Epub => name.ends_with(".xhtml") || name.ends_with(".html"),
                 _ => false,
             })?;
+            if format == Format::Excel
+                && parts
+                    .iter()
+                    .any(|(name, _)| name.starts_with("xl/worksheets/"))
+            {
+                return spreadsheet::extract(&parts);
+            }
             let mut output = Vec::new();
             for (_, bytes) in parts {
                 output.push(xml_text(&bytes)?);
@@ -62,11 +80,7 @@ fn xml_text(bytes: &[u8]) -> Result<String, ErrorKind> {
                 return Err(ErrorKind::Malformed);
             }
             in_tag = false;
-            if (tag.starts_with("/w:p")
-                || tag.starts_with("/text:p")
-                || tag.starts_with("/p")
-                || tag.starts_with("/a:p")
-                || tag.starts_with("/row"))
+            if matches!(tag.trim(), "/w:p" | "/text:p" | "/p" | "/a:p" | "/row")
                 && !output.ends_with('\n')
             {
                 output.push('\n');
@@ -80,14 +94,53 @@ fn xml_text(bytes: &[u8]) -> Result<String, ErrorKind> {
     if in_tag {
         return Err(ErrorKind::Malformed);
     }
-    Ok(output
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-        .trim()
-        .to_owned())
+    decode_xml_entities(output.trim())
+}
+
+fn decode_xml_entities(text: &str) -> Result<String, ErrorKind> {
+    fn allowed(c: char) -> bool {
+        matches!(c as u32, 0x9 | 0xa | 0xd | 0x20..=0xd7ff | 0xe000..=0xfffd | 0x10000..=0x10ffff)
+    }
+    if !text.chars().all(allowed) {
+        return Err(ErrorKind::Malformed);
+    }
+    let mut result = String::new();
+    let mut remaining = text;
+    while let Some((prefix, after_ampersand)) = remaining.split_once('&') {
+        result.push_str(prefix);
+        let Some((entity, tail)) = after_ampersand.split_once(';') else {
+            result.push('&');
+            result.push_str(after_ampersand);
+            return Ok(result);
+        };
+        let decoded = match entity {
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "amp" => Some('&'),
+            _ if entity.starts_with('#') => {
+                let digits = &entity[1..];
+                let (digits, radix) = digits.strip_prefix('x').map_or((digits, 10), |d| (d, 16));
+                let code = u32::from_str_radix(digits, radix).map_err(|_| ErrorKind::Malformed)?;
+                Some(char::from_u32(code).ok_or(ErrorKind::Malformed)?)
+            }
+            _ => None,
+        };
+        if let Some(ch) = decoded {
+            if !allowed(ch) {
+                return Err(ErrorKind::Malformed);
+            }
+            result.push(ch);
+        } else {
+            result.push('&');
+            result.push_str(entity);
+            result.push(';');
+        }
+        remaining = tail;
+    }
+    result.push_str(remaining);
+    Ok(result)
 }
 
 fn csv(bytes: &[u8]) -> Result<String, ErrorKind> {
@@ -151,52 +204,6 @@ fn csv(bytes: &[u8]) -> Result<String, ErrorKind> {
     Ok(result.trim_end().to_owned())
 }
 
-fn rtf(bytes: &[u8]) -> Result<String, ErrorKind> {
-    if !bytes.starts_with(b"{\\rtf") {
-        return Err(ErrorKind::Malformed);
-    }
-    let text = std::str::from_utf8(bytes).map_err(|_| ErrorKind::Malformed)?;
-    let mut chars = text.chars().peekable();
-    let mut out = String::new();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '{' | '}' => {}
-            '\\' => {
-                if matches!(chars.peek(), Some('\\' | '{' | '}')) {
-                    if let Some(c) = chars.next() {
-                        out.push(c);
-                    }
-                    continue;
-                }
-                let mut word = String::new();
-                while chars.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
-                    if let Some(c) = chars.next() {
-                        word.push(c);
-                    }
-                }
-                while chars
-                    .peek()
-                    .is_some_and(|c| c.is_ascii_digit() || *c == '-')
-                {
-                    chars.next();
-                }
-                if chars.peek() == Some(&' ') {
-                    chars.next();
-                }
-                if word == "par" || word == "line" {
-                    out.push('\n');
-                }
-                if word == "tab" {
-                    out.push('\t');
-                }
-            }
-            '\r' | '\n' => {}
-            _ => out.push(ch),
-        }
-    }
-    Ok(out.trim().to_owned())
-}
-
 fn pdf(bytes: &[u8]) -> Result<String, ErrorKind> {
     if !bytes.starts_with(b"%PDF-") {
         return Err(ErrorKind::Malformed);
@@ -204,67 +211,31 @@ fn pdf(bytes: &[u8]) -> Result<String, ErrorKind> {
     if bytes.windows(8).any(|v| v == b"/Encrypt") {
         return Err(ErrorKind::Encrypted);
     }
-    let mut output = String::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'(' {
-            i += 1;
-            let mut buf = Vec::new();
-            let mut closed = false;
-            while i < bytes.len() {
-                let b = bytes[i];
-                i += 1;
-                if b == b')' {
-                    closed = true;
-                    break;
-                }
-                if b == b'\\' && i < bytes.len() {
-                    buf.push(bytes[i]);
-                    i += 1;
-                } else {
-                    buf.push(b);
-                }
-            }
-            if !closed {
-                return Err(ErrorKind::Malformed);
-            }
-            if let Ok(s) = std::str::from_utf8(&buf) {
-                if !output.is_empty() {
-                    output.push(' ');
-                }
-                output.push_str(s);
-            }
-        } else {
-            i += 1;
-        }
+    if bytes.windows(6).any(|window| window == b"stream") {
+        return pdf_stream::extract(bytes);
     }
-    Ok(output)
+    pdf_stream::text(bytes)
 }
 
-fn legacy(bytes: &[u8]) -> Result<String, ErrorKind> {
-    if !bytes.starts_with(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) {
-        return Err(ErrorKind::Malformed);
+#[cfg(test)]
+mod xml_tests {
+    use super::*;
+
+    #[test]
+    fn decodes_numeric_references_once_and_rejects_invalid_scalars() {
+        assert_eq!(
+            xml_text(b"<p>&#65; &#x1F680; &amp;#38; &amp;amp;</p>"),
+            Ok("A 🚀 &#38; &amp;".into())
+        );
+        assert_eq!(xml_text(b"<p>&#xD800;</p>"), Err(ErrorKind::Malformed));
+        assert_eq!(xml_text(b"<p>&#1114112;</p>"), Err(ErrorKind::Malformed));
     }
-    let mut out = String::new();
-    let mut run = String::new();
-    for &b in &bytes[8..] {
-        if b.is_ascii_graphic() || b == b' ' {
-            run.push(char::from(b));
-        } else {
-            if run.trim().len() >= 4 {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(run.trim());
-            }
-            run.clear();
-        }
+
+    #[test]
+    fn paragraph_property_tags_do_not_insert_newlines() {
+        assert_eq!(
+            xml_text(b"<w:p>A<w:pPr></w:pPr>B</w:p><w:p>C</w:p>"),
+            Ok("AB\nC".into())
+        );
     }
-    if run.trim().len() >= 4 {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(run.trim());
-    }
-    Ok(out)
 }

@@ -1,0 +1,140 @@
+{
+  "baseline_digest": "0f403733d87fc57f5da17f59fa2079016ffb866eb47f8334ad7ef106fa950552",
+  "evidence": {
+    "case_id": "plug-plugin-google-service-actions-write-92e2b8d3",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          ".noko/config.toml": "57977d51f88659ae6ecba992fa56c674101b7b43dfb26fb090af2a750be1aaf2"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"error\":\"Unknown option '--definitely-invalid'\",\"exitCode\":2,\"scope\":\"riela\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "error": "Unknown option '--definitely-invalid'",
+            "exitCode": 2,
+            "scope": "riela"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"error\":\"Unknown option '--definitely-invalid'\",\"exitCode\":2,\"scope\":\"riela\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "error": "Unknown option '--definitely-invalid'",
+            "exitCode": 2,
+            "scope": "riela"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"error\":\"Unknown option '--definitely-invalid'\",\"exitCode\":2,\"scope\":\"riela\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "error": "Unknown option '--definitely-invalid'",
+            "exitCode": 2,
+            "scope": "riela"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"error\":\"Unknown option '--definitely-invalid'\",\"exitCode\":2,\"scope\":\"riela\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "error": "Unknown option '--definitely-invalid'",
+            "exitCode": 2,
+            "scope": "riela"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"error\":\"Unknown option '--definitely-invalid'\",\"exitCode\":2,\"scope\":\"riela\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "error": "Unknown option '--definitely-invalid'",
+            "exitCode": 2,
+            "scope": "riela"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          ".noko/config.toml": "57977d51f88659ae6ecba992fa56c674101b7b43dfb26fb090af2a750be1aaf2"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

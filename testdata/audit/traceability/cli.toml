@@ -1,0 +1,2931 @@
+schema = 1
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:ask"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:ask cancel"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:ask confirm"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:ask dismiss"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:ask list"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:ask remove"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:ask show"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:ask tool-server"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:bot create"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:bot list"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:bot remove"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:bot show"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:bot update"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md identifies this retired surface.
+[[row]]
+id = "cli:gql"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "deprecated_alias"
+rust_targets = []
+test_evidence = []
+
+# note: command.md identifies this retired surface.
+[[row]]
+id = "cli:graphql note-document"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "dead_graphql_stub"
+rust_targets = []
+test_evidence = []
+
+# note: command.md kaiba section identifies the retired kaiba surface.
+[[row]]
+id = "cli:kaiba instance add"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "kaiba"
+rust_targets = []
+test_evidence = []
+
+# note: command.md kaiba section identifies the retired kaiba surface.
+[[row]]
+id = "cli:kaiba instance list"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "kaiba"
+rust_targets = []
+test_evidence = []
+
+# note: command.md kaiba section identifies the retired kaiba surface.
+[[row]]
+id = "cli:kaiba instance remove"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "kaiba"
+rust_targets = []
+test_evidence = []
+
+# note: command.md kaiba section identifies the retired kaiba surface.
+[[row]]
+id = "cli:kaiba instance set-default"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "kaiba"
+rust_targets = []
+test_evidence = []
+
+# note: command.md kaiba section identifies the retired kaiba surface.
+[[row]]
+id = "cli:kaiba instance show"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "kaiba"
+rust_targets = []
+test_evidence = []
+
+# note: command.md kaiba section identifies the retired kaiba surface.
+[[row]]
+id = "cli:kaiba instance test"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "kaiba"
+rust_targets = []
+test_evidence = []
+
+# note: command.md kaiba section identifies the retired kaiba surface.
+[[row]]
+id = "cli:kaiba instance update"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "kaiba"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:remote add"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:remote list"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:remote remove"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:remote show"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:remote use"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md identifies this retired surface.
+[[row]]
+id = "cli:rrun"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "deprecated_alias"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:serve pairing list"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:serve pairing mint"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:serve pairing revoke"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:worker"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: D25 identifies this retired surface.
+[[row]]
+id = "cli:worker status"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command.
+[[row]]
+id = "cli:environment status"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/instance.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_environment environment_status_via_control_socket"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command.
+[[row]]
+id = "cli:environment reload"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/instance.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_environment environment_reload_bumps_generation"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command.
+[[row]]
+id = "cli:events emit"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/events", "crates/services/noko-events"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_events events_emit_dispatches_mock_scenario"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command.
+[[row]]
+id = "cli:events list"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/events", "crates/services/noko-events"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_events events_list_filters_status_and_limit"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command.
+[[row]]
+id = "cli:events replay"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/events", "crates/services/noko-events"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_events events_replay_read_only_cli"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command.
+[[row]]
+id = "cli:events replies"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/events", "crates/services/noko-events"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_events events_replies_lists_inbound_receipts"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command.
+[[row]]
+id = "cli:events schedules list"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/events", "crates/services/noko-events"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_events events_schedules_list_json_uses_named_envelope"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command.
+[[row]]
+id = "cli:events schedules cancel"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/events", "crates/services/noko-events"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_events events_schedules_cancel_pauses_cron_source"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command.
+[[row]]
+id = "cli:events serve"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/events", "crates/services/noko-events"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_events events_serve_limit_stops_and_exits_0"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command.
+[[row]]
+id = "cli:events validate"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/events", "crates/services/noko-events"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_events events_validate_cli"]
+
+# note: D12 and D20 retire the gateway umbrella command.
+[[row]]
+id = "cli:gateway list"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "deprecated_alias"
+rust_targets = []
+test_evidence = []
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns the CLI.
+[[row]]
+id = "cli:auth invite"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/security.rs", "crates/services/noko-server/src/passkeys"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_auth auth_invite_prints_token_only_on_stdout"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns the CLI.
+[[row]]
+id = "cli:auth users"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/security.rs", "crates/services/noko-server/src/passkeys"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_auth auth_users_lists_invited_user"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns the CLI.
+[[row]]
+id = "cli:auth revoke-user"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/security.rs", "crates/services/noko-server/src/passkeys"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_auth auth_revoke_user_and_unknown_user_exit_1"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns the CLI.
+[[row]]
+id = "cli:auth revoke-key"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/security.rs", "crates/services/noko-server/src/passkeys"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_auth auth_revoke_key_unknown_exit_1"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns instance operations.
+[[row]]
+id = "cli:instance create"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/instance.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_instance instance_create_show_update_remove_roundtrip"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns instance operations.
+[[row]]
+id = "cli:instance show"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/instance.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_instance instance_create_show_update_remove_roundtrip"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns instance operations.
+[[row]]
+id = "cli:instance update"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/instance.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_instance instance_create_show_update_remove_roundtrip"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns instance operations.
+[[row]]
+id = "cli:instance remove"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/instance.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_instance instance_create_show_update_remove_roundtrip"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns instance operations.
+[[row]]
+id = "cli:instance list"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/instance.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_instance instance_list_scope_all"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns instance operations.
+[[row]]
+id = "cli:instance reload"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/instance.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_instance instance_executions_and_cancel_via_control_socket"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns instance operations.
+[[row]]
+id = "cli:instance run"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/instance.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_instance instance_executions_and_cancel_via_control_socket"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns instance operations.
+[[row]]
+id = "cli:instance cancel"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/instance.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_instance instance_executions_and_cancel_via_control_socket"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns instance operations.
+[[row]]
+id = "cli:instance executions"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/instance.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_instance instance_executions_and_cancel_via_control_socket"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns plugin commands.
+[[row]]
+id = "cli:plugin list"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_plugin plugin_list_empty_json_and_flag_shaped_values"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns plugin commands.
+[[row]]
+id = "cli:plugin search"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_plugin plugin_search_lists_official"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns plugin commands.
+[[row]]
+id = "cli:plugin download"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_plugin plugin_download_dry_run_writes_nothing"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns routine commands.
+[[row]]
+id = "cli:routine create"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/routine.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_routine routine_create_list_inspect_roundtrip"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns routine commands.
+lean_spec = "NokoSpec.Foundation.Routine"
+[[row]]
+id = "cli:routine list"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/routine.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_routine routine_create_list_inspect_roundtrip"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns routine commands.
+lean_spec = "NokoSpec.Foundation.Routine"
+[[row]]
+id = "cli:routine inspect"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/routine.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_routine routine_create_list_inspect_roundtrip"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns routine commands.
+lean_spec = "NokoSpec.Foundation.Routine"
+[[row]]
+id = "cli:routine enable"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/routine.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_routine routine_enable_disable_complete_delete"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns routine commands.
+lean_spec = "NokoSpec.Foundation.Routine"
+[[row]]
+id = "cli:routine disable"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/routine.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_routine routine_enable_disable_complete_delete"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns routine commands.
+lean_spec = "NokoSpec.Foundation.Routine"
+[[row]]
+id = "cli:routine complete"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/routine.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_routine routine_enable_disable_complete_delete"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns routine commands.
+lean_spec = "NokoSpec.Foundation.Routine"
+[[row]]
+id = "cli:routine delete"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/routine.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_routine routine_enable_disable_complete_delete"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns routine commands.
+lean_spec = "NokoSpec.Foundation.Routine"
+[[row]]
+id = "cli:routine set-overlap-policy"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/routine.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_routine routine_set_overlap_policy_and_clear"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command.
+lean_spec = "NokoSpec.Foundation.Routine"
+[[row]]
+id = "cli:session list"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop session_list_after_run"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command.
+[[row]]
+id = "cli:loop list"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop loop_list_json_envelopes_populated_rows"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command.
+[[row]]
+id = "cli:loop status"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop loop_status_direct_run_without_registry_pin"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
+[[row]]
+id = "cli:workflow inspect"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow workflow_inspect_reads_local_definition"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
+[[row]]
+id = "cli:workflow register"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow workflow_register_roundtrip"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
+[[row]]
+id = "cli:workflow validate"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow workflow_validate_reports_diagnostics"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
+lean_spec = "NokoSpec.Core.WorkflowValidate"
+[[row]]
+id = "cli:workflow activate"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_lifecycle_changes_activation_and_deletes"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
+[[row]]
+id = "cli:workflow deactivate"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_lifecycle_changes_activation_and_deletes"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
+[[row]]
+id = "cli:workflow delete"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_lifecycle_changes_activation_and_deletes"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
+[[row]]
+id = "cli:workflow definition update"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
+[[row]]
+id = "cli:workflow definition undo"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
+[[row]]
+id = "cli:workflow definition redo"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
+[[row]]
+id = "cli:workflow definition export"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns workflow commands.
+[[row]]
+id = "cli:workflow definition restore"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns maintenance commands.
+[[row]]
+id = "cli:doctor"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/doctor.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance doctor_reports_legacy_dir_without_reading"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns maintenance commands.
+[[row]]
+id = "cli:doctor storage"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/doctor.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance doctor_storage_honors_scope_and_top"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns maintenance commands.
+[[row]]
+id = "cli:gc"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/gc.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance gc_dry_run_deletes_nothing"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns maintenance commands.
+[[row]]
+id = "cli:storage compact"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/storage.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance storage_compact_roundtrip"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns maintenance commands.
+[[row]]
+id = "cli:storage container"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/storage_container.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance container_storage_text_output_is_readable"]
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot activity"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot answer"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot feedback"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot job list"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot job run"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot memory diff"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot memory edit"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot memory export"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot memory history"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot memory show"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot memory undo"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot move"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot pause"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot pin"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot resume"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot settle"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot snooze"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot suggestion accept"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot suggestion dismiss"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot suggestion list"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot unpin"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot unsettle"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: command.md and D25 retire the legacy flat bot management surface; D26/D27 describe serve-managed orchestration.
+[[row]]
+id = "cli:bot unsnooze"
+origin = "riela"
+category = "cli_command"
+disposition = "excluded"
+exclusion_reason = "superseded_d25"
+rust_targets = []
+test_evidence = []
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:call-step"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/call_step.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_exec call_step_mock"]
+
+# note: D12/D20 replace gateway tools with standalone plugin binaries.
+[[row]]
+id = "cli:gateway gmail"
+origin = "riela"
+category = "cli_command"
+disposition = "replaced"
+rust_targets = ["bins/noko-gmail-draft"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-gmail-draft::cli_end_to_end attachment_uses_loopback_mock"]
+
+# note: D12/D20 replace gateway tools with standalone plugin binaries.
+[[row]]
+id = "cli:gateway google-analytics"
+origin = "riela"
+category = "cli_command"
+disposition = "replaced"
+rust_targets = ["bins/noko-google-analytics-admin"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-google-analytics-admin::invalid_origin base_url_flag_is_rejected_before_dispatch"]
+
+# note: D12/D20 replace gateway tools with standalone plugin binaries.
+[[row]]
+id = "cli:gateway google-docs"
+origin = "riela"
+category = "cli_command"
+disposition = "replaced"
+rust_targets = ["bins/noko-google-docs-reader"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-google-docs-reader::bin/noko-google-docs-reader read_handler::reader_wire_tests::provider_credentials_are_scrubbed_before_stdout_and_file_output"]
+
+# note: D12/D20 replace gateway tools with standalone plugin binaries.
+[[row]]
+id = "cli:gateway google-drive"
+origin = "riela"
+category = "cli_command"
+disposition = "replaced"
+rust_targets = ["bins/noko-google-drive-reader"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-google-drive-reader::bin/noko-google-drive-reader read_handler::reader_wire_tests::provider_credentials_are_scrubbed_before_stdout_and_file_output"]
+
+# note: D12/D20 replace gateway tools with standalone plugin binaries.
+[[row]]
+id = "cli:gateway google-service"
+origin = "riela"
+category = "cli_command"
+disposition = "replaced"
+rust_targets = ["bins/noko-google-service-admin"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-google-service-admin::base_url base_url_override_is_rejected_before_dispatch"]
+
+# note: D12/D20 replace gateway tools with standalone plugin binaries.
+[[row]]
+id = "cli:gateway google-sheets"
+origin = "riela"
+category = "cli_command"
+disposition = "replaced"
+rust_targets = ["bins/noko-google-sheet-reader"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-google-sheet-reader::bin/noko-google-sheet-reader read_handler::reader_wire_tests::provider_credentials_are_scrubbed_before_stdout_and_file_output"]
+
+# note: D12/D20 replace gateway tools with standalone plugin binaries.
+[[row]]
+id = "cli:gateway notion"
+origin = "riela"
+category = "cli_command"
+disposition = "replaced"
+rust_targets = ["bins/noko-notion-reader"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-notion-reader::entry reader_process_serves_authenticated_loopback_graphql"]
+
+# note: D12/D20 replace gateway tools with standalone plugin binaries.
+[[row]]
+id = "cli:gateway wrike"
+origin = "riela"
+category = "cli_command"
+disposition = "replaced"
+rust_targets = ["bins/noko-wrike-admin"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-wrike-admin::composition bin::tests::embedded_schema_matches_tier"]
+
+# note: D12/D20 replace gateway tools with standalone plugin binaries.
+[[row]]
+id = "cli:gateway x"
+origin = "riela"
+category = "cli_command"
+disposition = "replaced"
+rust_targets = ["bins/noko-x-reader"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-x-reader::entry following_timeline_cli_validates_literal_and_sdk_arguments_before_auth"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:graphql execute"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/graphql.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_graphql graphql_execute_errors_exit_1"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:graphql schema"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/graphql.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_graphql graphql_schema_has_no_superseded_roots"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:graphql send-manager-message"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/graphql.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_graphql graphql_send_manager_message_wakes_launched_session"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:graphql session"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/graphql.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_graphql graphql_session_queries_read_local_store"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:hook claude"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/hook.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_hook hook_four_vendors_parse"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:hook codex"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/hook.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_hook hook_codex_reports_session_start_capture"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:hook cursor"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/hook.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_hook hook_four_vendors_parse"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:loop gates"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop loop_gates_with_missing_decision_are_pending"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:loop start"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop loop_start_rejects_endpoint", "noko::cli_session_loop session_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:model list"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/catalog.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_catalog model_list_json_shape"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:node install"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/node.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_exec_overrides registry_tests::node_install_registry_archive"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:node list"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/node.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_exec node_list_table_output"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:node search"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/node.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_exec_overrides registry_tests::node_search_list_cached_registry"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:package checkout"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_package package_checkout"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:package ci"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_package package_ci"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:package init"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_package package_init"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:package install"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work package_install_from_local_fixture"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:package list"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_list_envelopes package_list_json_uses_packages_envelope"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:package pack"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_package package_pack_overwrite"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:package publish"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_package package_publish"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:package registry"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_excluded_legacy package_registry_sync"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:package registry add"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_package package_registry_add"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:package registry list"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_package package_registry_list_check_validates_configuration"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:package run"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_package package_run"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:package search"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_package package_search"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:package temp-run"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_package package_temp_run"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:package update"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_package package_update"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:plugin config set-sandbox"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_plugin plugin_config_set_sandbox_user_only"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:plugin exec"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_plugin plugin_exec_child_exit_passthrough"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:plugin link"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_coverage plugin_link_config_dir_log_unlink"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:provider add"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/catalog.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_catalog provider_add_and_update_persist_supported_options"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:provider refresh"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/catalog.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_catalog provider_refresh_is_passive"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:provider remove"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/catalog.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_catalog provider_remove_roundtrip"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:run"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/run.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_inventory run_row_has_no_remote_options"]
+
+# Local backend dispatch has success and fail-closed coverage; container and nonempty options remain incomplete (P11-E5F-SANDBOXRUN/items.md).
+[[row]]
+id = "cli:sandbox run"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/sandbox.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_sandbox_run seatbelt_streams_output_limits_writes_and_environment"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:sandbox container default"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/sandbox.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_sandbox_container container_default_profile_and_runtime"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:sandbox container list"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/sandbox.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_sandbox_container container_register_list_show"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:sandbox container register"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/sandbox.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_sandbox_container container_register_list_show"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:sandbox container remove"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/sandbox.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_sandbox_container container_remove_default_requires_force"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:sandbox container show"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/sandbox.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_sandbox_container container_register_list_show"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:serve"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/serve.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_serve serve_sigint_exits_0"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:serve graphql"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/serve.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_serve_graphql_views served_views_match_cli_and_execute_over_loopback"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:serve health"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/serve.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_serve serve_health_probe_against_running_server"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:serve overview"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/serve.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_serve_graphql_views served_views_match_cli_and_execute_over_loopback"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:session continue"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_run_overrides session_continue_delivers_message_json"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:session rerun"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_run_overrides session_rerun_max_steps_bounds_destination"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:session resume"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_run_overrides session_resume_max_steps_extends_exhausted_budget"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:setup container"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/sandbox.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_sandbox_container setup_container_dry_run_executes_nothing"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:specialist cancel"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/specialist.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_specialist specialist_cancel"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:specialist catalog"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/specialist.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_specialist specialist_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:specialist catalog-refresh"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/specialist.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_specialist specialist_catalog_refresh"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:specialist execute"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/specialist.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_specialist specialist_execute"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:specialist reconcile"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/specialist.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_specialist specialist_reconcile"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:specialist serve"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/specialist.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_specialist_serve service_rejects_held_lease"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:specialist smoke"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/specialist.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_specialist specialist_smoke"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:specialist status"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/specialist.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_specialist specialist_status"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:specialist submit"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/specialist.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_specialist specialist_submit"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:task handover"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/task.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_task task_handover_suspended_exit_5"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:task list"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/task.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_task task_list_json_envelopes_real_rows"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:task run"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/task.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_task task_run_completes_ready_task"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:task serve"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/task.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_task_remote task_serve_cancellation_exits_success"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:task takeover"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/task.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_task task_takeover_token_from_env_only"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:version"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/main.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_help version_prints_and_exits_zero"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:voice listen"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/voice.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_voice voice_listen_requires_inbox"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:workflow run"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop workflow_run_accepts_catalog_overrides"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:workflow version"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_version_diff_and_restore"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:workflow version diff"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_version_diff_and_restore"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:workflow versions"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_versions workflow_versions_paging_and_usage"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface.
+[[row]]
+id = "cli:workflow-call"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow_call.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_exec workflow_call_happy_path"]
+
+# note: D12/D20 replace the gateway with the standalone Apple plugin binary.
+[[row]]
+id = "cli:gateway apple"
+origin = "riela"
+category = "cli_command"
+disposition = "replaced"
+rust_targets = ["bins/noko-apple"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko-apple::cli config_validate_uses_owned_fixture"]
+
+# note: p7-cli-noko-root.md owns the GraphQL session query commands.
+[[row]]
+id = "cli:graphql inspect-session"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/graphql.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_graphql graphql_session_queries_read_local_store"]
+
+# note: p7-cli-noko-root.md owns the GraphQL session query commands.
+[[row]]
+id = "cli:graphql workflow-session"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/graphql.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_graphql graphql_session_queries_read_local_store"]
+
+# note: p7-cli-noko-root.md owns the GraphQL session query commands.
+[[row]]
+id = "cli:graphql session-health"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/graphql.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_graphql graphql_session_queries_read_local_store"]
+
+# note: p7-cli-noko-root.md owns the GraphQL session query commands.
+[[row]]
+id = "cli:graphql session-progress"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/graphql.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_graphql graphql_session_queries_read_local_store"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface; the cited test executes this command.
+[[row]]
+id = "cli:provider show"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/catalog.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_catalog provider_add_and_update_persist_supported_options"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface; the cited test executes this command.
+[[row]]
+id = "cli:provider update"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/catalog.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_catalog provider_add_and_update_persist_supported_options"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface; the cited test executes this command.
+[[row]]
+id = "cli:workflow definition history"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface; the cited test executes this command.
+[[row]]
+id = "cli:workflow definition show"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface; the cited test executes this command.
+[[row]]
+id = "cli:workflow definition import"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface; the cited test executes this command.
+[[row]]
+id = "cli:workflow definition prune"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface; the cited test executes this command.
+[[row]]
+id = "cli:workflow definition purge-history"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_definition_undo_redo_export_and_restore"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface; the cited test executes this command.
+[[row]]
+id = "cli:workflow restore"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_version_diff_and_restore"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this CLI surface; the cited test executes this command.
+[[row]]
+id = "cli:workflow update"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_version_diff_and_restore"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns the loop evidence command, exercised by the cited test.
+[[row]]
+id = "cli:loop evidence"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop loop_status_direct_run_without_registry_pin"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:workflow checkout"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_copy_overwrite_and_consolidation"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:workflow create"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_copy_overwrite_and_consolidation"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:workflow consolidate"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_copy_overwrite_and_consolidation"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:workflow list"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_copy_overwrite_and_consolidation"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:workflow definition diff"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_lifecycle_and_definition_operations"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:workflow definition update-prompt"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths definition::workflow_definition_prompt_updates"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:task show"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/task.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_task task_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:task handovers"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/task.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_task task_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:task reconcile"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/task.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_task task_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:plugin install"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_plugin_bindir installed_plugin_lifecycle_uses_approved_binary_directory"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:plugin enable"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_plugin_bindir installed_plugin_lifecycle_uses_approved_binary_directory"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:plugin disable"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_plugin_bindir installed_plugin_lifecycle_uses_approved_binary_directory"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:plugin uninstall"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_plugin_bindir installed_plugin_lifecycle_uses_approved_binary_directory"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:plugin action"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_plugin_acquire action_implicitly_acquires_plugin"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:memory retire-history"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/memory.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance memory_retirement_enforces_complete_scope_atomically"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:cache configure"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/cache.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:cache delete"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/cache.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:cache get"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/cache.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:cache keys"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/cache.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:cache maintain"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/cache.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:cache protect"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/cache.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:cache prune"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/cache.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:cache put"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/cache.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:cache reconcile"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/cache.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance cache_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:memory history"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/memory.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:memory load"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/memory.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:memory metadata"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/memory.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:memory redo"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/memory.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:memory related-ids"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/memory.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:memory restore-version"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/memory.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:memory save"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/memory.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:memory search"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/memory.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:memory show-version"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/memory.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:memory tags"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/memory.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:memory undo"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/memory.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:memory update"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/maintenance/memory.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_maintenance memory_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:graphql manager-session"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/graphql.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_graphql graphql_manager_commands_read_and_requeue_owned_session"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:graphql replay-communication"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/graphql.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_graphql graphql_manager_commands_read_and_requeue_owned_session"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:graphql retry-communication"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/graphql.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_graphql graphql_manager_commands_read_and_requeue_owned_session"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:graphql retry-communication-delivery"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/graphql.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_graphql graphql_manager_commands_read_and_requeue_owned_session"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; the cited passing test executes it.
+[[row]]
+id = "cli:workflow manifest validate"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths workflow_manifest_executable_and_output_formats"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns provider inventory; the cited test exercises list.
+[[row]]
+id = "cli:provider list"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/catalog.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_catalog provider_remove_roundtrip"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns session export; the cited recovery test exports and inspects a session.
+[[row]]
+id = "cli:session export"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_run_overrides session_resume_max_steps_extends_exhausted_budget"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns workflow self-improvement; the cited test publishes and replays it.
+[[row]]
+id = "cli:workflow self-improve"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_workflow_paths self_improve::self_improve_publishes_and_replays"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:session status"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:session progress"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:session health"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:session step-runs"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:session logs"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:session latest"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:session prune"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:session reconcile"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:session monitor"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:session handover"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_task session_handover_success"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:loop baseline"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:loop baseline clear"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:loop baseline set"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_loop loop_baseline_set_show_diff_and_regress_success"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:loop baseline show"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_loop loop_baseline_set_show_diff_and_regress_success"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:loop diff"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_loop loop_baseline_set_show_diff_and_regress_success"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:loop findings"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:loop history"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+
+# Promotion captures authored definitions; the success regression covers registered and direct workflows.
+[[row]]
+id = "cli:loop promote"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_loop loop_promote_success"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:loop recover"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_loop loop_recover_success"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:loop regress"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_loop loop_baseline_set_show_diff_and_regress_success"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:loop stats"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/session.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_session_loop session_paths_match_catalog"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:node run"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/node.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_exec builtin_standalone_node_run"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:package validate"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_work_package package_init"]
+
+# note: impl-plans/completed/p7-cli-noko-root.md owns this command; test exercises its dispatch.
+[[row]]
+id = "cli:plugin config deny"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_plugin plugin_exec_denied_before_download"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:events schedules inspect"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/events"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_coverage events_schedules_inspect_success"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:graphql document"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/graphql.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_coverage graphql_document_success"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:package registry index"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_coverage package_registry_index_success"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:package remove"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_coverage package_status_remove_success"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:package status"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/package.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_coverage package_status_remove_success"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:plugin config allow"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_coverage plugin_config_allow_set_auto_install_show"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:plugin config set-auto-install"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_coverage plugin_config_allow_set_auto_install_show"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:plugin config show"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_coverage plugin_config_allow_set_auto_install_show"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:plugin config-dir"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_coverage plugin_link_config_dir_log_unlink"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:plugin log"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_coverage plugin_link_config_dir_log_unlink"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:plugin unlink"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_coverage plugin_link_config_dir_log_unlink"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:plugin update"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/plugin.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_coverage plugin_update_success"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:serve status"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/services/serve.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_coverage serve_status_success_against_loopback"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:task answer"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/task.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_task task_answer_success"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:task decide"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/work/task.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_task task_decide_reject_success"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:workflow package"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_coverage workflow_package_success"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:workflow status"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_coverage workflow_usage_status_version_show_success"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:workflow usage"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_coverage workflow_usage_status_version_show_success"]
+
+# Command success verified in P11-E5F-COVERAGE.
+[[row]]
+id = "cli:workflow version show"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/workflow.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_success_coverage workflow_usage_status_version_show_success"]
+
+# partial: the success path `noko::cli_success_voice voice_devices_success_with_verified_helper` (P11-E5F-COVERAGE) is gated by feature voice-test-support
+# (run by `mise run test`), so it is absent from the default nextest inventory; the cited default-inventory test covers `voice devices --help`.
+[[row]]
+id = "cli:voice devices"
+origin = "riela"
+category = "cli_command"
+disposition = "ported"
+rust_targets = ["src/commands/voice.rs"]
+plan_ref = "impl-plans/completed/p7-cli-noko-root.md"
+test_evidence = ["noko::cli_voice voice_help_stdout"]

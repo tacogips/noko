@@ -1,0 +1,7 @@
+[[mapping]]
+id = "surface:step.call"
+scenarios = ["feat-surface-step-call-bacff3eb"]
+
+[[mapping]]
+id = "surface:step.call-cross-workflow"
+scenarios = ["feat-surface-step-call-cross-workflow-86e9a4de"]

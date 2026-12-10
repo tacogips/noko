@@ -15,6 +15,35 @@ use noko_session::{SessionId, SessionStatus};
 use serde_json::json;
 use std::{path::Path, sync::Arc};
 
+#[test]
+fn registry_agent_scenarios_accept_legacy_backend_payloads() {
+    use crate::composition::execution::build::registry_payload_is_agent;
+    let defaults = noko_workflow::model::WorkflowDefaults::default();
+    let agent = |payload| registry_payload_is_agent(Some(&payload), &defaults);
+    assert!(agent(json!({"executionBackend":"codex-agent"})));
+    assert!(agent(json!({"nodeType":"agent"})));
+    assert!(agent(
+        json!({"nodeType":null, "executionBackend":"codex-agent"})
+    ));
+    assert!(agent(json!({"backendPolicy":
+        {"allowed":["codex-agent"], "preferred":[], "modelByBackend":[]}})));
+    // Validation rejects a partial policy, so it selects no agent.
+    assert!(!agent(json!({"backendPolicy":{"allowed":["codex-agent"]}})));
+    assert!(!agent(
+        json!({"nodeType":"command", "executionBackend":"codex-agent"})
+    ));
+    assert!(!agent(json!({"promptTemplate":"p"})));
+    assert!(!registry_payload_is_agent(None, &defaults));
+    let mut defaults = noko_workflow::model::WorkflowDefaults::default();
+    defaults
+        .attributes
+        .insert("backend".into(), json!("codex-agent"));
+    assert!(registry_payload_is_agent(
+        Some(&json!({"promptTemplate":"p"})),
+        &defaults
+    ));
+}
+
 struct Harness {
     _temp: tempfile::TempDir,
     ctx: Composition,
@@ -22,7 +51,18 @@ struct Harness {
 }
 impl Harness {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        Self::with_temp(tempfile::tempdir().unwrap())
+    }
+    #[cfg(target_os = "macos")]
+    fn with_short_socket() -> Self {
+        Self::with_temp(
+            tempfile::Builder::new()
+                .prefix("nk-IMPL11-")
+                .tempdir_in("/private/tmp")
+                .unwrap(),
+        )
+    }
+    fn with_temp(temp: tempfile::TempDir) -> Self {
         let root = temp.path().canonicalize().unwrap();
         let home = root.join("home");
         let cwd = root.join("work");
@@ -33,6 +73,7 @@ impl Harness {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&app_root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let ctx = Composition {
+            parity_overrides: Default::default(),
             env: Default::default(),
             home,
             cwd,
@@ -73,6 +114,7 @@ impl Harness {
         let result = build(
             &self.ctx,
             LocalExecutionConfig {
+                sandbox_policy: None,
                 working_dir: self.ctx.cwd.clone(),
                 store: self.store,
                 artifact_root: self.ctx.app_root.join("artifacts"),
@@ -180,7 +222,7 @@ async fn build_rejects_scenario_not_covering_agents() {
     assert_eq!(count(&store, "workflow_runtime_snapshots"), 0);
 }
 #[tokio::test]
-async fn build_rejects_templated_agent_prompt_before_session() {
+async fn build_accepts_templated_agent_prompt_without_a_session() {
     let harness = Harness::new();
     let fixture = harness.ctx.cwd.join("agent_template");
     std::fs::create_dir(&fixture).unwrap();
@@ -190,9 +232,8 @@ async fn build_rejects_templated_agent_prompt_before_session() {
     )
     .unwrap();
     let (result, store, _temp) = harness.build_path(&fixture, None).await;
-    assert!(
-        matches!(result, Err(BuildError::Rejected(ref err)) if err.code == "INVALID_EXECUTION" && err.message.contains("agent prompt templates require rendering"))
-    );
+    // Placeholders are rendered when the step is dispatched.
+    assert!(result.is_ok());
     assert_eq!(count(&store, "workflow_runtime_snapshots"), 0);
 }
 #[tokio::test]
@@ -203,9 +244,11 @@ async fn build_agent_literal_constructs_routes_without_running() {
 }
 #[tokio::test]
 async fn build_rejects_unsupported_fanout_before_session() {
-    let (result, store, _temp) = Harness::new().build("fanout_write_ownership", None).await;
+    let (result, store, _temp) = Harness::new()
+        .build("fanout_write_ownership/rejections/isolated", None)
+        .await;
     assert!(
-        matches!(result, Err(BuildError::Rejected(ref err)) if err.message == "Local publication is not supported")
+        matches!(result, Err(BuildError::Rejected(ref err)) if err.message.starts_with("Local publication is not supported: "))
     );
     assert_eq!(count(&store, "workflow_runtime_snapshots"), 0);
 }
@@ -277,9 +320,15 @@ fn container_precheck_detects_apple() {
         )
         .unwrap();
         assert!(
-            precheck(&workflow, &registry, &inventory, &EnvMap::new())
-                .unwrap()
-                .apple
+            precheck(
+                &workflow,
+                &registry,
+                &inventory,
+                &EnvMap::new(),
+                &Default::default()
+            )
+            .unwrap()
+            .apple
         );
     }
     let plain = noko_workflow::model::WorkflowDefinition::materialize(
@@ -287,9 +336,113 @@ fn container_precheck_detects_apple() {
     )
     .unwrap();
     assert!(
-        !precheck(&plain, &registry, &inventory, &EnvMap::new())
-            .unwrap()
-            .apple
+        !precheck(
+            &plain,
+            &registry,
+            &inventory,
+            &EnvMap::new(),
+            &Default::default()
+        )
+        .unwrap()
+        .apple
+    );
+}
+
+#[test]
+fn workflow_runtime_default_selects_the_inline_container_runner() {
+    use crate::composition::execution::container::{include_explicit_apple, precheck};
+    use noko_sandbox::{ContainerInventory, ContainerRegistry, EnvMap};
+
+    let harness = Harness::new();
+    let registry = ContainerRegistry::parse_toml("").unwrap();
+    let definition = |kind: &str| {
+        noko_workflow::model::WorkflowDefinition::materialize(
+            serde_json::from_value(json!({
+                "id":"w", "defaults":{"containerRuntime":{"runnerKind":kind}},
+                "nodes":[{"id":"n", "kind":"container",
+                          "container":{"image":"synthetic:local", "command":["/bin/cat"]}}]
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let env = EnvMap::new();
+    let apple = definition("apple-container");
+    let defaults = &apple.authored().defaults;
+    // No runner path, no host default and no configured CLI: an actionable
+    // error that names the missing runner, never a placeholder path.
+    let mut inventory = ContainerInventory::default();
+    let missing = include_explicit_apple(
+        &harness.ctx,
+        &apple,
+        &registry,
+        &mut inventory,
+        &env,
+        defaults,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&missing, ContainerPrecheckError::AppleRunnerMissing { node, .. } if node == "n"),
+        "{missing}"
+    );
+    let message = missing.to_string();
+    assert!(message.contains("no Apple container runner"), "{message}");
+    assert!(message.contains("cli_path"), "{message}");
+    assert!(!message.contains("/noko-apple-container"), "{message}");
+
+    // With a configured CLI the same selection resolves to that path.
+    #[cfg(target_os = "macos")]
+    {
+        use noko_sandbox::ContainerRuntime;
+        use std::os::unix::fs::PermissionsExt;
+        let home = harness.ctx.home.canonicalize().unwrap();
+        let cli = home.join("container");
+        std::fs::write(&cli, "synthetic").unwrap();
+        std::fs::create_dir_all(harness.ctx.home.join(".noko")).unwrap();
+        let config = harness.ctx.home.join(".noko/config.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[sandbox.apple_container]\nenabled = true\ncli_path = {:?}\nallowed_versions = ['9.9.9']\n",
+                cli.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        include_explicit_apple(
+            &harness.ctx,
+            &apple,
+            &registry,
+            &mut inventory,
+            &env,
+            defaults,
+        )
+        .unwrap();
+        let used = precheck(&apple, &registry, &inventory, &env, defaults).unwrap();
+        assert!(used.apple);
+        assert_eq!(used.targets[0].runtime(), ContainerRuntime::AppleContainer);
+        assert_eq!(used.targets[0].runner_path(), cli);
+        assert_eq!(used.targets[0].image(), "synthetic:local");
+    }
+
+    let invalid = definition("nerdctl");
+    let error = precheck(
+        &invalid,
+        &registry,
+        &inventory,
+        &env,
+        &invalid.authored().defaults,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, ContainerPrecheckError::ContainerRuntime { .. }),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("runnerKind nerdctl is not supported"),
+        "{error}"
     );
 }
 
@@ -307,7 +460,7 @@ async fn build_with_damaged_plugin(reference: &str) -> Result<LocalExecution, Bu
     let registry_path = harness.ctx.cwd.join(".noko/plugins");
     std::fs::create_dir_all(registry_path.parent().unwrap()).unwrap();
     let store = PluginStore::create(&registry_path).unwrap();
-    let admission = plugin_admission().unwrap();
+    let admission = plugin_admission(&harness.ctx.home).unwrap();
     for (id, action) in [("healthy", "healthy-run"), ("broken", "broken-run")] {
         let source = harness.ctx.cwd.join(id);
         std::fs::create_dir_all(source.join("bin")).unwrap();
@@ -353,6 +506,7 @@ async fn build_with_damaged_plugin(reference: &str) -> Result<LocalExecution, Bu
     build_with_overrides(
         &harness.ctx,
         LocalExecutionConfig {
+            sandbox_policy: None,
             working_dir: harness.ctx.cwd.clone(),
             store: harness.store,
             artifact_root: harness.ctx.app_root.join("artifacts"),
@@ -390,14 +544,54 @@ async fn canonical_custom_id_builds_with_unrelated_unreadable_registration() {
 }
 
 #[cfg(unix)]
+#[test]
+fn unreadable_registration_explicitly_reports_registration_unavailable() {
+    use crate::composition::execution::host::plugin_admission;
+    use noko_plugin::{
+        lifecycle::PluginLifecycle,
+        registry::PluginStore,
+        resolution::{PluginResolutionError, PluginResolver},
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = Harness::new();
+    let registry_path = harness.ctx.cwd.join(".noko/plugins");
+    std::fs::create_dir_all(registry_path.parent().unwrap()).unwrap();
+    let store = PluginStore::create(&registry_path).unwrap();
+    let admission = plugin_admission(&harness.ctx.home).unwrap();
+    let source = harness.ctx.cwd.join("broken");
+    std::fs::create_dir_all(source.join("bin")).unwrap();
+    std::fs::write(source.join("noko-plugin.toml"), "id = 'broken'\nname = 'broken'\nversion = '1.0.0'\n[[actions]]\nname = 'run'\nexecutable = 'bin/run'\nworkflow_ids = ['noko/broken-action']\n").unwrap();
+    let executable = source.join("bin/run");
+    std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    PluginLifecycle::new(&store, &admission)
+        .link(&source, chrono::Utc::now())
+        .unwrap();
+    std::fs::write(source.join("noko-plugin.toml"), "corrupt").unwrap();
+    let stores = [&store];
+    let resolver = PluginResolver::new(&stores, &admission);
+    assert!(matches!(
+        resolver.resolve("noko/broken-action"),
+        Err(PluginResolutionError::RegistrationUnavailable)
+    ));
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn selected_unavailable_plugin_is_rejected() {
     for reference in ["broken/broken-run", "broken-run"] {
         let result = build_with_damaged_plugin(reference).await;
-        assert!(
-            matches!(result, Err(BuildError::Rejected(ref err)) if err.message == "Selected plugin could not be admitted"),
-            "reference: {reference}"
-        );
+        match result {
+            Err(BuildError::Rejected(err)) if reference == "broken-run" => {
+                assert_eq!(err.code, "PLUGIN_NOT_FOUND");
+                assert!(err.message.contains(reference));
+            }
+            Err(BuildError::Rejected(err)) => {
+                assert_eq!(err.message, "Selected plugin could not be admitted");
+            }
+            _ => panic!("expected rejection for {reference}"),
+        }
     }
 }
 
@@ -407,6 +601,7 @@ async fn build_with_official_claim(
     action: &str,
     executable: &str,
     reference: &str,
+    workflow_id: &str,
     damage_other: bool,
     damaged_id: &str,
 ) -> Result<LocalExecution, BuildError> {
@@ -422,9 +617,9 @@ async fn build_with_official_claim(
     let registry_path = harness.ctx.cwd.join(".noko/plugins");
     std::fs::create_dir_all(registry_path.parent().unwrap()).unwrap();
     let store = PluginStore::create(&registry_path).unwrap();
-    let admission = plugin_admission().unwrap();
+    let admission = plugin_admission(&harness.ctx.home).unwrap();
     for (plugin, plugin_action, binary, workflow) in [
-        (id, action, executable, "noko/gmail-read"),
+        (id, action, executable, workflow_id),
         (damaged_id, "run", "unrelated-bin", "noko/unrelated-action"),
     ] {
         let source = harness.ctx.cwd.join(plugin);
@@ -457,6 +652,7 @@ async fn build_with_official_claim(
     build_with_overrides(
         &harness.ctx,
         LocalExecutionConfig {
+            sandbox_policy: None,
             working_dir: harness.ctx.cwd.clone(),
             store: harness.store,
             artifact_root: harness.ctx.app_root.join("artifacts"),
@@ -489,6 +685,7 @@ async fn official_binding_is_required_for_alias_candidates() {
         "read",
         "noko-gmail-reader",
         "impostor/read",
+        "noko/gmail-read",
         true,
         "unrelated",
     )
@@ -506,6 +703,7 @@ async fn official_binding_is_required_for_canonical_candidates_with_unreadable_r
         "read",
         "noko-gmail-reader",
         "noko/gmail-read",
+        "noko/gmail-read",
         true,
         "unrelated",
     )
@@ -522,6 +720,7 @@ async fn canonical_official_id_rejects_unreadable_official_registration() {
         "impostor",
         "read",
         "noko-gmail-reader",
+        "noko/gmail-read",
         "noko/gmail-read",
         true,
         "gmail",
@@ -569,4 +768,219 @@ async fn alias_action_ignores_unrelated_unreadable_registration_at_runtime() {
         .await
         .unwrap();
     assert_eq!(result.status, "completed");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn linked_custom_canonical_id_builds_and_runs() {
+    use crate::composition::execution::{
+        build::build_with_overrides,
+        host::plugin_admission,
+        host_overrides::{HostOverrides, ServePlugins},
+    };
+    use noko_plugin::{lifecycle::PluginLifecycle, registry::PluginStore};
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = Harness::with_short_socket();
+    std::fs::write(&harness.ctx.executable, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(
+        &harness.ctx.executable,
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::create_dir_all(harness.ctx.app_root.join("plugin")).unwrap();
+    let _listener =
+        std::os::unix::net::UnixListener::bind(harness.ctx.app_root.join("plugin/plugin-api.sock"))
+            .unwrap();
+    let registry_path = harness.ctx.cwd.join(".noko/plugins");
+    std::fs::create_dir_all(registry_path.parent().unwrap()).unwrap();
+    let store = PluginStore::create(&registry_path).unwrap();
+    let admission = plugin_admission(&harness.ctx.home).unwrap();
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plugin-custom-canonical");
+    PluginLifecycle::new(&store, &admission)
+        .link(&source, chrono::Utc::now())
+        .unwrap();
+    let fixture = harness.ctx.cwd.join("workflow");
+    std::fs::create_dir(&fixture).unwrap();
+    std::fs::write(fixture.join("workflow.json"), json!({"id":"fixture","nodes":[{"id":"run","kind":"plugin","pluginId":"fixture-publisher/hello","config":{}}],"steps":[{"id":"run","nodeId":"run"}]}).to_string()).unwrap();
+    let overrides = HostOverrides {
+        serve_plugins: Some(ServePlugins {
+            registry: noko_plugin::invocation::PluginInvocationRegistry::new(),
+            api_url: None,
+        }),
+        ..Default::default()
+    };
+    let (execution, _, _) = build_with_overrides(
+        &harness.ctx,
+        LocalExecutionConfig {
+            sandbox_policy: None,
+            working_dir: harness.ctx.cwd.clone(),
+            store: harness.store,
+            artifact_root: harness.ctx.app_root.join("artifacts"),
+            scenario: None,
+            workflow_ref: WorkflowRef::Path(fixture),
+            scope: WorkflowScope::Auto,
+        },
+        &overrides,
+    )
+    .await
+    .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let result = execution
+        .launch(
+            named_input("workflow"),
+            LaunchControls {
+                session_started: Some(tx),
+                ..Default::default()
+            },
+        )
+        .await;
+    let id = rx.await.unwrap();
+    let snapshot = execution
+        .snapshot(&SessionId::new(id.as_str()).unwrap())
+        .unwrap()
+        .unwrap();
+    let result = result.unwrap_or_else(|err| panic!("{err:?}: {snapshot:?}"));
+    assert_eq!(result.status, "completed");
+    let snapshot = execution
+        .snapshot(&SessionId::new(result.session_id.as_str()).unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        snapshot.executions[0].accepted_output,
+        Some(json!({"value":42}))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_official_claim_requires_official_binding_at_build() {
+    let result = build_with_official_claim(
+        "impostor",
+        "read",
+        "noko-gmail-reader",
+        "impostor/read",
+        "riela/gmail-gateway-read",
+        false,
+        "unrelated",
+    )
+    .await;
+    assert!(
+        matches!(result, Err(BuildError::Rejected(ref err)) if err.message == "Official plugin binding mismatch")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unresolved_plugin_reports_named_not_found() {
+    let result = build_with_official_claim(
+        "impostor",
+        "read",
+        "noko-gmail-reader",
+        "fixture-publisher/missing",
+        "noko/gmail-read",
+        false,
+        "unrelated",
+    )
+    .await;
+    assert!(
+        matches!(result, Err(BuildError::Rejected(ref err)) if err.code == "PLUGIN_NOT_FOUND" && err.message.contains("fixture-publisher/missing"))
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn standalone_write_action_requires_trust_then_runs() {
+    use crate::composition::execution::host::plugin_admission;
+    use noko_plugin::{
+        lifecycle::PluginLifecycle,
+        manifest::PluginId,
+        registry::{PluginStore, PluginTrustTier},
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut harness = Harness::with_short_socket();
+    harness.ctx.app_root = harness.ctx.home.join(".noko/nokoapp");
+    std::fs::create_dir_all(&harness.ctx.app_root).unwrap();
+    std::fs::set_permissions(&harness.ctx.home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        harness.ctx.home.join(".noko"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &harness.ctx.app_root,
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::write(&harness.ctx.executable, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(
+        &harness.ctx.executable,
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let registry_path = harness.ctx.cwd.join(".noko/plugins");
+    std::fs::create_dir_all(registry_path.parent().unwrap()).unwrap();
+    let store = PluginStore::create(&registry_path).unwrap();
+    let admission = plugin_admission(&harness.ctx.home).unwrap();
+    let source = harness.ctx.cwd.join("source");
+    std::fs::create_dir_all(source.join("bin")).unwrap();
+    std::fs::write(source.join("noko-plugin.toml"), "id='fixture-publisher'\nname='Fixture'\nversion='1.0.0'\n[[actions]]\nname='hello'\nexecutable='bin/run'\nworkflow_ids=['fixture-publisher/hello']\nhost_scopes=['tasks:write']\n").unwrap();
+    let executable = source.join("bin/run");
+    std::fs::write(&executable, "#!/bin/sh\nprintf '{\"value\":42}\\n'\n").unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let lifecycle = PluginLifecycle::new(&store, &admission);
+    lifecycle.link(&source, chrono::Utc::now()).unwrap();
+    let (execution, name, _) = crate::composition::execution::build::build_standalone(
+        &harness.ctx,
+        LocalExecutionConfig {
+            sandbox_policy: None,
+            working_dir: harness.ctx.cwd.clone(),
+            store: harness.store,
+            artifact_root: harness.ctx.app_root.join("artifacts"),
+            scenario: None,
+            workflow_ref: WorkflowRef::Path(harness.ctx.cwd.clone()),
+            scope: WorkflowScope::Auto,
+        },
+        "fixture-publisher/hello",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let _temp = harness._temp;
+    let before = execution
+        .launch(named_input(&name), LaunchControls::default())
+        .await;
+    assert!(!matches!(before, Ok(ref result) if result.status == "completed"));
+    lifecycle
+        .set_trust(
+            &PluginId::parse("fixture-publisher").unwrap(),
+            PluginTrustTier::Write,
+        )
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let after = execution
+        .launch(
+            named_input(&name),
+            LaunchControls {
+                session_started: Some(tx),
+                ..Default::default()
+            },
+        )
+        .await;
+    let id = rx.await.unwrap();
+    let debug_snapshot = execution
+        .snapshot(&SessionId::new(id.as_str()).unwrap())
+        .unwrap();
+    let after = after.unwrap_or_else(|error| panic!("{error:?}: {debug_snapshot:?}"));
+    assert_eq!(after.status, "completed");
+    let snapshot = execution
+        .snapshot(&SessionId::new(after.session_id.as_str()).unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        snapshot.executions[0].accepted_output,
+        Some(json!({"value":42}))
+    );
 }

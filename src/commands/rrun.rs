@@ -167,6 +167,7 @@ impl RunNode {
         let (execution, workflow_name, _) = build::build_standalone_with_overrides(
             ctx,
             LocalExecutionConfig {
+                sandbox_policy: None,
                 working_dir: ctx.cwd.clone(),
                 store,
                 artifact_root: self
@@ -190,6 +191,7 @@ impl RunNode {
             other => other.to_string(),
         })?;
         let input = ExecuteWorkflowInput {
+            topic: None,
             workflow_name,
             runtime_variables: Some(vars),
             instance_identity: None,

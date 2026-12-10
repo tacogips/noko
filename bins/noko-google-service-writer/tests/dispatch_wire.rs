@@ -108,7 +108,7 @@ async fn failures_and_redirect_are_redacted_and_never_retried() {
             .await;
         assert_eq!(
             dispatch(request(&server), "invented-service-token").await,
-            Err(expected)
+            Err(expected.to_owned())
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
@@ -131,7 +131,7 @@ async fn successful_responses_are_bounded_and_must_be_json() {
             .await;
         assert_eq!(
             dispatch(request(&server), "invented-service-token").await,
-            Err(expected)
+            Err(expected.to_owned())
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }

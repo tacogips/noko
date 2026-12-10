@@ -2,8 +2,14 @@
 
 pub mod client;
 pub mod config;
+pub mod context;
 pub mod message;
+pub mod preflight;
 pub mod profile;
+#[cfg(unix)]
+pub mod token_provider;
+#[cfg(unix)]
+pub mod token_store;
 pub mod transport;
 
 use noko_httpx::Stage;
@@ -270,8 +276,9 @@ mod tests {
         assert_eq!(mutation_retry_decision(f, 3, 3), MutationDecision::Stop);
         f.retry_after_seconds = Some(61);
         assert_eq!(mutation_retry_decision(f, 0, 3), MutationDecision::Stop);
-        f.status = Some(403);
         f.retry_after_seconds = None;
+        assert_eq!(mutation_retry_decision(f, 0, 3), MutationDecision::Retry);
+        f.status = Some(403);
         assert_eq!(mutation_retry_decision(f, 0, 3), MutationDecision::Stop);
         f.rate_limit_403 = true;
         assert_eq!(mutation_retry_decision(f, 0, 3), MutationDecision::Retry);

@@ -37,6 +37,7 @@ impl Harness {
         Self {
             _temp: temp,
             ctx: Composition {
+                parity_overrides: Default::default(),
                 env: Default::default(),
                 home,
                 cwd,
@@ -49,6 +50,7 @@ impl Harness {
 
     fn config(&self) -> LocalExecutionConfig {
         LocalExecutionConfig {
+            sandbox_policy: None,
             working_dir: self.ctx.cwd.clone(),
             store: LocalSessionStore::open(None, &self.ctx).unwrap(),
             artifact_root: self.ctx.app_root.join("artifacts"),

@@ -109,6 +109,11 @@ async fn create_catalog_native_and_authority_denial() {
     ] {
         std::fs::create_dir(root.join(path)).unwrap();
     }
+    std::fs::set_permissions(
+        root.join("native-state"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
     let registry = MutableRegistry::with_history_home(
         registry_root.clone(),
         root.clone(),
@@ -164,6 +169,7 @@ async fn create_catalog_native_and_authority_denial() {
             } else {
                 vec![]
             },
+            deny_write_paths: Vec::new(),
             credential_paths: vec![],
             environment: HashMap::new(),
         },

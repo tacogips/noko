@@ -91,3 +91,63 @@ fn attachment_size_cap() {
     );
     assert!(store.changes_since(0, 100).unwrap().is_empty());
 }
+
+#[test]
+fn note_attachment_is_idempotent_and_protected() {
+    use noko_knowledge::{ChatLogArchive, Provenance, UpsertNote};
+    let (dir, store) = setup();
+    let note = store
+        .upsert_note(UpsertNote {
+            id: None,
+            library: "lib".into(),
+            notebook: "book".into(),
+            body_markdown: "hello".into(),
+            provenance: Provenance::Human,
+            tags: vec![],
+            topic: None,
+            expected_revision: None,
+            actor: Provenance::Human,
+            human_override: false,
+        })
+        .unwrap();
+    assert!(matches!(
+        store.attach_to_note(note.id, b"secret", "text/plain", Provenance::Ai),
+        Err(KnowledgeError::Protected)
+    ));
+    let hash = store
+        .attach_to_note(note.id, b"hello", "text/plain", Provenance::Human)
+        .unwrap();
+    let changes = store.changes_since(0, 100).unwrap().len();
+    assert_eq!(
+        store
+            .attach_to_note(note.id, b"hello", "text/plain", Provenance::Human)
+            .unwrap(),
+        hash
+    );
+    assert_eq!(store.changes_since(0, 100).unwrap().len(), changes);
+    let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite")).unwrap();
+    let count: u32 = db
+        .query_row("SELECT count(*) FROM note_attachments", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    let chat = store
+        .archive_chat_log(ChatLogArchive {
+            library: "lib".into(),
+            notebook: "book".into(),
+            thread_ref: "thread".into(),
+            topic: None,
+            transcript: vec!["hello".into()],
+            linked_artifact_refs: vec![],
+        })
+        .unwrap();
+    assert!(matches!(
+        store.attach_to_note(chat, b"secret", "text/plain", Provenance::Human),
+        Err(KnowledgeError::Protected)
+    ));
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("attachments"))
+            .unwrap()
+            .count(),
+        1
+    );
+}

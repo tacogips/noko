@@ -1,0 +1,60 @@
+[[mapping]]
+id = "surface:task.answer"
+scenarios = ["feat-surface-task-answer-c409dd60"]
+
+[[mapping]]
+id = "surface:task.awaiting-handover"
+scenarios = ["feat-surface-task-awaiting-handover-450458c6"]
+
+[[mapping]]
+id = "surface:task.decide"
+scenarios = ["feat-surface-task-decide-e5c8d718"]
+
+[[mapping]]
+id = "surface:task.handover"
+scenarios = ["feat-surface-task-handover-ce6840a6"]
+
+[[mapping]]
+id = "surface:task.handover-query"
+scenarios = ["feat-surface-task-handover-query-bb38f38b"]
+
+[[mapping]]
+id = "surface:task.handovers"
+scenarios = ["feat-surface-task-handovers-eede7471"]
+
+[[mapping]]
+id = "surface:task.heartbeat"
+scenarios = ["feat-surface-task-heartbeat-1c421cee"]
+
+[[mapping]]
+id = "surface:task.list"
+scenarios = ["feat-surface-task-list-0ea9d9ab"]
+
+[[mapping]]
+id = "surface:task.reconcile"
+scenarios = ["feat-surface-task-reconcile-f990b952"]
+
+[[mapping]]
+id = "surface:task.report"
+scenarios = ["feat-surface-task-report-a814159f"]
+
+[[mapping]]
+id = "surface:task.run"
+scenarios = ["feat-surface-task-run-d80ad3ec"]
+
+[[mapping]]
+id = "surface:task.serve"
+scenarios = ["feat-surface-task-serve-ca99d24c"]
+
+[[mapping]]
+id = "surface:task.show"
+scenarios = ["feat-surface-task-show-7b34d306"]
+
+[[mapping]]
+id = "surface:task.submit"
+scenarios = ["feat-surface-task-submit-6d36c9c0"]
+
+[[mapping]]
+id = "surface:task.takeover"
+scenarios = ["feat-surface-task-takeover-43815f27"]
+

@@ -1,0 +1,39 @@
+id = "feat-surface-package-validate-aa209716"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "features/package/fixtures"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}"
+paths = ["**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["package", "validate", "${fixture}/synthetic-package", "--output", "json"]
+args_noko = ["package", "validate", "${fixture}/synthetic-package", "--output", "json"]
+difference = "DIFF-PACKAGE-VALIDATE-OUTPUT"
+timeout_ms = 30000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}"
+paths = ["**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/events/0"
+rule = "noko-contract"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2

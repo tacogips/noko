@@ -1,0 +1,42 @@
+id = "feat-doctor-storage"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+[[normalize]]
+path = "/steps/1/stdout"
+rule = "path"
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = ["**"]
+exclude = ["**/*.lock", "**/*.sqlite*", "**/runtime-records/**", "**/sessions/**", "riela-sessions/**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["doctor", "storage", "--scope", "project", "--output", "json"]
+args_noko = ["doctor", "storage", "--scope", "project", "--output", "json"]
+difference = "DIFF-DOCTOR-REPORT"
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = ["**"]
+exclude = ["**/*.lock", "**/*.sqlite*", "**/runtime-records/**", "**/sessions/**", "riela-sessions/**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/1/events"
+rule = "noko-contract"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2

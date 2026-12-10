@@ -1,0 +1,18 @@
+{
+  "module": "Common.GoogleTokenSource",
+  "seeds": {
+    "refreshDue": "2a2b01ad3210a8f4863ca67e84813165",
+    "select": "784b040b5886ae5d38bb05561fcd6d03"
+  },
+  "counts": {
+    "refreshDue": 200,
+    "select": 16
+  },
+  "vectorsSha256": "661488cd4c893a14e999ed5ba4178de13e43ade3f9cacc6d4ac4462d7022452e",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/common/google_token_source.rs": "72abfa8ff44f5e1890026618f44c8d84c91563d84b97b4df2a4f939aee5e52ed",
+    "formal/NokoSpec/Common/GoogleTokenSource.lean": "6be9b9f5a38c838d51fe05c8a0f9b5eabf090841294c76784a0a5324f8f211a4",
+    "formal/Oracle/Groups/Common/Codecs.lean": "9ac9416fdd7018ac6da872fd68e525fa39e08cfbc6692916ea07267ec5b05ff9",
+    "formal/Oracle/Groups/Common/Registry.lean": "5a926654e86af6f5ba357be9f9ea953deb024c0da7b860fdc4e3e55431b8c43d"
+  }
+}

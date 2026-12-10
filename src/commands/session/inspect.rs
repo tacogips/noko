@@ -43,6 +43,8 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
                         session.session_id, session.workflow_id, session.status
                     );
                 }
+            } else if command.action == "latest" && command.value("output") == Some("json") {
+                println!("{}", serde_json::json!(sessions.first()));
             } else {
                 println!(
                     "{}",
@@ -165,10 +167,7 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
                     println!("{candidate}");
                 }
             } else {
-                println!(
-                    "{}",
-                    serde_json::to_string(&candidates).map_err(|e| e.to_string())?
-                );
+                println!("{}", serde_json::json!({"sessions": candidates}));
             }
         }
         "monitor" => {
@@ -216,10 +215,7 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
                     println!("{entry}");
                 }
             } else {
-                println!(
-                    "{}",
-                    serde_json::to_string(&entries).map_err(|e| e.to_string())?
-                );
+                println!("{}", serde_json::json!({"sessions": entries}));
             }
         }
         "status" | "progress" | "health" | "export" | "step-runs" | "logs" => {
@@ -227,8 +223,13 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
             let id = SessionId::new(id.clone()).map_err(|e| e.to_string())?;
             let snapshot = store.store.load(&id).map_err(|e| e.to_string())?;
             let value = match command.action.as_str() {
-                "step-runs" => serde_json::to_value(snapshot.executions),
-                "logs" => Ok(serde_json::Value::Array(snapshot.executions.iter().filter_map(|execution| execution.metadata.get("recentBackendEvents").cloned()).collect())),
+                "status" => {
+                    let mut value = serde_json::to_value(&snapshot).map_err(|e| e.to_string())?;
+                    value["session"] = serde_json::json!({"sessionId": snapshot.session_id});
+                    Ok(value)
+                }
+                "step-runs" => Ok(serde_json::json!({"stepRuns": snapshot.executions})),
+                "logs" => Ok(serde_json::json!({"logs": snapshot.executions.iter().filter_map(|execution| execution.metadata.get("recentBackendEvents").cloned()).collect::<Vec<_>>()})),
                 "progress" => serde_json::to_value(noko_observe::summarize_snapshot(&snapshot, chrono::Utc::now())),
                 "health" => {
                     let digest = noko_observe::summarize_snapshot(&snapshot, chrono::Utc::now());

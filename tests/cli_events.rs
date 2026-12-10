@@ -11,6 +11,7 @@ fn run(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_noko"))
         .env_clear()
         .env("HOME", home)
+        .env("NOKO_STATE_DIR", home.join("state"))
         .current_dir(home)
         .args(args)
         .output()
@@ -70,7 +71,9 @@ struct Harness {
 
 impl Harness {
     fn new(source: serde_json::Value) -> Self {
-        let home = tempfile::tempdir_in("/tmp").unwrap();
+        Self::new_in(source, tempfile::tempdir().unwrap())
+    }
+    fn new_in(source: serde_json::Value, home: TempDir) -> Self {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -94,6 +97,23 @@ impl Harness {
     fn cron() -> Self {
         Self::new(serde_json::json!({"kind":"cron", "id":"timer", "schedule":"0 * * * * *"}))
     }
+}
+
+#[test]
+fn events_schedules_list_json_uses_named_envelope() {
+    let h = Harness::cron();
+    let output = h.run(&[
+        "events",
+        "schedules",
+        "list",
+        "--event-root",
+        h.root(),
+        "--output",
+        "json",
+    ]);
+    success(&output);
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["schedules"][0]["id"], "timer");
 }
 
 #[test]
@@ -263,7 +283,7 @@ fn events_list_filters_status_and_limit() {
     ]);
     success(&output);
     let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let rows = rows.as_array().unwrap();
+    let rows = rows["events"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["outcome"]["kind"], "failed");
     let invalid_status = h.run(&[
@@ -293,7 +313,10 @@ fn events_list_filters_status_and_limit() {
 
 impl Harness {
     fn with_rule() -> Self {
-        let h = Self::new(serde_json::json!({"kind":"webhook", "id":"source"}));
+        Self::with_rule_in(tempfile::tempdir().unwrap())
+    }
+    fn with_rule_in(home: TempDir) -> Self {
+        let h = Self::new_in(serde_json::json!({"kind":"webhook", "id":"source"}), home);
         let workflow = h.path.join("workflow");
         std::fs::create_dir(&workflow).unwrap();
         let definition = serde_json::json!({"id":"fixture", "nodes":[{"id":"one", "kind":"agent"}, {"id":"compose", "kind":"plugin", "pluginId":"noko/json-compose", "version":"1", "config":{"payload":{"ok":true}}}], "steps":[{"id":"one", "nodeId":"one"}, {"id":"compose", "nodeId":"compose"}], "transitions":[{"fromStepId":"one", "target":{"kind":"local", "toStepId":"compose"}}]});
@@ -364,12 +387,39 @@ fn events_emit_dispatches_mock_scenario() {
     assert_eq!(log.read_all().unwrap().len(), 1);
 }
 
+#[test]
+fn events_emit_deduplicates_payload_event_id_across_processes() {
+    let h = Harness::with_rule();
+    std::fs::write(
+        h.path.join("event.json"),
+        serde_json::json!({"eventId":"event-1", "text":"hello"}).to_string(),
+    )
+    .unwrap();
+    let first = h.emit(false);
+    success(&first);
+    let first: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(first[0]["event_id"], "event-1");
+    assert_eq!(first[0]["duplicate"], false);
+
+    let second = h.emit(false);
+    success(&second);
+    let second: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(second[0]["duplicate"], true);
+    assert_eq!(second[0]["receipt_id"], first[0]["receipt_id"]);
+    let log = noko_events::receipts::ReceiptLog::open(&h.path, "receipts.jsonl").unwrap();
+    assert_eq!(log.read_all().unwrap().len(), 1);
+}
+
 fn serve_with_limit(mode: Option<&str>) {
     use std::{
         process::Stdio,
         time::{Duration, Instant},
     };
-    let h = Harness::with_rule();
+    let short_home = tempfile::Builder::new()
+        .prefix("nk-fxa-")
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let h = Harness::with_rule_in(short_home);
     let workflow = h.path.join("workflow");
     let config = serde_json::json!({"sources":[{"kind":"cron", "id":"timer", "schedule":"* * * * * *"}], "rules":[{"id":"rule", "source":"timer", "workflow":workflow, "input_template":{}}]});
     std::fs::write(
@@ -483,7 +533,7 @@ fn events_replies_lists_inbound_receipts() {
     ]);
     success(&output);
     let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let rows = rows.as_array().unwrap();
+    let rows = rows["replies"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["receipt"], emitted[0]["receipt_id"]);
     assert!(rows[0]["session_id"].as_str().is_some());
@@ -538,7 +588,7 @@ fn events_replay_emitted_receipt_creates_distinct_inbound_receipt() {
     success(&replies);
     let replies: serde_json::Value = serde_json::from_slice(&replies.stdout).unwrap();
     assert!(
-        replies
+        replies["replies"]
             .as_array()
             .unwrap()
             .iter()
@@ -595,7 +645,7 @@ async fn events_replay_redispatches_without_reply_authority() {
     assert_ne!(receipts[0].receipt_id, receipts[1].receipt_id);
     assert_eq!(receipts[1].envelope, receipts[0].envelope);
     assert!(
-        matches!(&receipts[1].outcome, DispatchOutcome::Failed { reason } if reason == "EXECUTION_FAILED: execution failed"),
+        matches!(&receipts[1].outcome, DispatchOutcome::Failed { reason } if reason == "EXECUTION_FAILED: Workflow execution failed"),
         "reply worker must fail without inbound reply authority: {:?}",
         receipts[1].outcome
     );
@@ -603,28 +653,86 @@ async fn events_replay_redispatches_without_reply_authority() {
 }
 
 #[test]
-fn events_rejects_inbound_persona_router_before_launch() {
+fn events_rejects_inbound_persona_router_without_operator_grant() {
     let h = Harness::with_rule();
     let workflow = h.path.join("workflow");
     std::fs::write(workflow.join("workflow.json"), serde_json::json!({
         "id":"fixture", "nodes":[{"id":"router", "kind":"plugin", "pluginId":"noko/chat-persona-router", "version":"1"}],
         "steps":[{"id":"router", "nodeId":"router"}]
     }).to_string()).unwrap();
+    // Event data cannot provide the operator-controlled router authority.
+    std::fs::write(
+        h.path.join("event.json"),
+        serde_json::json!({
+            "source_id":"source", "event_id":"event-1", "occurred_at":0,
+            "payload":{"text":"hello alpha", "persona_router":{
+                "binding":"rule", "workflow":"fixture", "caller":"local:owner",
+                "tenant":"source", "scope":"rule", "personas":["alpha"]
+            }}
+        })
+        .to_string(),
+    )
+    .unwrap();
     let output = h.emit(false);
     success(&output);
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result[0]["outcome"]["kind"], "failed", "{result}");
-    assert!(
-        result[0]["outcome"]["reason"]
-            .as_str()
-            .unwrap()
-            .starts_with("PERSONA_ROUTER_UNAVAILABLE"),
+    assert_eq!(
+        result[0]["outcome"]["reason"],
+        "PERSONA_ROUTER_UNAVAILABLE: no trusted persona-router grant for binding rule",
         "{result}"
     );
     let store = noko_store_sqlite::SqliteStore::from_database(
         noko_store_sqlite::schema::open(&h.path.join("sessions")).unwrap(),
     );
     assert!(store.list_inbound_receipts(10).unwrap().is_empty());
+}
+
+#[test]
+fn events_replay_rejects_persona_router_without_operator_grant() {
+    let h = Harness::with_rule();
+    std::fs::write(h.path.join("workflow/workflow.json"), serde_json::json!({
+        "id":"fixture", "nodes":[{"id":"router", "kind":"plugin", "pluginId":"noko/chat-persona-router", "version":"1"}],
+        "steps":[{"id":"router", "nodeId":"router"}]
+    }).to_string()).unwrap();
+    let emitted = h.emit(true);
+    success(&emitted);
+    let emitted: serde_json::Value = serde_json::from_slice(&emitted.stdout).unwrap();
+    let receipt = emitted[0]["receipt_id"].as_str().unwrap();
+    let output = h.run(&[
+        "events",
+        "replay",
+        receipt,
+        "--event-root",
+        h.root(),
+        "--output",
+        "json",
+    ]);
+    success(&output);
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["outcome"]["kind"], "failed", "{result}");
+    assert_eq!(
+        result["outcome"]["reason"],
+        "PERSONA_ROUTER_UNAVAILABLE: no trusted persona-router grant for binding rule",
+        "{result}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn events_emit_rejects_duplicate_persona_grants_at_config_load() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::with_rule();
+    let dir = h.path.join(".noko");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    let entry = "[[events.persona_router]]\nbinding='rule'\nworkflow='fixture'\ncaller='local:owner'\ntenant='source'\nscope='rule'\npersonas=['alpha']\n";
+    std::fs::write(&path, format!("{entry}\n{entry}")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let output = h.emit(false);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("INVALID_CONFIG"));
+    assert!(!h.path.join("receipts.jsonl").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -656,7 +764,11 @@ async fn events_serve_chat_replies_to_exact_inbound_receipt() {
         .expect(1)
         .mount(&server)
         .await;
-    let h = Harness::with_rule();
+    let short_home = tempfile::Builder::new()
+        .prefix("nk-fxa-")
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let h = Harness::with_rule_in(short_home);
     let workflow = h.path.join("workflow");
     std::fs::write(workflow.join("workflow.json"), serde_json::json!({
         "id":"fixture", "nodes":[{"id":"reply", "kind":"plugin", "pluginId":"noko/chat-reply-worker", "version":"1", "config":{"textTemplate":"Synthetic reply"}}],
@@ -672,6 +784,7 @@ async fn events_serve_chat_replies_to_exact_inbound_receipt() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_noko"))
         .env_clear()
         .env("HOME", h.root())
+        .env("NOKO_STATE_DIR", h.path.join("state"))
         .current_dir(h.root())
         .args([
             "events",
@@ -728,4 +841,55 @@ async fn events_serve_chat_replies_to_exact_inbound_receipt() {
     assert_eq!(inbound[0].receipt, receipts[0].receipt_id);
     assert!(inbound[0].delivered_at.is_some());
     server.verify().await;
+}
+
+#[test]
+fn events_replay_after_dry_run_preserves_receipt_identity() {
+    let h = Harness::with_rule();
+    let emitted = h.emit(true);
+    success(&emitted);
+    let emitted: serde_json::Value = serde_json::from_slice(&emitted.stdout).unwrap();
+    let original = emitted[0]["receipt_id"].as_str().unwrap();
+    let store = h.path.join("sessions");
+    let scenario = h.path.join("scenario.json");
+    let replay = h.run(&[
+        "events",
+        "replay",
+        original,
+        "--event-root",
+        h.root(),
+        "--session-store",
+        store.to_str().unwrap(),
+        "--mock-scenario",
+        scenario.to_str().unwrap(),
+        "--output",
+        "json",
+    ]);
+    success(&replay);
+    let replay: serde_json::Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["original_receipt_id"], original);
+    assert_eq!(replay["outcome"]["kind"], "dispatched", "{replay}");
+    let id = replay["receipt_id"].as_str().unwrap();
+    assert_ne!(id, original);
+    let log = noko_events::receipts::ReceiptLog::open(&h.path, "receipts.jsonl").unwrap();
+    let receipts = log.read_all().unwrap();
+    assert_eq!(receipts[1].receipt_id, id);
+    let replies = h.run(&[
+        "events",
+        "replies",
+        "--session-store",
+        store.to_str().unwrap(),
+        "--output",
+        "json",
+    ]);
+    success(&replies);
+    let replies: serde_json::Value = serde_json::from_slice(&replies.stdout).unwrap();
+    assert!(
+        replies["replies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["receipt"] == id)
+    );
 }

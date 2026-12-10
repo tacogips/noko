@@ -1,0 +1,29 @@
+id = "feat-surface-auth-revoke-user-16c957e6"
+products = ["riela", "noko"]
+netguard = "sandbox"
+env = { RIELA_WEB_ORIGIN = "http://localhost", NOKO_WEB_ORIGIN = "http://localhost", RIELA_WEB_AUTH_ROOT = "${case_tmp}/auth" }
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["auth", "invite", "parity-user"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["auth", "revoke-user", "parity-user"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["auth", "revoke-user", "--unknown-option"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/2/exit"
+rule = "exit-class"

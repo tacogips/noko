@@ -137,6 +137,29 @@ fn build_with_browser(
             identity,
         });
     }
+    // Install read-only overlays after all writable mounts so nested denies win.
+    // Missing entries cannot be pinned and are rejected rather than exposed.
+    for path in policy.deny_write_paths() {
+        if mounts.iter().any(|mount| {
+            mount.access == Access::ReadWrite
+                && mount.destination.starts_with(path)
+                && mount.destination != *path
+        }) {
+            return Err(denied("write deny contains a writable mount"));
+        }
+        if mounts
+            .iter()
+            .any(|mount| mount.access == Access::ReadWrite && path.starts_with(&mount.destination))
+        {
+            let identity = mount_identity(policy, path)?;
+            mounts.push(Mount {
+                source: path.clone(),
+                destination: path.clone(),
+                access: Access::ReadOnly,
+                identity,
+            });
+        }
+    }
     let program = approved_program(&command.path, &mounts)?;
     let mut args = [
         "--die-with-parent",
@@ -245,19 +268,7 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 }
 
 pub(super) fn supports_identity_mounts(version_output: &[u8]) -> bool {
-    let Some(version) = std::str::from_utf8(version_output)
-        .ok()
-        .and_then(|line| line.trim().strip_prefix("bubblewrap "))
-    else {
-        return false;
-    };
-    let mut fields = version.split('.').map(str::parse::<u32>);
-    match (fields.next(), fields.next(), fields.next(), fields.next()) {
-        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) => {
-            (major, minor, patch) >= (0, 13, 1)
-        }
-        _ => false,
-    }
+    super::bubblewrap_version_is_supported(version_output)
 }
 
 fn path_argument(path: &Path) -> Result<String, SandboxError> {

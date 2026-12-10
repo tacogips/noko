@@ -9,7 +9,9 @@ use noko_workflow::model::{StallRecoveryPolicy, StallStrategy};
 use std::{collections::BTreeSet, future::Future, path::PathBuf, pin::Pin};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) mod attachments;
 mod execute;
+mod host_grants;
 mod remote;
 mod silence;
 
@@ -23,6 +25,7 @@ struct RunArgs {
     output: Option<String>,
     session_store: Option<PathBuf>,
     artifact_root: Option<PathBuf>,
+    attachments: Vec<String>,
     max_steps: Option<u64>,
     max_concurrency: Option<u64>,
     node_patch: Option<serde_json::Value>,
@@ -43,9 +46,13 @@ struct RunArgs {
     agent_silence_warning_ms: Option<u64>,
     agent_silence_monitor_interval_ms: Option<u64>,
     endpoint: Option<String>,
+    topic: Option<String>,
     auth_token: Option<String>,
     auth_token_env: Option<String>,
     retry_failed_step: bool,
+    acknowledge_interrupted: Vec<String>,
+    allow_git_commit: bool,
+    allow_git_push: bool,
 }
 
 pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
@@ -74,6 +81,17 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
                     return Err(UsageError("duplicate --from-registry".into()));
                 }
                 args.from_registry = true;
+                continue;
+            }
+            Token::LongFlag(name) if name == "allow-git-commit" || name == "allow-git-push" => {
+                let flag = if name == "allow-git-commit" {
+                    &mut args.allow_git_commit
+                } else {
+                    &mut args.allow_git_push
+                };
+                if std::mem::replace(flag, true) {
+                    return Err(UsageError(format!("duplicate --{name}")));
+                }
                 continue;
             }
             Token::LongFlag(name) if name == "disable-default-loop-guard" => {
@@ -111,7 +129,9 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
             }
             _ => return Err(UsageError("invalid option".into())),
         };
-        if name != "var" && !seen.insert(name.clone()) {
+        if !matches!(name.as_str(), "var" | "attach" | "acknowledge-interrupted")
+            && !seen.insert(name.clone())
+        {
             return Err(UsageError(format!("duplicate option --{name}")));
         }
         let number = |s: &str| {
@@ -127,6 +147,7 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
                 })
             }
             "entry-step" => args.entry_step = Some(value),
+            "acknowledge-interrupted" => args.acknowledge_interrupted.push(value),
             "instance-scope" if matches!(value.as_str(), "project" | "user") => {
                 args.instance_scope = Some(value)
             }
@@ -136,6 +157,7 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
                 args.agent_silence_monitor_interval_ms = Some(number(&value)?)
             }
             "endpoint" => args.endpoint = Some(value),
+            "topic" => args.topic = Some(value),
             "auth-token" => args.auth_token = Some(value),
             "auth-token-env" => args.auth_token_env = Some(value),
             "variables" => args.variables = Some(value),
@@ -152,6 +174,15 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
             }
             "session-store" => args.session_store = Some(value.into()),
             "artifact-root" => args.artifact_root = Some(value.into()),
+            "attach" => {
+                let (path, role) = value
+                    .rsplit_once(':')
+                    .map_or((value.as_str(), None), |(path, role)| (path, Some(role)));
+                if path.is_empty() || role.is_some_and(str::is_empty) {
+                    return Err(UsageError("--attach requires NODE=PATH[:ROLE]".into()));
+                }
+                args.attachments.push(value);
+            }
             "max-steps" => args.max_steps = Some(number(&value)?),
             "max-concurrency" => args.max_concurrency = Some(number(&value)?),
             "node-patch" => {
@@ -200,9 +231,42 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
     if args.workflow_ref.is_empty() {
         return Err(UsageError("missing workflow reference".into()));
     }
+    if args.topic.is_some() && (args.endpoint.is_none() || args.resume_session_id.is_some()) {
+        return Err(UsageError(
+            "--topic requires a fresh serve launch via --endpoint".into(),
+        ));
+    }
+    if !args.attachments.is_empty() && (args.endpoint.is_some() || args.resume_session_id.is_some())
+    {
+        return Err(UsageError(
+            "--attach is supported only for fresh local runs".into(),
+        ));
+    }
+    if args.endpoint.is_none()
+        && args.instance_scope.is_some()
+        && args.instance.is_none()
+        && args.save_instance.is_none()
+    {
+        return Err(UsageError(
+            "--instance-scope requires --instance or --save-instance".into(),
+        ));
+    }
     if args.retry_failed_step && args.resume_session_id.is_none() && args.endpoint.is_none() {
         return Err(UsageError(
             "--retry-failed-step requires --resume-session-id".into(),
+        ));
+    }
+    if !args.acknowledge_interrupted.is_empty() && args.resume_session_id.is_none() {
+        return Err(UsageError(
+            "--acknowledge-interrupted requires --resume-session-id".into(),
+        ));
+    }
+    if !args.acknowledge_interrupted.is_empty()
+        && (args.retry_failed_step || args.max_steps.is_some())
+    {
+        return Err(UsageError(
+            "--acknowledge-interrupted cannot be combined with --retry-failed-step or --max-steps"
+                .into(),
         ));
     }
     if args.resume_session_id.is_some()
@@ -225,12 +289,27 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
             "--entry-step conflicts with --resume-session-id".into(),
         ));
     }
+    if args.save_instance.is_some() && args.resume_session_id.is_some() {
+        return Err(UsageError(
+            "--save-instance conflicts with --resume-session-id".into(),
+        ));
+    }
     if args.disable_default_loop_guard
         && (args.max_steps.is_some() || args.max_loop_iterations.is_some())
     {
         return Err(UsageError(
             "--disable-default-loop-guard conflicts with --max-steps and --max-loop-iterations"
                 .into(),
+        ));
+    }
+    if args.allow_git_push && !args.allow_git_commit {
+        return Err(UsageError(
+            "--allow-git-push requires --allow-git-commit".into(),
+        ));
+    }
+    if args.allow_git_commit && args.endpoint.is_some() {
+        return Err(UsageError(
+            "--allow-git-commit is supported only for local runs".into(),
         ));
     }
     let warning = args.agent_silence_warning_ms.unwrap_or(120_000);
@@ -249,7 +328,7 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
 }
 
 pub(crate) fn help(_top: TopLevel) -> &'static str {
-    "Usage: noko run <workflow> [options]\nOptions: --variables JSON|@FILE --variables-file FILE --var KEY=VALUE\n  --scope project|user --working-dir DIR --workflow-definition-dir DIR\n  --output text|json|jsonl --session-store DIR --artifact-root DIR\n  --max-steps N --max-loop-iterations N --default-timeout-ms N --timeout-ms N\n  --mock-scenario FILE --resume-session-id ID --instance NAME\n  --stall-recovery --no-stall-recovery --stall-check-interval-seconds N\n  --stall-threshold-seconds N --stall-nudge-grace-seconds N --stall-strategy nudge|rerun\n  --stall-nudge-prompt TEXT --stall-max-nudges N --stall-max-handover-restarts N\n  --node-patch JSON --max-concurrency N --disable-default-loop-guard --from-registry\n  --instance-scope project|user --save-instance NAME --agent-silence-warning-ms N\n  --agent-silence-monitor-interval-ms N --entry-step ID\n  --endpoint URL --auth-token TOKEN --auth-token-env VAR"
+    "Usage: noko run <workflow> [options]\nOptions: --variables JSON|@FILE --variables-file FILE --var KEY=VALUE\n  --scope project|user --working-dir DIR --workflow-definition-dir DIR\n  --output text|json|jsonl --session-store DIR --artifact-root DIR\n  --attach NODE=PATH[:ROLE]\n  --max-steps N --max-loop-iterations N --default-timeout-ms N --timeout-ms N\n  --mock-scenario FILE --resume-session-id ID --instance NAME\n  --stall-recovery --no-stall-recovery --stall-check-interval-seconds N\n  --stall-threshold-seconds N --stall-nudge-grace-seconds N --stall-strategy nudge|rerun\n  --stall-nudge-prompt TEXT --stall-max-nudges N --stall-max-handover-restarts N\n  --node-patch JSON --max-concurrency N --disable-default-loop-guard --from-registry\n  --instance-scope project|user --save-instance NAME --agent-silence-warning-ms N\n  --agent-silence-monitor-interval-ms N --entry-step ID\n  --endpoint URL --topic TOPIC --auth-token TOKEN --auth-token-env VAR\n  --allow-git-commit --allow-git-push (local runs; off by default)\n\nEnabled autonomous pools are validated then rejected with AUTONOMY_NOT_AVAILABLE.\n--topic launches are rejected with TOPIC_POOL_NOT_ENABLED in this release."
 }
 
 impl Invocation for RunArgs {
@@ -259,5 +338,39 @@ impl Invocation for RunArgs {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(execute::run(*self, ctx, cancel))
+    }
+}
+
+#[cfg(test)]
+mod acknowledge_flag_tests {
+    use super::*;
+
+    fn refused(extra: &[&str]) -> String {
+        let mut argv: Vec<String> = [
+            "wf",
+            "--resume-session-id",
+            "s1",
+            "--acknowledge-interrupted",
+            "e1",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        argv.extend(extra.iter().map(|v| (*v).to_owned()));
+        match parse(TopLevel::Run, &argv) {
+            Err(UsageError(message)) => message,
+            Ok(_) => panic!("the combination must be a usage error"),
+        }
+    }
+
+    #[test]
+    fn acknowledging_cannot_be_combined_with_retry_or_a_step_budget() {
+        for extra in [&["--retry-failed-step"][..], &["--max-steps", "5"][..]] {
+            let message = refused(extra);
+            assert!(
+                message.contains("--acknowledge-interrupted cannot be combined"),
+                "{message}"
+            );
+        }
     }
 }

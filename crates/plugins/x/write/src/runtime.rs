@@ -13,7 +13,6 @@ use std::{
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
-use url::Url;
 
 fn invalid() -> io::Error {
     io::Error::new(
@@ -401,7 +400,7 @@ pub fn decode_mutation(document: &str, variables: &Value) -> io::Result<DecodedM
         if !allowed {
             return Err(invalid());
         }
-        if selection.contains(&selected.to_string()) {
+        if selection.iter().any(|item: &String| item == selected) {
             return Err(invalid());
         }
         if field == "updateStreamRules" {
@@ -614,13 +613,10 @@ pub async fn execute_request(
     bearer_token: &str,
     timeout: Duration,
 ) -> Result<Value, XErrorCode> {
-    let base = Url::parse(base_url).map_err(|_| XErrorCode::ValidationError)?;
+    let base = noko_httpx::validate_endpoint(base_url).map_err(|_| XErrorCode::ValidationError)?;
     let host = base.host_str().ok_or(XErrorCode::ValidationError)?;
     if !((base.scheme() == "https" && host == "api.x.com" && base.port().is_none())
-        || (base.scheme() == "http"
-            && host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())))
+        || (base.scheme() == "http" && crate::is_loopback_origin(&base)))
         || !base.username().is_empty()
         || base.password().is_some()
         || base.query().is_some()

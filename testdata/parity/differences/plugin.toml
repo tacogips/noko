@@ -1,0 +1,38 @@
+[[difference]]
+id = "DIFF-PLUGIN-COMMAND-ABSENT"
+case_ids = ["feat-surface-plugin-action-0bc5bd4e", "feat-surface-plugin-config-dir-75471e2b", "feat-surface-plugin-disable-8ddaa059", "feat-surface-plugin-enable-1bf2c9e4", "feat-surface-plugin-install-2b26bba2", "feat-surface-plugin-link-504cbebf", "feat-surface-plugin-list-eae564b3", "feat-surface-plugin-log-eb600b3e", "feat-surface-plugin-uninstall-ccff1be0", "feat-surface-plugin-unlink-ba311cf2", "feat-surface-plugin-update-084cbc05"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "p11-parity-review"
+reason = "Pinned Riela 0.3.13 rejects the plugin command while Noko exposes plugin operations."
+test = "feat-surface-plugin-action-0bc5bd4e"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:parity-synthetic"
+
+[[difference]]
+id = "DIFF-PLUGIN-P11-HELP-ABSENT"
+case_ids = ["feat-plugin-p11-config-allow", "feat-plugin-p11-config-deny", "feat-plugin-p11-config-set-auto-install", "feat-plugin-p11-config-set-egress", "feat-plugin-p11-config-set-sandbox", "feat-plugin-p11-config-show", "feat-plugin-p11-download", "feat-plugin-p11-exec", "feat-plugin-p11-search"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "p11-parity-ledger-green"
+reason = "Riela 0.3.13 rejects the plugin command. The cases exercise Noko commands and invalid arguments; successful release and download operations require fixtures."
+test = "feat-plugin-p11-config-allow"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-PLUGIN-INVALID-OPTION"
+case_ids = ["feat-surface-plugin-config-dir-75471e2b", "feat-surface-plugin-disable-8ddaa059", "feat-surface-plugin-enable-1bf2c9e4", "feat-surface-plugin-install-2b26bba2", "feat-surface-plugin-link-504cbebf", "feat-surface-plugin-log-eb600b3e", "feat-surface-plugin-uninstall-ccff1be0", "feat-surface-plugin-unlink-ba311cf2"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "p11-parity-review"
+reason = "Noko-only plugin commands reject unknown options with CLI usage exit 2; pinned Riela has no equivalent plugin command."
+test = "feat-surface-plugin-install-2b26bba2"
+[difference.expected_noko]
+exit = 2
+error_class = ""
+stdout_contract = "literal:"

@@ -66,6 +66,7 @@ pub struct Driver {
     pub delay_ms: AtomicUsize,
     pub calls_by_step: Mutex<BTreeMap<(String, String), usize>>,
     pub items: Vec<Value>,
+    pub nested_targets: Mutex<BTreeMap<String, String>>,
     pub fail: bool,
     pub policy: Option<FanoutFailurePolicy>,
     pub concurrency: u64,
@@ -149,10 +150,16 @@ impl StepExecutionDriver for Driver {
     fn publish_step(
         &self,
         step: &ValidatedStep,
-        _: &SessionSnapshot,
+        snapshot: &SessionSnapshot,
         _: &StepExecution,
     ) -> Result<StepPublication, String> {
         let id = step.step.id.as_str();
+        let nested = self
+            .nested_targets
+            .lock()
+            .unwrap()
+            .get(snapshot.workflow_id.as_str())
+            .cloned();
         Ok(StepPublication {
             route: PublishedStepRoute {
                 next_step_id: match id {
@@ -165,24 +172,40 @@ impl StepExecutionDriver for Driver {
             },
             deliver_accepted_output: id == "w1",
             accepted_review: None,
-            fanout: (id == "src").then(|| FanoutPublication {
-                declaration: FanoutDeclaration {
-                    group_id: Some("g".into()),
-                    items_from: Some("/items".into()),
-                    failure_policy: self.policy,
-                    concurrency: Some(self.concurrency),
-                    dependencies: self.dependencies.then(|| {
-                        serde_json::from_value(
-                            json!({"branchIdFrom":"/id","dependsOnFrom":"/deps"}),
-                        )
-                        .unwrap()
-                    }),
-                    ..Default::default()
-                },
-                target_step_id: StepId::new("w1").unwrap(),
-                external: Some(WorkflowId::new("worker").unwrap()),
-                read_only: true,
-            }),
+            fanout: (id == "w1" && nested.is_some())
+                .then(|| FanoutPublication {
+                    declaration: FanoutDeclaration {
+                        group_id: Some("nested".into()),
+                        items_from: Some("/items".into()),
+                        concurrency: Some(1),
+                        ..Default::default()
+                    },
+                    target_step_id: StepId::new("w1").unwrap(),
+                    external: nested.map(|id| WorkflowId::new(id).unwrap()),
+                    read_only: true,
+                    cross_workflow: false,
+                })
+                .or_else(|| {
+                    (id == "src").then(|| FanoutPublication {
+                        declaration: FanoutDeclaration {
+                            group_id: Some("g".into()),
+                            items_from: Some("/items".into()),
+                            failure_policy: self.policy,
+                            concurrency: Some(self.concurrency),
+                            dependencies: self.dependencies.then(|| {
+                                serde_json::from_value(
+                                    json!({"branchIdFrom":"/id","dependsOnFrom":"/deps"}),
+                                )
+                                .unwrap()
+                            }),
+                            ..Default::default()
+                        },
+                        target_step_id: StepId::new("w1").unwrap(),
+                        external: Some(WorkflowId::new("worker").unwrap()),
+                        read_only: true,
+                        cross_workflow: false,
+                    })
+                }),
         })
     }
 }
@@ -354,11 +377,19 @@ impl Harness {
 }
 
 use noko_session::{ClaimedSessionStore, StoreError};
-pub struct Interrupt<'a>(
-    pub &'a dyn ClaimedSessionStore,
-    pub u8,
-    pub CancellationToken,
-);
+enum InterruptStore<'a> {
+    Borrowed(&'a dyn ClaimedSessionStore),
+    Owned(Box<dyn ClaimedSessionStore + 'a>),
+}
+impl InterruptStore<'_> {
+    fn get(&self) -> &dyn ClaimedSessionStore {
+        match self {
+            Self::Borrowed(store) => *store,
+            Self::Owned(store) => store.as_ref(),
+        }
+    }
+}
+struct Interrupt<'a>(InterruptStore<'a>, pub u8, pub CancellationToken);
 impl ClaimedSessionStore for Interrupt<'_> {
     fn verify_local_fanout_wave(
         &self,
@@ -368,7 +399,7 @@ impl ClaimedSessionStore for Interrupt<'_> {
         if self.1 == 2 {
             return Err(StoreError::Backend("interrupt before admission".into()));
         }
-        self.0.verify_local_fanout_wave(a, w)
+        self.0.get().verify_local_fanout_wave(a, w)
     }
     fn read_local_fanout_receipts(
         &self,
@@ -381,7 +412,7 @@ impl ClaimedSessionStore for Interrupt<'_> {
         )>,
         StoreError,
     > {
-        self.0.read_local_fanout_receipts(a, w)
+        self.0.get().read_local_fanout_receipts(a, w)
     }
     fn skip_local_fanout_branch(
         &self,
@@ -390,7 +421,7 @@ impl ClaimedSessionStore for Interrupt<'_> {
         k: &noko_session::InvocationKey,
         r: &noko_session::LocalFanoutReceipt,
     ) -> Result<noko_session::NestedInvocation, StoreError> {
-        self.0.skip_local_fanout_branch(a, w, k, r)
+        self.0.get().skip_local_fanout_branch(a, w, k, r)
     }
     fn fence_local_fanout(
         &self,
@@ -398,21 +429,21 @@ impl ClaimedSessionStore for Interrupt<'_> {
         w: &noko_session::LocalFanoutWave,
         reason: &str,
     ) -> Result<(), StoreError> {
-        self.0.fence_local_fanout(a, w, reason)
+        self.0.get().fence_local_fanout(a, w, reason)
     }
     fn hold_local_fanout(
         &self,
         a: &SessionSnapshot,
         w: &noko_session::LocalFanoutWave,
     ) -> Result<(), StoreError> {
-        self.0.hold_local_fanout(a, w)
+        self.0.get().hold_local_fanout(a, w)
     }
 
     fn save_claimed(&self, a: &SessionSnapshot, b: &SessionSnapshot) -> Result<(), StoreError> {
-        self.0.save_claimed(a, b)
+        self.0.get().save_claimed(a, b)
     }
     fn release_claimed(&self, a: &SessionSnapshot, b: &SessionSnapshot) -> Result<(), StoreError> {
-        self.0.release_claimed(a, b)
+        self.0.get().release_claimed(a, b)
     }
     fn transfer_claimed(
         &self,
@@ -420,7 +451,7 @@ impl ClaimedSessionStore for Interrupt<'_> {
         b: &SessionSnapshot,
         e: &ExecutionId,
     ) -> Result<(), StoreError> {
-        self.0.transfer_claimed(a, b, e)
+        self.0.get().transfer_claimed(a, b, e)
     }
     fn settle_claimed(
         &self,
@@ -429,7 +460,7 @@ impl ClaimedSessionStore for Interrupt<'_> {
         e: &ExecutionId,
         r: bool,
     ) -> Result<(), StoreError> {
-        self.0.settle_claimed(a, b, e, r)
+        self.0.get().settle_claimed(a, b, e, r)
     }
     fn publish_claimed(
         &self,
@@ -439,7 +470,7 @@ impl ClaimedSessionStore for Interrupt<'_> {
         r: bool,
         v: Option<&noko_session::AcceptedReviewReceipt>,
     ) -> Result<(), StoreError> {
-        self.0.publish_claimed(a, b, e, r, v)
+        self.0.get().publish_claimed(a, b, e, r, v)
     }
     fn pin_local_fanout(
         &self,
@@ -449,7 +480,7 @@ impl ClaimedSessionStore for Interrupt<'_> {
         if self.1 == 3 {
             return Err(StoreError::Backend("interrupt before pin".into()));
         }
-        self.0.pin_local_fanout(a, w)
+        self.0.get().pin_local_fanout(a, w)
     }
     fn load_local_fanout(
         &self,
@@ -457,7 +488,7 @@ impl ClaimedSessionStore for Interrupt<'_> {
         e: &ExecutionId,
         g: &str,
     ) -> Result<noko_session::LocalFanoutWave, StoreError> {
-        self.0.load_local_fanout(a, e, g)
+        self.0.get().load_local_fanout(a, e, g)
     }
     fn recover_local_fanout(
         &self,
@@ -465,7 +496,7 @@ impl ClaimedSessionStore for Interrupt<'_> {
         e: &ExecutionId,
         g: &str,
     ) -> Result<noko_session::LocalFanoutWave, StoreError> {
-        self.0.recover_local_fanout(a, e, g)
+        self.0.get().recover_local_fanout(a, e, g)
     }
     fn reserve_local_fanout(
         &self,
@@ -473,7 +504,11 @@ impl ClaimedSessionStore for Interrupt<'_> {
         w: &noko_session::LocalFanoutWave,
         k: &noko_session::InvocationKey,
     ) -> Result<noko_session::NestedInvocation, StoreError> {
-        self.0.reserve_local_fanout(a, w, k)
+        let result = self.0.get().reserve_local_fanout(a, w, k);
+        if self.1 == 5 && result.is_ok() {
+            self.2.cancel();
+        }
+        result
     }
     fn admit_local_fanout_child(
         &self,
@@ -483,7 +518,7 @@ impl ClaimedSessionStore for Interrupt<'_> {
         c: &SessionSnapshot,
         g: &str,
     ) -> Result<SessionSnapshot, StoreError> {
-        self.0.admit_local_fanout_child(a, w, k, c, g)
+        self.0.get().admit_local_fanout_child(a, w, k, c, g)
     }
     fn bind_local_fanout_child<'s>(
         &'s self,
@@ -493,7 +528,16 @@ impl ClaimedSessionStore for Interrupt<'_> {
         c: &SessionSnapshot,
         g: &str,
     ) -> Result<Box<dyn ClaimedSessionStore + 's>, StoreError> {
-        self.0.bind_local_fanout_child(a, w, k, c, g)
+        let child = self.0.get().bind_local_fanout_child(a, w, k, c, g)?;
+        if self.1 == 4 {
+            Ok(Box::new(Interrupt(
+                InterruptStore::Owned(child),
+                5,
+                self.2.clone(),
+            )))
+        } else {
+            Ok(child)
+        }
     }
     fn settle_local_fanout(
         &self,
@@ -502,8 +546,8 @@ impl ClaimedSessionStore for Interrupt<'_> {
         k: &noko_session::InvocationKey,
         r: &noko_session::LocalFanoutReceipt,
     ) -> Result<noko_session::NestedInvocation, StoreError> {
-        let result = self.0.settle_local_fanout(a, w, k, r);
-        if result.is_ok() {
+        let result = self.0.get().settle_local_fanout(a, w, k, r);
+        if result.is_ok() && (self.1 == 1 || self.1 == 5) {
             self.2.cancel();
         }
         result
@@ -514,11 +558,14 @@ impl ClaimedSessionStore for Interrupt<'_> {
         b: &SessionSnapshot,
         wave: &noko_session::LocalFanoutWave,
     ) -> Result<(), StoreError> {
-        self.0.publish_local_fanout(a, b, wave)
+        self.0.get().publish_local_fanout(a, b, wave)
     }
 }
 impl Harness {
     pub async fn interrupted(&self, store: &SqliteStore) {
+        self.interrupted_at(store, false).await;
+    }
+    pub async fn interrupted_at(&self, store: &SqliteStore, nested: bool) {
         attempt_proof::create_claimed(store, &self.initial, "owner", "parent", &json!({}), "gen1")
             .unwrap();
         let claim = ClaimedStore::bind(store, &self.initial, "owner", "gen1").unwrap();
@@ -537,7 +584,11 @@ impl Harness {
             catalog: &self.catalog,
             actions: &[],
         };
-        let interrupt = Interrupt(&claim, 1, settled.clone());
+        let interrupt = Interrupt(
+            InterruptStore::Borrowed(&claim),
+            if nested { 4 } else { 1 },
+            settled.clone(),
+        );
         let mut future = Box::pin(runner.run_sequential_claimed_fresh(
             self.request(false),
             &context,

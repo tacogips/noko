@@ -38,13 +38,22 @@ pub fn parse(
     {
         return Err(invalid());
     }
-    if matches!(grant.kind, SdkWorkerKind::Cursor | SdkWorkerKind::Kiro)
-        && (config.contains_key("maxTokens") || config.contains_key("systemPromptTemplate"))
+    if matches!(
+        grant.kind,
+        SdkWorkerKind::Cursor | SdkWorkerKind::Kiro | SdkWorkerKind::OpenCode | SdkWorkerKind::Pi
+    ) && (config.contains_key("maxTokens") || config.contains_key("systemPromptTemplate"))
     {
         return Err(invalid());
     }
     let model = match config.get("model") {
-        None if matches!(grant.kind, SdkWorkerKind::Cursor | SdkWorkerKind::Kiro) => {
+        None if matches!(
+            grant.kind,
+            SdkWorkerKind::Cursor
+                | SdkWorkerKind::Kiro
+                | SdkWorkerKind::OpenCode
+                | SdkWorkerKind::Pi
+        ) =>
+        {
             grant.default_model.clone()
         }
         Some(Value::String(model)) if grant.models.contains(model) => model.clone(),

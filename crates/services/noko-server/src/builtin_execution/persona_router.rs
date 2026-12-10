@@ -136,3 +136,73 @@ impl BuiltinWorkflow for InboundRouter {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noko_graphql::execution::TrustedInboundPersona;
+
+    struct Fallback;
+
+    impl BuiltinWorkflow for Fallback {
+        fn execute<'a>(
+            &'a self,
+            _id: &'a str,
+            _request: &'a PluginExecutionRequest,
+        ) -> AdapterFuture<'a, NodeOutcome> {
+            Box::pin(async { Err(AdapterError("unused fallback".into())) })
+        }
+    }
+
+    #[test]
+    fn bind_rejects_authority_for_another_event_scope() {
+        let workflow = WorkflowId::new("workflow").unwrap();
+        let origin = "origin".to_string();
+        let authority = PersonaRouterAuthority {
+            caller: "owner".into(),
+            tenant: "tenant".into(),
+            scope: "binding-a".into(),
+            personas: ["alpha".into()].into(),
+        };
+        let mut event = TrustedInboundEvent {
+            origin: origin.clone(),
+            workflow_id: workflow.clone(),
+            receipt: "receipt".into(),
+            caller: "owner".into(),
+            tenant: "tenant".into(),
+            scope: "binding-a".into(),
+            text: "hello".into(),
+            reply: None,
+            personas: vec![TrustedInboundPersona {
+                id: "alpha".into(),
+                scope: "binding-a".into(),
+            }],
+        };
+        assert!(
+            bind(
+                Some(&authority),
+                &event,
+                "owner",
+                &origin,
+                Some(&origin),
+                &workflow,
+                Arc::new(Fallback)
+            )
+            .is_ok()
+        );
+        event.scope = "binding-b".into();
+        event.personas[0].scope = "binding-b".into();
+        assert!(
+            bind(
+                Some(&authority),
+                &event,
+                "owner",
+                &origin,
+                Some(&origin),
+                &workflow,
+                Arc::new(Fallback)
+            )
+            .is_err()
+        );
+    }
+}

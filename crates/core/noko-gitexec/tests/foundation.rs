@@ -753,8 +753,8 @@ fn ref_cas_uses_expected_old_oid_and_treats_effect_failures_as_ambiguous() {
                     ]
                 );
                 let expected = format!(
-                    "start\0option no-deref\0symref-verify HEAD\0{}\0option no-deref\0update {}\0{}\0{}\0prepare\0commit\0",
-                    journal.branch, journal.branch, journal.candidate, journal.parent
+                    "start\0option no-deref\0update {}\0{}\0{}\0prepare\0commit\0",
+                    journal.branch, journal.candidate, journal.parent
                 );
                 assert_eq!(spec.stdin.as_deref(), Some(expected.as_bytes()));
                 Ok(noko_procrun::RunResult {

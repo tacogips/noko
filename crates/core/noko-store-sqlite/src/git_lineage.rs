@@ -43,6 +43,14 @@ fn chain(request: &GitAttemptRequest) -> String {
     sha256_hex(&bytes)
 }
 fn check_binding(snapshot: &SessionSnapshot, r: &GitAttemptRequest) -> Result<(), Error> {
+    if snapshot.recovery_lineage.is_some() {
+        return Err(Error::InvocationConflict);
+    }
+    check_execution_binding(snapshot, r)
+}
+/// [`check_binding`] without the lineage refusal: an adopted recovery records its
+/// resume lineage on the same session before it settles the adopted attempt.
+fn check_execution_binding(snapshot: &SessionSnapshot, r: &GitAttemptRequest) -> Result<(), Error> {
     let Some(last) = snapshot.executions.last() else {
         return Err(Error::InvocationConflict);
     };
@@ -53,7 +61,6 @@ fn check_binding(snapshot: &SessionSnapshot, r: &GitAttemptRequest) -> Result<()
         || last.node_id.as_str() != r.node_id
         || last.status != ExecutionStatus::Running
         || last.imported_from().is_some()
-        || snapshot.recovery_lineage.is_some()
         || !valid_digest(&r.capability_digest)
     {
         return Err(Error::InvocationConflict);
@@ -77,6 +84,22 @@ fn owned(tx: &Tx<'_>, r: &GitAttemptRequest, owner: &str) -> Result<SessionSnaps
     }
     Ok(snap)
 }
+/// The claim rule of the predecessor read, without a caller generation: a claimed
+/// session needs the active claim of this execution, an unclaimed one no live claim.
+fn check_dispatch_claim(tx: &Tx<'_>, r: &GitAttemptRequest, owner: &str) -> Result<(), Error> {
+    let bound: bool = tx
+        .connection()
+        .query_row(
+            "SELECT CASE WHEN EXISTS(SELECT 1 FROM workflow_claim_protocol WHERE session_id=?1) THEN EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND owner=?2 AND phase='active' AND execution_id=?3) ELSE NOT EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND phase IN ('reserved','active')) END",
+            params![r.session_id.as_str(), owner, r.execution_id.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(backend)?;
+    if !bound {
+        return Err(Error::InvocationConflict);
+    }
+    Ok(())
+}
 fn predecessors(
     tx: &Tx<'_>,
     r: &GitAttemptRequest,
@@ -95,6 +118,17 @@ fn predecessors(
 /// Stage and reserve atomically within the caller's transaction.
 fn stage_inner(tx: &Tx<'_>, r: &GitAttemptRequest, owner: &str) -> Result<GitAttemptRecord, Error> {
     let snap = owned(tx, r, owner)?;
+    stage_record(tx, r, owner, &snap, true)
+}
+/// Apply the lineage rules and insert the staged row. `reserve` is false when a
+/// session claim has already reserved the proof of this exact execution.
+fn stage_record(
+    tx: &Tx<'_>,
+    r: &GitAttemptRequest,
+    owner: &str,
+    snap: &SessionSnapshot,
+    reserve: bool,
+) -> Result<GitAttemptRecord, Error> {
     let latest: Option<(String,String,u32,String,String)> = tx.connection().query_row("SELECT execution_id,chain_id,ordinal,state,capability_digest FROM workflow_git_attempts WHERE session_id=?1 AND step_id=?2 AND route=?3 ORDER BY rowid DESC LIMIT 1", params![r.session_id.as_str(),r.step_id,r.route.as_str()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))).optional().map_err(backend)?;
     let (chain_id, ordinal, predecessor) = match latest {
         Some((id, c, n, state, digest)) if state == "no_effect" || state == "stopped_unknown" => {
@@ -129,7 +163,9 @@ fn stage_inner(tx: &Tx<'_>, r: &GitAttemptRequest, owner: &str) -> Result<GitAtt
             }
         }
     }
-    attempt_proof::reserve(tx, &r.session_id, owner, &r.execution_id)?;
+    if reserve {
+        attempt_proof::reserve(tx, &r.session_id, owner, &r.execution_id)?;
+    }
     tx.connection().execute("INSERT INTO workflow_git_attempts(session_id,execution_id,owner,workflow_id,step_id,node_id,route,chain_id,ordinal,predecessor_execution_id,capability_digest,state) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'staged')",params![r.session_id.as_str(),r.execution_id.as_str(),owner,r.workflow_id,r.step_id,r.node_id,r.route.as_str(),chain_id,ordinal,predecessor,r.capability_digest]).map_err(backend)?;
     Ok(GitAttemptRecord {
         binding: r.clone(),
@@ -142,6 +178,57 @@ fn stage_inner(tx: &Tx<'_>, r: &GitAttemptRequest, owner: &str) -> Result<GitAtt
 /// Stage and proof reservation share a savepoint, even inside a caller-owned transaction.
 pub fn stage(tx: &Tx<'_>, r: &GitAttemptRequest, owner: &str) -> Result<GitAttemptRecord, Error> {
     savepoint(tx, "noko_git_stage", || stage_inner(tx, r, owner))
+}
+/// Stage under the exact active generation that transferred this execution. The
+/// lineage rules are those of [`stage`]; only the fence differs.
+pub(crate) fn stage_claimed(
+    tx: &Tx<'_>,
+    r: &GitAttemptRequest,
+    owner: &str,
+    generation: &str,
+) -> Result<GitAttemptRecord, Error> {
+    savepoint(tx, "noko_git_stage_claimed", || {
+        let (_, snap) =
+            session::load_owned(tx, &r.session_id, owner)?.ok_or(Error::InvocationConflict)?;
+        check_binding(&snap, r)?;
+        attempt_proof::check_claim(tx, &snap, owner, generation)?;
+        let active: bool = tx
+            .connection()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM workflow_session_claims c JOIN workflow_attempt_proofs p ON p.session_id=c.session_id AND p.owner=c.owner AND p.attempt_id=c.execution_id WHERE c.session_id=?1 AND c.owner=?2 AND c.generation=?3 AND c.phase='active' AND c.execution_id=?4 AND p.settled=0)",
+                params![r.session_id.as_str(), owner, generation, r.execution_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(backend)?;
+        if !active {
+            return Err(Error::InvocationConflict);
+        }
+        stage_record(tx, r, owner, &snap, false)
+    })
+}
+/// Settle a record staged by [`stage_claimed`]. Every disposition settles, as for
+/// an unclaimed attempt; the claim stays active until the step is published.
+pub(crate) fn settle_claimed(
+    tx: &Tx<'_>,
+    record: &GitAttemptRecord,
+    owner: &str,
+    expected: &SessionSnapshot,
+    next: &SessionSnapshot,
+    disposition: &GitDisposition,
+    generation: &str,
+) -> Result<(), Error> {
+    savepoint(tx, "noko_git_settle_claimed", || {
+        check_binding(expected, &record.binding)?;
+        settle_inner(
+            tx,
+            record,
+            owner,
+            expected,
+            next,
+            disposition,
+            Some(generation),
+        )
+    })
 }
 fn savepoint<T>(tx: &Tx<'_>, name: &str, f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
     tx.connection()
@@ -163,8 +250,13 @@ fn savepoint<T>(tx: &Tx<'_>, name: &str, f: impl FnOnce() -> Result<T, Error>) -
     }
 }
 /// Recover only the exact staged execution with an unsettled proof.
+///
+/// A run launched under a claim may be re-entered too: its stale claim generation
+/// is fenced by [`adopt_recovery`] under the host execution lock.
 pub fn reentry(tx: &Tx<'_>, r: &GitAttemptRequest, owner: &str) -> Result<GitAttemptRecord, Error> {
-    owned(tx, r, owner)?;
+    let (_, snap) =
+        session::load_owned(tx, &r.session_id, owner)?.ok_or(Error::InvocationConflict)?;
+    check_binding(&snap, r)?;
     reentry_record(tx, r, owner)
 }
 fn reentry_record(
@@ -195,6 +287,7 @@ fn settle_inner(
     let r = &record.binding;
     let actual = if let Some(generation) = generation {
         attempt_proof::check_claim(tx, expected, owner, generation)?;
+        check_execution_binding(expected, r)?;
         reentry_record(tx, r, owner)?
     } else {
         reentry(tx, r, owner)?
@@ -364,10 +457,7 @@ pub fn adopt_recovery(
                 .filter(|e| e.status == ExecutionStatus::Running)
                 .count()
                 != 1
-            || admission
-                .and_then(|v| v.get("kind"))
-                .and_then(|v| v.as_str())
-                .is_some_and(|v| v == "workStart" || v == "workTakeover")
+            || admission.is_some_and(session::admission::is_work_owned)
         {
             return Err(Error::InvocationConflict);
         }
@@ -380,12 +470,27 @@ pub fn adopt_recovery(
         {
             return Err(Error::InvocationConflict);
         }
-        tx.connection()
-            .execute(
-                "INSERT INTO workflow_claim_protocol(session_id,version) VALUES(?1,1)",
+        // A run launched under a claim already has its protocol row and a
+        // stale generation of the process that is gone; the caller holds the
+        // exclusive execution lock, which proves that.
+        let covered: bool = tx
+            .connection()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM workflow_claim_protocol WHERE session_id=?1)",
                 [r.session_id.as_str()],
+                |row| row.get(0),
             )
             .map_err(backend)?;
+        if covered {
+            crate::attempt_proof::fence_claims_in(tx, &r.session_id)?;
+        } else {
+            tx.connection()
+                .execute(
+                    "INSERT INTO workflow_claim_protocol(session_id,version) VALUES(?1,1)",
+                    [r.session_id.as_str()],
+                )
+                .map_err(backend)?;
+        }
         let changed = tx.connection().execute("INSERT INTO workflow_session_claims(session_id,generation,owner,phase,execution_id) SELECT ?1,?2,?3,'active',?4 WHERE EXISTS(SELECT 1 FROM workflow_attempt_proofs WHERE session_id=?1 AND owner=?3 AND attempt_id=?4 AND settled=0) AND NOT EXISTS(SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND phase IN ('reserved','active'))", params![r.session_id.as_str(),generation,owner,r.execution_id.as_str()]).map_err(backend)?;
         if changed != 1 {
             return Err(Error::InvocationConflict);
@@ -460,6 +565,39 @@ impl SqliteStore {
     ) -> Result<GitAttemptRecord, Error> {
         run(self, |tx| reentry(tx, r, owner))
     }
+    /// The exact staged, unsettled attempt, for a dispatch authority. Unlike a
+    /// re-entry it admits claimed sessions, but only while an active claim holds
+    /// this execution: a fenced claim authorizes no repository effect.
+    pub fn staged_git_attempt(
+        &self,
+        r: &GitAttemptRequest,
+        owner: &str,
+    ) -> Result<GitAttemptRecord, Error> {
+        run(self, |tx| {
+            let (_, snap) =
+                session::load_owned(tx, &r.session_id, owner)?.ok_or(Error::InvocationConflict)?;
+            check_binding(&snap, r)?;
+            check_dispatch_claim(tx, r, owner)?;
+            reentry_record(tx, r, owner)
+        })
+    }
+    /// Generation of the claim now executing this session; `None` if unclaimed.
+    pub fn active_claim_generation(
+        &self,
+        id: &SessionId,
+        owner: &str,
+    ) -> Result<Option<String>, Error> {
+        run(self, |tx| {
+            tx.connection()
+                .query_row(
+                    "SELECT generation FROM workflow_session_claims WHERE session_id=?1 AND owner=?2 AND phase='active'",
+                    params![id.as_str(), owner],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(backend)
+        })
+    }
     pub fn settle_git_attempt(
         &self,
         record: &GitAttemptRecord,
@@ -480,7 +618,10 @@ impl SqliteStore {
         run(self, |tx| receipts(tx, id, owner))
     }
 }
-fn run<T>(store: &SqliteStore, f: impl FnOnce(&Tx<'_>) -> Result<T, Error>) -> Result<T, Error> {
+pub(crate) fn run<T>(
+    store: &SqliteStore,
+    f: impl FnOnce(&Tx<'_>) -> Result<T, Error>,
+) -> Result<T, Error> {
     let mut failure = None;
     let result = store.immediate_transaction(|tx| match f(tx) {
         Ok(value) => Ok(value),
@@ -498,3 +639,7 @@ fn run<T>(store: &SqliteStore, f: impl FnOnce(&Tx<'_>) -> Result<T, Error>) -> R
 #[cfg(test)]
 #[path = "git_lineage_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "git_lineage_claim_tests.rs"]
+mod claim_tests;

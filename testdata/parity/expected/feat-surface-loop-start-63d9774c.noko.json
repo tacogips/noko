@@ -1,0 +1,26 @@
+{
+  "/steps/6/fs_snapshot": {
+    "type": "object",
+    "required": [
+      "agent-ready"
+    ]
+  },
+  "/steps/7/events": {
+    "type": "array",
+    "items": {
+      "type": "object",
+      "required": [
+        "status",
+        "failureKind"
+      ],
+      "properties": {
+        "status": {
+          "const": "cancelled"
+        },
+        "failureKind": {
+          "const": "cancelled"
+        }
+      }
+    }
+  }
+}

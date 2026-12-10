@@ -375,11 +375,11 @@ pub fn valid_package_name(name: &str) -> bool {
 pub(crate) fn valid_sha256(value: &str) -> bool {
     value
         .strip_prefix("sha256:")
-        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .is_some_and(|hex| valid_hex(hex, 64))
 }
 
-fn valid_md5(value: &str) -> bool {
-    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+fn valid_hex(value: &str, length: usize) -> bool {
+    value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn relative_path(value: &str, allow_root: bool) -> Result<&str, ManifestError> {
@@ -411,7 +411,11 @@ impl WorkflowManifest {
             serde_json::from_value(raw).map_err(|error| DecodeError::Invalid(error.to_string()))?;
         manifest.validate(source)?;
         if let Some(integrity) = &mut manifest.integrity {
-            integrity.format = Some(INTEGRITY_FORMAT.into());
+            // A bare Riela digest is over the Riela payload, not a Noko v1 digest:
+            // leave its format absent so no consumer can take it for one.
+            if valid_sha256(&integrity.digest) {
+                integrity.format = Some(INTEGRITY_FORMAT.into());
+            }
             integrity.digest.make_ascii_lowercase();
         }
         Ok(manifest)
@@ -433,9 +437,12 @@ impl WorkflowManifest {
         match &self.integrity {
             Some(integrity)
                 if integrity.algorithm == "sha256"
-                    && valid_sha256(&integrity.digest)
-                    && (integrity.format.as_deref() == Some(INTEGRITY_FORMAT)
-                        || (source == ManifestSource::Riela && integrity.format.is_none())) => {}
+                    && ((valid_sha256(&integrity.digest)
+                        && integrity.format.as_deref() == Some(INTEGRITY_FORMAT))
+                        || (source == ManifestSource::Riela
+                            && integrity.format.is_none()
+                            && (valid_sha256(&integrity.digest)
+                                || valid_hex(&integrity.digest, 64)))) => {}
             Some(_) => return Err(invalid("invalid integrity")),
             None if source == ManifestSource::Noko => return Err(invalid("missing integrity")),
             None => {}
@@ -443,7 +450,7 @@ impl WorkflowManifest {
         match (source, &self.checksum_algorithm, &self.checksum) {
             (_, None, None) => {}
             (ManifestSource::Riela, Some(algorithm), Some(checksum))
-                if algorithm == "md5" && valid_md5(checksum) => {}
+                if algorithm == "md5" && valid_hex(checksum, 32) => {}
             _ => return Err(invalid("invalid legacy checksum")),
         }
         for value in [&self.workflow_directory, &self.skill_directory]
@@ -463,8 +470,17 @@ impl WorkflowManifest {
             }
             relative_path(&skill.source_path, false)?;
         }
+        // Riela add-on names are namespaced identifiers and never paths, so only
+        // emptiness is rejected for them.
+        let valid_pin = |name: &str, version: &str| {
+            !version.trim().is_empty()
+                && match source {
+                    ManifestSource::Noko => valid_package_name(name),
+                    ManifestSource::Riela => !name.trim().is_empty(),
+                }
+        };
         for plugin in self.plugins.iter().flatten() {
-            if !valid_package_name(&plugin.name) || plugin.version.trim().is_empty() {
+            if !valid_pin(&plugin.name, &plugin.version) {
                 return Err(invalid("invalid plugin metadata"));
             }
             relative_path(&plugin.source_path, false)?;
@@ -482,7 +498,7 @@ impl WorkflowManifest {
                 Dependency::Name(id) => id,
                 Dependency::Details(dependency) => {
                     for plugin in dependency.plugins.iter().flatten() {
-                        if !valid_package_name(&plugin.name) || plugin.version.trim().is_empty() {
+                        if !valid_pin(&plugin.name, &plugin.version) {
                             return Err(invalid("invalid dependency plugin pin"));
                         }
                     }

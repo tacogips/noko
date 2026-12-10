@@ -1,0 +1,37 @@
+id = "feat-example-background"
+products = ["riela", "noko"]
+netguard = "proxy"
+fixture = "features/_examples/fixtures/agent-workflow"
+mocks = []
+normalize = []
+
+[agent_script]
+text = "Synthetic response"
+model = "synthetic-model"
+request_permission = false
+wait_for_cancel = true
+
+[env]
+RIELA_CODEX_AGENT_EXECUTABLE = "${agent:cursor}"
+PARITY_AGENT_READY_FILE = "${fixture}/agent-ready"
+
+[[steps]]
+kind = "cli-start"
+handle = "workflow"
+args = ["workflow", "run", "synthetic-agent", "--workflow-definition-dir", "${fixture}/${product}", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+
+[[steps]]
+kind = "cli-signal"
+handle = "workflow"
+signal = "TERM"
+ready_file = "agent-ready"
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli-wait"
+handle = "workflow"
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/2/exit_class"
+rule = "equivalent"

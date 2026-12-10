@@ -10,6 +10,7 @@ fn run(root: &Path, args: &[&str]) -> Output {
     let store = root.canonicalize().unwrap().join("sessions");
     Command::new(env!("CARGO_BIN_EXE_noko"))
         .env("HOME", root.canonicalize().unwrap())
+        .env("NOKO_STATE_DIR", root.join("state"))
         .current_dir(root.canonicalize().unwrap())
         .args(args)
         .args(["--session-store", store.to_str().unwrap()])
@@ -23,6 +24,7 @@ fn execute(root: &Path, scenario: &str, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_noko"));
     command
         .env("HOME", root.canonicalize().unwrap())
+        .env("NOKO_STATE_DIR", root.join("state"))
         .current_dir(root.canonicalize().unwrap())
         .args([
             "run",
@@ -49,6 +51,10 @@ fn run_entry_step_starts_at_named_step() {
         String::from_utf8_lossy(&output.stderr)
     );
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(result["sessionId"].is_string());
+    assert_eq!(result["session"]["sessionId"], result["sessionId"]);
+    assert_eq!(result["rootOutput"], result["output"]);
+    assert_eq!(result["rootOutput"]["value"], 2);
     let list = run(
         home.path(),
         &[
@@ -66,6 +72,200 @@ fn run_entry_step_starts_at_named_step() {
     );
     let text = String::from_utf8_lossy(&list.stdout);
     assert!(text.contains("two") && !text.contains("\"one\""), "{text}");
+}
+#[test]
+fn run_json_reports_contract_error_class() {
+    let home = tempfile::tempdir().unwrap();
+    let scenario = home.path().join("refusal.json");
+    std::fs::write(
+        &scenario,
+        r#"{"mode":"strict","nodes":{"one":[{"error":"adapter: insufficient-credits"}],"two":[{"output":{}}]}}"#,
+    )
+    .unwrap();
+    let output = execute(
+        home.path(),
+        scenario.to_str().unwrap(),
+        &["--output", "json"],
+    );
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr)
+        .unwrap_or_else(|_| panic!("stderr: {}", String::from_utf8_lossy(&output.stderr)));
+    assert_eq!(error["error_class"], "insufficient-credits");
+}
+
+fn assert_contract_error_class(class: &str) {
+    let home = tempfile::tempdir().unwrap();
+    let scenario = home.path().join("scenario.json");
+    std::fs::write(&scenario, serde_json::json!({"mode":"strict","nodes":{"one":[{"error":format!("adapter: {class}")}],"two":[{"output":{}}]}}).to_string()).unwrap();
+    let output = execute(
+        home.path(),
+        scenario.to_str().unwrap(),
+        &["--output", "json"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr)
+        .unwrap_or_else(|_| panic!("stderr: {}", String::from_utf8_lossy(&output.stderr)));
+    assert_eq!(
+        error["error_class"],
+        if class == "permission-refused" {
+            "permission_refused"
+        } else {
+            class
+        }
+    );
+}
+
+#[test]
+fn run_json_reports_refusal_error_class() {
+    assert_contract_error_class("refusal");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_json_reports_acp_stop_reason_refusal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::Builder::new()
+        .prefix("nk-acp-")
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let launcher = root.join("agent");
+    let marker = root.join("prompted");
+    let trace = root.join("trace");
+    let script = format!(
+        r#"#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get('method')
+    open({trace}, 'a').write(str(method) + '\n')
+    if method == 'initialize': result = {{'protocolVersion': 1}}
+    elif method == 'session/new': result = {{'sessionId': 'test', 'models': {{'currentModelId': 'auto', 'availableModels': []}}}}
+    elif method == 'session/set_model': result = {{}}
+    elif method == 'session/prompt':
+        open({marker}, 'w').write('prompted')
+        result = {{'stopReason': 'refusal'}}
+    else: continue
+    print(json.dumps({{'jsonrpc':'2.0', 'id':request['id'], 'result':result}}), flush=True)
+"#,
+        marker = serde_json::to_string(marker.to_str().unwrap()).unwrap(),
+        trace = serde_json::to_string(trace.to_str().unwrap()).unwrap()
+    );
+    std::fs::write(&launcher, script).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let workflow = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/parity/features/acp/fixtures/cursor/noko/synthetic-agent");
+    let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+        .env_clear()
+        .env("HOME", &root)
+        .env("NOKO_STATE_DIR", root.join("state"))
+        .env("NOKO_PARITY_MODE", "1")
+        .env("NOKO_CURSOR_ACP_CONFINED_LAUNCHER", &launcher)
+        .env("NOKO_CURSOR_ACP_WORKING_DIR", &root)
+        .current_dir(&root)
+        .arg("run")
+        .arg(workflow)
+        .arg("--session-store")
+        .arg(root.join("sessions"))
+        .args(["--output", "json", "--timeout-ms", "15000"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        marker.exists(),
+        "agent prompt was not reached: {}; trace: {:?}",
+        String::from_utf8_lossy(&output.stderr),
+        std::fs::read_to_string(trace)
+    );
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr)
+        .unwrap_or_else(|_| panic!("stderr: {}", String::from_utf8_lossy(&output.stderr)));
+    assert_eq!(error["error_class"], "refusal");
+}
+
+#[cfg(unix)]
+#[test]
+fn acp_permission_denial_follows_final_stop_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    for reason in ["end_turn", "cancelled"] {
+        let home = tempfile::Builder::new()
+            .prefix("nk-acp-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let launcher = root.join("agent");
+        let script = format!(
+            r##"#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get('method')
+    if method == 'initialize': result = {{'protocolVersion': 1}}
+    elif method == 'session/new': result = {{'sessionId': 'test', 'models': {{'currentModelId': 'auto', 'availableModels': []}}}}
+    elif method == 'session/set_model': result = {{}}
+    elif method == 'session/prompt':
+        print(json.dumps({{'jsonrpc':'2.0','id':99,'method':'session/request_permission','params':{{'sessionId':'test','toolCall':{{'toolCallId':'t','title':'synthetic tool','kind':'execute','rawInput':{{'secret':'do-not-record'}}}},'options':[]}}}}), flush=True)
+        response = json.loads(sys.stdin.readline())
+        assert response['result']['outcome']['outcome'] == 'cancelled'
+        result = {{'stopReason':'{reason}'}}
+    else: continue
+    print(json.dumps({{'jsonrpc':'2.0','id':request['id'],'result':result}}), flush=True)
+"##
+        );
+        std::fs::write(&launcher, script).unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let workflow = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/parity/features/acp/fixtures/cursor/noko/synthetic-agent");
+        let output = Command::new(env!("CARGO_BIN_EXE_noko"))
+            .env_clear()
+            .env("HOME", &root)
+            .env("NOKO_STATE_DIR", root.join("state"))
+            .env("NOKO_PARITY_MODE", "1")
+            .env("NOKO_CURSOR_ACP_CONFINED_LAUNCHER", &launcher)
+            .env("NOKO_CURSOR_ACP_WORKING_DIR", &root)
+            .current_dir(&root)
+            .arg("run")
+            .arg(workflow)
+            .arg("--session-store")
+            .arg(root.join("sessions"))
+            .args(["--output", "json", "--timeout-ms", "15000"])
+            .output()
+            .unwrap();
+        if reason == "end_turn" {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        } else {
+            assert_eq!(output.status.code(), Some(1));
+            let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(error["error_class"], "permission_refused");
+        }
+        let db =
+            noko_store_sqlite::Connection::open(root.join("sessions/runtime-message-log.sqlite"))
+                .unwrap();
+        let receipt: String = db.query_row(
+            "SELECT event_json FROM workflow_backend_event_receipts WHERE json_extract(event_json, '$.kind') = 'permission_denied'",
+            [], |row| row.get(0),
+        ).unwrap();
+        let event: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(event["toolName"], "execute");
+        assert_eq!(event["requestId"], 99);
+        assert!(!receipt.contains("do-not-record"));
+    }
+}
+
+#[test]
+fn run_json_reports_permission_refused_error_class() {
+    assert_contract_error_class("permission-refused");
 }
 #[test]
 fn run_entry_step_preserves_controls_for_frames_and_timeout() {

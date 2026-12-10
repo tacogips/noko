@@ -1,21 +1,14 @@
 //! Polling adapter for normalized Telegram, Discord and Slack messages.
 use crate::{EventDispatcher, EventEnvelope, EventError, EventRule, validate::validate_envelope};
 use noko_chat::{ChatPoller, DiscordFilters};
-use std::{
-    collections::{HashSet, VecDeque},
-    path::Path,
-    sync::Arc,
-};
-
-const MAX_SEEN: usize = 10_000;
+use std::{path::Path, sync::Arc};
 
 /// State for a single chat source. The cursor advances only after dispatch settles.
 pub struct ChatSource<P> {
     source_id: String,
     poller: P,
     cursor: Option<String>,
-    seen: HashSet<String>,
-    order: VecDeque<String>,
+    seen: crate::dedupe::SeenSet,
     filters: Option<DiscordFilters>,
     persistence: Option<(
         crate::cursors::CursorStore,
@@ -30,8 +23,7 @@ impl<P: ChatPoller> ChatSource<P> {
             source_id,
             poller,
             cursor: None,
-            seen: HashSet::new(),
-            order: VecDeque::new(),
+            seen: crate::dedupe::SeenSet::default(),
             filters,
             persistence: None,
         }
@@ -44,6 +36,7 @@ impl<P: ChatPoller> ChatSource<P> {
         path: &str,
         receipts: Option<Arc<crate::receipts::ReceiptLog>>,
     ) -> Result<Self, EventError> {
+        self.seen = crate::dedupe::SeenSet::open(root, &self.source_id, receipts.as_deref())?;
         let store = crate::cursors::CursorStore::open(root)?;
         match store.read(path) {
             Ok(bytes) => {
@@ -71,11 +64,15 @@ impl<P: ChatPoller> ChatSource<P> {
         dispatcher: &dyn EventDispatcher,
         read_only: bool,
     ) -> Result<(), EventError> {
+        if !read_only {
+            self.seen.prepare()?;
+        }
         let (messages, next) = self
             .poller
             .poll(self.cursor.as_deref(), 100)
             .await
             .map_err(|_| EventError::Invalid("chat polling failed".into()))?;
+        let mut insert_error = None;
         for message in messages {
             if self
                 .filters
@@ -122,14 +119,13 @@ impl<P: ChatPoller> ChatSource<P> {
                         eprintln!("chat receipt recording failed: {error}");
                     }
                 }
-                if self.order.len() == MAX_SEEN
-                    && let Some(old) = self.order.pop_front()
-                {
-                    self.seen.remove(&old);
+                if let Err(error) = self.seen.insert(event_id) {
+                    insert_error.get_or_insert(error);
                 }
-                self.seen.insert(event_id.clone());
-                self.order.push_back(event_id);
             }
+        }
+        if let Some(error) = insert_error {
+            return Err(error);
         }
         if !read_only && let Some(next) = next {
             if let Some((store, path, _)) = &self.persistence {

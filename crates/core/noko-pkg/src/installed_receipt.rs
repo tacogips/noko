@@ -249,6 +249,72 @@ pub(super) fn read_receipt(
     }))
 }
 
+/// A well-formed receipt read without choosing a lock root to trust it with.
+/// Lockfile migration decides what its recorded roots and digests still prove.
+#[derive(Debug)]
+pub(crate) struct StoredReceipt {
+    record: InstalledReceipt,
+}
+
+impl StoredReceipt {
+    pub(crate) fn name(&self) -> &str {
+        &self.record.name
+    }
+    pub(crate) fn store_root(&self) -> &Path {
+        &self.record.store_root
+    }
+    pub(crate) fn lock_root(&self) -> &Path {
+        &self.record.lock_root
+    }
+    pub(crate) fn package_digest(&self) -> &str {
+        &self.record.package_digest
+    }
+    /// Whether this receipt was issued for exactly this lock entry.
+    pub(crate) fn binds(&self, entry: &LockEntry) -> Result<bool, InstalledError> {
+        Ok(self.record.lock_entry_digest == fingerprint(entry)?)
+    }
+    /// Canonical bytes of this receipt bound to `entry` in another lock root.
+    /// The result must pass the same validation as a freshly captured receipt.
+    pub(crate) fn rebound(
+        &self,
+        store: &Root,
+        lockfile_root: &Root,
+        entry: &LockEntry,
+    ) -> Result<Vec<u8>, InstalledError> {
+        let mut record = self.record.clone();
+        record.lock_root = lockfile_root.stable_path()?;
+        record.lock_entry_digest = fingerprint(entry)?;
+        record.validate(store, lockfile_root, entry)?;
+        encode(record)
+    }
+}
+
+/// Every intact receipt of a package store, in file name order. Damaged files
+/// prove nothing and are left for ordinary admission to reject.
+pub(crate) fn stored_receipts(store: &Root) -> Result<Vec<StoredReceipt>, InstalledError> {
+    let Some(directory) = exact_target(store, DIRECTORY)? else {
+        return Ok(Vec::new());
+    };
+    require_private(directory, FileKind::Directory)?;
+    let root = store.open_dir(DIRECTORY)?;
+    let mut names = root.names_at("")?;
+    names.sort();
+    let intact = |file: &str| -> Result<InstalledReceipt, InstalledError> {
+        require_private(root.stat_at(file)?, FileKind::Regular)?;
+        let record = decode(&capture_leaf(&root, file, true)?.bytes)?;
+        if format!("{}.json", installed_key(&record.name)?) != file {
+            return Err(InstalledError::InvalidTrust);
+        }
+        Ok(record)
+    };
+    Ok(names
+        .iter()
+        .filter(|name| !name.starts_with('.') && name.ends_with(".json"))
+        .filter_map(|name| intact(name).ok())
+        .map(|record| StoredReceipt { record })
+        .collect())
+}
+
 fn exact_target(root: &Root, name: &str) -> Result<Option<StatInfo>, InstalledError> {
     match root.stat_at(name) {
         Ok(stat) if root.names_at("")?.iter().any(|entry| entry == name) => Ok(Some(stat)),

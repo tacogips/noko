@@ -77,6 +77,7 @@ mod tests {
 
     fn context(root: &Path) -> Composition {
         Composition {
+            parity_overrides: Default::default(),
             env: Default::default(),
             home: root.into(),
             cwd: root.into(),

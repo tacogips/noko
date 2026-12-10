@@ -1,5 +1,12 @@
 //! Public package operations backed by the durable transaction coordinator.
 
+mod dependencies;
+mod migration;
+
+pub use migration::{LockMigration, MigratedEntry, SkippedEntry};
+
+use dependencies::{require_installed_dependencies, retained_registries};
+
 use super::{
     LockSnapshot, StageInput, StageMode, StageOptions, StoreConfig, StoreError, missing, pending,
     read_consistent_pinned,
@@ -128,6 +135,16 @@ impl<'a> PackageStore<'a> {
         )
     }
 
+    /// Plan the upsert that [`Self::update`] would commit, without writing.
+    pub fn preview_upsert(&self, candidates: &[Candidate<'_>]) -> Result<InstallPlan, StoreError> {
+        self.read(false, |_, _, guard, before| {
+            let current = before.decoded_or_default()?;
+            require_installed_dependencies(guard, &current, candidates)?;
+            let retained = retained_registries(guard, &current, candidates)?;
+            before.plan_upsert_retaining(candidates, &retained)
+        })
+    }
+
     /// Capture the exact portable lock and its acquisition requests without
     /// holding the store lock during network, archive or other source acquisition.
     pub fn replay_requests(&self, writable: bool) -> Result<ReplayRequests, StoreError> {
@@ -191,8 +208,14 @@ impl<'a> PackageStore<'a> {
             self.initialize_layout()?;
         }
         let mutation = self.begin(initialize)?;
-        let plan = mutation.before.plan_upsert(&candidates)?;
         let current = mutation.before.decoded_or_default()?;
+        // Authoritative: a caller's earlier look at an installed dependency
+        // did not hold this exclusive lock.
+        require_installed_dependencies(&mutation.guard, &current, &candidates)?;
+        let retained = retained_registries(&mutation.guard, &current, &candidates)?;
+        let plan = mutation
+            .before
+            .plan_upsert_retaining(&candidates, &retained)?;
         if let Some(name) = update {
             if !current.packages.contains_key(name) {
                 return Err(StoreError::NotInstalled(name.into()));

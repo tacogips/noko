@@ -13,7 +13,7 @@ impl Command {
         if !matches!(self.option("output").unwrap_or("text"), "text" | "json") {
             return Err("invalid output format".into());
         }
-        let directory = cwd.join(self.one()?);
+        let directory = typed_path(cwd, self.one()?)?;
         let name = self
             .option("package-name")
             .or_else(|| directory.file_name().and_then(|s| s.to_str()))
@@ -28,7 +28,7 @@ impl Command {
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir))
         {
-            return Err("workflow definition directory must be relative".into());
+            return Err(support::DEFINITION_DIR_ERROR.into());
         }
         std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
         let path = directory.join("noko-package.json");
@@ -73,17 +73,16 @@ impl Command {
             .option("registry-url")
             .or_else(|| self.args.get(2).map(String::as_str))
             .ok_or("expected registry URL")?;
-        let base = self
-            .option("destination")
-            .map_or_else(|| cwd.to_path_buf(), |p| cwd.join(p));
+        let base = self.registry_base(cwd)?;
         let mut config = registries::read_registry_config(&base).map_err(|e| e.to_string())?;
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         config.registries.push(registries::RegistryEntry {
             id: id.to_owned(),
             url: url.to_owned(),
             default_branch: "main".into(),
             local_path: None,
-            registered_at: None,
-            updated_at: None,
+            registered_at: Some(now.clone()),
+            updated_at: Some(now),
         });
         registries::select_registries(&config, &RegistrySelection::default())
             .map_err(|e| e.to_string())?;
@@ -103,9 +102,7 @@ impl Command {
             .option("registry")
             .or_else(|| self.args.get(1).map(String::as_str))
             .ok_or("expected registry ID")?;
-        let base = self
-            .option("destination")
-            .map_or_else(|| cwd.to_path_buf(), |p| cwd.join(p));
+        let base = self.registry_base(cwd)?;
         let mut config = registries::read_registry_config(&base).map_err(|e| e.to_string())?;
         let before = config.registries.len();
         config
@@ -208,10 +205,7 @@ impl Command {
             ),
             "json" => {
                 let rows: Vec<_> = records.iter().map(|r| &r.package).collect();
-                println!(
-                    "{}",
-                    serde_json::to_string(&rows).map_err(|e| e.to_string())?
-                );
+                println!("{}", serde_json::json!({"packages": rows}));
             }
             _ => return Err("invalid output format".into()),
         }
@@ -244,11 +238,15 @@ impl Command {
             &[self.option("scope").unwrap_or("project")]
         };
         for selected_scope in scopes {
-            let (root, skill) = scope(ctx, cwd, Some(selected_scope))?;
-            let store = PackageStore::new(
-                StoreConfig::with_lockfile_root(root, cwd.to_path_buf()),
-                skill,
-            );
+            let target = scope(ctx, cwd, Some(selected_scope))?;
+            // A scope that never installed anything is empty, not an error.
+            if matches!(
+                std::fs::symlink_metadata(target.root.join("packages")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            ) {
+                continue;
+            }
+            let store = target.store();
             let lock = store
                 .read(false, |_, _, _, snap| snap.decoded_or_default())
                 .map_err(|e| e.to_string())?;
@@ -288,11 +286,21 @@ impl Command {
             .transpose()?
             .unwrap_or(usize::MAX);
         entries.truncate(limit);
+        let empty_list = self.operation == "list" && entries.is_empty();
         match self.option("output").unwrap_or("text") {
-            "json" => println!(
+            "json" if empty_list => println!(
                 "{}",
-                serde_json::to_string(&entries).map_err(|e| e.to_string())?
+                serde_json::json!({"command": "list", "dryRun": false, "message": "no packages found", "packages": [], "scope": self.group})
             ),
+            "text" if empty_list => println!("no packages found"),
+            "json" => {
+                let packages: Vec<_> = entries.iter().map(|(_, entry)| entry).collect();
+                let value = serde_json::json!({"packages": packages});
+                println!(
+                    "{}",
+                    serde_json::to_string(&value).map_err(|e| e.to_string())?
+                );
+            }
             "text" | "table" => {
                 if self.option("output") == Some("table") {
                     println!("PACKAGE\tVERSION");
@@ -309,12 +317,23 @@ impl Command {
         if self.args.len() > 1 {
             return Err("expected at most one package name".into());
         }
-        let (root, skill) = scope(ctx, cwd, self.option("scope"))?;
-        let packages_root = root.join("packages");
-        let store = PackageStore::new(
-            StoreConfig::with_lockfile_root(root, cwd.to_path_buf()),
-            skill,
-        );
+        let target = scope(ctx, cwd, self.option("scope"))?;
+        let packages_root = target.root.join("packages");
+        let store = target.store();
+        let base = target.lock_root.as_path();
+        // A typed path is relative to the working directory; a recorded local
+        // reference is relative to the lockfile root.
+        let canonical = |path: PathBuf| path.canonicalize().unwrap_or(path);
+        let names_source = |entry: &noko_pkg::lockfile::LockEntry, typed: &str| {
+            entry.source.reference.as_deref().is_some_and(|reference| {
+                match entry.source.kind.as_str() {
+                    "Source" | "Archive" => {
+                        canonical(base.join(reference)) == canonical(cwd.join(typed))
+                    }
+                    _ => reference == typed,
+                }
+            })
+        };
         let requests = store.replay_requests(true).map_err(|e| e.to_string())?;
         let selected = if let Some(name) = self.args.first() {
             if self.operation == "install"
@@ -323,13 +342,7 @@ impl Command {
                 let matches: Vec<_> = requests
                     .entries()
                     .iter()
-                    .filter(|entry| {
-                        entry
-                            .source
-                            .reference
-                            .as_deref()
-                            .is_some_and(|r| r == name || cwd.join(r) == cwd.join(name))
-                    })
+                    .filter(|entry| names_source(entry, name))
                     .collect();
                 if matches.len() != 1 {
                     return Err("locked source does not uniquely match the lockfile".into());
@@ -339,17 +352,10 @@ impl Command {
                 Some(name.clone())
             }
         } else if let Some(source) = self.option("source") {
-            let normalized = cwd.join(source);
             let matches: Vec<_> = requests
                 .entries()
                 .iter()
-                .filter(|entry| {
-                    entry
-                        .source
-                        .reference
-                        .as_deref()
-                        .is_some_and(|r| r == source || cwd.join(r) == normalized)
-                })
+                .filter(|entry| names_source(entry, source))
                 .collect();
             if matches.len() != 1 {
                 return Err("locked source does not uniquely match the lockfile".into());
@@ -377,11 +383,7 @@ impl Command {
                 continue;
             }
             if let Some(source) = self.option("source")
-                && entry
-                    .source
-                    .reference
-                    .as_deref()
-                    .is_none_or(|r| r != source && cwd.join(r) != cwd.join(source))
+                && !names_source(entry, source)
             {
                 return Err(format!("package ci lock mismatch for {}", entry.name));
             }
@@ -401,14 +403,12 @@ impl Command {
                 return Err(format!("package ci lock mismatch for {}", entry.name));
             }
             if entry.source.kind != "Registry"
-                && let Some(base) = self
+                && let Some(local) = self
                     .option("local-path")
                     .or_else(|| self.option("registry-local-path"))
-                && entry
-                    .source
-                    .reference
-                    .as_deref()
-                    .is_none_or(|r| !cwd.join(r).starts_with(cwd.join(base)))
+                && entry.source.reference.as_deref().is_none_or(|r| {
+                    !canonical(target.lock_root.join(r)).starts_with(canonical(cwd.join(local)))
+                })
             {
                 return Err(format!("package ci lock mismatch for {}", entry.name));
             }
@@ -416,23 +416,23 @@ impl Command {
         let mut sources = Vec::new();
         for entry in requests.entries() {
             let reference = entry.source.reference.as_deref().unwrap_or("");
-            let path = cwd.join(reference);
+            let path = recorded_path(base, &entry.source)?;
             let source = match entry.source.kind.as_str() {
-                "Source" if entry.registry.is_some() && path.is_absolute() => return Err("legacy registry directory lock source is not portable; reinstall the package".into()),
-                "Source" => materialize::source(&path, cwd, Some(entry)),
-                "Archive" => materialize::archive(&path, cwd, None, Some(entry)),
-                "Installed" => materialize::installed(&packages_root, cwd, reference, cwd),
+                "Source" if entry.registry.is_some() && Path::new(reference).is_absolute() => return Err("legacy registry directory lock source is not portable; reinstall the package".into()),
+                "Source" => materialize::source(&path, base, Some(entry)),
+                "Archive" => materialize::archive(&path, base, None, Some(entry)),
+                "Installed" => materialize::installed(&packages_root, base, reference, base),
                 "Registry" if entry.source.archive_digest.is_none() => {
                     let record = self.registry_record(ctx, cwd, entry, &CancellationToken::new()).await?;
                     let source_path = record.root.path.join(reference);
-                    materialize::registry_directory(&source_path, &record.root.path, cwd, &record.registry_id, Some(entry))
+                    materialize::registry_directory(&source_path, &record.root.path, base, &record.registry_id, Some(entry))
                 }
                 "Registry" => {
                     let digest = entry.source.archive_digest.as_deref().ok_or("locked archive digest is missing")?;
                     let bytes = serde_json::to_vec(&serde_json::json!({"packages":[{"name":entry.name,"directory":".","archiveURL":reference,"archiveSHA256":digest}]})).map_err(|e| e.to_string())?;
                     let http = search::registry_http_client();
                     let downloader = materialize::registry::HttpArchiveDownloader::new(&http);
-                    materialize::registry(&bytes, &entry.name, cwd, &downloader, &CancellationToken::new(), Some(entry)).await
+                    materialize::registry(&bytes, &entry.name, base, &downloader, &CancellationToken::new(), Some(entry)).await
                 }
                 "GitHub" => {
                     let github = noko_pkg::github::GitHubSource::parse(reference)
@@ -446,7 +446,7 @@ impl Command {
                     .map_err(|e| e.to_string())?;
                     materialize::github(
                         &github,
-                        cwd,
+                        base,
                         entry.source.git_revision.as_deref(),
                         &noko_procrun::SystemProcessRunner,
                         &git,
@@ -492,11 +492,9 @@ impl Command {
 impl Command {
     pub(super) async fn update(&self, ctx: &Composition, cwd: &Path) -> Result<(), String> {
         let name = self.one()?;
-        let (root, skill) = scope(ctx, cwd, None)?;
-        let store = PackageStore::new(
-            StoreConfig::with_lockfile_root(root, cwd.to_path_buf()),
-            skill,
-        );
+        let target = scope(ctx, cwd, self.option("scope"))?;
+        let store = target.store();
+        let base = target.lock_root.as_path();
         let lock = store
             .read(false, |_, _, _, snapshot| snapshot.decoded_or_default())
             .map_err(|e| e.to_string())?;
@@ -521,67 +519,67 @@ impl Command {
             .reference
             .as_deref()
             .ok_or("locked source is missing")?;
-        let path = cwd.join(reference);
-        let source =
-            match entry.source.kind.as_str() {
-                "Source" if entry.registry.is_some() && path.is_absolute() => return Err(
+        let path = recorded_path(base, &entry.source)?;
+        let source = match entry.source.kind.as_str() {
+            "Source" if entry.registry.is_some() && Path::new(reference).is_absolute() => {
+                return Err(
                     "legacy registry directory lock source is not portable; reinstall the package"
                         .into(),
-                ),
-                "Registry" => {
-                    let record = self
-                        .registry_record(ctx, cwd, entry, &CancellationToken::new())
-                        .await?;
-                    Ok(acquire_registry(&record, cwd, &CancellationToken::new()).await?)
-                }
-                "Source" => materialize::source(&path, cwd, None),
-                "Archive" => materialize::archive(&path, cwd, None, None),
-                "GitHub" => {
-                    let github = noko_pkg::github::GitHubSource::parse(reference)
-                        .map_err(|e| e.to_string())?;
-                    let git = noko_pkg::github::git_executable(
-                        ctx.env.get("NOKO_GIT_EXECUTABLE").map(Into::into),
-                        ctx.env.get("RIELA_GIT_EXECUTABLE").map(Into::into),
-                        ctx.env.get("PATH").map(Into::into),
-                        cwd,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    materialize::github(
-                        &github,
-                        cwd,
-                        None,
-                        &noko_procrun::SystemProcessRunner,
-                        &git,
-                        None,
-                    )
-                    .await
-                }
-                _ => return Err(format!("unsupported update source: {}", entry.source.kind)),
+                );
             }
-            .map_err(|e| e.to_string())?;
+            "Registry" => {
+                let record = self
+                    .registry_record(ctx, cwd, entry, &CancellationToken::new())
+                    .await?;
+                Ok(acquire_registry(&record, base, &CancellationToken::new()).await?)
+            }
+            "Source" => materialize::source(&path, base, None),
+            "Archive" => materialize::archive(&path, base, None, None),
+            "GitHub" => {
+                let github =
+                    noko_pkg::github::GitHubSource::parse(reference).map_err(|e| e.to_string())?;
+                let git = noko_pkg::github::git_executable(
+                    ctx.env.get("NOKO_GIT_EXECUTABLE").map(Into::into),
+                    ctx.env.get("RIELA_GIT_EXECUTABLE").map(Into::into),
+                    ctx.env.get("PATH").map(Into::into),
+                    cwd,
+                )
+                .map_err(|e| e.to_string())?;
+                materialize::github(
+                    &github,
+                    base,
+                    None,
+                    &noko_procrun::SystemProcessRunner,
+                    &git,
+                    None,
+                )
+                .await
+            }
+            _ => return Err(format!("unsupported update source: {}", entry.source.kind)),
+        }
+        .map_err(|e| e.to_string())?;
         let input = InstallSource {
             materialized: &source,
             expected_digest: source.inspection().digest(),
-            branch: None,
+            branch: entry.branch.as_deref(),
         };
         if self.flag("dry-run") {
             let candidate = noko_pkg::install_plan::Candidate {
                 inspection: source.inspection(),
                 source: source.source().clone(),
                 registry: source.registry_id().map(str::to_owned),
-                branch: None,
+                branch: entry.branch.clone(),
                 expected_digest: source.inspection().digest(),
             };
             let plan = store
-                .read(false, |_, _, _, snapshot| {
-                    snapshot.plan_upsert(&[candidate])
-                })
+                .preview_upsert(&[candidate])
                 .map_err(|e| e.to_string())?;
+            support::warn_branch_pins(&plan.lock, [source.inspection()]);
             for change in plan.changes {
                 println!("{change:?}");
             }
         } else {
-            store
+            let result = store
                 .update(
                     &entry.name,
                     &[input],
@@ -592,6 +590,7 @@ impl Command {
                     |_| false,
                 )
                 .map_err(|e| e.to_string())?;
+            support::warn_branch_pins(&result.lock, [source.inspection()]);
         }
         Ok(())
     }
@@ -620,7 +619,10 @@ impl Command {
             local_path: self
                 .option("registry-local-path")
                 .or_else(|| self.option("local-path"))
-                .map(PathBuf::from),
+                .map(|path| typed_option(cwd, path))
+                .transpose()?,
+            // Reacquire from the branch the lock entry was acquired with.
+            branch: entry.branch.clone(),
             ..Default::default()
         };
         let http = search::registry_http_client();
@@ -649,9 +651,11 @@ impl Command {
             cwd,
         )
         .map_err(|e| e.to_string())?;
+        let target = scope(ctx, cwd, self.option("scope"))?;
+        std::fs::create_dir_all(&target.lock_root).map_err(|e| e.to_string())?;
         let materialized = materialize::github(
             &source,
-            cwd,
+            &target.lock_root,
             None,
             &noko_procrun::SystemProcessRunner,
             &git,
@@ -659,12 +663,8 @@ impl Command {
         )
         .await
         .map_err(|e| e.to_string())?;
-        let (root, skill) = scope(ctx, cwd, self.option("scope"))?;
-        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-        let store = PackageStore::new(
-            StoreConfig::with_lockfile_root(root, cwd.to_path_buf()),
-            skill,
-        );
+        std::fs::create_dir_all(&target.root).map_err(|e| e.to_string())?;
+        let store = target.store();
         let scan_mode = match self.option("pre-install-check").unwrap_or("off") {
             "off" => Mode::Off,
             "warn" => Mode::Warn,
@@ -689,6 +689,29 @@ impl Command {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+/// Resolve a recorded local reference against the lockfile root.
+///
+/// A `Source` reference was computed between canonical paths, so its `..` parts
+/// are removed lexically; the checked package reader accepts none. Other
+/// references are matched as written.
+fn recorded_path(base: &Path, source: &noko_pkg::lockfile::LockSource) -> Result<PathBuf, String> {
+    let reference = source.reference.as_deref().unwrap_or("");
+    if source.kind != "Source" {
+        return Ok(base.join(reference));
+    }
+    let mut path = base.canonicalize().map_err(|e| e.to_string())?;
+    for component in Path::new(reference).components() {
+        match component {
+            std::path::Component::ParentDir => {
+                path.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => path.push(other),
+        }
+    }
+    Ok(path)
 }
 
 fn copy_init_tree(source: &Path, destination: &Path) -> Result<(), String> {
@@ -805,6 +828,7 @@ mod tests {
         std::fs::create_dir_all(root.join(".noko/workflow-packages")).unwrap();
         std::fs::write(root.join(".noko/workflow-packages/registries.json"), r#"{"registries":[{"id":"local","url":"https://github.com/example/registry","localPath":"registry"}]}"#).unwrap();
         let ctx = Composition {
+            parity_overrides: Default::default(),
             env: Default::default(),
             home: root.clone(),
             cwd: root.clone(),
@@ -818,7 +842,7 @@ mod tests {
                     ["update", "fixture"].as_slice(),
                 ] {
                     let argv: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-                    let result = super::super::parse(&argv)
+                    let result = super::super::parse(&argv, "package")
                         .unwrap()
                         .execute(&ctx, CancellationToken::new())
                         .await;

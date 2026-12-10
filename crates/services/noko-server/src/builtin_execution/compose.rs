@@ -90,6 +90,7 @@ where
             || grants.media.is_some()
             || grants.home_assistant.is_some()
             || grants.typesafe.is_some()
+            || grants.openrouter_decisions.is_some()
             || !grants.sdk_workers.is_empty()
             || web_collect)
             && self
@@ -185,6 +186,12 @@ where
         let builtins: Arc<dyn noko_adapter::workflow_plugin::BuiltinWorkflow> = if let Some(grant) =
             &grants.media
         {
+            if grant.validate_credentials().is_err() {
+                return Err(ExecutionRejection {
+                    code: "MEDIA_CREDENTIAL_INVALID".into(),
+                    message: "Media provider credential is invalid".into(),
+                });
+            }
             if !grant.valid() || p.timeout.is_zero() {
                 return Err(invalid());
             }
@@ -249,7 +256,7 @@ where
                     noko_fsafe::Root::open(&grant.output_root, true, None)
                         .map_err(|_| invalid())?,
                 ),
-                cache: media::Cache::new(&authority_path, scope).map_err(|_| invalid())?,
+                cache: Arc::new(media::Cache::new(&authority_path, scope).map_err(|_| invalid())?),
                 grant_identity,
                 #[cfg(unix)]
                 tools: tool_pins,
@@ -317,12 +324,17 @@ where
                 builtins
             };
         let builtins: Arc<dyn noko_adapter::workflow_plugin::BuiltinWorkflow> =
-            Arc::new(typesafe_binding::TypeSafeHost {
+            Arc::new(decision_host::DecisionHost {
                 workflow_id: id.clone(),
-                grant: grants.typesafe.clone().map(|mut grant| {
+                typesafe: grants.typesafe.clone().map(|mut grant| {
                     grant.timeout = grant.timeout.min(p.timeout);
                     grant
                 }),
+                openrouter: grants.openrouter_decisions.clone().map(|mut grant| {
+                    grant.timeout = grant.timeout.min(p.timeout);
+                    grant
+                }),
+                clock: p.clock.clone(),
                 transport: p.sdk_transport.clone(),
                 fallback: builtins,
             });
@@ -408,6 +420,13 @@ where
                 },
             )?,
         });
+        let builtins = local_git::bind_cancellation(
+            grants.local_git.as_ref(),
+            &id,
+            grants.git_commit.is_none(),
+            grants.git_transport.is_none(),
+            builtins,
+        );
         Ok(OwnedWorkflowPluginAdapter {
             workflow_id: id.clone(),
             stores: p.stores.clone(),
@@ -431,7 +450,16 @@ where
                 workflow,
                 self.workflow_catalog.as_ref(),
                 &p.store,
-            ),
+            )
+            .or_else(|| {
+                local_git::bind_commit(
+                    grants.local_git.as_ref(),
+                    owner.map(|owner| owner.as_str()),
+                    origin,
+                    workflow,
+                    &p.store,
+                )
+            }),
             git_transport: git_commit::bind_transport(
                 grants.git_transport.as_ref(),
                 owner.map(|owner| owner.as_str()),
@@ -442,7 +470,15 @@ where
                 workflow,
                 self.workflow_catalog.as_ref(),
                 &p.store,
-            ),
+            )
+            .or_else(|| {
+                local_git::bind_push(
+                    grants.local_git.as_ref(),
+                    owner.map(|owner| owner.as_str()),
+                    workflow,
+                    &p.store,
+                )
+            }),
             caller_ceiling: grants.caller_ceiling.clone(),
             timeout: p.timeout,
         })

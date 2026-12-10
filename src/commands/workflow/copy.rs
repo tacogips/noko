@@ -155,7 +155,7 @@ impl Invocation for CopyWorkflow {
                     let bytes = std::fs::read(&definition).map_err(|e| e.to_string())?;
                     let mut value: serde_json::Value =
                         serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-                    value["id"] = serde_json::Value::String(self.name.clone());
+                    rename_definition(&mut value, &self.name)?;
                     std::fs::write(
                         &definition,
                         serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?,
@@ -193,5 +193,32 @@ impl Invocation for CopyWorkflow {
                 }
             }
         })
+    }
+}
+
+/// Give a copied definition its new id. `workflowId` is the Riela spelling and
+/// a reader alias of `id`, so keeping both would leave an unreadable file.
+fn rename_definition(value: &mut serde_json::Value, name: &str) -> Result<(), String> {
+    let object = value
+        .as_object_mut()
+        .ok_or("workflow definition must be a JSON object")?;
+    object.remove("workflowId");
+    object.insert("id".into(), serde_json::Value::String(name.to_owned()));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rename_definition;
+
+    #[test]
+    fn renaming_replaces_the_riela_id_alias() {
+        let mut value = serde_json::json!({"workflowId": "template", "description": "d"});
+        rename_definition(&mut value, "created").unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"id": "created", "description": "d"})
+        );
+        assert!(rename_definition(&mut serde_json::json!([]), "created").is_err());
     }
 }

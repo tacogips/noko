@@ -10,6 +10,25 @@ pub struct HostCommitIdentity {
 }
 
 impl HostCommitIdentity {
+    /// The identity a repository's own configuration declares. The caller must
+    /// pass the values of that repository's `user.name` and `user.email`
+    /// unchanged; a missing or empty value is an error, never a default.
+    pub fn from_repository_config(
+        name: &str,
+        email: &str,
+        unix_seconds: u64,
+    ) -> Result<Self, GrantCandidateError> {
+        if email.is_empty()
+            || email.len() > 254
+            || email
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>'))
+        {
+            return Err(GrantCandidateError);
+        }
+        Self::new(name, Some(email), unix_seconds)
+    }
+
     pub(crate) fn new(
         name: &str,
         email: Option<&str>,

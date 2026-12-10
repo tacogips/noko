@@ -94,6 +94,7 @@ fn source(fake: Arc<Fake>) -> Arc<WebhookySource> {
         include_fetched: false,
         read_only: false,
         receipts: None,
+        event_root: None,
         runner: fake,
     })
 }

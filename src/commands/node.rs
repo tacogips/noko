@@ -121,6 +121,19 @@ impl Invocation for NodeCommand {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(async move {
+            if self.action == "install" {
+                let source = self.source.as_deref().or(self.operand.as_deref());
+                if source.is_some_and(|path| {
+                    let path = ctx.cwd.join(path);
+                    path.join("noko-package.json").is_file()
+                        || path.join("riela-package.json").is_file()
+                }) {
+                    eprintln!(
+                        "workflow packages must be installed with noko package install <path>"
+                    );
+                    return ExitStatus::Usage;
+                }
+            }
             match self.run(ctx, &cancel).await {
                 Ok(()) => ExitStatus::Success,
                 Err(e) => {
@@ -154,8 +167,8 @@ impl NodeCommand {
             };
             let store =
                 noko_plugin::registry::PluginStore::create(&root).map_err(|e| e.to_string())?;
-            let admission =
-                crate::composition::execution::host::plugin_admission().map_err(|e| e.message)?;
+            let admission = crate::composition::execution::host::plugin_admission(&ctx.home)
+                .map_err(|e| e.message)?;
             let discovered_source = if self.source.is_none() && self.registry.is_some() {
                 let client = noko_pkg::search::registry_http_client();
                 let discovery =
@@ -255,7 +268,7 @@ impl NodeCommand {
                 }
                 let store =
                     noko_plugin::registry::PluginStore::open(&root).map_err(|e| e.to_string())?;
-                let admission = crate::composition::execution::host::plugin_admission()
+                let admission = crate::composition::execution::host::plugin_admission(&ctx.home)
                     .map_err(|e| e.message)?;
                 let snapshot = store.read().map_err(|e| e.to_string())?;
                 let lifecycle = noko_plugin::lifecycle::PluginLifecycle::new(&store, &admission);
@@ -328,10 +341,7 @@ impl NodeCommand {
             }
         }
         if self.output == "json" {
-            println!(
-                "{}",
-                serde_json::to_string(&ids).map_err(|e| e.to_string())?
-            );
+            println!("{}", serde_json::json!({"nodes": ids}));
         } else {
             if self.output == "table" {
                 println!("{:<40} TYPE", "ACTION ID");

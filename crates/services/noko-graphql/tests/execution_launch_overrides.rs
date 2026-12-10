@@ -82,20 +82,40 @@ struct Factory {
     output: Arc<Output>,
     authored: Option<Value>,
     seen: Arc<Mutex<Option<NodePayloads>>>,
+    instance_drift: Arc<std::sync::atomic::AtomicU8>,
 }
 impl ExecutionFactory for Factory {
+    fn resolve_with_instance_digest(
+        &self,
+        name: &str,
+        instance: Option<&str>,
+    ) -> Result<(TrustedWorkflow, Option<String>), ExecutionRejection> {
+        let workflow = self.resolve(name, instance)?;
+        let digest = instance.map(|_| {
+            if self
+                .instance_drift
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 1
+            {
+                "b".repeat(64)
+            } else {
+                "a".repeat(64)
+            }
+        });
+        Ok((workflow, digest))
+    }
     fn resolve(
         &self,
         name: &str,
         instance: Option<&str>,
     ) -> Result<TrustedWorkflow, ExecutionRejection> {
-        if name != "trusted" || instance.is_some() {
+        if name != "trusted" || instance.is_some_and(|name| name != "instance") {
             return Err(ExecutionRejection {
                 code: "NOT_FOUND".into(),
                 message: "Unknown workflow".into(),
             });
         }
-        Ok(TrustedWorkflow { name: "trusted".into(), definition: WorkflowDefinition::materialize(serde_json::from_value(json!({"id":"fixture", "nodes":[{"id":"start","kind":"projection"},{"id":"wait","kind":"projection"}], "transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"wait"}}]})).unwrap()).unwrap(), payloads: self.authored.clone().map(|p| NodePayloads::from([(NodeId::new("start").unwrap(), p)])).unwrap_or_default(), catalog: PluginCatalog::default(), actions: vec![], max_loop_iterations: 0 })
+        Ok(TrustedWorkflow { name: "trusted".into(), definition: WorkflowDefinition::materialize(serde_json::from_value(json!({"id":"fixture", "nodes":[{"id":"start","kind":"projection"},{"id":"wait","kind":"projection"}], "transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"wait"}}]})).unwrap()).unwrap(), payloads: self.authored.clone().map(|p| NodePayloads::from([(NodeId::new("start").unwrap(), p)])).unwrap_or_default(), catalog: PluginCatalog::default(), actions: vec![], max_loop_iterations: if instance.is_some() && self.instance_drift.load(std::sync::atomic::Ordering::SeqCst) == 2 { 42 } else { 0 } })
     }
     fn driver(
         &self,
@@ -137,6 +157,7 @@ struct Fixture {
     store: Arc<SqliteStore>,
     provider: SqliteExecutionProvider,
     seen: Arc<Mutex<Option<NodePayloads>>>,
+    instance_drift: Arc<std::sync::atomic::AtomicU8>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -158,11 +179,13 @@ impl Fixture {
         let store = Arc::new(SqliteStore::from_database(schema::open(&root).unwrap()));
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let seen = Arc::new(Mutex::new(None));
+        let instance_drift = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let factory = Arc::new(Factory {
             clock: clock.clone(),
             output: Arc::new(Output(Mutex::new(None))),
             authored,
             seen: seen.clone(),
+            instance_drift: instance_drift.clone(),
         });
         let provider = SqliteExecutionProvider::new(store.clone(), factory, clock)
             .with_execution_locks(registry)
@@ -172,6 +195,7 @@ impl Fixture {
             store,
             provider,
             seen,
+            instance_drift,
         }
     }
     async fn launch(
@@ -194,6 +218,7 @@ impl Drop for Fixture {
 }
 fn input() -> ExecuteWorkflowInput {
     ExecuteWorkflowInput {
+        topic: None,
         workflow_name: "trusted".into(),
         runtime_variables: None,
         instance_identity: None,
@@ -285,6 +310,7 @@ async fn entry_step_launch_starts_at_step() {
             output: Arc::new(Output(Mutex::new(None))),
             authored: None,
             seen: Arc::new(Mutex::new(None)),
+            instance_drift: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         }),
         clock,
     )
@@ -483,9 +509,16 @@ async fn rerun_inherits_launch_overrides() {
 }
 
 async fn interrupted_fixture() -> (Fixture, SessionId) {
+    interrupted_fixture_with_instance(false).await
+}
+
+async fn interrupted_fixture_with_instance(instance: bool) -> (Fixture, SessionId) {
     use noko_session::{SessionStatus, SessionStore};
     let fixture = Fixture::with_payload(Some(json!({"model":"original"})));
     let mut request = input();
+    if instance {
+        request.instance_identity = Some("instance".into());
+    }
     request.node_patch = Some(
         noko_graphql::registry::WorkflowJsonObject::new(json!({"start":{"model":"patched"}}))
             .unwrap(),
@@ -513,6 +546,82 @@ async fn interrupted_fixture() -> (Fixture, SessionId) {
     fixture.store.save(&snapshot).unwrap();
     *fixture.seen.lock().unwrap() = None;
     (fixture, id)
+}
+
+#[tokio::test]
+async fn instance_recovery_resumes_unchanged_and_rejects_missing_or_drifted_binding() {
+    use noko_graphql::execution::ResumeSessionInput;
+    for case in [
+        "unchanged",
+        "missing",
+        "digest",
+        "instance_digest_drift",
+        "instance_loop_drift",
+    ] {
+        let (fixture, id) = interrupted_fixture_with_instance(true).await;
+        if case == "instance_digest_drift" || case == "instance_loop_drift" {
+            fixture.instance_drift.store(
+                if case == "instance_digest_drift" {
+                    1
+                } else {
+                    2
+                },
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        } else if case == "missing" || case == "digest" {
+            let mut admission = fixture
+                .store
+                .load_owned_snapshot_with_admission(&id, "owner")
+                .unwrap()
+                .unwrap()
+                .admission
+                .unwrap();
+            if case == "missing" {
+                admission["instanceBinding"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("instanceDigest");
+            } else {
+                admission["instanceBinding"]["sha256"] = json!("wrong");
+            }
+            let bytes = serde_json::to_vec(&admission).unwrap();
+            fixture.store.transaction(|tx| { tx.connection().execute("UPDATE workflow_execution_admissions SET admission_json=?1 WHERE session_id=?2", (&bytes, id.as_str())).unwrap(); Ok(()) }).unwrap();
+        }
+        let before = fixture
+            .store
+            .load_owned_snapshot_with_admission(&id, "owner")
+            .unwrap()
+            .unwrap()
+            .snapshot;
+        let result = fixture
+            .provider
+            .resume_session(
+                &principal("owner"),
+                ResumeSessionInput {
+                    workflow_id: "fixture".into(),
+                    session_id: id.to_string(),
+                    manager_session_id: None,
+                },
+            )
+            .await;
+        if case == "unchanged" {
+            assert_eq!(result.unwrap().status.as_deref(), Some("completed"));
+        } else {
+            assert_eq!(
+                result.err().expect("tampered binding was accepted").code,
+                "SESSION_CONTROL_UNAVAILABLE",
+                "{case}"
+            );
+            assert!(fixture.seen.lock().unwrap().is_none());
+            let after = fixture
+                .store
+                .load_owned_snapshot_with_admission(&id, "owner")
+                .unwrap()
+                .unwrap()
+                .snapshot;
+            assert_eq!(before, after, "{case}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -550,7 +659,7 @@ async fn recovery_reapplies_launch_overrides() {
 async fn recovery_rejects_tampered_launch_overrides() {
     use noko_graphql::execution::ResumeSessionInput;
     use noko_session::SessionStore;
-    for tamper in ["sha", "admission", "witness", "marker"] {
+    for tamper in ["sha", "admission", "witness", "marker", "guard"] {
         let (fixture, id) = interrupted_fixture().await;
         if matches!(tamper, "sha" | "admission") {
             let mut admission = fixture
@@ -572,6 +681,8 @@ async fn recovery_rejects_tampered_launch_overrides() {
             if tamper == "witness" {
                 snapshot.metadata["_nokoRecoveryWitness"]["launchOverrides"]["maxConcurrency"] =
                     json!(2);
+            } else if tamper == "guard" {
+                snapshot.metadata["_nokoDisableDefaultLoopGuard"] = json!(true);
             } else {
                 snapshot
                     .metadata
@@ -593,6 +704,56 @@ async fn recovery_rejects_tampered_launch_overrides() {
             )
             .await;
         assert!(result.is_err(), "tamper {tamper} was accepted");
+        assert!(fixture.seen.lock().unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn recovery_rejects_a_tampered_default_loop_guard_flag() {
+    use noko_graphql::execution::ResumeSessionInput;
+    use noko_session::{SessionStatus, SessionStore};
+    const GUARD: &str = "_nokoDisableDefaultLoopGuard";
+    // (launched with the guard disabled, tampered value)
+    for (disabled, tampered) in [
+        (false, Some(json!(true))),
+        (true, None),
+        (true, Some(json!(false))),
+    ] {
+        let fixture = Fixture::new();
+        let mut request = input();
+        if disabled {
+            // A disabled guard takes the ceiling budget, not a caller's.
+            request.max_steps = None;
+            request.disable_default_loop_guard = Some(true);
+        }
+        let id = fixture
+            .launch(request, ExecuteWorkflowOptionsInput::default())
+            .await;
+        let mut snapshot = fixture.store.load(&id).unwrap();
+        assert_eq!(snapshot.metadata.get(GUARD).is_some(), disabled);
+        snapshot.status = SessionStatus::Running;
+        snapshot.current_step_id = Some(StepId::new("wait").unwrap());
+        snapshot.executions.truncate(1);
+        snapshot.messages.clear();
+        let metadata = snapshot.metadata.as_object_mut().unwrap();
+        match tampered.clone() {
+            Some(value) => metadata.insert(GUARD.into(), value),
+            None => metadata.remove(GUARD),
+        };
+        fixture.store.save(&snapshot).unwrap();
+        *fixture.seen.lock().unwrap() = None;
+        let result = fixture
+            .provider
+            .resume_session(
+                &principal("owner"),
+                ResumeSessionInput {
+                    workflow_id: "fixture".into(),
+                    session_id: id.to_string(),
+                    manager_session_id: None,
+                },
+            )
+            .await;
+        assert!(result.is_err(), "{disabled} {tampered:?} was accepted");
         assert!(fixture.seen.lock().unwrap().is_none());
     }
 }

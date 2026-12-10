@@ -25,11 +25,6 @@ struct RecordingRunner {
 }
 impl RecordingRunner {
     fn prepare(&self, mut spec: noko_procrun::CommandSpec) -> noko_procrun::CommandSpec {
-        if std::env::var("NOKO_MEDIA_SMOKE_RUNTIME").as_deref() == Ok("podman")
-            && std::env::var("NOKO_MEDIA_SMOKE_CGROUPFS").as_deref() == Ok("1")
-        {
-            spec.args.insert(0, "--cgroup-manager=cgroupfs".into());
-        }
         if self.slow_input.load(std::sync::atomic::Ordering::SeqCst)
             && spec.args.iter().any(|arg| arg == "run")
         {
@@ -201,6 +196,12 @@ impl Smoke {
                     ..Default::default()
                 },
             )
+            .unwrap()
+            .with_cgroup_manager(if runtime == ContainerRuntime::Podman {
+                Some(noko_sandbox::CgroupManager::Cgroupfs)
+            } else {
+                None
+            })
             .unwrap()
             .with_docker_host(if runtime == ContainerRuntime::Docker {
                 std::env::var("DOCKER_HOST").ok()

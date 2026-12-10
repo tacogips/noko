@@ -245,6 +245,7 @@ mod tests {
                 step: serde_json::from_value(serde_json::json!({"id":"step","nodeId":"node"}))
                     .unwrap(),
                 plugin_target: Some(target),
+                agent_model: None,
             };
             for authority in [Some(&identity), None] {
                 execute_plugin_for_workflow(

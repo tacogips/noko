@@ -1,7 +1,7 @@
 # IMPL-03B-CONT Wave 3: Apple Tier Isolation, Standalone Binaries & Linked-CLI Plist Gate
 
 **Plan ID**: `p3b-13f-apple-tiers-bins`
-**Status**: Ready
+**Status**: In Progress
 **Parent Plan**: `impl-plans/active/p3b-13-apple-macos.md`
 **Depends On**: `["p3b-13a-apple-foundation", "p3b-13b-apple-gql-schema-cli-core", "p3b-13c-apple-permissions-calendar-phone", "p3b-13d-apple-notes-mail-clock", "p3b-13e-apple-notifications-bundle"]`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§1.4, §6.1–§6.2, §9.2); `design-docs/specs/decisions.md` (`D16`)
@@ -81,3 +81,30 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B-CONT` Wave 3.
+
+### Session: 2026-12-03 (P11-FIX-BIN-APPLE)
+- **Status**: In progress; partial standalone entrypoints and shared CLI dispatch added for help, version, configuration validation, and reader permission denial.
+- **Blockers**: GraphQL, schema, read/write registries, permissions, phone, and multiple domain crates are empty scaffolds. Their production backends and the hidden audio commands remain to be implemented; native command dispatch is fail-closed and is not complete. The full plan criteria remain unchecked.
+- **Verification**: See `target/IMPL-07/evidence/P11-FIX-BIN-APPLE/` for this slice's command logs and exit statuses. Non-macOS execution requires a Linux runner.
+
+### Session: 2026-12-03 (P11 review repair)
+- Wired cache pruning and signed file downloads through the existing filestore, and routed permissions through an injected native capability adapter. Help now identifies each tier and lists available commands; tests cover fixtures, config errors, tier gating, and native dispatch without prompting.
+- The existing macOS native adapter still returns `NATIVE_FAILURE` for permission status and does not implement permission requests; completing the upstream native implementation remains outstanding. GraphQL, schema, registries, and audio helpers remain dependent on other unfinished slices.
+- The `noko-verify` guest is aarch64 and lacks Cargo, mise, and the checkout; Linux tests were not executed (`target/IMPL-07/evidence/P11-FIX-BIN-APPLE/linux-guest.log`, exit 1). The Linux x86_64 verification remains open.
+- The linked-CLI metadata gate passed with a manually copied canonical plist template (`plist-link.log`, `plist-inspect.log`); automated staging and the binary reference to the canonical constant remain open.
+- Scoped verification evidence is under `target/IMPL-07/evidence/P11-FIX-BIN-APPLE/`; see individual logs for exact commands and exit statuses. This plan remains In Progress.
+
+### Session: 2026-12-03 (P11 second review repair)
+- Added the full binary's reference to the notifier-helper canonical plist, plus a signed download fixture and a precise native failure assertion. Hakari generation and verification passed.
+- Re-ran the notifier-helper and release-unit tests (`plist-stage.log`, exit 0), but they do not stage the plist: its timestamp remained unchanged. The target-directory link and plist inspection passed using the previously manually staged template (`plist-link-target-dir.log`, `plist-inspect-target-dir.log`); automated staging remains an upstream gap.
+- Re-ran scoped checks, architecture tests, release builds and smoke tests after the final source edit; see `target/IMPL-07/evidence/P11-FIX-BIN-APPLE/` for commands and exit statuses. Linux execution and the other incomplete Apple slices remain open.
+
+### Session: 2026-12-03 (P11-PLUG-APPLE-CLI-BINS)
+- Implemented tier-aware GraphQL and schema dispatch, production binary composition, and mailbox-safe identifiers and scoped cursors. Reader mutation and hidden-command gates and full fake mutation coverage were exercised.
+- Evidence: `target/IMPL-07/evidence/P11-PLUG-APPLE-CLI-BINS/summary.md`. Formatting, strict clippy, 116 Apple-only tests, architecture, release build, smoke, plist link and inspection passed. The combined suite and plist staging command remain blocked by the `noko-release-units::release::incremental_catalog_and_tier_bindings` workspace catalog assertion; the helper staging test passed and the plist freshness check passed separately.
+- Linux x86_64 verification remains unexecuted; the available Lima guest is aarch64 and lacks the required toolchain and checkout. Completion criteria remain open.
+
+### Session: 2026-12-03 (P11 CLI review repair)
+- Added positional global flag and terminator coverage, GraphQL input cases, reader composition mutation gates, and a full-tier fake data mutation.
+- The Apple-only suite passed 120 tests; formatting, strict clippy, architecture, release, smoke, plist linking and inspection, hygiene and freshness passed. The combined suite and plist-stage still fail the release-unit workspace catalog assertion; helper staging and plist freshness passed separately. See `target/IMPL-07/evidence/P11-PLUG-APPLE-CLI-BINS/summary.md`.
+- Linux x86_64 verification remains unexecuted; the available guest is aarch64 and lacks the toolchain and checkout. Completion criteria remain open.

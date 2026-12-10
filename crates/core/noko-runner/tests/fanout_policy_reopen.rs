@@ -121,6 +121,7 @@ impl StepExecutionDriver for Driver {
                 target_step_id: StepId::new("work").unwrap(),
                 external: None,
                 read_only: self.concurrent_fail_fast,
+                cross_workflow: false,
             }),
         })
     }

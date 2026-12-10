@@ -1,21 +1,24 @@
 //! Trusted, side-effect-free admission of external fanout callees.
+#[path = "external_nested.rs"]
+pub(crate) mod external_nested;
+
 use crate::{
     preflight::{PreflightRequest, ValidatedRun},
     runner::{
         WorkflowRunner,
         dispatch::MonitoredOutput,
         execution::{
-            GitAttemptFuture, OwnedPluginExecution, PublishedStepRoute, SequentialRun,
-            SequentialRunError, StagedStepOutput, StepExecutionDriver, StepFailure,
+            CalleeLaunchLimits, GitAttemptFuture, OwnedPluginExecution, PublishedStepRoute,
+            SequentialRun, SequentialRunError, StagedStepOutput, StepExecutionDriver, StepFailure,
             StepPublication, validate_timeout_routes,
         },
-        fanout_support::{read_only_chain, unsupported_local_fanout},
+        fanout_support::{read_only_chain, read_only_detail, unsupported_local_fanout},
     },
 };
 use noko_session::{ExecutionId, FailureKind, SessionId, SessionSnapshot, StepExecution};
 use noko_workflow::{
     fanout::FanoutDeclaration,
-    model::{StepId, TransitionTarget, WorkflowDefinition, WorkflowId},
+    model::{StepId, WorkflowDefinition, WorkflowId},
     validate::{NodePayloads, ValidatedStep, ValidatedWorkflow, ValidationContext},
 };
 use serde_json::Value;
@@ -99,10 +102,41 @@ pub struct ResolvedCallee {
     pub history: (Value, Value),
     pub driver: Arc<dyn StepExecutionDriver>,
 }
+/// The declaration that stands for a `toWorkflowId` transition in the journal.
+pub(crate) fn cross_workflow_declaration() -> FanoutDeclaration {
+    FanoutDeclaration {
+        group_id: Some(noko_session::CROSS_WORKFLOW_GROUP.into()),
+        ..Default::default()
+    }
+}
 pub fn callee_digest(def: &WorkflowDefinition, payloads: &NodePayloads) -> String {
-    noko_session::dispatch_digest(
-        &serde_json::json!({"workflow": def.authored(), "payloads": payloads}),
-    )
+    let mut pinned = serde_json::json!({"workflow": def.authored(), "payloads": payloads});
+    normalize_snapshot_paths(&mut pinned);
+    noko_session::dispatch_digest(&pinned)
+}
+/// An installed callee's scripts are captured into a freshly named snapshot
+/// directory on every load, so that name cannot take part in the pin.
+fn normalize_snapshot_paths(value: &mut serde_json::Value) {
+    const PREFIX: &str = "noko-temporary-snapshot-";
+    match value {
+        serde_json::Value::String(text) if text.starts_with('/') && text.contains(PREFIX) => {
+            let parts: Vec<_> = text
+                .split('/')
+                .map(|part| match part.strip_prefix(PREFIX) {
+                    Some(name)
+                        if name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                    {
+                        PREFIX
+                    }
+                    _ => part,
+                })
+                .collect();
+            *text = parts.join("/");
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(normalize_snapshot_paths),
+        serde_json::Value::Object(map) => map.values_mut().for_each(normalize_snapshot_paths),
+        _ => {}
+    }
 }
 fn blocked(message: impl Into<String>) -> SequentialRunError {
     SequentialRunError::Step(StepFailure {
@@ -119,9 +153,11 @@ pub(crate) fn admit_callee(
     caller: &WorkflowId,
     parent: Option<&SessionId>,
     decl: &FanoutDeclaration,
+    cross_workflow: bool,
     callee_id: &WorkflowId,
     entry: &StepId,
     default_step_timeout_ms: Option<u64>,
+    limits: CalleeLaunchLimits,
 ) -> Result<ResolvedCallee, SequentialRunError> {
     admit_callee_with_pin(
         runner,
@@ -129,9 +165,11 @@ pub(crate) fn admit_callee(
         caller,
         parent,
         decl,
+        cross_workflow,
         callee_id,
         entry,
         default_step_timeout_ms,
+        limits,
         None,
     )
     .map_err(|error| match error {
@@ -146,9 +184,11 @@ fn admit_callee_with_pin(
     caller: &WorkflowId,
     parent: Option<&SessionId>,
     decl: &FanoutDeclaration,
+    cross_workflow: bool,
     callee_id: &WorkflowId,
     entry: &StepId,
     default_step_timeout_ms: Option<u64>,
+    limits: CalleeLaunchLimits,
     expected_pin: Option<&noko_session::PinnedCallee>,
 ) -> Result<ResolvedCallee, SequentialRunError> {
     let callee = resolver
@@ -179,13 +219,15 @@ fn admit_callee_with_pin(
             .map_err(|_| blocked("external_callee_invalid"))?,
         serde_json::to_value(&callee.payloads).map_err(|_| blocked("external_callee_invalid"))?,
     );
-    let max_loop_iterations = callee
-        .definition
-        .authored()
-        .attributes
-        .get("maxLoopIterations")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    // Only a cross-workflow callee inherits the launch overrides.
+    let limits = if cross_workflow {
+        limits
+    } else {
+        CalleeLaunchLimits::default()
+    };
+    let max_loop_iterations = limits
+        .max_loop_iterations
+        .unwrap_or_else(|| callee.definition.effective_loop_limit());
     let run = runner
         .prepare(
             PreflightRequest {
@@ -194,31 +236,24 @@ fn admit_callee_with_pin(
                 fresh: true,
                 resume: false,
                 rerun: false,
-                max_steps: None,
+                max_steps: limits.max_steps,
                 max_loop_iterations,
                 stall_recovery: None,
-                supports_live_cross_workflow: false,
+                // Every callee may call further workflows, as in Riela. A
+                // declaration that needs a read-only proof still refuses a
+                // callee with a call, below.
+                supports_live_cross_workflow: true,
             },
             &resolver.validation_context(),
         )
         .map_err(|_| blocked("external_callee_preflight"))?;
-    if run
-        .workflow
-        .definition
-        .transitions()
-        .iter()
-        .any(|t| !matches!(t.target, TransitionTarget::Local { .. }))
-    {
-        return Err(blocked("external_callee_nested_dispatch"));
-    }
     if !run.workflow.steps.iter().any(|step| &step.step.id == entry) {
         return Err(blocked("external_callee_missing_entry"));
     }
-    if let Some(reason) = unsupported_local_fanout(
-        decl,
-        read_only_chain(&run.workflow, &callee.payloads, entry, None),
-    ) {
-        return Err(blocked(reason));
+    let proof = read_only_chain(&run.workflow, &callee.payloads, entry, None);
+    if let Some(reason) = unsupported_local_fanout(decl, proof.is_ok()) {
+        let detail = read_only_detail(reason, &proof);
+        return Err(blocked(format!("{reason}{detail}")));
     }
     let pin = noko_session::PinnedCallee {
         workflow_id: callee_id.clone(),
@@ -252,7 +287,9 @@ pub(crate) fn resolve_pinned(
     caller: &WorkflowId,
     parent: &SessionId,
     decl: &FanoutDeclaration,
+    cross_workflow: bool,
     timeout: Option<u64>,
+    limits: CalleeLaunchLimits,
 ) -> Result<ResolvedCallee, SequentialRunError> {
     let resolved = admit_callee_with_pin(
         runner,
@@ -260,9 +297,11 @@ pub(crate) fn resolve_pinned(
         caller,
         Some(parent),
         decl,
+        cross_workflow,
         &pin.workflow_id,
         &pin.entry_step_id,
         timeout,
+        limits,
         Some(pin),
     )?;
     if resolved.pin != *pin {
@@ -275,39 +314,47 @@ pub(crate) fn admit_entry(
     workflow: &ValidatedWorkflow,
     runtime: &SequentialRun<'_>,
 ) -> Result<(), SequentialRunError> {
-    for edge in workflow.definition.transitions() {
-        if let TransitionTarget::Fanout {
-            fanout_decl,
-            external_workflow_id: Some(id),
-            target_step_id,
-            ..
-        } = &edge.target
-        {
-            let resolver = runtime
-                .driver
-                .external_callees()
-                .ok_or_else(|| blocked("external fanout requires a trusted callee resolver"))?;
-            admit_callee(
-                runner,
-                resolver,
-                &workflow.definition.authored().id,
-                None,
-                fanout_decl,
-                id,
-                target_step_id,
-                runtime.default_step_timeout_ms,
-            )?;
-        }
-    }
-    Ok(())
+    admit_launch_callees(
+        runner,
+        workflow,
+        runtime.driver.external_callees(),
+        runtime.default_step_timeout_ms,
+    )
+}
+
+/// Run callee preflight, entry and timeout-route admission for every statically
+/// reachable callee. It has no side effects, so a host calls it before it creates
+/// a session; the runner repeats it before the first step.
+pub fn admit_launch_callees(
+    runner: &WorkflowRunner,
+    workflow: &ValidatedWorkflow,
+    resolver: Option<&dyn ExternalCalleeResolver>,
+    timeout: Option<u64>,
+) -> Result<(), SequentialRunError> {
+    external_nested::admit_graph(runner, workflow, resolver, timeout)
 }
 pub struct WithExternalCallees<D> {
     pub inner: D,
     pub resolver: Arc<dyn ExternalCalleeResolver>,
 }
 impl<D: StepExecutionDriver> StepExecutionDriver for WithExternalCallees<D> {
+    fn end_session_run(&self, session: &noko_session::SessionId) {
+        self.inner.end_session_run(session);
+    }
+    fn is_monitored_route(&self, step: &ValidatedStep) -> bool {
+        self.inner.is_monitored_route(step)
+    }
+    fn is_native_route(&self, step: &ValidatedStep) -> bool {
+        self.inner.is_native_route(step)
+    }
+    fn fanout_workspace_root(&self) -> Option<&std::path::Path> {
+        self.inner.fanout_workspace_root()
+    }
     fn external_callees(&self) -> Option<&dyn ExternalCalleeResolver> {
         Some(&*self.resolver)
+    }
+    fn callee_launch_limits(&self) -> CalleeLaunchLimits {
+        self.inner.callee_launch_limits()
     }
     fn max_fanout_concurrency(&self) -> usize {
         self.inner.max_fanout_concurrency()
@@ -364,6 +411,16 @@ impl<D: StepExecutionDriver> StepExecutionDriver for WithExternalCallees<D> {
         self.inner
             .execute_claimed_owned(step, snapshot, execution_id, cancel, owned, claim)
     }
+    fn record_git_route(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution_id: &ExecutionId,
+        claim: &dyn noko_session::ClaimedSessionStore,
+    ) -> Result<(), StepFailure> {
+        self.inner
+            .record_git_route(step, snapshot, execution_id, claim)
+    }
     fn git_attempt_request(
         &self,
         step: &ValidatedStep,
@@ -381,6 +438,18 @@ impl<D: StepExecutionDriver> StepExecutionDriver for WithExternalCallees<D> {
     ) -> GitAttemptFuture<'a> {
         self.inner
             .execute_git_attempt(step, snapshot, record, cancel)
+    }
+    fn execute_with_stall_policy<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        execution_id: &'a ExecutionId,
+        cancel: CancellationToken,
+        output: Option<&'a dyn MonitoredOutput>,
+        policy: &'a noko_workflow::model::policy::ResolvedStallPolicy,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        self.inner
+            .execute_with_stall_policy(step, snapshot, execution_id, cancel, output, policy)
     }
     fn execute_with_publication<'a>(
         &'a self,
@@ -417,6 +486,194 @@ impl<D: StepExecutionDriver> StepExecutionDriver for WithExternalCallees<D> {
     ) -> Result<StepPublication, String> {
         self.inner.publish_step(step, snapshot, execution)
     }
+}
+/// Preserves the caller's resolver capability while running a pinned child.
+pub(crate) struct BorrowedExternalCallees<'a> {
+    pub inner: &'a dyn StepExecutionDriver,
+    pub resolver: &'a dyn ExternalCalleeResolver,
+    /// The caller's launch overrides, which a callee driver does not hold.
+    pub limits: CalleeLaunchLimits,
+}
+impl StepExecutionDriver for BorrowedExternalCallees<'_> {
+    fn end_session_run(&self, session: &noko_session::SessionId) {
+        self.inner.end_session_run(session);
+    }
+    fn callee_launch_limits(&self) -> CalleeLaunchLimits {
+        self.limits
+    }
+    fn is_monitored_route(&self, step: &ValidatedStep) -> bool {
+        self.inner.is_monitored_route(step)
+    }
+    fn is_native_route(&self, step: &ValidatedStep) -> bool {
+        self.inner.is_native_route(step)
+    }
+    fn fanout_workspace_root(&self) -> Option<&std::path::Path> {
+        self.inner.fanout_workspace_root()
+    }
+    fn external_callees(&self) -> Option<&dyn ExternalCalleeResolver> {
+        Some(self.resolver)
+    }
+    fn max_fanout_concurrency(&self) -> usize {
+        self.inner.max_fanout_concurrency()
+    }
+    fn history_input(&self, step: &ValidatedStep, snapshot: &SessionSnapshot) -> Option<Value> {
+        self.inner.history_input(step, snapshot)
+    }
+    fn requires_teardown_proof(&self) -> bool {
+        self.inner.requires_teardown_proof()
+    }
+    fn requires_step_teardown_proof(&self, step: &ValidatedStep) -> bool {
+        self.inner.requires_step_teardown_proof(step)
+    }
+    fn supports_step_timeout(&self, step: &ValidatedStep) -> bool {
+        self.inner.supports_step_timeout(step)
+    }
+    fn supports_workflow_step_timeout(
+        &self,
+        workflow: &ValidatedWorkflow,
+        step: &ValidatedStep,
+    ) -> bool {
+        self.inner.supports_workflow_step_timeout(workflow, step)
+    }
+    fn execute_and_validate<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        execution_id: &'a ExecutionId,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        self.inner
+            .execute_and_validate(step, snapshot, execution_id, cancel)
+    }
+    fn execute_owned<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        execution_id: &'a ExecutionId,
+        cancel: CancellationToken,
+        owned: Option<&'a OwnedPluginExecution>,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        self.inner
+            .execute_owned(step, snapshot, execution_id, cancel, owned)
+    }
+    fn execute_claimed_owned<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        execution_id: &'a ExecutionId,
+        cancel: CancellationToken,
+        owned: Option<&'a OwnedPluginExecution>,
+        claim: Option<&'a dyn noko_session::ClaimedSessionStore>,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        Box::pin(async move {
+            record_callee_route(self.inner, step, snapshot, execution_id, claim)?;
+            self.inner
+                .execute_claimed_owned(step, snapshot, execution_id, cancel, owned, claim)
+                .await
+        })
+    }
+    fn record_git_route(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution_id: &ExecutionId,
+        claim: &dyn noko_session::ClaimedSessionStore,
+    ) -> Result<(), StepFailure> {
+        self.inner
+            .record_git_route(step, snapshot, execution_id, claim)
+    }
+    fn git_attempt_request(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution_id: &ExecutionId,
+    ) -> Result<Option<noko_session::GitAttemptRequest>, StepFailure> {
+        self.inner.git_attempt_request(step, snapshot, execution_id)
+    }
+    fn execute_git_attempt<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        record: &'a noko_session::GitAttemptRecord,
+        cancel: CancellationToken,
+    ) -> GitAttemptFuture<'a> {
+        self.inner
+            .execute_git_attempt(step, snapshot, record, cancel)
+    }
+    fn execute_with_stall_policy<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        execution_id: &'a ExecutionId,
+        cancel: CancellationToken,
+        output: Option<&'a dyn MonitoredOutput>,
+        policy: &'a noko_workflow::model::policy::ResolvedStallPolicy,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        self.inner
+            .execute_with_stall_policy(step, snapshot, execution_id, cancel, output, policy)
+    }
+    fn execute_with_publication<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        execution_id: &'a ExecutionId,
+        cancel: CancellationToken,
+        output: &'a dyn MonitoredOutput,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        self.inner
+            .execute_with_publication(step, snapshot, execution_id, cancel, output)
+    }
+    fn publish(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution: &StepExecution,
+    ) -> Result<Option<StepId>, String> {
+        self.inner.publish(step, snapshot, execution)
+    }
+    fn publish_route(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution: &StepExecution,
+    ) -> Result<PublishedStepRoute, String> {
+        self.inner.publish_route(step, snapshot, execution)
+    }
+    fn publish_step(
+        &self,
+        step: &ValidatedStep,
+        snapshot: &SessionSnapshot,
+        execution: &StepExecution,
+    ) -> Result<StepPublication, String> {
+        self.inner.publish_step(step, snapshot, execution)
+    }
+}
+/// Bind a monitored attempt of a cross-workflow callee to its pinned definition,
+/// so that recovery can authenticate the child history.
+fn record_callee_route(
+    driver: &dyn StepExecutionDriver,
+    step: &ValidatedStep,
+    snapshot: &SessionSnapshot,
+    execution: &ExecutionId,
+    claim: Option<&dyn noko_session::ClaimedSessionStore>,
+) -> Result<(), StepFailure> {
+    let Some(claim) = claim else {
+        return Ok(());
+    };
+    if !noko_session::records_callee_route(&snapshot.metadata) || !driver.is_monitored_route(step) {
+        return Ok(());
+    }
+    let unrecorded =
+        || StepFailure::from("unable to record cross-workflow callee route".to_owned());
+    let pins = external_nested::chain(snapshot).map_err(|_| unrecorded())?;
+    let pin = pins.last().ok_or_else(unrecorded)?;
+    claim
+        .record_route(
+            snapshot,
+            execution,
+            &noko_session::pinned_callee_route_identity(&pin.definition_digest),
+        )
+        .map_err(|_| unrecorded())
 }
 #[cfg(test)]
 #[path = "external_tests.rs"]

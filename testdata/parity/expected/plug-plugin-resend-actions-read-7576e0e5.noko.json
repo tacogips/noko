@@ -1,0 +1,5 @@
+{
+  "/steps/0/exit": 0,
+  "/steps/1/exit": 0,
+  "/steps/1/stdout": "Resend commands:\nemails get\nemails list\nemails attachments list\nemails attachments get\nreceiving get\nreceiving list\nreceiving attachments list\nreceiving attachments get\ndomains get\ndomains list\ndomains claim get\napi-keys list\nsegments get\nsegments list\naudiences get\naudiences list\ncontacts get\ncontacts list\ncontacts topics list\ncontacts segments list\ncontact-properties get\ncontact-properties list\ncontacts imports get\ncontacts imports list\nbroadcasts get\nbroadcasts list\ntemplates get\ntemplates list\ntopics get\ntopics list\nwebhooks get\nwebhooks list\nautomations get\nautomations list\nautomations runs list\nautomations runs get\nevents get\nevents list\nlogs get\nlogs list\noauth-grants list\nsuppressions get\nsuppressions list\n"
+}

@@ -2,7 +2,12 @@
 use noko_plugin_ganalytics_core::{secret::SecretValue, tiers::Tier};
 use noko_plugin_ganalytics_read::{
     account::{AccountResolver, DataSharingResolver},
-    catalog::account_catalog,
+    catalog::reader_catalog,
+    gtm_special,
+    lists::register_list_resolvers,
+    reports::register_report_resolvers,
+    singles::register_single_resolvers,
+    unsupported::register_unsupported_resolvers,
 };
 use noko_tool_kit::{EnvMap, catalog::OperationKind, graphql::ResolverMap};
 use std::sync::Arc;
@@ -14,7 +19,7 @@ async fn main() {
     let (status, output) = noko_plugin_ganalytics_cli::run(
         &args,
         &env,
-        account_catalog(),
+        reader_catalog(),
         Tier::Reader,
         env!("CARGO_PKG_VERSION"),
         |token| {
@@ -33,6 +38,27 @@ async fn main() {
                     cancel: tokio_util::sync::CancellationToken::new(),
                 }),
             );
+            register_report_resolvers(
+                &mut resolvers,
+                SecretValue::new(token.into()),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            register_single_resolvers(
+                &mut resolvers,
+                SecretValue::new(token.into()),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            register_list_resolvers(
+                &mut resolvers,
+                SecretValue::new(token.into()),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            gtm_special::register(
+                &mut resolvers,
+                SecretValue::new(token.into()),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            register_unsupported_resolvers(&mut resolvers);
             resolvers
         },
     )

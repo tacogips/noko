@@ -32,11 +32,29 @@ pub fn descendants_are_older(root: &Root, relative_path: &str, cutoff_ns: i128) 
     }
 }
 
+/// Total size of the regular files at or below a path, without following links.
+pub fn tree_bytes(root: &Root, relative_path: &str) -> u64 {
+    let Ok(stat) = root.stat_at(relative_path) else {
+        return 0;
+    };
+    match stat.info.kind {
+        FileKind::Regular => stat.info.size,
+        FileKind::Directory => root.names_at(relative_path).map_or(0, |names| {
+            names.iter().fold(0_u64, |total, name| {
+                total.saturating_add(tree_bytes(root, &format!("{relative_path}/{name}")))
+            })
+        }),
+        FileKind::Symlink | FileKind::Special => 0,
+    }
+}
+
 /// Outcome of scanning aged history and receipt entries.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct AgedCollectionReport {
     pub removed: Vec<String>,
     pub skipped: Vec<String>,
+    /// File bytes held by the removed entries.
+    pub removed_bytes: u64,
     /// Session payload deletion is reserved for terminal retention.
     pub removed_session_count: usize,
 }
@@ -86,7 +104,9 @@ fn collect_children(root: &Root, path: &str, cutoff: i128, report: &mut AgedColl
     };
     for name in names {
         let child = format!("{path}/{name}");
+        let bytes = tree_bytes(root, &child);
         if descendants_are_older(root, &child, cutoff) && root.remove_sealed_tree(&child).is_ok() {
+            report.removed_bytes = report.removed_bytes.saturating_add(bytes);
             report.removed.push(child);
         } else {
             report.skipped.push(child);

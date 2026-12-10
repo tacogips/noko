@@ -1,0 +1,35 @@
+id = "feat-workflow-validate-synthetic"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/workflow"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "validate", "synthetic-worker", "--workflow-definition-dir", "${fixture}/${product}", "--output", "json"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/events/0/valid"
+rule = "equivalent"
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2

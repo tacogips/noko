@@ -177,10 +177,27 @@ impl PluginStore {
     where
         E: From<RegistryError>,
     {
+        self.update_installed_and_finalize(update, |_, _| Ok(()))
+    }
+
+    pub(crate) fn update_installed_and_finalize<T, E>(
+        &self,
+        update: impl FnOnce(&Root, &mut RegistrySnapshot) -> Result<T, E>,
+        finalize: impl FnOnce(&Root, &RegistrySnapshot) -> Result<(), E>,
+    ) -> Result<T, E>
+    where
+        E: From<RegistryError>,
+    {
         let _lock = self.lock(LockMode::Exclusive)?;
         let original = self.read_locked()?;
         let mut snapshot = original.clone();
-        let result = update(&self.root, &mut snapshot)?;
+        let result = match update(&self.root, &mut snapshot) {
+            Ok(result) => result,
+            Err(error) => {
+                finalize(&self.root, &original)?;
+                return Err(error);
+            }
+        };
         self.require_current()?;
         if snapshot != original {
             let bytes = snapshot.encode(&self.path)?;
@@ -199,6 +216,7 @@ impl PluginStore {
             self.require_current()
                 .map_err(|error| RegistryError::PublicationUncertain(Box::new(error)))?;
         }
+        finalize(&self.root, &snapshot)?;
         Ok(result)
     }
 

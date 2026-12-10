@@ -20,7 +20,7 @@ use noko_runner::{
 use noko_sandbox::{ContainerInventory, EnvMap};
 use noko_session::{ExecutionId, SessionSnapshot, StepExecution};
 use noko_workflow::{
-    model::{NodeId, NodeKind, StepId},
+    model::{NodeId, NodeKind, StepId, WorkflowId},
     validate::{NodePayloads, ValidatedStep, ValidatedWorkflow},
 };
 use serde_json::Value;
@@ -36,7 +36,33 @@ pub struct NativeInputs {
 }
 
 pub trait NativeHost: Send + Sync + 'static {
+    /// Release resources owned by a terminal session.
+    fn complete_session(&self, _session: &noko_session::SessionId) {}
     fn inputs(&self, node: &NodeId) -> Result<NativeInputs, ExecutionRejection>;
+
+    /// Opt into unqualified lookup only for legacy hosts and test fixtures.
+    fn allow_legacy_unqualified_inputs(&self) -> bool {
+        false
+    }
+
+    /// Resolve trusted inputs in the context of the executing workflow.
+    fn inputs_for_workflow(
+        &self,
+        _workflow: &WorkflowId,
+        node: &NodeId,
+    ) -> Result<NativeInputs, ExecutionRejection> {
+        if self.allow_legacy_unqualified_inputs() {
+            self.inputs(node)
+        } else {
+            Err(invalid())
+        }
+    }
+
+    /// The local image the host built for a node that authors `container.build`.
+    /// Without one, binding rejects the node.
+    fn built_image(&self, _workflow: &WorkflowId, _node: &NodeId) -> Option<String> {
+        None
+    }
 
     /// Explicit host provision for the selected node's Linux container broker.
     /// A missing broker leaves Linux container dispatch fail-closed.
@@ -47,6 +73,18 @@ pub trait NativeHost: Send + Sync + 'static {
     ) -> Result<Option<Arc<noko_adapter::LinuxBroker>>, ExecutionRejection> {
         Ok(None)
     }
+    #[cfg(target_os = "linux")]
+    fn linux_broker_for_workflow(
+        &self,
+        _workflow: &WorkflowId,
+        node: &NodeId,
+    ) -> Result<Option<Arc<noko_adapter::LinuxBroker>>, ExecutionRejection> {
+        if self.allow_legacy_unqualified_inputs() {
+            self.linux_broker(node)
+        } else {
+            Ok(None)
+        }
+    }
     /// Explicit host provision for Apple Container dispatch.
     #[cfg(target_os = "macos")]
     fn apple_admission(
@@ -54,6 +92,18 @@ pub trait NativeHost: Send + Sync + 'static {
         _node: &NodeId,
     ) -> Result<Option<Arc<noko_sandbox::AppleContainerAdmission>>, ExecutionRejection> {
         Ok(None)
+    }
+    #[cfg(target_os = "macos")]
+    fn apple_admission_for_workflow(
+        &self,
+        _workflow: &WorkflowId,
+        node: &NodeId,
+    ) -> Result<Option<Arc<noko_sandbox::AppleContainerAdmission>>, ExecutionRejection> {
+        if self.allow_legacy_unqualified_inputs() {
+            self.apple_admission(node)
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -77,7 +127,7 @@ impl NativeDispatchFactory {
     fn bind(
         &self,
         nodes: &[NodeId],
-        _workflow: &ValidatedWorkflow,
+        workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
         mut monitored: MonitoredDriver,
     ) -> Result<MonitoredDriver, ExecutionRejection> {
@@ -90,9 +140,26 @@ impl NativeDispatchFactory {
             let MonitoredKind::Stdio { executor, .. } = &mut config.kind else {
                 return Err(invalid());
             };
-            let inputs = self.host.inputs(node_id)?;
+            let workflow_id = &workflow.definition.authored().id;
+            let inputs = self.host.inputs_for_workflow(workflow_id, node_id)?;
+            // Bind what provisioning admitted: the built image, if any, and
+            // `defaults.containerRuntime` applied.
+            let mut provisioned = payload.clone();
+            if let Some(tag) = self.host.built_image(workflow_id, node_id) {
+                noko_sandbox::image_build::apply_built_image(&mut provisioned, &tag);
+            }
+            let payload = &noko_workflow::container_defaults::effective_container_payload(
+                &workflow.definition.authored().defaults,
+                &provisioned,
+            )
+            .map_err(|message| ExecutionRejection {
+                code: "INVALID_EXECUTION".into(),
+                message,
+            })?;
             #[cfg(target_os = "macos")]
-            let admission = self.host.apple_admission(node_id)?;
+            let admission = self
+                .host
+                .apple_admission_for_workflow(workflow_id, node_id)?;
             #[cfg(target_os = "macos")]
             let result = match admission {
                 Some(admission) => noko_adapter::bind_native_node_with_apple_admission(
@@ -121,10 +188,16 @@ impl NativeDispatchFactory {
                     code: "INVALID_EXECUTION".into(),
                     message: "Apple Container is not admitted".into(),
                 },
+                NativeBindError::ConflictingContainerSelectors => ExecutionRejection {
+                    code: "INVALID_EXECUTION".into(),
+                    message: "Native node configuration is invalid: the nodeType 'container' \
+                              selector conflicts with sandbox.container; set only one"
+                        .into(),
+                },
                 NativeBindError::Invalid(_) => invalid(),
             })?;
             #[cfg(target_os = "linux")]
-            let adapter = match self.host.linux_broker(node_id)? {
+            let adapter = match self.host.linux_broker_for_workflow(workflow_id, node_id)? {
                 Some(broker) => adapter.with_linux_broker(broker),
                 None => adapter,
             };
@@ -179,18 +252,18 @@ fn native_nodes(
         if !requests_container {
             continue;
         }
-        // A registry declaration is eligible only for a resolved container payload.
-        // The base dispatch and concrete monitored route are checked before binding.
+        // A registry declaration is eligible only for a resolved container
+        // payload, or for a command payload whose sandbox backend is container
+        // (D-P11-BUNDLE-CMD). The base dispatch and concrete monitored route are
+        // checked before binding.
+        let container_command =
+            payload.is_some_and(noko_workflow::guest_bundle::is_container_command);
         match &node.kind {
             NodeKind::Container(_) if payload_kind == Some("container") => {}
             NodeKind::Registry(registry)
-                if registry.plugin.is_none() && payload_kind == Some("container") => {}
-            NodeKind::Command(_)
-                if payload_kind == Some("command")
-                    && payload_sandbox
-                        .and_then(|sandbox| sandbox.get("backend"))
-                        .and_then(Value::as_str)
-                        == Some("container") => {}
+                if registry.plugin.is_none()
+                    && (payload_kind == Some("container") || container_command) => {}
+            NodeKind::Command(_) if container_command => {}
             _ => return Err(invalid()),
         }
         nodes.push(node.id.clone());
@@ -217,6 +290,23 @@ impl NativeMonitoredRoutes {
 }
 
 impl StepExecutionDriver for NativeMonitoredRoutes {
+    fn end_session_run(&self, session: &noko_session::SessionId) {
+        self.base.end_session_run(session);
+        self.native.end_session_run(session);
+    }
+
+    fn is_native_route(&self, step: &ValidatedStep) -> bool {
+        self.nodes.contains(&step.step.node_id)
+    }
+
+    fn fanout_workspace_root(&self) -> Option<&std::path::Path> {
+        self.base.fanout_workspace_root()
+    }
+
+    fn callee_launch_limits(&self) -> noko_runner::runner::execution::CalleeLaunchLimits {
+        self.base.callee_launch_limits()
+    }
+
     fn external_callees(
         &self,
     ) -> Option<&dyn noko_runner::runner::fanout::external::ExternalCalleeResolver> {
@@ -225,6 +315,21 @@ impl StepExecutionDriver for NativeMonitoredRoutes {
 
     fn max_fanout_concurrency(&self) -> usize {
         self.base.max_fanout_concurrency()
+    }
+
+    // The route that runs a step also owns its timeout contract: a native
+    // adapter observes cancellation and proves that its container stopped.
+    fn supports_step_timeout(&self, step: &ValidatedStep) -> bool {
+        self.driver(step).supports_step_timeout(step)
+    }
+
+    fn supports_workflow_step_timeout(
+        &self,
+        workflow: &ValidatedWorkflow,
+        step: &ValidatedStep,
+    ) -> bool {
+        self.driver(step)
+            .supports_workflow_step_timeout(workflow, step)
     }
 
     fn requires_step_teardown_proof(&self, step: &ValidatedStep) -> bool {
@@ -256,6 +361,25 @@ impl StepExecutionDriver for NativeMonitoredRoutes {
     ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
         self.driver(step)
             .execute_with_publication(step, snapshot, execution_id, cancel, output)
+    }
+
+    fn execute_with_stall_policy<'a>(
+        &'a self,
+        step: &'a ValidatedStep,
+        snapshot: &'a SessionSnapshot,
+        execution_id: &'a ExecutionId,
+        cancel: CancellationToken,
+        output: Option<&'a dyn MonitoredOutput>,
+        policy: &'a noko_workflow::model::policy::ResolvedStallPolicy,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
+        self.driver(step).execute_with_stall_policy(
+            step,
+            snapshot,
+            execution_id,
+            cancel,
+            output,
+            policy,
+        )
     }
 
     fn publish(
@@ -294,12 +418,31 @@ fn invalid() -> ExecutionRejection {
 }
 
 impl ExecutionFactory for NativeDispatchFactory {
+    fn artifact_binding(
+        &self,
+        workflow: &TrustedWorkflow,
+    ) -> Result<Option<serde_json::Value>, ExecutionRejection> {
+        self.base.artifact_binding(workflow)
+    }
+
+    fn complete_session(&self, session: &noko_session::SessionId) {
+        self.host.complete_session(session);
+        self.base.complete_session(session);
+    }
     fn resolve(
         &self,
         name: &str,
         instance: Option<&str>,
     ) -> Result<TrustedWorkflow, ExecutionRejection> {
         self.base.resolve(name, instance)
+    }
+
+    fn resolve_with_instance_digest(
+        &self,
+        name: &str,
+        instance: Option<&str>,
+    ) -> Result<(TrustedWorkflow, Option<String>), ExecutionRejection> {
+        self.base.resolve_with_instance_digest(name, instance)
     }
 
     fn pin_receipt(
@@ -384,12 +527,137 @@ mod tests {
     use noko_workflow::model::WorkflowDefinition;
     use serde_json::json;
 
+    #[path = "predicates.rs"]
+    mod predicates;
+
+    impl noko_runner::dispatch::MonitoredStdioExecutor for Unused {
+        fn execute_stdio_monitored<'a>(
+            &'a self,
+            _: &'a noko_session::NodePayload,
+            _: &'a noko_runner::dispatch::AttemptExecutionContext,
+        ) -> noko_session::AdapterFuture<'a, noko_session::NodeOutcome> {
+            unreachable!()
+        }
+    }
+
     fn workflow(source: Value) -> ValidatedWorkflow {
         ValidatedWorkflow {
             definition: WorkflowDefinition::materialize(serde_json::from_value(source).unwrap())
                 .unwrap(),
             steps: vec![],
             dynamic_child_step_budget: None,
+        }
+    }
+
+    #[test]
+    fn native_host_default_rejects_unqualified_lookup() {
+        struct Host;
+        impl NativeHost for Host {
+            fn inputs(&self, _: &NodeId) -> Result<NativeInputs, ExecutionRejection> {
+                panic!("legacy lookup was not explicitly enabled")
+            }
+            #[cfg(target_os = "linux")]
+            fn linux_broker(
+                &self,
+                _: &NodeId,
+            ) -> Result<Option<Arc<noko_adapter::LinuxBroker>>, ExecutionRejection> {
+                panic!("legacy broker lookup was not explicitly enabled")
+            }
+            #[cfg(target_os = "macos")]
+            fn apple_admission(
+                &self,
+                _: &NodeId,
+            ) -> Result<Option<Arc<noko_sandbox::AppleContainerAdmission>>, ExecutionRejection>
+            {
+                panic!("legacy admission lookup was not explicitly enabled")
+            }
+        }
+        assert!(
+            Host.inputs_for_workflow(
+                &WorkflowId::new("workflow").unwrap(),
+                &NodeId::new("node").unwrap(),
+            )
+            .is_err()
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            Host.linux_broker_for_workflow(
+                &WorkflowId::new("workflow").unwrap(),
+                &NodeId::new("node").unwrap()
+            )
+            .unwrap()
+            .is_none()
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            Host.apple_admission_for_workflow(
+                &WorkflowId::new("workflow").unwrap(),
+                &NodeId::new("node").unwrap()
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn native_bind_passes_each_executing_workflow_to_host() {
+        struct WorkflowHost;
+        impl NativeHost for WorkflowHost {
+            fn inputs(&self, _: &NodeId) -> Result<NativeInputs, ExecutionRejection> {
+                panic!("unqualified lookup must not be used")
+            }
+            fn inputs_for_workflow(
+                &self,
+                workflow: &WorkflowId,
+                _: &NodeId,
+            ) -> Result<NativeInputs, ExecutionRejection> {
+                Err(ExecutionRejection {
+                    code: "FIXTURE".into(),
+                    message: workflow.to_string(),
+                })
+            }
+        }
+        let id = NodeId::new("n").unwrap();
+        let payload = json!({"nodeType":"container"});
+        let payloads = NodePayloads::from([(id.clone(), payload.clone())]);
+        let factory = NativeDispatchFactory::new(Arc::new(Unused), Arc::new(WorkflowHost));
+        for name in ["first", "second"] {
+            let flow = workflow(json!({"id":name,"nodes":[{"id":"n","kind":"container"}]}));
+            let monitored = MonitoredDriver {
+                nodes: [(
+                    id.clone(),
+                    noko_runner::runner::dispatch::MonitoredConfig {
+                        kind: MonitoredKind::Stdio {
+                            executor: Arc::new(Unused),
+                            policies: Default::default(),
+                            policy_input: Default::default(),
+                        },
+                        payload: noko_session::NodePayload {
+                            input: payload.clone(),
+                            tool_policy: noko_session::ToolPolicy {
+                                preset: noko_session::ToolPolicyPreset::Default,
+                            },
+                        },
+                        stall: noko_workflow::model::policy::resolve_stall_recovery(
+                            None, None, None, None,
+                        ),
+                        deadline: None,
+                        teardown_timeout: std::time::Duration::from_secs(1),
+                    },
+                )]
+                .into(),
+                clock: Arc::new(SystemClock),
+                receipt: Arc::new(Unused),
+                observer: None,
+                follow_up: None,
+                workspace_probe: None,
+                output: Arc::new(Unused),
+            };
+            let error = factory
+                .bind(std::slice::from_ref(&id), &flow, &payloads, monitored)
+                .err()
+                .unwrap();
+            assert_eq!(error.message, name);
         }
     }
 
@@ -434,8 +702,18 @@ mod tests {
             native_nodes(&workflow, &payloads).unwrap(),
             vec![id.clone()]
         );
+        // D-P11-BUNDLE-CMD: a command payload is selected only when its sandbox
+        // backend is container. Host command payloads stay refused (P7-11).
+        let command = json!({"nodeType":"command", "sandbox":{"backend":"container"}});
+        let payloads = NodePayloads::from([(id.clone(), command)]);
+        assert_eq!(
+            native_nodes(&workflow, &payloads).unwrap(),
+            vec![id.clone()]
+        );
+        let host = NodePayloads::from([(id.clone(), json!({"nodeType":"command"}))]);
+        assert!(native_nodes(&workflow, &host).unwrap().is_empty());
         for payload in [
-            json!({"nodeType":"command", "sandbox":{"backend":"container"}}),
+            json!({"nodeType":"command", "sandbox":{"container":{}}}),
             json!({"nodeType":"agent", "sandbox":{"backend":"container"}}),
         ] {
             let payloads = NodePayloads::from([(id.clone(), payload)]);
@@ -556,12 +834,14 @@ mod tests {
         );
         let witness = super::super::route_witness::WitnessDriver {
             driver: &dispatch,
+            external_callees: None,
             registration: None,
             factory: &Unused,
             store: &store,
             owner: "test",
             gather: None,
             fanout_cap: None,
+            limits: Default::default(),
         };
         assert!(witness.external_callees().is_some());
         assert_eq!(witness.max_fanout_concurrency(), 4);
@@ -702,3 +982,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "native_dispatch/stall_tests.rs"]
+mod stall_tests;

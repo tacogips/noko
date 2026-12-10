@@ -129,6 +129,7 @@ impl StepExecutionDriver for Driver {
                 target_step_id: StepId::new("work").unwrap(),
                 external: None,
                 read_only: false,
+                cross_workflow: false,
             }),
         })
     }

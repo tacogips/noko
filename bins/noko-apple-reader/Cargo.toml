@@ -10,10 +10,15 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+noko-plugin-apple-notifier-helper = { path = "../../crates/plugins/apple/notifier-helper" }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-util = { workspace = true }
 noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
+
+noko-plugin-apple-cli-reader = { path = "../../crates/plugins/apple/cli-reader" }
+
+noko-plugin-apple-native = { path = "../../crates/plugins/apple/native" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -1,0 +1,29 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-impl11-operator-invalid-server",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"exitCode\":2,\"error\":\"app_invalid_server\"}\n",
+        "stderr": "app_invalid_server\n\n",
+        "events": [
+          {
+            "error": "app_invalid_server",
+            "exitCode": 2
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

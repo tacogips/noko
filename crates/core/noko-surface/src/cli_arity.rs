@@ -18,7 +18,7 @@ pub enum CliOptionArity {
 #[must_use]
 pub fn cli_option_arity(path: &str, option: &str) -> Option<CliOptionArity> {
     let operation = catalog().iter().find(|operation| {
-        matches!(operation.family, "memory" | "cache" | "doctor" | "storage" | "gc" | "session" | "loop" | "observe")
+        matches!(operation.family, "memory" | "cache" | "doctor" | "storage" | "gc" | "session" | "loop" | "observe" | "retention")
             && operation.bindings.iter().any(|binding| {
                 matches!(binding, Binding::Cli { path: candidate, options } if *candidate == path && options.contains(&option))
             })
@@ -31,7 +31,7 @@ pub fn cli_option_arity(path: &str, option: &str) -> Option<CliOptionArity> {
         "session.progress" => matches!(option, "--follow" | "--include-children"),
         "session.logs" | "session.continue" => option == "--follow",
         "session.prune" => option == "--dry-run",
-        "session.resume" => option == "--retry-failed-step",
+        "session.resume" => matches!(option, "--retry-failed-step" | "--cancel-interrupted"),
         "session.rerun" => option == "--preserve-history",
         "loop.gates" => option == "--check",
         "loop.baseline.set" | "loop.baseline.show" | "loop.baseline.clear" => option == "--force",

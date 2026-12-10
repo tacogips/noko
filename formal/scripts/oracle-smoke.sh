@@ -12,6 +12,16 @@ assert registry and len(registry) == len(set(registry)), "empty or duplicate reg
 assert "Foundation.Retry/satAdd" in registry
 examples = subprocess.run(["mise", "exec", "--", "lake", "env", "lean", "scripts/oracle-examples.lean"], check=True, capture_output=True, text=True, timeout=120).stdout.splitlines()
 assert examples, "no registered examples"
+registry_json = subprocess.run([".lake/build/bin/noko-oracle", "--registry-json"], check=True, capture_output=True, text=True, timeout=120).stdout.splitlines()
+with open("../testdata/formal/registry.json", encoding="utf-8") as snapshot_file:
+    snapshot_count = len(json.load(snapshot_file)["entries"])
+assert len(registry_json) == len(registry) == snapshot_count, (len(registry_json), len(registry), snapshot_count)
+entries = [json.loads(line) for line in registry_json]
+assert [entry["module"] + "/" + entry["fn"] for entry in entries] == registry
+assert all(entry["examples"] >= 1 for entry in entries)
+assert all(entry["args"] == sorted(entry["args"]) for entry in entries)
+exported_examples = subprocess.run([".lake/build/bin/noko-oracle", "--examples-jsonl"], check=True, capture_output=True, text=True, timeout=120).stdout.splitlines()
+assert exported_examples == examples, "example export differs from oracle-examples.lean"
 p = subprocess.Popen([".lake/build/bin/noko-oracle"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
 replies = queue.Queue()
 def read_replies():

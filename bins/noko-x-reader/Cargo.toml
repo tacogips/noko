@@ -14,6 +14,7 @@ noko-clock = { path = "../../crates/foundation/noko-clock" }
 noko-flock = { path = "../../crates/foundation/noko-flock" }
 noko-fsafe = { path = "../../crates/foundation/noko-fsafe" }
 noko-httpx = { path = "../../crates/foundation/noko-httpx" }
+noko-redact = { path = "../../crates/foundation/noko-redact" }
 noko-sqlitex = { path = "../../crates/foundation/noko-sqlitex" }
 noko-tool-kit = { path = "../../crates/sdk/noko-tool-kit" }
 serde_json = { workspace = true }
@@ -25,6 +26,7 @@ noko-plugin-x-cli = { path = "../../crates/plugins/x/cli" }
 noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]
+proptest = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }

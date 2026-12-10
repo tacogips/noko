@@ -1,0 +1,40 @@
+# PENDING: plugin exec forces NetworkPolicy::Denied (crates/services/noko-plugin/src/launcher/command.rs:214); wrapper injection reaches NETWORK_FAILURE, with no mock request. Noko-only side-effects comparisons are unsupported (crates/tooling/noko-parity/src/compare.rs:389).
+id = "plug-x-unverifiable-outbound"
+products = ["noko"]
+netguard = "product"
+fixture = "fixtures/plug-other-a1/x-outbound"
+private_fixture_dirs = ["home", "home/.noko"]
+mocks = []
+normalize = []
+
+[env]
+HOME = "${fixture}/home"
+
+[expected_noko]
+exit = 9
+error_class = "stderr-contains:NETWORK_FAILURE"
+stdout_contract = "literal:"
+
+[[http_mocks]]
+name = "upstream"
+[[http_mocks.routes]]
+method = "POST"
+path = "/2/tweets"
+responses = [{ status = 200, body = '{"data":{"id":"123"}}' }]
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "install", "${fixture}/plugin"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "exec", "x-writer", "--", "graphql", "query", 'mutation { createPost(text: "synthetic") { id } }']
+env = { NOKO_X_API_BASE_URL = "${mock:upstream}", X_GW_TOKEN = "synthetic-token" }
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/1"
+rule = "upstream-absent"
+
+# PENDING: inspect mock_trace_delta in run evidence; Noko-only side-effects rule is unsupported.

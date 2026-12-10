@@ -324,6 +324,9 @@ pub(super) fn validate_stage<T>(
         .sync_dir(SyncMode::StandardFsync)?;
     let staged = stage_root.open_dir(staging)?;
     let bytes = staged.read_file("workflow.json", 512 * 1024)?;
+    if noko_workflow::inherit::riela::is_derived(&bytes) {
+        return Err(MutableError::DerivedUnsupported);
+    }
     noko_workflow::validate::validate_authored_bytes(&bytes).map_err(|_| MutableError::Invalid)?;
     let digest = replacement::transaction_digest(&staged)?;
     let detached = session.owner.capture(registry)?;

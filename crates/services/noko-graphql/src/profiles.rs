@@ -32,10 +32,11 @@ impl HostSurfaceProfile {
             .iter()
             .filter(move |field| self.mounts(field.domain))
             .chain(
-                CLI_SESSION_ROOTS
+                OPERATOR_ROOTS
                     .iter()
-                    .filter(move |_| self == Self::CliLibrary),
+                    .filter(move |_| self == Self::ServeBrowser),
             )
+            .chain(MANAGER_ROOTS.iter())
     }
 
     /// Look up a root visible on this host.
@@ -44,13 +45,18 @@ impl HostSurfaceProfile {
         root_field(kind, name)
             .filter(|field| self.mounts(field.domain))
             .or_else(|| {
-                (self == Self::CliLibrary)
+                (self == Self::ServeBrowser)
                     .then(|| {
-                        CLI_SESSION_ROOTS
+                        OPERATOR_ROOTS
                             .iter()
                             .find(|field| field.kind == kind && field.name == name)
                     })
                     .flatten()
+            })
+            .or_else(|| {
+                MANAGER_ROOTS
+                    .iter()
+                    .find(|field| field.kind == kind && field.name == name)
             })
     }
 }
@@ -64,23 +70,68 @@ impl ScopePolicy for HostSurfaceProfile {
     }
 }
 
-const CLI_SESSION_ROOTS: [RootField; 3] = [
+const MANAGER_ROOTS: [RootField; 4] = [
     RootField {
         kind: RootKind::Query,
-        name: "workflowSession",
+        name: "managerSession",
         domain: Domain::SessionControl,
         scope: Scope::Read,
     },
     RootField {
-        kind: RootKind::Query,
-        name: "sessionHealth",
+        kind: RootKind::Mutation,
+        name: "sendManagerMessage",
         domain: Domain::SessionControl,
-        scope: Scope::Read,
+        scope: Scope::Operate,
+    },
+    RootField {
+        kind: RootKind::Mutation,
+        name: "replayCommunication",
+        domain: Domain::SessionControl,
+        scope: Scope::Operate,
+    },
+    RootField {
+        kind: RootKind::Mutation,
+        name: "retryCommunicationDelivery",
+        domain: Domain::SessionControl,
+        scope: Scope::Operate,
+    },
+];
+
+const OPERATOR_ROOTS: [RootField; 6] = [
+    RootField {
+        kind: RootKind::Query,
+        name: "instanceExecutions",
+        domain: Domain::SessionControl,
+        scope: Scope::Operate,
     },
     RootField {
         kind: RootKind::Query,
-        name: "sessionProgress",
+        name: "environmentStatus",
         domain: Domain::SessionControl,
-        scope: Scope::Read,
+        scope: Scope::Operate,
+    },
+    RootField {
+        kind: RootKind::Mutation,
+        name: "instanceReload",
+        domain: Domain::SessionControl,
+        scope: Scope::Operate,
+    },
+    RootField {
+        kind: RootKind::Mutation,
+        name: "instanceRun",
+        domain: Domain::SessionControl,
+        scope: Scope::Operate,
+    },
+    RootField {
+        kind: RootKind::Mutation,
+        name: "instanceCancel",
+        domain: Domain::SessionControl,
+        scope: Scope::Operate,
+    },
+    RootField {
+        kind: RootKind::Mutation,
+        name: "environmentReload",
+        domain: Domain::SessionControl,
+        scope: Scope::Operate,
     },
 ];

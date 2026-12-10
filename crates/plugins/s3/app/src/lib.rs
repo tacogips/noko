@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 use http::{Request, Response, StatusCode};
 use noko_plugin_s3_authz::{AuthorizationPolicy, Grant};
 use noko_plugin_s3_config::S3Config;
@@ -506,7 +509,9 @@ fn map_error(e: BackendError) -> HttpResponse {
         BackendError::NotModified => StatusCode::NOT_MODIFIED,
         BackendError::InvalidRange => StatusCode::RANGE_NOT_SATISFIABLE,
         BackendError::EntityTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        BackendError::RecoveryLimitExceeded => StatusCode::INTERNAL_SERVER_ERROR,
         BackendError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        BackendError::Unsupported => StatusCode::NOT_IMPLEMENTED,
         BackendError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::BAD_REQUEST,
     })

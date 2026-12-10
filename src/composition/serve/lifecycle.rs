@@ -1,4 +1,15 @@
 //! Supervision of the server transports and optional event sources.
+#[path = "monitor_discovery.rs"]
+pub(super) mod monitor_discovery;
+#[path = "monitor_owner.rs"]
+mod monitor_owner;
+#[path = "monitor_resume.rs"]
+pub(crate) mod monitor_resume;
+#[path = "monitor_supervisor.rs"]
+mod monitor_supervisor;
+#[path = "monitor_target.rs"]
+pub(super) mod monitor_target;
+
 use super::{ServeOptions, control, sockets};
 use crate::composition::{Composition, events};
 use noko_app_core::{
@@ -16,12 +27,14 @@ use tokio_util::sync::CancellationToken;
 pub(super) struct ServeLifecycle {
     supervisor: Supervisor,
     cancel: CancellationToken,
+    handoff: Arc<control::HandoffService>,
 }
 
 pub(super) async fn run(
     ctx: &Composition,
     mut options: ServeOptions,
     cancel: CancellationToken,
+    handoff: Arc<control::HandoffService>,
 ) -> Result<(), String> {
     let normalized = normalize_context(ctx)?;
     let original_ctx = ctx;
@@ -40,10 +53,23 @@ pub(super) async fn run(
     options.host = bound.ip().to_string();
     options.port = bound.port();
     let registry = PluginInvocationRegistry::new();
-    let application = build_application(ctx, &options, &registry, cancel.clone()).await?;
-    let supervisor = Supervisor::new(paths.logs_dir(), noko_redact::Redactor::new())
-        .map_err(|e| e.to_string())?;
-    let mut lifecycle = ServeLifecycle { supervisor, cancel };
+    let (resume_tx, resume_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (application, monitor_store, monitor_notifier) = build_application(
+        ctx,
+        &options,
+        &registry,
+        cancel.clone(),
+        resume_tx,
+        handoff.clone(),
+    )
+    .await?;
+    let supervisor =
+        Supervisor::new(paths.logs_dir(), ctx.redactor()).map_err(|e| e.to_string())?;
+    let mut lifecycle = ServeLifecycle {
+        supervisor,
+        cancel,
+        handoff,
+    };
     lifecycle
         .serve(
             ctx,
@@ -51,12 +77,18 @@ pub(super) async fn run(
             options,
             paths,
             registry,
-            (application, listener),
+            (
+                application,
+                listener,
+                monitor_store,
+                resume_rx,
+                monitor_notifier,
+            ),
         )
         .await
 }
 
-fn normalize_context(ctx: &Composition) -> Result<Composition, String> {
+pub(super) fn normalize_context(ctx: &Composition) -> Result<Composition, String> {
     // HOME may contain a platform-owned alias such as macOS /var. Resolve the
     // existing home before creating private descendants; never resolve the new
     // socket or application directories through a symlink.
@@ -66,6 +98,7 @@ fn normalize_context(ctx: &Composition) -> Result<Composition, String> {
         .strip_prefix(&ctx.home)
         .map_err(|_| "application root is outside home".to_owned())?;
     Ok(Composition {
+        parity_overrides: ctx.parity_overrides.clone(),
         env: ctx.env.clone(),
         home: home.clone(),
         cwd: ctx.cwd.clone(),
@@ -76,7 +109,7 @@ fn normalize_context(ctx: &Composition) -> Result<Composition, String> {
 
 // Keep directory validation on canonical paths while allowing the immutable
 // system /var alias to shorten Unix socket names on macOS.
-fn socket_bind_paths(ctx: &Composition, paths: &HostPaths) -> Result<HostPaths, String> {
+pub(super) fn socket_bind_paths(ctx: &Composition, paths: &HostPaths) -> Result<HostPaths, String> {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::MetadataExt;
@@ -87,16 +120,16 @@ fn socket_bind_paths(ctx: &Composition, paths: &HostPaths) -> Result<HostPaths, 
             && metadata.uid() == 0
             && parent.uid() == 0
             && parent.mode() & 0o022 == 0
-            && let Ok(suffix) = ctx.home.strip_prefix(alias)
             && let Ok(target) = alias.canonicalize()
-            && target.join(suffix) == ctx.home.canonicalize().map_err(|e| e.to_string())?
+            && let Ok(home) = ctx.home.canonicalize()
+            && let Ok(suffix) = home.strip_prefix(&target)
         {
             let relative = paths
                 .app_root
                 .strip_prefix(&ctx.home.canonicalize().map_err(|e| e.to_string())?)
                 .map_err(|_| "application root is outside home".to_owned())?;
             return Ok(HostPaths {
-                app_root: ctx.home.join(relative),
+                app_root: alias.join(suffix).join(relative),
             });
         }
     }
@@ -104,7 +137,7 @@ fn socket_bind_paths(ctx: &Composition, paths: &HostPaths) -> Result<HostPaths, 
     Ok(paths.clone())
 }
 
-fn ensure_layout(paths: &HostPaths) -> Result<(), String> {
+pub(super) fn ensure_layout(paths: &HostPaths) -> Result<(), String> {
     for dir in [
         paths.app_root.clone(),
         paths.app_root.join("operator"),
@@ -125,8 +158,17 @@ async fn build_application(
     options: &ServeOptions,
     registry: &PluginInvocationRegistry,
     cancel: CancellationToken,
-) -> Result<Arc<HttpApplication>, String> {
-    super::application::build(ctx, options, registry, cancel).await
+    resume_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    handoff: Arc<control::HandoffService>,
+) -> Result<
+    (
+        Arc<HttpApplication>,
+        Arc<noko_store_sqlite::SqliteStore>,
+        Arc<monitor_resume::ResumeNotifier>,
+    ),
+    String,
+> {
+    super::application::build(ctx, options, registry, cancel, resume_tx, handoff).await
 }
 
 impl ServeLifecycle {
@@ -134,16 +176,26 @@ impl ServeLifecycle {
         &mut self,
         ctx: &Composition,
         original_ctx: &Composition,
-        options: ServeOptions,
+        mut options: ServeOptions,
         paths: HostPaths,
         registry: PluginInvocationRegistry,
-        transport: (Arc<HttpApplication>, tokio::net::TcpListener),
+        transport: (
+            Arc<HttpApplication>,
+            tokio::net::TcpListener,
+            Arc<noko_store_sqlite::SqliteStore>,
+            tokio::sync::mpsc::UnboundedReceiver<String>,
+            Arc<monitor_resume::ResumeNotifier>,
+        ),
     ) -> Result<(), String> {
-        let (application, listener) = transport;
+        let (application, listener, monitor_store, resume_rx, monitor_notifier) = transport;
         let bound = listener.local_addr().map_err(|e| e.to_string())?;
         let bind_paths = socket_bind_paths(original_ctx, &paths)?;
-        let private = sockets::bind(&paths, &bind_paths)?;
+        let private = sockets::bind(&paths, &bind_paths, &options.profile)?;
+        crate::composition::instances::profile::activate(&paths.app_root, &options.profile)?;
         let url = format!("http://{bound}");
+        if let Some((config, _)) = &options.events {
+            events::preflight_egress(config, &ctx.home, &ctx.cwd)?;
+        }
         let event_host = events::event_plugin_host(ctx, &paths, &registry, true, url.parse().ok());
         if let Some(slot) = &options.event_serve_plugins {
             slot.set(
@@ -158,6 +210,13 @@ impl ServeLifecycle {
         let plugin = Arc::new(Mutex::new(Some(private.plugin)));
         let control_listener = Arc::new(Mutex::new(Some(private.control)));
         let state = Arc::new(control::ServeState {
+            monitor_store: monitor_store.clone(),
+            monitor_notifier: Some(monitor_notifier.clone()),
+            app_root: ctx.app_root.clone(),
+            project_root: options
+                .working_dir
+                .clone()
+                .unwrap_or_else(|| ctx.cwd.clone()),
             execution: Arc::new(
                 crate::composition::execution_factory::RequestExecutionFactory {
                     registry: registry.clone(),
@@ -165,6 +224,9 @@ impl ServeLifecycle {
                 },
             ),
             cancel: self.cancel.clone(),
+            profile_root: (options.profile != "default").then(|| {
+                crate::composition::instances::profile::root(&ctx.app_root, &options.profile)
+            }),
         });
         let app = application.clone();
         let cancel = self.cancel.clone();
@@ -209,6 +271,7 @@ impl ServeLifecycle {
         );
         let cancel = self.cancel.clone();
         let token = private.token;
+        let handoff = self.handoff.clone();
         self.supervisor.spawn(
             "control",
             RestartPolicy::Never,
@@ -220,17 +283,22 @@ impl ServeLifecycle {
                 let state = state.clone();
                 let token = token.clone();
                 let cancel = cancel.clone();
+                let handoff = handoff.clone();
                 Box::pin(async move {
                     control::serve(
                         listener.ok_or("listener already taken")?,
                         token,
                         state,
                         cancel,
+                        handoff,
                     )
                     .await
                 })
             }),
         );
+        if let Some(ready) = options.ready.take() {
+            let _ = ready.send(());
+        }
         let state_root = noko_fsafe::Root::open(&ctx.home.join(".noko"), true, None)
             .map_err(|e| e.to_string())?;
         let state_bytes = serde_json::to_vec(&serde_json::json!({
@@ -246,6 +314,22 @@ impl ServeLifecycle {
                 .map_err(|e| e.to_string())?;
         }
         println!("{url}");
+        let mut monitor_ctx = normalize_context(ctx)?;
+        if let Some(working_dir) = &options.working_dir {
+            monitor_ctx.cwd = if working_dir.is_absolute() {
+                working_dir.clone()
+            } else {
+                ctx.cwd.join(working_dir)
+            };
+        }
+        let monitor_task = tokio::spawn(monitor_discovery::run(
+            monitor_ctx,
+            monitor_store,
+            self.cancel.clone(),
+            resume_rx,
+            monitor_notifier,
+            options.monitor_timings,
+        ));
         let result = if let Some((config, dispatcher)) = options.events {
             events::run_events(
                 config,
@@ -255,6 +339,8 @@ impl ServeLifecycle {
                 event_host,
                 options.event_runtime_environment,
                 options.event_runtime_stdin,
+                &ctx.home,
+                &ctx.cwd,
             )
             .await
             .map_err(|e| e.to_string())
@@ -263,9 +349,12 @@ impl ServeLifecycle {
             Ok(())
         };
         self.cancel.cancel();
+        let monitor_result = monitor_task
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
         self.supervisor.shutdown(Duration::from_secs(5)).await;
         remove_own_web_state(&state_root, &state_bytes)?;
-        result
+        result.and(monitor_result)
     }
 }
 
@@ -306,6 +395,7 @@ mod tests {
 
     fn context(home: std::path::PathBuf) -> Composition {
         Composition {
+            parity_overrides: Default::default(),
             env: Default::default(),
             cwd: home.clone(),
             app_root: home.join(".noko/nokoapp"),
@@ -353,7 +443,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_temporary_home_can_bind_private_sockets() {
-        let home = tempfile::tempdir().unwrap();
+        let home = test_short_socket::home();
         let original = context(home.path().to_owned());
         let normalized = normalize_context(&original).unwrap();
         let paths = HostPaths {
@@ -361,7 +451,7 @@ mod tests {
         };
         ensure_layout(&paths).unwrap();
         let bind_paths = socket_bind_paths(&original, &paths).unwrap();
-        let _sockets = sockets::bind(&paths, &bind_paths).unwrap();
+        let _sockets = sockets::bind(&paths, &bind_paths, "default").unwrap();
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         for socket in [
             bind_paths.control_socket_path().unwrap(),
@@ -376,4 +466,12 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(test)]
+mod test_short_socket {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/short_socket.rs"
+    ));
 }

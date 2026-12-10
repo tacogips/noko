@@ -1,0 +1,37 @@
+{
+  "mode": "strict",
+  "nodes": {
+    "source": [
+      {
+        "output": {
+          "items": [
+            {
+              "paths": [
+                "alpha"
+              ]
+            },
+            {
+              "paths": [
+                "beta"
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "branch": [
+      {
+        "output": {
+          "result": "branch"
+        }
+      }
+    ],
+    "join": [
+      {
+        "output": {
+          "result": "join"
+        }
+      }
+    ]
+  }
+}

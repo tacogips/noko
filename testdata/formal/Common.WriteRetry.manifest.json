@@ -1,0 +1,16 @@
+{
+  "module": "Common.WriteRetry",
+  "seeds": {
+    "decide": "ce93cdbeb6a3c25886ece0cc49a25687"
+  },
+  "counts": {
+    "decide": 12
+  },
+  "vectorsSha256": "2353eecde81cc4808a4bbab4a19b1654aef55f6dd72a070a8a80df605bb8243f",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/common/write_retry.rs": "405ee7cd28a3adcdf621a880468805ad2013c591824b15bcc7cd7927903b27ff",
+    "formal/NokoSpec/Common/WriteRetry.lean": "d0a572be04fbd8906a31d7e099094eb5a3d15ac7bc3a63845994cb344d64dab1",
+    "formal/Oracle/Groups/Common/Codecs.lean": "9ac9416fdd7018ac6da872fd68e525fa39e08cfbc6692916ea07267ec5b05ff9",
+    "formal/Oracle/Groups/Common/Registry.lean": "5a926654e86af6f5ba357be9f9ea953deb024c0da7b860fdc4e3e55431b8c43d"
+  }
+}

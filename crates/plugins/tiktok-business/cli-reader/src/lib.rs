@@ -37,7 +37,9 @@ pub async fn run_with_deps(
     if args.first().is_some_and(|v| v == "config") && args.get(1).is_some_and(|v| v == "validate") {
         let explicit = match &args[2..] {
             [] => None,
-            [flag, path] if flag == "--config" => Some(std::path::Path::new(path)),
+            [flag, path] if flag == "--config" && !path.starts_with("--") => {
+                Some(std::path::Path::new(path))
+            }
             _ => {
                 return Err(TikTokError::InvalidArgument(
                     "invalid config options".into(),
@@ -72,7 +74,8 @@ pub async fn run_with_deps(
                 | "--ids"
                 | "--page"
                 | "--page-size"
-        ) || flags.insert(pair[0].as_str(), pair[1].as_str()).is_some()
+        ) || pair[1].starts_with("--")
+            || flags.insert(pair[0].as_str(), pair[1].as_str()).is_some()
         {
             return Err(TikTokError::InvalidArgument("invalid reader option".into()));
         }
@@ -467,7 +470,31 @@ pub async fn run_with_deps(
             return Err(invalid_page());
         }
     }
-    Ok(json!({"data":data,"request_id":request_id}))
+    let mut credentials = vec![token.as_str()];
+    credentials.extend(app_secret);
+    Ok(noko_plugin_tiktok_core::redact::scrub_envelope(
+        &json!({"data":data,"request_id":request_id}),
+        &credentials,
+    )?)
+}
+
+#[cfg(test)]
+mod option_value_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_flag_shaped_values_before_loading_config() {
+        for args in [
+            vec!["config", "validate", "--config", "--help"],
+            vec!["advertisers.list", "--config", "--other"],
+        ] {
+            let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            assert!(matches!(
+                run(&args, &EnvMap::new()).await,
+                Err(TikTokError::InvalidArgument(_))
+            ));
+        }
+    }
 }
 
 #[cfg(test)]

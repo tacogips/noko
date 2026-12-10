@@ -203,6 +203,7 @@ impl Fixture {
             .execute_workflow(
                 &ExecutionPrincipal::for_test("fixture-owner", Scope::Operate, true),
                 ExecuteWorkflowInput {
+                    topic: None,
                     workflow_name: "simple".into(),
                     runtime_variables: None,
                     instance_identity: None,
@@ -258,6 +259,8 @@ fn agent_route_rejects_template_before_session() {
         cleanup_timeout: Duration::from_secs(1),
         teardown_timeout: Duration::from_secs(1),
         resume_vendor_session: None,
+        tool_kind_grants: Default::default(),
+        sessions: Default::default(),
     };
     let payloads = NodePayloads::from([(
         NodeId::new("one").unwrap(),
@@ -834,6 +837,7 @@ impl Fixture {
             .execute_workflow(
                 &ExecutionPrincipal::for_test("fixture-owner", Scope::Operate, true),
                 ExecuteWorkflowInput {
+                    topic: None,
                     workflow_name: "simple".into(),
                     runtime_variables: None,
                     instance_identity: None,

@@ -29,7 +29,9 @@ domain_enum!(ExclusionReason {
     DeadAppKit,
     DeprecatedAlias,
     AppleStandaloneOnlyD16,
-    DeadGraphqlStub
+    DeadGraphqlStub,
+    SupersededD25,
+    DeferredPhase8
 });
 domain_enum!(DefectStatus {
     Remediated,
@@ -102,7 +104,12 @@ pub fn valid_trace_row(r: &TraceRow) -> bool {
         && if r.disposition == Disposition::Excluded {
             r.exclusion_reason.is_some()
         } else {
-            !r.rust_targets.is_empty() && r.plan_ref.is_some() && !r.test_evidence.is_empty()
+            !matches!(
+                r.exclusion_reason,
+                Some(ExclusionReason::SupersededD25 | ExclusionReason::DeferredPhase8)
+            ) && !r.rust_targets.is_empty()
+                && r.plan_ref.is_some()
+                && !r.test_evidence.is_empty()
         }
 }
 #[must_use]

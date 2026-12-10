@@ -1,0 +1,43 @@
+schema = 1
+
+# Adopted by P10-GAP-RECONCILE (2026-12-10): ledgers reconciled (GAP-LEDGER-01 closed); each tree HEAD matched its pin when checked.
+
+# Pin 53f3a229bb03d7950df28ec8749c1f98c2635b47; HEAD matches pin (re-verified 2026-12-10); ledgers reconciled, adopted.
+[[drift]]
+tree = "riela-53f3a229"
+status = "adopted"
+
+# Pin 515c89c129a340a0c0ff8cebf3b03c4577e4d6e8; HEAD matches pin (re-verified 2026-12-10); ledgers reconciled, adopted.
+[[drift]]
+tree = "vemna"
+status = "adopted"
+
+# Pin 296069e841634cd4bb9bc4515602d836e49231ec; HEAD matches pin (re-verified 2026-12-10); ledgers reconciled, adopted.
+[[drift]]
+tree = "codex-acp"
+status = "adopted"
+
+# Pin e791368e406d05ca34dca5fae355aa68ca0c4b3f; HEAD matches pin (re-verified 2026-12-10); ledgers reconciled, adopted.
+[[drift]]
+tree = "instagram-gateway"
+status = "adopted"
+
+# Pin b8479b118302154bafc8249c566d6c6ab8536769; HEAD matches pin (re-verified 2026-12-10); ledgers reconciled, adopted.
+[[drift]]
+tree = "meta-marketing-gateway"
+status = "adopted"
+
+# Pin 8caf4144bb6aef931b2fcaf91f28c8794c3d7f6d; HEAD matches pin (re-verified 2026-12-10); ledgers reconciled, adopted.
+[[drift]]
+tree = "resend-gateway"
+status = "adopted"
+
+# Pin 3cacc5f7e5147d95705bb4523c10a6b348f69b25; HEAD matches pin (re-verified 2026-12-10); ledgers reconciled, adopted.
+[[drift]]
+tree = "thread-gateway"
+status = "adopted"
+
+# Pin ead787c7e68965a48a0706f221719354ceb8745b; HEAD matches pin (re-verified 2026-12-10); ledgers reconciled, adopted.
+[[drift]]
+tree = "web-gateway"
+status = "adopted"

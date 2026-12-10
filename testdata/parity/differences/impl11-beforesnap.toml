@@ -1,0 +1,51 @@
+[[difference]]
+id = "DIFF-I11-BEFORESNAP-01"
+case_ids = ["feat-impl11-beforesnap-serve-option"]
+class = "d15-rust-native"
+decision_ref = "design-docs/specs/decisions.md#D15"
+origin = "serve-paging-option"
+reason = "Riela ignores the paging option on serve; Noko rejects it as invalid usage, as specified by D-P11-IMPL11."
+test = "feat-impl11-beforesnap-serve-option"
+[difference.expected_noko]
+exit = 2
+error_class = "unverified-plain-stderr"
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-I11-BEFORESNAP-02"
+case_ids = ["feat-impl11-beforesnap-versions-paging"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "workflow-versions-scope-and-json-shape"
+reason = "Riela needs an explicit user scope for this registered workflow; Noko additionally resolves the user workflow automatically. Both use a snapshots object for JSON output."
+test = "feat-impl11-beforesnap-versions-paging"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:snapshotId"
+
+[[difference]]
+id = "DIFF-I11-BEFORESNAP-03"
+case_ids = ["feat-impl11-beforesnap-unknown-cursor"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "workflow-versions-unknown-cursor"
+reason = "Both exit 2 for an unknown cursor; Noko provides a different diagnostic and resolves the user scope automatically."
+test = "feat-impl11-beforesnap-unknown-cursor"
+[difference.expected_noko]
+exit = 2
+error_class = "unverified-plain-stderr"
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-I11-BEFORESNAP-04"
+case_ids = ["feat-impl11-beforesnap-unsafe-cursor"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "workflow-versions-unsafe-cursor"
+reason = "Both exit 1 for an unsafe cursor; Noko provides a different diagnostic and resolves the user scope automatically."
+test = "feat-impl11-beforesnap-unsafe-cursor"
+[difference.expected_noko]
+exit = 1
+error_class = "unverified-plain-stderr"
+stdout_contract = "literal:"

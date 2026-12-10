@@ -61,6 +61,20 @@ fn title_from_first_heading() {
 }
 
 #[test]
+fn reserved_owner_topics_are_rejected() {
+    let (_dir, store) = setup();
+    for topic in ["owner:local", "owner:other"] {
+        let mut input = note("private", Provenance::Human);
+        input.topic = Some(topic.into());
+        assert!(matches!(
+            store.upsert_note(input),
+            Err(KnowledgeError::Invalid(_))
+        ));
+    }
+    assert!(store.list_notes().unwrap().is_empty());
+}
+
+#[test]
 fn body_is_redacted_before_write() {
     let (dir, store) = setup();
     let record = store

@@ -21,8 +21,8 @@ pub enum SearchScope {
     Tasks,
 }
 
-/// Retrieval request. Topicless documents are intentionally inaccessible: they
-/// have no topic facet and therefore cannot satisfy the authorization clause.
+/// Retrieval request. Topicless documents are indexed under `owner:local` and
+/// are visible only to scopes that include `owner:local`.
 #[derive(Clone, Debug)]
 pub struct RetrievalQuery {
     pub text: String,

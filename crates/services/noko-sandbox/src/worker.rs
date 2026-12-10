@@ -178,6 +178,7 @@ pub fn collect_worker_output(
     if result.truncated
         || result.stdout_invalid_utf8
         || result.stdout.len() as u64 > MAX_CAPTURE_BYTES
+        || result.stderr.len() as u64 > MAX_CAPTURE_BYTES
     {
         return Err(WorkerError::InvalidRecord);
     }

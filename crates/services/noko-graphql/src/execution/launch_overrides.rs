@@ -6,6 +6,71 @@ use std::collections::BTreeMap;
 
 pub(super) const DISABLED_LOOP_GUARD_MAX_STEPS: u64 = 1_000_000;
 
+pub(super) fn validate_artifact_binding(
+    current: Option<&Value>,
+    witness: &Value,
+    admission: Option<&Value>,
+) -> Result<(), ExecutionRejection> {
+    if admission.and_then(|value| value.get("artifactBinding")) != current
+        || witness.get("artifactBinding") != current
+    {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod artifact_binding_tests {
+    use super::*;
+    #[test]
+    fn recovery_rejects_attachment_binding_drift_and_missing_admission() {
+        let original = json!({"node": [{"sha256": "original"}]});
+        let changed = json!({"node": [{"sha256": "changed"}]});
+        let witness = json!({"artifactBinding": original});
+        let admission = witness.clone();
+        assert!(validate_artifact_binding(Some(&original), &witness, Some(&admission)).is_ok());
+        assert!(validate_artifact_binding(Some(&changed), &witness, Some(&admission)).is_err());
+        assert!(validate_artifact_binding(Some(&original), &witness, None).is_err());
+        assert!(validate_artifact_binding(None, &witness, Some(&admission)).is_err());
+        assert!(validate_artifact_binding(None, &json!({}), Some(&json!({}))).is_ok());
+    }
+}
+
+pub(super) fn instance_binding(identity: &str, digest: &str, trusted: &TrustedWorkflow) -> Value {
+    let effective = json!({"identity": identity, "instanceDigest": digest, "definition": trusted.definition.authored(), "payloads": trusted.payloads, "maxLoopIterations": trusted.max_loop_iterations});
+    json!({"identity": identity, "instanceDigest": digest, "sha256": noko_runner::runner::rerun::history::commitment(&effective)})
+}
+
+pub(super) fn validate_instance_binding(
+    identity: Option<&str>,
+    digest: Option<&str>,
+    trusted: &TrustedWorkflow,
+    witness: &Value,
+    admission: Option<&Value>,
+) -> Result<Option<Value>, ExecutionRejection> {
+    let recorded = witness.get("instanceBinding");
+    let admitted = admission.and_then(|value| value.get("instanceBinding"));
+    match identity {
+        None if digest.is_none() && recorded.is_none() && admitted.is_none() => Ok(None),
+        Some(identity) if !identity.is_empty() && digest.is_some_and(valid_instance_digest) => {
+            let expected = instance_binding(identity, digest.ok_or_else(unavailable)?, trusted);
+            if recorded == Some(&expected) && admitted == Some(&expected) {
+                Ok(Some(expected))
+            } else {
+                Err(unavailable())
+            }
+        }
+        _ => Err(unavailable()),
+    }
+}
+
+pub(super) fn valid_instance_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 #[derive(Clone, Default)]
 pub(super) struct LaunchOverrides {
     pub node_patch: BTreeMap<noko_workflow::model::NodeId, NodePatch>,
@@ -131,7 +196,11 @@ pub(super) fn recover(
     let witness_copy = witness.get("launchOverrides");
     let admission_copy = admission.and_then(|v| v.get("launchOverrides"));
     let digest = admission.and_then(|v| v.get("launchOverridesSha256"));
+    // The runner reads this flag from session metadata, so it must repeat the
+    // committed override exactly.
+    let guard = metadata.get(noko_runner::loop_guard::DISABLE_DEFAULT_GUARD_KEY);
     if marker.is_none()
+        && guard.is_none()
         && witness_copy.is_none()
         && admission_copy.is_none()
         && digest.is_none()
@@ -167,7 +236,9 @@ pub(super) fn recover(
     let entry_step: Option<noko_workflow::model::StepId> =
         serde_json::from_value(obj.get("entryStep").cloned().ok_or_else(unavailable)?)
             .map_err(|_| unavailable())?;
-    if metadata.get("_nokoEntryStep") != entry_step.as_ref().map(|_| &obj["entryStep"]) {
+    if guard != disable_default_loop_guard.then_some(&Value::Bool(true))
+        || metadata.get("_nokoEntryStep") != entry_step.as_ref().map(|_| &obj["entryStep"])
+    {
         return Err(unavailable());
     }
     let result = LaunchOverrides {
@@ -188,6 +259,18 @@ pub(in crate::execution) struct CappedDriver<'a> {
     pub cap: usize,
 }
 impl noko_runner::runner::execution::StepExecutionDriver for CappedDriver<'_> {
+    fn end_session_run(&self, session: &noko_session::SessionId) {
+        self.inner.end_session_run(session);
+    }
+
+    fn fanout_workspace_root(&self) -> Option<&std::path::Path> {
+        self.inner.fanout_workspace_root()
+    }
+
+    fn callee_launch_limits(&self) -> noko_runner::runner::execution::CalleeLaunchLimits {
+        self.inner.callee_launch_limits()
+    }
+
     fn external_callees(
         &self,
     ) -> Option<&dyn noko_runner::runner::fanout::external::ExternalCalleeResolver> {
@@ -218,6 +301,21 @@ impl noko_runner::runner::execution::StepExecutionDriver for CappedDriver<'_> {
         snapshot: &SessionSnapshot,
     ) -> Option<Value> {
         self.inner.history_input(step, snapshot)
+    }
+    fn is_monitored_route(&self, step: &noko_workflow::validate::ValidatedStep) -> bool {
+        self.inner.is_monitored_route(step)
+    }
+    fn is_native_route(&self, step: &noko_workflow::validate::ValidatedStep) -> bool {
+        self.inner.is_native_route(step)
+    }
+    fn record_git_route(
+        &self,
+        step: &noko_workflow::validate::ValidatedStep,
+        snapshot: &SessionSnapshot,
+        id: &noko_session::ExecutionId,
+        claim: &dyn noko_session::ClaimedSessionStore,
+    ) -> Result<(), noko_runner::runner::execution::StepFailure> {
+        self.inner.record_git_route(step, snapshot, id, claim)
     }
     fn git_attempt_request(
         &self,

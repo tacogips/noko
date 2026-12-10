@@ -1,0 +1,33 @@
+id = "feat-package-pack-local"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/package/native"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["synthetic.zip"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["package", "pack", "${fixture}/riela/synthetic-package", "--destination", "synthetic.zip"]
+args_noko = ["package", "pack", "${fixture}/noko", "--destination", "synthetic.zip"]
+difference = "DIFF-PACKAGE-CHECKED-PACK-LEGACY"
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["synthetic.zip"]
+timeout_ms = 10000
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2

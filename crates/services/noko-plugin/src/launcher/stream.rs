@@ -92,7 +92,9 @@ impl PluginLauncher<'_> {
                     arguments: options.arguments,
                     timeout: options.timeout,
                     stdin: Vec::new(),
+                    stdin_stream: None,
                     output: Some(callback),
+                    cwd: None,
                 },
                 child_cancel,
             )

@@ -10,6 +10,19 @@ mod schema;
 mod tags;
 pub use error::{KnowledgeError, Result};
 pub use model::*;
+
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub mod formal_hooks {
+    pub fn authorize(
+        existing: &crate::NoteRecord,
+        revision: Option<u64>,
+        actor: crate::Provenance,
+        human_override: bool,
+    ) -> crate::Result<()> {
+        crate::notes::authorize(existing, revision, actor, human_override)
+    }
+}
 use noko_clock::Clock;
 use noko_fsafe::Root;
 use noko_redact::Redactor;
@@ -18,6 +31,11 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
+
+/// Return the key used by the knowledge store for a note title.
+pub fn note_slug(title: &str) -> String {
+    notes::slug(title)
+}
 
 pub struct SqliteKnowledgeStore {
     pub(crate) db: Mutex<Connection>,
@@ -78,6 +96,16 @@ impl SqliteKnowledgeStore {
 pub trait KnowledgeStore {
     fn upsert_note(&self, note: UpsertNote) -> Result<NoteRecord>;
     fn get_note(&self, id: NoteId) -> Result<Option<NoteRecord>>;
+    /// List current notes in stable ID order.
+    fn list_notes(&self) -> Result<Vec<NoteRecord>>;
+    /// Find a knowledge note by its indexed key.
+    fn find_note_by_key(
+        &self,
+        library: &str,
+        notebook: &str,
+        topic: Option<&str>,
+        slug: &str,
+    ) -> Result<Option<NoteRecord>>;
     fn delete_note(
         &self,
         id: NoteId,
@@ -88,12 +116,27 @@ pub trait KnowledgeStore {
     fn list_note_links(&self, src: NoteId) -> Result<Vec<NoteLink>>;
     fn add_link(&self, src: NoteId, dst: NoteId, kind: &str) -> Result<()>;
     fn attach(&self, bytes: &[u8], media_type: &str) -> Result<String>;
+    /// Associate a deduplicated attachment with a writable knowledge note.
+    fn attach_to_note(
+        &self,
+        note: NoteId,
+        bytes: &[u8],
+        media_type: &str,
+        actor: Provenance,
+    ) -> Result<String>;
     fn archive_chat_log(&self, archive: ChatLogArchive) -> Result<NoteId>;
     fn distill_into_category(&self, request: DistillRequest) -> Result<DistillOutcome>;
     fn changes_since(&self, seq: u64, limit: usize) -> Result<Vec<Change>>;
 }
 impl KnowledgeStore for SqliteKnowledgeStore {
     fn upsert_note(&self, note: UpsertNote) -> Result<NoteRecord> {
+        if note
+            .topic
+            .as_deref()
+            .is_some_and(|topic| topic.starts_with("owner:"))
+        {
+            return Err(KnowledgeError::Invalid("reserved topic prefix"));
+        }
         let body = self.redactor.redact_str(&note.body_markdown);
         let mut db = self.lock()?;
         let tx = db.transaction()?;
@@ -112,6 +155,41 @@ impl KnowledgeStore for SqliteKnowledgeStore {
     }
     fn get_note(&self, id: NoteId) -> Result<Option<NoteRecord>> {
         notes::get(&*self.lock()?, id)
+    }
+    fn list_notes(&self) -> Result<Vec<NoteRecord>> {
+        let db = self.lock()?;
+        let mut statement = db.prepare("SELECT id FROM notes ORDER BY id")?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        ids.into_iter()
+            .map(|id| {
+                let id = uuid::Uuid::parse_str(&id)
+                    .map_err(|_| KnowledgeError::Invalid("invalid note id"))?;
+                notes::get(&db, NoteId(id))?.ok_or(KnowledgeError::NotFound)
+            })
+            .collect()
+    }
+    fn find_note_by_key(
+        &self,
+        library: &str,
+        notebook: &str,
+        topic: Option<&str>,
+        slug: &str,
+    ) -> Result<Option<NoteRecord>> {
+        use rusqlite::OptionalExtension;
+        let db = self.lock()?;
+        let id: Option<String> = db.query_row(
+            "SELECT id FROM notes WHERE library=?1 AND notebook=?2 AND topic IS ?3 AND slug=?4 AND category=?5 ORDER BY rowid LIMIT 1",
+            rusqlite::params![library, notebook, topic, slug, serde_json::to_string(&NoteCategory::Knowledge)?],
+            |row| row.get(0),
+        ).optional()?;
+        id.map(|id| {
+            let id = uuid::Uuid::parse_str(&id)
+                .map_err(|_| KnowledgeError::Invalid("invalid note id"))?;
+            notes::get(&db, NoteId(id))?.ok_or(KnowledgeError::NotFound)
+        })
+        .transpose()
     }
     fn delete_note(
         &self,
@@ -185,6 +263,39 @@ impl KnowledgeStore for SqliteKnowledgeStore {
     }
     fn attach(&self, bytes: &[u8], media_type: &str) -> Result<String> {
         attachments::attach(self, bytes, media_type)
+    }
+    fn attach_to_note(
+        &self,
+        note: NoteId,
+        bytes: &[u8],
+        media_type: &str,
+        actor: Provenance,
+    ) -> Result<String> {
+        let mut db = self.lock()?;
+        let tx = db.transaction()?;
+        let old = notes::get(&tx, note)?.ok_or(KnowledgeError::NotFound)?;
+        if old.read_only
+            || old.category == NoteCategory::ChatLog
+            || (old.provenance == Provenance::Human && actor != Provenance::Human)
+        {
+            return Err(KnowledgeError::Protected);
+        }
+        let hash = attachments::attach_in_transaction(self, &tx, bytes, media_type)?;
+        if tx.execute(
+            "INSERT OR IGNORE INTO note_attachments(note_id,sha256) VALUES(?1,?2)",
+            rusqlite::params![note.0.to_string(), hash],
+        )? > 0
+        {
+            notes::change(
+                &tx,
+                "note_attachment",
+                &format!("{}:{hash}", note.0),
+                "create",
+                &self.clock.now().to_rfc3339(),
+            )?;
+        }
+        tx.commit()?;
+        Ok(hash)
     }
     fn archive_chat_log(&self, archive: ChatLogArchive) -> Result<NoteId> {
         chatlog::archive(self, archive)

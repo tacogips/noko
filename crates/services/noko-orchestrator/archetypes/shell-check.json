@@ -1,0 +1,14 @@
+{
+  "id": "shell-check",
+  "nodes": [
+    {
+      "id": "agent",
+      "kind": "agent",
+      "agentSandbox": "read-only",
+      "prompt": "{{variables.prompt}}",
+      "agentToolPolicy": {
+        "preset": "shell-readonly"
+      }
+    }
+  ]
+}

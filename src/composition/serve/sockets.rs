@@ -10,17 +10,28 @@ pub(super) struct PrivateSockets {
     pub token: String,
 }
 
-pub(super) fn bind(paths: &HostPaths, bind_paths: &HostPaths) -> Result<PrivateSockets, String> {
+pub(super) fn bind(
+    paths: &HostPaths,
+    bind_paths: &HostPaths,
+    profile: &str,
+) -> Result<PrivateSockets, String> {
     // Canonical private parents are validated before creating either socket.
     for parent in [&paths.app_root, &paths.app_root.join("plugin")] {
         noko_fsafe::ensure_private_dir(parent, &Default::default()).map_err(|e| e.to_string())?;
     }
     // ensure_layout validates owner and mode of both parent directories before bind.
-    let token = operator_token(paths)?;
-    let plugin_path = bind_paths.plugin_socket_path().map_err(|e| e.to_string())?;
-    let control_path = bind_paths
-        .control_socket_path()
+    let profile_root = crate::composition::instances::profile::root(&paths.app_root, profile);
+    noko_fsafe::ensure_private_dir(&profile_root, &Default::default())
         .map_err(|e| e.to_string())?;
+    let token = operator_token(&HostPaths {
+        app_root: profile_root,
+    })?;
+    let plugin_path = bind_paths.plugin_socket_path().map_err(|e| e.to_string())?;
+    let control_path = HostPaths {
+        app_root: crate::composition::instances::profile::root(&bind_paths.app_root, profile),
+    }
+    .control_socket_path()
+    .map_err(|e| e.to_string())?;
     let plugin = noko_server::bind_private_unix(&plugin_path).map_err(|e| e.to_string())?;
     let control = match noko_server::bind_private_unix(&control_path) {
         Ok(listener) => listener,

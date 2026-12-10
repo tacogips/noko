@@ -256,6 +256,7 @@ async fn apple_registration_still_resolves_blocked() {
         working_dir: dir.path().into(),
         read_paths: vec![],
         write_paths: vec![],
+        deny_write_paths: Vec::new(),
         credential_paths: vec![],
         environment: Default::default(),
     };

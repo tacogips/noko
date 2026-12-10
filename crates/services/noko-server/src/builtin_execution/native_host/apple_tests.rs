@@ -59,6 +59,7 @@ async fn apple_admission_checks_node_and_clones_authority() {
             working_dir: root.clone(),
             read_paths: vec![],
             write_paths: vec![],
+            deny_write_paths: Vec::new(),
             credential_paths: vec![],
             environment: Default::default(),
         },

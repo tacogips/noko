@@ -1,0 +1,8 @@
+{
+  "workflowId": "antigravity-run",
+  "description": "Synthetic antigravity-agent step.",
+  "entryStepId": "worker",
+  "nodes": [{ "id": "worker", "nodeFile": "nodes/worker.json" }],
+  "steps": [{ "id": "worker", "nodeId": "worker", "role": "worker" }],
+  "defaults": { "maxLoopIterations": 3, "nodeTimeoutMs": 60000 }
+}

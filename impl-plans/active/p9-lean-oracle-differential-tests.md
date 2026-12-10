@@ -1,6 +1,6 @@
 # Phase 9 Lean Oracle and Differential Tests Implementation Plan
 
-**Status**: Ready  
+**Status**: In Progress  
 **Design Reference**: `design-docs/specs/design-verification-cutover.md` §§4, 7; `design-docs/specs/design-lean-verification.md`; D15 and D21  
 **Created / Last Updated**: 2026-11-28
 
@@ -12,10 +12,10 @@ Implement the dev/CI oracle and differential harness after GATE-0 and incrementa
 |---|---|---|---|
 | O1 | `formal/Oracle/Main.lean`, Lake executable | model modules | Complete: 818/818 coverage |
 | O2 | `formal/Audit.lean`, audit fixture, `formal:verify` | GATE-0, O1 | Complete: formal:verify green |
-| O3 | `crates/tooling/noko-formal-harness`, `testdata/formal/` | O1 and Rust decision/store APIs | NOT_STARTED |
-| O4 | opt-in `formal:aeneas` bridge | pure kernels | NOT_STARTED |
-| O5 | `testdata/golden/interop/`, Rust replay tests | upstream captures and stores | NOT_STARTED |
-| O6 | matrix and CI verification | O1–O5 | NOT_STARTED |
+| O3 | `crates/tooling/noko-formal-harness`, `testdata/formal/` | O1 and Rust decision/store APIs | In Progress: adapters and vectors remain |
+| O4 | opt-in `formal:aeneas` bridge | pure kernels | In Progress: extraction limitations remain |
+| O5 | `testdata/golden/interop/`, Rust replay tests | upstream captures and stores | In Progress: capture and replay exist; full gate pending |
+| O6 | matrix and CI verification | O1–O5 | In Progress: gates pending |
 
 ## O1: JSONL oracle
 
@@ -65,7 +65,7 @@ Commit normalized captured transcripts, baseline provenance and immutable revers
 | Area | Required assertions |
 |---|---|
 | JSONL | round trip, sorted keys, i64/u64 extremes, malformed input, unknown dispatch and worker recovery |
-| Integrity | Check A strict allowlist, Check B fixture rejection and diagnostic, Check C scan error and placeholder rejection |
+| Integrity | Check A strict allowlist, Check B fixture rejection and diagnostic, Check C scan error and placeholder rejection; matrix test checks script availability, while `ci:formal` executes its assertions |
 | Differential | vector floor for every function, seeded live cases and shrinking, worker bound and crash handling, stale manifest failure |
 | Stores | operation error/state parity after each step, deterministic ordering and immutable migration fixtures |
 | Interop | scenarios a–f and provenance; no Swift/Go/Lean needed for committed replay |
@@ -86,6 +86,10 @@ NOKO_FORMAL_AENEAS=1 mise run formal:aeneas
 - [ ] O1–O3 cover the applicable modeled functions, audit checks, vector floor and staleness; required differential and migration tests pass.
 - [ ] O4 optional boundary and O5 six fixture scenarios satisfy the matrix.
 - [ ] O6 required CI gates pass; optional gate passes when explicitly enabled.
+  - [x] Matrix inventory and formal CI tasks are present.
+  - [x] Integrity self-test rejects injected placeholders, scanner error, executable replacement and axiom dependency (`target/IMPL-07/evidence/P9-O6/integrity-selftest.log`).
+  - [ ] Formal coverage, live differential, standard test, harness, clippy and architecture checks pass (`target/IMPL-07/evidence/P9-O6/`).
+  - [ ] Opted-in Aeneas extraction passes (`target/IMPL-07/evidence/P9-O6/aeneas.log`).
 
 ## Progress Log
 
@@ -110,3 +114,27 @@ Wired group registries into the table, validated exclusion metadata and targets,
 ### 2026-12-02: O1/O2 closeout
 
 Oracle coverage is 818/818 and `formal:verify` passes; the three W8-REC-06 proofs were reproved without `bv_decide`, preserving the axiom allowlist. Evidence: `target/IMPL-07/evidence/P7-90/coverage.log` and `formal-verify.log`. Earlier partial-progress entries are historical. O3–O6 remain separate.
+
+### Session: 2026-12-05 — P9-PLUGLEAN-CLOSE
+
+The plugin closeout inventory records the current per-crate modules, listed entries, vectors, and theorem counts in `target/IMPL-07/evidence/P9-PLUGLEAN-CLOSE/plugin-coverage.md`. Divergence source references and open findings are in `target/IMPL-07/evidence/P9-PLUGLEAN-CLOSE/divergences.md`; unresolved hook decisions are in `target/IMPL-07/evidence/P9-PLUGLEAN-CLOSE/needs-hook.md`. The ledger still contains todo and residual rows, and hook decisions remain unresolved, so closeout is not complete. Verification and regeneration results are recorded separately in the closeout evidence directory.
+
+### Session: 2026-12-06 — P9-O6 closeout
+
+Added the matrix inventory, offline CI tasks, and isolated integrity self-test.
+O3–O6 remain in progress until the required gates and outstanding coverage pass;
+the plan remains active. Verification logs and final exit statuses are under
+`target/IMPL-07/evidence/P9-O6/`. The integrity self-test passed; consult the
+individual gate logs for current failures, including optional Aeneas limitations.
+
+Review repair: the integrity self-test now verifies clean scanner baselines and
+the specific `forbidden sorry` and `forbidden admit` diagnostics. The self-test
+and formatting checks pass. Shared and isolated build retries and their exit
+statuses are recorded in the same evidence directory; coverage and opted-in
+Aeneas remain pending on their respective owners.
+The wrapper-bypassed isolated harness passed all 252 tests, including both
+matrix tests (`harness-direct.log`), and strict clippy passed (`clippy-direct.log`).
+`archtest-direct.log` records three failures caused by an EnvIsolation violation
+in `crates/plugins/instagram/core/src/transport.rs`, outside this slice. The
+standard and formal CI test task retries still fail in the shared wrapper setup
+with the `quote` compilation error; see `test.log` and `formal-test-ci.log`.

@@ -32,6 +32,7 @@ impl StepExecutionDriver for Direct {
 struct GatedDirect {
     block: std::sync::atomic::AtomicBool,
     started: tokio::sync::Notify,
+    calls: std::sync::atomic::AtomicUsize,
 }
 impl StepExecutionDriver for GatedDirect {
     fn execute_and_validate<'a>(
@@ -42,6 +43,7 @@ impl StepExecutionDriver for GatedDirect {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<StagedStepOutput, StepFailure>> + Send + 'a>> {
         Box::pin(async move {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.block.load(std::sync::atomic::Ordering::SeqCst) {
                 self.started.notify_one();
                 cancel.cancelled().await;
@@ -88,6 +90,7 @@ struct RouteFactory {
     clock: Arc<dyn Clock>,
     mixed: bool,
 }
+
 impl ExecutionFactory for RouteFactory {
     fn resolve(&self, _: &str, _: Option<&str>) -> Result<TrustedWorkflow, ExecutionRejection> {
         let nodes = if self.mixed {
@@ -136,6 +139,98 @@ impl ExecutionFactory for RouteFactory {
             projector: Arc::new(Projector),
             distributed: None,
         })
+    }
+}
+
+fn attachment_digest(path: &std::path::Path) -> String {
+    ring::digest::digest(&ring::digest::SHA256, &std::fs::read(path).unwrap())
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+struct AttachmentProjection;
+impl noko_session::AttachmentProjector for AttachmentProjection {
+    fn project(
+        &self,
+        attachment: &noko_session::Attachment,
+    ) -> Result<noko_session::ProjectedAttachment, noko_session::ProjectionError> {
+        Ok(noko_session::ProjectedAttachment {
+            value: attachment.value.clone(),
+        })
+    }
+}
+struct AttachmentPlugin {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl noko_session::PluginExecutor for AttachmentPlugin {
+    fn execute<'a>(
+        &'a self,
+        _: &'a noko_workflow::plugin::AuthorizedPluginTarget,
+        request: &'a noko_session::PluginExecutionRequest,
+    ) -> AdapterFuture<'a, noko_session::NodeOutcome> {
+        Box::pin(async move {
+            assert_eq!(request.attachments.len(), 1);
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(noko_session::NodeOutcome { output: json!({}) })
+        })
+    }
+}
+struct ArtifactRouteFactory {
+    base: RouteFactory,
+    path: std::path::PathBuf,
+    plugin: Arc<dyn noko_session::PluginExecutor>,
+}
+impl ExecutionFactory for ArtifactRouteFactory {
+    fn resolve(&self, _: &str, _: Option<&str>) -> Result<TrustedWorkflow, ExecutionRejection> {
+        Ok(TrustedWorkflow {
+            name: "trusted".into(),
+            definition: WorkflowDefinition::materialize(serde_json::from_value(json!({"id":"fixture","nodes":[{"id":"start","kind":"plugin","pluginId":"noko/audio-segments"}]})).unwrap()).unwrap(),
+            payloads: NodePayloads::new(),
+            catalog: PluginCatalog { allowed: [noko_workflow::model::PluginId::new("noko/audio-segments").unwrap()].into() },
+            actions: vec![], max_loop_iterations: 0,
+        })
+    }
+    fn artifact_binding(&self, _: &TrustedWorkflow) -> Result<Option<Value>, ExecutionRejection> {
+        Ok(Some(
+            json!({"start": [{"sha256": attachment_digest(&self.path)}]}),
+        ))
+    }
+    fn driver(
+        &self,
+        workflow: &ValidatedWorkflow,
+        payloads: &NodePayloads,
+    ) -> Result<DispatchDriver, ExecutionRejection> {
+        let mut dispatch = self.base.driver(workflow, payloads)?;
+        dispatch.nodes.insert(
+            NodeId::new("start").unwrap(),
+            DispatchNode::Plugin {
+                input: json!({}),
+                attachments: vec![noko_session::Attachment {
+                    value: json!({"sha256": attachment_digest(&self.path)}),
+                }],
+            },
+        );
+        dispatch.plugin_executor = Some(self.plugin.clone());
+        dispatch.projector = Arc::new(AttachmentProjection);
+        Ok(dispatch)
+    }
+    fn selects_registered_driver(
+        &self,
+        dispatch: &DispatchDriver,
+        step: &ValidatedStep,
+        _: &SessionSnapshot,
+        driver: &Arc<dyn StepExecutionDriver>,
+    ) -> bool {
+        Arc::ptr_eq(driver, &self.base.driver)
+            && dispatch
+                .plugin_executor
+                .as_ref()
+                .is_some_and(|plugin| Arc::ptr_eq(plugin, &self.plugin))
+            && matches!(
+                dispatch.nodes.get(&step.step.node_id),
+                Some(DispatchNode::Plugin { .. })
+            )
     }
 }
 
@@ -216,14 +311,17 @@ async fn dispatched_route_history_survives_reopen_and_requires_complete_identity
     }
 }
 
-async fn graphql_claimed_resume(abort_waiter: bool) {
+async fn graphql_claimed_resume(abort_waiter: bool, tamper_route: bool, artifact: Option<bool>) {
     use async_graphql::{EmptySubscription, Request, Schema};
     use noko_graphql::execution::{ExecutionMutation, ExecutionQuery};
     use noko_retention::exec_lock::SessionExecutionLockRegistry;
     use noko_session::ExecutionStatus;
     use noko_store_sqlite::attempt_proof;
-    let root = std::env::temp_dir().join(format!("noko-claimed-resume-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&root).unwrap();
+    let root_guard = tempfile::Builder::new()
+        .prefix("nk-p11-resume-")
+        .tempdir()
+        .unwrap();
+    let root = root_guard.path().to_path_buf();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let root = root.canonicalize().unwrap();
     let lock_dir = root.join("locks");
@@ -237,13 +335,28 @@ async fn graphql_claimed_resume(abort_waiter: bool) {
     let gated = Arc::new(GatedDirect {
         block: std::sync::atomic::AtomicBool::new(false),
         started: tokio::sync::Notify::new(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
     });
     let driver: Arc<dyn StepExecutionDriver> = gated.clone();
-    let factory = Arc::new(RouteFactory {
+    let base = RouteFactory {
         driver: driver.clone(),
         clock: clock.clone(),
         mixed: false,
-    });
+    };
+    let artifact_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let artifact_path = root.join("attachment");
+    let factory: Arc<dyn ExecutionFactory> = if artifact.is_some() {
+        std::fs::write(&artifact_path, b"original attachment").unwrap();
+        Arc::new(ArtifactRouteFactory {
+            base,
+            path: artifact_path.clone(),
+            plugin: Arc::new(AttachmentPlugin {
+                calls: artifact_calls.clone(),
+            }),
+        })
+    } else {
+        Arc::new(base)
+    };
     let provider = Arc::new(
         SqliteExecutionProvider::new(store.clone(), factory, clock)
             .with_execution_locks(locks)
@@ -310,6 +423,20 @@ async fn graphql_claimed_resume(abort_waiter: bool) {
         true,
     )
     .unwrap();
+    if artifact == Some(true) {
+        std::fs::write(&artifact_path, b"tampered attachment").unwrap();
+    }
+    if tamper_route {
+        store.transaction(|tx| {
+            tx.connection()
+                .execute(
+                    "UPDATE workflow_execution_routes SET identity = ?1 WHERE session_id = ?2 AND execution_id = ?3",
+                    ("other-driver", id.as_str(), execution_id.as_str()),
+                )
+                .unwrap();
+            Ok(())
+        }).unwrap();
+    }
     let schema = Schema::build(
         ExecutionQuery(provider.clone()),
         ExecutionMutation(provider.clone()),
@@ -320,7 +447,31 @@ async fn graphql_claimed_resume(abort_waiter: bool) {
         "mutation {{ resumeSession(input: {{workflowId: \"fixture\", sessionId: \"{}\"}}) {{ sessionId status }} }}",
         id.as_str()
     );
-    if abort_waiter {
+    if tamper_route || artifact == Some(true) {
+        let before = gated.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let plugin_before = artifact_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let response = schema
+            .execute(Request::new(mutation).data(principal("owner")))
+            .await;
+        assert_eq!(response.errors.len(), 1, "{response:?}");
+        assert_eq!(
+            response.errors[0].extensions.as_ref().unwrap().get("code"),
+            Some(&async_graphql::Value::from("SESSION_CONTROL_UNAVAILABLE"))
+        );
+        assert_eq!(
+            gated.calls.load(std::sync::atomic::Ordering::SeqCst),
+            before
+        );
+        assert_eq!(
+            artifact_calls.load(std::sync::atomic::Ordering::SeqCst),
+            plugin_before
+        );
+        assert_eq!(store.load(&id).unwrap(), suspended);
+        drop(schema);
+        drop(provider);
+        drop(store);
+        return;
+    } else if abort_waiter {
         gated.block.store(true, std::sync::atomic::Ordering::SeqCst);
         let waiter = tokio::spawn(async move {
             schema
@@ -350,6 +501,9 @@ async fn graphql_claimed_resume(abort_waiter: bool) {
             "completed"
         );
     }
+    if artifact.is_some() {
+        assert_eq!(artifact_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
     let final_snapshot = store.load(&id).unwrap();
     assert_eq!(
         final_snapshot.status,
@@ -363,11 +517,25 @@ async fn graphql_claimed_resume(abort_waiter: bool) {
     assert!(
         attempt_proof::save_claimed(&store, &suspended, &suspended, "owner", "initial").is_err()
     );
+    drop(provider);
+    drop(store);
 }
 
 #[tokio::test]
 async fn graphql_direct_resume_uses_claimed_generation() {
-    graphql_claimed_resume(false).await;
+    graphql_claimed_resume(false, false, None).await;
+}
+
+#[tokio::test]
+async fn graphql_direct_resume_rejects_tampered_route_identity() {
+    graphql_claimed_resume(false, true, None).await;
+}
+
+#[tokio::test]
+async fn graphql_direct_resume_rechecks_attachment_with_attested_route() {
+    graphql_claimed_resume(false, false, Some(false)).await;
+    graphql_claimed_resume(false, false, Some(true)).await;
+    graphql_claimed_resume(false, true, Some(false)).await;
 }
 
 #[tokio::test]
@@ -454,7 +622,7 @@ async fn legacy_history_without_route_provenance_is_refused_after_reopen() {
 
 #[tokio::test]
 async fn graphql_resume_survives_waiter_abort() {
-    graphql_claimed_resume(true).await;
+    graphql_claimed_resume(true, false, None).await;
 }
 
 #[tokio::test]

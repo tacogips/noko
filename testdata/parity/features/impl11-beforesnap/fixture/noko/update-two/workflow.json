@@ -1,0 +1,17 @@
+{
+  "workflowId": "synthetic-worker",
+  "description": "Snapshot paging update-two",
+  "entryStepId": "main-worker",
+  "nodeRegistry": [
+    {
+      "id": "main-worker",
+      "nodeFile": "nodes/node-main-worker.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "main-worker",
+      "nodeId": "main-worker"
+    }
+  ]
+}

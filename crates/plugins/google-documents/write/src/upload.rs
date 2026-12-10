@@ -9,7 +9,7 @@ use http::{
 };
 use noko_httpx::{ClientOptions, HttpDoer, HttpxClient, RedirectPolicy};
 use tokio_util::sync::CancellationToken;
-use url::Url;
+pub use url::Url;
 
 pub const CHUNK_SIZE: usize = 256 * 1024;
 pub const MAX_UPLOAD_SIZE: usize = 64 * 1024 * 1024;
@@ -108,7 +108,7 @@ impl UploadTransport for HttpUploadTransport {
     }
 }
 
-fn validate_session(value: &str) -> Result<Url, UploadError> {
+pub(crate) fn validate_session(value: &str) -> Result<Url, UploadError> {
     let url = Url::parse(value).map_err(|_| UploadError::ProviderError)?;
     if url.scheme() != "https"
         || !matches!(
@@ -132,7 +132,11 @@ fn validate_session(value: &str) -> Result<Url, UploadError> {
     Ok(url)
 }
 
-fn next_offset(range: Option<&str>, offset: usize, total: usize) -> Result<usize, UploadError> {
+pub(crate) fn next_offset(
+    range: Option<&str>,
+    offset: usize,
+    total: usize,
+) -> Result<usize, UploadError> {
     let Some(range) = range else {
         return if offset == 0 {
             Ok(0)

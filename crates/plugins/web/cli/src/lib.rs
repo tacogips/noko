@@ -1,6 +1,14 @@
 #![forbid(unsafe_code)]
 
+mod config_output;
+pub use config_output::scrub_output;
+mod learn_feed_fallback;
+mod learn_validate;
+pub mod llm;
+mod llm_config;
+mod rest_cli;
 mod strategy_extract;
+pub use rest_cli::{RestError, rest, rest_with_context};
 
 pub use noko_plugin_web_core::ssrf::ExecContext as ExecutionContext;
 
@@ -59,7 +67,10 @@ pub fn config(
                 i += 1;
             }
             "--path" | "--config" => {
-                let value = args.get(i + 1).ok_or("missing config path")?;
+                let value = args
+                    .get(i + 1)
+                    .filter(|v| !v.starts_with("--"))
+                    .ok_or("missing config path")?;
                 if path.replace(std::path::PathBuf::from(value)).is_some() {
                     return Err("config path specified more than once".into());
                 }
@@ -75,7 +86,10 @@ pub fn config(
             noko_plugin_web_core::config::init(&path, force).map_err(|e| e.to_string())?;
             Ok(serde_json::json!({"path": path}))
         }
-        "show" => noko_plugin_web_core::config::load(&path).map_err(|e| e.to_string()),
+        "show" => {
+            let value = noko_plugin_web_core::config::load(&path).map_err(|e| e.to_string())?;
+            config_output::scrub(&value, env).map_err(|e| e.to_string())
+        }
         _ => Err("invalid config operation".into()),
     }
 }
@@ -83,6 +97,25 @@ pub fn config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn config_rejects_flag_shaped_path() {
+        let args = ["init", "--path", "--force"].map(str::to_owned);
+        assert_eq!(
+            config(&args, &Default::default()).unwrap_err(),
+            "missing config path"
+        );
+    }
+
+    #[tokio::test]
+    async fn learning_rejects_flag_shaped_option_values() {
+        for option in ["--hints", "--schema-file", "--count"] {
+            let args = ["https://example.test", option, "--other"].map(str::to_owned);
+            let result =
+                learn_feed_with_env(&args, std::path::Path::new("unused"), &Default::default())
+                    .await;
+            assert_eq!(result.unwrap_err(), "missing learning option value");
+        }
+    }
     #[test]
     fn recognizes_help_and_version() {
         assert_eq!(parse_args(&[]), Command::Help);
@@ -157,13 +190,44 @@ pub async fn learn_feed(
     args: &[String],
     path: &std::path::Path,
 ) -> Result<serde_json::Value, String> {
+    learn_feed_with_env(args, path, &Default::default()).await
+}
+
+/// Learn a strategy with configuration and secrets supplied by the caller.
+pub async fn learn_feed_with_env(
+    args: &[String],
+    path: &std::path::Path,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<serde_json::Value, String> {
+    learn_feed_with_fetch(args, path, env, |url| async move {
+        noko_plugin_web_scrape::fetch_with_final_url(url, http::HeaderMap::new(), 8 * 1024 * 1024)
+            .await
+    })
+    .await
+}
+
+async fn learn_feed_with_fetch(
+    args: &[String],
+    path: &std::path::Path,
+    env: &std::collections::BTreeMap<String, String>,
+    fetch: impl AsyncFn(
+        url::Url,
+    ) -> Result<
+        (http::Response<Vec<u8>>, url::Url),
+        Box<dyn std::error::Error + Send + Sync>,
+    > + Copy,
+) -> Result<serde_json::Value, String> {
+    let (args, config, _) = llm_config::options(args, env)?;
     let source = args.first().ok_or("strategy learn requires a URL")?;
     let mut limit = 20_usize;
     let mut hints = None;
     let mut schema = None;
     let mut index = 1;
     while index < args.len() {
-        let value = args.get(index + 1).ok_or("missing learning option value")?;
+        let value = args
+            .get(index + 1)
+            .filter(|v| !v.starts_with("--"))
+            .ok_or("missing learning option value")?;
         match args[index].as_str() {
             "--count" => {
                 limit = value.parse().map_err(|_| "invalid count")?;
@@ -187,63 +251,228 @@ pub async fn learn_feed(
         index += 2;
     }
     let url = url::Url::parse(source).map_err(|_| "invalid source URL")?;
-    let (response, final_url) =
-        noko_plugin_web_scrape::fetch_with_final_url(url, http::HeaderMap::new(), 8 * 1024 * 1024)
-            .await
-            .map_err(|_| "source fetch failed")?;
+    let (response, final_url) = fetch(url).await.map_err(|_| "source fetch failed")?;
     if !response.status().is_success() {
         return Err("source fetch failed".into());
     }
     let text = std::str::from_utf8(response.body()).map_err(|_| "invalid source encoding")?;
-    let mut feed_url = final_url.clone();
-    let mut parsed = noko_plugin_web_strategy::extract_feed(text, final_url.as_str(), limit);
-    if parsed.is_err() {
-        let candidates = noko_plugin_web_learn::discover_feeds(final_url.as_str(), text)
-            .map_err(|_| "feed discovery failed")?;
-        let mut found = None;
-        for candidate in candidates.into_iter().take(10) {
-            let result = noko_plugin_web_scrape::fetch_with_final_url(
-                candidate,
-                http::HeaderMap::new(),
-                8 * 1024 * 1024,
-            )
-            .await;
-            if let Ok((response, target)) = result
-                && response.status().is_success()
-                && let Ok(body) = std::str::from_utf8(response.body())
-                && let Ok(items) =
-                    noko_plugin_web_strategy::extract_feed(body, target.as_str(), limit)
-            {
-                found = Some((target, items));
-                break;
+    let adapter = llm::LlmAdapter::from_config(&config, env)?;
+    let discovery = learn_feed_fallback::learn_feed_with_fetch(
+        source,
+        path,
+        limit,
+        hints.clone(),
+        schema.clone(),
+        text,
+        final_url.clone(),
+        fetch,
+    )
+    .await;
+    match discovery {
+        Ok(result) => return Ok(result),
+        Err(error)
+            if adapter.is_some() && (error == "no valid feed found" || error == "invalid feed") => {
+        }
+        Err(error) => return Err(error),
+    }
+    let adapter = adapter.ok_or("LLM is not configured")?;
+    struct Provider<'a>(&'a llm::LlmAdapter, &'a str);
+    impl noko_plugin_web_learn::ProposalProvider for Provider<'_> {
+        fn propose(&self, prompt: &str) -> Result<serde_json::Value, String> {
+            let mut value = self
+                .0
+                .complete_json(prompt)
+                .map_err(|error| error.to_string())?;
+            let object = value.as_object_mut().ok_or("invalid strategy proposal")?;
+            object.insert("source_url".into(), self.1.into());
+            for key in ["feed_url", "url"] {
+                if let Some(target) = object.get(key).and_then(serde_json::Value::as_str) {
+                    let base = url::Url::parse(self.1).map_err(|_| "invalid source URL")?;
+                    let resolved = base.join(target).map_err(|_| "invalid strategy URL")?;
+                    object.insert(key.into(), resolved.as_str().into());
+                }
             }
-        }
-        let (target, items) = found.ok_or("no valid feed found")?;
-        feed_url = target;
-        parsed = Ok(items);
-    }
-    let items = parsed.map_err(|_| "invalid feed")?;
-    if let Some(schema) = &schema {
-        for item in &items {
-            let value = serde_json::json!({"url":item.url, "title":item.title, "published":item.published.map(|t|t.to_rfc3339())});
-            noko_plugin_web_core::model::validate_schema(schema, &value)
-                .map_err(|_| "sample does not match schema")?;
+            Ok(value)
         }
     }
-    let count = items.len();
-    let rules = serde_json::json!({"kind":"feed", "source_url":source, "feed_url":feed_url.as_str(), "hints":hints, "schema":schema});
+    let discovered = learn_feed_fallback::feed_prompt_candidates(&final_url, text)?;
+    let sitemap = learn_feed_fallback::sitemap_prompt_with_fetch(&final_url, fetch).await;
+    let prompt = format!(
+        "Propose a JSON strategy for extracting items from {source}. Prefer feed, then json, css, and llm. Discovered feeds: {discovered}. Sitemap: {sitemap}. Return an object with kind (feed, json, css, or llm), source_url and the necessary feed_url, path, or selector. Hints: {}. Required schema: {}. Content: {}",
+        hints.as_deref().unwrap_or(""),
+        schema
+            .as_ref()
+            .map_or_else(|| "null".to_owned(), ToString::to_string),
+        text.chars().take(60_000).collect::<String>()
+    );
+    let source_owned = source.to_owned();
+    let text_owned = text.to_owned();
+    let (rules, sample_count) = tokio::task::spawn_blocking(move || {
+        let source = source_owned.as_str();
+        let text = text_owned.as_str();
+        let mut accepted_items = Vec::new();
+        let rules = noko_plugin_web_learn::learn_with_provider(
+            &Provider(&adapter, source),
+            &prompt,
+            3,
+            |proposal| {
+                let kind = proposal
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or("missing strategy kind")?;
+                if !matches!(kind, "feed" | "json" | "css" | "llm") {
+                    return Err("unsupported strategy kind".into());
+                }
+                let items = learn_validate::sample(proposal, text, &final_url, limit, &adapter)?;
+                if items.is_empty() {
+                    return Err("strategy returned no items".into());
+                }
+                if let Some(schema) = &schema {
+                    for item in &items {
+                        noko_plugin_web_core::model::validate_schema(schema, item)
+                            .map_err(|_| "sample does not match schema")?;
+                    }
+                }
+                accepted_items = items;
+                Ok(())
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        Ok::<_, String>((rules, accepted_items.len()))
+    })
+    .await
+    .map_err(|_| "strategy learning failed")??;
     prepare_store(path)?;
     let mut store = noko_plugin_web_store::StrategyStore::open(path).map_err(|e| e.to_string())?;
     let version = store
         .save(source, &rules.to_string())
         .map_err(|e| e.to_string())?;
     Ok(
-        serde_json::json!({"name":source, "version":version, "strategy":rules, "sample_count":count}),
+        serde_json::json!({"name":source, "version":version, "strategy":rules, "sample_count":sample_count}),
     )
 }
 
 #[cfg(test)]
 mod strategy_tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_finishes_before_llm_receives_learning_request() {
+        use noko_plugin_web_core::{ssrf::ExecContext, transport::send_standalone};
+        use std::os::unix::fs::PermissionsExt;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let server = MockServer::start().await;
+        for (route, body) in [
+            (
+                "/",
+                "<link rel='alternate' type='application/rss+xml' href='/feed'><p>news</p>",
+            ),
+            ("/feed", "not a feed"),
+            (
+                "/sitemap.xml",
+                "<urlset><url><loc>https://example.test/article</loc></url></urlset>",
+            ),
+        ] {
+            Mock::given(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let feed_marker = dir.path().join("feed-done");
+        let sitemap_marker = dir.path().join("sitemap-done");
+        let prompt_file = dir.path().join("prompt");
+        let script = dir.path().join("llm");
+        std::fs::write(
+            &script,
+            r##"#!/bin/sh
+[ -f "$1" ] && [ -f "$2" ] || exit 20
+IFS= read -r prompt
+case "$prompt" in
+  'Propose '*) printf '%s' "$prompt" > "$3"; printf '%s' '{"kind":"llm"}' ;;
+  *) printf '%s' '[{"url":"https://example.test/article","title":"News"}]' ;;
+esac
+"##,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = dir.path().join("config.json");
+        std::fs::write(&config, serde_json::to_vec(&serde_json::json!({"llm":{"mode":"command", "command":[script,feed_marker,sitemap_marker,prompt_file]}})).unwrap()).unwrap();
+        let args = vec![
+            server.uri(),
+            "--config".into(),
+            config.to_string_lossy().into_owned(),
+            "--hints".into(),
+            "structured hint".into(),
+        ];
+        let fetch = |url: url::Url| async {
+            let response = send_standalone(
+                &url,
+                http::Request::new(bytes::Bytes::new()),
+                8 * 1024 * 1024,
+                ExecContext::StandaloneCli {
+                    allow_private: true,
+                },
+                true,
+            )
+            .await?;
+            if url.path() == "/feed" {
+                std::fs::write(&feed_marker, "done")?;
+            }
+            if url.path() == "/sitemap.xml" {
+                std::fs::write(&sitemap_marker, "done")?;
+            }
+            Ok((response, url))
+        };
+        let result = super::learn_feed_with_fetch(
+            &args,
+            &dir.path().canonicalize().unwrap().join("strategies.db"),
+            &Default::default(),
+            fetch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["sample_count"], 1);
+        let prompt = std::fs::read_to_string(prompt_file).unwrap();
+        assert!(prompt.contains("structured hint"));
+        assert!(prompt.contains("https://example.test/article"));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.iter().map(|r| r.url.path()).collect::<Vec<_>>(),
+            ["/", "/feed", "/robots.txt", "/sitemap.xml"]
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn hosted_overlapping_adjacent_and_repeated_secrets_are_removed(part in "[a-z]{3,8}") {
+            let secret = format!("{part}{part}");
+            let body = format!("before:{part}{part}{part}:{secret}{secret}:after");
+            let output = super::redact_hosted_body(&body, &secret).expect("safe response");
+            proptest::prop_assert!(!output.contains(&secret));
+            proptest::prop_assert!(output.contains("[REDACTED]"));
+            for scalar in ["null", "0", "1"] {
+                let body = format!("before:{scalar}{scalar}:after");
+                let output = super::redact_hosted_body(&body, scalar).expect("safe response");
+                proptest::prop_assert!(!output.contains(scalar));
+                proptest::prop_assert!(super::redact_hosted_body(scalar, scalar).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn hosted_redaction_never_reconstructs_secret() {
+        let output = super::redact_hosted_body("before a%2Fb a%2fb after", "a/b").unwrap();
+        assert!(!output.contains("a%2Fb") && !output.contains("a%2fb"));
+        assert!(super::redact_hosted_body("REDACTED", "REDACTED").is_err());
+        for secret in ["null", "0", "1"] {
+            let body = format!("before:{secret}{secret}:after");
+            let output = super::redact_hosted_body(&body, secret).unwrap();
+            assert!(!output.contains(secret));
+        }
+    }
+
     #[test]
     fn strategy_commands_persist_revisions() {
         let dir = tempfile::tempdir().unwrap();
@@ -286,6 +515,32 @@ mod strategy_tests {
     }
 
     #[tokio::test]
+    async fn unconfigured_llm_strategy_fails_before_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("strategies.sqlite3");
+        let source = "https://example.com/";
+        super::strategy(
+            &[
+                "update".into(),
+                source.into(),
+                serde_json::json!({"kind":"llm", "source_url":source}).to_string(),
+            ],
+            &path,
+        )
+        .unwrap();
+        assert_eq!(
+            super::fetch_strategy(&[source.into()], &path)
+                .await
+                .unwrap_err(),
+            "LLM is not configured"
+        );
+    }
+
+    #[tokio::test]
     async fn workflow_rejects_hosted_backend_before_opening_store() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("absent/db.sqlite");
@@ -316,116 +571,6 @@ mod strategy_tests {
         );
         assert!(!path.exists());
     }
-}
-
-/// Dispatch one REST request using explicit command arguments.
-pub async fn rest(args: &[String]) -> Result<(serde_json::Value, i32), String> {
-    rest_with_context(
-        args,
-        noko_plugin_web_core::ssrf::ExecContext::WorkflowPlugin,
-    )
-    .await
-}
-
-/// Dispatch a REST request with an explicitly supplied execution context.
-pub async fn rest_with_context(
-    args: &[String],
-    context: noko_plugin_web_core::ssrf::ExecContext,
-) -> Result<(serde_json::Value, i32), String> {
-    use http::{HeaderMap, HeaderName, HeaderValue, Method};
-    use noko_plugin_web_rest::{Auth, apply_auth, dispatch_with_context, exit_code};
-    let input = args
-        .first()
-        .ok_or_else(|| "rest requires a URL".to_owned())?;
-    let mut url = url::Url::parse(input).map_err(|_| "invalid URL".to_owned())?;
-    let mut method = Method::GET;
-    let mut headers = HeaderMap::new();
-    let mut body = Vec::new();
-    let mut auth: Option<(String, String)> = None;
-    let mut fail = false;
-    let mut allow_private = false;
-    let mut index = 1;
-    while index < args.len() {
-        let key = args[index].as_str();
-        if key == "--fail-on-http-error" {
-            fail = true;
-            index += 1;
-            continue;
-        }
-        if key == "--allow-private-network" {
-            allow_private = true;
-            index += 1;
-            continue;
-        }
-        let value = args
-            .get(index + 1)
-            .ok_or_else(|| "missing option value".to_owned())?;
-        match key {
-            "--method" => {
-                method =
-                    Method::from_bytes(value.as_bytes()).map_err(|_| "invalid method".to_owned())?
-            }
-            "--header" => {
-                let (name, value) = value
-                    .split_once(':')
-                    .ok_or_else(|| "invalid header".to_owned())?;
-                let name = HeaderName::from_bytes(name.trim().as_bytes())
-                    .map_err(|_| "invalid header".to_owned())?;
-                let value =
-                    HeaderValue::from_str(value.trim()).map_err(|_| "invalid header".to_owned())?;
-                headers.append(name, value);
-            }
-            "--query" => {
-                let (name, value) = value
-                    .split_once('=')
-                    .ok_or_else(|| "invalid query".to_owned())?;
-                url.query_pairs_mut().append_pair(name, value);
-            }
-            "--body" => body = value.as_bytes().to_vec(),
-            "--body-file" => {
-                body = std::fs::read(value).map_err(|_| "cannot read body file".to_owned())?
-            }
-            "--bearer" | "--basic" | "--api-key" => auth = Some((key.to_owned(), value.clone())),
-            _ => return Err("unknown REST option".into()),
-        }
-        index += 2;
-    }
-    if let Some((kind, value)) = auth.as_ref() {
-        match kind.as_str() {
-            "--bearer" => apply_auth(&mut headers, Auth::Bearer(value)),
-            "--basic" => {
-                let (user, password) = value
-                    .split_once(':')
-                    .ok_or_else(|| "invalid basic authentication".to_owned())?;
-                apply_auth(&mut headers, Auth::Basic(user, password))
-            }
-            "--api-key" => {
-                let (name, secret) = value
-                    .split_once(':')
-                    .ok_or_else(|| "invalid API key".to_owned())?;
-                let name = HeaderName::from_bytes(name.as_bytes())
-                    .map_err(|_| "invalid API key header".to_owned())?;
-                apply_auth(&mut headers, Auth::ApiKey(&name, secret))
-            }
-            _ => unreachable!(),
-        }
-        .map_err(|_| "invalid authentication".to_owned())?;
-    }
-    let response =
-        dispatch_with_context(&url, method, headers, body.into(), context, allow_private)
-            .await
-            .map_err(|_| "REST request failed".to_owned())?;
-    let code = exit_code(response.status(), fail);
-    let headers: Vec<_> = response
-        .headers()
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.to_str().unwrap_or("")))
-        .collect();
-    Ok((
-        serde_json::json!({"status": response.status().as_u16(), "headers": headers,
-        "body": String::from_utf8_lossy(response.body())}),
-        code,
-    ))
 }
 
 /// Fetch a URL through the public-address scrape connector.
@@ -466,6 +611,7 @@ pub async fn fetch_strategy_with_context(
     context: ExecutionContext,
     env: &std::collections::BTreeMap<String, String>,
 ) -> Result<serde_json::Value, String> {
+    let (args, config, llm_options) = llm_config::options(args, env)?;
     let mut filtered = Vec::new();
     let mut attempts = 1_usize;
     let mut attempts_set = false;
@@ -500,7 +646,7 @@ pub async fn fetch_strategy_with_context(
     }
     let mut remaining = attempts;
     loop {
-        match fetch_strategy_once(&filtered, path, context, env).await {
+        match fetch_strategy_once(&filtered, path, context, env, &config, &llm_options).await {
             Ok(value) => return Ok(value),
             Err(error) => {
                 remaining -= 1;
@@ -517,7 +663,9 @@ pub async fn fetch_strategy_with_context(
                 }
                 if relearn {
                     let source = filtered.first().ok_or("fetch requires a URL")?;
-                    learn_feed(std::slice::from_ref(source), path).await?;
+                    let mut learn_args = vec![source.clone()];
+                    learn_args.extend_from_slice(&llm_options);
+                    learn_feed_with_env(&learn_args, path, env).await?;
                     relearn = false;
                 }
             }
@@ -530,6 +678,8 @@ async fn fetch_strategy_once(
     path: &std::path::Path,
     context: ExecutionContext,
     env: &std::collections::BTreeMap<String, String>,
+    config: &serde_json::Value,
+    llm_options: &[String],
 ) -> Result<serde_json::Value, String> {
     let source = args.first().ok_or("fetch requires a URL")?;
     let mut count = 20_usize;
@@ -574,12 +724,19 @@ async fn fetch_strategy_once(
     let store = noko_plugin_web_store::StrategyStore::open(path).map_err(|e| e.to_string())?;
     let mut record = store.get(source).map_err(|e| e.to_string())?;
     if record.is_none() && learn {
-        learn_feed(std::slice::from_ref(source), path).await?;
+        let mut learn_args = vec![source.clone()];
+        learn_args.extend_from_slice(llm_options);
+        learn_feed_with_env(&learn_args, path, env).await?;
         record = store.get(source).map_err(|e| e.to_string())?;
     }
     let record = record.ok_or("strategy not found")?;
     let rules: serde_json::Value =
         serde_json::from_str(&record.rules).map_err(|_| "invalid strategy")?;
+    let adapter = if rules.get("kind").and_then(serde_json::Value::as_str) == Some("llm") {
+        Some(llm::LlmAdapter::from_config(config, env)?.ok_or("LLM is not configured")?)
+    } else {
+        None
+    };
     let target = rules
         .get("feed_url")
         .or_else(|| rules.get("url"))
@@ -594,16 +751,23 @@ async fn fetch_strategy_once(
             8 * 1024 * 1024,
         )
         .await;
-        result
-            .map_err(|_| "feed fetch failed".to_owned())
-            .and_then(|(response, final_url)| {
-                if !response.status().is_success() {
-                    return Err("feed fetch failed".into());
-                }
-                let body =
-                    std::str::from_utf8(response.body()).map_err(|_| "invalid feed encoding")?;
-                strategy_extract::extract(&rules, body, final_url.as_str(), count)
-            })
+        match result {
+            Err(_) => Err("feed fetch failed".to_owned()),
+            Ok((response, final_url)) if response.status().is_success() => {
+                let body = std::str::from_utf8(response.body())
+                    .map_err(|_| "invalid feed encoding")?
+                    .to_owned();
+                strategy_extract::extract_async(
+                    rules.clone(),
+                    body,
+                    final_url.to_string(),
+                    count,
+                    adapter.clone(),
+                )
+                .await
+            }
+            Ok(_) => Err("feed fetch failed".to_owned()),
+        }
     } else {
         let (base_key, api_key, account_key) = match backend {
             noko_plugin_web_scrape::Backend::Firecrawl => {
@@ -617,8 +781,10 @@ async fn fetch_strategy_once(
             ),
             _ => return Err("browser backend unavailable".into()),
         };
-        let base = url::Url::parse(env.get(base_key).ok_or("provider endpoint required")?)
-            .map_err(|_| "invalid provider endpoint")?;
+        let base = noko_plugin_web_scrape::validate_endpoint(
+            env.get(base_key).ok_or("provider endpoint required")?,
+        )
+        .map_err(|_| "invalid hosted scraper request")?;
         let key = env.get(api_key).ok_or("provider credential required")?;
         let options = noko_plugin_web_scrape::HostedOptions {
             backend,
@@ -635,15 +801,27 @@ async fn fetch_strategy_once(
             8 * 1024 * 1024,
         )
         .await
-        .map_err(|_| "hosted scrape failed")?;
-        let body = body.replace(key, "[redacted]");
-        strategy_extract::extract(&rules, &body, url.as_str(), count)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidInput {
+                "invalid hosted scraper request"
+            } else {
+                "hosted scrape failed"
+            }
+        })?;
+        let body = redact_hosted_body(&body, key).map_err(|error| error.to_string())?;
+        strategy_extract::extract_async(rules, body, url.to_string(), count, adapter).await
     };
     store
         .record_result(source, extracted.is_ok())
         .map_err(|e| e.to_string())?;
     let items = extracted?;
     Ok(serde_json::json!({"source":source,"items":items}))
+}
+
+fn redact_hosted_body(body: &str, secret: &str) -> Result<String, noko_redact::RedactionFailure> {
+    let mut redactor = noko_redact::Redactor::with_min_secret_len(1);
+    redactor.register_exact_secret(secret);
+    redactor.scrub_response(body)
 }
 
 /// Process the supported network-free collector action.

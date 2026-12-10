@@ -80,6 +80,12 @@ pub struct TopicConfig {
     pub allow_delegate_nodes: Option<Vec<String>>,
     pub sandbox_ceiling: TopicSandboxCeiling,
     pub preferred_workflows: Vec<String>,
+    #[serde(
+        default,
+        rename = "autonomousPool",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub autonomous_pool: Option<noko_workflow::model::AutonomousPoolConfig>,
 }
 impl TopicId {
     pub fn parse(value: &str) -> Result<Self, TaskError> {
@@ -90,6 +96,10 @@ pub(crate) fn create(
     store: &crate::SqliteTaskStore,
     c: TopicConfig,
 ) -> Result<TopicConfig, TaskError> {
+    if let Some(pool) = &c.autonomous_pool {
+        pool.validate_non_host()
+            .map_err(|e| TaskError::InvalidInput(e.into()))?;
+    }
     let expected = format!("topic-{}", &c.id.as_str()[6..]);
     if c.memory_id != expected {
         return Err(TaskError::InvalidInput(
@@ -98,7 +108,7 @@ pub(crate) fn create(
     }
     let now = store.clock.now().to_rfc3339();
     store.lock()?.connection().execute(
-        "INSERT INTO topics VALUES (?1,?2,?3,?3)",
+        "INSERT INTO topics(topic_id,config_json,created_at,updated_at) VALUES (?1,?2,?3,?3)",
         rusqlite::params![c.id.as_str(), serde_json::to_string(&c)?, now],
     )?;
     Ok(c)
@@ -131,4 +141,68 @@ pub(crate) fn list(store: &crate::SqliteTaskStore) -> Result<Vec<TopicConfig>, T
         result.push(serde_json::from_str(&row?)?);
     }
     Ok(result)
+}
+
+/// Read a topic configuration and its revision from the same snapshot.
+pub(crate) fn get_versioned(
+    store: &crate::SqliteTaskStore,
+    id: &TopicId,
+) -> Result<Option<(TopicConfig, u64)>, TaskError> {
+    use rusqlite::OptionalExtension;
+    let db = store.lock()?;
+    let row: Option<(String, i64)> = db
+        .connection()
+        .query_row(
+            "SELECT config_json,revision FROM topics WHERE topic_id=?1",
+            [id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(json, revision)| {
+        Ok((
+            serde_json::from_str(&json)?,
+            u64::try_from(revision)
+                .map_err(|_| TaskError::InvalidInput("invalid topic revision".into()))?,
+        ))
+    })
+    .transpose()
+}
+
+pub(crate) fn update(
+    store: &crate::SqliteTaskStore,
+    config: TopicConfig,
+    expected_revision: u64,
+) -> Result<TopicConfig, TaskError> {
+    use rusqlite::OptionalExtension;
+    if let Some(pool) = &config.autonomous_pool {
+        pool.validate_non_host()
+            .map_err(|e| TaskError::InvalidInput(e.into()))?;
+    }
+    if config.memory_id != format!("topic-{}", &config.id.as_str()[6..]) {
+        return Err(TaskError::InvalidInput(
+            "memory_id does not match topic id".into(),
+        ));
+    }
+    let expected_revision =
+        i64::try_from(expected_revision).map_err(|_| TaskError::RevisionConflict)?;
+    let db = store.lock()?;
+    let current: Option<String> = db
+        .connection()
+        .query_row(
+            "SELECT config_json FROM topics WHERE topic_id=?1",
+            [config.id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let current: TopicConfig = serde_json::from_str(&current.ok_or(TaskError::NotFound)?)?;
+    if std::mem::discriminant(&current.kind) != std::mem::discriminant(&config.kind) {
+        return Err(TaskError::InvalidInput(
+            "topic kind cannot be changed".into(),
+        ));
+    }
+    let changed = db.connection().execute("UPDATE topics SET config_json=?1, revision=revision+1, updated_at=?2 WHERE topic_id=?3 AND revision=?4", rusqlite::params![serde_json::to_string(&config)?, store.clock.now().to_rfc3339(), config.id.as_str(), expected_revision])?;
+    if changed == 0 {
+        return Err(TaskError::RevisionConflict);
+    }
+    Ok(config)
 }

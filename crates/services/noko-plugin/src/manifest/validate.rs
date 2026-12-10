@@ -220,6 +220,9 @@ fn workflow_slug(id: &str) -> Result<&str, ManifestError> {
         "riela/apple-",
         "riela/calendar-",
         "riela/event-",
+        "vemna/apple-",
+        "vemna/calendar-",
+        "vemna/event-",
     ]
     .iter()
     .any(|prefix| id.starts_with(prefix))
@@ -229,10 +232,24 @@ fn workflow_slug(id: &str) -> Result<&str, ManifestError> {
     let (namespace, slug) = id
         .split_once('/')
         .ok_or_else(|| invalid("actions.workflow_ids"))?;
-    if !["noko", "riela"].contains(&namespace) || !valid_slug(slug) {
+    if matches!(namespace, "noko" | "riela" | "vemna")
+        && ["apple-", "kaiba-", "monja-"]
+            .iter()
+            .any(|prefix| slug.starts_with(prefix))
+    {
+        return Err(ManifestError::ExcludedWorkflowId);
+    }
+    if !valid_slug(namespace)
+        || !valid_slug(slug)
+        || (namespace != "noko" && reserved_name(namespace))
+    {
         return Err(invalid("actions.workflow_ids"));
     }
-    Ok(slug)
+    Ok(if matches!(namespace, "noko" | "riela" | "vemna") {
+        slug
+    } else {
+        id
+    })
 }
 
 fn unique_names<'a>(
@@ -320,4 +337,34 @@ fn invalid(field: &'static str) -> ManifestError {
 
 fn duplicate(field: &'static str) -> ManifestError {
     ManifestError::Duplicate { field }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ManifestError, workflow_slug};
+
+    #[test]
+    fn custom_namespace_allows_slugs_but_reserved_namespaces_remain_fenced() {
+        for id in ["noko/apple-x", "riela/kaiba-x", "vemna/monja-x"] {
+            assert_eq!(workflow_slug(id), Err(ManifestError::ExcludedWorkflowId));
+        }
+        for id in [
+            "apple/x",
+            "kaiba/x",
+            "monja/x",
+            "monjafoo/x",
+            "kaiba-x/y",
+            "apple-music/y",
+            "all/x",
+            "local/x",
+        ] {
+            assert!(workflow_slug(id).is_err(), "{id} must be rejected");
+        }
+        for id in ["foo/report", "foo/apple-x", "foo/kaiba-x", "foo/monja-x"] {
+            assert_eq!(workflow_slug(id), Ok(id));
+        }
+        for id in ["noko/report", "riela/report", "vemna/report"] {
+            assert_eq!(workflow_slug(id), Ok("report"));
+        }
+    }
 }

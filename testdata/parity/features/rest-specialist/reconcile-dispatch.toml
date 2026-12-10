@@ -1,0 +1,18 @@
+id = "feat-rest-specialist-reconcile-dispatch-usage"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["specialist", "reconcile", "--task-id", "task-synthetic", "--state-root", "state"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/0/stderr"
+rule = "equivalent"

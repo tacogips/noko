@@ -16,15 +16,16 @@ This document specifies the command-line interface, exit codes, environment vari
 
 `noko` uses typed parsers over `noko_cliargs::Scanner` (AMB-04 ratified); every route is registered in `noko-surface`.
 
-**Retained top-level subcommands (32; AMB-22 ratified):**
+**Top-level subcommands (40; EXT-01 supersedes the AMB-22 count):**
 
 - Workflow (11): `run`, `workflow`, `package`, `node`, `rrun`, `session`, `loop`, `task`, `specialist`, `call-step`, `workflow-call`
 - Services (9): `plugin`, `serve`, `graphql`, `gql`, `events`, `routine`, `hook`, `instance`, `environment`
 - Catalog (2): `model`, `provider`
 - Maintenance (7): `memory`, `cache`, `doctor`, `storage`, `gc`, `setup`, `voice`
 - Security and metadata (3): `auth`, `sandbox`, `version`
+- Extension (8): `send`, `research`, `topic`, `drone`, `mesh`, `board`, `knowledge`, `search`
 
-`task` remains the Work Runtime command. `board` is reserved for the monja store CLI in Phase 7 extension waves, along with `knowledge` and `search` (AMB-02 ratified). `send`, `research`, `topic`, `drone` and `mesh` also belong to extension waves. Ask, flat bot management, remote forwarding, worker and pairing routes are superseded by D25. Historical command descriptions below do not authorize these superseded surfaces.
+`task` remains the Work Runtime command; `board` is the monja store CLI (AMB-02). The eight extension commands are part of the Phase 7 target inventory; `--bot` remains superseded and is rejected. Ask, flat bot management, remote forwarding, worker and pairing routes are superseded by D25. Historical command descriptions below do not authorize these superseded surfaces.
 
 Leaf commands (no nested subcommands): `gql`, `rrun`, `gc`, `version`, `call-step`, `workflow-call`.
 
@@ -78,6 +79,57 @@ Each standalone `noko-*` binary defines a typed exit-code enum matching its doma
 
 ## 4. `noko` Subcommand Tree
 
+### 4.0 Phase 7 extension commands (EXT-01, EXT-24, EXT-25)
+
+```text
+noko send <instruction> [--topic <slug>] [--detach] [--local | --node <env>] [--workflow <id>] [--after <drone-id>]... [--working-dir <dir>] [--output text|json|jsonl]
+noko research <question> [--topic <slug>] [--thread <ref>] [--output text|json]
+noko research show <thread> [--output text|json]
+noko research close <thread>
+noko research promote <thread> --title <title>
+noko topic list [--output text|json]
+noko topic show <slug>
+noko topic create <slug> [--repo <path> | --project [<path>]] [--allow-delegate-tag <tag>]... [--allow-node <env>]... [--local-only] [--sync-mode bundle|presynced] [--preferred-workflow <id>]...
+noko topic set-policy <slug> [policy flags as for create]
+noko drone list [--topic <slug>] [--status queued|running|waiting|stalled|disconnected|completed|failed|cancelled] [--output text|json]
+noko drone status <id> [--follow] [--output text|json] [--export-workflow <dir>]
+noko drone answer <id> --request <rid> (--option <id> | --text <text>)
+noko drone cancel <id>
+noko drone approve <proposal-id> [--reject]
+noko mesh init --env-id <id> --role main|sub [--listen <tailnet-ip:port>] --tailscale-socket <abs-path> [--reset]
+noko mesh peer add <env-id> --peer-id <stable-id> --role main|sub [--addr <ip:port>]
+noko mesh peer remove <env-id>
+noko mesh peer list [--output text|json]
+noko mesh serve
+noko mesh nodes [--output text|json]
+noko mesh telemetry [<node>] [--output text|json]
+noko mesh delegate-policy set <node> --allow-tags <a,b>
+noko mesh delegate-policy show <node>
+noko board list [--parent <id> | --topic <slug>] [--status <s>] [--output text|json]
+noko board show <id> [--output text|json]
+noko board create --title <t> (--parent <id> | --topic <slug>) [--kind task|folder|project] [--status <s>]
+noko board move <id> (--parent <id> | --root)
+noko board locate <id> --parent <id>
+noko board unlocate <id> --parent <id>
+noko board status <id> <status> --expected-revision <n>
+noko board comment <id> --body <text> [--reply-to <comment-id>]
+noko board promote <comment-id>
+noko board link <id> (--drone <id> | --note <id>)
+noko board view <parent-id | topic:slug> [--output text|json]
+noko knowledge add --library <l> --notebook <n> (--file <path> | --stdin) [--topic <slug>] [--tag <class:value>]...
+noko knowledge show <id> [--output text|json]
+noko knowledge list [--library <l>] [--notebook <n>] [--topic <slug>] [--category chat-log|knowledge] [--output text|json]
+noko knowledge search <query> [--topic <slug>] [--class <class>] [--limit <n>] [--output text|json]
+noko knowledge link <src-id> <dst-id>
+noko knowledge attach <note-id> --file <path> [--media-type <type>]
+noko knowledge update <id> (--file <path> | --stdin) --expected-revision <n>
+noko search <query> [--scope all|knowledge|tasks] [--topic <slug>] [--class <tag-class>]... [--limit <1..=50>] [--jev-filter] [--jev-threshold <0..=1>] [--jev-mode noul|score] [--output text|json]
+```
+
+`--after` accepts at most eight same-Topic Drone IDs. Detach requires a persistent Bot host. Send text output reserves stdout for the Drone body and writes progress and escalation to stderr. Research close archives before distillation. The local store CLI uses LocalOwner authorization and Human mutation attribution; it cannot write chat-log notes. Search synchronizes its index before querying; an explicitly requested Jev filter fails closed if unavailable. Mesh serve is Sub-only and foreground; Main does not listen.
+
+
+
 ### 4.1 `workflow`
 
 | Command | Arguments and Flags |
@@ -110,7 +162,7 @@ Each standalone `noko-*` binary defines a typed exit-code enum matching its doma
 |------|-------|
 | `--variables <json\|@file>`, `--variables-file <path>` | Mutually exclusive |
 | `--node-patch <json>` | Per-node runtime patch |
-| `--instance <name>`, `--instance-scope project\|user`, `--save-instance <name>` | Rejected with exit 2; named instances are deferred to IMPL-11 |
+| `--instance <name>`, `--instance-scope project\|user`, `--save-instance <name>` | Select or save named workflow instance settings, with project or user scope |
 | `--mock-scenario <path>` | Local mock scenario |
 | `--max-steps <n>`, `--max-concurrency <n>`, `--max-loop-iterations <n>`, `--disable-default-loop-guard` | Execution limits |
 | `--default-timeout-ms <n>`, `--timeout-ms <n>` | Step and run deadlines |
@@ -148,6 +200,8 @@ Remote runs require a workflow name and an authentication token. They reject `--
 
 Manages plugins declared via `noko-plugin.toml` (`id`, `name`, `version`, `min_noko_version`, `description`, `platforms`, `[[build]]`, `[[actions]]` with pinned `executable`, `workflow_ids`, and `host_scopes`, optional `[[commands]]` for `noko plugin exec` CLI support, `[[events]]`, `[[startup]]`). Shared options: `--scope project|user|auto`, `--working-dir`, `--output text|json|table`.
 
+The operator may set `[plugin].binary_directory` in `~/.noko/config.toml` to an absolute approved directory containing shipped plugin binaries. The configuration file must be owner-controlled, mode `0600`, and have a single link. Malformed or insecure configuration is rejected; without an approved directory, shipped binary admission fails closed. Project configuration cannot grant this authority.
+
 | Command | Arguments and Flags | Behavior |
 |---------|---------------------|----------|
 | `plugin search [query]` | `--scope`, `--registry <id>`, `--cmd-only`, `--installed-only`, `--available-only`, `--refresh`, `--offline`, `--output text\|json\|table` | Searches the unified plugin catalog (built-in default catalog + configured custom plugin registries + installed/linked plugins) by ID, description, command name, or workflow ID; displays install state (`available`/`installed`/`linked`), registry, and `cmd` support. `--offline` forbids any network refresh. |
@@ -180,7 +234,7 @@ Manages plugins declared via `noko-plugin.toml` (`id`, `name`, `version`, `min_n
 | `node run <plugin-name>` | `--variables <json\|@file>`, `--mock-scenario`, `--config <json>`, `--env <json>`, `--sandbox auto\|seatbelt\|bubblewrap`, `--sandbox-options <json\|@file>` (only `{timeoutMs}`), `--sandbox-allow-plugin-bin <exe>` (repeat), `--sandbox-deny-plugin-bin <exe>` (repeat), `--sandbox-plugin-max-tier read\|write\|admin`, `--output json\|text` |
 | `rrun <plugin-name>` | Alias of `node run` |
 
-The sandbox selection and options are narrow-only assertions. Container-isolated plugin actions: deferred to IMPL-11 (no container backend for plugin isolation; platform binaries).
+The sandbox selection and options are narrow-only assertions. Container-isolated plugin actions are unavailable; plugin isolation uses platform sandbox binaries.
 
 **Deterministic Workflow Plugin Identifier Resolution (`noko node run`, `rrun`, and workflow plugin nodes)**:
 
@@ -205,6 +259,8 @@ The sandbox selection and options are narrow-only assertions. Container-isolated
 | `session reconcile` | `--scope project\|user`, `--session-store`, `--working-dir`, `--session <id>` (repeat), `--abandoned-after-hours <h>`, `--apply`, `--output json\|text` (dry-run by default) |
 | `session monitor` | `--workflow <id>`, `--max-output-age-seconds <n>`, `--event-root <dir>`, `--event-source <id>`, `--scheduler-max-silence-seconds <n>`, `--require-app`, `--app-profile <name>`, `--timeout-seconds <n>` (`1..300`), `--scope`, `--session-store`, `--output json\|text` |
 | `session prune` | `--session-store <abs>`, `--artifact-root <abs>`, `--memory-root <abs>`, `--workflow-id <id>` (repeat), `--retention-hours 24`, `--max-payload-bytes 268435456`, `--max-families <n>`, `--dry-run`, `--output json` |
+
+`session prune` processes one store: `--session-store`, or the user store. It does not accept `--scope` (usage error, exit 2). Without `--artifact-root` and `--memory-root`, the project store (`<cwd>/.noko/sessions`) uses the project roots and every other store uses the application roots. Artifact directories are removed only under the ownership rule in section 4.14; kept ones are listed in `skippedArtifacts`. Keeping a directory is not a failure (exit 0).
 
 For a failed session, `--retry-failed-step` creates a history-preserving rerun destination. When a session has exhausted its step budget, `session resume --max-steps <n>` extends the persisted budget and resumes the same session. A live session's admitted step budget cannot be changed. A preserved rerun whose history cannot be verified is rejected with `RERUN_HISTORY_UNVERIFIABLE`. Reruns of version 2 or 3 sessions with a non-null `defaultTimeoutMs` are rejected with `RERUN_TIMEOUT_UNSAFE` because durable worker shutdown cannot be established.
 
@@ -248,8 +304,9 @@ Shared options: `--scope`, `--session-store`, `--working-dir`, `--output`.
 | `specialist submit <request-id>` | `--workflow <registered>`, `--specialist-config <path>`, `--state-root <path>`, `--variables <json>` |
 | `specialist status\|cancel <task-id>` | `--state-root` |
 | `specialist execute <dispatch-id>` | `--state-root`, `--working-dir` |
-| `specialist reconcile\|smoke` | `--state-root` |
-| `specialist serve` | `--transport-config`, `--once`, `--route`, `--cursor`, `--limit`, `--event-id`, `--source-event-id`, `--remote-receipt-id`, `--request-id`, `--task-id`, `--outcome`, `--body`, `--query`, `--evidence`, `--expected-generation`, `--expected-version`, `--origin-id`, `--mock-scenario` |
+| `specialist reconcile` | `--state-root`, `--event-id`, `--expected-generation`, `--remote-receipt-id`, `--task-id`, `--request-id`, `--expected-version`, `--outcome`, `--evidence` |
+| `specialist smoke` | `--state-root` |
+| `specialist serve` | `--transport-config`, `--once`, `--route`, `--cursor`, `--limit`, `--source-event-id`, `--body`, `--query`, `--origin-id`, `--mock-scenario` |
 
 ### 4.9 `instance` and `environment`
 
@@ -264,11 +321,11 @@ Shared options: `--scope`, `--session-store`, `--working-dir`, `--output`.
 
 Owner operator commands (`instance reload|cancel|run|executions`, `environment status|reload`) connect to the dedicated owner operator Unix control socket of `noko serve` or `noko-app` (`~/.noko/nokoapp/control.sock`, authenticated by an operator-only credential file never injected into plugin subprocesses and excluded from plugin sandbox read paths; returns `app_not_running` when absent). Plugin subprocesses receive the separate plugin-scoped socket (`plugin-api.sock` via `NOKO_SOCKET_PATH`) and/or `NOKO_API_URL` paired with a per-invocation `NOKO_PLUGIN_AUTH_TOKEN`; plugin tokens are unconditionally denied `instance cancel`, `instance reload`, `environment reload`, and unrelated plugin management on both transports.
 
-For these commands, named `--profile` values are future work (IMPL-11); only `default` is currently accepted, and other values exit with a usage error (2). `instance run --wait` waits until the execution reaches a terminal state unless `--timeout-seconds` is supplied. The server retains the 100 most recent completed execution records per instance; active executions are retained separately.
+These commands accept named `--profile` values and select profile-scoped instance storage. `instance run --wait` waits until the execution reaches a terminal state unless `--timeout-seconds` is supplied. The server retains the 100 most recent completed execution records per instance; active executions are retained separately.
 
 Instance runs and reloads assemble execution per launch so inventory and admissions are refreshed. The serve process's plugin actions must be supplied to that assembly; this integration remains incomplete. Instance execution does not support handover-request nodes; a suspended execution reported by the control service maps to exit code 5.
 
-Serve GraphQL external fanout is unavailable in Phase 7 and fails closed when a trusted callee resolver is unavailable (the runner reports `external fanout requires a trusted callee resolver`). Support is deferred to IMPL-11, which requires a principal-bound asynchronous preflight in the GraphQL execution API.
+Serve GraphQL external fanout requires a trusted, principal-bound callee resolver and fails closed when that authority is unavailable.
 
 ### 4.10 `events`, `routine`, and `hook`
 
@@ -309,9 +366,9 @@ Serve GraphQL external fanout is unavailable in Phase 7 and fails closed when a 
 | `call-step`, `workflow-call` | `--workflow-definition-dir`, `--variables`, `--message-json`, `--message-file`, `--session-store`, `--artifact-root`, `--timeout-ms`, `--max-steps`, `--mock-scenario`, `--resume-step-exec`, `--continue-session`, `--prompt-variant` |
 
 
-`serve --before-snapshot` is deferred to IMPL-11 and is rejected as unsupported in this release (usage exit 2). The serve configuration provider defaults to profile `default`, assistance `on`, vendor `openai`, model `default`, an `openai` catalog containing `default`, and color scheme and options `light`. HTTP is enabled, with the listener port supplied by the serve options and the bound port reported at runtime.
+`serve --before-snapshot` is unsupported (usage exit 2); use `workflow versions --before-snapshot` for version pagination. The serve configuration provider defaults to profile `default`, assistance `on`, vendor `openai`, model `default`, an `openai` catalog containing `default`, and color scheme and options `light`. HTTP is enabled, with the listener port supplied by the serve options and the bound port reported at runtime.
 
-The CLI manager-session and manager-control operations are blocked: manager-control runtime absent; GraphQL planned difference; IMPL-11.
+The CLI exposes manager-session and manager-control operations through the GraphQL service commands.
 
 `workflow-call` creates a caller anchor session and links the child through `parent_session_id`; the anchor records the result in a `_rielaCrossWorkflow` message. `--resume-step-exec` and `--continue-session` provide agent-conversation continuity, while `--prompt-variant` selects a node's `promptVariants` entry.
 
@@ -360,7 +417,11 @@ The CLI manager-session and manager-control operations are blocked: manager-cont
 | `doctor`, `doctor storage` | `--scope`, `--working-dir`, `--top <n>` (`storage`), `--output text\|json` |
 | `storage compact` | `--apply`, `--max-batch <n>`, `--abandoned-after-hours <h>`, `--allow-live-vacuum`, `--session-store`, `--memory-root`, `--kv-root`, `--cache-root`, `--results-max-age-days`, `--results-max-total-bytes`, `--messages-max-age-days`, `--messages-max-total-bytes`, `--output text\|json` |
 | `storage container` | `--reclaim`, `--keep-storage-mib <n>`, `--working-dir`, `--output json\|text` |
-| `gc` | `--scope user\|project\|all` (default `all`), `--working-dir`, `--session-store`, `--dry-run`, `--results-max-age-days`, `--results-max-total-bytes`, `--messages-max-age-days`, `--messages-max-total-bytes`, `--logs-max-age-days`, `--logs-max-total-bytes`, `--output text\|json` |
+| `gc` | `--scope user\|project\|all` (default `all`; with `--session-store` and no `--scope`, only that store), `--working-dir`, `--session-store`, `--dry-run`, `--results-max-age-days`, `--results-max-total-bytes`, `--messages-max-age-days`, `--messages-max-total-bytes`, `--logs-max-age-days`, `--logs-max-total-bytes`, `--output text\|json` |
+
+**Store selection (`gc`)**: `--session-store DIR` without `--scope` processes only `DIR`; an empty value is a usage error, and a missing directory yields no target. If `DIR` is the user or project store, that store's policy and artifact root apply, and logs and generated history are not touched. `--scope all` processes the user and project stores and `DIR`. `--session-store` with `--scope user` or `--scope project` is a usage error (exit 2). This differs from Riela, which also processes the user and project stores.
+
+**Artifact ownership (`gc` and `session prune`)**: `<artifact-root>/<session-id>` is removed only if it belongs to the pruned store. A `.noko-artifact-owner.json` marker inside the directory (`version`, `sessionId`, `sessionStore`) decides first. An unmarked directory belongs to the store only when the artifact root is the user store's or the project store's own root. Any other existing entry is kept and listed (`skippedArtifacts`; `targets[].skippedArtifacts` for `gc`) with `sessionId`, `path`, and `reason`: `artifactRootNotBoundToStore`, `artifactOwnedByAnotherStore`, or `artifactOwnerUnreadable`. Its cleanup stays pending (counted in `pendingCleanup` / `pendingCleanupCount`), and later runs, including dry runs, list it until the directory is removed. A live run that applies results retention with the same artifact and memory roots then completes the cleanup. Noko currently creates no per-session artifact directory itself; code that adds one must claim it through `noko_retention::artifacts::claim_session_artifacts`, which writes the marker.
 
 ### 4.17 `model` and `provider`
 
@@ -378,12 +439,12 @@ The CLI manager-session and manager-control operations are blocked: manager-cont
 
 Per `D12`, `D14`, and `D20`, every official plugin executes **both** as a `noko` plugin (via `noko-plugin.toml`) **and** as an independently installable `noko-*` standalone CLI binary with one Homebrew formula per binary (`brew install tacogips/tap/noko-gmail-reader`). Formula names, descriptions, and help strings never contain the word "gateway". Each standalone family maps to its concrete upstream command inventory under the read-only `vemna` reference corpus (`/Users/taco/gits/tacogips/vemna/design-docs/references/riela-source/`) with Rust-idiomatic parity (`D15`).
 
-**Summary**: **24 units**, **59 binaries**, **58 formulas**, **1 macOS cask (`noko-app`)** (reconciled per owner-authorized `W3-AMEND-01`).
+**Summary**: **25 units**, **61 binaries**, **60 formulas**, **1 macOS cask (`noko-app`)** (reconciled per owner-authorized `W3-AMEND-01`).
 
 **Release Catalog Validation Rules (`noko-release-units`)**:
-1. **1-to-many archive-to-binary partition**: Every binary crate in `bins/*` belongs to exactly one archive unit in `packaging/homebrew/units.toml` (e.g., `noko-gmail` archives 5 tier binaries; `noko-google-documents` archives 6 tier binaries; `noko-google-document-ocr` archives 4 binaries; `noko-youtube` archives 2 binaries; 24 units total -> 59 binaries).
-2. **1:1 formula/cask correspondence**: Every non-cask binary maps 1:1 to a Homebrew formula (58 formulas), and `noko-app` maps 1:1 to the single macOS cask (1 cask).
-3. **Official plugin manifest resolution**: All 20 dual-mode official plugin packages under `crates/plugins/*` MUST declare a valid `noko-plugin.toml` whose every `[[actions]]`, `[[events]]`, and `[[startup]]` executable resolves to a shipped binary in `units.toml` and `bins/*` (dangling targets fail validation).
+1. **1-to-many archive-to-binary partition**: Every binary crate in `bins/*` belongs to exactly one archive unit in `packaging/homebrew/units.toml` (e.g., `noko-gmail` archives 5 tier binaries; `noko-google-documents` archives 6 tier binaries; `noko-google-document-ocr` archives 4 binaries; `noko-youtube` archives 2 binaries; 25 units total -> 61 binaries).
+2. **1:1 formula/cask correspondence**: Every non-cask binary maps 1:1 to a Homebrew formula (60 formulas), and `noko-app` maps 1:1 to the single macOS cask (1 cask).
+3. **Official plugin manifest resolution**: All 21 dual-mode official plugin packages under `crates/plugins/*` MUST declare a valid `noko-plugin.toml` whose every `[[actions]]`, `[[events]]`, and `[[startup]]` executable resolves to a shipped binary in `units.toml` and `bins/*` (dangling targets fail validation).
 4. **Standalone-only units**: `noko`, `noko-app`, `noko-ai-agents`, and macOS-only `noko-apple` (`D16`) are declared `standalone_only = true` in `units.toml` and require no workflow `noko-plugin.toml` manifest (`noko-apple` is forbidden from shipping one).
 
 | Unit (Archive Name) | Binaries in `bin/` | Homebrew Formula / Cask | Targets | Mode & Upstream Command Inventory | Homebrew Description (D12-Clean) |
@@ -407,6 +468,7 @@ Per `D12`, `D14`, and `D20`, every official plugin executes **both** as a `noko`
 | `noko-web` | `noko-web` | Formula `noko-web` | all 4 | Official plugin + standalone CLI (`riela-source/gateways-c.md`, `web` chapter + Section 5.1 below) | Web extraction, strategy-learning, and SSRF-guarded fetch CLI and plugin tool |
 | `noko-webhooky` | `noko-webhooky` | Formula `noko-webhooky` | all 4 | Official plugin + standalone CLI (`D20`; `services.md` webhooky event source + standalone webhook client) | Webhook ingress and relay CLI and event plugin tool |
 | `noko-anydoc` | `noko-anydoc` | Formula `noko-anydoc` | all 4 | Official plugin + standalone CLI (`D20`; `p3-anydoc.md` document conversion + optional `NOKO_ANYDOC_BIN` fallback) | Document conversion CLI and plugin tool |
+| `noko-pdf` | `noko-pdf`, `noko-pdf-reader` | 1 per binary | all 4 | Official plugin + standalone CLI (D-P11-PDF; lopdf-based PDF read tier and full manipulation tier; no upstream counterpart) | Tier-isolated PDF inspection and manipulation CLI and plugin tools |
 | `noko-resend` | `noko-resend-reader`, `-writer` | 1 per binary | all 4 | Official plugin + standalone CLI (`riela-source/gateways-c.md`, `resend` chapter) | Tier-isolated Resend email CLI and plugin tools |
 | `noko-thread` | `noko-thread-reader`, `-writer` | 1 per binary | all 4 | Official plugin + standalone CLI (`riela-source/gateways-c.md`, `thread` chapter) | Tier-isolated Threads CLI and plugin tools |
 | `noko-instagram` | `noko-instagram-reader`, `-writer` | 1 per binary | all 4 | Official plugin + standalone CLI (`riela-source/gateways-c.md`, `instagram` chapter) | Tier-isolated Instagram CLI and plugin tools |
@@ -432,6 +494,67 @@ Distinct from Layer 5 `noko-publicweb` (which provides low-level SSRF-guarded pu
 - Deprecated alias binaries (`google-documents`, `google-marketing` reader alias) are not shipped (`D14`, `D15`).
 - `noko-apple` and `noko-apple-reader` (plus `NokoAppleNotifier.app`) are standalone macOS CLI utilities only (`D16`): they may invoke minimal Swift helpers or ObjC/CoreFoundation bridges on `#[cfg(target_os = "macos")]` with clean non-macOS stubs so Linux builds cleanly, and are **NOT** registered as built-in `noko` workflow plugins.
 - Every standalone command answers its upstream version request (`--version`, or `version` for `noko-x-*`) and reports `runtime: "rust"` alongside the `noko-*` binary name.
+
+### 5.3 `noko-pdf` and `noko-pdf-reader` CLI Contract
+
+Both binaries support the read tier; the full binary also supports the write tier. Inputs are PDF paths; page selectors specify pages and ranges. See [PDF design](design-plugin-pdf.md) for detailed behavior.
+
+| Command | Tier | Arguments and Flags | Behavior |
+| --- | --- | --- | --- |
+| `info` | read | input | Reports page count, version, encryption, Info and bounded XMP metadata. |
+| `outline` | read | input | Reports bookmark titles, levels and pages. |
+| `text` | read | input, `--pages SEL` | Extracts bounded per-page text. |
+| `pages` | read | input | Reports page boxes, dimensions and rotation. |
+| `attachments` | read | input | Lists embedded files and file annotations. |
+| `images` | read | input | Lists image properties per page. |
+| `extract-attachments` | read | input, `--output-dir DIR` | Extracts bounded, safely named attachments. |
+| `extract-images` | read | input, `--output-dir DIR`, `--pages SEL` | Extracts images and sidecars where needed. |
+| `validate` | read | input | Reports structural and encryption findings. |
+| `merge` | write | inputs, `--output F` | Merges documents. |
+| `split` | write | input, `--output-dir DIR`, `--ranges SEL;SEL` or `--each-page` | Splits selected ranges or pages. |
+| `extract-pages` | write | input, `--pages SEL`, `--output F` | Extracts selected pages. |
+| `delete-pages` | write | input, `--pages SEL` | Deletes selected pages. |
+| `reorder` | write | input, `--order SEL` | Reorders using a permutation of all pages. |
+| `rotate` | write | input, `--pages SEL`, `--degrees 90\|180\|270\|-90` | Adds and normalizes page rotation. |
+| `set-metadata` | write | input, `--title`, `--author`, `--subject`, `--keywords`, `--creator`, `--producer`, `--clear-metadata` | Sets supplied fields or clears Info and XMP. |
+| `optimize` | write | input | Prunes and compresses objects and reports sizes. |
+| `decrypt` | write | input, `--password-file F` or `--password-stdin`, `--output F` | Decrypts a document. |
+| `encrypt` | write | input, `--algorithm aes-256\|aes-128\|rc4-128`, `--user-password-file F`, `--owner-password-file F`, `--allow-legacy-rc4`, `--output F` | Encrypts with the selected algorithm. |
+
+Global options include `--json`, `--pretty`, `--repair`, `--password-file F` and `--password-stdin`. Limits below are default / hard cap; zero or above-cap values are usage errors. The merge input count defaults to and is capped at 64.
+
+| Flag | Default | Cap |
+| --- | --- | --- |
+| `--max-input-bytes` | 128 MiB | 1 GiB |
+| `--max-objects` | 500000 | 5000000 |
+| `--max-pages` | 10000 | 100000 |
+| `--max-stream-bytes` | 64 MiB | 1 GiB |
+| `--max-decompressed-bytes` | 512 MiB | 4 GiB |
+| `--max-output-bytes` | 512 MiB | 4 GiB |
+| `--max-text-bytes` | 16 MiB | 16 MiB |
+| `--max-extracted-files` | 1000 | 1000 |
+| `--timeout-ms` | 30000 | 600000 |
+
+The absolute worker-request ceiling is 11,454,294,784 bytes, covering base64 encoding of 64 default-size 128 MiB inputs plus 1 MiB of request overhead. Configured limits can impose a lower ceiling.
+
+Mutations require `--output F`, or `--output-dir DIR` for split, unless `--in-place` is used for a single-input mutation. Existing outputs require `--force`; output must differ from every input after canonicalization except for `--in-place`, which uses a sibling temporary file and atomic rename. Plugin mode denies in-place and requires relative input and output paths contained within the working directory, with no `..` or symlink escape.
+
+AES-256 (V5 R6) is the default; AES-128 (V4) and RC4-128 (V2) are supported. RC4 requires `--allow-legacy-rc4`; 40-bit V1 and R5 are unsupported. Encrypted input must first be decrypted; passwords are omitted from output, errors and logs.
+
+Workflow actions `noko/pdf-read` and `noko/pdf-write` invoke `workflow-read` on the reader and `workflow-write` on the full binary, respectively. Stdin accepts `{version: '1', addon: {config: {limits: <camelCase limits>}, inputs: {operation, path|paths, pages, outputDir|output, password?, ...}}}`. The success envelope contains `status`, `addon`, `stepId`, `pdf: {operation, result, outputs}`, `replyText` and `when: {always, has_text, has_outputs, has_failures}`. Standalone success contains `status`, `tool`, `operation`, `result`, `outputs`; errors contain `status` and `error: {kind, message, exitCode}`. Workflow policy rejects non-version-1 requests, nonempty `addon.env`, binary or workflow overrides, writes through read, and in-place operation.
+
+The following PDF exit codes refine the standalone convention in [section 3.2](#32-standalone-plugin--tool-binary-exit-codes):
+
+| Exit code | Error kind |
+| --- | --- |
+| 0 | ok |
+| 2 | usage |
+| 3 | policyDenied, tierDenied, outputExists, pathEscape |
+| 4 | invalidPdf, unsupported |
+| 5 | limitExceeded, timeout |
+| 6 | passwordRequired, wrongPassword |
+| 7 | io |
+| 8 | libraryPanic, workerFailed, internal |
 
 ---
 
@@ -503,6 +626,6 @@ External provider and service credential variables keep their established names 
 
 ## Phase 7 operational limits (2026-12-02)
 
-`instance` and `environment` do not accept `--server`; authenticated remote operator routes are deferred to IMPL-11. The five GraphQL manager-control catalog operations, including manager session and communication controls, remain unavailable pending that work. `--instance`, `--instance-scope` and `--save-instance` are rejected pending IMPL-11. `storage container`, executable container setup, and live voice capture remain unavailable; setup installation steps belong to IMPL-10. `providerProxy` is rejected when non-null.
+`instance` and `environment` accept `--server` for remote operator routes. GraphQL manager-session and communication controls are available through the CLI. Workflow runs accept named-instance selection and saving. `providerProxy` is rejected when non-null.
 
 Cursor and Kiro use operator-configured ACP launchers and authorized catalog model lists with a required default. The placeholder model means agent default. A non-placeholder model is membership-checked and selected only if the agent advertises model selection.

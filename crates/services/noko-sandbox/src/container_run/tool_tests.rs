@@ -119,6 +119,52 @@ fn tool_command_denies_network_and_pins_read_only_inputs() {
 }
 
 #[test]
+fn tool_profile_cgroup_args_and_automatic_session_resolution() {
+    use crate::{CgroupManager, ContainerInventory, ToolContainerProfile};
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let mut inventory = ContainerInventory::default();
+    for runtime in [ContainerRuntime::Docker, ContainerRuntime::Podman] {
+        inventory
+            .register(runtime, "/usr/bin/runtime".into(), [digest.clone()])
+            .unwrap();
+    }
+    let profile = |runtime| {
+        ToolContainerProfile::new(
+            inventory.resolve(runtime, Some(&digest), None).unwrap(),
+            ContainerLimits::default(),
+        )
+        .unwrap()
+    };
+    let docker = profile(ContainerRuntime::Docker);
+    assert!(
+        docker
+            .clone()
+            .with_cgroup_manager(Some(CgroupManager::Cgroupfs))
+            .is_err()
+    );
+    let mut docker_args = vec!["run".into()];
+    docker.add_cgroup_manager(&mut docker_args).unwrap();
+    assert!(
+        !docker_args
+            .iter()
+            .any(|arg| arg.starts_with("--cgroup-manager="))
+    );
+
+    let auto = profile(ContainerRuntime::Podman)
+        .with_cgroup_manager(Some(CgroupManager::Auto))
+        .unwrap();
+    assert!(auto.needs_cgroup_session_detection());
+    assert!(auto.add_cgroup_manager(&mut vec!["run".into()]).is_err());
+    for (available, expected) in [(true, "systemd"), (false, "cgroupfs")] {
+        let selected = auto.clone().with_systemd_user_session(available);
+        assert!(!selected.needs_cgroup_session_detection());
+        let mut args = vec!["run".into()];
+        selected.add_cgroup_manager(&mut args).unwrap();
+        assert_eq!(args, [format!("--cgroup-manager={expected}"), "run".into()]);
+    }
+}
+
+#[test]
 fn tool_profile_rejects_apple_container_and_tagged_images() {
     use crate::{ContainerInventory, ToolContainerProfile};
     let mut inventory = ContainerInventory::default();
@@ -179,6 +225,10 @@ mod linux_tests {
         FailedRemoval,
         Directory,
         Podman,
+        MalformedContext,
+        MultipleContexts,
+        RootlessSubstring,
+        RootlessSuccess,
     }
     struct Stub {
         mode: Mode,
@@ -194,6 +244,10 @@ mod linux_tests {
         ) -> Pin<Box<dyn Future<Output = Result<RunResult, ProcrunError>> + Send + 'a>> {
             Box::pin(async move {
                 let verb = spec.args[2].clone();
+                let security_probe = spec
+                    .args
+                    .iter()
+                    .any(|arg| arg == "{{json .SecurityOptions}}");
                 if verb == "run" {
                     assert!(spec.args.iter().any(|a| a == "--network=none"));
                     assert!(spec.args.iter().any(|a| {
@@ -207,6 +261,29 @@ mod linux_tests {
                 }
                 self.calls.lock().unwrap().push(verb.clone());
                 let result = match verb.as_str() {
+                    "info" if security_probe => RunResult {
+                        stdout: if matches!(
+                            self.mode,
+                            Mode::MalformedContext | Mode::MultipleContexts | Mode::RootlessSuccess
+                        ) {
+                            br#"["name=rootless"]"#.to_vec()
+                        } else if matches!(self.mode, Mode::RootlessSubstring) {
+                            br#"["name=rootless-extra"]"#.to_vec()
+                        } else {
+                            br#"["name=seccomp"]"#.to_vec()
+                        },
+                        ..RunResult::default()
+                    },
+                    "context" => RunResult {
+                        stdout: if matches!(self.mode, Mode::MalformedContext) {
+                            b"invalid".to_vec()
+                        } else if matches!(self.mode, Mode::RootlessSuccess) {
+                            format!(r#"[{{"Endpoints":{{"docker":{{"Host":"unix:///run/user/{}/docker.sock"}}}}}}]"#, noko_fsafe::current_euid()).into_bytes()
+                        } else {
+                            b"[{},{}]".to_vec()
+                        },
+                        ..RunResult::default()
+                    },
                     "info" => RunResult {
                         stdout: format!(
                             "{}\n{}\n",
@@ -228,7 +305,7 @@ mod linux_tests {
                             } else {
                                 "sha256:"
                             },
-                            if matches!(self.mode, Mode::Mismatch) {
+                            if matches!(self.mode, Mode::Mismatch | Mode::RootlessSubstring) {
                                 "b".repeat(64)
                             } else {
                                 "a".repeat(64)
@@ -240,6 +317,21 @@ mod linux_tests {
                             }
                         )
                         .into_bytes(),
+                        ..RunResult::default()
+                    },
+                    "create" => {
+                        assert_eq!(spec.stdout_limit, Some(16 * 1024));
+                        assert_eq!(spec.stderr_limit, Some(16 * 1024));
+                        let expected_mount = format!("--mount=type=bind,src={},dst=/input/file,bind-propagation=private,bind-recursive=disabled,readonly", self.store.parent().unwrap().join("input").display());
+                        for arg in ["--rm", "--pull=never", "--read-only", "--network=none", "--user=65534:65534", "--entrypoint=/usr/bin/ffprobe", expected_mount.as_str()] {
+                            assert!(spec.args.iter().any(|a| a == arg), "missing {arg}: {:?}", spec.args);
+                        }
+                        assert_eq!(&spec.args[spec.args.len()-4..], ["-v", "error", "-show_format", "/input/file/sample"]);
+                        RunResult::default()
+                    },
+                    "start" => RunResult::default(),
+                    "container" if matches!(self.mode, Mode::RootlessSuccess) => RunResult {
+                        stdout: format!(r#"[{{"Config":{{"User":"65534:65534"}},"HostConfig":{{"NetworkMode":"none"}},"Mounts":[{{"Type":"bind","Source":"{}","Destination":"/input/file","RW":false}}]}}]"#, self.store.parent().unwrap().join("input").display()).into_bytes(),
                         ..RunResult::default()
                     },
                     "run" => return Err(ProcrunError::Cancelled),
@@ -274,6 +366,9 @@ mod linux_tests {
             fs::create_dir(&file).unwrap();
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&file, fs::Permissions::from_mode(0o711)).unwrap();
+            if matches!(mode, Mode::RootlessSuccess) {
+                fs::write(file.join("sample"), b"synthetic").unwrap();
+            }
         }
         let meta = fs::metadata(&file).unwrap();
         let host = HostPaths {
@@ -301,6 +396,10 @@ mod linux_tests {
         )
         .unwrap();
         let mut invoke = invocation();
+        if matches!(mode, Mode::RootlessSuccess) {
+            invoke.program = "/usr/bin/ffprobe".into();
+            invoke.stdout_limit = 1;
+        }
         invoke.read_only_files = vec![(
             (
                 file,
@@ -326,7 +425,7 @@ mod linux_tests {
     async fn tool_run_rejects_image_id_mismatch_without_spawning_container() {
         let (error, calls) = exercise(Mode::Mismatch).await;
         assert!(matches!(error, OciRunError::Policy(_)));
-        assert_eq!(calls, ["info", "image"]);
+        assert_eq!(calls, ["info", "info", "image"]);
     }
     #[tokio::test]
     async fn tool_run_cancellation_removes_container() {
@@ -335,7 +434,7 @@ mod linux_tests {
             error,
             OciRunError::Process(ProcrunError::Cancelled)
         ));
-        assert_eq!(calls, ["info", "image", "run", "rm"]);
+        assert_eq!(calls, ["info", "info", "image", "run", "rm"]);
     }
     #[tokio::test]
     async fn tool_run_failed_removal_returns_unverified_with_pins() {
@@ -344,13 +443,13 @@ mod linux_tests {
             OciRunError::Unverified(owner) => assert_eq!(owner.pinned_sources(), 1),
             other => panic!("unexpected error: {other:?}"),
         }
-        assert_eq!(calls, ["info", "image", "run", "rm", "container"]);
+        assert_eq!(calls, ["info", "info", "image", "run", "rm", "container"]);
     }
     #[tokio::test]
     async fn tool_run_rejects_regular_file_source() {
         let (error, calls) = exercise(Mode::Directory).await;
         assert!(matches!(error, OciRunError::Policy(_)));
-        assert_eq!(calls, ["info", "image"]);
+        assert_eq!(calls, ["info", "info", "image"]);
     }
     #[tokio::test]
     async fn tool_run_accepts_podman_bare_image_id() {
@@ -360,5 +459,39 @@ mod linux_tests {
             OciRunError::Process(ProcrunError::Cancelled)
         ));
         assert_eq!(calls, ["info", "image", "run", "rm"]);
+    }
+    #[tokio::test]
+    async fn fake_engine_accepts_verified_rootless_probe() {
+        let (error, calls) = exercise(Mode::RootlessSuccess).await;
+        assert!(matches!(
+            error,
+            OciRunError::Process(ProcrunError::Cancelled)
+        ));
+        assert_eq!(
+            calls,
+            [
+                "info",
+                "context",
+                "info",
+                "image",
+                "create",
+                "container",
+                "start",
+                "rm",
+                "run",
+                "rm"
+            ]
+        );
+    }
+    #[tokio::test]
+    async fn fake_engine_rejects_invalid_rootless_contexts_and_matches_exact_security_name() {
+        for mode in [Mode::MalformedContext, Mode::MultipleContexts] {
+            let (error, calls) = exercise(mode).await;
+            assert!(matches!(error, OciRunError::Policy(_)));
+            assert_eq!(calls, ["info", "context"]);
+        }
+        let (error, calls) = exercise(Mode::RootlessSubstring).await;
+        assert!(matches!(error, OciRunError::Policy(_)));
+        assert_eq!(calls, ["info", "info", "image"]);
     }
 }

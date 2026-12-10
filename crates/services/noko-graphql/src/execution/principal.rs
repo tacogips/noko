@@ -28,6 +28,16 @@ impl ExecutionPrincipal {
         }
     }
 
+    /// Construct an in-process serve authority scoped to a persisted owner.
+    /// Callers must first verify that serve is authorized to manage the session.
+    pub fn serve_system_owner(owner: &str) -> Self {
+        Self {
+            id: owner.to_owned(),
+            locally_trusted: true,
+            scope: Scope::Admin,
+        }
+    }
+
     /// Construct a principal for tests.
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(id: &str, scope: Scope, locally_trusted: bool) -> Self {

@@ -71,6 +71,7 @@ async fn run(
     };
     let store = LocalSessionStore::open(Some(root), ctx).map_err(|e| e.to_string())?;
     let config = LocalExecutionConfig {
+        sandbox_policy: None,
         working_dir: ctx.cwd.clone(),
         store,
         artifact_root: ctx.app_root.join("artifacts"),
@@ -85,6 +86,11 @@ async fn run(
     let (execution, name, workflow_id) = build_for_work(ctx, config)
         .await
         .map_err(|e| e.to_string())?;
+    // Callees are admitted before the attempt, as `noko run` admits them.
+    let prepared = execution
+        .prepare_work_callees(&name)
+        .await
+        .map_err(|e| e.message)?;
     let trusted = execution
         .resolve_definition(&name)
         .map_err(|e| format!("{e:?}"))?;
@@ -177,9 +183,14 @@ async fn run(
             }
         })
     };
-    let result = claimed::with_local_routes(execution.claimed_executor(runtime.clone()))
-        .run(attempt, child)
-        .await;
+    let result = claimed::with_local_routes(
+        prepared
+            .as_ref()
+            .unwrap_or(&execution)
+            .claimed_executor(runtime.clone()),
+    )
+    .run(attempt, child)
+    .await;
     stop.cancel();
     renewal.await.map_err(|e| e.to_string())?;
     let (snapshot, execution_failed) =

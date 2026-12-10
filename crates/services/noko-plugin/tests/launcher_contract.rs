@@ -188,6 +188,7 @@ async fn ipc_action_accepts_explicit_seatbelt_sandbox() {
         &scopes,
         &fixture.admission,
         &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
     );
     let output = launcher
         .run_action(
@@ -215,6 +216,7 @@ async fn actual_seatbelt_launches_readonly_actions_events_and_startups_and_redac
         &scopes,
         &fixture.admission,
         &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
     );
     let limits = || PluginLaunchOptions::isolated(Duration::from_secs(5));
     let outputs = [
@@ -276,6 +278,7 @@ async fn pre_cancelled_or_oversized_requests_and_disabled_plugins_fail_closed() 
         &scopes,
         &fixture.admission,
         &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
     );
     let cancelled = CancellationToken::new();
     cancelled.cancel();
@@ -329,6 +332,7 @@ async fn real_seatbelt_startup_cancels_and_revokes_an_active_credential() {
         &scopes,
         &fixture.admission,
         &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
     );
     let state = fixture.store.paths(record.id()).state;
     let cancel = CancellationToken::new();
@@ -412,6 +416,7 @@ async fn dropped_startup_future_revokes_and_reaps_the_real_child() {
         &scopes,
         &fixture.admission,
         &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
     );
     let state = fixture.store.paths(record.id()).state;
     let mut child = Box::pin(launcher.run_startup(
@@ -459,6 +464,7 @@ async fn deadline_kills_the_real_startup_and_revokes_its_token() {
         &scopes,
         &fixture.admission,
         &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
     );
     let state = fixture.store.paths(record.id()).state;
     let child = launcher.run_startup(
@@ -516,7 +522,7 @@ struct BuildExit {
 
 impl ConfinedBuildRunner for DiagnosticBuildRunner<'_> {
     fn run_confined(&self, _: &Path, _: &BuildHook) -> Result<(), BuildHookFailure> {
-        Err(BuildHookFailure)
+        Err(BuildHookFailure::Failed)
     }
 
     fn run_staged(&self, stage: StagedPluginBuild<'_>) -> Result<(), BuildHookFailure> {
@@ -539,7 +545,7 @@ impl ConfinedBuildRunner for DiagnosticBuildRunner<'_> {
                 signaled: false,
                 truncated: false,
             }) => Ok(()),
-            _ => Err(BuildHookFailure),
+            _ => Err(BuildHookFailure::Failed),
         }
     }
 }
@@ -556,6 +562,7 @@ async fn installed_build_uses_writable_staging_and_disposable_private_runtime() 
             &stores,
             &fixture.admission,
             &fixture.host,
+            &|_| Ok(Box::new(()) as Box<dyn Send>),
         );
         let supervisor = DiagnosticBuildRunner {
             launcher: &launcher,
@@ -621,6 +628,7 @@ exec /bin/cat
         &scopes,
         &fixture.admission,
         &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
     );
     let state = fixture.store.paths(record.id()).state;
     let limits = || PluginLaunchOptions::isolated(Duration::from_secs(5));
@@ -720,6 +728,7 @@ exit 37
         &stores,
         &fixture.admission,
         &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
     );
     let arguments = vec!["caller".to_owned()];
     let mut options = PluginLaunchOptions::isolated(Duration::from_secs(30));

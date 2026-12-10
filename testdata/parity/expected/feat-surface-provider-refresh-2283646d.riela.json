@@ -1,0 +1,78 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-provider-refresh-2283646d",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "synthetic  official/openai-sdk  unknown  unknown  -\n  default  manifest        -\n  gpt-6.2-sol  manifest  low,medium,high,xhigh      -\n  gpt-6.1-terra  manifest  low,medium,high,xhigh      -\n  gpt-6-astra  manifest  low,medium,high,xhigh      -\n  gpt-5.6  manifest  low,medium,high,xhigh      -\n  gpt-5.4-mini  manifest  low,medium,high,xhigh      -\n  gpt-5.5  manifest  low,medium,high,xhigh      -\n  gpt-5.4  manifest  low,medium,high,xhigh      -\n",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "synthetic  official/openai-sdk  available  available  2026-12-10T05:25:16.798Z (0s ago)\n",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "synthetic  official/openai-sdk  available  available  2026-12-10T05:25:16.798Z (0s ago)\n  default  manifest        -\n  gpt-6.2-sol  manifest  low,medium,high,xhigh      -\n  gpt-6.1-terra  manifest  low,medium,high,xhigh      -\n  gpt-6-astra  manifest  low,medium,high,xhigh      -\n  gpt-5.6  manifest  low,medium,high,xhigh      -\n  gpt-5.4-mini  manifest  low,medium,high,xhigh      -\n  gpt-5.5  manifest  low,medium,high,xhigh      -\n  gpt-5.4  manifest  low,medium,high,xhigh      -\n",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "id": "typed",
+  "nodeType": "agent",
+  "executionBackend": "codex-agent",
+  "model": "synthetic-model",
+  "variables": {},
+  "promptTemplate": "Judge {{_rielaInput.stepId}}",
+  "output": {
+    "description": "Verdict.",
+    "maxValidationAttempts": 2,
+    "jsonSchema": { "type": "object", "required": ["accepted"], "properties": { "accepted": { "type": "boolean" } } }
+  }
+}

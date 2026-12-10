@@ -2,7 +2,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 group=${1:-all}
-if [[ $# -gt 1 || ! "$group" =~ ^(all|Common|Foundation|Core|Runtime|AgentsProtocol|ServicesAdmission|ServicesPlatform|PluginsGP|PluginsSWA)$ ]]; then
+if [[ $# -gt 1 || ! "$group" =~ ^(all|Common|Foundation|Core|Runtime|AgentsProtocol|ServicesAdmission|ServicesPlatform|PluginsGP|PluginsSWA|PluginsPdf|PluginsApple|PluginsStorage|PluginsSocial|PluginsMessaging|PluginsWeb)$ ]]; then
   echo 'usage: coverage.sh [Group|all]' >&2
   exit 2
 fi

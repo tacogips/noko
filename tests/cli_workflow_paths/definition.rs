@@ -51,6 +51,8 @@ fn workflow_definition_prompt_updates() {
         "fixture",
         "--node",
         "run",
+        "--field",
+        "promptTemplate",
         "--text",
         "second",
     ]);
@@ -64,6 +66,35 @@ fn workflow_definition_prompt_updates() {
     ]);
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(result.to_string().contains("second"));
+    let rejected = Command::new(env!("CARGO_BIN_EXE_noko"))
+        .args([
+            "workflow",
+            "definition",
+            "update-prompt",
+            "fixture",
+            "--node",
+            "run",
+            "--field",
+            "unknown",
+            "--text",
+            "bad",
+        ])
+        .env("HOME", &root)
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    let output = run(&[
+        "workflow",
+        "definition",
+        "show",
+        "fixture",
+        "--output",
+        "json",
+    ]);
+    let persisted: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(persisted.to_string().contains("second"));
+    assert!(!persisted.to_string().contains("bad"));
 }
 
 #[test]

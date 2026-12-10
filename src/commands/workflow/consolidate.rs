@@ -83,7 +83,11 @@ impl Invocation for Consolidate {
                     ctx.app_root.join("tmp"),
                     ctx.app_root.clone(),
                 );
-                let catalog = Catalog::new(ctx.cwd.clone(), home, registry.clone());
+                let catalog = crate::composition::parents::with_installed_parents(
+                    Catalog::new(ctx.cwd.clone(), home, registry.clone()),
+                    &ctx.app_root,
+                    &ctx.cwd,
+                );
                 let service = RegistryService::with_catalog(registry, catalog);
                 let queries: Vec<_> = self
                     .sources

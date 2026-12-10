@@ -28,6 +28,7 @@ impl Fixture {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_noko"));
         cmd.args(args)
             .env("HOME", &self.home_path)
+            .env("NOKO_STATE_DIR", self.home_path.join("state"))
             .env("PATH", self.home_path.join("bin"));
         for key in [
             "NOKO_DEFAULT_CONTAINER_RUNTIME",
@@ -77,6 +78,16 @@ fn container_register_list_show() {
         let o = f.run(op, &[]);
         assert_status(&o, 0);
         assert!(String::from_utf8_lossy(&o.stdout).contains("example:1"));
+        if op[2] == "list" {
+            let envelope: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+            assert!(
+                envelope["containers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row.to_string().contains("example:1"))
+            );
+        }
     }
 }
 #[test]

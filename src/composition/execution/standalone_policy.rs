@@ -112,10 +112,10 @@ impl noko_adapter::workflow_plugin::BuiltinWorkflow for NoBuiltin {
         Box::pin(async { Err(noko_session::AdapterError("built-in unavailable".into())) })
     }
 }
-/// Standalone actions do not have a host API listener. Execute them with the
-/// launcher's no-IPC action path while retaining the normal resolver checks.
+/// Standalone actions retain their scoped plugin API listener for the adapter lifetime.
 pub(super) struct StandaloneAdapter {
     inner: noko_adapter::workflow_plugin::owned::OwnedWorkflowPluginAdapter,
+    _listener: std::sync::Arc<crate::composition::serve::standalone::PluginListener>,
 }
 
 impl noko_session::PluginResolver for StandaloneAdapter {
@@ -193,66 +193,80 @@ impl noko_session::PluginExecutor for StandaloneAdapter {
                 executable: action.pinned_executable(),
                 resolved: &action,
             };
-            let output = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), false)));
-            let sink = output.clone();
-            let callback = std::sync::Arc::new(move |kind, bytes: &[u8]| {
-                if kind == noko_procrun::StreamKind::Stdout
-                    && let Ok(mut state) = sink.lock()
-                {
-                    if state.0.len().saturating_add(bytes.len()) > 8 * 1024 * 1024 {
-                        state.1 = true;
-                    } else {
-                        state.0.extend_from_slice(bytes);
-                    }
-                }
-            });
             let input = serde_json::to_vec(&request.input).map_err(|_| error())?;
+            let policy = noko_adapter::workflow_plugin::pinned_policy::PinnedLaunchPolicy::new(
+                &self.inner.host.app_root,
+                &stores,
+                action.plugin_id(),
+                action.pinned_executable(),
+                noko_adapter::workflow_plugin::pinned_policy::required_tier(
+                    action.declared_host_scopes(),
+                    false,
+                )
+                .map_err(noko_session::AdapterError)?,
+            )
+            .map_err(|error| noko_session::AdapterError(error.to_string()))?;
+            let authorize = |path: &std::path::Path| {
+                policy
+                    .authorize(path)
+                    .map(|permit| Box::new(permit) as Box<dyn Send>)
+                    .map_err(|_| noko_plugin::launcher::PluginLaunchError::EntryUnavailable)
+            };
             let launcher = noko_plugin::launcher::PluginLauncher::new(
                 &self.inner.registry,
                 &stores,
                 &self.inner.admission,
                 &self.inner.host,
+                &authorize,
             );
+            let mut options =
+                noko_plugin::launcher::PluginLaunchOptions::isolated(self.inner.timeout);
+            options.caller_ceiling = noko_plugin::invocation::ScopeSet::new(
+                action.declared_host_scopes().iter().cloned(),
+            )
+            .map_err(|error| noko_session::AdapterError(error.to_string()))?;
             let result = launcher
-                .run_cli_action(
+                .run_authorized_action_with_stdin(
                     &authorized,
-                    noko_plugin::launcher::CommandLaunchOptions {
-                        arguments: &[],
-                        timeout: self.inner.timeout,
-                        stdin: input,
-                        output: Some(callback),
-                    },
+                    options,
+                    &input,
                     request.cancel.clone(),
                 )
                 .await
                 .map_err(|e| noko_session::AdapterError(e.to_string()))?;
-            if result.exit_code != 0 || result.signaled {
-                return Err(noko_session::AdapterError("plugin process failed".into()));
-            }
-            let state = output.lock().map_err(|_| error())?;
-            if state.1 {
+            if result.exit_code != 0 || result.signaled || result.truncated {
                 return Err(noko_session::AdapterError(
-                    "plugin output exceeds policy".into(),
+                    "plugin process failed or output exceeded policy".into(),
                 ));
             }
-            let value = serde_json::from_slice(&state.0)
+            let value = serde_json::from_slice(&result.stdout)
                 .map_err(|_| noko_session::AdapterError("invalid action output".into()))?;
             Ok(noko_session::NodeOutcome { output: value })
         })
     }
 }
 
-pub(super) fn adapter<F, B>(
+pub(super) async fn adapter<F, B>(
+    ctx: &crate::composition::Composition,
+    working: &std::path::Path,
     id: noko_workflow::model::WorkflowId,
     ports: &noko_server::builtin_execution::BuiltinPorts<F, B>,
 ) -> Result<StandaloneAdapter, noko_graphql::execution::ExecutionRejection> {
+    let listener = crate::composition::serve::standalone::PluginListener::shared(ctx, working)
+        .await
+        .map_err(|message| noko_graphql::execution::ExecutionRejection {
+            code: "PLUGIN_UNAVAILABLE".into(),
+            message,
+        })?;
+    let mut host = (ports.launch)();
+    host.api_url = Some(listener.api_url.clone());
     Ok(StandaloneAdapter {
         inner: noko_adapter::workflow_plugin::owned::OwnedWorkflowPluginAdapter {
             workflow_id: id,
             stores: ports.stores.clone(),
             admission: (ports.admission)()?,
-            registry: ports.registry.clone(),
-            host: (ports.launch)(),
+            registry: listener.registry.clone(),
+            host,
             bindings: (ports.bindings)(),
             commands: std::sync::Arc::new(StandaloneCommand),
             builtins: std::sync::Arc::new(NoBuiltin),
@@ -261,6 +275,7 @@ pub(super) fn adapter<F, B>(
             caller_ceiling: Default::default(),
             timeout: ports.timeout,
         },
+        _listener: listener,
     })
 }
 

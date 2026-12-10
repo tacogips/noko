@@ -77,6 +77,13 @@ pub trait SessionStore: Send + Sync {
     }
     fn load(&self, id: &SessionId) -> Result<SessionSnapshot, StoreError>;
     fn save(&self, snapshot: &SessionSnapshot) -> Result<(), StoreError>;
+    /// Merge queued manager messages at a settled step boundary.
+    fn merge_queued_manager_messages(
+        &self,
+        _snapshot: &mut SessionSnapshot,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
     /// Reserve a durable fence before dispatching a proof-aware attempt.
     fn reserve_attempt_proof(
         &self,
@@ -484,12 +491,8 @@ impl NestedInvocationStore for MemStore {
     }
     fn ensure_child_allowed(&self, key: &InvocationKey) -> Result<(), StoreError> {
         let state = self.state.read().map_err(lock_error)?;
-        if state
-            .invocations
-            .get(key)
-            .ok_or(StoreError::NotFound)?
-            .is_fenced()
-        {
+        let entry = state.invocations.get(key).ok_or(StoreError::NotFound)?;
+        if entry.is_fenced() || entry.phase == NestedInvocationPhase::Delivered {
             Err(StoreError::InvocationConflict)
         } else {
             Ok(())

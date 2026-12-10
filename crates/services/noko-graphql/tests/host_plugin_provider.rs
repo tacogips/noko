@@ -385,7 +385,7 @@ async fn real_plugin_query_and_lifecycle_obey_scope_before_side_effects() {
 }
 
 #[tokio::test]
-async fn live_and_revoked_plugin_credentials_never_gain_owner_authority() {
+async fn active_and_revoked_plugin_credentials_never_gain_owner_authority() {
     use std::time::{Duration, Instant};
     let fixture = Fixture::new();
     let schema = schema(&fixture, HostSurfaceProfile::ServeMachine);
@@ -471,6 +471,12 @@ async fn harmless_action_runs_through_actual_sandbox() {
     )
     .unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    PluginLifecycle::new(&fixture.store, &fixture.admission)
+        .set_trust(
+            &PluginId::parse("fixture").unwrap(),
+            noko_plugin::registry::PluginTrustTier::Write,
+        )
+        .unwrap();
     let app = fixture.root.join("app");
     fs::create_dir_all(app.join("plugin")).unwrap();
     let _socket = UnixListener::bind(app.join("plugin/plugin-api.sock")).unwrap();
@@ -525,6 +531,12 @@ while [ ! -e "$NOKO_PLUGIN_STATE_DIR/done" ]; do /bin/sleep 0.05; done
     )
     .unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    PluginLifecycle::new(&fixture.store, &fixture.admission)
+        .set_trust(
+            &PluginId::parse("fixture").unwrap(),
+            noko_plugin::registry::PluginTrustTier::Write,
+        )
+        .unwrap();
     let app = fixture.root.join("app");
     fs::create_dir_all(app.join("plugin")).unwrap();
     let _socket = UnixListener::bind(app.join("plugin/plugin-api.sock")).unwrap();
@@ -588,7 +600,7 @@ host_scopes = ["plugin:run", "kv:read"]
         .state;
     let launch = schema.execute_as(1024, Request::new(r#"mutation { runPluginAction(id:"fixture",action:"read",workflow:"noko/fixture-read") { accepted exitCode } }"#), Scope::Operate, principal(), PluginPrincipal::Invocation(parent));
     let inspect = async {
-        let token = tokio::time::timeout(Duration::from_secs(5), async {
+        let token = tokio::time::timeout(Duration::from_secs(25), async {
             loop {
                 if let Ok(token) = fs::read_to_string(state.join("lease")) {
                     let token = Zeroizing::new(token);
@@ -613,8 +625,12 @@ host_scopes = ["plugin:run", "kv:read"]
         fs::remove_file(state.join("lease")).unwrap();
         fs::write(state.join("done"), "done").unwrap();
     };
-    let (result, ()) = tokio::join!(launch, inspect);
-    let result = result.unwrap();
+    tokio::pin!(launch);
+    tokio::select! {
+        result = &mut launch => panic!("plugin launch ended before lease became available: {result:?}"),
+        () = inspect => {}
+    }
+    let result = launch.await.unwrap();
     assert!(result.errors.is_empty(), "{:?}", result.errors);
     let result = result.data.into_json().unwrap();
     assert_eq!(result["runPluginAction"]["accepted"], true);

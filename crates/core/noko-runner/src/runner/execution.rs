@@ -1,16 +1,25 @@
 //! Sequential session orchestration over injected execution and publication hooks.
+mod change_tracking;
+pub(crate) use change_tracking::EVIDENCE_PATH_KEY;
 mod claimed_launch;
+mod cross_workflow;
 mod driver_contract;
 mod entry;
 mod entrypoints;
+mod failure;
 mod fanout_budget;
+#[cfg(feature = "formal-hooks")]
+pub(crate) use fanout_budget::effective_maximum;
 mod fanout_publication;
 mod git_attempt;
 mod git_predecessor;
 mod identity;
 mod local_fanout_rounds;
 mod local_fanout_settlement;
-pub use driver_contract::{GitAttemptFuture, StagedStepOutput, StepExecutionDriver, StepFailure};
+mod loop_hooks;
+pub use driver_contract::{
+    CalleeLaunchLimits, GitAttemptFuture, StagedStepOutput, StepExecutionDriver, StepFailure,
+};
 pub use entry::{ENTRY_STEP_METADATA_KEY, resolve_entry_step};
 pub use fanout_publication::{FanoutPublication, PublishedStepRoute, StepPublication};
 pub use identity::OwnedPluginExecution;
@@ -58,6 +67,8 @@ pub enum SequentialRunError {
     SessionExists,
     #[error("session is incompatible with this run")]
     InvalidSession,
+    #[error("resuming an imported Riela session is not supported")]
+    ImportedRielaResumeUnsupported,
     #[error("step is absent from validated workflow")]
     MissingStep,
     #[error("running execution has no accepted publication to replay")]
@@ -106,6 +117,7 @@ impl WorkflowRunner {
         let now = runtime.clock.now();
         let snapshot = if resume {
             let snapshot = runtime.store.load(&session_id)?;
+            reject_imported_riela_resume(&snapshot)?;
             if snapshot.workflow_id == workflow_id
                 && snapshot.status == SessionStatus::Completed
                 && runtime.store.is_fanout_child(&snapshot)?
@@ -165,7 +177,7 @@ impl WorkflowRunner {
         snapshot: SessionSnapshot,
         runtime: &SequentialRun<'_>,
     ) -> Result<SessionSnapshot, SequentialRunError> {
-        self.run_rerun_inner(request, validation, snapshot, runtime, None)
+        self.run_rerun_inner(request, validation, snapshot, runtime, None, None)
             .await
     }
     /// Run an admitted rerun with an explicit trusted review-publication capability.
@@ -177,8 +189,36 @@ impl WorkflowRunner {
         runtime: &SequentialRun<'_>,
         publisher: &dyn noko_session::ReviewPublisher,
     ) -> Result<SessionSnapshot, SequentialRunError> {
-        self.run_rerun_inner(request, validation, snapshot, runtime, Some(publisher))
-            .await
+        self.run_rerun_inner(
+            request,
+            validation,
+            snapshot,
+            runtime,
+            Some(publisher),
+            None,
+        )
+        .await
+    }
+    /// Run a rerun destination that was admitted together with its durable claim,
+    /// as workflows with cross-workflow transitions require.
+    pub async fn run_sequential_claimed_rerun(
+        &self,
+        request: PreflightRequest<'_>,
+        validation: &ValidationContext<'_>,
+        snapshot: SessionSnapshot,
+        runtime: &SequentialRun<'_>,
+        publisher: &dyn noko_session::ReviewPublisher,
+        claim: &dyn noko_session::ClaimedSessionStore,
+    ) -> Result<SessionSnapshot, SequentialRunError> {
+        self.run_rerun_inner(
+            request,
+            validation,
+            snapshot,
+            runtime,
+            Some(publisher),
+            Some(claim),
+        )
+        .await
     }
     async fn run_rerun_inner(
         &self,
@@ -187,6 +227,7 @@ impl WorkflowRunner {
         snapshot: SessionSnapshot,
         runtime: &SequentialRun<'_>,
         publisher: Option<&dyn noko_session::ReviewPublisher>,
+        claim: Option<&dyn noko_session::ClaimedSessionStore>,
     ) -> Result<SessionSnapshot, SequentialRunError> {
         let persistence = runtime.store.execution_persistence();
         if !request.rerun
@@ -223,6 +264,7 @@ impl WorkflowRunner {
             workflow.zip(payloads),
             RunCapabilities {
                 publisher,
+                claim,
                 ..Default::default()
             },
             persistence,
@@ -245,11 +287,14 @@ impl WorkflowRunner {
         >,
     > {
         Box::pin(async move {
+            reject_imported_riela_resume(&snapshot)?;
+            let _scope = support::run_scope(runtime.driver, &snapshot.session_id);
             let RunCapabilities {
                 publisher,
                 claim,
                 boundary,
                 stop_before,
+                changes,
             } = capabilities;
             if let Some(cancelled) = fanout_budget::resume_budget(&mut snapshot, runtime, claim)? {
                 return Ok(cancelled);
@@ -260,17 +305,29 @@ impl WorkflowRunner {
             let recovery_count = snapshot
                 .executions
                 .iter()
-                .filter(|execution| crate::stall::resume::settlement(execution).is_some())
+                // Neither a stall settlement nor an acknowledged
+                // interruption spends the step budget twice.
+                .filter(|execution| {
+                    crate::stall::resume::settlement(execution).is_some()
+                        || execution
+                            .metadata
+                            .get(noko_session::INTERRUPTION_ACKNOWLEDGEMENT_KEY)
+                            .is_some()
+                })
                 .count();
             let mut charged =
                 u64::try_from(snapshot.executions.len().saturating_sub(recovery_count))
                     .unwrap_or(u64::MAX);
             while snapshot.status != SessionStatus::Failed {
                 if runtime.cancel.is_cancelled() {
+                    if let Some(claim) = claim {
+                        support::cancel_staged_execution(&mut snapshot, runtime, claim)?;
+                    }
                     snapshot.status = SessionStatus::Cancelled;
                     snapshot.failure_kind = Some(FailureKind::Cancelled);
                     break;
                 }
+                runtime.store.merge_queued_manager_messages(&mut snapshot)?;
                 let Some(step_id) = snapshot.current_step_id.clone() else {
                     snapshot.status = SessionStatus::Completed;
                     break;
@@ -297,6 +354,22 @@ impl WorkflowRunner {
                     return Ok(suspended);
                 }
                 if runtime.cancel.is_cancelled() {
+                    continue;
+                }
+                if running.is_none()
+                    && !matches!(
+                        crate::stall::resume::select_resume_action(&snapshot.executions, &step_id),
+                        crate::stall::resume::ResumeAction::PendingReplacement { .. }
+                    )
+                    && loop_hooks::before_step(
+                        &validated,
+                        &mut snapshot,
+                        charged,
+                        stop_before.is_none(),
+                        runtime,
+                        claim,
+                    )?
+                {
                     continue;
                 }
                 let is_review = validated
@@ -338,16 +411,12 @@ impl WorkflowRunner {
                 let execution_index = if staged_output {
                     let index = running.ok_or(SequentialRunError::InvalidSession)?;
                     if is_review
-                        && !publisher
-                            .ok_or_else(|| {
-                                SequentialRunError::Publication(
-                                    "review publisher unavailable".into(),
-                                )
-                            })?
-                            .check_review_stage(
-                                &snapshot,
-                                &snapshot.executions[index].execution_id,
-                            )?
+                        && !review_stage_is_owned(
+                            publisher,
+                            claim,
+                            &snapshot,
+                            &snapshot.executions[index].execution_id,
+                        )?
                     {
                         return Err(SequentialRunError::Publication(
                             "review stage is not publisher-owned".into(),
@@ -412,6 +481,13 @@ impl WorkflowRunner {
                             );
                         }
                         let before_attempt = snapshot.clone();
+                        if let Err(failure) =
+                            change_tracking::before_step(changes, &step_id, &mut execution)
+                        {
+                            snapshot.status = SessionStatus::Failed;
+                            snapshot.failure_kind = Some(change_tracking::failure_kind(&failure));
+                            break;
+                        }
                         snapshot.executions.push(execution);
                         if let Some(claim) = claim {
                             match claim.transfer_claimed(&before_attempt, &snapshot, &execution_id)
@@ -452,12 +528,10 @@ impl WorkflowRunner {
                             teardown: None,
                         }));
                     }
-                    let git_store = runtime.store.git_finalization_store();
+                    let git_store = git_attempt::lineage(runtime.store, claim, running.is_some());
                     let git_record = if let Some(request) = git_request {
-                        if claim.is_some() && running.is_none() {
-                            return Err(noko_session::GitLineageError::Unsupported.into());
-                        }
                         let store = git_store.ok_or(noko_session::GitLineageError::Unsupported)?;
+                        git_attempt::record_route(runtime, claim, step, &snapshot, &execution_id)?;
                         let mut record = if running.is_some() {
                             store.git_attempt_for_reentry(&request)?
                         } else {
@@ -466,8 +540,13 @@ impl WorkflowRunner {
                         if record.binding != request {
                             return Err(noko_session::GitLineageError::InvocationConflict.into());
                         }
-                        record.commit_predecessor =
-                            git_predecessor::read(store, &snapshot, &record, claim.is_some());
+                        // An adopted re-entry has no generation-bearing read.
+                        record.commit_predecessor = git_predecessor::read(
+                            store,
+                            &snapshot,
+                            &record,
+                            claim.is_some() && running.is_some(),
+                        );
                         Some(record)
                     } else {
                         None
@@ -484,8 +563,10 @@ impl WorkflowRunner {
                             .store
                             .reserve_attempt_proof(&snapshot.session_id, &execution_id)?;
                     }
-                    let result = if timeout.is_some() && !runtime.driver.supports_step_timeout(step)
-                    {
+                    let timeout_unsupported =
+                        timeout.is_some() && !runtime.driver.supports_step_timeout(step);
+                    let usage = std::sync::Arc::new(crate::usage::AttemptUsage::default());
+                    let result = if timeout_unsupported {
                         Err(StepFailure {
                             kind: FailureKind::PolicyBlocked,
                             message: "step timeout requires a verified cancellation contract"
@@ -523,6 +604,7 @@ impl WorkflowRunner {
                                     .map(|output| (output, None))
                             }
                         };
+                        let operation = usage.clone().scope(operation);
                         tokio::pin!(operation);
                         if let Some(ms) = timeout {
                             tokio::select! {
@@ -533,8 +615,9 @@ impl WorkflowRunner {
                                     match operation.await {
                                         Err(failure) if runtime.driver.requires_step_teardown_proof(step) && failure.teardown == Some(crate::attempt::TeardownResult::Unverified) => Err(failure),
                                         Ok(_) => Err(StepFailure { kind: FailureKind::NodeTimeout, message: "step deadline exceeded".into(), rerun_restart: None, teardown: Some(crate::attempt::TeardownResult::Verified) }),
-                                        Err(StepFailure { kind: FailureKind::Cancelled, teardown, .. }) =>
-                                            Err(StepFailure { kind: FailureKind::NodeTimeout, message: "step deadline exceeded".into(), rerun_restart: None, teardown }),
+                                        Err(StepFailure { kind: FailureKind::Cancelled, teardown, message, .. }) =>
+                                            // A git route reports what it left in the repository.
+                                            Err(StepFailure { kind: FailureKind::NodeTimeout, message: if git_record.is_some() { format!("step deadline exceeded: {message}") } else { "step deadline exceeded".into() }, rerun_restart: None, teardown }),
                                         Err(failure) => Err(failure),
                                     }
                                 }
@@ -579,6 +662,7 @@ impl WorkflowRunner {
                         .position(|execution| execution.execution_id == execution_id)
                         .ok_or(SequentialRunError::InvalidSession)?;
                     let before_settlement = snapshot.clone();
+                    usage.record(&mut snapshot.executions[index]);
                     if runtime.cancel.is_cancelled() {
                         support::mark_cancelled(&mut snapshot.executions[index]);
                         snapshot.executions[index].failure_kind = Some(FailureKind::Cancelled);
@@ -631,154 +715,31 @@ impl WorkflowRunner {
                     let (staged, git_disposition) = match result {
                         Ok(staged) => staged,
                         Err(error) => {
-                            support::mark_failed(&mut snapshot.executions[index]);
-                            snapshot.executions[index].failure_kind = Some(error.kind.clone());
-                            snapshot.executions[index].completed_at = Some(runtime.clock.now());
-                            if error.kind == FailureKind::Stalled
-                                && let Some(restart) = error.rerun_restart
-                            {
-                                snapshot.executions[index].failure_reason = Some(format!(
-                                    "stall_recovery:rerun:restart={restart}; attempt stalled; triggering rerun"
-                                ));
-                                snapshot.updated_at = runtime.clock.now();
-                                if git_record.is_none()
-                                    && let Some(claim) = claim
-                                {
-                                    match claim.settle_claimed(
-                                        &before_settlement,
-                                        &snapshot,
-                                        &execution_id,
-                                        false,
-                                    ) {
-                                        Err(StoreError::CancellationPending)
-                                            if runtime.cancel.is_cancelled() =>
-                                        {
-                                            return cancel_claimed_race(
-                                                claim,
-                                                &before_settlement,
-                                                &execution_id,
-                                                false,
-                                                runtime,
-                                            );
-                                        }
-                                        result => result?,
-                                    }
-                                    match claim.publish_claimed(
-                                        &snapshot,
-                                        &snapshot,
-                                        &execution_id,
-                                        false,
-                                        None,
-                                    ) {
-                                        Err(StoreError::CancellationPending)
-                                            if runtime.cancel.is_cancelled() =>
-                                        {
-                                            return cancel_claimed_race(
-                                                claim,
-                                                &snapshot,
-                                                &execution_id,
-                                                true,
-                                                runtime,
-                                            );
-                                        }
-                                        result => result?,
-                                    }
-                                } else if let Some(record) = &git_record {
-                                    git_store
-                                        .ok_or(noko_session::GitLineageError::Unsupported)?
-                                        .settle_git_attempt(
-                                            record,
-                                            &before_settlement,
-                                            &snapshot,
-                                            git_failure_disposition.as_ref().unwrap_or(
-                                                &noko_session::GitDisposition::StoppedUnknown,
-                                            ),
-                                        )?;
-                                    if let Some(claim) = claim {
-                                        claim.publish_claimed(
-                                            &snapshot,
-                                            &snapshot,
-                                            &execution_id,
-                                            false,
-                                            None,
-                                        )?;
-                                    }
-                                } else {
-                                    runtime.store.save(&snapshot)?;
+                            let attempt = failure::FailedAttempt {
+                                workflow: &validated.workflow,
+                                runtime,
+                                claim,
+                                git_record: git_record.as_ref(),
+                                git_store,
+                                git_disposition: git_failure_disposition.as_ref(),
+                                execution_id: &execution_id,
+                                index,
+                                from_step: !timeout_unsupported,
+                                changes,
+                                stop_before,
+                            };
+                            match failure::settle(
+                                attempt,
+                                &mut snapshot,
+                                &before_settlement,
+                                error,
+                            )? {
+                                failure::Settled::Continue => continue,
+                                failure::Settled::Returned(snapshot) => return Ok(*snapshot),
+                                failure::Settled::Fatal(error) => {
+                                    return Err(SequentialRunError::Step(error));
                                 }
-                                continue;
                             }
-                            snapshot.executions[index].failure_reason = Some(error.message.clone());
-                            snapshot.status = SessionStatus::Failed;
-                            snapshot.failure_kind = Some(error.kind.clone());
-                            snapshot.updated_at = runtime.clock.now();
-                            if git_record.is_none()
-                                && let Some(claim) = claim
-                            {
-                                match claim.settle_claimed(
-                                    &before_settlement,
-                                    &snapshot,
-                                    &execution_id,
-                                    false,
-                                ) {
-                                    Err(StoreError::CancellationPending)
-                                        if runtime.cancel.is_cancelled() =>
-                                    {
-                                        return cancel_claimed_race(
-                                            claim,
-                                            &before_settlement,
-                                            &execution_id,
-                                            false,
-                                            runtime,
-                                        );
-                                    }
-                                    result => result?,
-                                }
-                                match claim.publish_claimed(
-                                    &snapshot,
-                                    &snapshot,
-                                    &execution_id,
-                                    true,
-                                    None,
-                                ) {
-                                    Err(StoreError::CancellationPending)
-                                        if runtime.cancel.is_cancelled() =>
-                                    {
-                                        return cancel_claimed_race(
-                                            claim,
-                                            &snapshot,
-                                            &execution_id,
-                                            true,
-                                            runtime,
-                                        );
-                                    }
-                                    result => result?,
-                                }
-                            } else if let Some(record) = &git_record {
-                                git_store
-                                    .ok_or(noko_session::GitLineageError::Unsupported)?
-                                    .settle_git_attempt(
-                                        record,
-                                        &before_settlement,
-                                        &snapshot,
-                                        git_failure_disposition.as_ref().unwrap_or(
-                                            &noko_session::GitDisposition::StoppedUnknown,
-                                        ),
-                                    )?;
-                                if let Some(claim) = claim {
-                                    claim.publish_claimed(
-                                        &snapshot,
-                                        &snapshot,
-                                        &execution_id,
-                                        true,
-                                        None,
-                                    )?;
-                                }
-                            } else {
-                                runtime.store.save(&snapshot)?;
-                            }
-                            support::notify_terminal(&snapshot, runtime);
-                            return Err(SequentialRunError::Step(error));
                         }
                     };
                     support::stage_accepted_output(
@@ -835,11 +796,21 @@ impl WorkflowRunner {
                     }
                     index
                 };
+                let rejected = change_tracking::after_step(changes, &step_id).err();
                 let before_publication = snapshot.clone();
-                let publication = runtime
+                let mut publication = runtime
                     .driver
                     .publish_step(step, &snapshot, &snapshot.executions[execution_index])
                     .map_err(SequentialRunError::Publication)?;
+                let stalled = loop_hooks::apply_guard(
+                    &validated,
+                    &mut snapshot,
+                    execution_index,
+                    &mut publication,
+                );
+                if rejected.is_some() {
+                    publication.fanout = None;
+                }
                 let route = publication.route.clone();
                 if route.next_step_id.as_ref().is_some_and(|id| {
                     !validated
@@ -850,7 +821,7 @@ impl WorkflowRunner {
                 }) {
                     return Err(SequentialRunError::MissingStep);
                 }
-                match fanout_publication::publish(
+                let published = fanout_publication::publish(
                     self,
                     &validated,
                     history_context.as_ref(),
@@ -862,25 +833,39 @@ impl WorkflowRunner {
                     execution_index,
                     claim,
                     runtime,
+                    changes,
                 )
-                .await?
-                {
-                    fanout_publication::FanoutOutcome::Advanced => continue,
-                    fanout_publication::FanoutOutcome::Held => {
+                .await;
+                match published {
+                    // A wave stopped by cancellation ends at the loop head.
+                    Err(SequentialRunError::Store(StoreError::CancellationPending))
+                        if claim.is_some() && runtime.cancel.is_cancelled() =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                    Ok(fanout_publication::FanoutOutcome::Advanced) => continue,
+                    Ok(fanout_publication::FanoutOutcome::Held) => {
                         for observer in runtime.observers {
                             observer.on_end(&RunEvent::Handover);
                         }
                         return Ok(snapshot);
                     }
-                    fanout_publication::FanoutOutcome::NotFanout => {}
+                    Ok(fanout_publication::FanoutOutcome::Terminal) => {
+                        support::notify_terminal(&snapshot, runtime);
+                        return Ok(snapshot);
+                    }
+                    Ok(fanout_publication::FanoutOutcome::NotFanout) => {}
                 }
                 if publication.deliver_accepted_output {
                     append_local_delivery(
                         &mut snapshot,
                         execution_index,
                         route.next_step_id.as_ref(),
+                        route.transition_label.as_ref(),
                         runtime.clock.now(),
                     )?;
+                    loop_hooks::carry_to_delivery(&mut snapshot, route.transition_label.as_ref());
                 }
                 let execution = &mut snapshot.executions[execution_index];
                 execution.status = ExecutionStatus::Completed;
@@ -891,15 +876,31 @@ impl WorkflowRunner {
                 execution.set_selected_transition_label(route.transition_label.as_ref());
                 snapshot.current_step_id = route.next_step_id;
                 snapshot.updated_at = runtime.clock.now();
+                if stalled {
+                    snapshot.status = SessionStatus::Failed;
+                    snapshot.failure_kind = Some(FailureKind::LoopNotConverging);
+                }
+                if let Some(failure) = &rejected {
+                    snapshot.executions[execution_index].failure_reason = Some(failure.to_string());
+                    snapshot.status = SessionStatus::Failed;
+                    snapshot.failure_kind = Some(change_tracking::failure_kind(failure));
+                }
+                let halted = stalled || rejected.is_some();
                 if let Some(claim) = claim {
-                    if stop_before.is_some() && snapshot.current_step_id.as_ref() == stop_before {
-                        snapshot.executions[execution_index]
-                            .set_completes_root_without_output(true);
-                        snapshot.status = SessionStatus::Completed;
-                    } else if snapshot.current_step_id.is_none() {
-                        snapshot.status = SessionStatus::Completed;
+                    if !halted {
+                        if stop_before.is_some() && snapshot.current_step_id.as_ref() == stop_before
+                        {
+                            snapshot.executions[execution_index]
+                                .set_completes_root_without_output(true);
+                            snapshot.status = SessionStatus::Completed;
+                        } else if snapshot.current_step_id.is_none() {
+                            snapshot.status = SessionStatus::Completed;
+                        }
                     }
                     let execution_id = &snapshot.executions[execution_index].execution_id;
+                    if staged_output {
+                        claim.resume_staged_publication(&before_publication, execution_id)?;
+                    }
                     match claim.publish_claimed(
                         &before_publication,
                         &snapshot,
@@ -923,7 +924,7 @@ impl WorkflowRunner {
                         return Ok(snapshot);
                     }
                 } else if let Some(receipt) = publication.accepted_review.as_ref() {
-                    if snapshot.current_step_id.is_none() {
+                    if snapshot.current_step_id.is_none() && !halted {
                         snapshot.status = SessionStatus::Completed;
                     }
                     publisher
@@ -935,7 +936,7 @@ impl WorkflowRunner {
                             &snapshot.executions[execution_index].execution_id,
                             receipt,
                         )?;
-                    if snapshot.status == SessionStatus::Completed {
+                    if snapshot.status.is_terminal() {
                         snapshot = runtime.store.load(&snapshot.session_id)?;
                         support::notify_terminal(&snapshot, runtime);
                         return Ok(snapshot);
@@ -973,3 +974,25 @@ impl WorkflowRunner {
 }
 #[cfg(test)]
 mod tests;
+
+/// A callee run has no host publisher; its claim authenticates the stage.
+fn review_stage_is_owned(
+    publisher: Option<&dyn noko_session::ReviewPublisher>,
+    claim: Option<&dyn noko_session::ClaimedSessionStore>,
+    snapshot: &SessionSnapshot,
+    execution: &ExecutionId,
+) -> Result<bool, SequentialRunError> {
+    if let Some(publisher) = publisher {
+        return Ok(publisher.check_review_stage(snapshot, execution)?);
+    }
+    let claim = claim
+        .ok_or_else(|| SequentialRunError::Publication("review publisher unavailable".into()))?;
+    Ok(claim.check_review_stage(snapshot, execution)?)
+}
+
+fn reject_imported_riela_resume(snapshot: &SessionSnapshot) -> Result<(), SequentialRunError> {
+    if snapshot.metadata.get("rielaSession").is_some() {
+        return Err(SequentialRunError::ImportedRielaResumeUnsupported);
+    }
+    Ok(())
+}

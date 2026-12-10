@@ -13,6 +13,7 @@ fn grant() -> SdkWorkerGrant {
         credential: SecretString::new("synthetic-secret"),
         base_url: None,
         models: ["allowed".into()].into(),
+        allowed_tool_kinds: Default::default(),
         default_model: "allowed".into(),
         timeout: Duration::from_secs(2),
         max_prompt_bytes: 100,

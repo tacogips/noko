@@ -1,0 +1,311 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-p11-riela-loop-tokens-derived-total",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"exitCode\":0,\"nodeExecutions\":1,\"recovery\":{\"attemptNumber\":1,\"childSessionIds\":[],\"entryMode\":\"run\",\"inputReusePolicy\":\"fresh-input\",\"preservedFailureEvidenceRefs\":[],\"reason\":\"initial run\"},\"rootOutput\":{\"text\":\"{\\\"result\\\":\\\"synthetic\\\"}\"},\"session\":{\"createdAt\":\"2026-12-10T05:24:00Z\",\"currentStepId\":\"derived\",\"definitionSource\":{\"digest\":\"f4f4ab0e0fe2c16063975c619e7ea02c1b0bb16e466847e31fd73669930409b0\",\"kind\":\"file\",\"sourcePath\":\"${fixture}\\/shared\\/token-totals\",\"sourceScope\":\"direct\",\"workflowName\":\"token-totals\"},\"effectiveStepBudget\":4,\"entryStepId\":\"derived\",\"executions\":[{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T05:24:01Z\",\"isRootOutput\":true,\"payload\":{\"text\":\"{\\\"result\\\":\\\"synthetic\\\"}\"},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"synthetic\",\"provider\":\"claude-code\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"claude-code-agent\",\"backendEventCount\":4,\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:24:00Z\",\"executionId\":\"derived-attempt-1-exec-1\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6\",\"payloadDigest\":\"e6079be76ce90866916a3ddc30b957e3886389415c1f188d339ec1074313c89b\",\"variablesDigest\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"workflowDigest\":\"1ad69e0afb644494aae25b61aa1f53d9f4cbe69406444ec7d7d01a5bbfec28d0\"},\"arguments\":{},\"freshPromptText\":\"Return the synthetic result.\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"derived\",\"workflowExecutionId\":\"token-totals-session-1\"},\"availableMemories\":{\"node\":[],\"workflow\":[]},\"memoryCommandHelp\":\"\",\"nodeId\":\"derived\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"derived\",\"workflowExecutionId\":\"token-totals-session-1\"}},\"workflowDescription\":\"Synthetic usage without a backend-reported total.\",\"workflowId\":\"token-totals\"},\"promptText\":\"Return the synthetic result.\",\"resumedPromptText\":\"Return the synthetic result.\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[],\\\"messages\\\":[],\\\"sourceStepIds\\\":[],\\\"stepId\\\":\\\"derived\\\",\\\"workflowExecutionId\\\":\\\"token-totals-session-1\\\"}}\"},\"lastBackendEventAt\":\"2026-12-10T05:24:01Z\",\"lastBackendEventType\":\"stop\",\"nodeId\":\"derived\",\"recentBackendEvents\":[{\"at\":\"2026-12-10T05:24:01Z\",\"channel\":\"assistant\",\"content\":\"{\\\"result\\\":\\\"synthetic\\\"}\",\"eventType\":\"agent_message_chunk\",\"sequence\":1},{\"at\":\"2026-12-10T05:24:01Z\",\"channel\":\"usage\",\"eventType\":\"usage_update\",\"sequence\":2},{\"at\":\"2026-12-10T05:24:01Z\",\"channel\":\"lifecycle\",\"eventType\":\"reported_model\",\"sequence\":3},{\"at\":\"2026-12-10T05:24:01Z\",\"channel\":\"lifecycle\",\"eventType\":\"stop\",\"sequence\":4}],\"status\":\"completed\",\"stepId\":\"derived\",\"streamedResponseText\":\"{\\\"result\\\":\\\"synthetic\\\"}\",\"updatedAt\":\"2026-12-10T05:24:01Z\",\"usage\":{\"inputTokens\":7,\"outputTokens\":3,\"providerRaw\":{},\"totalTokens\":10}}],\"instanceConfiguration\":{},\"instanceIdentity\":\"default\",\"instanceKind\":\"default\",\"reviewFindings\":[],\"rootSessionId\":\"token-totals-session-1\",\"sessionId\":\"token-totals-session-1\",\"status\":\"completed\",\"updatedAt\":\"2026-12-10T05:24:01Z\",\"workflowId\":\"token-totals\"},\"status\":\"completed\",\"transitions\":0,\"workflowId\":\"token-totals\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "exitCode": 0,
+            "nodeExecutions": 1,
+            "recovery": {
+              "attemptNumber": 1,
+              "childSessionIds": [],
+              "entryMode": "run",
+              "inputReusePolicy": "fresh-input",
+              "preservedFailureEvidenceRefs": [],
+              "reason": "initial run"
+            },
+            "rootOutput": {
+              "text": "{\"result\":\"synthetic\"}"
+            },
+            "session": {
+              "createdAt": "2026-12-10T05:24:00Z",
+              "currentStepId": "derived",
+              "definitionSource": {
+                "digest": "f4f4ab0e0fe2c16063975c619e7ea02c1b0bb16e466847e31fd73669930409b0",
+                "kind": "file",
+                "sourcePath": "${fixture}/shared/token-totals",
+                "sourceScope": "direct",
+                "workflowName": "token-totals"
+              },
+              "effectiveStepBudget": 4,
+              "entryStepId": "derived",
+              "executions": [
+                {
+                  "acceptedOutput": {
+                    "acceptedAt": "2026-12-10T05:24:01Z",
+                    "isRootOutput": true,
+                    "payload": {
+                      "text": "{\"result\":\"synthetic\"}"
+                    },
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "adapterOutput": {
+                    "completionPassed": true,
+                    "model": "synthetic",
+                    "provider": "claude-code",
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "attempt": 1,
+                  "backend": "claude-code-agent",
+                  "backendEventCount": 4,
+                  "backendWorkingDirectory": "${fixture}",
+                  "createdAt": "2026-12-10T05:24:00Z",
+                  "executionId": "derived-attempt-1-exec-1",
+                  "inputSnapshot": {
+                    "_rielaHistoryContract": {
+                      "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+                      "payloadDigest": "e6079be76ce90866916a3ddc30b957e3886389415c1f188d339ec1074313c89b",
+                      "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                      "workflowDigest": "1ad69e0afb644494aae25b61aa1f53d9f4cbe69406444ec7d7d01a5bbfec28d0"
+                    },
+                    "arguments": {},
+                    "freshPromptText": "Return the synthetic result.",
+                    "mergedVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [],
+                        "messages": [],
+                        "sourceStepIds": [],
+                        "stepId": "derived",
+                        "workflowExecutionId": "token-totals-session-1"
+                      },
+                      "availableMemories": {
+                        "node": [],
+                        "workflow": []
+                      },
+                      "memoryCommandHelp": "",
+                      "nodeId": "derived",
+                      "nodeKind": "worker",
+                      "runtimeVariables": {
+                        "_rielaInput": {
+                          "communicationIds": [],
+                          "messages": [],
+                          "sourceStepIds": [],
+                          "stepId": "derived",
+                          "workflowExecutionId": "token-totals-session-1"
+                        }
+                      },
+                      "workflowDescription": "Synthetic usage without a backend-reported total.",
+                      "workflowId": "token-totals"
+                    },
+                    "promptText": "Return the synthetic result.",
+                    "resumedPromptText": "Return the synthetic result.",
+                    "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"derived\",\"workflowExecutionId\":\"token-totals-session-1\"}}"
+                  },
+                  "lastBackendEventAt": "2026-12-10T05:24:01Z",
+                  "lastBackendEventType": "stop",
+                  "nodeId": "derived",
+                  "recentBackendEvents": [
+                    {
+                      "at": "2026-12-10T05:24:01Z",
+                      "channel": "assistant",
+                      "content": "{\"result\":\"synthetic\"}",
+                      "eventType": "agent_message_chunk",
+                      "sequence": 1
+                    },
+                    {
+                      "at": "2026-12-10T05:24:01Z",
+                      "channel": "usage",
+                      "eventType": "usage_update",
+                      "sequence": 2
+                    },
+                    {
+                      "at": "2026-12-10T05:24:01Z",
+                      "channel": "lifecycle",
+                      "eventType": "reported_model",
+                      "sequence": 3
+                    },
+                    {
+                      "at": "2026-12-10T05:24:01Z",
+                      "channel": "lifecycle",
+                      "eventType": "stop",
+                      "sequence": 4
+                    }
+                  ],
+                  "status": "completed",
+                  "stepId": "derived",
+                  "streamedResponseText": "{\"result\":\"synthetic\"}",
+                  "updatedAt": "2026-12-10T05:24:01Z",
+                  "usage": {
+                    "inputTokens": 7,
+                    "outputTokens": 3,
+                    "providerRaw": {},
+                    "totalTokens": 10
+                  }
+                }
+              ],
+              "instanceConfiguration": {},
+              "instanceIdentity": "default",
+              "instanceKind": "default",
+              "reviewFindings": [],
+              "rootSessionId": "token-totals-session-1",
+              "sessionId": "token-totals-session-1",
+              "status": "completed",
+              "updatedAt": "2026-12-10T05:24:01Z",
+              "workflowId": "token-totals"
+            },
+            "status": "completed",
+            "transitions": 0,
+            "workflowId": "token-totals"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"currentStepId\":\"derived\",\"executionCount\":1,\"executions\":[{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T05:24:01Z\",\"isRootOutput\":true,\"payload\":{\"text\":\"{\\\"result\\\":\\\"synthetic\\\"}\"},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"synthetic\",\"provider\":\"claude-code\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"claude-code-agent\",\"backendEventCount\":4,\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:24:00Z\",\"executionId\":\"derived-attempt-1-exec-1\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6\",\"payloadDigest\":\"e6079be76ce90866916a3ddc30b957e3886389415c1f188d339ec1074313c89b\",\"variablesDigest\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"workflowDigest\":\"1ad69e0afb644494aae25b61aa1f53d9f4cbe69406444ec7d7d01a5bbfec28d0\"},\"arguments\":{},\"freshPromptText\":\"Return the synthetic result.\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"derived\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"},\"availableMemories\":{\"node\":[],\"workflow\":[]},\"memoryCommandHelp\":\"\",\"nodeId\":\"derived\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"derived\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"}},\"workflowDescription\":\"Synthetic usage without a backend-reported total.\",\"workflowId\":\"token-totals\"},\"promptText\":\"Return the synthetic result.\",\"resumedPromptText\":\"Return the synthetic result.\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[],\\\"messages\\\":[],\\\"sourceStepIds\\\":[],\\\"stepId\\\":\\\"derived\\\",\\\"workflowExecutionId\\\":\\\"${step:0:/session/sessionId}\\\"}}\"},\"lastBackendEventAt\":\"2026-12-10T05:24:01Z\",\"lastBackendEventType\":\"stop\",\"nodeId\":\"derived\",\"recentBackendEvents\":[{\"at\":\"2026-12-10T05:24:01Z\",\"channel\":\"assistant\",\"content\":\"{\\\"result\\\":\\\"synthetic\\\"}\",\"eventType\":\"agent_message_chunk\",\"sequence\":1},{\"at\":\"2026-12-10T05:24:01Z\",\"channel\":\"usage\",\"eventType\":\"usage_update\",\"sequence\":2},{\"at\":\"2026-12-10T05:24:01Z\",\"channel\":\"lifecycle\",\"eventType\":\"reported_model\",\"sequence\":3},{\"at\":\"2026-12-10T05:24:01Z\",\"channel\":\"lifecycle\",\"eventType\":\"stop\",\"sequence\":4}],\"status\":\"completed\",\"stepId\":\"derived\",\"streamedResponseText\":\"{\\\"result\\\":\\\"synthetic\\\"}\",\"updatedAt\":\"2026-12-10T05:24:01Z\",\"usage\":{\"inputTokens\":7,\"outputTokens\":3,\"providerRaw\":{},\"totalTokens\":10}}],\"instanceConfiguration\":{},\"instanceIdentity\":\"default\",\"instanceKind\":\"default\",\"lastCompletedStepId\":\"derived\",\"loopEvidenceRecorded\":false,\"reviewFindingCount\":0,\"reviewFindings\":[],\"rootSessionId\":\"${step:0:/session/sessionId}\",\"sessionId\":\"${step:0:/session/sessionId}\",\"status\":\"completed\",\"workflowName\":\"token-totals\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "currentStepId": "derived",
+            "executionCount": 1,
+            "executions": [
+              {
+                "acceptedOutput": {
+                  "acceptedAt": "2026-12-10T05:24:01Z",
+                  "isRootOutput": true,
+                  "payload": {
+                    "text": "{\"result\":\"synthetic\"}"
+                  },
+                  "when": {
+                    "always": true
+                  }
+                },
+                "adapterOutput": {
+                  "completionPassed": true,
+                  "model": "synthetic",
+                  "provider": "claude-code",
+                  "when": {
+                    "always": true
+                  }
+                },
+                "attempt": 1,
+                "backend": "claude-code-agent",
+                "backendEventCount": 4,
+                "backendWorkingDirectory": "${fixture}",
+                "createdAt": "2026-12-10T05:24:00Z",
+                "executionId": "derived-attempt-1-exec-1",
+                "inputSnapshot": {
+                  "_rielaHistoryContract": {
+                    "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+                    "payloadDigest": "e6079be76ce90866916a3ddc30b957e3886389415c1f188d339ec1074313c89b",
+                    "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                    "workflowDigest": "1ad69e0afb644494aae25b61aa1f53d9f4cbe69406444ec7d7d01a5bbfec28d0"
+                  },
+                  "arguments": {},
+                  "freshPromptText": "Return the synthetic result.",
+                  "mergedVariables": {
+                    "_rielaInput": {
+                      "communicationIds": [],
+                      "messages": [],
+                      "sourceStepIds": [],
+                      "stepId": "derived",
+                      "workflowExecutionId": "${step:0:/session/sessionId}"
+                    },
+                    "availableMemories": {
+                      "node": [],
+                      "workflow": []
+                    },
+                    "memoryCommandHelp": "",
+                    "nodeId": "derived",
+                    "nodeKind": "worker",
+                    "runtimeVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [],
+                        "messages": [],
+                        "sourceStepIds": [],
+                        "stepId": "derived",
+                        "workflowExecutionId": "${step:0:/session/sessionId}"
+                      }
+                    },
+                    "workflowDescription": "Synthetic usage without a backend-reported total.",
+                    "workflowId": "token-totals"
+                  },
+                  "promptText": "Return the synthetic result.",
+                  "resumedPromptText": "Return the synthetic result.",
+                  "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"derived\",\"workflowExecutionId\":\"${step:0:/session/sessionId}\"}}"
+                },
+                "lastBackendEventAt": "2026-12-10T05:24:01Z",
+                "lastBackendEventType": "stop",
+                "nodeId": "derived",
+                "recentBackendEvents": [
+                  {
+                    "at": "2026-12-10T05:24:01Z",
+                    "channel": "assistant",
+                    "content": "{\"result\":\"synthetic\"}",
+                    "eventType": "agent_message_chunk",
+                    "sequence": 1
+                  },
+                  {
+                    "at": "2026-12-10T05:24:01Z",
+                    "channel": "usage",
+                    "eventType": "usage_update",
+                    "sequence": 2
+                  },
+                  {
+                    "at": "2026-12-10T05:24:01Z",
+                    "channel": "lifecycle",
+                    "eventType": "reported_model",
+                    "sequence": 3
+                  },
+                  {
+                    "at": "2026-12-10T05:24:01Z",
+                    "channel": "lifecycle",
+                    "eventType": "stop",
+                    "sequence": 4
+                  }
+                ],
+                "status": "completed",
+                "stepId": "derived",
+                "streamedResponseText": "{\"result\":\"synthetic\"}",
+                "updatedAt": "2026-12-10T05:24:01Z",
+                "usage": {
+                  "inputTokens": 7,
+                  "outputTokens": 3,
+                  "providerRaw": {},
+                  "totalTokens": 10
+                }
+              }
+            ],
+            "instanceConfiguration": {},
+            "instanceIdentity": "default",
+            "instanceKind": "default",
+            "lastCompletedStepId": "derived",
+            "loopEvidenceRecorded": false,
+            "reviewFindingCount": 0,
+            "reviewFindings": [],
+            "rootSessionId": "${step:0:/session/sessionId}",
+            "sessionId": "${step:0:/session/sessionId}",
+            "status": "completed",
+            "workflowName": "token-totals"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

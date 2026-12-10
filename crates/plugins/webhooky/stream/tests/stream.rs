@@ -289,3 +289,40 @@ async fn readiness_times_out_during_a_stalled_upgrade() {
     let request = server.await.unwrap();
     assert!(request.starts_with(b"GET /_ws/fixture-source HTTP/1.1\r\n"));
 }
+
+#[tokio::test]
+async fn records_scrub_both_credentials_before_callback() {
+    let payload = br#"{"t":7,"fetched":false,"payload":{"value":"keysecretkey"}}"#;
+    let mut frames = vec![0x81, payload.len() as u8];
+    frames.extend_from_slice(payload);
+    frames.extend_from_slice(&[0x88, 2, 3, 232]);
+    let (result, records, _) = run(frames, false).await;
+    assert!(result.is_ok());
+    assert_eq!(records.len(), 1);
+    assert!(!records[0].contains("key"));
+    assert!(!records[0].contains("secret"));
+    assert!(records[0].contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn impossible_redaction_is_terminal_without_callback_even_when_reconnecting() {
+    let payload = br#"{"t":1,"fetched":false,"payload":{"value":"secret"}}"#;
+    let mut frames = vec![0x81, payload.len() as u8];
+    frames.extend_from_slice(payload);
+    let (base, server) = mock(frames).await;
+    let config = Config::new(base, "1".into(), "secret".into());
+    let mut count = 0;
+    let result = noko_plugin_webhooky_stream::stream(
+        &config,
+        "abc",
+        &StreamOptions::default(),
+        CancellationToken::new(),
+        None,
+        |_| count += 1,
+        || {},
+    )
+    .await;
+    assert!(matches!(result, Err(WebhookyError::Redaction(_))));
+    assert_eq!(count, 0);
+    server.await.unwrap();
+}

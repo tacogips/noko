@@ -1,0 +1,1 @@
+{"model":"perplexity/pplx-decider-v1.3","answers":{"place":{"type":"text","value":"東京","span":[1,99]},"items":{"type":"list","values":["😀","unknown"],"spans":[[3,4],null]}},"usage":{"input_tokens":10,"output_tokens":5}}

@@ -44,8 +44,37 @@ pub(crate) fn set_status(
         .with_transaction(TransactionBehavior::Immediate, |tx| {
             let c = tx.connection();
             let old = tree::fetch(c, id)?;
+            let autonomous: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM autonomous_tasks WHERE item_id=?1)",
+                [id.0.to_string()],
+                |row| row.get(0),
+            )?;
             if old.revision != revision {
                 return Err(TaskError::RevisionConflict);
+            }
+            if autonomous {
+                let cancel = status == KanbanStatus::Cancelled
+                    && !matches!(old.status, KanbanStatus::Done | KanbanStatus::Cancelled);
+                let unblock = old.status == KanbanStatus::Blocked && status == KanbanStatus::Todo;
+                if !cancel && !unblock {
+                    return Err(TaskError::InvalidInput(
+                        "autonomous status requires a fenced transition".into(),
+                    ));
+                }
+                let has_intent: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM merge_intents WHERE item_id=?1)",
+                    [id.0.to_string()],
+                    |row| row.get(0),
+                )?;
+                if has_intent {
+                    return Err(TaskError::InvalidInput(
+                        "pending merge intent must be resolved through the merge integrator".into(),
+                    ));
+                }
+                c.execute(
+                    "UPDATE autonomous_tasks SET epoch=epoch+1,drone=NULL,leased_until=NULL,dispatch_state=NULL,attempts=CASE WHEN ?2 THEN 0 ELSE attempts END,merge_failures=CASE WHEN ?2 THEN 0 ELSE merge_failures END WHERE item_id=?1",
+                    params![id.0.to_string(), unblock],
+                )?;
             }
             c.execute(
                 "UPDATE work_items SET status=?1,revision=revision+1,updated_at=?2 WHERE id=?3",

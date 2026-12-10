@@ -1,4 +1,5 @@
 //! Locked catalog resolution for execution bundles.
+use super::parent::ParentLookup;
 use super::*;
 use crate::bundle::{
     noderef::{NodeRefError, SharedNodeSource},
@@ -8,17 +9,23 @@ use crate::bundle::{
     },
 };
 use crate::mutable::PinnedExecutionRoot;
-use noko_workflow::model::{NodeKind, WorkflowId};
+use noko_workflow::model::{AuthoredWorkflow, NodeKind, WorkflowId};
 use serde_json::Value;
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 
-const LIMIT: u64 = 16 * 1024 * 1024;
+pub(super) const LIMIT: u64 = 16 * 1024 * 1024;
 
-struct Shared<'a, 's> {
-    catalog: &'a Catalog,
-    session: Option<&'a CatalogSession<'s>>,
-    snapshot: Option<&'a crate::mutable::PinnedExecutionRoot>,
-    packages: &'a RefCell<Vec<Arc<PinnedExecutionRoot>>>,
+pub(super) struct Shared<'a, 's> {
+    pub(super) catalog: &'a Catalog,
+    pub(super) session: Option<&'a CatalogSession<'s>>,
+    pub(super) snapshot: Option<&'a crate::mutable::PinnedExecutionRoot>,
+    pub(super) packages: &'a RefCell<Vec<Arc<PinnedExecutionRoot>>>,
+    /// Set once this load has taken a parent from the installed packages, whose
+    /// node references may then name other installed workflows.
+    pub(super) installed_parent_used: Cell<bool>,
 }
 impl Shared<'_, '_> {
     fn with_root<T>(
@@ -26,10 +33,16 @@ impl Shared<'_, '_> {
         workflow_id: &str,
         f: impl FnOnce(&Root) -> Result<T, NodeRefError>,
     ) -> Result<T, NodeRefError> {
-        let entry = self
-            .catalog
-            .resolve_id_locked(self.session, workflow_id, None)
-            .map_err(|_| NodeRefError::Source("shared workflow unavailable".into()))?;
+        let unavailable = || NodeRefError::Source("shared workflow unavailable".into());
+        let entry = match self.shared_entry(workflow_id)? {
+            SharedEntry::Catalog(entry) => entry,
+            SharedEntry::Installed(catalog, entry) => {
+                let root = self
+                    .installed_root(&catalog, &entry)
+                    .map_err(|_| unavailable())?;
+                return f(&root);
+            }
+        };
         if entry.mutable {
             let snapshot = self
                 .snapshot
@@ -52,7 +65,28 @@ impl Shared<'_, '_> {
             f(&root)
         }
     }
-    fn package_root(&self, entry: &CatalogEntry) -> Result<Root, CatalogError> {
+    /// The main catalog decides every ID it has an entry for. Only an ID it
+    /// does not know at all may come from the installed packages.
+    fn shared_entry(&self, workflow_id: &str) -> Result<SharedEntry, NodeRefError> {
+        let unavailable = || NodeRefError::Source("shared workflow unavailable".into());
+        match self
+            .catalog
+            .resolve_id_locked(self.session, workflow_id, None)
+        {
+            Ok(entry) => Ok(SharedEntry::Catalog(Box::new(entry))),
+            Err(CatalogError::Resolve(ResolveError::NotFound))
+                if self.installed_parent_used.get() =>
+            {
+                let (catalog, entry) = self
+                    .installed_entry(workflow_id)
+                    .map_err(|_| unavailable())?
+                    .ok_or_else(unavailable)?;
+                Ok(SharedEntry::Installed(Box::new(catalog), Box::new(entry)))
+            }
+            Err(_) => Err(unavailable()),
+        }
+    }
+    pub(super) fn package_root(&self, entry: &CatalogEntry) -> Result<Root, CatalogError> {
         let capture = self
             .catalog
             .with_verified_package_workflow(entry, |_, root| {
@@ -63,12 +97,14 @@ impl Shared<'_, '_> {
         Ok(root)
     }
 }
+enum SharedEntry {
+    Catalog(Box<CatalogEntry>),
+    /// An entry of the temporary installed-package catalog that holds it.
+    Installed(Box<Catalog>, Box<CatalogEntry>),
+}
 impl SharedNodeSource for Shared<'_, '_> {
     fn check_activation(&self, workflow_id: &str) -> Result<(), NodeRefError> {
-        self.catalog
-            .resolve_id_locked(self.session, workflow_id, None)
-            .map(|_| ())
-            .map_err(|_| NodeRefError::Source("shared workflow unavailable".into()))
+        self.shared_entry(workflow_id).map(|_| ())
     }
     fn load_node(&self, workflow_id: &str, node_id: &str) -> Result<Value, NodeRefError> {
         self.with_root(workflow_id, |root| {
@@ -131,19 +167,79 @@ impl SharedNodeSource for Shared<'_, '_> {
             } else {
                 serde_json::to_value(&node.kind).map_err(|_| fail())?
             };
-            let path = root.stable_path().map_err(|_| fail())?;
-            let copy = Root::open(&path, true, None).map_err(|_| fail())?;
-            if copy.identity() != root.identity() {
-                return Err(fail());
-            }
-            let source = BundleSource::opened(copy).map_err(|_| fail())?;
-            materialize_payload(&mut value, &source, LIMIT).map_err(|_| fail())?;
+            materialize_against(root, &mut value)?;
             Ok(value)
         })
     }
 }
 
+/// Inline the assets of `node` from the workflow directory that owns them.
+fn materialize_against(root: &Root, node: &mut Value) -> Result<(), NodeRefError> {
+    let fail = || NodeRefError::Source("shared node unavailable".into());
+    let path = root.stable_path().map_err(|_| fail())?;
+    let copy = Root::open(&path, true, None).map_err(|_| fail())?;
+    if copy.identity() != root.identity() {
+        return Err(fail());
+    }
+    let source = BundleSource::opened(copy).map_err(|_| fail())?;
+    materialize_payload(node, &source, LIMIT).map_err(|_| fail())?;
+    Ok(())
+}
+
+/// [`Shared`] for a caller that reads a node and materializes it separately.
+struct SharedNodes<'a, 's>(Shared<'a, 's>);
+impl SharedNodeSource for SharedNodes<'_, '_> {
+    fn check_activation(&self, workflow_id: &str) -> Result<(), NodeRefError> {
+        self.0.check_activation(workflow_id)
+    }
+    fn load_node(&self, workflow_id: &str, node_id: &str) -> Result<Value, NodeRefError> {
+        self.0.load_node(workflow_id, node_id)
+    }
+    // One capture: reading and materializing separately would open two.
+    fn load_materialized_node(
+        &self,
+        workflow_id: &str,
+        node_id: &str,
+    ) -> Result<Value, NodeRefError> {
+        self.0.load_materialized_node(workflow_id, node_id)
+    }
+    fn materialize_node(&self, workflow_id: &str, mut node: Value) -> Result<Value, NodeRefError> {
+        self.0.with_root(workflow_id, |root| {
+            materialize_against(root, &mut node)?;
+            Ok(node)
+        })
+    }
+}
+
 impl Catalog {
+    /// Give `visit` the source of workflows that a `nodeRef` may name outside
+    /// its own bundle: the catalog, then the user's installed packages. Retain
+    /// the returned lease while anything read through it is in use.
+    ///
+    /// This takes the catalog session, so it must not be called while one is held.
+    pub fn with_shared_nodes<T>(
+        &self,
+        visit: impl FnOnce(&dyn SharedNodeSource) -> T,
+    ) -> Result<(T, Option<Arc<PinnedExecutionRoot>>), CatalogError> {
+        let session = self.optional_session()?;
+        let snapshot = match session.as_ref() {
+            Some(session) => Some(self.registry.snapshot_locked(session)?.0),
+            None => None,
+        };
+        let packages = RefCell::new(Vec::new());
+        let shared = SharedNodes(Shared {
+            catalog: self,
+            session: session.as_ref(),
+            snapshot: snapshot.as_deref(),
+            packages: &packages,
+            installed_parent_used: Cell::new(true),
+        });
+        let value = visit(&shared);
+        let mut retained = snapshot.into_iter().collect::<Vec<_>>();
+        retained.extend(packages.into_inner());
+        Ok((value, PinnedExecutionRoot::retain_all(retained)))
+    }
+
     /// Reopen a mutable source only when its admitted identity is still exact and active.
     pub fn open_pinned_definition(
         &self,
@@ -191,49 +287,11 @@ impl Catalog {
             session: session.as_ref(),
             snapshot: snapshot.as_deref(),
             packages: &packages,
+            installed_parent_used: Cell::new(false),
         };
         let load = |source: BundleSource, manifest| {
-            let parent = |id: &WorkflowId| {
-                let parent = self
-                    .resolve_id_locked(session.as_ref(), id.as_str(), None)
-                    .map_err(|_| {
-                        BundleError::Shared(NodeRefError::Source("parent unavailable".into()))
-                    })?;
-                if !activation
-                    .is_active(&OriginId(parent.candidate.origin_id.clone()))
-                    .unwrap_or(false)
-                {
-                    return Err(BundleError::Shared(NodeRefError::Source(
-                        "parent inactive".into(),
-                    )));
-                }
-                if parent.mutable {
-                    let snapshot = snapshot.as_deref().ok_or_else(|| {
-                        BundleError::Shared(NodeRefError::Source(
-                            "parent snapshot unavailable".into(),
-                        ))
-                    })?;
-                    return BundleSource::opened(snapshot.open_dir(id.as_str()).map_err(|_| {
-                        BundleError::Shared(NodeRefError::Source("parent unavailable".into()))
-                    })?)
-                    .map_err(BundleError::from);
-                }
-                if parent.package.is_some() {
-                    let root = shared.package_root(&parent).map_err(|_| {
-                        BundleError::Shared(NodeRefError::Source("parent unavailable".into()))
-                    })?;
-                    return BundleSource::opened(root).map_err(BundleError::from);
-                }
-                let root = Root::open(&parent.locator, true, None).map_err(|_| {
-                    BundleError::Shared(NodeRefError::Source("parent unavailable".into()))
-                })?;
-                if root.identity() != parent.identity {
-                    return Err(BundleError::Shared(NodeRefError::Source(
-                        "parent changed".into(),
-                    )));
-                }
-                BundleSource::opened(root).map_err(BundleError::from)
-            };
+            let mut lookup = ParentLookup::new(&entry, source.is_derived(LIMIT));
+            let parent = |id: &WorkflowId| shared.parent_source(&mut lookup, id);
             if entry.mutable {
                 load_pinned_bundle(source, Some(&expected), LIMIT, &shared, parent)
             } else {

@@ -18,7 +18,20 @@ use std::{
 pub(crate) struct Scenario {
     mode: Mode,
     nodes: BTreeMap<String, Vec<Response>>,
+    #[serde(default, rename = "turns")]
+    _turns: Option<BTreeMap<String, Value>>,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RielaResponse {
+    provider: String,
+    model: String,
+    when: Value,
+    payload: Value,
+    #[serde(default)]
+    usage: Option<Value>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Mode {
@@ -42,6 +55,9 @@ struct Delayed {
 #[serde(rename_all = "camelCase")]
 struct Output {
     output: Map<String, Value>,
+    /// Riela token usage keys, reported as the backend would.
+    #[serde(default)]
+    usage: Option<Value>,
     #[cfg(test)]
     #[serde(default)]
     emit_event: bool,
@@ -65,8 +81,38 @@ pub(crate) fn load(path: &Path) -> Result<(Scenario, [u8; 32]), super::build::Bu
             "scenario exceeds 1 MiB".into(),
         ));
     }
-    let scenario = serde_json::from_slice(&bytes)
+    let value: Value = serde_json::from_slice(&bytes)
         .map_err(|e| super::build::BuildError::Usage(e.to_string()))?;
+    let scenario = if value.get("mode").is_some() || value.get("nodes").is_some() {
+        serde_json::from_value(value).map_err(|e| super::build::BuildError::Usage(e.to_string()))?
+    } else {
+        let nodes: BTreeMap<String, RielaResponse> = serde_json::from_value(value)
+            .map_err(|e| super::build::BuildError::Usage(e.to_string()))?;
+        let nodes = nodes
+            .into_iter()
+            .map(|(id, response)| {
+                let _ = (response.provider, response.model);
+                let output = Map::from_iter([
+                    ("when".into(), response.when),
+                    ("payload".into(), response.payload),
+                ]);
+                (
+                    id,
+                    vec![Response::Output(Output {
+                        output,
+                        usage: response.usage,
+                        #[cfg(test)]
+                        emit_event: false,
+                    })],
+                )
+            })
+            .collect();
+        Scenario {
+            mode: Mode::Strict,
+            nodes,
+            _turns: None,
+        }
+    };
     let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
     let mut hash = [0; 32];
     hash.copy_from_slice(digest.as_ref());
@@ -114,18 +160,23 @@ impl Scenario {
             for value in values {
                 #[cfg(test)]
                 node_events.push_back(matches!(&value, Response::Output(o) if o.emit_event));
+                let mut usage = None;
                 let (outcome, delay) = match value {
                     Response::Delayed(d) if d.delay_ms <= 600_000 => {
                         (Ok(Value::Object(d.output)), d.delay_ms)
                     }
                     Response::Delayed(_) => return Err("scenario delay exceeds 600000 ms"),
-                    Response::Output(o) => (Ok(Value::Object(o.output)), 0),
+                    Response::Output(o) => {
+                        usage = o.usage;
+                        (Ok(Value::Object(o.output)), 0)
+                    }
                     Response::Error(e) => (Err(e.error), 0),
                 };
                 node_delays.push_back(delay);
                 items.push(ScenarioResponse {
                     outcome,
-                    usage: None,
+                    usage,
+                    interaction: None,
                 });
             }
             #[cfg(test)]
@@ -182,6 +233,18 @@ impl MonitoredNodeAdapter for Driver {
                 let emit_event = false;
                 (response, delay, emit_event)
             };
+            if let Some(usage) = response.usage {
+                ctx.events
+                    .on_event(noko_runner::dispatch::ObservedBackendEvent {
+                        kind: noko_runner::usage::USAGE_EVENT_KIND.into(),
+                        is_heartbeat: false,
+                        backend_session_id: None,
+                        streamed_text_delta: None,
+                        payload: usage,
+                        observed_at: chrono::Utc::now(),
+                    })
+                    .await?;
+            }
             if emit_event {
                 ctx.events
                     .on_event(noko_runner::dispatch::ObservedBackendEvent {

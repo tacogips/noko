@@ -178,6 +178,21 @@ fn filesystem_rules_and_exclusions() {
         "crates/foundation/foo/src/lib.rs",
         "fn x() { std::env::var(\"x\"); std::env::var_os(\"x\"); std::env::vars(); std::env::set_var(\"x\",\"y\"); }\n",
     );
+    write(
+        root,
+        "crates/tooling/noko-parity/src/main.rs",
+        "fn main() { std::env::var_os(\"HOME\"); }",
+    );
+    write(
+        root,
+        "crates/tooling/noko-parity/src/runner.rs",
+        "fn run() { std::env::var_os(\"HOME\"); }",
+    );
+    let parity = scan::check_files(root, &ArchConfig::default()).unwrap();
+    assert!(!parity.iter().any(|v| v.rule == RuleId::EnvIsolation
+        && v.path == Path::new("crates/tooling/noko-parity/src/main.rs")));
+    assert!(parity.iter().any(|v| v.rule == RuleId::EnvIsolation
+        && v.path == Path::new("crates/tooling/noko-parity/src/runner.rs")));
     let crate_env = scan::check_files(root, &ArchConfig::default()).unwrap();
     let root_env: Vec<_> = crate_env
         .iter()

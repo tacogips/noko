@@ -37,6 +37,10 @@ pub struct LockEntry {
     pub kind: PackageKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
+    /// Registry or repository branch the package was acquired with, if one was
+    /// selected. Absent entries serialize exactly as they did without the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<ManifestIntegrity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

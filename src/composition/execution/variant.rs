@@ -17,6 +17,16 @@ pub(super) struct VariantFactory {
     pub variant: String,
 }
 impl ExecutionFactory for VariantFactory {
+    fn artifact_binding(
+        &self,
+        workflow: &TrustedWorkflow,
+    ) -> Result<Option<serde_json::Value>, ExecutionRejection> {
+        self.inner.artifact_binding(workflow)
+    }
+
+    fn complete_session(&self, session: &noko_session::SessionId) {
+        self.inner.complete_session(session);
+    }
     fn resolve(
         &self,
         name: &str,

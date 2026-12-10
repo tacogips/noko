@@ -4,6 +4,14 @@ mod session;
 mod session_helpers;
 mod stream;
 
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub mod formal_hooks {
+    pub fn invalid(message: &str) -> noko_acp::wire::AcpError {
+        super::session_helpers::invalid(message)
+    }
+}
+
 pub use permission::{ConnState, PermissionBridge};
 pub use stream::StreamBridge;
 
@@ -35,6 +43,8 @@ pub struct AgentConfig {
     pub default_vendor: Vendor,
     pub default_config: SessionConfig,
     pub permission_cancel_grace: Duration,
+    /// Tool kinds explicitly granted by the trusted host.
+    pub allowed_tool_kinds: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone)]

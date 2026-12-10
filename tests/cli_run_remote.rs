@@ -69,6 +69,11 @@ async fn run_endpoint_rejects_local_only_options() {
             "{flag}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        if matches!(flag, "--instance" | "--instance-scope" | "--save-instance") {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(&format!("{flag} is local-only"))
+            );
+        }
     }
     for flag in ["--retry-failed-step", "--from-registry"] {
         let output = run(&[
@@ -89,6 +94,52 @@ async fn run_endpoint_rejects_local_only_options() {
         assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("{flag} is local-only")));
     }
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[test]
+fn topic_requires_a_fresh_remote_launch() {
+    for args in [
+        vec!["run", "workflow", "--topic", "topic:demo"],
+        vec![
+            "run",
+            "workflow",
+            "--endpoint",
+            "http://127.0.0.1:1",
+            "--auth-token",
+            "synthetic",
+            "--topic",
+            "topic:demo",
+            "--resume-session-id",
+            "id",
+        ],
+    ] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("--topic requires a fresh serve launch via --endpoint")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_endpoint_reports_autonomy_rejections() {
+    for code in ["AUTONOMY_NOT_AVAILABLE", "TOPIC_POOL_NOT_ENABLED"] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"errors": [{"message": "rejected", "extensions": {"code": code}}]})))
+            .mount(&server).await;
+        let output = run(&[
+            "run",
+            "workflow",
+            "--endpoint",
+            &server.uri(),
+            "--auth-token",
+            "synthetic",
+        ]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(code));
+    }
 }
 
 use async_graphql::{
@@ -142,7 +193,7 @@ impl ExecutionProvider for Provider {
             });
         }
         *self.seen.lock().unwrap() = Some(
-            serde_json::json!({"workflowName": input.workflow_name, "runtimeVariables": input.runtime_variables.map(|v| v.to_value().into_json().unwrap()), "nodePatch": input.node_patch.map(|v| v.to_value().into_json().unwrap()), "maxSteps": input.max_steps, "maxConcurrency": input.max_concurrency, "stallRecovery": input.stall_recovery.map(|v| v.enabled), "entryStep": options.entry_step}),
+            serde_json::json!({"workflowName": input.workflow_name, "topic": input.topic, "runtimeVariables": input.runtime_variables.map(|v| v.to_value().into_json().unwrap()), "nodePatch": input.node_patch.map(|v| v.to_value().into_json().unwrap()), "maxSteps": input.max_steps, "maxConcurrency": input.max_concurrency, "stallRecovery": input.stall_recovery.map(|v| v.enabled), "entryStep": options.entry_step}),
         );
         Ok(ExecuteWorkflowPayload {
             workflow_execution_id: "execution".into(),
@@ -253,6 +304,8 @@ async fn run_endpoint_posts_execute_workflow_with_overrides() {
         &server.uri(),
         "--auth-token",
         "synthetic",
+        "--topic",
+        "topic:demo",
         "--variables",
         r#"{"key":"value"}"#,
         "--node-patch",
@@ -279,7 +332,7 @@ async fn run_endpoint_posts_execute_workflow_with_overrides() {
     let seen = provider.seen.lock().unwrap().clone().unwrap();
     assert_eq!(
         seen,
-        serde_json::json!({"workflowName":"workflow", "runtimeVariables":{"key":"value"}, "nodePatch":{"one":{"model":"patched"}}, "maxSteps":12, "maxConcurrency":2, "stallRecovery":true, "entryStep":"one"})
+        serde_json::json!({"workflowName":"workflow", "topic":"topic:demo", "runtimeVariables":{"key":"value"}, "nodePatch":{"one":{"model":"patched"}}, "maxSteps":12, "maxConcurrency":2, "stallRecovery":true, "entryStep":"one"})
     );
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

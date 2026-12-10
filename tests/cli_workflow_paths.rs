@@ -24,6 +24,7 @@ fn value(option: &str) -> &'static str {
     match option {
         "--scope" | "--instance-scope" => "user",
         "--output" => "json",
+        "--field" => "promptTemplate",
         "--activation" => "active",
         "--provenance" => "mutable",
         "--actor-kind" => "user",
@@ -99,7 +100,9 @@ fn workflow_paths_match_catalog() {
                     continue;
                 }
                 let mut args: Vec<&str> = path.split_whitespace().skip(1).collect();
-                if *path == "noko workflow package" {
+                if *path == "noko workflow versions --before-snapshot" {
+                    args.extend(["snapshot", "missing-fixture"]);
+                } else if *path == "noko workflow package" {
                     args.push("list");
                 } else if *path == "noko workflow version" {
                     args.extend(["show", "missing-fixture", "snapshot"]);
@@ -164,6 +167,7 @@ fn workflow_paths_match_catalog() {
                         "noko workflow definition prune" | "noko workflow definition purge-history"
                     ))
                     || *path == "noko workflow list"
+                    || *path == "noko workflow package"
                     || (*path == "noko workflow checkout"
                         && matches!(option, Some(&"--source" | &"--destination")))
                 {
@@ -187,9 +191,6 @@ fn workflow_paths_match_catalog() {
                             | "noko workflow manifest validate",
                             _,
                         ) => "No such file or directory (os error 2)",
-                        ("noko workflow package", _) => {
-                            "package: open directory failed for packages: No such file or directory (os error 2)"
-                        }
                         (
                             "noko workflow update"
                             | "noko workflow delete"
@@ -203,6 +204,7 @@ fn workflow_paths_match_catalog() {
                             | "noko workflow activate"
                             | "noko workflow deactivate"
                             | "noko workflow versions"
+                            | "noko workflow versions --before-snapshot"
                             | "noko workflow version"
                             | "noko workflow restore",
                             _,
@@ -249,7 +251,7 @@ fn workflow_paths_match_catalog() {
             }
         }
     }
-    assert_eq!(paths, 34, "workflow catalog count changed");
+    assert_eq!(paths, 35, "workflow catalog count changed");
     assert!(
         errors.is_empty(),
         "workflow dispatch/option failures:\n{}",
@@ -308,7 +310,7 @@ fn workflow_registration_overwrite_and_list_description() {
         String::from_utf8_lossy(&found.stderr)
     );
     let rows: serde_json::Value = serde_json::from_slice(&found.stdout).unwrap();
-    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows["workflows"].as_array().unwrap().len(), 1);
     let missing = run(&[
         "workflow",
         "list",
@@ -319,7 +321,7 @@ fn workflow_registration_overwrite_and_list_description() {
     ]);
     assert!(missing.status.success());
     let rows: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
-    assert!(rows.as_array().unwrap().is_empty());
+    assert!(rows["workflows"].as_array().unwrap().is_empty());
 }
 #[test]
 fn workflow_lifecycle_and_definition_operations() {
@@ -396,7 +398,8 @@ fn workflow_lifecycle_and_definition_operations() {
     ]);
     let rows: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
     assert!(
-        rows.as_array()
+        rows["workflows"]
+            .as_array()
             .unwrap()
             .iter()
             .any(|item| item["id"] == "fixture" && item["active"] == false)
@@ -412,7 +415,8 @@ fn workflow_lifecycle_and_definition_operations() {
     ]);
     let rows: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
     assert!(
-        rows.as_array()
+        rows["workflows"]
+            .as_array()
             .unwrap()
             .iter()
             .any(|item| item["id"] == "fixture" && item["active"] == true)
@@ -583,7 +587,13 @@ fn workflow_copy_overwrite_and_consolidation() {
     ]);
     let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     for id in ["one", "two"] {
-        assert!(rows.as_array().unwrap().iter().any(|row| row["id"] == id));
+        assert!(
+            rows["workflows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == id)
+        );
     }
 }
 #[test]
@@ -829,7 +839,7 @@ fn workflow_version_diff_and_restore() {
     run(&["workflow", "update", "fixture", source.to_str().unwrap()]);
     let output = run(&["workflow", "versions", "fixture", "--output", "json"]);
     let snapshots: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let snapshots = snapshots.as_array().unwrap();
+    let snapshots = snapshots["snapshots"].as_array().unwrap();
     let newest = snapshots.first().unwrap()["snapshotId"].as_str().unwrap();
     let oldest = snapshots.last().unwrap()["snapshotId"].as_str().unwrap();
     let output = run(&[
@@ -955,7 +965,8 @@ fn workflow_manifest_executable_and_output_formats() {
         if format == "json" {
             let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert!(
-                rows.as_array()
+                rows["workflows"]
+                    .as_array()
                     .unwrap()
                     .iter()
                     .any(|row| row["id"] == "fixture")

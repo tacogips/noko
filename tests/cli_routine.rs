@@ -8,6 +8,7 @@ fn run(home: &Path, args: &[&str]) -> Output {
     let home = home.canonicalize().unwrap();
     Command::new(env!("CARGO_BIN_EXE_noko"))
         .env("HOME", &home)
+        .env("NOKO_STATE_DIR", home.join("state"))
         .current_dir(&home)
         .args(args)
         .output()
@@ -83,6 +84,22 @@ fn routine_create_list_inspect_roundtrip() {
     let id = create(home.path());
     let listed = success(home.path(), &["routine", "list"]);
     assert_eq!(listed["data"]["routines"]["routines"][0]["routineId"], id);
+    let enveloped = success(home.path(), &["routine", "list", "--output", "json"]);
+    assert_eq!(enveloped["records"][0]["routineId"], id);
+    assert!(enveloped.get("data").is_none());
+    let attached = run(
+        home.path(),
+        &["routine", "list", "--extra-test-flag=synthetic-value"],
+    );
+    let actual: Value = serde_json::from_slice(&attached.stdout).unwrap();
+    assert_eq!(actual["error"], "Unknown option '--extra-test-flag'");
+    assert!(!String::from_utf8_lossy(&attached.stdout).contains("synthetic-value"));
+    assert_eq!(
+        run(home.path(), &["routine", "list", "--output", "yaml"])
+            .status
+            .code(),
+        Some(2)
+    );
     let inspected = success(home.path(), &["routine", "inspect", &id]);
     assert_eq!(inspected["data"]["routine"]["routine"]["name"], "Example");
 }
@@ -176,7 +193,7 @@ fn completing_routine_deactivates_workflow() {
         ],
     );
     assert!(
-        listed
+        listed["workflows"]
             .as_array()
             .unwrap()
             .iter()
@@ -258,4 +275,199 @@ fn routine_unknown_id_exits_1() {
             .code(),
         Some(1)
     );
+}
+
+#[test]
+fn routine_unknown_options_use_compatible_error_envelope() {
+    let home = tempfile::tempdir().unwrap();
+    for action in [
+        "create",
+        "list",
+        "inspect",
+        "disable",
+        "enable",
+        "complete",
+        "delete",
+        "set-overlap-policy",
+    ] {
+        let output = run(home.path(), &["routine", action, "--unknown-option"]);
+        assert_eq!(output.status.code(), Some(1), "{action}");
+        assert!(output.stderr.is_empty(), "{action}");
+        let actual: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            actual,
+            serde_json::json!({
+                "command": action,
+                "error": "Unknown option '--unknown-option'",
+                "exitCode": 1,
+                "scope": "routine"
+            })
+        );
+    }
+    assert_eq!(
+        run(home.path(), &["routine", "list", "--output", "yaml"])
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn routine_event_root_actions_preserve_target_and_results() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    // An explicit routine store does not initialize the application's private root.
+    // The full event-backed schema still requires that host configuration root.
+    let app_root = root.join(".noko/nokoapp");
+    std::fs::create_dir_all(&app_root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&app_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let events = root.join("events");
+    std::fs::create_dir(&events).unwrap();
+    let working = root.to_str().unwrap();
+    let created = success(
+        &root,
+        &[
+            "routine",
+            "create",
+            "--name",
+            "Event fixture",
+            "--task",
+            "Synthetic task",
+            "--workflow",
+            "example",
+            "--every",
+            "30m",
+            "--routine-store",
+            "routines",
+            "--event-root",
+            "events",
+            "--working-dir",
+            working,
+        ],
+    );
+    let id = created["target"].as_str().unwrap();
+    assert!(!id.is_empty());
+    assert_eq!(created["data"]["createRoutine"]["routine"]["routineId"], id);
+    let routine = &created["data"]["createRoutine"]["routine"];
+    for (dir, field) in [("sources", "sourceId"), ("bindings", "bindingId")] {
+        let name = routine[field].as_str().unwrap();
+        assert!(events.join(dir).join(format!("{name}.json")).is_file());
+    }
+    for (action, expected) in [("disable", "DISABLED"), ("enable", "ACTIVE")] {
+        let result = success(
+            &root,
+            &[
+                "routine",
+                action,
+                id,
+                "--routine-store",
+                "routines",
+                "--event-root",
+                "events",
+                "--working-dir",
+                working,
+            ],
+        );
+        assert_eq!(result["target"], id);
+        assert_eq!(
+            result["data"]["setRoutineStatus"]["routine"]["status"],
+            expected
+        );
+        for (dir, field) in [("sources", "sourceId"), ("bindings", "bindingId")] {
+            let name = routine[field].as_str().unwrap();
+            let value: Value = serde_json::from_slice(
+                &std::fs::read(events.join(dir).join(format!("{name}.json"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(value["enabled"], expected == "ACTIVE");
+            if dir == "bindings" {
+                assert_eq!(value["routineId"], id);
+                assert_eq!(value["workflowName"], "example");
+                assert_eq!(value["inputMapping"]["template"]["task"], "Synthetic task");
+            }
+        }
+    }
+    let inspected = success(
+        &root,
+        &[
+            "routine",
+            "inspect",
+            id,
+            "--routine-store",
+            "routines",
+            "--event-root",
+            "events",
+            "--working-dir",
+            working,
+        ],
+    );
+    assert_eq!(inspected["target"], id);
+    assert_eq!(
+        inspected["data"]["routine"]["routine"]["task"],
+        "Synthetic task"
+    );
+    let overlap = success(
+        &root,
+        &[
+            "routine",
+            "set-overlap-policy",
+            id,
+            "--overlap-policy",
+            "queue",
+            "--max-queued-runs",
+            "2",
+            "--routine-store",
+            "routines",
+            "--event-root",
+            "events",
+            "--working-dir",
+            working,
+        ],
+    );
+    assert_eq!(overlap["target"], id);
+    assert_eq!(
+        overlap["data"]["setRoutineOverlapPolicy"]["routine"]["overlapPolicy"],
+        "queue"
+    );
+    let completed = success(
+        &root,
+        &[
+            "routine",
+            "complete",
+            id,
+            "--note",
+            "done",
+            "--routine-store",
+            "routines",
+            "--event-root",
+            "events",
+            "--working-dir",
+            working,
+        ],
+    );
+    assert_eq!(completed["target"], id);
+    assert_eq!(
+        completed["data"]["completeRoutine"]["routine"]["completionNote"],
+        "done"
+    );
+    let deleted = success(
+        &root,
+        &[
+            "routine",
+            "delete",
+            id,
+            "--routine-store",
+            "routines",
+            "--event-root",
+            "events",
+            "--working-dir",
+            working,
+        ],
+    );
+    assert_eq!(deleted["target"], id);
+    assert_eq!(deleted["data"]["deleteRoutine"]["accepted"], true);
 }

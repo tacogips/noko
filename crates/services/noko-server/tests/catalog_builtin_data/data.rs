@@ -57,6 +57,7 @@ async fn ownerless_catalog_binding_rejects_stateful_builtins() {
             .execute_workflow(
                 &principal,
                 ExecuteWorkflowInput {
+                    topic: None,
                     workflow_name: "fixture".into(),
                     runtime_variables: None,
                     instance_identity: None,

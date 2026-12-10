@@ -45,6 +45,9 @@ impl SqliteExecutionProvider {
         if snapshot.workflow_id.as_str() != resume.workflow_id {
             return Err(unavailable());
         }
+        if let Some(answer) = super::terminal::undelivered_input(snapshot.status) {
+            return Ok(answer);
+        }
         let target = snapshot.current_step_id.as_ref().ok_or_else(unavailable)?;
         let anchor = snapshot
             .executions
@@ -130,6 +133,7 @@ impl SqliteExecutionProvider {
                 .checked_add(1)
                 .ok_or_else(unavailable)?,
             created_at: self.clock.now(),
+            transition_condition: None,
         };
         let appended =
             match self

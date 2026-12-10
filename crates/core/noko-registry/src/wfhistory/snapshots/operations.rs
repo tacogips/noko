@@ -11,8 +11,8 @@ impl SnapshotStore {
         before: Option<&str>,
     ) -> Result<Vec<BundleSnapshotManifest>, SnapshotError> {
         self.require_roots()?;
-        if !(1..=1000).contains(&limit) || before.is_some_and(|id| !safe_name(id)) {
-            return Err(SnapshotError::Integrity);
+        if !(1..=1000).contains(&limit) || before.is_some_and(|id| !is_safe_snapshot_cursor(id)) {
+            return Err(SnapshotError::InvalidPaging);
         }
         let snapshots = match self.root.open_dir("snapshots") {
             Ok(root) => root,
@@ -20,7 +20,7 @@ impl SnapshotStore {
                 if source.kind() == std::io::ErrorKind::NotFound =>
             {
                 return if before.is_some() {
-                    Err(SnapshotError::Integrity)
+                    Err(SnapshotError::NotFound)
                 } else {
                     Ok(Vec::new())
                 };
@@ -47,7 +47,7 @@ impl SnapshotStore {
                 manifests
                     .iter()
                     .position(|m| m.snapshot_id == id)
-                    .ok_or(SnapshotError::Integrity)?
+                    .ok_or(SnapshotError::NotFound)?
                     + 1
             }
             None => 0,

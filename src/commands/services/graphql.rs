@@ -6,6 +6,7 @@ use crate::{
 };
 use std::{future::Future, pin::Pin};
 use tokio_util::sync::CancellationToken;
+mod manager;
 pub(super) mod schema;
 mod session;
 
@@ -42,7 +43,7 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
             | "retry-communication-delivery"
             | "retry-communication"
     ) {
-        return Err(UsageError("blocked pending IMPL-11".into()));
+        return manager::parse(top, &action, &argv[1..]);
     }
     if !matches!(
         action.as_str(),

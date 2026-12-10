@@ -138,7 +138,7 @@ impl VendorSession {
             .or(self.config.model.as_deref())
             .unwrap_or("");
         let web = match self.config.tool_policy_preset {
-            Some(ToolPolicyPreset::NoTools) => false,
+            Some(ToolPolicyPreset::NoTools | ToolPolicyPreset::ShellReadonly) => false,
             Some(ToolPolicyPreset::WebSearch) => true,
             None => self.config.web_search,
         };
@@ -304,7 +304,8 @@ impl VendorSession {
                 return Err(http_error(
                     response.status,
                     redactor
-                        .redact_str(&String::from_utf8_lossy(&response.body))
+                        .scrub_response(&String::from_utf8_lossy(&response.body))
+                        .unwrap_or_default()
                         .chars()
                         .take(500)
                         .collect(),
@@ -499,7 +500,12 @@ async fn deliver(
             .unwrap_or("provider stream error");
         return Err(AgentError::Transport {
             code: -32010,
-            message: redactor.redact_str(detail).chars().take(500).collect(),
+            message: redactor
+                .scrub_response(detail)
+                .unwrap_or_default()
+                .chars()
+                .take(500)
+                .collect(),
             unknown_outcome: true,
         });
     }
@@ -585,7 +591,8 @@ fn transport_error(error: TransportFailure, redactor: &Redactor) -> AgentError {
     AgentError::Transport {
         code: -32010,
         message: redactor
-            .redact_str(&format!("{error:?}"))
+            .scrub_response(&format!("{error:?}"))
+            .unwrap_or_default()
             .chars()
             .take(500)
             .collect(),
@@ -728,6 +735,12 @@ fn parse_event(
             .or_else(|| u["completion_tokens"].as_u64())
             .or_else(|| u["candidatesTokenCount"].as_u64())
             .or(next.output_tokens);
+        // OpenAI and OpenRouter spell it total_tokens, Gemini totalTokenCount.
+        // Anthropic reports none.
+        next.total_tokens = u["total_tokens"]
+            .as_u64()
+            .or_else(|| u["totalTokenCount"].as_u64())
+            .or(next.total_tokens);
         next.cached_input_tokens = u
             .pointer("/input_tokens_details/cached_tokens")
             .and_then(Value::as_u64)
@@ -753,5 +766,37 @@ impl Session for VendorSession {
     }
     fn close(&mut self) -> BoxFuture<'_, Result<(), AgentError>> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+#[cfg(test)]
+mod usage_total_tests {
+    use super::*;
+
+    #[test]
+    fn http_vendors_keep_their_reported_total() {
+        let total = |vendor, event: Value| {
+            let (mut text, mut id, mut usage, mut stop) = Default::default();
+            parse_event(
+                vendor,
+                &event,
+                &mut text,
+                &mut id,
+                &mut usage,
+                &mut stop,
+                &mut Vec::new(),
+            );
+            let usage: Option<Usage> = usage;
+            usage.and_then(|usage| usage.total_tokens)
+        };
+        let chat = json!({"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":42}});
+        assert_eq!(total(HttpVendor::OpenRouter, chat), Some(42));
+        let responses =
+            json!({"response":{"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":42}}});
+        assert_eq!(total(HttpVendor::OpenAi, responses), Some(42));
+        let gemini = json!({"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3,"totalTokenCount":42}});
+        assert_eq!(total(HttpVendor::Gemini, gemini), Some(42));
+        let anthropic = json!({"usage":{"input_tokens":7,"output_tokens":3}});
+        assert_eq!(total(HttpVendor::Anthropic, anthropic), None);
     }
 }

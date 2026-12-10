@@ -1,6 +1,7 @@
 //! Confined subprocess handoff for admitted plugin entries.
 
-#[cfg(all(test, target_os = "macos"))]
+mod action;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod authorized_tests;
 mod command;
 mod environment;
@@ -39,8 +40,8 @@ use crate::{
     resolution::{PluginResolver, ResolvedAction, ResolvedWorkflowAction},
 };
 
-pub use command::{CommandExit, CommandLaunchOptions};
-pub use event_host::{EventPluginHost, EventStreamRequest};
+pub use command::{CommandCwdGrant, CommandExit, CommandLaunchOptions};
+pub use event_host::{EventLaunchAuthorizer, EventPluginHost, EventStreamRequest};
 pub use event_stream::{EventGrantRequest, EventStreamOptions, StreamEnd, StreamExit};
 pub use stream::{JsonlLineSink, JsonlStreamOptions};
 
@@ -114,6 +115,10 @@ pub struct PluginProcessOutput {
 pub enum PluginLaunchError {
     #[error("plugin entry is unavailable or changed")]
     EntryUnavailable,
+    #[error(
+        "plugin registry lock timed out while an installed transaction was active; the installed build may be waiting on registry access"
+    )]
+    RegistryLockTimeout,
     #[error("plugin command requires a plugin host API that plugin exec does not provide")]
     HostScopesRequireIpc,
     #[error("plugin action requests an unsupported sandbox mode")]
@@ -155,9 +160,14 @@ pub struct PluginLauncher<'a> {
     stores: &'a [&'a PluginStore],
     admission: &'a PluginAdmission,
     host: &'a PluginLaunchHost,
-    #[cfg(all(test, target_os = "macos"))]
+    authorizer: &'a LaunchAuthorizer<'a>,
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     after_prepare: Option<&'a (dyn Fn() + Send + Sync)>,
 }
+
+/// Host admission callback. Its returned permit remains alive for the supervised launch.
+pub type LaunchAuthorizer<'a> =
+    dyn Fn(&Path) -> Result<Box<dyn Send>, PluginLaunchError> + Send + Sync + 'a;
 
 #[derive(Clone, Copy)]
 enum Hook<'a> {
@@ -176,10 +186,13 @@ struct Entry {
     storage: PluginStoragePaths,
     event: Option<String>,
     build_runtime: Option<BuildRuntime>,
+    build_digest: Option<crate::registry::ManifestDigest>,
 }
 
 struct PreparedEntry {
     prepared: noko_sandbox::PreparedPluginLaunch,
+    #[cfg(target_os = "macos")]
+    staged: noko_sandbox::StagedExecutable,
     variables: Vec<(String, String)>,
     deadline: Instant,
     cancel: CancellationToken,
@@ -192,14 +205,64 @@ impl<'a> PluginLauncher<'a> {
         stores: &'a [&'a PluginStore],
         admission: &'a PluginAdmission,
         host: &'a PluginLaunchHost,
+        authorizer: &'a LaunchAuthorizer<'a>,
     ) -> Self {
         Self {
             registry,
             stores,
             admission,
             host,
-            #[cfg(all(test, target_os = "macos"))]
+            authorizer,
+            #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
             after_prepare: None,
+        }
+    }
+
+    fn notify_migrated(&self, plugin: &crate::manifest::PluginId) -> Result<(), PluginLaunchError> {
+        for store in self.stores {
+            let noticed = store
+                .update(|snapshot| {
+                    let Some(record) = snapshot.get_mut(plugin) else {
+                        return Ok(false);
+                    };
+                    if !record.trust_tier_migrated() {
+                        return Ok(false);
+                    }
+                    record.clear_trust_tier_migrated();
+                    Ok(true)
+                })
+                .map_err(map_registry_launch_error)?;
+            if noticed {
+                eprintln!(
+                    "plugin {plugin} trust was migrated from its declared scopes; review with `noko plugin trust {plugin}`"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn check_pinned_digest(
+        &self,
+        plugin: &crate::manifest::PluginId,
+        path: &std::path::Path,
+        digest: crate::registry::ManifestDigest,
+    ) -> Result<(), PluginLaunchError> {
+        let mut found = false;
+        for store in self.stores {
+            let snapshot = store.read().map_err(map_registry_launch_error)?;
+            if let Some(record) = snapshot.get(plugin)
+                && let Some(expected) = record.binary_digest(path)
+            {
+                if expected != digest {
+                    return Err(PluginLaunchError::EntryUnavailable);
+                }
+                found = true;
+            }
+        }
+        if found {
+            Ok(())
+        } else {
+            Err(PluginLaunchError::EntryUnavailable)
         }
     }
 
@@ -228,6 +291,7 @@ impl<'a> PluginLauncher<'a> {
             storage: command.storage_paths().clone(),
             event: None,
             build_runtime: None,
+            build_digest: None,
         };
         self.launch(entry, options, None, Instant::now(), cancel, || {
             command
@@ -245,7 +309,13 @@ impl<'a> PluginLauncher<'a> {
             {
                 return Err(PluginLaunchError::EntryUnavailable);
             }
-            Ok(())
+            self.check_pinned_digest(
+                command.plugin_id(),
+                command.pinned_executable(),
+                command
+                    .executable_digest()
+                    .map_err(|_| PluginLaunchError::EntryUnavailable)?,
+            )
         })
         .await
     }
@@ -327,145 +397,6 @@ impl<'a> PluginLauncher<'a> {
             Some(stdin),
             cancel,
         )
-        .await
-    }
-
-    fn check_authorized(
-        &self,
-        action: &ResolvedAction,
-        authorized: &AuthorizedAction<'_>,
-    ) -> Result<(), PluginLaunchError> {
-        authorized
-            .resolved
-            .require_current()
-            .map_err(|_| PluginLaunchError::EntryUnavailable)?;
-        if authorized.resolved.workflow_id() != authorized.workflow
-            || authorized.resolved.plugin_id() != authorized.plugin
-            || authorized.resolved.action_name() != authorized.action
-            || authorized.resolved.pinned_executable() != authorized.executable
-            || action.executable_identity() != authorized.resolved.executable_identity()
-            || action.plugin_root() != authorized.resolved.plugin_root()
-            || action.workflow_id() != authorized.workflow
-            || action.plugin_id() != authorized.plugin
-            || action.action_name() != authorized.action
-            || action.pinned_executable() != authorized.executable
-        {
-            return Err(PluginLaunchError::EntryUnavailable);
-        }
-        let digest =
-            crate::registry::ManifestDigest::try_from(authorized.manifest_digest.to_owned())
-                .map_err(|_| PluginLaunchError::EntryUnavailable)?;
-        let mut matched = false;
-        for store in self.stores {
-            let snapshot = store
-                .read()
-                .map_err(|_| PluginLaunchError::EntryUnavailable)?;
-            let Some(record) = snapshot.get(authorized.plugin) else {
-                continue;
-            };
-            if record.root_path() != action.plugin_root() {
-                continue;
-            }
-            if matched || !record.enabled() || record.manifest_digest() != digest {
-                return Err(PluginLaunchError::EntryUnavailable);
-            }
-            let admitted = PluginLifecycle::new(store, self.admission)
-                .admit_enabled(authorized.plugin)
-                .map_err(|_| PluginLaunchError::EntryUnavailable)?;
-            if admitted.manifest().version().to_string() != authorized.version
-                || admitted.manifest_digest() != digest
-                || admitted
-                    .action(authorized.action)
-                    .is_none_or(|entry| entry.path() != authorized.executable)
-            {
-                return Err(PluginLaunchError::EntryUnavailable);
-            }
-            admitted
-                .require_current()
-                .map_err(|_| PluginLaunchError::EntryUnavailable)?;
-            matched = true;
-        }
-        if !matched {
-            return Err(PluginLaunchError::EntryUnavailable);
-        }
-        Ok(())
-    }
-
-    async fn run_action_matching(
-        &self,
-        workflow: &str,
-        expected: Option<(&PluginId, &str)>,
-        authorized: Option<&AuthorizedAction<'_>>,
-        options: PluginLaunchOptions<'_>,
-        stdin: Option<&[u8]>,
-        cancel: CancellationToken,
-    ) -> Result<PluginProcessOutput, PluginLaunchError> {
-        if cancel.is_cancelled() {
-            return Err(PluginLaunchError::Cancelled);
-        }
-        if stdin.is_some_and(|bytes| bytes.len() > MAX_ACTION_STDIN_BYTES) {
-            return Err(PluginLaunchError::InvalidInput);
-        }
-        let started = Instant::now();
-        let resolver = PluginResolver::new(self.stores, self.admission);
-        let resolve_action = |id: &str| {
-            if authorized.is_some() {
-                resolver.resolve_manifest_action(id)
-            } else {
-                resolver.resolve(id)
-            }
-        };
-        let Ok(ResolvedWorkflowAction::External(action)) = resolve_action(workflow) else {
-            return Err(PluginLaunchError::EntryUnavailable);
-        };
-        if expected.is_some_and(|(plugin, name)| {
-            action.plugin_id() != plugin
-                || action.action_name() != name
-                || action.workflow_id() != workflow
-        }) {
-            return Err(PluginLaunchError::EntryUnavailable);
-        }
-        if let Some(authorized) = authorized {
-            self.check_authorized(&action, authorized)?;
-        }
-        let entry = Entry {
-            registration: InvocationEntry::for_resolved_action(&action),
-            executable: action.pinned_executable().to_owned(),
-            identity: action.executable_identity(),
-            fixed_args: action.fixed_args().to_vec(),
-            mode: action.sandbox_mode(),
-            timeout_seconds: Some(action.effective_timeout_seconds()),
-            root: action.plugin_root().to_owned(),
-            storage: action.storage_paths().clone(),
-            event: None,
-            build_runtime: None,
-        };
-        self.launch(entry, options, stdin, started, cancel, || {
-            action
-                .require_current()
-                .map_err(|_| PluginLaunchError::EntryUnavailable)?;
-            let Ok(ResolvedWorkflowAction::External(current)) =
-                resolve_action(action.workflow_id())
-            else {
-                return Err(PluginLaunchError::EntryUnavailable);
-            };
-            if action.pinned_executable() != current.pinned_executable()
-                || action.executable_identity() != current.executable_identity()
-                || action.storage_paths() != current.storage_paths()
-                || action.plugin_id() != current.plugin_id()
-                || action.action_name() != current.action_name()
-                || action.fixed_args() != current.fixed_args()
-                || action.declared_host_scopes() != current.declared_host_scopes()
-                || action.sandbox_mode() != current.sandbox_mode()
-                || action.timeout_seconds() != current.timeout_seconds()
-            {
-                return Err(PluginLaunchError::EntryUnavailable);
-            }
-            if let Some(authorized) = authorized {
-                self.check_authorized(&current, authorized)?;
-            }
-            Ok(())
-        })
         .await
     }
 
@@ -605,6 +536,7 @@ impl<'a> PluginLauncher<'a> {
             storage: store.paths(plugin),
             event,
             build_runtime: None,
+            build_digest: None,
         };
         self.launch(entry, options, None, started, cancel, || {
             admitted
@@ -639,18 +571,33 @@ impl<'a> PluginLauncher<'a> {
             .map_err(|_| PluginLaunchError::EntryUnavailable)?;
         let hook = stage.hook();
         let build_tool;
-        let (executable, identity) = if hook.command.as_str().contains('/') {
+        let (executable, identity, digest) = if hook.command.as_str().contains('/') {
             build_tool = stage
                 .pin_build_file(&hook.command)
                 .map_err(|_| PluginLaunchError::EntryUnavailable)?;
-            (build_tool.path().to_owned(), build_tool.identity())
+            (
+                build_tool.path().to_owned(),
+                build_tool.identity(),
+                build_tool
+                    .binary_digest()
+                    .map_err(|_| PluginLaunchError::EntryUnavailable)?,
+            )
         } else {
             let tool = self
                 .host
                 .build_tools
                 .get(hook.command.as_str())
                 .ok_or(PluginLaunchError::EntryUnavailable)?;
-            (tool.clone(), environment::approved_program(tool)?)
+            let identity = environment::approved_program(tool)?;
+            let bytes = std::fs::read(tool).map_err(|_| PluginLaunchError::EntryUnavailable)?;
+            if environment::approved_program(tool)? != identity {
+                return Err(PluginLaunchError::EntryUnavailable);
+            }
+            (
+                tool.clone(),
+                identity,
+                crate::registry::ManifestDigest::of(&bytes),
+            )
         };
         let private = environment::prepare_build_runtime(self.host)?;
         let entry = Entry {
@@ -668,6 +615,7 @@ impl<'a> PluginLauncher<'a> {
             storage: private.1,
             event: None,
             build_runtime: Some(private.0),
+            build_digest: Some(digest),
         };
         self.launch(
             entry,
@@ -700,25 +648,34 @@ impl<'a> PluginLauncher<'a> {
             .await?;
         let PreparedEntry {
             prepared,
+            #[cfg(target_os = "macos")]
+            staged,
             variables,
             deadline,
             cancel,
             registration,
         } = prepared_entry;
+        let permit = (self.authorizer)(&entry.executable)?;
         let lease = self
             .registry
             .issue(registration, Instant::now().into_std())
             .map_err(|_| PluginLaunchError::CredentialUnavailable)?;
         let registry = self.registry.clone();
-        tokio::spawn(supervise::run(
-            registry,
-            lease,
-            prepared,
-            variables,
-            cancel,
-            deadline,
-            entry.build_runtime,
-        ))
+        tokio::spawn(async move {
+            let _permit = permit;
+            #[cfg(target_os = "macos")]
+            let _staged = staged;
+            supervise::run(
+                registry,
+                lease,
+                prepared,
+                variables,
+                cancel,
+                deadline,
+                entry.build_runtime,
+            )
+            .await
+        })
         .await
         .map_err(|_| PluginLaunchError::ProcessFailed)?
     }
@@ -751,7 +708,8 @@ impl<'a> PluginLauncher<'a> {
         } else {
             PluginRootAccess::ReadOnly
         };
-        let policy = SandboxPolicy {
+        #[allow(unused_mut)] // The staged executable is added on macOS.
+        let mut policy = SandboxPolicy {
             backend: match entry.mode {
                 SandboxMode::Auto => SandboxBackend::Auto,
                 SandboxMode::Seatbelt => SandboxBackend::Seatbelt,
@@ -763,14 +721,52 @@ impl<'a> PluginLauncher<'a> {
             working_dir: entry.root.clone(),
             read_paths,
             write_paths,
+            deny_write_paths: Vec::new(),
             credential_paths: Vec::new(),
             environment: Default::default(),
         };
+        #[cfg(target_os = "macos")]
+        let (staged, launch_identity) = {
+            use std::os::unix::fs::MetadataExt;
+            let staged = noko_sandbox::StagedExecutable::create(
+                &entry.executable,
+                entry.identity,
+                &host.app_root,
+            )
+            .map_err(PluginLaunchError::SandboxPreparation)?;
+            let digest = crate::registry::ManifestDigest::from_bytes(staged.digest());
+            if let Some(expected) = entry.build_digest {
+                if expected != digest {
+                    return Err(PluginLaunchError::EntryUnavailable);
+                }
+            } else {
+                self.check_pinned_digest(
+                    entry.registration.plugin_id(),
+                    &entry.executable,
+                    digest,
+                )?;
+            }
+            let path = staged.path();
+            let metadata =
+                std::fs::metadata(&path).map_err(|_| PluginLaunchError::EntryUnavailable)?;
+            let identity = noko_fsafe::Identity {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            };
+            staged
+                .protect_policy(&mut policy, &host, root_access)
+                .map_err(PluginLaunchError::SandboxPreparation)?;
+            policy.read_paths.push(path.clone());
+            command.path = path;
+            (staged, identity)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let launch_identity = entry.identity;
         let cancel = cancel.child_token();
         supervise::check_time(&cancel, deadline)?;
         let mut preparation = tokio::spawn({
             let cancel = cancel.clone();
-            let identity = entry.identity;
+            let identity = launch_identity;
             async move {
                 prepare_plugin_launch(
                     &policy,
@@ -800,11 +796,20 @@ impl<'a> PluginLauncher<'a> {
                     .map_err(PluginLaunchError::SandboxPreparation)?
             }
         };
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
         if let Some(hook) = self.after_prepare {
             hook();
         }
         revalidate()?;
+        if let Some(expected) = entry.build_digest {
+            let bytes = std::fs::read(&entry.executable)
+                .map_err(|_| PluginLaunchError::EntryUnavailable)?;
+            if crate::registry::ManifestDigest::of(&bytes) != expected {
+                return Err(PluginLaunchError::EntryUnavailable);
+            }
+        } else {
+            self.notify_migrated(entry.registration.plugin_id())?;
+        }
         supervise::check_time(&cancel, deadline)?;
         let registration = InvocationRegistration {
             entry: entry.registration.clone(),
@@ -815,11 +820,20 @@ impl<'a> PluginLauncher<'a> {
         };
         Ok(PreparedEntry {
             prepared,
+            #[cfg(target_os = "macos")]
+            staged,
             variables,
             deadline,
             cancel,
             registration,
         })
+    }
+}
+
+fn map_registry_launch_error(error: crate::registry::RegistryError) -> PluginLaunchError {
+    match error {
+        crate::registry::RegistryError::LockTimeout => PluginLaunchError::RegistryLockTimeout,
+        _ => PluginLaunchError::EntryUnavailable,
     }
 }
 
@@ -859,7 +873,7 @@ impl ConfinedBuildRunner for SupervisedPluginBuildRunner<'_> {
         _path: &Path,
         _hook: &crate::manifest::BuildHook,
     ) -> Result<(), BuildHookFailure> {
-        Err(BuildHookFailure)
+        Err(BuildHookFailure::Failed)
     }
 
     fn run_staged(&self, stage: StagedPluginBuild<'_>) -> Result<(), BuildHookFailure> {
@@ -869,9 +883,14 @@ impl ConfinedBuildRunner for SupervisedPluginBuildRunner<'_> {
                 self.launcher
                     .run_build(stage, self.timeout, self.cancel.clone()),
             )
-            .map_err(|_| BuildHookFailure)?;
+            .map_err(|error| match error {
+                PluginLaunchError::RegistryLockTimeout => {
+                    BuildHookFailure::Registry(crate::registry::RegistryError::LockTimeout)
+                }
+                _ => BuildHookFailure::Failed,
+            })?;
         if result.exit_code != 0 || result.signaled || result.truncated {
-            return Err(BuildHookFailure);
+            return Err(BuildHookFailure::Failed);
         }
         Ok(())
     }

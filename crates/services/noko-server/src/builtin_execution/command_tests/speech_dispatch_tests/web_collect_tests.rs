@@ -15,7 +15,14 @@ async fn official_web_collect_uses_catalog_authority_and_authenticated_action() 
     // Allow startup under parallel load while keeping a bounded liveness check.
     host.ports.timeout = Duration::from_secs(30);
     let root = temp.path().canonicalize().unwrap();
-    let app = root.join("app");
+    #[cfg(target_os = "macos")]
+    let socket_root = tempfile::Builder::new()
+        .prefix("nk-IMPL11-")
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    #[cfg(not(target_os = "macos"))]
+    let socket_root = tempfile::tempdir().unwrap();
+    let app = socket_root.path().join("app");
     let bins = root.join("bin");
     std::fs::create_dir_all(app.join("plugin")).unwrap();
     std::fs::create_dir(&bins).unwrap();

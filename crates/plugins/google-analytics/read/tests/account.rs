@@ -63,3 +63,13 @@ fn data_sharing_query_is_in_the_reader_catalog() {
     assert!(catalog.validate().is_empty());
     assert!(prepare("{ gaDataSharingSettings(name: \"accounts/123/dataSharingSettings\") { name sharingWithOthersEnabled } }", serde_json::Map::new(), &catalog, Tier::Reader).is_ok());
 }
+
+#[test]
+fn reader_catalog_supports_account_connection_and_typed_page_variables() {
+    use noko_plugin_ganalytics_core::{preflight::prepare, tiers::Tier};
+    use noko_plugin_ganalytics_read::catalog::reader_catalog;
+    let catalog = reader_catalog();
+    assert!(catalog.validate().is_empty());
+    let variables = serde_json::json!({"page": {"pageSize": 10, "nextPageToken": "cursor"}});
+    assert!(prepare("query Accounts($page: PageInput) { gaAccounts(page: $page) { nodes { name displayName } pageInfo { nextPageToken } } }", variables.as_object().unwrap().clone(), &catalog, Tier::Reader).is_ok());
+}

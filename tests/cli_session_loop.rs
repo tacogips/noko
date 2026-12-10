@@ -6,6 +6,7 @@ use std::{
 fn run(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_noko"))
         .env("HOME", home)
+        .env("NOKO_STATE_DIR", home.join("state"))
         .current_dir(home)
         .args(args)
         .output()
@@ -77,9 +78,7 @@ fn session_paths_match_catalog() {
             | "noko loop baseline set"
             | "noko loop baseline show"
             | "noko session handover"
-            | "noko session rerun"
-            | "noko session resume"
-            | "noko session continue" => 1,
+            | "noko session rerun" => 1,
             "noko loop regress" => 4,
             _ => 0,
         };
@@ -189,6 +188,28 @@ fn loop_no_evidence_exit_4() {
 
 fn registered_gate_fixture(root: &Path, gates: bool) -> String {
     registered_gate_fixture_with_decision(root, gates, "rejected")
+}
+
+#[test]
+fn loop_list_json_envelopes_populated_rows() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let id = registered_gate_fixture(&root, true);
+    let default_store = root.join(".noko/nokoapp/sessions");
+    if default_store.exists() {
+        std::fs::remove_dir(&default_store).unwrap();
+    }
+    std::fs::rename(root.join("sessions"), default_store).unwrap();
+    let output = run(&root, &["loop", "list", "--output", "json"]);
+    assert!(output.status.success(), "{output:?}");
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        envelope["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row.to_string().contains(&id))
+    );
 }
 
 fn registered_gate_fixture_with_decision(root: &Path, gates: bool, decision: &str) -> String {
@@ -484,22 +505,29 @@ fn workflow_run_accepts_catalog_overrides() {
             7
         );
         drop(store);
-        for (flag, value) in [
-            ("--instance-scope", Some("project")),
-            ("--save-instance", Some("example")),
-        ] {
-            let mut args = vec![prefix[0], prefix[1], "review-workflow", flag];
-            if let Some(value) = value {
-                args.push(value);
-            }
-            let output = run(&root, &args);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(output.status.code(), Some(2), "{flag}: {stderr}");
-            assert!(
-                stderr.contains("UNSUPPORTED_OVERRIDE") && stderr.contains(flag),
-                "{flag}: {stderr}"
-            );
-        }
+        let output = run(
+            &root,
+            &[
+                prefix[0],
+                prefix[1],
+                "review-workflow",
+                "--from-registry",
+                "--instance-scope",
+                "project",
+                "--save-instance",
+                "example",
+                "--mock-scenario",
+                root.join("scenario.json").to_str().unwrap(),
+                "--session-store",
+                root.join("sessions").to_str().unwrap(),
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(root.join(".noko/instances/example.json").is_file());
         for (flag, value) in [
             ("--supervisor-mode", None),
             ("--no-supervisor-mode", None),
@@ -569,4 +597,67 @@ fn workflow_run_applies_runner_overrides() {
         assert_eq!(witness["launchOverrides"]["maxConcurrency"], 2);
         assert_eq!(witness["maxSteps"], 1_000_000);
     }
+}
+
+#[test]
+fn run_and_status_expose_riela_session_id_alias() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run/simple");
+    let scenario = fixture.join("scenario.json");
+    let output = run(
+        &root,
+        &[
+            "run",
+            fixture.to_str().unwrap(),
+            "--mock-scenario",
+            scenario.to_str().unwrap(),
+            "--output",
+            "json",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let id = result["sessionId"].as_str().unwrap();
+    assert_eq!(result["session"]["sessionId"], id);
+    let output = run(&root, &["session", "status", id, "--output", "json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["sessionId"], id);
+    assert_eq!(status["session"]["sessionId"], id);
+}
+
+#[test]
+fn run_accepts_riela_node_keyed_scenario() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run/simple");
+    let scenario = root.join("riela-scenario.json");
+    std::fs::write(&scenario, r#"{"one":{"provider":"scenario-mock","model":"synthetic","when":{"always":true},"payload":{"value":1}},"two":{"provider":"scenario-mock","model":"synthetic","when":{"always":true},"payload":{"value":42}}}"#).unwrap();
+    let output = run(
+        &root,
+        &[
+            "run",
+            fixture.to_str().unwrap(),
+            "--mock-scenario",
+            scenario.to_str().unwrap(),
+            "--output",
+            "json",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["rootOutput"]["value"], 42);
 }

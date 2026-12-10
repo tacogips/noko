@@ -180,9 +180,15 @@ impl ReadOperation {
             RepliesList => ("www.googleapis.com", "drive/v3/files", "comments", 2, false),
         };
         if ids.len() != count
-            || ids
-                .iter()
-                .any(|id| id.is_empty() || *id == "." || *id == "..")
+            || ids.iter().enumerate().any(|(index, id)| {
+                id.is_empty()
+                    || *id == "."
+                    || *id == ".."
+                    || (!(self == ValuesGet && index == 1)
+                        && !id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+            })
             || post != body.is_some()
         {
             return Err(ReadError::InvalidRequest);
@@ -252,6 +258,37 @@ pub async fn execute_pages(
     max_page_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<Pages, ReadError> {
+    execute_pages_with(
+        operation,
+        ids,
+        query,
+        bearer,
+        limit,
+        max_page_bytes,
+        cancel,
+        |request| request,
+    )
+    .await
+}
+
+/// Collect pages with a caller-supplied request transformation, for transport testing.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_pages_with<F>(
+    operation: ReadOperation,
+    ids: &[&str],
+    query: &[(&str, &str)],
+    bearer: &str,
+    limit: PageLimit,
+    max_page_bytes: u64,
+    cancel: &CancellationToken,
+    transform: F,
+) -> Result<Pages, ReadError>
+where
+    F: Fn(Request<Bytes>) -> Request<Bytes>,
+{
+    if max_page_bytes == 0 {
+        return Err(ReadError::InvalidRequest);
+    }
     if !matches!(
         operation,
         ReadOperation::FilesList
@@ -281,16 +318,8 @@ pub async fn execute_pages(
         if let Some(token) = &cursor {
             page_query.push(("pageToken", token));
         }
-        let bytes = execute_read(
-            operation,
-            ids,
-            &page_query,
-            None,
-            bearer,
-            max_page_bytes,
-            cancel,
-        )
-        .await?;
+        let request = authenticated_request(operation, ids, &page_query, None, bearer)?;
+        let bytes = execute_request(transform(request), max_page_bytes, cancel).await?;
         let value: Value = serde_json::from_slice(&bytes).map_err(|_| ReadError::ResponseBody)?;
         cursor = match value.get("nextPageToken") {
             None | Some(Value::Null) => None,
@@ -325,7 +354,8 @@ pub async fn execute_read(
     execute_request(request, max_bytes, cancel).await
 }
 
-fn authenticated_request(
+/// Build an authenticated request for an injected transport.
+pub fn authenticated_request(
     operation: ReadOperation,
     ids: &[&str],
     query: &[(&str, &str)],
@@ -352,6 +382,19 @@ async fn execute_request(
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, ReadError> {
     let client = noko_plugin_gdocs_core::transport(Default::default());
+    execute_request_with(&client, request, max_bytes, cancel).await
+}
+
+/// Execute a prepared read with a caller-supplied transport.
+pub async fn execute_request_with(
+    client: &dyn HttpDoer,
+    request: Request<Bytes>,
+    max_bytes: u64,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, ReadError> {
+    if max_bytes == 0 {
+        return Err(ReadError::InvalidRequest);
+    }
     let response = client
         .execute(request, cancel)
         .await
@@ -381,7 +424,7 @@ mod tests {
     #[test]
     fn read_post_and_paths_are_bounded_to_fixed_hosts() {
         let result = ReadOperation::SpreadsheetGetByDataFilter.request(
-            &["x/y"],
+            &["x_y"],
             &[],
             Some(&json!({"dataFilters":[]})),
         );
@@ -391,9 +434,14 @@ mod tests {
         assert_eq!(method, Method::POST);
         assert_eq!(
             url.as_str(),
-            "https://sheets.googleapis.com/v4/spreadsheets/x%2Fy:getByDataFilter"
+            "https://sheets.googleapis.com/v4/spreadsheets/x_y:getByDataFilter"
         );
         assert!(ReadOperation::FilesGet.request(&[".."], &[], None).is_err());
+        assert!(
+            ReadOperation::FilesGet
+                .request(&["x/y"], &[], None)
+                .is_err()
+        );
         assert!(
             ReadOperation::FilesGet
                 .request(&["x"], &[], Some(&json!({})))

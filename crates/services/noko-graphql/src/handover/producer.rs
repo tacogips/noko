@@ -161,17 +161,25 @@ impl noko_session::ReviewPublisher for FencedStore<'_> {
 }
 
 impl Observer {
-    fn publish(&self) -> Result<(), HandoverErrorCode> {
+    /// `None` when the attempt's session has not ended.
+    fn publish(&self) -> Result<Option<()>, HandoverErrorCode> {
         let snapshot = self
             .store
             .load(&self.session)
             .map_err(|_| HandoverErrorCode::Internal)?;
+        // Callee and branch runs share this observer; their terminal events
+        // arrive while the attempt's own session is still running.
+        if snapshot.status == SessionStatus::Running {
+            return Ok(None);
+        }
         // A reported handover packet is created only after report authorization;
         // it cannot serve as evidence that this run produced a continuation.
         if snapshot.status == SessionStatus::Suspended {
             return Err(HandoverErrorCode::Conflict);
         }
-        self.attempt.publish_bound(&self.binding, snapshot, None)
+        self.attempt
+            .publish_bound(&self.binding, snapshot, None)
+            .map(Some)
     }
 }
 
@@ -186,7 +194,7 @@ impl RunEndObserver for Observer {
         if let Ok(mut result) = self.result.lock()
             && result.is_none()
         {
-            *result = Some(self.publish());
+            *result = self.publish().transpose();
         }
     }
 }
@@ -428,6 +436,7 @@ impl RuntimeEvidencePublisher {
                     binding: &observer.binding,
                     owner,
                     generation,
+                    child: None,
                 };
                 if let Some(initial) = &continuation {
                     runner
@@ -778,6 +787,7 @@ mod review_tests {
             fresh: true,
             resume: false,
             rerun: false,
+            // This fixture executes one step; an explicit step budget takes precedence.
             max_steps: Some(1),
             max_loop_iterations: 0,
             stall_recovery: None,

@@ -1,0 +1,22 @@
+{
+  "generatedBy": "riela",
+  "lockfileVersion": 1,
+  "packages": {
+    "interop-single": {
+      "addons": [],
+      "checksum": "7cb1842c02e1221a1a83e239c6baf11f",
+      "checksumAlgorithm": "md5",
+      "dependencies": [],
+      "kind": "workflow",
+      "name": "interop-single",
+      "registry": "local",
+      "source": {
+        "archiveDigest": "sha256:f8b1e906159d18f93a2d79c10e0e2a2959240e988b938f36d88d9e3a66faee56",
+        "archiveDigestAlgorithm": "sha256",
+        "kind": "archive",
+        "reference": "<TEMP>/single.rielapkg"
+      },
+      "version": "0.1.0"
+    }
+  }
+}

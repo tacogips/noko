@@ -1,0 +1,42 @@
+{
+  "module": "Agents.AgentDriverPolicy",
+  "seeds": {
+    "checkTemplate": "08f60a87c2380880f96bc7cbe145eaeb",
+    "classifyReadiness": "0536c614ccf6d898053b3e9e56f31557",
+    "classifyTranscriptionFailure": "0ded0911976facfe9da920c303a59111",
+    "isCLI": "04921105befcc4459f8edc9ff5b58881",
+    "openSessionWithEnv": "9d41fd8fa3bb6ae132550301d4a1af46",
+    "parseCliClientFlags": "447bfdb80a61c41c806eceb9ed2b59b8",
+    "reservedRuntimeEnvVars": "b7b42d7eda76a3564cc9abe317cda23d",
+    "selectPermissionOption": "c5e1faefb0c48e52608c2e6d5f2e2fe6",
+    "supportsMCP": "1557ce6e2f855216888e7b967c26b03e",
+    "supportsModels": "546dd32145821a905d5983490ba245c6",
+    "supportsPreset": "ea6fbfa3edf770054c4d257dac6d8739",
+    "supportsTranscription": "1d0941a299bd31b54f7c67cfe1d650f6",
+    "supportsUsage": "7313181c3a52e12416980f74c399aad1",
+    "validateProvider": "cbbfc9b54386116b65a4d9483f01ebc0"
+  },
+  "counts": {
+    "checkTemplate": 200,
+    "classifyReadiness": 52,
+    "classifyTranscriptionFailure": 200,
+    "isCLI": 13,
+    "openSessionWithEnv": 200,
+    "parseCliClientFlags": 16,
+    "reservedRuntimeEnvVars": 1,
+    "selectPermissionOption": 200,
+    "supportsMCP": 13,
+    "supportsModels": 13,
+    "supportsPreset": 26,
+    "supportsTranscription": 13,
+    "supportsUsage": 13,
+    "validateProvider": 200
+  },
+  "vectorsSha256": "a2d5526f315add5df463710e49fd549fd8b58882b9fa239d3068f3068509bdd0",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/agents_protocol/agent_driver_policy.rs": "f628e45f7971ed78fb10fdf11cae07160825159d0114350cae90f35df865602c",
+    "formal/NokoSpec/Agents/AgentDriverPolicy.lean": "a8e36a1f6ff78ce080f93732fbcda35b9b3233b80fda727be078faffe0e32639",
+    "formal/Oracle/Groups/AgentsProtocol/AgentDriverPolicy.lean": "ce96db47dcfd9fcd33bb09b5d63e04ce112bf075e31a882b12dd519e89593bff",
+    "formal/Oracle/Groups/AgentsProtocol/Codecs/AgentDriverPolicy.lean": "1949dbf39260192fcbd9215f12e5fa8f34bff42c6b6e48dcf0170a51cf4a5ecb"
+  }
+}

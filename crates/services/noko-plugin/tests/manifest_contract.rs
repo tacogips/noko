@@ -215,7 +215,7 @@ fn invalid_ids_paths_and_excluded_workflows_are_rejected() {
         "noko/-flag",
         "noko/a/b",
         "noko/UPPER",
-        "foreign/fixture",
+        "Foreign/fixture",
         "noko/fixture name",
     ] {
         let fields =
@@ -343,6 +343,7 @@ fn shipped_official_plugin_manifests_are_admitted_without_plugin_crate_dependenc
         "instagram",
         "meta-marketing",
         "notion",
+        "pdf",
         "resend",
         "s3",
         "thread",
@@ -691,4 +692,22 @@ fn webhooky_relay_manifest_has_stream_grants() {
         ]
     );
     assert_eq!(relay.timeout_seconds, Some(3600));
+}
+
+#[test]
+fn command_input_and_cwd_modes_are_validated() {
+    use noko_plugin::manifest::{CommandCwdAccess, CommandStdin};
+    let manifest = parse_fields(
+        "[[commands]]\nname='reader'\nexecutable='bin/run'\nstdin='stream'\ncwd_access='write'\n",
+    )
+    .unwrap();
+    assert_eq!(manifest.commands()[0].stdin, Some(CommandStdin::Stream));
+    assert_eq!(
+        manifest.commands()[0].cwd_access,
+        Some(CommandCwdAccess::Write)
+    );
+    assert!(
+        parse_fields("[[commands]]\nname='reader'\nexecutable='bin/run'\nstdin='unlimited'\n")
+            .is_err()
+    );
 }

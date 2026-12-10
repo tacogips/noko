@@ -1,4 +1,9 @@
 //! Construct local execution capabilities before creating a session.
+pub(crate) mod external;
+mod mod_inbound;
+mod native_state;
+mod plugin_candidates;
+
 use super::{
     container::{self, ContainerPrecheckError},
     external_callee::{CalleePreparer, CatalogCalleeResolver},
@@ -9,6 +14,7 @@ use super::{
     scenario, standalone_policy,
 };
 use crate::composition::{Composition, session_store::LocalSessionStore};
+pub(crate) use native_state::create_native_state;
 use noko_clock::{Clock, SystemClock};
 use noko_graphql::execution::{DirectDriverRegistration, ExecutionPrincipal, ExecutionRejection};
 use noko_registry::catalog::{CatalogError, WorkflowQuery, WorkflowScope};
@@ -23,9 +29,12 @@ use noko_server::builtin_execution::{
     catalog_provider, default_builtin_ports,
 };
 use noko_workflow::{
+    agent_node::{default_backend, payload_node_type},
     model::{NodeKind, PluginId, WorkflowDefinition},
     validate::PluginCatalog,
 };
+#[allow(unused_imports)] // Preserve the existing crate-visible facade.
+pub(crate) use plugin_candidates::{build_standalone, build_standalone_with_overrides};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -33,6 +42,7 @@ use std::{
 };
 
 pub(crate) struct LocalExecutionConfig {
+    pub sandbox_policy: Option<noko_sandbox::SandboxPolicy>,
     pub working_dir: PathBuf,
     pub store: LocalSessionStore,
     pub artifact_root: PathBuf,
@@ -57,19 +67,12 @@ fn rejected(message: impl Into<String>) -> BuildError {
         message: message.into(),
     })
 }
-pub(crate) fn create_native_state(app_root: &std::path::Path) -> Result<tempfile::TempDir, String> {
-    let base = app_root.join("native-state");
-    noko_fsafe::ensure_private_dir(&base, &Default::default()).map_err(|e| e.to_string())?;
-    let base = base.canonicalize().map_err(|e| e.to_string())?;
-    let run = tempfile::Builder::new()
-        .prefix("run-")
-        .tempdir_in(base)
-        .map_err(|e| e.to_string())?;
-    for leaf in ["home", "tmp"] {
-        noko_fsafe::ensure_private_dir(&run.path().join(leaf), &Default::default())
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(run)
+pub(super) fn registry_payload_is_agent(
+    payload: Option<&serde_json::Value>,
+    defaults: &noko_workflow::model::WorkflowDefaults,
+) -> bool {
+    payload.and_then(|payload| payload_node_type(payload, default_backend(defaults)))
+        == Some("agent")
 }
 pub(crate) async fn build(
     ctx: &Composition,
@@ -78,6 +81,19 @@ pub(crate) async fn build(
     build_with_identity(ctx, config)
         .await
         .map(|(execution, _, _)| execution)
+}
+
+/// Build a drone execution while retaining its host-provided sandbox policy.
+/// Live drone launches remain fail-closed pending real-process verification.
+pub(crate) async fn build_with_sandbox_policy(
+    ctx: &Composition,
+    config: LocalExecutionConfig,
+    policy: noko_sandbox::SandboxPolicy,
+    overrides: &HostOverrides,
+) -> Result<(LocalExecution, String, noko_workflow::model::WorkflowId), BuildError> {
+    let mut config = config;
+    config.sandbox_policy = Some(policy);
+    build_with_overrides(ctx, config, overrides).await
 }
 
 pub(crate) async fn build_with_identity(
@@ -123,6 +139,7 @@ pub(super) fn overlay_composition(ctx: &Composition, overrides: &HostOverrides) 
     let mut env = ctx.env.clone();
     env.extend(overrides.env.clone());
     Composition {
+        parity_overrides: ctx.parity_overrides.clone(),
         env,
         home: ctx.home.clone(),
         cwd: ctx.cwd.clone(),
@@ -156,6 +173,90 @@ pub(super) async fn build_with_actions(
     if app_root == std::path::Path::new("/") {
         return Err(BuildError::Usage("app root cannot be /".into()));
     }
+    let sandbox_profile: Option<noko_ai_agents::driver::acp_external::SeatbeltProfile> =
+        if config.scenario.is_none() {
+            if let Some(policy) = &config.sandbox_policy {
+                #[cfg(target_os = "macos")]
+                {
+                    let state = config.artifact_root.join("agent-sandbox");
+                    noko_fsafe::ensure_private_dir(&state, &Default::default())
+                        .map_err(|_| rejected("drone sandbox state unavailable"))?;
+                    let state = state
+                        .canonicalize()
+                        .map_err(|_| rejected("drone sandbox state unavailable"))?;
+                    let mut policy = policy.clone();
+                    if !policy
+                        .write_paths
+                        .iter()
+                        .any(|path| path == &policy.working_dir)
+                    {
+                        if state.starts_with(&working_dir) || working_dir.starts_with(&state) {
+                            return Err(rejected("drone sandbox state overlaps workspace"));
+                        }
+                        policy.read_paths.push(working_dir.clone());
+                        policy.working_dir = state.clone();
+                    }
+                    for tools in [
+                        "/Applications/Xcode.app/Contents/Developer",
+                        "/Library/Developer/CommandLineTools",
+                    ] {
+                        let path = std::path::Path::new(tools);
+                        if path.is_dir() {
+                            policy.read_paths.push(path.to_path_buf());
+                        }
+                    }
+                    for launcher in [
+                        ctx.parity_overrides.cursor(),
+                        ctx.parity_overrides.kiro(),
+                        ctx.parity_overrides.opencode(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        policy.read_paths.push(launcher.launcher.clone());
+                    }
+                    let host_paths = noko_sandbox::HostPaths {
+                        app_root: app_root.clone(),
+                        owner_home: ctx.home.clone(),
+                        state_dir: state,
+                    };
+                    let render = move || {
+                        let validated = noko_sandbox::validate_sandbox_policy(&policy, &host_paths)
+                            .map_err(|_| {
+                                noko_ai_agents::core::AgentError::InvalidParams(
+                                    "drone sandbox policy rejected".into(),
+                                )
+                            })?;
+                        // Validation adds isolated runtime state, home and temporary roots.
+                        // Treat the workspace as read-only only when every admitted
+                        // write stays within that separately checked state directory.
+                        let read_only = policy.write_paths.is_empty()
+                            && validated
+                                .write_paths()
+                                .iter()
+                                .all(|path| path.starts_with(&host_paths.state_dir));
+                        noko_sandbox::render_seatbelt_profile(&validated)
+                            .map(|profile| (profile, read_only))
+                            .map_err(|_| {
+                                noko_ai_agents::core::AgentError::InvalidParams(
+                                    "drone sandbox policy rejected".into(),
+                                )
+                            })
+                    };
+                    render().map_err(|_| rejected("drone sandbox policy rejected"))?;
+                    Some(Arc::new(render) as noko_ai_agents::driver::acp_external::SeatbeltProfile)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = policy;
+                    return Err(rejected("drone sandbox enforcement is unavailable"));
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let selected_catalog = selected.is_some();
     let resolved = match selected {
@@ -186,194 +287,15 @@ pub(super) async fn build_with_actions(
         })?;
     let definition = WorkflowDefinition::materialize(bundle.workflow.clone())
         .map_err(|e| rejected(e.to_string()))?;
-    // Inbound routing grants are deferred until a trusted provider exists.
-    // Reject before catalog validation or plugin setup can obscure the reason.
-    if overrides.inbound.is_some()
-        && crate::composition::events_dispatch::requires_persona_router(&definition)
-    {
-        return Err(BuildError::Rejected(ExecutionRejection {
-            code: "PERSONA_ROUTER_UNAVAILABLE".into(),
-            message: "Inbound persona router authority is deferred".into(),
-        }));
-    }
-    if overrides.serve_plugins.is_some() {
-        let stores = host::plugin_stores(ctx, &working_dir)?;
-        let refs: Vec<_> = stores.iter().map(Arc::as_ref).collect();
-        let admission = host::plugin_admission().map_err(BuildError::Rejected)?;
-        let resolver = noko_plugin::resolution::PluginResolver::new(&refs, &admission);
-        let mut candidates_by_alias =
-            BTreeMap::<String, Vec<(noko_workflow::validate::ResolvedPluginAction, bool)>>::new();
-        let mut candidates_by_canonical = candidates_by_alias.clone();
-        let mut failed_plugins = BTreeSet::new();
-        for store in &stores {
-            let snapshot = store.read().map_err(|e| BuildError::Usage(e.to_string()))?;
-            for record in snapshot.records().filter(|record| record.enabled()) {
-                let admitted = match noko_plugin::lifecycle::PluginLifecycle::new(store, &admission)
-                    .admit_enabled(record.id())
-                {
-                    Ok(admitted) => admitted,
-                    Err(error) => {
-                        eprintln!("skipping plugin {}: {error}", record.id().as_str());
-                        failed_plugins.insert(record.id().as_str().to_owned());
-                        continue;
-                    }
-                };
-                for action in admitted.manifest().actions() {
-                    if let Some(workflow) = action.workflow_ids.first() {
-                        let Some(executable) = admitted.action(&action.name) else {
-                            return Err(rejected("Selected plugin could not be admitted"));
-                        };
-                        let resolved = noko_workflow::validate::ResolvedPluginAction {
-                            canonical_id: PluginId::new(workflow)
-                                .map_err(|e| BuildError::Usage(e.to_string()))?,
-                            package_id: record.id().as_str().to_owned(),
-                            action_name: action.name.clone(),
-                            version: admitted.manifest().version().to_string(),
-                            integrity_digest: admitted.manifest_digest().to_string(),
-                            manifest_root: admitted.root_path().to_owned(),
-                            entrypoint: executable.path().to_owned(),
-                            enabled: true,
-                        };
-                        let binding_valid = noko_plugin::resolution::require_official_binding(
-                            workflow,
-                            record.id(),
-                            action,
-                        )
-                        .is_ok();
-                        for canonical in &action.workflow_ids {
-                            let mut candidate = resolved.clone();
-                            candidate.canonical_id = PluginId::new(canonical)
-                                .map_err(|e| BuildError::Usage(e.to_string()))?;
-                            let valid = noko_plugin::resolution::require_official_binding(
-                                canonical,
-                                record.id(),
-                                action,
-                            )
-                            .is_ok();
-                            candidates_by_canonical
-                                .entry(canonical.clone())
-                                .or_default()
-                                .push((candidate, valid));
-                        }
-                        for alias in [
-                            action.name.clone(),
-                            format!("{}/{}", record.id().as_str(), action.name),
-                        ] {
-                            candidates_by_alias
-                                .entry(alias)
-                                .or_default()
-                                .push((resolved.clone(), binding_valid));
-                        }
-                    }
-                }
-            }
-            if store.read().map_err(|e| BuildError::Usage(e.to_string()))? != snapshot {
-                return Err(rejected("Plugin registry changed during admission"));
-            }
-        }
-        for node in definition
-            .authored()
-            .nodes
-            .iter()
-            .chain(&definition.authored().node_registry)
-        {
-            let plugin = match &node.kind {
-                NodeKind::Plugin(plugin) => Some(plugin),
-                NodeKind::Registry(registry) => registry.plugin.as_ref(),
-                _ => None,
-            };
-            let Some(plugin) = plugin else { continue };
-            let input = plugin.plugin_id.as_str();
-            let candidates = if input.starts_with("noko/")
-                || input.starts_with("riela/")
-                || input.starts_with("vemna/")
-            {
-                &[][..]
-            } else {
-                candidates_by_alias
-                    .get(input)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default()
-            };
-            if failed_plugins.iter().any(|id| {
-                input
-                    .strip_prefix(id)
-                    .is_some_and(|suffix| suffix.starts_with('/'))
-            }) {
-                return Err(rejected("Selected plugin could not be admitted"));
-            }
-            if candidates.len() > 1 {
-                return Err(rejected("Ambiguous plugin action"));
-            }
-            if let Some((action, binding_valid)) = candidates.first() {
-                if !binding_valid {
-                    return Err(rejected("Official plugin binding mismatch"));
-                }
-                if !actions.iter().any(|existing| existing == action) {
-                    actions.push(action.clone());
-                }
-                continue;
-            }
-            match resolver.resolve(input) {
-                Ok(noko_plugin::resolution::ResolvedWorkflowAction::External(action)) => {
-                    if actions
-                        .iter()
-                        .any(|existing| existing.canonical_id.as_str() == action.workflow_id())
-                    {
-                        continue;
-                    }
-                    actions.push(noko_workflow::validate::ResolvedPluginAction {
-                        canonical_id: PluginId::new(action.workflow_id())
-                            .map_err(|e| BuildError::Usage(e.to_string()))?,
-                        package_id: action.plugin_id().as_str().to_owned(),
-                        action_name: action.action_name().to_owned(),
-                        version: action.version(),
-                        integrity_digest: action.manifest_digest(),
-                        manifest_root: action.plugin_root().to_owned(),
-                        entrypoint: action.pinned_executable().to_owned(),
-                        enabled: true,
-                    });
-                }
-                Ok(noko_plugin::resolution::ResolvedWorkflowAction::Builtin(_)) => {}
-                Err(noko_plugin::resolution::PluginResolutionError::RegistrationUnavailable)
-                    if input.starts_with("noko/")
-                        && candidates_by_canonical.contains_key(input) =>
-                {
-                    if noko_plugin::catalog::official_binding(input)
-                        .is_some_and(|official| failed_plugins.contains(official.plugin_id))
-                    {
-                        return Err(rejected("Selected plugin could not be admitted"));
-                    }
-                    let matches = candidates_by_canonical
-                        .get(input)
-                        .map(Vec::as_slice)
-                        .unwrap_or_default();
-                    if matches.len() > 1 {
-                        return Err(rejected("Ambiguous plugin action"));
-                    }
-                    if let Some((action, binding_valid)) = matches.first() {
-                        if !binding_valid {
-                            return Err(rejected("Official plugin binding mismatch"));
-                        }
-                        if !actions.iter().any(|existing| existing == action) {
-                            actions.push(action.clone());
-                        }
-                    }
-                }
-                Err(
-                    noko_plugin::resolution::PluginResolutionError::RegistrationUnavailable
-                    | noko_plugin::resolution::PluginResolutionError::InvalidIdentifier,
-                ) if !failed_plugins.is_empty() => {
-                    return Err(rejected("Selected plugin could not be admitted"));
-                }
-                Err(
-                    noko_plugin::resolution::PluginResolutionError::NotFound
-                    | noko_plugin::resolution::PluginResolutionError::InvalidIdentifier,
-                ) => {}
-                Err(error) => return Err(BuildError::Usage(error.to_string())),
-            }
-        }
-    }
+    mod_inbound::check_inbound(overrides, &definition).map_err(BuildError::Rejected)?;
+    plugin_candidates::collect_plugin_candidates(
+        ctx,
+        &working_dir,
+        &definition,
+        overrides,
+        extra_plugins,
+        &mut actions,
+    )?;
     if !extra_plugins.contains(&"noko/handover-request")
         && definition
             .authored()
@@ -391,14 +313,65 @@ pub(super) async fn build_with_actions(
     {
         return Err(rejected("noko/handover-request requires Work execution"));
     }
+    #[cfg(test)]
+    let mut inventory = if let Some(runner) = &overrides.container_inventory_runner {
+        match noko_sandbox::ContainerRegistryStore::open(&ctx.app_root) {
+            Ok(store) => {
+                container::inventory_with_runner(
+                    ctx,
+                    &store,
+                    None,
+                    tokio_util::sync::CancellationToken::new(),
+                    runner.as_ref(),
+                )
+                .await
+            }
+            Err(_) => Default::default(),
+        }
+    } else {
+        host::container_inventory(ctx).await
+    };
+    #[cfg(not(test))]
     let mut inventory = host::container_inventory(ctx).await;
     let registry =
         ContainerRegistry::load(&app_root).map_err(|e| BuildError::Usage(e.to_string()))?;
-    container::include_explicit_apple(ctx, &definition, &registry, &mut inventory, &ctx.env);
+    let defaults = &definition.authored().defaults;
+    container::include_explicit_apple(
+        ctx,
+        &definition,
+        &registry,
+        &mut inventory,
+        &ctx.env,
+        defaults,
+    )?;
+    // `container.build` nodes get their local image before anything is
+    // provisioned. A mock scenario runs no container, so it builds nothing.
+    let images = if config.scenario.is_none() {
+        #[cfg(test)]
+        let build_runner: &dyn noko_procrun::ProcessRunner = overrides
+            .native_test_runner
+            .as_deref()
+            .unwrap_or(&noko_procrun::SystemProcessRunner);
+        #[cfg(not(test))]
+        let build_runner: &dyn noko_procrun::ProcessRunner = &noko_procrun::SystemProcessRunner;
+        super::image_build::prepare(
+            ctx,
+            &id,
+            defaults,
+            &bundle.node_payloads,
+            &bundle.configured_workflow_directory,
+            &working_dir,
+            &mut inventory,
+            build_runner,
+        )
+        .await?
+    } else {
+        super::image_build::BuiltImages::unchanged(&bundle.node_payloads)
+    };
     // Node-file payloads carry their sandbox declarations separately from the
     // authored registry node. Check those declarations before provisioning too.
-    let payload_nodes: Vec<_> = bundle
-        .node_payloads
+    let payload_nodes: Vec<_> = images
+        .payloads
         .iter()
         .filter_map(|(id, payload)| {
             let kind = payload.get("nodeType")?.as_str()?;
@@ -431,12 +404,19 @@ pub(super) async fn build_with_actions(
             &registry,
             &mut inventory,
             &ctx.env,
-        );
+            defaults,
+        )?;
     }
-    let mut container_use = container::precheck(&definition, &registry, &inventory, &ctx.env)?;
+    let mut container_use =
+        container::precheck(&definition, &registry, &inventory, &ctx.env, defaults)?;
     if let Some(payload_definition) = &payload_definition {
-        container_use.apple |=
-            container::precheck(payload_definition, &registry, &inventory, &ctx.env)?.apple;
+        container_use.merge(container::precheck(
+            payload_definition,
+            &registry,
+            &inventory,
+            &ctx.env,
+            defaults,
+        )?);
     }
     let apple_admission = if container_use.apple {
         #[cfg(test)]
@@ -476,6 +456,13 @@ pub(super) async fn build_with_actions(
     } else {
         None
     };
+    container::pre_dispatch_storage(
+        ctx,
+        &container_use,
+        &working_dir,
+        apple_admission.as_deref(),
+    )
+    .await?;
     let resume = overrides
         .agent_resume
         .as_ref()
@@ -487,8 +474,9 @@ pub(super) async fn build_with_actions(
     let scenario_path = config.scenario.clone();
     let (source, identity) = if let Some(path) = config.scenario {
         let (mut scenario, hash) = scenario::load(&path)?;
-        let nodes: BTreeSet<String> = definition.authored().nodes.iter().chain(&definition.authored().node_registry).filter(|n| matches!(n.kind, NodeKind::Agent(_)) || matches!(&n.kind, NodeKind::Registry(r) if r.plugin.is_none() && bundle.node_payloads.get(&n.id).and_then(|p| p.get("nodeType")).and_then(|v| v.as_str()) == Some("agent"))).map(|n| n.id.as_str().to_owned()).collect();
-        if selected_catalog {
+        let nodes: BTreeSet<String> = definition.authored().nodes.iter().chain(&definition.authored().node_registry).filter(|n| matches!(n.kind, NodeKind::Agent(_)) || matches!(&n.kind, NodeKind::Registry(r) if r.plugin.is_none() && registry_payload_is_agent(bundle.node_payloads.get(&n.id), &definition.authored().defaults))).map(|n| n.id.as_str().to_owned()).collect();
+        // One scenario also answers the callees' nodes, as in Riela.
+        if selected_catalog || calls_another_workflow(&definition) {
             scenario.retain_nodes(&nodes);
         }
         scenario.ensure_covers(&nodes)?;
@@ -506,16 +494,58 @@ pub(super) async fn build_with_actions(
             format!("noko-cli/scenario/{hex}"),
         )
     } else {
-        (
-            AgentRouteSource::Agents(host::agent_route_host(
+        #[allow(unused_mut)]
+        let mut agent_host = if let Some(profile) = &sandbox_profile {
+            host::sandboxed_agent_route_host(
                 ctx,
                 working_dir.clone(),
                 clock.clone(),
                 resume,
-            )),
-            "noko-cli/monitored/v1".into(),
-        )
+                profile.clone(),
+                overrides.acp_session_token_limit,
+                overrides.handoff_registrar.clone(),
+            )
+        } else {
+            host::agent_route_host(
+                ctx,
+                working_dir.clone(),
+                clock.clone(),
+                resume,
+                overrides.acp_session_token_limit,
+            )
+        };
+        if sandbox_profile.is_some() {
+            Arc::get_mut(&mut agent_host)
+                .expect("new agent host is unique")
+                .tool_kind_grants = overrides.tool_kind_grants.clone();
+        }
+        #[cfg(test)]
+        if let Some(executor) = &overrides.agent_test_executor {
+            Arc::get_mut(&mut agent_host)
+                .expect("new agent host is unique")
+                .executor = executor.clone();
+        }
+        #[cfg(test)]
+        let agents = match &overrides.agent_replacement {
+            Some(backend) => AgentRouteSource::Replaced {
+                host: agent_host,
+                backend: backend.clone(),
+            },
+            None => AgentRouteSource::Agents(agent_host),
+        };
+        #[cfg(not(test))]
+        let agents = AgentRouteSource::Agents(agent_host);
+        (agents, "noko-cli/monitored/v1".into())
     };
+    let git = super::git_grant::compose(
+        ctx,
+        &app_root,
+        &working_dir,
+        &id,
+        &definition,
+        overrides.git,
+    )
+    .await?;
     let source2 = source.clone();
     let clock2 = clock.clone();
     let receipt2 = receipt.clone();
@@ -523,13 +553,18 @@ pub(super) async fn build_with_actions(
         .iter()
         .chain(
             [
+                "noko/audio-segments",
+                "noko/video-frames",
                 "noko/typesafe-decision",
                 "noko/cursor-sdk-worker",
                 "noko/kiro-sdk-worker",
+                "noko/opencode-sdk-worker",
+                "noko/pi-sdk-worker",
             ]
             .iter(),
         )
         .chain(extra_plugins.iter())
+        .chain(git.plugins().iter())
         .chain(
             overrides
                 .inbound
@@ -549,7 +584,6 @@ pub(super) async fn build_with_actions(
             )
         })
         .collect();
-    let mut native_state = None;
     let mut nodes = if crate::composition::native_nodes::has_container_nodes(
         &definition,
         &bundle.node_payloads,
@@ -558,9 +592,8 @@ pub(super) async fn build_with_actions(
         let host_paths = noko_sandbox::HostPaths {
             app_root: app_root.clone(),
             owner_home: ctx.home.clone(),
-            state_dir: state.path().to_owned(),
+            state_dir: state,
         };
-        native_state = Some(state);
         let pool = Arc::new(
             noko_sandbox::AdmissionPool::new(
                 &app_root.join("admission-pool"),
@@ -572,7 +605,7 @@ pub(super) async fn build_with_actions(
         );
         let native_inputs = crate::composition::native_nodes::NativeNodeInputs {
             definition: &definition,
-            payloads: &bundle.node_payloads,
+            payloads: &images.payloads,
             inventory: &inventory,
             registry: &registry,
             env: &ctx.env,
@@ -580,8 +613,6 @@ pub(super) async fn build_with_actions(
             pool,
             clock: clock.clone(),
             identity: "noko-cli",
-            #[cfg(target_os = "linux")]
-            linux_broker_nodes: overrides.linux_brokers.keys().cloned().collect(),
         };
         #[cfg(test)]
         let nodes = if let Some(runner) = &overrides.native_test_runner {
@@ -598,6 +629,9 @@ pub(super) async fn build_with_actions(
             crate::composition::native_nodes::NativeNodeError::InvalidPayload => {
                 rejected("Native node configuration is invalid")
             }
+            crate::composition::native_nodes::NativeNodeError::ContainerRuntime(message) => {
+                rejected(message)
+            }
         })?
     } else {
         BTreeMap::new()
@@ -606,7 +640,7 @@ pub(super) async fn build_with_actions(
     for (id, node) in &mut nodes {
         let mounts = bundle
             .node_payloads
-            .get(id)
+            .get(&id.node)
             .and_then(|payload| payload.pointer("/sandbox/container/mounts"))
             .and_then(serde_json::Value::as_array);
         if mounts.is_some_and(|mounts| {
@@ -620,6 +654,26 @@ pub(super) async fn build_with_actions(
                         .unwrap_or(true)
             })
         }) {
+            #[cfg(target_os = "macos")]
+            if node
+                .container
+                .as_ref()
+                .is_some_and(|target| target.runtime() == noko_sandbox::ContainerRuntime::Docker)
+            {
+                return Err(rejected(format!(
+                    "command node {}: Docker on macOS shares no host paths; remove \
+                     sandbox.container.mounts or select apple-container",
+                    id.node
+                )));
+            }
+            #[cfg(target_os = "linux")]
+            if !overrides.linux_brokers.contains_key(&id.node) {
+                return Err(rejected(format!(
+                    "command node {}: container nodes without a host broker share no host \
+                     paths; remove sandbox.container.mounts",
+                    id.node
+                )));
+            }
             node.policy.read_paths.push(working_dir.clone());
         }
     }
@@ -630,15 +684,17 @@ pub(super) async fn build_with_actions(
     // Provisioning must share one lifecycle across all nodes in a workflow;
     // retaining any one of them keeps all native execution resources alive.
     let native_lifecycle = nodes.values().next().map(|node| node.lifecycle.clone());
-    if let (Some(lifecycle), Some(state)) = (&native_lifecycle, native_state) {
-        lifecycle.retain_resource(state);
+    if let Some(lifecycle) = &native_lifecycle {
+        lifecycle.enable_execution_state(app_root.join("native-state"));
     }
     debug_assert!(nodes.values().all(|node| {
         native_lifecycle
             .as_ref()
             .is_some_and(|lifecycle| Arc::ptr_eq(lifecycle, &node.lifecycle))
     }));
-    let native = ServerNativeHost::from_host_config(nodes, inventory.clone(), ctx.env.clone());
+    let native =
+        ServerNativeHost::from_qualified_host_config(nodes, inventory.clone(), ctx.env.clone())
+            .with_built_images(images.tags);
     #[cfg(target_os = "linux")]
     let native = native
         .with_linux_brokers(overrides.linux_brokers.clone())
@@ -658,7 +714,10 @@ pub(super) async fn build_with_actions(
         store: config.store.store.clone(),
         clock: clock.clone(),
         stores: host::plugin_stores(ctx, &working_dir)?,
-        admission: Arc::new(host::plugin_admission),
+        admission: {
+            let home = ctx.home.clone();
+            Arc::new(move || host::plugin_admission(&home))
+        },
         grants: host::grants_with_inbound(
             ctx,
             &inventory,
@@ -683,6 +742,27 @@ pub(super) async fn build_with_actions(
         )
         .await?,
     });
+    if let Some(grants) = ports.grants.get_mut(&(origin.clone(), id.clone())) {
+        git.apply(grants)?;
+    }
+    #[cfg(test)]
+    if let Some(grant) = &overrides.media_test_grant {
+        ports
+            .grants
+            .get_mut(&(origin.clone(), id.clone()))
+            .unwrap()
+            .media = Some(grant.clone());
+    }
+    if !overrides.media_artifacts.is_empty()
+        && overrides.media_artifact_workflow.as_ref() == Some(&(origin.clone(), id.clone()))
+    {
+        let grant = ports
+            .grants
+            .get_mut(&(origin.clone(), id.clone()))
+            .and_then(|grants| grants.media.as_mut())
+            .ok_or_else(|| BuildError::Usage("media attachment authority is unavailable".into()))?;
+        grant.artifacts = overrides.media_artifacts.clone();
+    }
     if let Some(serve) = &overrides.serve_plugins {
         ports.registry = serve.registry.clone();
         let launch = ports.launch.clone();
@@ -723,67 +803,69 @@ pub(super) async fn build_with_actions(
         );
         (Some(adapter.clone()), Some(adapter))
     } else if bindings_present {
-        let adapter =
-            Arc::new(standalone_policy::adapter(id.clone(), &ports).map_err(BuildError::Rejected)?);
+        let adapter = Arc::new(
+            standalone_policy::adapter(ctx, &working_dir, id.clone(), &ports)
+                .await
+                .map_err(BuildError::Rejected)?,
+        );
         (Some(adapter.clone()), Some(adapter))
     } else {
         (None, None)
     };
-    let callee_resolver = Arc::new(CatalogCalleeResolver {
-        catalog: catalog.clone(),
-        owner: ExecutionPrincipal::local_host_owner(),
-        plugin_catalog: PluginCatalog {
-            allowed: allowed.clone(),
+    let library_events = overrides.library_events.clone();
+    let factory_events = library_events.clone();
+    let (preparer, monitored) = external::wrap_external_callees(
+        external::ExternalInputs {
+            ctx,
+            sandbox_policy: config.sandbox_policy.clone(),
+            catalog: &catalog,
+            allowed: &allowed,
+            actions: &actions,
+            working_dir: &working_dir,
+            store: &config.store,
+            artifact_root: &config.artifact_root,
+            scenario_path,
+            extra_plugins,
+            overrides,
         },
-        actions: actions.clone(),
-        prepared: std::sync::Mutex::new(Default::default()),
-    });
-    let preparer = Arc::new(CalleePreparer {
-        context: overlay_composition(ctx, &HostOverrides::default()),
-        working_dir: working_dir.clone(),
-        store: LocalSessionStore {
-            store: config.store.store.clone(),
-            locks: config.store.locks.clone(),
+        || {
+            let mut driver = host::monitored_routes_with_native(
+                &source,
+                definition.authored(),
+                &bundle.node_payloads,
+                clock.clone(),
+                receipt.clone(),
+            )?;
+            driver.observer = library_events.clone().map(|events| {
+                Arc::new(events) as Arc<dyn noko_runner::dispatch::BackendEventObserver>
+            });
+            host::bind_fanout_workspace(&mut driver, &working_dir);
+            Ok(driver)
         },
-        artifact_root: config.artifact_root.clone(),
-        scenario: scenario_path,
-        actions: actions.clone(),
-        extra_plugins: extra_plugins.iter().map(|s| (*s).to_owned()).collect(),
-        overrides: {
-            let mut callee_overrides = overrides.clone();
-            callee_overrides.inbound = None;
-            callee_overrides
-        },
-        resolver: callee_resolver.clone(),
-    });
-    let monitored: Arc<dyn StepExecutionDriver> = Arc::new(WithExternalCallees {
-        inner: host::monitored_routes_with_native(
-            &source,
-            definition.authored(),
-            &bundle.node_payloads,
-            clock.clone(),
-            receipt.clone(),
-        )
-        .map_err(BuildError::Rejected)?,
-        resolver: callee_resolver,
-    });
+    )?;
+    let fanout_root = working_dir.clone();
     let inline = Arc::new(InlineCatalogFactory {
         catalog: catalog.clone(),
         selectors: [(name.clone(), (origin.clone(), id.clone()))].into(),
         plugins: PluginCatalog { allowed },
         actions,
-        max_loop_iterations: 0,
+        max_loop_iterations: definition.effective_loop_limit(),
         ports: InlineDispatchPorts {
             clock: clock.clone(),
             monitored: monitored.clone(),
             monitored_factory: Some(Arc::new(move |w, p| {
-                host::monitored_routes_with_native(
+                let mut driver = host::monitored_routes_with_native(
                     &source2,
                     w.definition.authored(),
                     p,
                     clock2.clone(),
                     receipt2.clone(),
-                )
+                )?;
+                driver.observer = factory_events.clone().map(|events| {
+                    Arc::new(events) as Arc<dyn noko_runner::dispatch::BackendEventObserver>
+                });
+                host::bind_fanout_workspace(&mut driver, &fanout_root);
+                Ok(driver)
             })),
             output: Arc::new(UnroutedOutput),
             projector: Arc::new(UnroutedOutput),
@@ -819,12 +901,17 @@ pub(super) async fn build_with_actions(
     );
     // Reject unsupported local publication before creating a session. Launch still
     // performs its own validation; this precheck does not replace that gate.
+    #[cfg(test)]
+    let validation = validation
+        .ok()
+        .filter(|_| !overrides.skip_publication_precheck)
+        .ok_or(());
     if let Ok(validated) = validation {
         noko_runner::runner::local_routes::LocalRoutePublisher::new(
             Arc::new(validated),
             &trusted.payloads,
         )
-        .map_err(|_| rejected("Local publication is not supported"))?;
+        .map_err(|error| rejected(format!("Local publication is not supported: {error}")))?;
     }
     Ok((
         LocalExecution {
@@ -842,77 +929,23 @@ pub(super) async fn build_with_actions(
     ))
 }
 
+fn calls_another_workflow(definition: &noko_workflow::model::WorkflowDefinition) -> bool {
+    use noko_workflow::model::TransitionTarget;
+    definition.transitions().iter().any(|transition| {
+        matches!(
+            transition.target,
+            TransitionTarget::CrossWorkflow { .. }
+                | TransitionTarget::Fanout {
+                    external_workflow_id: Some(_),
+                    ..
+                }
+        )
+    })
+}
+
 #[cfg(test)]
 #[path = "tests/mounts.rs"]
 mod mount_tests;
-
-/// Compose a synthetic catalog workflow around one standalone action.
-#[allow(dead_code)]
-pub(crate) async fn build_standalone(
-    ctx: &Composition,
-    config: LocalExecutionConfig,
-    node_ref: &str,
-    node_config: serde_json::Value,
-) -> Result<(LocalExecution, String, noko_workflow::model::WorkflowId), BuildError> {
-    build_standalone_with_overrides(
-        ctx,
-        config,
-        node_ref,
-        node_config,
-        &HostOverrides::default(),
-    )
-    .await
-}
-
-pub(crate) async fn build_standalone_with_overrides(
-    ctx: &Composition,
-    mut config: LocalExecutionConfig,
-    node_ref: &str,
-    node_config: serde_json::Value,
-    overrides: &HostOverrides,
-) -> Result<(LocalExecution, String, noko_workflow::model::WorkflowId), BuildError> {
-    let node_config = overrides.node_config.clone().unwrap_or(node_config);
-    let temporary = tempfile::tempdir().map_err(|e| BuildError::Usage(e.to_string()))?;
-    let mut actions = Vec::new();
-    let node = {
-        use noko_plugin::resolution::{PluginResolver, ResolvedWorkflowAction};
-        let stores = host::plugin_stores(ctx, &config.working_dir)?;
-        let refs: Vec<_> = stores.iter().map(Arc::as_ref).collect();
-        let admission = host::plugin_admission().map_err(BuildError::Rejected)?;
-        let selected = PluginResolver::new(&refs, &admission)
-            .resolve(node_ref)
-            .map_err(|e| BuildError::Usage(e.to_string()))?;
-        standalone_policy::check(&selected, overrides).map_err(BuildError::Usage)?;
-        let mut canonical = selected.workflow_id().to_owned();
-        if let ResolvedWorkflowAction::External(action) = selected {
-            canonical = format!("{}/{}", action.plugin_id().as_str(), action.action_name());
-            actions.push(noko_workflow::validate::ResolvedPluginAction {
-                canonical_id: PluginId::new(action.workflow_id())
-                    .map_err(|e| BuildError::Usage(e.to_string()))?,
-                package_id: action.plugin_id().as_str().to_owned(),
-                action_name: action.action_name().to_owned(),
-                version: action.version(),
-                integrity_digest: action.manifest_digest(),
-                manifest_root: action.plugin_root().to_owned(),
-                entrypoint: action.pinned_executable().to_owned(),
-                enabled: true,
-            });
-        }
-        serde_json::json!({"id": "standalone", "kind": "plugin", "pluginId": canonical, "config": node_config})
-    };
-    let node_id = node
-        .get("id")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("standalone");
-    let workflow = serde_json::json!({"id":"standalone", "nodes":[node.clone()], "steps":[{"id":node_id,"nodeId":node_id}]});
-    std::fs::write(temporary.path().join("workflow.json"), workflow.to_string())
-        .map_err(|e| BuildError::Usage(e.to_string()))?;
-    config.workflow_ref = WorkflowRef::Path(temporary.path().to_owned());
-    let (mut execution, name, id) =
-        build_with_actions(ctx, config, actions, &[], overrides, None).await?;
-    execution.temporary = Some(temporary);
-    Ok((execution, name, id))
-}
 
 #[cfg(test)]
 #[path = "build_work_tests.rs"]

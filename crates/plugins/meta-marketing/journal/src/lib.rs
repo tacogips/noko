@@ -2,6 +2,8 @@
 
 mod brokered;
 mod durable;
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
 pub use brokered::BrokeredJournal;
 pub use durable::{DurableJournal, JournalError};
 

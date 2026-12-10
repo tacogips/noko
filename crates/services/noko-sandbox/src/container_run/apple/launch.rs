@@ -5,14 +5,24 @@ use super::{
     custody::AttemptCustody,
     stage::{self, StagedMount},
 };
-use crate::{HostPaths, NetworkPolicy, ResolvedContainer, SandboxPolicy, validate_sandbox_policy};
+use crate::{
+    GuestSettings, HostPaths, NetworkPolicy, ResolvedContainer, SandboxError, SandboxIpcProfile,
+    SandboxPolicy, validate_sandbox_policy,
+};
 use noko_procrun::{CommandSpec, ProcessRunner, ProcrunError, RunResult};
 use std::{
     io::Write,
     os::{fd::OwnedFd, unix::fs::MetadataExt},
+    path::Path,
     time::{Duration, SystemTime},
 };
 use tokio_util::sync::CancellationToken;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static PRE_LAUNCH_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
 
 pub(super) fn image_digest(output: &[u8]) -> Option<String> {
     let json: serde_json::Value = serde_json::from_slice(output).ok()?;
@@ -34,6 +44,46 @@ pub(super) fn image_digest(output: &[u8]) -> Option<String> {
         return None;
     }
     Some(digest.into())
+}
+
+pub(super) fn image_path(output: &[u8]) -> Option<String> {
+    const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    let json: serde_json::Value = serde_json::from_slice(output).ok()?;
+    let entries = json.as_array()?;
+    let variants = entries.first()?.get("variants")?.as_array()?;
+    if entries.len() != 1 {
+        return None;
+    }
+    let architecture = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        _ => return None,
+    };
+    let mut matches = variants.iter().filter(|variant| {
+        variant.pointer("/platform/os").and_then(|v| v.as_str()) == Some("linux")
+            && variant
+                .pointer("/platform/architecture")
+                .and_then(|v| v.as_str())
+                == Some(architecture)
+    });
+    let variant = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let Some(env) = variant.pointer("/config/config/Env") else {
+        return Some(DEFAULT_PATH.into());
+    };
+    let mut path = None;
+    for value in env.as_array()? {
+        let value = value.as_str()?;
+        if let Some(value) = value.strip_prefix("PATH=") {
+            if path.is_some() || value.contains(['\r', '\n', '\0']) {
+                return None;
+            }
+            path = Some(value.to_owned());
+        }
+    }
+    Some(path.unwrap_or_else(|| DEFAULT_PATH.into()))
 }
 
 fn inspect_matches(output: &[u8], name: &str) -> bool {
@@ -87,6 +137,28 @@ fn environment_fd(attempt: &AttemptCustody, bytes: &[u8]) -> Result<OwnedFd, Oci
         .map_err(|_| blocked("Apple Container environment is unavailable"))?;
     Ok(read)
 }
+/// The image's working directory unless the node names none.
+fn guest_workdir(guest: &GuestSettings, policy_dir: &Path) -> String {
+    guest
+        .working_dir
+        .clone()
+        .unwrap_or_else(|| policy_dir.to_string_lossy().into_owned())
+}
+
+/// The scratch `--tmpfs`, which may not touch a host mount.
+fn scratch_flags<'a>(
+    guest: &GuestSettings,
+    mut targets: impl Iterator<Item = &'a Path>,
+) -> Result<Vec<String>, SandboxError> {
+    let Some(scratch) = &guest.scratch else {
+        return Ok(Vec::new());
+    };
+    if targets.any(|target| target.starts_with(scratch) || Path::new(scratch).starts_with(target)) {
+        return Err(blocked("container workspace overlaps a host mount"));
+    }
+    Ok(vec!["--tmpfs".into(), scratch.clone()])
+}
+
 fn unchanged(mounts: &[StagedMount]) -> bool {
     mounts
         .iter()
@@ -174,8 +246,16 @@ pub(crate) async fn run(
     if cancel.is_cancelled() {
         return Err(OciRunError::Process(ProcrunError::Cancelled));
     }
+    if resolved.guest().bundle.is_some() {
+        return Err(blocked("bundle files are delivered only through Docker or Podman").into());
+    }
     let admitted = validate_sandbox_policy(policy, host)?;
-    command::validate_guest(&spec, &admitted)?;
+    command::validate_guest_program(&spec, &admitted)?;
+    // A verified CLI and a projection do not prove that virtiofs carries
+    // AF_UNIX connections. Do not grant PluginIpc until that probe exists.
+    if admitted.ipc() == SandboxIpcProfile::PluginIpc {
+        return Err(blocked("plugin IPC unavailable in Apple Container").into());
+    }
     if admission.cli.sha256() != admission.custody.cli_sha256
         || resolved.runner_path().canonicalize().ok().as_deref()
             != Some(admission.cli.cli_path.as_path())
@@ -214,6 +294,14 @@ pub(crate) async fn run(
     }
     let digest = image_digest(&image.stdout)
         .ok_or_else(|| blocked("Apple Container image digest is invalid"))?;
+    let default_path = if admission.projection.is_some() {
+        Some(
+            image_path(&image.stdout)
+                .ok_or_else(|| blocked("Apple Container image PATH is invalid"))?,
+        )
+    } else {
+        None
+    };
     stage::validate(&admitted, host)?;
     if admitted
         .environment()
@@ -222,7 +310,7 @@ pub(crate) async fn run(
     {
         return Err(blocked("invalid Apple Container environment").into());
     }
-    let environment = command::guest_environment(&admitted)?;
+    let mut environment = command::guest_environment(&admitted)?;
     let guest = spec
         .path
         .to_str()
@@ -233,13 +321,33 @@ pub(crate) async fn run(
         .custody
         .reserve()
         .map_err(|_| blocked("Apple Container custody is unavailable"))?;
-    let mounts = match stage::prepare(&admitted, host, &mut attempt) {
-        Ok(mounts) => mounts,
-        Err(error) => {
-            attempt.retire().map_err(|_| OciRunError::Cleanup)?;
-            return Err(error.into());
-        }
-    };
+    let (mounts, projection) =
+        match stage::prepare(&admitted, host, &mut attempt, admission.projection.as_ref()) {
+            Ok(mounts) => mounts,
+            Err(error) => {
+                attempt.retire().map_err(|_| OciRunError::Cleanup)?;
+                return Err(error.into());
+            }
+        };
+    if let Some(projection) = &projection {
+        let path = projection
+            .path
+            .to_str()
+            .ok_or_else(|| blocked("invalid Apple Container plugin projection target"))?;
+        environment = environment
+            .split_inclusive(|byte| *byte == b'\n')
+            .filter(|line| !line.starts_with(b"PATH="))
+            .flatten()
+            .copied()
+            .collect();
+        let image_path = default_path.as_deref().unwrap_or_default();
+        let suffix = if image_path.is_empty() {
+            String::new()
+        } else {
+            format!(":{image_path}")
+        };
+        environment.extend_from_slice(format!("PATH={path}{suffix}\n").as_bytes());
+    }
     if attempt.validate_quarantine_devices(&mounts).is_err() {
         attempt.retire().map_err(|_| OciRunError::Cleanup)?;
         return Err(blocked(
@@ -278,7 +386,7 @@ pub(crate) async fn run(
         "--env-file".into(),
         "/dev/fd/3".into(),
         "--workdir".into(),
-        admitted.working_dir().to_string_lossy().into_owned(),
+        guest_workdir(resolved.guest(), admitted.working_dir()),
         "--entrypoint".into(),
         guest,
     ];
@@ -290,6 +398,16 @@ pub(crate) async fn run(
             args.extend(["--network".into(), "none".into(), "--no-dns".into()])
         }
         NetworkPolicy::EgressAllowed => args.extend(["--network".into(), "default".into()]),
+    }
+    match scratch_flags(
+        resolved.guest(),
+        mounts.iter().map(|mount| mount.target.as_path()),
+    ) {
+        Ok(flags) => args.extend(flags),
+        Err(error) => {
+            attempt.retire().map_err(|_| OciRunError::Cleanup)?;
+            return Err(error.into());
+        }
     }
     for mount in &mounts {
         args.extend([
@@ -308,7 +426,13 @@ pub(crate) async fn run(
         attempt.retire().map_err(|_| OciRunError::Cleanup)?;
         return Err(error.into());
     }
-    if !unchanged(&mounts) {
+    #[cfg(test)]
+    PRE_LAUNCH_TEST_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+    if !unchanged(&mounts) || projection.as_ref().is_some_and(|p| p.revalidate().is_err()) {
         attempt.retire().map_err(|_| OciRunError::Cleanup)?;
         return Err(blocked("Apple Container mount changed before launch").into());
     }
@@ -336,7 +460,7 @@ pub(crate) async fn run(
     let mut drift = false;
     let mut cancelled = false;
     let result = loop {
-        tokio::select! { result = &mut future => break result, _ = interval.tick() => if !unchanged(&mounts) { drift = true; child_cancel.cancel(); }, _ = cancel.cancelled(), if !cancelled => { cancelled = true; child_cancel.cancel(); } }
+        tokio::select! { result = &mut future => break result, _ = interval.tick() => if !unchanged(&mounts) || projection.as_ref().is_some_and(|p| p.revalidate().is_err()) { drift = true; child_cancel.cancel(); }, _ = cancel.cancelled(), if !cancelled => { cancelled = true; child_cancel.cancel(); } }
     };
     drift |= !unchanged(&mounts);
     cancelled |= cancel.is_cancelled();
@@ -385,4 +509,48 @@ pub(crate) async fn run(
         return Err(blocked("Apple Container isolation guard failed").into());
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod guest_tests {
+    use super::*;
+
+    fn guest(working_dir: Option<&str>, scratch: Option<&str>) -> GuestSettings {
+        GuestSettings {
+            working_dir: working_dir.map(str::to_owned),
+            scratch: scratch.map(str::to_owned),
+            bundle: None,
+        }
+    }
+
+    #[test]
+    fn guest_settings_select_the_workdir_and_scratch_space() {
+        let policy = Path::new("/state/work");
+        let plain = guest(None, None);
+        assert_eq!(guest_workdir(&plain, policy), "/state/work");
+        assert!(
+            scratch_flags(&plain, std::iter::empty())
+                .unwrap()
+                .is_empty()
+        );
+        let node = guest(Some("/app"), Some("/workspace"));
+        // The working directory stays the image's own; only scratch is a tmpfs.
+        assert_eq!(guest_workdir(&node, policy), "/app");
+        let mounts = ["/state", "/workspace-other"].map(Path::new);
+        assert_eq!(
+            scratch_flags(&node, mounts.into_iter()).unwrap(),
+            ["--tmpfs", "/workspace"]
+        );
+    }
+
+    #[test]
+    fn scratch_space_never_overlaps_a_host_mount() {
+        for mount in ["/workspace", "/workspace/inner", "/"] {
+            let node = guest(None, Some("/workspace"));
+            let error = scratch_flags(&node, std::iter::once(Path::new(mount)))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("overlaps a host mount"), "{mount}: {error}");
+        }
+    }
 }

@@ -72,7 +72,11 @@ impl Invocation for List {
             let home = ctx.app_root.join("workflows");
             let registry =
                 MutableRegistry::new(home.join("temporary-workflows"), ctx.app_root.join("tmp"));
-            let catalog = Catalog::new(ctx.cwd.clone(), home, registry);
+            let catalog = crate::composition::parents::with_installed_parents(
+                Catalog::new(ctx.cwd.clone(), home, registry),
+                &ctx.app_root,
+                &ctx.cwd,
+            );
             let entries = match catalog.list() {
                 Ok(entries) => entries,
                 Err(e) => {
@@ -92,7 +96,7 @@ impl Invocation for List {
                     })
             }).map(|e| serde_json::json!({"id":e.workflow_id,"name":e.candidate.workflow_name,"originId":e.candidate.origin_id,"active":e.candidate.active,"mutable":e.mutable,"scope":e.scope,"source":e.source})).collect();
             if self.output == "json" {
-                println!("{}", serde_json::json!(items));
+                println!("{}", serde_json::json!({"workflows": items}));
             } else if self.output == "jsonl" {
                 for item in items {
                     println!("{item}");

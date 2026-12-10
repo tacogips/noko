@@ -1,24 +1,22 @@
 //! Conservative collection under the current application roots.
+mod adapter;
+mod runtime;
+mod targets;
+
 use super::{Command, Composition};
 use noko_fsafe::{FileKind, Root};
-use noko_retention::gc::{collect_aged, descendants_are_older};
+use noko_retention::{
+    config::load_effective_policy,
+    gc::{collect_aged, descendants_are_older, tree_bytes},
+    report::{GeneratedReport, TargetKind, TargetReport},
+};
+use runtime::{Policy, StoreRun, Totals};
 use std::path::Path;
+use targets::{Selection, Target};
 
 pub(super) fn run(command: &Command, ctx: &Composition) -> Result<(), String> {
-    if !command.positional.is_empty() || command.value("session-store").is_some() {
-        return Err("custom session stores are not supported by garbage collection".into());
-    }
-    for key in [
-        "results-max-age-days",
-        "results-max-total-bytes",
-        "messages-max-age-days",
-        "messages-max-total-bytes",
-        "logs-max-age-days",
-        "logs-max-total-bytes",
-    ] {
-        if command.value(key).is_some() {
-            return Err(format!("--{key} is not supported by garbage collection"));
-        }
+    if !command.positional.is_empty() {
+        return Err("unexpected positional arguments".into());
     }
     if command
         .value("output")
@@ -26,10 +24,29 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<(), String> {
     {
         return Err("output must be text or json".into());
     }
-    let scope = command.value("scope").unwrap_or("user");
-    if !matches!(scope, "user" | "project" | "all") {
-        return Err("scope must be user, project, or all".into());
-    }
+    let session_store = command.value("session-store");
+    let selection = match (command.value("scope"), session_store) {
+        // Naming a store without a scope must never reach another store, so an
+        // empty value (such as an unset shell variable) is an error.
+        (None, Some("")) => return Err("--session-store must not be empty".into()),
+        (None, Some(store)) => Selection::Store(store),
+        // A narrower scope would silently prune another store than the named one.
+        (Some("user" | "project"), Some(_)) => {
+            return Err(
+                "--session-store cannot be combined with --scope user or --scope project: \
+                 remove --scope to process only that store, or use --scope all to process \
+                 the user and project stores as well"
+                    .into(),
+            );
+        }
+        (scope, store) => match scope.unwrap_or("all") {
+            "user" => Selection::User,
+            "project" => Selection::Project,
+            "all" => Selection::All(store),
+            _ => return Err("scope must be user, project, or all".into()),
+        },
+    };
+    runtime::validate_options(command)?;
     let days: u64 = 30;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -52,62 +69,158 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<(), String> {
     if !project.starts_with(&cwd) {
         return Err("working directory must be within the current project".into());
     }
-    let mut removed = Vec::new();
-    let mut would_delete = Vec::new();
-    let mut skipped = Vec::new();
-    if matches!(scope, "user" | "all") {
-        collect(
-            &ctx.app_root,
-            cutoff,
-            command.options.contains_key("dry-run"),
-            &mut removed,
-            &mut would_delete,
-            &mut skipped,
-        )?;
+    let dry = command.options.contains_key("dry-run");
+    let targets = targets::resolve(ctx, &home, &project, selection)?;
+    // As in Riela, a malformed configuration fails every scope before any
+    // deletion. This parses only: no override is applied and no result is used.
+    load_effective_policy(&ctx.home, &project, &ctx.env).map_err(|e| e.to_string())?;
+    // Resolve every policy before the first deletion so that a configuration or
+    // override error leaves all targets untouched. Only settings that apply to a
+    // resolved target are loaded: user and explicit targets ignore project
+    // settings.
+    let work = targets
+        .iter()
+        .map(|target| {
+            let directory = match target.kind {
+                TargetKind::Project => &project,
+                TargetKind::User | TargetKind::Explicit => &ctx.home,
+            };
+            Policy::load(command, ctx, directory).map(|policy| (target, policy))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    // The top-level fields describe the project target's policy when there is
+    // one, and otherwise the first target's.
+    let applied = work
+        .iter()
+        .find(|(target, _)| target.kind == TargetKind::Project)
+        .or_else(|| work.first())
+        .map(|(_, policy)| policy);
+    let unused = match applied {
+        Some(_) => None,
+        None => {
+            // As above, user and explicit selections ignore project settings.
+            let directory = match selection {
+                Selection::User | Selection::Store(_) => &ctx.home,
+                Selection::Project | Selection::All(_) => &project,
+            };
+            Some(Policy::load_without_target(command, ctx, directory)?)
+        }
+    };
+    let mut lists = Lists::default();
+    let mut totals = Totals::default();
+    let mut reports = Vec::new();
+    let mut failures = Vec::new();
+    for (target, policy) in &work {
+        let report = run_target(target, policy, cutoff, dry, &mut lists, &mut totals);
+        failures.extend(report.warnings.iter().cloned());
+        reports.push(report);
     }
-    if matches!(scope, "project" | "all") && project != home {
-        collect(
-            &project.join(".noko"),
-            cutoff,
-            command.options.contains_key("dry-run"),
-            &mut removed,
-            &mut would_delete,
-            &mut skipped,
-        )?;
+    let summary = applied
+        .or(unused.as_ref())
+        .ok_or("runtime: no retention policy was resolved")?;
+    let (results, messages, logs) = totals.values(summary);
+    let report = serde_json::json!({"dry_run":dry, "removed":lists.removed, "would_delete":lists.would_delete, "skipped":lists.skipped, "results":results, "messages":messages, "logs":logs, "dryRun":dry, "trigger":"manual", "targets":reports});
+    if command.value("output") == Some("text") {
+        print!("{}", text_summary(&report));
+    } else {
+        println!("{report}");
     }
-    let report = serde_json::json!({"dry_run":command.options.contains_key("dry-run"), "removed":removed, "would_delete":would_delete, "skipped":skipped});
-    println!("{report}");
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(super::runtime_error(failures.join("; ")))
+    }
 }
+
+/// Relative paths of generated entries across all targets.
+#[derive(Default)]
+struct Lists {
+    removed: Vec<String>,
+    would_delete: Vec<String>,
+    skipped: Vec<String>,
+}
+
+/// Run every retention step for one target; a failed step does not stop the others.
+fn run_target(
+    target: &Target,
+    policy: &Policy,
+    cutoff: i128,
+    dry: bool,
+    lists: &mut Lists,
+    totals: &mut Totals,
+) -> TargetReport {
+    let mut warnings = Vec::new();
+    let store = runtime::run_store(target, policy, dry).unwrap_or_else(|error| {
+        warnings.push(error);
+        StoreRun::default()
+    });
+    totals.add_store(&store);
+    let (results, messages) = runtime::categories(&store, policy, dry);
+    let logs = runtime::run_logs(target.logs.as_deref(), policy, dry).unwrap_or_else(|error| {
+        warnings.push(error);
+        runtime::logs_report(policy)
+    });
+    totals.add_logs(&logs);
+    let generated = match &target.generated {
+        Some(root) => collect(root, cutoff, dry, lists).unwrap_or_else(|error| {
+            warnings.push(error);
+            GeneratedReport::default()
+        }),
+        None => GeneratedReport::default(),
+    };
+    TargetReport {
+        kind: target.kind,
+        root: target.root.display().to_string(),
+        status: if warnings.is_empty() {
+            "completed"
+        } else {
+            "failed"
+        }
+        .into(),
+        results,
+        messages,
+        logs,
+        generated,
+        orphan_locks: store.orphan_locks,
+        reclamation: store.reclamation,
+        skipped_artifacts: store.skipped_artifacts,
+        warnings,
+    }
+}
+
 fn collect(
     path: &Path,
     cutoff: i128,
     dry: bool,
-    removed: &mut Vec<String>,
-    would_delete: &mut Vec<String>,
-    skipped: &mut Vec<String>,
-) -> Result<(), String> {
+    lists: &mut Lists,
+) -> Result<GeneratedReport, String> {
+    let mut generated = GeneratedReport::default();
     match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(super::runtime_error(e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(generated),
+        Err(e) => return Err(e.to_string()),
         Ok(m) if !m.is_dir() || m.file_type().is_symlink() => {
-            return Err(super::runtime_error(
-                "garbage collection root is not a directory",
-            ));
+            return Err("garbage collection root is not a directory".into());
         }
         Ok(_) => {}
     }
-    let root = Root::open(path, true, None).map_err(super::runtime_error)?;
+    let root = Root::open(path, true, None).map_err(|e| e.to_string())?;
     if dry {
         // Preview only candidates whose complete descendants are safe to inspect.
-        preview(&root, "events/receipts", cutoff, would_delete);
-        preview_history(&root, "workflow-history", cutoff, would_delete);
+        let first = lists.would_delete.len();
+        preview(&root, "events/receipts", cutoff, &mut lists.would_delete);
+        preview_history(&root, "workflow-history", cutoff, &mut lists.would_delete);
+        for path in &lists.would_delete[first..] {
+            generated.removed_entry_count += 1;
+            generated.removed_bytes += tree_bytes(&root, path);
+        }
     } else {
         let report = collect_aged(&root, cutoff);
-        removed.extend(report.removed);
-        skipped.extend(report.skipped);
+        generated.removed_entry_count = report.removed.len() as u64;
+        generated.removed_bytes = report.removed_bytes;
+        lists.removed.extend(report.removed);
+        lists.skipped.extend(report.skipped);
     }
-    Ok(())
+    Ok(generated)
 }
 fn preview(root: &Root, path: &str, cutoff: i128, output: &mut Vec<String>) {
     if !root
@@ -143,4 +256,26 @@ fn preview_history(root: &Root, path: &str, cutoff: i128, output: &mut Vec<Strin
             }
         }
     }
+}
+
+/// Human-readable summary of the gc report (`--output text`).
+fn text_summary(report: &serde_json::Value) -> String {
+    let count = |key: &str| report[key].as_array().map_or(0, Vec::len);
+    let dry = report["dryRun"].as_bool().unwrap_or(false);
+    let mut out = format!(
+        "gc {}\n  removed: {}\n  would delete: {}\n  skipped: {}\n",
+        if dry { "(dry run)" } else { "complete" },
+        count("removed"),
+        count("would_delete"),
+        count("skipped"),
+    );
+    for key in ["results", "messages", "logs"] {
+        out.push_str(&format!("  {key}: {}\n", report[key]));
+    }
+    for target in report["targets"].as_array().into_iter().flatten() {
+        if let Some(root) = target["root"].as_str() {
+            out.push_str(&format!("  target: {root}\n"));
+        }
+    }
+    out
 }

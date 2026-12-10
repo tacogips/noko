@@ -30,6 +30,8 @@ const SYSTEM_FILES: &[&str] = &[
     "/private/etc/protocols",
     "/private/etc/services",
     "/private/etc/ssl/cert.pem",
+    // Public library configuration that system curl reads before any request.
+    "/private/etc/ssl/openssl.cnf",
     "/private/var/run/resolv.conf",
 ];
 const OWNER_DIRECTORY: OwnerCheck = OwnerCheck {
@@ -104,7 +106,11 @@ pub fn render_seatbelt_profile(policy: &ValidatedPolicy) -> Result<String, Sandb
         "literal",
         Path::new("/dev/null"),
     )?;
-    for credential in policy.credential_paths() {
+    for credential in policy
+        .credential_paths()
+        .iter()
+        .chain(policy.deny_write_paths())
+    {
         rule(&mut profile, "deny file-write*", "subpath", credential)?;
     }
     if policy.network() == NetworkPolicy::EgressAllowed {
@@ -181,6 +187,25 @@ pub async fn run_seatbelt(
         runner,
         cancel,
         PluginRootAccess::Writable,
+    )
+    .await
+}
+
+/// Launch a general command with only explicitly granted writable paths.
+pub async fn run_seatbelt_explicit_writes(
+    policy: &SandboxPolicy,
+    host: &HostPaths,
+    command: CommandSpec,
+    runner: &dyn ProcessRunner,
+    cancel: CancellationToken,
+) -> Result<RunResult, SeatbeltError> {
+    run_seatbelt_with_access(
+        policy,
+        host,
+        command,
+        runner,
+        cancel,
+        crate::PluginRootAccess::ExplicitWrites,
     )
     .await
 }

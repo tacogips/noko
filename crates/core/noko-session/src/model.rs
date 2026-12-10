@@ -294,6 +294,9 @@ pub struct WorkflowMessage {
     pub payload: Value,
     pub created_order: u64,
     pub created_at: DateTime<Utc>,
+    /// Label of the authored transition that delivered this message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_condition: Option<String>,
 }
 /// Complete persisted session state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -405,4 +408,16 @@ impl NestedInvocation {
                 .then_some("recovery_required: legacy fence without recorded reason")
         })
     }
+}
+
+/// Execution metadata key recording that an operator accepted the unknown effect
+/// of an interrupted attempt so that its step may run again.
+pub const INTERRUPTION_ACKNOWLEDGEMENT_KEY: &str = "interruptionAcknowledgement";
+
+/// A branch step that was interrupted before its effect was settled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptedStep {
+    pub session_id: SessionId,
+    pub step_id: noko_workflow::model::StepId,
+    pub execution_id: ExecutionId,
 }

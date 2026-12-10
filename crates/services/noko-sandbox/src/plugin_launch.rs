@@ -36,6 +36,8 @@ pub(crate) const HOST_ENVIRONMENT: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginRootAccess {
     ReadOnly,
+    /// General commands grant only explicitly requested writable paths.
+    ExplicitWrites,
     /// For host-verified private staging used by an install or update hook.
     Writable,
 }

@@ -122,7 +122,9 @@ fn run_json_summary_shape() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     let result = summary(&output);
     let object = result.as_object().unwrap();
-    assert_eq!(object.len(), 3);
+    assert_eq!(object.len(), 5);
+    assert_eq!(result["session"]["sessionId"], result["sessionId"]);
+    assert_eq!(result["rootOutput"], result["output"]);
     assert!(result["sessionId"].as_str().is_some_and(|s| !s.is_empty()));
     assert_eq!(result["status"], "completed");
     assert_eq!(result["output"], serde_json::json!({"value":2}));
@@ -153,10 +155,30 @@ fn run_unknown_workflow_fails() {
 fn run_unsupported_fanout_rejected_before_session() {
     let h = Harness::new();
     assert_eq!(
-        h.run_fixture("fanout_write_ownership", &[]).status.code(),
+        h.run_fixture("fanout_write_ownership/rejections/isolated", &[])
+            .status
+            .code(),
         Some(1)
     );
     assert!(h.rows().is_empty());
+}
+#[test]
+fn run_invalid_fanout_ownership_fixtures_are_rejected() {
+    for (name, expected) in [
+        ("empty", "Workflow failed validation"),
+        ("overlap", "Workflow failed validation"),
+        ("read-only", "Local publication is not supported"),
+        ("unsafe-path", "Workflow failed validation"),
+    ] {
+        let h = Harness::new();
+        let output = h.run_fixture(&format!("fanout_write_ownership/rejections/{name}"), &[]);
+        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+        assert!(
+            text(&output.stderr).contains(expected),
+            "{name}: {output:?}"
+        );
+        assert!(h.rows().is_empty(), "{name}: session was created");
+    }
 }
 #[cfg(unix)]
 #[test]
@@ -232,12 +254,17 @@ fn run_resume_session() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     let id = summary(&output)["sessionId"].as_str().unwrap().to_owned();
     let before = h.rows();
+    // A completed session is reported and never executed again.
+    let finished = h.run_fixture("simple", &["--resume-session-id", &id, "--output", "json"]);
+    assert_eq!(
+        finished.status.code(),
+        Some(0),
+        "{}",
+        text(&finished.stderr)
+    );
+    assert_eq!(summary(&finished)["status"], "completed");
+    assert_eq!(h.rows(), before);
     for (fixture, session, message) in [
-        (
-            "simple",
-            id.as_str(),
-            "Durable session control is not available",
-        ),
         (
             "simple",
             "unknown-session",
@@ -300,15 +327,11 @@ fn run_session_store_file_path_is_usage() {
     assert!(text(&output.stderr).contains("session store path is not a directory:"));
 }
 #[test]
-fn run_instance_rejected_before_session() {
+fn run_missing_instance_rejected_before_session() {
     let h = Harness::new();
-    assert_eq!(
-        h.run_fixture("simple", &["--instance", "missing"])
-            .status
-            .code(),
-        Some(2)
-    );
-    assert!(!h.store.exists());
+    let output = h.run_fixture("simple", &["--instance", "missing"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("INSTANCE_NOT_FOUND"));
 }
 #[test]
 fn run_dash_dash_then_dash_ref_is_positional() {

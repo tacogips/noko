@@ -1,0 +1,882 @@
+type AppearanceConfiguration {
+	colorScheme: String!
+	options: [String!]!
+}
+
+type AssistantConfiguration {
+	assistance: String!
+	vendor: String!
+	model: String!
+	modelCatalogs: [ConfigurationModelCatalog!]!
+}
+
+input CompleteRoutineInput {
+	routineId: String!
+	note: String
+	routineStoreRoot: String
+}
+
+"""
+A redacted, host-prepared projection. Never include secrets in these fields.
+"""
+type Configuration {
+	profile: String!
+	revision: Int!
+	assistant: AssistantConfiguration!
+	appearance: AppearanceConfiguration!
+	server: HTTPServerConfiguration!
+	profiles: [String!]!
+	workflowDirectories: [String!]!
+	workflowStorage: WorkflowStorageConfiguration
+}
+
+type ConfigurationModelCatalog {
+	vendor: String!
+	models: [String!]!
+}
+
+type ConfigurationRevision {
+	profile: String!
+	revision: Int!
+}
+
+type ConsoleEnvironmentVariable {
+	name: String!
+	isSet: Boolean!
+	masked: String!
+}
+
+type ConsoleInstance {
+	id: String!
+	workflowId: String!
+	sourceId: String
+	sourceKind: String
+	isDefault: Boolean
+	enabledAtLaunch: Boolean
+	status: String!
+	statusDetail: String!
+	name: String
+	active: Boolean!
+	generation: String
+	admissionOpen: Boolean
+	running: Int!
+	queued: Int!
+	environmentVariables: [ConsoleEnvironmentVariable!]!
+	requiredEnvironment: [ConsoleRequiredEnvironment!]!
+}
+
+type ConsoleInstanceListPayload {
+	profile: String!
+	revision: Int!
+	items: [ConsoleInstance!]!
+}
+
+type ConsoleInstancePayload {
+	profile: String!
+	revision: Int!
+	item: ConsoleInstance
+}
+
+type ConsoleRequiredEnvironment {
+	name: String!
+	present: Boolean
+}
+
+input ConsolidateWorkflowsInput {
+	sources: [WorkflowTargetInput!]!
+	replacement: WorkflowBundleReferenceInput!
+	retireMode: WorkflowRetireMode!
+	activateReplacement: Boolean = true
+}
+
+input ContinueSessionInput {
+	workflowId: String!
+	sessionId: String!
+	input: JSONObject!
+}
+
+type ControlPlaneResult {
+	accepted: Boolean!
+	status: String!
+	diagnostics: [String!]!
+}
+
+input CreateRoutineInput {
+	name: String!
+	instruction: String
+	task: String!
+	schedule: String
+	every: String
+	timezone: String
+	workflowName: String!
+	completionCriteria: String
+	eventRoot: String
+	routineStoreRoot: String
+	deactivateWorkflowOnCompletion: Boolean
+	overlapPolicy: EventOverlapPolicy
+	maxQueuedRuns: Int
+	maxConcurrentRuns: Int
+	botId: String
+}
+
+"""
+Persisted and host-projected audit event.
+"""
+type DefinitionAuditRecord {
+	auditId: String!
+	workflowName: String!
+	versionId: String!
+	operation: String!
+	actor: String!
+	reason: String!
+	createdAt: String
+	retained: Boolean!
+}
+
+type DefinitionExportFile {
+	path: String!
+	content: String!
+}
+
+"""
+Export a saved version, optionally publishing it to an authorized source.
+"""
+input DefinitionExportInput {
+	workflowName: String!
+	versionId: String
+	writeToSource: Boolean
+}
+
+type DefinitionExportPayload {
+	files: [DefinitionExportFile!]!
+	wroteToSource: Boolean!
+}
+
+"""
+Import a canonical source selected by the host, with an optional concurrency fence.
+"""
+input DefinitionImportInput {
+	workflowName: String!
+	force: Boolean
+	expectedVersionId: String
+	expectedRevision: Int
+	reason: String
+	historyRetention: Int
+}
+
+"""
+Result of a source import or comparison.
+"""
+type DefinitionImportPayload {
+	outcome: String!
+	version: WorkflowDefinitionVersion!
+	diff: [WorkflowDefinitionDiffEntry!]!
+}
+
+"""
+A fenced workflow definition navigation request.
+"""
+input DefinitionNavigationInput {
+	workflowName: String!
+	expectedVersionId: String!
+	expectedRevision: Int!
+	versionId: String
+	reason: String
+}
+
+"""
+Result of a committed navigation.
+"""
+type DefinitionNavigationPayload {
+	version: WorkflowDefinitionVersion!
+}
+
+"""
+A fenced patch or authored prompt edit.
+"""
+input DefinitionUpdateInput {
+	workflowName: String!
+	expectedVersionId: String!
+	expectedRevision: Int!
+	patchJson: String
+	nodeId: String
+	field: String
+	text: String
+	reason: String
+}
+
+input DeleteMutableWorkflowInput {
+	target: WorkflowTargetInput!
+	expectedDefinitionRevision: String
+}
+
+input DeleteRoutineInput {
+	routineId: String!
+	routineStoreRoot: String
+}
+
+enum EventOverlapPolicy {
+	skip
+	cancelRunning
+	queue
+	concurrent
+}
+
+input EventSourceConfigurationInput {
+	expectedRevision: Int!
+	expectedProfile: String!
+	identity: String!
+	source: JSON!
+	binding: JSON!
+}
+
+input ExecuteWorkflowInput {
+	topic: String
+	workflowName: String!
+	runtimeVariables: JSONObject
+	instanceIdentity: String
+	nodePatch: JSONObject
+	maxSteps: Int
+	maxConcurrency: Int
+	maxLoopIterations: Int
+	disableDefaultLoopGuard: Boolean
+	defaultTimeoutMs: Int
+	botId: String
+	stallRecovery: StallRecoveryInput
+}
+
+input ExecuteWorkflowOptionsInput {
+	entryStep: String
+}
+
+type ExecuteWorkflowPayload {
+	workflowExecutionId: String!
+	sessionId: String!
+	status: String!
+	exitCode: Int!
+}
+
+enum GraphqlRoutineStatus {
+	ACTIVE
+	DISABLED
+	COMPLETED
+}
+
+type HTTPServerConfiguration {
+	isEnabled: Boolean!
+	configuredPort: Int!
+	boundPort: Int
+	restartRequired: Boolean!
+	state: String!
+}
+
+"""
+A scalar that can represent any JSON value.
+"""
+scalar JSON
+
+scalar JSONObject
+
+type ManagerIntentSummary {
+	kind: String!
+	targetId: String
+	reason: String
+}
+
+type ManagerSessionView {
+	session: JSON!
+	messages: JSON!
+}
+
+type Mutation {
+	createWorkflowInstance(input: JSON!): JSON!
+	updateWorkflowInstance(input: JSON!): JSON!
+	deleteWorkflowInstance(identity: String!, scope: String, workflowScope: String): JSON!
+	sendManagerMessage(input: SendManagerMessageInput!): SendManagerMessagePayload!
+	replayCommunication(input: ReplayCommunicationInput!): ReplayCommunicationPayload!
+	retryCommunicationDelivery(input: RetryCommunicationDeliveryInput!): RetryCommunicationDeliveryPayload!
+	registerMutableWorkflow(input: RegisterMutableWorkflowInput!): WorkflowMutationPayload!
+	updateMutableWorkflow(input: UpdateMutableWorkflowInput!): WorkflowMutationPayload!
+	deleteMutableWorkflow(input: DeleteMutableWorkflowInput!): WorkflowMutationPayload!
+	activateWorkflow(input: SetWorkflowActivationInput!): WorkflowMutationPayload!
+	deactivateWorkflow(input: SetWorkflowActivationInput!): WorkflowMutationPayload!
+	consolidateWorkflows(input: ConsolidateWorkflowsInput!): WorkflowMutationPayload!
+	enablePlugin(id: String!): PluginResult!
+	disablePlugin(id: String!): PluginResult!
+	runPluginAction(id: String!, action: String!, workflow: String!, arguments: [String!]): PluginResult!
+	createRoutine(input: CreateRoutineInput!): RoutineMutationPayload!
+	completeRoutine(input: CompleteRoutineInput!): RoutineMutationPayload!
+	setRoutineStatus(input: SetRoutineStatusInput!): RoutineMutationPayload!
+	setRoutineOverlapPolicy(input: SetRoutineOverlapPolicyInput!): RoutineMutationPayload!
+	deleteRoutine(input: DeleteRoutineInput!): RoutineMutationPayload!
+	importWorkflowDefinition(input: DefinitionImportInput!): DefinitionImportPayload!
+	exportWorkflowDefinition(input: DefinitionExportInput!): DefinitionExportPayload!
+	restoreWorkflowDefinition(input: DefinitionNavigationInput!): DefinitionNavigationPayload!
+	undoWorkflowDefinition(input: DefinitionNavigationInput!): DefinitionNavigationPayload!
+	redoWorkflowDefinition(input: DefinitionNavigationInput!): DefinitionNavigationPayload!
+	updateWorkflowDefinition(input: DefinitionUpdateInput!): DefinitionNavigationPayload!
+	updateWorkflowDefinitionPrompt(input: DefinitionUpdateInput!): DefinitionNavigationPayload!
+	executeWorkflow(input: ExecuteWorkflowInput!, options: ExecuteWorkflowOptionsInput): ExecuteWorkflowPayload!
+	rerunSession(input: RerunSessionInput!, options: RerunSessionOptionsInput): SessionMutationPayload!
+	resumeSession(input: ResumeSessionInput!, options: ResumeSessionOptionsInput): SessionMutationPayload!
+	stopSession(input: StopSessionInput!): SessionMutationPayload!
+	continueSession(input: ContinueSessionInput!): ControlPlaneResult!
+	updateAssistantConfiguration(input: UpdateAssistantConfigurationInput!): Configuration!
+	updateAppearanceConfiguration(input: UpdateAppearanceConfigurationInput!): Configuration!
+	updateHTTPServerConfiguration(input: UpdateHTTPServerConfigurationInput!): Configuration!
+	createProfileConfiguration(input: ProfileConfigurationInput!): Configuration!
+	removeProfileConfiguration(input: ProfileConfigurationInput!): Configuration!
+	switchProfileConfiguration(input: ProfileConfigurationInput!): Configuration!
+	addWorkflowDirectoryConfiguration(input: WorkflowDirectoryConfigurationInput!): ConfigurationRevision!
+	updateWorkflowStorageConfiguration(input: UpdateWorkflowStorageConfigurationInput!): Configuration!
+	updateWorkflowInstanceConfiguration(input: WorkflowInstanceConfigurationInput!): ConfigurationRevision!
+	registerEventSourceConfiguration(input: EventSourceConfigurationInput!): ConfigurationRevision!
+}
+
+type OpsOverviewNode {
+	id: String!
+	kind: String
+	role: String
+	addon: String
+}
+
+type OpsOverviewPayload {
+	profile: String!
+	revision: Int!
+	instances: [ConsoleInstance!]!
+	workflows: [OpsOverviewWorkflow!]!
+	workflowsTruncated: Boolean!
+	runs: [OpsOverviewRun!]!
+	runsTruncated: Boolean!
+}
+
+type OpsOverviewRun {
+	instanceId: String!
+	sessionId: String!
+	workflowId: String!
+	status: String!
+	currentStepId: String
+	activeStepIds: [String!]!
+	updatedAt: String!
+}
+
+type OpsOverviewStep {
+	id: String!
+	nodeId: String!
+	role: String
+	transitions: [OpsOverviewTransition!]!
+}
+
+type OpsOverviewTransition {
+	toStepId: String!
+	label: String
+	fanoutJoinStepId: String
+}
+
+type OpsOverviewWorkflow {
+	sourceId: String!
+	name: String!
+	workflowId: String!
+	scope: String!
+	sourceKind: String!
+	entryStepId: String!
+	managerStepId: String
+	steps: [OpsOverviewStep!]!
+	nodes: [OpsOverviewNode!]!
+	stepsTruncated: Boolean!
+}
+
+"""
+Safe plugin metadata; source paths, arguments and credentials are not exposed.
+"""
+type Plugin {
+	id: String!
+	enabled: Boolean!
+	actions: [String!]!
+	events: [String!]!
+	startup: [String!]!
+	logs: [PluginLogEntry!]!
+}
+
+"""
+A bounded, structured log projection. Arbitrary plugin text is not trusted.
+"""
+type PluginLogEntry {
+	level: String!
+	message: String!
+}
+
+"""
+Result of a plugin operation without untrusted subprocess output.
+"""
+type PluginResult {
+	accepted: Boolean!
+	plugin: Plugin
+	error: String
+	exitCode: Int
+	signaled: Boolean
+	truncated: Boolean
+}
+
+input ProfileConfigurationInput {
+	expectedRevision: Int!
+	expectedProfile: String!
+	name: String!
+}
+
+type Query {
+	workflowSessions(workflow: String, status: String, limit: Int): JSON!
+	workflowSession(sessionId: String!): JSON!
+	sessionHealth(sessionId: String!): JSON!
+	sessionProgress(sessionId: String!, includeChildren: Boolean! = false): JSON!
+	loopEvidence(sessionId: String!): JSON!
+	loopSessions(workflow: String, status: String, gateDecision: String, limit: Int): JSON!
+	loopWorkflowStats(workflow: String, status: String, gateDecision: String, limit: Int): JSON!
+	loopEvidenceDiff(sessionId: String!, baselineSessionId: String!): JSON!
+	workflowInstances(scope: String, workflow: String, workflowScope: String): JSON!
+	workflowInstance(identity: String!, scope: String, workflowScope: String): JSON!
+	managerSession(managerSessionId: String): ManagerSessionView
+	workflows(filter: WorkflowFilter): WorkflowListPayload!
+	workflow(target: WorkflowTargetInput!): WorkflowQueryPayload!
+	plugins: [Plugin!]!
+	plugin(id: String!): Plugin!
+	routines(filter: RoutineFilter): RoutineListPayload!
+	routine(routineId: String!, routineStoreRoot: String): RoutineQueryPayload!
+	workflowDefinitionHistory(workflowName: String!, nodeId: String, limit: Int, storeScope: String): [DefinitionAuditRecord!]!
+	workflowDefinition(workflowName: String!, versionId: String, storeScope: String): WorkflowDefinitionVersion
+	workflowDefinitionDiff(workflowName: String!, fromVersionId: String, toVersionId: String, againstFile: Boolean, storeScope: String): [WorkflowDefinitionDiffEntry!]!
+	workflowExecution(workflowExecutionId: String!): WorkflowExecutionSummary
+	consoleInstances: ConsoleInstanceListPayload!
+	consoleInstance(identity: String!): ConsoleInstancePayload!
+	opsOverview: OpsOverviewPayload!
+	configuration: Configuration!
+}
+
+input RegisterMutableWorkflowInput {
+	bundle: WorkflowBundleReferenceInput
+	definition: JSONObject
+	overwrite: Boolean = false
+	activationState: WorkflowActivationState
+}
+
+input ReplayCommunicationInput {
+	workflowId: String!
+	workflowExecutionId: String!
+	communicationId: String!
+	reason: String
+	idempotencyKey: String
+	managerSessionId: String
+}
+
+type ReplayCommunicationPayload {
+	sourceCommunicationId: String!
+	workflowExecutionId: String!
+	replayedCommunicationId: String!
+	status: String!
+}
+
+input RerunSessionInput {
+	workflowId: String!
+	sessionId: String!
+	stepId: String!
+	managerSessionId: String
+}
+
+input RerunSessionOptionsInput {
+	preserveHistory: Boolean
+	maxSteps: Int
+}
+
+input ResumeSessionInput {
+	workflowId: String!
+	sessionId: String!
+	managerSessionId: String
+}
+
+input ResumeSessionOptionsInput {
+	"""
+	Execution ids of interrupted branch steps whose unknown effect the
+	operator accepts; those steps run again.
+	"""
+	acknowledgeInterruptedExecutions: [String!]
+}
+
+input RetryCommunicationDeliveryInput {
+	workflowId: String!
+	workflowExecutionId: String!
+	communicationId: String!
+	reason: String
+	idempotencyKey: String
+	managerSessionId: String
+}
+
+type RetryCommunicationDeliveryPayload {
+	communicationId: String!
+	activeDeliveryAttemptId: String!
+	status: String!
+}
+
+type Routine {
+	routineId: String!
+	name: String!
+	instruction: String
+	task: String!
+	schedule: String!
+	timezone: String
+	workflowName: String!
+	completionCriteria: String
+	status: GraphqlRoutineStatus!
+	createdAt: String!
+	updatedAt: String!
+	completedAt: String
+	completionNote: String
+	lastRunAt: String
+	runCount: Int!
+	sourceId: String!
+	bindingId: String!
+	deactivateWorkflowOnCompletion: Boolean!
+	overlapPolicy: EventOverlapPolicy
+	maxQueuedRuns: Int
+	maxConcurrentRuns: Int
+	botId: String
+}
+
+type RoutineError {
+	code: String!
+	message: String!
+}
+
+input RoutineFilter {
+	status: GraphqlRoutineStatus
+	workflowName: String
+	limit: Int
+	routineStoreRoot: String
+}
+
+type RoutineListPayload {
+	routines: [Routine!]!
+	errors: [RoutineError!]!
+}
+
+type RoutineMutationPayload {
+	accepted: Boolean!
+	routine: Routine
+	diagnostics: [String!]!
+	errors: [RoutineError!]!
+}
+
+type RoutineQueryPayload {
+	routine: Routine
+	errors: [RoutineError!]!
+}
+
+input SendManagerMessageInput {
+	workflowId: String!
+	workflowExecutionId: String!
+	message: String
+	actions: JSON
+	attachments: JSON
+	idempotencyKey: String
+	managerSessionId: String
+	managerNodeExecId: String
+}
+
+type SendManagerMessagePayload {
+	accepted: Boolean!
+	managerMessageId: String!
+	parsedIntent: [ManagerIntentSummary!]!
+	createdCommunicationIds: [String!]!
+	queuedNodeIds: [String!]!
+	rejectionReason: String
+	workflowId: String!
+	workflowExecutionId: String!
+	managerSessionId: String!
+}
+
+type SessionLineage {
+	sessionId: String!
+	parentSessionId: String
+	rootSessionId: String!
+	entryMode: String!
+	sourceStepId: String
+}
+
+type SessionMutationPayload {
+	result: ControlPlaneResult!
+	sessionId: String
+	status: String
+	lineage: SessionLineage
+}
+
+input SetRoutineOverlapPolicyInput {
+	routineId: String!
+	overlapPolicy: EventOverlapPolicy
+	maxQueuedRuns: Int
+	maxConcurrentRuns: Int
+	routineStoreRoot: String
+}
+
+input SetRoutineStatusInput {
+	routineId: String!
+	status: GraphqlRoutineStatus!
+	routineStoreRoot: String
+}
+
+input SetWorkflowActivationInput {
+	target: WorkflowTargetInput!
+	expectedDefinitionRevision: String
+	expectedActivationState: WorkflowActivationState
+}
+
+input StallRecoveryInput {
+	enabled: Boolean
+	checkIntervalSeconds: Int
+	stallThresholdSeconds: Int
+	nudgeGraceSeconds: Int
+	strategy: StallStrategyInput
+	nudgePrompt: String
+	maxNudges: Int
+	maxHandoverRestarts: Int
+	handoverPromptTemplate: String
+}
+
+enum StallStrategyInput {
+	NUDGE
+	RERUN
+}
+
+input StopSessionInput {
+	workflowId: String!
+	sessionId: String!
+	reason: String
+	managerSessionId: String
+}
+
+input UpdateAppearanceConfigurationInput {
+	expectedRevision: Int!
+	expectedProfile: String!
+	colorScheme: String!
+}
+
+input UpdateAssistantConfigurationInput {
+	expectedRevision: Int!
+	expectedProfile: String!
+	assistance: String
+	vendor: String
+	model: String
+}
+
+input UpdateHTTPServerConfigurationInput {
+	expectedRevision: Int!
+	configuredPort: Int
+	isEnabled: Boolean
+}
+
+input UpdateMutableWorkflowInput {
+	target: WorkflowTargetInput!
+	bundle: WorkflowBundleReferenceInput
+	definition: JSONObject
+	expectedDefinitionRevision: String
+}
+
+input UpdateWorkflowStorageConfigurationInput {
+	expectedRevision: Int!
+	expectedProfile: String!
+	directory: String
+}
+
+enum WorkflowActivationState {
+	ACTIVE
+	DEACTIVATED
+}
+
+input WorkflowBundleReferenceInput {
+	kind: WorkflowBundleReferenceKind!
+	value: String!
+}
+
+enum WorkflowBundleReferenceKind {
+	LOCAL_PATH
+	MANAGED_REFERENCE
+}
+
+"""
+A change between projected definitions.
+"""
+type WorkflowDefinitionDiffEntry {
+	path: String!
+	op: String!
+	before: String
+	after: String
+}
+
+"""
+A projected stored definition and its concurrency tokens.
+"""
+type WorkflowDefinitionVersion {
+	versionId: String!
+	revision: Int!
+	documentJson: String!
+}
+
+input WorkflowDirectoryConfigurationInput {
+	expectedRevision: Int!
+	expectedProfile: String!
+	path: String!
+}
+
+type WorkflowExecutionNodeSummary {
+	nodeExecId: String!
+}
+
+type WorkflowExecutionSessionSummary {
+	sessionId: String!
+	workflowName: String!
+	workflowId: String!
+	transitions: [WorkflowExecutionTransitionSummary!]!
+}
+
+type WorkflowExecutionSummary {
+	session: WorkflowExecutionSessionSummary!
+	nodeExecutions: [WorkflowExecutionNodeSummary!]!
+}
+
+type WorkflowExecutionTransitionSummary {
+	when: String
+}
+
+input WorkflowFilter {
+	query: String
+	description: String
+	scope: WorkflowRegistryScope
+	sourceKind: WorkflowSourceKind
+	provenance: WorkflowProvenance
+	mutable: Boolean
+	activationState: WorkflowActivationState
+}
+
+input WorkflowInstanceConfigurationInput {
+	expectedRevision: Int!
+	expectedProfile: String!
+	identity: String!
+	workingDirectory: String
+	environmentFilePath: String
+	environmentVariableUpdates: JSON
+	environmentVariablesToClear: [String!]
+	environmentResolution: JSON
+	clearEnvironmentResolution: Boolean
+	workflowVariables: JSON
+}
+
+type WorkflowListPayload {
+	workflows: [WorkflowRegistryEntry!]!
+	errors: [WorkflowRegistryError!]!
+}
+
+type WorkflowMutationPayload {
+	accepted: Boolean!
+	overwritten: Boolean!
+	workflow: WorkflowRegistryEntry
+	retiredWorkflows: [WorkflowRegistryEntry!]!
+	errors: [WorkflowRegistryError!]!
+}
+
+enum WorkflowProvenance {
+	MUTABLE
+	IMMUTABLE
+}
+
+type WorkflowQueryPayload {
+	workflow: WorkflowRegistryEntry
+	errors: [WorkflowRegistryError!]!
+}
+
+type WorkflowRegistryDiagnostic {
+	severity: String!
+	path: String
+	message: String!
+}
+
+type WorkflowRegistryEntry {
+	originId: String!
+	workflowId: String!
+	name: String!
+	description: String
+	scope: WorkflowRegistryScope!
+	sourceKind: WorkflowSourceKind!
+	provenance: WorkflowProvenance!
+	mutable: Boolean!
+	activationState: WorkflowActivationState!
+	valid: Boolean!
+	packageName: String
+	packageVersion: String
+	definition: JSONObject
+	definitionRevision: String
+	diagnostics: [WorkflowRegistryDiagnostic!]!
+}
+
+type WorkflowRegistryError {
+	code: WorkflowRegistryErrorCode!
+	message: String!
+	workflowId: String
+	originId: String
+}
+
+enum WorkflowRegistryErrorCode {
+	WORKFLOW_NOT_FOUND
+	WORKFLOW_DEACTIVATED
+	IMMUTABLE_WORKFLOW
+	DUPLICATE_WORKFLOW
+	INVALID_WORKFLOW
+	INVALID_ORIGIN
+	INVALID_FILTER
+	INVALID_RETIRE_MODE
+	UNSUPPORTED_BUNDLE_REFERENCE
+	WORKFLOW_REGISTRY_UNAVAILABLE
+	UNAUTHENTICATED
+	FORBIDDEN
+	REGISTRY_CONFLICT
+	REGISTRY_IO_FAILURE
+}
+
+enum WorkflowRegistryScope {
+	AUTO
+	PROJECT
+	USER
+}
+
+enum WorkflowRetireMode {
+	DEACTIVATE
+	DELETE
+}
+
+enum WorkflowSourceKind {
+	WORKFLOW
+	PACKAGE
+}
+
+type WorkflowStorageConfiguration {
+	directory: String!
+	defaultDirectory: String!
+	isDefault: Boolean!
+	cliWorkflowHome: String!
+}
+
+input WorkflowTargetInput {
+	workflowId: String!
+	scope: WorkflowRegistryScope = AUTO
+	originId: String
+}
+
+"""
+Directs the executor to include this field or fragment only when the `if` argument is true.
+"""
+directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+"""
+Directs the executor to skip this field or fragment when the `if` argument is true.
+"""
+directive @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+schema {
+	query: Query
+	mutation: Mutation
+}

@@ -98,3 +98,8 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (Step 6 second continuation)
 - Added bounded HTTP transport, tier-specific SDL, deletion confirmation and specialist task helpers. The exclusive file sink currently fails closed.
 - **Remaining**: Safe exclusive file publication, operational GraphQL executor and CLI, OAuth, retries, complete typed clients, and acceptance verification. The completion criteria remain unchecked.
+
+### Session: 2026-12-03 (P11-CAP-WRIKE-CLI)
+- Added tier-composed CLI execution, schema reference expansion, authentication commands, and mock-backed tier and access-denial tests.
+- **Remaining**: The core OAuth API currently requires its file token store; the planned kinko-backed CLI persistence and a successful CLI OAuth flow tested with an injected browser remain open. Full plugin completion criteria remain unchecked.
+- **Verification**: See `target/IMPL-07/evidence/P11-CAP-WRIKE-CLI/` for scoped checks and their exit statuses.

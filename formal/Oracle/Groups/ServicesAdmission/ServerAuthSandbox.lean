@@ -54,6 +54,9 @@ private def backendHandler (j : Json) : Except String Json := do
 private def runtimeHandler (j : Json) : Except String Json := do
   Codec.object ["rt", "os", "appleAdmitted"] j
   return toJson (containerRuntimeAdmitted (← runtimeCodec.decode (← j.getObjVal? "rt")) (← osCodec.decode (← j.getObjVal? "os")) (← j.getObjValAs? Bool "appleAdmitted"))
+private def mountlessHandler (j : Json) : Except String Json := do
+  Codec.object ["rt", "os", "hostBinds", "pluginIpc"] j
+  return toJson (mountlessAdmitted (← runtimeCodec.decode (← j.getObjVal? "rt")) (← osCodec.decode (← j.getObjVal? "os")) (← Codec.u64 (← j.getObjVal? "hostBinds")) (← j.getObjValAs? Bool "pluginIpc"))
 private def seccompHandler (j : Json) : Except String Json := do
   Codec.object ["profile", "number", "domain", "socketType"] j
   return toJson (seccompAllowSyscall (← profileCodec.decode (← j.getObjVal? "profile")) (← Codec.u64 (← j.getObjVal? "number")) (← Codec.u64 (← j.getObjVal? "domain")) (← Codec.u64 (← j.getObjVal? "socketType")))
@@ -222,6 +225,12 @@ def entries : List OracleEntry := [
   ⟨"Services.ServerAuthSandbox", "containerRuntimeAdmitted", ``containerRuntimeAdmitted, runtimeHandler,
     [(obj [("rt", variant "docker"), ("os", variant "linux"), ("appleAdmitted", toJson false)], toJson true),
      (obj [("rt", variant "appleContainer"), ("os", variant "linux"), ("appleAdmitted", toJson true)], toJson false)]⟩,
+  -- The mountless route admits Docker on macOS, refuses host mounts and plugin IPC.
+  ⟨"Services.ServerAuthSandbox", "mountlessAdmitted", ``mountlessAdmitted, mountlessHandler,
+    [(obj [("rt", variant "docker"), ("os", variant "macos"), ("hostBinds", s "0"), ("pluginIpc", toJson false)], toJson true),
+     (obj [("rt", variant "docker"), ("os", variant "macos"), ("hostBinds", s "1"), ("pluginIpc", toJson false)], toJson false),
+     (obj [("rt", variant "podman"), ("os", variant "macos"), ("hostBinds", s "0"), ("pluginIpc", toJson false)], toJson false),
+     (obj [("rt", variant "podman"), ("os", variant "linux"), ("hostBinds", s "0"), ("pluginIpc", toJson true)], toJson false)]⟩,
   -- Plugin IPC allows a Unix stream socket, while io_uring setup is denied.
   ⟨"Services.ServerAuthSandbox", "seccompAllowSyscall", ``seccompAllowSyscall, seccompHandler,
     [(obj [("profile", variant "pluginIpc"), ("number", s "41"), ("domain", s "1"), ("socketType", s "1")], toJson true),

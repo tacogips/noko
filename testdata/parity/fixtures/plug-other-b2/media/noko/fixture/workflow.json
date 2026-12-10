@@ -1,0 +1,1 @@
+{"id":"fixture","nodes":[{"id":"video","kind":"plugin","pluginId":"noko/video-frames","version":"1","config":{"options":{"intervalSeconds":1}}}],"steps":[{"id":"s","nodeId":"video"}]}

@@ -1,4 +1,5 @@
 //! Drive a single dependency round of local children.
+use super::change_tracking::{BranchChanges, WaveTracking};
 use super::*;
 use crate::runner::fanout::policy::{self, BranchDisposition, BranchOutcome};
 use noko_session::{LocalFanoutBranch, LocalFanoutReceipt, LocalFanoutStatus, LocalFanoutWave};
@@ -25,6 +26,8 @@ pub(super) async fn run_round(
     selected: Vec<&LocalFanoutBranch>,
     policy: FanoutFailurePolicy,
     already_failed: bool,
+    tracking: Option<&WaveTracking>,
+    inherited: Option<&BranchChanges>,
 ) -> Result<(), SequentialRunError> {
     let mut prepared = Vec::with_capacity(wave.branches.len());
     for branch in selected {
@@ -37,6 +40,14 @@ pub(super) async fn run_round(
             Err(StoreError::NotFound) => None,
             Err(error) => return Err(error.into()),
         };
+        let initial = crate::runner::fanout::local_child_initial(snapshot, wave, branch)?;
+        if let Some(child) = &loaded {
+            for field in ["externalRootWorkflowId", "externalPinChain"] {
+                if child.metadata.get(field) != initial.metadata.get(field) {
+                    return Err(StoreError::InvocationConflict.into());
+                }
+            }
+        }
         if loaded
             .as_ref()
             .is_some_and(|child| child.status.is_terminal())
@@ -48,7 +59,14 @@ pub(super) async fn run_round(
             ));
             continue;
         }
-        let initial = crate::runner::fanout::local_child_initial(snapshot, wave, branch)?;
+        // Initially ready branches were captured before the wave was pinned.
+        if loaded.is_none()
+            && noko_session::LocalFanoutDispatch::from_metadata(&branch.reservation.metadata)
+                .is_ok_and(|dispatch| !dispatch.depends_on.is_empty())
+            && let Some(changes) = tracking.and_then(|tracking| tracking.branch(branch.index))
+        {
+            changes.baseline();
+        }
         let generation = uuid::Uuid::new_v4().to_string();
         let child = claim.admit_local_fanout_child(
             snapshot,
@@ -82,6 +100,9 @@ pub(super) async fn run_round(
         .map(|(branch, child, child_claim)| {
             let cancel = cancel_siblings.child_token();
             let join = &wave.join;
+            let changes = tracking
+                .and_then(|tracking| tracking.branch(branch.index))
+                .or(inherited);
             let (child_validated, child_driver, child_history, child_publisher, stop_before) =
                 match branch_runtime {
                     BranchRuntime::Local => {
@@ -100,6 +121,15 @@ pub(super) async fn run_round(
                 Box<dyn std::future::Future<Output = Result<_, SequentialRunError>> + Send + '_>,
             > = Box::pin(async move {
                 let child = if let Some(child_claim) = child_claim {
+                    let inherited = runtime.driver.external_callees().map(|resolver| {
+                        crate::runner::fanout::external::BorrowedExternalCallees {
+                            inner: child_driver,
+                            resolver,
+                            limits: runtime.driver.callee_launch_limits(),
+                        }
+                    });
+                    let child_driver: &dyn StepExecutionDriver =
+                        inherited.as_ref().map_or(child_driver, |driver| driver);
                     let child_runtime = SequentialRun {
                         store: runtime.store,
                         clock: runtime.clock.clone(),
@@ -119,6 +149,7 @@ pub(super) async fn run_round(
                             claim: Some(&*child_claim),
                             boundary: None,
                             stop_before,
+                            changes,
                         },
                         persistence,
                     ))
@@ -163,10 +194,11 @@ pub(super) async fn run_round(
                     .executions
                     .last()
                     .ok_or(SequentialRunError::AmbiguousAttempt)?;
-                if terminal.status != ExecutionStatus::Completed
-                    || (matches!(branch_runtime, BranchRuntime::Local)
-                        && terminal.completes_root_without_output() != Some(true))
-                {
+                // A branch may also end at its join on an advisory failure.
+                let advisory_failure = matches!(branch_runtime, BranchRuntime::Local)
+                    && terminal.status == ExecutionStatus::Failed
+                    && terminal.completes_root_without_output() == Some(true);
+                if terminal.status != ExecutionStatus::Completed && !advisory_failure {
                     return Err(SequentialRunError::Publication(
                         "local branch terminal is ambiguous".into(),
                     ));

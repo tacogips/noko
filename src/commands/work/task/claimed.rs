@@ -77,7 +77,13 @@ impl noko_graphql::execution::ExecutionFactory for LocalRoutesFactory {
                 code: "INVALID_EXECUTION".into(),
                 message: "Local publication is not supported".into(),
             })?;
-        driver.output = Arc::new(WorkRoutes(driver.output));
+        // The architect accepts stripping the routed handover envelope: sealing
+        // uses the dedicated publication path. The task serve SIGINT-to-zero
+        // behavior in src/cli/signals.rs is also ratified.
+        driver.output = Arc::new(noko_server::work_execution::HandoverRoutes {
+            inner: driver.output,
+            claimed_only: false,
+        });
         Ok(driver)
     }
 }
@@ -86,73 +92,6 @@ pub(super) fn with_local_routes(
 ) -> noko_server::work_execution::ClaimedWorkExecutor {
     executor.factory = Arc::new(LocalRoutesFactory(executor.factory));
     executor
-}
-
-// The architect accepts stripping the routed handover envelope: sealing uses the
-// dedicated publication path. The task serve SIGINT-to-zero behavior in
-// src/cli/signals.rs is also ratified.
-struct WorkRoutes(Arc<dyn noko_runner::runner::dispatch::MonitoredOutput>);
-impl WorkRoutes {
-    fn route_output(
-        step: &noko_workflow::validate::ValidatedStep,
-        mut output: serde_json::Value,
-    ) -> serde_json::Value {
-        if matches!(&step.plugin_target, Some(noko_workflow::plugin::AuthorizedPluginTarget::BuiltIn { canonical_id }) if canonical_id.as_str() == "noko/handover-request")
-            && let Some(object) = output.as_object_mut()
-        {
-            object.remove("handover");
-        }
-        output
-    }
-}
-impl noko_runner::runner::dispatch::MonitoredOutput for WorkRoutes {
-    fn validate_and_stage(
-        &self,
-        step: &noko_workflow::validate::ValidatedStep,
-        output: serde_json::Value,
-    ) -> Result<noko_runner::runner::execution::StagedStepOutput, String> {
-        self.0
-            .validate_and_stage(step, Self::route_output(step, output))
-    }
-    fn requires_shared_staging(&self) -> bool {
-        self.0.requires_shared_staging()
-    }
-    fn validate_in_session(
-        &self,
-        step: &noko_workflow::validate::ValidatedStep,
-        snapshot: &noko_session::SessionSnapshot,
-        output: serde_json::Value,
-    ) -> Result<
-        noko_runner::runner::execution::StagedStepOutput,
-        noko_runner::runner::execution::StepFailure,
-    > {
-        self.0
-            .validate_in_session(step, snapshot, Self::route_output(step, output))
-    }
-    fn publish(
-        &self,
-        step: &noko_workflow::validate::ValidatedStep,
-        snapshot: &noko_session::SessionSnapshot,
-        execution: &noko_session::StepExecution,
-    ) -> Result<Option<noko_workflow::model::StepId>, String> {
-        self.0.publish(step, snapshot, execution)
-    }
-    fn publish_route(
-        &self,
-        step: &noko_workflow::validate::ValidatedStep,
-        snapshot: &noko_session::SessionSnapshot,
-        execution: &noko_session::StepExecution,
-    ) -> Result<noko_runner::runner::execution::PublishedStepRoute, String> {
-        self.0.publish_route(step, snapshot, execution)
-    }
-    fn publish_step(
-        &self,
-        step: &noko_workflow::validate::ValidatedStep,
-        snapshot: &noko_session::SessionSnapshot,
-        execution: &noko_session::StepExecution,
-    ) -> Result<noko_runner::runner::execution::StepPublication, String> {
-        self.0.publish_step(step, snapshot, execution)
-    }
 }
 
 pub(super) fn settlement_snapshot(

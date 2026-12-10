@@ -1,4 +1,8 @@
 #![forbid(unsafe_code)]
+
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub mod formal_hooks;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use noko_plugin_webhooky_core::{Config, StreamOptions};
 use noko_plugin_webhooky_verify::{
@@ -15,7 +19,9 @@ use tokio_util::sync::CancellationToken;
 pub type EnvMap = BTreeMap<String, String>;
 const HELP: &str = "Usage: noko-webhooky <stream|verify|dedupe-key> [options]\nstream --fetch-uuid ID [--no-reconnect] [--query-credentials] [--max-records N]\nverify --source-id ID --profile svix-v1|timestamp-body-v1 --timestamp SECONDS --signature BASE64 [--delivery-id ID] [--replay-store PATH|--no-replay-check]\ndedupe-key --source-id ID --timestamp SECONDS --payload JSON\n";
 fn value<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
-    args.windows(2).find(|w| w[0] == key).map(|w| w[1].as_str())
+    args.windows(2)
+        .find(|w| w[0] == key && !w[1].starts_with("--"))
+        .map(|w| w[1].as_str())
 }
 fn required<'a>(args: &'a [String], key: &str) -> Result<&'a str, String> {
     value(args, key).ok_or_else(|| format!("missing {key}"))
@@ -37,8 +43,26 @@ pub async fn run(args: &[String], env: &EnvMap) -> i32 {
     match execute(args, env).await {
         Ok(()) => 0,
         Err((code, message)) => {
-            eprintln!("{message}");
-            code
+            let mut redactor = noko_redact::Redactor::with_min_secret_len(1);
+            for key in [
+                "WEBHOOKY_API_KEY",
+                "WEBHOOKY_API_SECRET",
+                "WEBHOOKY_VERIFY_SECRET",
+            ] {
+                if let Some(secret) = env.get(key) {
+                    redactor.register_secret(secret.clone());
+                }
+            }
+            match redactor.scrub_response(&message) {
+                Ok(safe) => {
+                    eprintln!("{safe}");
+                    code
+                }
+                Err(_) => {
+                    eprintln!("REDACTION_FAILURE");
+                    2
+                }
+            }
         }
     }
 }
@@ -103,7 +127,16 @@ async fn execute(args: &[String], env: &EnvMap) -> Result<(), (i32, String)> {
             .await;
             signal_task.abort();
             result.map_err(|e| {
-                let code = if e.is_terminal() {
+                if matches!(
+                    &e,
+                    noko_plugin_webhooky_core::WebhookyError::InvalidConfig(message)
+                        if message == "invalid base URL"
+                ) {
+                    return (2, "VALIDATION_ERROR: invalid Webhooky base URL".into());
+                }
+                let code = if matches!(e, noko_plugin_webhooky_core::WebhookyError::Redaction(_)) {
+                    2
+                } else if e.is_terminal() {
                     4
                 } else if matches!(
                     e,

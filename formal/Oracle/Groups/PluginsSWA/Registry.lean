@@ -1,3 +1,4 @@
+import Oracle.Groups.PluginsSWA.PdfPolicy
 import Oracle.Groups.PluginsSWA.S3AnydocPolicy
 import Oracle.Groups.PluginsSWA.ApplePlatformGate
 import Oracle.Groups.PluginsSWA.WebPublicIpGuard
@@ -12,6 +13,6 @@ import Oracle.Groups.PluginsSWA.SocialTierPolicy
 namespace Oracle.Groups.PluginsSWA
 
 /-- Registrations are added as the group is implemented. -/
-def entries : List Oracle.OracleEntry := S3AnydocPolicy.entries ++ ApplePlatformGate.entries ++ SocialTierPolicy.entries ++ WebPublicIpGuard.entries ++ WebhookySecurity.entries ++ XDigest.entries ++ XAuthorCollection.entries ++ XLookupCollection.entries ++ XFollowingTimeline.entries
+def entries : List Oracle.OracleEntry := PdfPolicy.entries ++ S3AnydocPolicy.entries ++ ApplePlatformGate.entries ++ SocialTierPolicy.entries ++ WebPublicIpGuard.entries ++ WebhookySecurity.entries ++ XDigest.entries ++ XAuthorCollection.entries ++ XLookupCollection.entries ++ XFollowingTimeline.entries
 
 end Oracle.Groups.PluginsSWA

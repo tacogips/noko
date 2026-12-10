@@ -40,6 +40,24 @@ async fn stdin_output_caps_and_invalid_utf8() {
 }
 
 #[tokio::test]
+async fn streams_more_than_eight_mib_to_child() {
+    use tokio::io::AsyncReadExt;
+    let size = 9 * 1024 * 1024;
+    let mut spec = CommandSpec::new("/usr/bin/wc");
+    spec.args.push("-c".into());
+    spec.stdin_stream = Some(Box::new(tokio::io::repeat(b'x').take(size)));
+    let result = SystemProcessRunner
+        .run(spec, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap().trim(),
+        size.to_string()
+    );
+}
+
+#[tokio::test]
 async fn cancellation_deadline_and_limit() {
     let cancel = CancellationToken::new();
     cancel.cancel();

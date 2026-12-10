@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 noko-fsafe = { path = "../../../foundation/noko-fsafe" }
+noko-redact = { path = "../../../foundation/noko-redact" }
 noko-sqlitex = { path = "../../../foundation/noko-sqlitex" }
 base64 = { workspace = true }
 bytes = { workspace = true }
@@ -42,6 +43,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 noko-plugin-web-core = { path = "../core" }
+noko-plugin-web-llm = { path = "../llm" }
 noko-plugin-web-scrape = { path = "../scrape" }
 noko-plugin-web-strategy = { path = "../strategy" }
 noko-plugin-web-store = { path = "../store" }

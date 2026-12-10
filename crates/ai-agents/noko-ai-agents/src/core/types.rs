@@ -6,6 +6,7 @@ use std::{path::PathBuf, str::FromStr};
 pub enum ToolPolicyPreset {
     NoTools,
     WebSearch,
+    ShellReadonly,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effort {
@@ -153,6 +154,10 @@ pub struct SessionConfig {
     pub permissions: PermissionMode,
     pub mcp_servers: Vec<McpServer>,
     pub vendor_session_id: Option<String>,
+    /// A later step of the run continues this conversation, so the vendor must
+    /// persist it. Codex starts an ephemeral thread when a tool policy preset
+    /// applies and neither this nor a resume id is set.
+    pub session_reuse: bool,
     pub retry: RetryPolicy,
     pub cursor_api: Option<CursorApiOptions>,
     pub codex_auth_coordination: AuthCoordinationPolicy,
@@ -176,6 +181,9 @@ pub struct Usage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
+    /// The vendor's own total. Never derived here: consumers add input and
+    /// output only when it is absent.
+    pub total_tokens: Option<u64>,
     pub context_used: Option<u64>,
     pub context_window: Option<u64>,
     pub cost_usd: Option<f64>,
@@ -189,6 +197,10 @@ pub struct TurnResult {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
+    PermissionDenied {
+        tool_name: String,
+        request_id: Value,
+    },
     TextDelta(String),
     ThinkingDelta(String),
     ResponseSnapshot(String),

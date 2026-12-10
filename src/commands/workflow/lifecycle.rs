@@ -80,7 +80,11 @@ impl Invocation for Lifecycle {
                 ctx.app_root.join("tmp"),
                 ctx.app_root.clone(),
             );
-            let catalog = Catalog::new(ctx.cwd.clone(), home, registry.clone());
+            let catalog = crate::composition::parents::with_installed_parents(
+                Catalog::new(ctx.cwd.clone(), home, registry.clone()),
+                &ctx.app_root,
+                &ctx.cwd,
+            );
             let service = RegistryService::with_catalog(registry.clone(), catalog);
             let query = WorkflowQuery {
                 name: self.name.clone(),

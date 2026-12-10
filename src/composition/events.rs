@@ -2,7 +2,9 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use noko_app_core::{paths::HostPaths, supervisor::Supervisor};
-use noko_events::{EventDispatcher, EventError, serve::EventServer, validate::ValidatedConfig};
+use noko_events::{
+    EventDispatcher, EventError, EventSourceSpec, serve::EventServer, validate::ValidatedConfig,
+};
 use noko_plugin::{
     invocation::PluginInvocationRegistry,
     launcher::{EventPluginHost, PluginLaunchHost},
@@ -60,10 +62,36 @@ fn build_event_plugin_host(
         .map(|root| PluginStore::open(root))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
-    let admission = super::execution::host::plugin_admission().map_err(|error| error.message)?;
+    let admission =
+        super::execution::host::plugin_admission(owner_home).map_err(|error| error.message)?;
     let worker_executable = executable
         .canonicalize()
         .map_err(|error| error.to_string())?;
+    let policy_root = paths.app_root.clone();
+    let policy_stores = stores
+        .iter()
+        .map(|store| PluginStore::open(store.path()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    let authorize = std::sync::Arc::new(
+        move |id: &noko_plugin::manifest::PluginId, path: &std::path::Path, scopes: &[String]| {
+            let stores: Vec<_> = policy_stores.iter().collect();
+            let tier = noko_adapter::workflow_plugin::pinned_policy::required_tier(scopes, false)
+                .map_err(|_| noko_plugin::launcher::PluginLaunchError::EntryUnavailable)?;
+            let policy = noko_adapter::workflow_plugin::pinned_policy::PinnedLaunchPolicy::new(
+                &policy_root,
+                &stores,
+                id,
+                path,
+                tier,
+            )
+            .map_err(|_| noko_plugin::launcher::PluginLaunchError::EntryUnavailable)?;
+            policy
+                .authorize(path)
+                .map(|permit| Box::new(permit) as Box<dyn Send>)
+                .map_err(|_| noko_plugin::launcher::PluginLaunchError::EntryUnavailable)
+        },
+    );
     Ok(EventPluginHost::new(
         registry.clone(),
         stores,
@@ -76,9 +104,104 @@ fn build_event_plugin_host(
             build_runtime_parent: None,
             build_tools: BTreeMap::new(),
         },
+        authorize,
     ))
 }
 
+// This preflight rejects unapproved egress before the event server starts. The
+// launcher must also recheck at each spawn to close the remaining race.
+pub(crate) fn preflight_egress(
+    config: &ValidatedConfig,
+    home: &Path,
+    project: &Path,
+) -> Result<(), String> {
+    use noko_plugin::{
+        approval::{self, ApprovalKind},
+        manifest::PluginId,
+        registry::PluginSource,
+    };
+    for source in &config.0.sources {
+        let EventSourceSpec::Webhooky {
+            plugin, network, ..
+        } = source
+        else {
+            continue;
+        };
+        if !network.unwrap_or(true) {
+            continue;
+        }
+        let name = plugin.as_deref().unwrap_or("webhooky");
+        let missing =
+            || format!("event plugin {name} requires egress approval for its verified release");
+        let id = PluginId::parse(name).map_err(|_| missing())?;
+        let root = home.join(".noko/plugins");
+        if !crate::commands::plugin::store_exists(&root) {
+            return Err(missing());
+        }
+        let lock = noko_flock::LockFile::open(&root.join(".release-transaction.lock"))
+            .map_err(|_| missing())?;
+        lock.lock(noko_flock::LockMode::Exclusive)
+            .map_err(|_| missing())?;
+        let store = PluginStore::open(&root).map_err(|_| missing())?;
+        let snapshot = store.read().map_err(|_| missing())?;
+        let record = snapshot
+            .get(&id)
+            .filter(|record| record.enabled() && record.source_kind() == PluginSource::Installed)
+            .ok_or_else(missing)?;
+        let project_root = project.join(".noko/plugins");
+        if project_root != root && crate::commands::plugin::store_exists(&project_root) {
+            let local = PluginStore::open(&project_root).map_err(|_| missing())?;
+            if local
+                .read()
+                .map_err(|_| missing())?
+                .get(&id)
+                .is_some_and(|record| record.enabled())
+            {
+                return Err(missing());
+            }
+        }
+        let verified = approval::read_verified_installation(
+            &root
+                .join("verified-releases")
+                .join(format!("{}.json", id.as_str())),
+        )
+        .map_err(|_| missing())?;
+        if verified.record != *record
+            || verified.release_id.plugin != name
+            || verified.signature_sha256.len() != 64
+            || !verified
+                .signature_sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(missing());
+        }
+        let digest = approval::installed_dir_digest(record.root_path()).map_err(|_| missing())?;
+        if digest != verified.installed_dir_digest
+            || store.read().map_err(|_| missing())?.get(&id) != Some(record)
+        {
+            return Err(format!(
+                "installed release changed since verification: {name}"
+            ));
+        }
+        let receipts =
+            approval::read_receipts(&home.join(".noko/config.toml"), &ApprovalKind::Egress)
+                .map_err(|_| missing())?;
+        if !receipts.iter().any(|receipt| {
+            receipt.matches_installation(Some(&verified.release_id), &digest, &ApprovalKind::Egress)
+        }) {
+            return Err(format!(
+                "event plugin {}@{}+sha256:{} requires egress approval",
+                verified.release_id.plugin,
+                verified.release_id.version,
+                verified.release_id.artifact_sha256
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_events(
     config: ValidatedConfig,
     dispatcher: Arc<dyn EventDispatcher>,
@@ -87,7 +210,10 @@ pub(crate) async fn run_events(
     host: Option<Arc<EventPluginHost>>,
     baseline: BTreeMap<String, String>,
     stdin: bool,
+    home: &Path,
+    project: &Path,
 ) -> Result<(), EventError> {
+    preflight_egress(&config, home, project).map_err(EventError::Invalid)?;
     let root = config
         .0
         .event_root
@@ -160,12 +286,94 @@ mod composition_events_tests {
 
     fn test_context(home: &Path) -> super::super::Composition {
         super::super::Composition {
+            parity_overrides: Default::default(),
             env: Default::default(),
             home: home.to_owned(),
             cwd: home.to_owned(),
             app_root: home.join("app"),
             executable: std::env::current_exe().unwrap(),
         }
+    }
+
+    #[test]
+    fn egress_preflight_requires_current_unrevoked_receipt() {
+        use noko_plugin::{
+            approval::{self, ApprovalKind, ApprovalReceipt, ReleaseId, VerifiedInstallation},
+            manifest::PluginId,
+            registry::{ManifestDigest, PluginRecord},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let home_path = temp.path().canonicalize().unwrap();
+        let home = home_path.as_path();
+        let project = home.join("project");
+        let root = home.join(".noko/plugins");
+        let store = PluginStore::create(&root).unwrap();
+        let id = PluginId::parse("webhooky").unwrap();
+        let record = PluginRecord::installed(
+            id,
+            &root,
+            Url::parse("https://example.invalid/plugin").unwrap(),
+            chrono::Utc::now(),
+            ManifestDigest::of(b"manifest"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(record.root_path()).unwrap();
+        let content = record.root_path().join("content");
+        std::fs::write(&content, b"original").unwrap();
+        store
+            .update(|snapshot| snapshot.insert(record.clone()))
+            .unwrap();
+        let digest = approval::installed_dir_digest(record.root_path()).unwrap();
+        let release = ReleaseId {
+            registry: "example".into(),
+            plugin: "webhooky".into(),
+            version: "1.0.0".into(),
+            target: "test".into(),
+            artifact_sha256: "a".repeat(64),
+        };
+        let verified = VerifiedInstallation {
+            release_id: release.clone(),
+            signature_sha256: "b".repeat(64),
+            installed_dir_digest: digest.clone(),
+            record,
+        };
+        approval::write_verified_installation(
+            &root.join("verified-releases/webhooky.json"),
+            &verified,
+        )
+        .unwrap();
+        let config = ValidatedConfig(serde_json::from_value(serde_json::json!({"sources": [{"kind":"webhooky", "id":"source", "fetch_uuid":"fixture"}], "rules": []})).unwrap());
+        assert!(
+            preflight_egress(&config, home, &project)
+                .unwrap_err()
+                .contains("requires egress approval")
+        );
+        let path = home.join(".noko/config.toml");
+        let receipt = ApprovalReceipt {
+            release_id: release,
+            installed_dir_digest: digest,
+            approved_at: chrono::Utc::now(),
+            kind: ApprovalKind::Egress,
+            egress_hosts: vec!["example.invalid".into()],
+        };
+        let key = format!("webhooky@1.0.0+sha256:{}", "a".repeat(64));
+        approval::write_receipt(&path, &ApprovalKind::Egress, &key, Some(receipt.clone())).unwrap();
+        assert!(preflight_egress(&config, home, &project).is_ok());
+        approval::write_receipt(&path, &ApprovalKind::Egress, &key, None).unwrap();
+        assert!(
+            preflight_egress(&config, home, &project)
+                .unwrap_err()
+                .contains("requires egress approval")
+        );
+        approval::write_receipt(&path, &ApprovalKind::Egress, &key, Some(receipt)).unwrap();
+        std::fs::write(content, b"changed").unwrap();
+        assert!(
+            preflight_egress(&config, home, &project)
+                .unwrap_err()
+                .contains("installed release changed")
+        );
+        let disabled = ValidatedConfig(serde_json::from_value(serde_json::json!({"sources": [{"kind":"webhooky", "id":"source", "fetch_uuid":"fixture", "network":false}], "rules": []})).unwrap());
+        assert!(preflight_egress(&disabled, home, &project).is_ok());
     }
 
     #[test]
@@ -183,7 +391,7 @@ mod composition_events_tests {
 
     #[test]
     fn bound_socket_shares_invocation_registry() {
-        let root = tempfile::tempdir().unwrap();
+        let root = test_short_socket::home();
         let paths = HostPaths {
             app_root: root.path().canonicalize().unwrap().join("app"),
         };
@@ -273,4 +481,12 @@ host_scopes = ["kv:write"]
         };
         assert!(!error.is_empty());
     }
+}
+
+#[cfg(test)]
+mod test_short_socket {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/short_socket.rs"
+    ));
 }

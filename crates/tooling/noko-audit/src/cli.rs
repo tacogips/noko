@@ -481,6 +481,15 @@ pub(crate) fn documented_commands(section: &str) -> Result<Vec<String>, AuditErr
             .ok_or_else(|| AuditError("malformed command table".into()))?;
         let mut spans = first_cell.split('`');
         let _prefix = spans.next();
+        // A flag table can contain additional code spans for defaults. None of
+        // those spans are commands, even if a default resembles a command.
+        if spans
+            .clone()
+            .next()
+            .is_some_and(|span| span.starts_with('-'))
+        {
+            continue;
+        }
         while let Some(span) = spans.next() {
             if spans.next().is_none() {
                 return Err(AuditError("unterminated command span".into()));
@@ -525,6 +534,11 @@ pub(crate) fn documented_commands(section: &str) -> Result<Vec<String>, AuditErr
 mod document_tests {
     use super::*;
     #[test]
+    fn skips_entire_option_rows_including_defaults() {
+        let section = "| `run <workflow>` | Run |\n| `--timeout <n>` (default `120000`), `--interval <n>` (default `1000`) | Options |\n";
+        assert_eq!(documented_commands(section).expect("commands"), ["cli:run"]);
+    }
+    #[test]
     fn pinned_command_document_expands_aliases_and_actions() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../design-docs/specs/command.md");
@@ -537,6 +551,11 @@ mod document_tests {
             .expect("next section")
             .0;
         let commands = documented_commands(section).expect("commands");
+        assert!(
+            !commands
+                .iter()
+                .any(|id| id == "cli:1000" || id == "cli:120000")
+        );
         for id in [
             "cli:voice devices",
             "cli:doctor storage",
@@ -598,7 +617,7 @@ pub(crate) fn documented_units(section: &str) -> Result<Vec<String>, AuditError>
             binaries += 1;
         }
     }
-    if units != 24 || binaries != 59 {
+    if units != 25 || binaries != 61 {
         return Err(AuditError(format!(
             "release catalog incomplete: {units} units, {binaries} binaries"
         )));
@@ -622,6 +641,8 @@ mod unit_tests {
             .0;
         let ids = documented_units(section).expect("units");
         for id in [
+            "binary:noko-pdf",
+            "binary:noko-pdf-reader",
             "unit:noko-google-documents",
             "binary:noko-google-docs-writer",
             "binary:noko-gmail-message-box",

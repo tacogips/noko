@@ -95,6 +95,7 @@ pub async fn serve(
     limits: ConnectionLimits,
     shutdown: CancellationToken,
 ) -> io::Result<()> {
+    let bound_port = Some(listener.local_addr()?.port());
     let maximum = limits.max_connections.max(1);
     let read_timeout = limits
         .request_read_timeout
@@ -112,7 +113,7 @@ pub async fn serve(
                     Ok(next) => next,
                     Err(error) => break Err(error),
                 };
-                tasks.spawn(serve_connection(stream, Peer::Tcp(peer), read_timeout, router.clone(), connections.child_token()));
+                tasks.spawn(serve_connection(stream, Peer::Tcp(peer), bound_port, read_timeout, router.clone(), connections.child_token()));
             }
         }
     };
@@ -132,6 +133,7 @@ pub async fn serve(
 async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     peer: Peer,
+    bound_port: Option<u16>,
     read_timeout: Duration,
     router: Router,
     cancelled: CancellationToken,
@@ -157,6 +159,7 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let io = TokioIo::new(PolicyIo::new(stream, prefix));
     let service = TowerToHyperService::new(router.layer(Extension(Connection {
         peer: peer.address(),
+        bound_port,
         deadline,
         cancelled,
     })));

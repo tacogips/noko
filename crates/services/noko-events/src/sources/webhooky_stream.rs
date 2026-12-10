@@ -43,6 +43,7 @@ pub struct WebhookySource {
     pub include_fetched: bool,
     pub read_only: bool,
     pub receipts: Option<Arc<crate::receipts::ReceiptLog>>,
+    pub event_root: Option<std::path::PathBuf>,
     pub runner: Arc<dyn EventStreamRunner>,
 }
 impl std::fmt::Debug for WebhookySource {
@@ -70,6 +71,9 @@ impl EventSource for WebhookySource {
         Box::pin(async move {
             let mut ingest = WebhookyIngest::new(self.id.clone(), self.include_fetched)
                 .with_receipts(self.receipts.clone());
+            if let Some(root) = &self.event_root {
+                ingest = ingest.with_persistence(root, self.receipts.clone())?;
+            }
             let mut backoff = Duration::from_secs(1);
             loop {
                 if cancel.is_cancelled() {

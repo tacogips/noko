@@ -16,6 +16,7 @@ mod loops;
 mod mutations;
 mod prune;
 mod resume;
+mod terminal;
 
 struct Command {
     top: TopLevel,
@@ -95,7 +96,7 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
             Token::LongFlag(name) => {
                 let option = format!("--{name}");
                 if !binding.contains(&option.as_str()) {
-                    return Err(UsageError(format!("unknown option: {option}")));
+                    return Err(unknown_option(&path, &option));
                 }
                 let boolean = matches!(
                     noko_surface::cli_option_arity(&path, &option),
@@ -114,6 +115,9 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
             }
             Token::AttachedValue { flag, value } => {
                 let option = format!("--{flag}");
+                if !binding.contains(&option.as_str()) && option == "--scope" {
+                    return Err(unknown_option(&path, &option));
+                }
                 if !binding.contains(&option.as_str())
                     || value.is_empty()
                     || matches!(
@@ -151,6 +155,13 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
         )));
     }
     Ok(Box::new(command))
+}
+fn unknown_option(path: &str, option: &str) -> UsageError {
+    if path == "noko session prune" && option == "--scope" {
+        UsageError(prune::SCOPE_REJECTED.into())
+    } else {
+        UsageError(format!("unknown option: {option}"))
+    }
 }
 pub(crate) fn help(top: TopLevel) -> &'static str {
     match top {

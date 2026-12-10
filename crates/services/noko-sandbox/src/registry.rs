@@ -52,12 +52,23 @@ enum RegistryDefault {
     Runtime(Registration),
 }
 
+/// Podman cgroup selection configured by the operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CgroupManager {
+    Systemd,
+    Cgroupfs,
+    /// Requires resolution by the composition root before execution.
+    Auto,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Registration {
     runtime: ContainerRuntime,
     image: String,
     runner_path: Option<PathBuf>,
+    cgroup_manager: Option<CgroupManager>,
 }
 
 impl ContainerRegistry {
@@ -155,11 +166,47 @@ impl ContainerRegistry {
                 runner_path,
             }) => {
                 let profile = self.profile(name)?;
-                inventory.resolve(
-                    profile.runtime,
-                    image.as_deref().or(Some(&profile.image)),
-                    runner_path.as_deref().or(profile.runner_path.as_deref()),
-                )
+                inventory
+                    .resolve(
+                        profile.runtime,
+                        image.as_deref().or(Some(&profile.image)),
+                        runner_path.as_deref().or(profile.runner_path.as_deref()),
+                    )
+                    .map(|mut resolved| {
+                        resolved.cgroup_manager = profile.cgroup_manager;
+                        resolved
+                    })
+            }
+        }
+    }
+
+    /// The runtime a selection names, decided without any inventory, so that
+    /// engine problems can be reported before runners and images are looked up.
+    /// `None` means the selection is incomplete; resolution reports why.
+    #[must_use]
+    pub fn selected_runtime(
+        &self,
+        selection: &ContainerSelection,
+        env: &EnvMap,
+    ) -> Option<ContainerRuntime> {
+        let profile = |name: &str| self.profile(name).ok().map(|target| target.runtime);
+        match selection {
+            ContainerSelection::Concrete(ContainerTarget::Runtime { runtime, .. }) => {
+                Some(*runtime)
+            }
+            ContainerSelection::Concrete(ContainerTarget::Profile { name, .. }) => profile(name),
+            ContainerSelection::Default => {
+                // The same precedence as `resolve_default`.
+                if let Some(name) = env.get(DEFAULT_PROFILE) {
+                    return profile(name);
+                }
+                if let Some(value) = env.get(DEFAULT_RUNTIME) {
+                    return ContainerRuntime::parse(value);
+                }
+                match self.default.as_ref()? {
+                    RegistryDefault::Runtime(target) => Some(target.runtime),
+                    RegistryDefault::Profile(name) => profile(name),
+                }
             }
         }
     }
@@ -200,11 +247,16 @@ impl ContainerRegistry {
                     "profile and runtime select different runtimes",
                 ));
             }
-            return inventory.resolve(
-                profile.runtime,
-                image.or(Some(&profile.image)),
-                profile.runner_path.as_deref(),
-            );
+            return inventory
+                .resolve(
+                    profile.runtime,
+                    image.or(Some(&profile.image)),
+                    profile.runner_path.as_deref(),
+                )
+                .map(|mut resolved| {
+                    resolved.cgroup_manager = profile.cgroup_manager;
+                    resolved
+                });
         }
 
         let stored = match self.default.as_ref() {
@@ -225,12 +277,22 @@ impl ContainerRegistry {
             .or(same_runtime.map(|target| target.image.as_str()))
             .ok_or(ContainerError::InvalidDefaultEnvironment(DEFAULT_IMAGE))?;
         let runner = same_runtime.and_then(|target| target.runner_path.as_deref());
-        inventory.resolve(runtime, Some(image), runner)
+        inventory
+            .resolve(runtime, Some(image), runner)
+            .map(|mut resolved| {
+                resolved.cgroup_manager = same_runtime.and_then(|target| target.cgroup_manager);
+                resolved
+            })
     }
 }
 
 impl Registration {
     fn validate(&self) -> Result<(), ContainerError> {
+        if self.cgroup_manager.is_some() && self.runtime != ContainerRuntime::Podman {
+            return Err(ContainerError::InvalidRegistry(
+                "cgroup manager requires podman",
+            ));
+        }
         if !valid_image(&self.image) {
             return Err(ContainerError::InvalidRegistry("image"));
         }

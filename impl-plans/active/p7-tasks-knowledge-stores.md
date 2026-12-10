@@ -1,9 +1,9 @@
 # Phase 7 Native Tasks (`monja`) and Knowledge (`kaiba`) Stores Implementation Plan
 
-**Status**: In Progress (core store and search delivered; extension scope remains)
-**Design Reference**: [design-bot-drone-orchestration.md](../../design-docs/specs/design-bot-drone-orchestration.md) (§§1.1, 1.3, 4.4, 6.1, 10), [decisions.md](../../design-docs/specs/decisions.md) (`D17`, `D19`, `D21`, `D25`)
+**Status**: In Progress
+**Design Reference**: [design-bot-drone-orchestration.md](../../design-docs/specs/design-bot-drone-orchestration.md) (§§1.1, 1.3, 4.4, 5, 6.1, 8, 10), [decisions.md](../../design-docs/specs/decisions.md) (`D17`, `D19`, `D21`, `D25`, `D29`)
 **Created**: 2026-12-01
-**Last Updated**: 2026-12-02
+**Last Updated**: 2026-12-05
 
 ---
 
@@ -22,7 +22,7 @@ Implement two local-first SQLite domain crates natively in `noko` without legacy
 
 ---
 
-Ratified decisions: AMB-11 uses synchronous store and registry traits, reserving async for subprocess and HTTP calls. AMB-12 uses UUID v7 IDs. AMB-13 uses tantivy and an in-crate CJK bigram analyzer behind a Tokenizer seam; lindera is deferred pending an approved vendored dictionary. AMB-14 makes SQLite the source of truth and tantivy the sole text index, with no FTS5. AMB-15 deduplicates by (library, notebook, topic, normalized title slug): only Ai-provenance, non-read-only notes may be updated, and only when expected_revision matches. TK1–TK4, store-side TK5 and TK6 ship as default-member libraries in core; store CLI ships in extension waves. `noko task` remains the Work Runtime command (AMB-02 ratified).
+Ratified decisions: AMB-11 uses synchronous store and registry traits, reserving async for subprocess and HTTP calls; D-P7-W10-SYNC applies AMB-11 to the D29 TaskStore primitives below: these store methods are synchronous, with each mutation using BEGIN IMMEDIATE. AMB-12 uses UUID v7 IDs. AMB-13 uses tantivy and an in-crate CJK bigram analyzer behind a Tokenizer seam; lindera is deferred pending an approved vendored dictionary. AMB-14 makes SQLite the source of truth and tantivy the sole text index, with no FTS5. AMB-15 deduplicates by (library, notebook, topic, normalized title slug): only Ai-provenance, non-read-only notes may be updated, and only when expected_revision matches. TK1–TK4, store-side TK5 and TK6 ship as default-member libraries in core; store CLI ships in extension waves. `noko task` remains the Work Runtime command (AMB-02 ratified).
 
 P7-03b architect decision: distillation returns `SkippedProtected` for an existing System-provenance knowledge note, including a writable one. This deliberately favors preserving the existing note over creating another matching note. The `note_attachments` link API is deferred to the extension wave.
 
@@ -32,10 +32,11 @@ P7-03b architect decision: distillation returns `SkippedProtected` for an existi
 |----|-------------|------------|----------------|--------|
 | TK1 | `noko-tasks` core types, Topic/WorkItem schema, cycle-free tree & multi-location | `noko-sqlitex`, `noko-clock` | Yes | Complete |
 | TK2 | `noko-tasks` Kanban/List projection, threaded comments & Drone/Knowledge links | TK1 | No | Complete |
+| TK2-D29 | Autonomous pull-queue store primitives and migration | TK2 | No | In Progress (P7-BD9A-STORE) |
 | TK3 | `noko-knowledge` Libraries/Notebooks/Notes schema, ontology tags, provenance & links | `noko-sqlitex`, `noko-fsafe`, `noko-redact` | Yes | Complete |
 | TK4 | Embedded pure-Rust search engine (`tantivy` + CJK bigram analyzer on-disk `MmapDirectory` + PageRank fusion) indexing both `noko-tasks` and `noko-knowledge` | TK1, TK3 | No | Complete |
-| TK5 | `noko-knowledge` `chat-log` archival, deduplicated category distillation store APIs for Bots and Drones; CLI surfaces belong to extension waves | TK2, TK4 | No | Store APIs complete; CLI extension scope pending |
-| TK6 | Cross-store integration tests, index rebuild determinism & Lean 4 differential vectors (`TaskKnowledgeModel`) | TK5 | No | Cross-store, rebuild and vectors verified; remaining scope pending review |
+| TK5 (P7-E24/P7-E25/P7-E26) | `noko-knowledge` `chat-log` archival, deduplicated category distillation store APIs for Bots and Drones; CLI surfaces belong to extension waves | TK2, TK4 | No | Store APIs complete; CLI extension scope pending |
+| TK6 (P7-E02/P7-E52/P7-E90) | Cross-store integration tests, index rebuild determinism & Lean 4 differential vectors (`TaskKnowledgeModel`) | TK5 | No | Cross-store, rebuild and vectors verified; remaining scope pending review |
 
 ---
 
@@ -53,7 +54,9 @@ pub struct TopicId(pub String);      // canonical slug: "topic:noko"
 pub struct WorkItemId(pub String);   // ULID
 
 pub enum WorkItemKind { Topic, Folder, Project, Task }
-pub enum KanbanStatus { Backlog, Todo, InProgress, WaitingUser, Review, Done, Cancelled }
+pub enum KanbanStatus { Proposed, Backlog, Todo, InProgress, WaitingUser, PendingReview, ApprovedForMerge, VerifyingIntegration, Blocked, Done, Cancelled }
+pub enum TaskOrigin { Planned, Discovery { cycle: u32, drone_id: String } }
+pub struct TaskLease { pub drone_id: String, pub attempt_epoch: u64, pub leased_until_ms: i64 }
 pub enum WorkspaceSyncMode { PreSyncedCheckout, GitRemoteRef, GitBundleDelta }
 
 pub enum TopicKind { GitRepo { root_path: PathBuf, default_remote: Option<String>, sync_mode: WorkspaceSyncMode }, Project { root_path: Option<PathBuf> }, General }
@@ -77,8 +80,27 @@ pub trait TaskStore: Send + Sync {
     fn promote_comment_to_subtask(&self, comment: &CommentId) -> Result<WorkItem, TaskError>;
     fn link_drone(&self, item: &WorkItemId, drone_id: &str) -> Result<(), TaskError>;
     fn link_note(&self, item: &WorkItemId, note_id: &str) -> Result<(), TaskError>;
+    // D29 autonomous pull-queue, SHA-bound review gate & two-phase merge primitives (BEGIN IMMEDIATE)
+    fn configure_task(&self, id: &WorkItemId, scheduling: TaskScheduling) -> Result<(), TaskError>;
+    fn claim_next_task(&self, req: ClaimTaskRequest) -> Result<Option<ClaimedWorkItem>, TaskError>;
+    fn mark_dispatched(&self, item: &WorkItemId, drone_id: &str, epoch: u64) -> Result<(), TaskError>;
+    fn release_claim(&self, item: &WorkItemId, drone_id: &str, epoch: u64) -> Result<(), TaskError>;
+    fn renew_lease(&self, item: &WorkItemId, drone_id: &str, epoch: u64, leased_until_ms: i64) -> Result<(), TaskError>;
+    fn expire_leases(&self, topic: &TopicId, now_ms: i64, drain: OutboxDrainToken) -> Result<Vec<WorkItemId>, TaskError>;
+    fn submit_for_review(&self, item: &WorkItemId, drone_id: &str, epoch: u64, head_sha: &str) -> Result<(), TaskError>;
+    fn claim_next_review(&self, topic: &TopicId, reviewer_id: &str, lease_until_ms: i64) -> Result<Option<ReviewClaim>, TaskError>;
+    fn record_review_outcome(&self, item: &WorkItemId, epoch: u64, reviewer_id: &str, verdict: ReviewVerdict) -> Result<KanbanStatus, TaskError>;
+    fn record_merge_intent(&self, intent: MergeIntentRecord) -> Result<(), TaskError>;
+    fn record_merge_outcome(&self, item: &WorkItemId, epoch: u64, outcome: MergeOutcome) -> Result<KanbanStatus, TaskError>;
+    fn abort_merge_intent(&self, item: &WorkItemId, epoch: u64) -> Result<(), TaskError>;
+    fn approve_proposed_item(&self, item: &WorkItemId, conflict_zones: Vec<String>, approval_digest: &str) -> Result<(), TaskError>;
+    fn file_discovered_item(&self, req: DiscoveredItemRequest) -> Result<Option<WorkItem>, TaskError>; // Proposed, approved = false, structural dedup across all statuses
+    fn find_topic_item(&self, config: &TopicId) -> Result<Option<WorkItem>, TaskError>;
+    fn list_items(&self, status: Option<KanbanStatus>) -> Result<Vec<WorkItem>, TaskError>;
 }
 ```
+
+The merge outcome set includes `RegressionPassed`. Review, approval and merge-intent methods are implemented; production orchestration and outbox authority remain in progress.
 
 **Invariants**:
 - Parent-child graph MUST remain strictly acyclic (`move_item` / `add_location` rejects any ancestor cycle with `TaskError::CycleDetected`).
@@ -167,3 +189,47 @@ pub trait KnowledgeStore: Send + Sync {
 ## 2026-12-02 evidence reconciliation
 
 TK1–TK2: `target/IMPL-07/evidence/P7-02/nextest.log` (14 passed), plus `P7-30/`, `P7-30b/` and `P7-30c/`. TK3 and store-side TK5: `P7-03/nextest.log` and `P7-03b/nextest.log` (14 passed), including distillation. TK4: `P7-12/nextest.log`, `P7-12b/noko-search-nextest.log` and `P7-12c/noko-search-nextest.log` cover Tantivy and CJK analysis. TK6 cross-store integration, index rebuild and differential vectors are covered by `P7-30/`, `P7-30b/` and `P7-30c/manifest.md`. Workspace gate evidence is in `P7-90/` and `P7-90-FIX1/` under `target/IMPL-07/evidence/`; broad criteria remain open where not individually established. Deferred to IMPL-11: GitRemoteRef synchronization, remote multi-client Main Bot access, non-CLI escalation channels, and declarative Sub tool setup. Lindera awaits an approved vendored dictionary.
+
+## Phase 7 extension mapping (2026-12-04)
+
+**TK5**: P7-E24/P7-E25/P7-E26, **TK6**: P7-E02/P7-E52/P7-E90. Composition belongs to the root package: `src/composition/{drones,bots,mesh,stores,relevance}.rs`. Extension implementation and the P7-E90 gate remain pending.
+
+## P7-E90-IMPL progress (2026-12-04)
+
+E90 implementation review leaves task, knowledge, search and board carry-overs open pending implementation and targeted verification. Static scan evidence: `target/IMPL-07/evidence/P7-E90-IMPL/static.log`. The quiescent P7-E90-GATE is separate and remains pending.
+
+## P7-E90-A progress (2026-12-04)
+
+Task topic updates now distinguish missing topics and reject kind changes. Knowledge note validation rejects reserved owner topics, and chat-log archival uses a stable thread identity for retries. Task and knowledge nextest, strict clippy, and format checks passed with exit 0; see `target/IMPL-07/evidence/P7-E90-A/tasks-knowledge-nextest.log`, `tasks-knowledge-clippy.log`, and `tasks-knowledge-fmt-check.log`. Remaining E90 carry-overs and the separate gate are not complete.
+
+Search documentation now describes the local-owner facet, and a delegated topic-only regression excludes topicless notes. Search nextest passed; see `target/IMPL-07/evidence/P7-E90-A/search-nextest.log` (exit 0).
+
+## P7-E90-GATE progress (2026-12-04)
+
+The quiescent gate checks passed, including workspace build, strict Clippy, locked offline nextest, extension and merge-gate tests, Hakari, audit, architecture, static checks, and both 20-run stress checks. Formal verification and formal registry, manifest, and replay checks passed after scoped coverage exclusions; see `target/IMPL-07/P7-E90/formal-review-repair-final.log` and `formal-registry-manifest-replay-verified.log`. Evidence and remaining follow-ups are recorded in `target/IMPL-07/nonblocking.md`; this gate does not complete outstanding feature or cross-platform parity work.
+
+## P7-BD9A-STORE progress (2026-12-05)
+
+D-P7-W10-SYNC aligns the D29 TaskStore signatures with synchronous store traits under AMB-11. The store primitives and additive migration were implemented; locked offline package nextest passed 33 tests and strict clippy passed (exit 0; `target/IMPL-07/evidence/P7-BD9A-STORE/nextest.log` and `clippy.log`). TK2-D29 remains in progress: the outbox drain token is not yet tied to an authority, and review and approval operations are not implemented. Review and merge-integrator orchestration remain separate BD9 work.
+
+### Session: 2026-12-05 — P7-BD9A-STORE review repair
+
+Added coverage for stale-base preservation, successful merge and regression, regression retry exhaustion, and invalid merge transitions. Added mechanical CLI status mappings for the expanded status enum. Locked offline `noko-tasks` nextest passed 37 tests and strict clippy passed; logs are under `target/IMPL-07/evidence/P7-BD9A-STORE/`. TK2-D29 remains in progress pending the outbox authority and adjacent review and merge orchestration.
+
+Root `noko` check and strict clippy passed, as did all 11 focused board tests after updating the expected lanes. The full root nextest rerun failed in `cli_serve::default_server_overview_tracks_live_instance_inventory` with a symbolic-link catalog error (549 passed, 1 failed, 261 not run, 7 skipped); see `noko-nextest-final.log` in the same evidence directory.
+
+### Session: 2026-12-05 — P7-BD9A-STORE claim parity review
+
+Expanded claim-policy coverage for whole-repository zone locks, dependency gating, rotation and task caps, and concurrent overlapping-zone claims. Locked offline nextest passed 41 tests and strict clippy passed (exit 0; `target/IMPL-07/evidence/P7-BD9A-STORE/nextest.log` and `clippy.log`). A zero retirement threshold is rejected as invalid input; Lean models it as an unclaimable request. TK2-D29 remains in progress for the outbox authority and adjacent review and merge orchestration.
+
+### Session: 2026-12-05 — P7-BD9B-MERGE store work
+
+Added a single PendingReview state with an additive migration of legacy Review rows. The store now provides transactional review claims and outcomes, proposal approval, merge intent recording, lookup and abort, with epoch and candidate fencing. A matching SHA or integrator-supplied patch-match assertion is required for a merged outcome; independently authenticated patch evidence remains open. TK2-D29 remains in progress pending the outbox authority and production orchestration.
+
+### Session: 2026-12-05 — P7-BD9B-MERGE review repair
+
+Cancellation and unblocking remove stale merge intents transactionally; the integrator rechecks approval before updating the ref, and a patch mismatch returns the task to PendingReview. Integration tests cover hook suppression, cancellation, conflict, test-gate failure and pre-update recovery. A concurrent cancellation between the approval check and ref update remains open: full fencing requires a shared durable coordination and recovery protocol across the store and Git. TK2-D29 remains in progress.
+
+### Session: 2026-12-05 — P7-BD9B-MERGE cancellation fencing
+
+Superseding the preceding cancellation approach, status transitions now reject cancellation or unblocking while an intent exists. The integrator coordinates intent creation, cancellation and recovery with the topic lock, recording an already-landed candidate as merged before allowing further transitions. TK2-D29 remains in progress pending production orchestration and outbox authority.

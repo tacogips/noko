@@ -21,11 +21,13 @@ pub mod plugin_release;
 pub mod pluginverify;
 pub mod publish;
 pub mod registries;
+pub mod release_sign;
 pub mod runner;
 pub mod scanner;
 pub mod search;
 pub mod skills;
 pub mod store_lock;
+pub mod trust_root;
 
 #[cfg(unix)]
 mod checked_file;

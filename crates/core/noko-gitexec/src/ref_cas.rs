@@ -5,6 +5,12 @@ use noko_procrun::{CommandSpec, RunResult};
 
 /// Attempt one exact-old-value ref update through the caller's custody port.
 ///
+/// The transaction cannot also `symref-verify HEAD`: Git adds its own HEAD
+/// reflog update when HEAD names the updated branch, and rejects the pair as
+/// multiple updates of one ref. The caller must observe that HEAD names the
+/// journaled branch before and after this call; a switch in between still moves
+/// only that branch, from its expected parent, and the later observation fails.
+///
 /// A successful result still requires independent tokened reflog and parent
 /// verification before publishing an index. The host must also exclude concurrent
 /// symbolic-ref replacement of the branch; `--no-deref` prevents updating its
@@ -49,9 +55,6 @@ pub fn attempt_ref_cas(
     let mut stdin = Vec::new();
     for field in [
         "start".to_owned(),
-        "option no-deref".to_owned(),
-        "symref-verify HEAD".to_owned(),
-        journal.branch.clone(),
         "option no-deref".to_owned(),
         format!("update {}", journal.branch),
         journal.candidate.clone(),

@@ -1,0 +1,360 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-p11-antigravity-run",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"activationState\":{\"wrappedValue\":\"active\"},\"diagnostics\":[],\"mutable\":false,\"nodeValidationResults\":[],\"provenance\":{\"wrappedValue\":\"immutable\"},\"sourceKind\":\"workflow\",\"sourceScope\":\"direct\",\"valid\":true,\"workflowDirectory\":\"${fixture}\\/shared\\/antigravity-run\",\"workflowId\":\"antigravity-run\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "activationState": {
+              "wrappedValue": "active"
+            },
+            "diagnostics": [],
+            "mutable": false,
+            "nodeValidationResults": [],
+            "provenance": {
+              "wrappedValue": "immutable"
+            },
+            "sourceKind": "workflow",
+            "sourceScope": "direct",
+            "valid": true,
+            "workflowDirectory": "${fixture}/shared/antigravity-run",
+            "workflowId": "antigravity-run"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"exitCode\":0,\"nodeExecutions\":1,\"recovery\":{\"attemptNumber\":1,\"childSessionIds\":[],\"entryMode\":\"run\",\"inputReusePolicy\":\"fresh-input\",\"preservedFailureEvidenceRefs\":[],\"reason\":\"initial run\"},\"rootOutput\":{\"text\":\"--output-format stream-json --model gemini-4-neon --disable-slash-commands --effort high --sandbox --dangerously-skip-permissions --synthetic-policy --synthetic-variable -p\"},\"session\":{\"createdAt\":\"2026-12-10T05:23:57Z\",\"currentStepId\":\"worker\",\"definitionSource\":{\"digest\":\"718b0f8d0156ab960cb96147e6ca6b580299687cb482294c6e83dbcd16f18556\",\"kind\":\"file\",\"sourcePath\":\"${fixture}\\/shared\\/antigravity-run\",\"sourceScope\":\"direct\",\"workflowName\":\"antigravity-run\"},\"effectiveStepBudget\":4,\"entryStepId\":\"worker\",\"executions\":[{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T05:23:57Z\",\"isRootOutput\":true,\"payload\":{\"text\":\"--output-format stream-json --model gemini-4-neon --disable-slash-commands --effort high --sandbox --dangerously-skip-permissions --synthetic-policy --synthetic-variable -p\"},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"gemini-4-neon\",\"provider\":\"antigravity\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"antigravity-agent\",\"backendEventCount\":5,\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:23:57Z\",\"executionId\":\"worker-attempt-1-exec-1\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"2e71af8487a5926e65b9faa5365633860889465f506e8bb33be9b9e0dc435562\",\"payloadDigest\":\"a26206c063b78ab781628feef5b5aaa56a6e7d4129d579d1168f08381abcc5fa\",\"variablesDigest\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"workflowDigest\":\"49e51b07a6df5f597db535a597655e7e92b605172bad34d38f457f97fe6fc422\"},\"arguments\":{},\"freshPromptText\":\"Return the synthetic result.\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"worker\",\"workflowExecutionId\":\"antigravity-run-session-1\"},\"antigravityAdditionalArgs\":[\"--synthetic-variable\"],\"availableMemories\":{\"node\":[],\"workflow\":[]},\"memoryCommandHelp\":\"\",\"nodeId\":\"worker\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"worker\",\"workflowExecutionId\":\"antigravity-run-session-1\"}},\"workflowDescription\":\"Synthetic antigravity-agent step.\",\"workflowId\":\"antigravity-run\"},\"promptText\":\"Return the synthetic result.\",\"resumedPromptText\":\"Return the synthetic result.\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[],\\\"messages\\\":[],\\\"sourceStepIds\\\":[],\\\"stepId\\\":\\\"worker\\\",\\\"workflowExecutionId\\\":\\\"antigravity-run-session-1\\\"}}\"},\"lastBackendEventAt\":\"2026-12-10T05:23:57Z\",\"lastBackendEventType\":\"stop\",\"nodeId\":\"worker\",\"recentBackendEvents\":[{\"at\":\"2026-12-10T05:23:57Z\",\"channel\":\"tool\",\"eventType\":\"tool_call\",\"sequence\":1},{\"at\":\"2026-12-10T05:23:57Z\",\"channel\":\"assistant\",\"content\":\"--output-format stream-json --model gemini-4-neon --disable-slash-commands --effort high --sandbox --dangerously-skip-permissions --synthetic-policy --synthetic-variable -p\",\"eventType\":\"agent_message_chunk\",\"sequence\":2},{\"at\":\"2026-12-10T05:23:57Z\",\"channel\":\"usage\",\"eventType\":\"usage_update\",\"sequence\":3},{\"at\":\"2026-12-10T05:23:57Z\",\"channel\":\"lifecycle\",\"eventType\":\"reported_model\",\"sequence\":4},{\"at\":\"2026-12-10T05:23:57Z\",\"channel\":\"lifecycle\",\"eventType\":\"stop\",\"sequence\":5}],\"status\":\"completed\",\"stepId\":\"worker\",\"streamedResponseText\":\"--output-format stream-json --model gemini-4-neon --disable-slash-commands --effort high --sandbox --dangerously-skip-permissions --synthetic-policy --synthetic-variable -p\",\"updatedAt\":\"2026-12-10T05:23:57Z\",\"usage\":{\"inputTokens\":7,\"outputTokens\":3,\"providerRaw\":{},\"totalTokens\":42}}],\"instanceConfiguration\":{},\"instanceIdentity\":\"default\",\"instanceKind\":\"default\",\"reviewFindings\":[],\"rootSessionId\":\"antigravity-run-session-1\",\"sessionId\":\"antigravity-run-session-1\",\"status\":\"completed\",\"updatedAt\":\"2026-12-10T05:23:57Z\",\"workflowId\":\"antigravity-run\"},\"status\":\"completed\",\"transitions\":0,\"workflowId\":\"antigravity-run\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "exitCode": 0,
+            "nodeExecutions": 1,
+            "recovery": {
+              "attemptNumber": 1,
+              "childSessionIds": [],
+              "entryMode": "run",
+              "inputReusePolicy": "fresh-input",
+              "preservedFailureEvidenceRefs": [],
+              "reason": "initial run"
+            },
+            "rootOutput": {
+              "text": "--output-format stream-json --model gemini-4-neon --disable-slash-commands --effort high --sandbox --dangerously-skip-permissions --synthetic-policy --synthetic-variable -p"
+            },
+            "session": {
+              "createdAt": "2026-12-10T05:23:57Z",
+              "currentStepId": "worker",
+              "definitionSource": {
+                "digest": "718b0f8d0156ab960cb96147e6ca6b580299687cb482294c6e83dbcd16f18556",
+                "kind": "file",
+                "sourcePath": "${fixture}/shared/antigravity-run",
+                "sourceScope": "direct",
+                "workflowName": "antigravity-run"
+              },
+              "effectiveStepBudget": 4,
+              "entryStepId": "worker",
+              "executions": [
+                {
+                  "acceptedOutput": {
+                    "acceptedAt": "2026-12-10T05:23:57Z",
+                    "isRootOutput": true,
+                    "payload": {
+                      "text": "--output-format stream-json --model gemini-4-neon --disable-slash-commands --effort high --sandbox --dangerously-skip-permissions --synthetic-policy --synthetic-variable -p"
+                    },
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "adapterOutput": {
+                    "completionPassed": true,
+                    "model": "gemini-4-neon",
+                    "provider": "antigravity",
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "attempt": 1,
+                  "backend": "antigravity-agent",
+                  "backendEventCount": 5,
+                  "backendWorkingDirectory": "${fixture}",
+                  "createdAt": "2026-12-10T05:23:57Z",
+                  "executionId": "worker-attempt-1-exec-1",
+                  "inputSnapshot": {
+                    "_rielaHistoryContract": {
+                      "inputDigest": "2e71af8487a5926e65b9faa5365633860889465f506e8bb33be9b9e0dc435562",
+                      "payloadDigest": "a26206c063b78ab781628feef5b5aaa56a6e7d4129d579d1168f08381abcc5fa",
+                      "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                      "workflowDigest": "49e51b07a6df5f597db535a597655e7e92b605172bad34d38f457f97fe6fc422"
+                    },
+                    "arguments": {},
+                    "freshPromptText": "Return the synthetic result.",
+                    "mergedVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [],
+                        "messages": [],
+                        "sourceStepIds": [],
+                        "stepId": "worker",
+                        "workflowExecutionId": "antigravity-run-session-1"
+                      },
+                      "antigravityAdditionalArgs": [
+                        "--synthetic-variable"
+                      ],
+                      "availableMemories": {
+                        "node": [],
+                        "workflow": []
+                      },
+                      "memoryCommandHelp": "",
+                      "nodeId": "worker",
+                      "nodeKind": "worker",
+                      "runtimeVariables": {
+                        "_rielaInput": {
+                          "communicationIds": [],
+                          "messages": [],
+                          "sourceStepIds": [],
+                          "stepId": "worker",
+                          "workflowExecutionId": "antigravity-run-session-1"
+                        }
+                      },
+                      "workflowDescription": "Synthetic antigravity-agent step.",
+                      "workflowId": "antigravity-run"
+                    },
+                    "promptText": "Return the synthetic result.",
+                    "resumedPromptText": "Return the synthetic result.",
+                    "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"worker\",\"workflowExecutionId\":\"antigravity-run-session-1\"}}"
+                  },
+                  "lastBackendEventAt": "2026-12-10T05:23:57Z",
+                  "lastBackendEventType": "stop",
+                  "nodeId": "worker",
+                  "recentBackendEvents": [
+                    {
+                      "at": "2026-12-10T05:23:57Z",
+                      "channel": "tool",
+                      "eventType": "tool_call",
+                      "sequence": 1
+                    },
+                    {
+                      "at": "2026-12-10T05:23:57Z",
+                      "channel": "assistant",
+                      "content": "--output-format stream-json --model gemini-4-neon --disable-slash-commands --effort high --sandbox --dangerously-skip-permissions --synthetic-policy --synthetic-variable -p",
+                      "eventType": "agent_message_chunk",
+                      "sequence": 2
+                    },
+                    {
+                      "at": "2026-12-10T05:23:57Z",
+                      "channel": "usage",
+                      "eventType": "usage_update",
+                      "sequence": 3
+                    },
+                    {
+                      "at": "2026-12-10T05:23:57Z",
+                      "channel": "lifecycle",
+                      "eventType": "reported_model",
+                      "sequence": 4
+                    },
+                    {
+                      "at": "2026-12-10T05:23:57Z",
+                      "channel": "lifecycle",
+                      "eventType": "stop",
+                      "sequence": 5
+                    }
+                  ],
+                  "status": "completed",
+                  "stepId": "worker",
+                  "streamedResponseText": "--output-format stream-json --model gemini-4-neon --disable-slash-commands --effort high --sandbox --dangerously-skip-permissions --synthetic-policy --synthetic-variable -p",
+                  "updatedAt": "2026-12-10T05:23:57Z",
+                  "usage": {
+                    "inputTokens": 7,
+                    "outputTokens": 3,
+                    "providerRaw": {},
+                    "totalTokens": 42
+                  }
+                }
+              ],
+              "instanceConfiguration": {},
+              "instanceIdentity": "default",
+              "instanceKind": "default",
+              "reviewFindings": [],
+              "rootSessionId": "antigravity-run-session-1",
+              "sessionId": "antigravity-run-session-1",
+              "status": "completed",
+              "updatedAt": "2026-12-10T05:23:57Z",
+              "workflowId": "antigravity-run"
+            },
+            "status": "completed",
+            "transitions": 0,
+            "workflowId": "antigravity-run"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"currentStepId\":\"worker\",\"executionCount\":1,\"executions\":[{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T05:23:57Z\",\"isRootOutput\":true,\"payload\":{\"text\":\"--output-format stream-json --model gemini-4-neon --disable-slash-commands --effort high --sandbox --dangerously-skip-permissions --synthetic-policy --synthetic-variable -p\"},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"gemini-4-neon\",\"provider\":\"antigravity\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"antigravity-agent\",\"backendEventCount\":5,\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:23:57Z\",\"executionId\":\"worker-attempt-1-exec-1\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"2e71af8487a5926e65b9faa5365633860889465f506e8bb33be9b9e0dc435562\",\"payloadDigest\":\"a26206c063b78ab781628feef5b5aaa56a6e7d4129d579d1168f08381abcc5fa\",\"variablesDigest\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"workflowDigest\":\"49e51b07a6df5f597db535a597655e7e92b605172bad34d38f457f97fe6fc422\"},\"arguments\":{},\"freshPromptText\":\"Return the synthetic result.\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"worker\",\"workflowExecutionId\":\"${step:1:/session/sessionId}\"},\"antigravityAdditionalArgs\":[\"--synthetic-variable\"],\"availableMemories\":{\"node\":[],\"workflow\":[]},\"memoryCommandHelp\":\"\",\"nodeId\":\"worker\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"worker\",\"workflowExecutionId\":\"${step:1:/session/sessionId}\"}},\"workflowDescription\":\"Synthetic antigravity-agent step.\",\"workflowId\":\"antigravity-run\"},\"promptText\":\"Return the synthetic result.\",\"resumedPromptText\":\"Return the synthetic result.\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[],\\\"messages\\\":[],\\\"sourceStepIds\\\":[],\\\"stepId\\\":\\\"worker\\\",\\\"workflowExecutionId\\\":\\\"${step:1:/session/sessionId}\\\"}}\"},\"lastBackendEventAt\":\"2026-12-10T05:23:57Z\",\"lastBackendEventType\":\"stop\",\"nodeId\":\"worker\",\"recentBackendEvents\":[{\"at\":\"2026-12-10T05:23:57Z\",\"channel\":\"tool\",\"eventType\":\"tool_call\",\"sequence\":1},{\"at\":\"2026-12-10T05:23:57Z\",\"channel\":\"assistant\",\"content\":\"--output-format stream-json --model gemini-4-neon --disable-slash-commands --effort high --sandbox --dangerously-skip-permissions --synthetic-policy --synthetic-variable -p\",\"eventType\":\"agent_message_chunk\",\"sequence\":2},{\"at\":\"2026-12-10T05:23:57Z\",\"channel\":\"usage\",\"eventType\":\"usage_update\",\"sequence\":3},{\"at\":\"2026-12-10T05:23:57Z\",\"channel\":\"lifecycle\",\"eventType\":\"reported_model\",\"sequence\":4},{\"at\":\"2026-12-10T05:23:57Z\",\"channel\":\"lifecycle\",\"eventType\":\"stop\",\"sequence\":5}],\"status\":\"completed\",\"stepId\":\"worker\",\"streamedResponseText\":\"--output-format stream-json --model gemini-4-neon --disable-slash-commands --effort high --sandbox --dangerously-skip-permissions --synthetic-policy --synthetic-variable -p\",\"updatedAt\":\"2026-12-10T05:23:57Z\",\"usage\":{\"inputTokens\":7,\"outputTokens\":3,\"providerRaw\":{},\"totalTokens\":42}}],\"instanceConfiguration\":{},\"instanceIdentity\":\"default\",\"instanceKind\":\"default\",\"lastCompletedStepId\":\"worker\",\"loopEvidenceRecorded\":false,\"reviewFindingCount\":0,\"reviewFindings\":[],\"rootSessionId\":\"${step:1:/session/sessionId}\",\"sessionId\":\"${step:1:/session/sessionId}\",\"status\":\"completed\",\"workflowName\":\"antigravity-run\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "currentStepId": "worker",
+            "executionCount": 1,
+            "executions": [
+              {
+                "acceptedOutput": {
+                  "acceptedAt": "2026-12-10T05:23:57Z",
+                  "isRootOutput": true,
+                  "payload": {
+                    "text": "--output-format stream-json --model gemini-4-neon --disable-slash-commands --effort high --sandbox --dangerously-skip-permissions --synthetic-policy --synthetic-variable -p"
+                  },
+                  "when": {
+                    "always": true
+                  }
+                },
+                "adapterOutput": {
+                  "completionPassed": true,
+                  "model": "gemini-4-neon",
+                  "provider": "antigravity",
+                  "when": {
+                    "always": true
+                  }
+                },
+                "attempt": 1,
+                "backend": "antigravity-agent",
+                "backendEventCount": 5,
+                "backendWorkingDirectory": "${fixture}",
+                "createdAt": "2026-12-10T05:23:57Z",
+                "executionId": "worker-attempt-1-exec-1",
+                "inputSnapshot": {
+                  "_rielaHistoryContract": {
+                    "inputDigest": "2e71af8487a5926e65b9faa5365633860889465f506e8bb33be9b9e0dc435562",
+                    "payloadDigest": "a26206c063b78ab781628feef5b5aaa56a6e7d4129d579d1168f08381abcc5fa",
+                    "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                    "workflowDigest": "49e51b07a6df5f597db535a597655e7e92b605172bad34d38f457f97fe6fc422"
+                  },
+                  "arguments": {},
+                  "freshPromptText": "Return the synthetic result.",
+                  "mergedVariables": {
+                    "_rielaInput": {
+                      "communicationIds": [],
+                      "messages": [],
+                      "sourceStepIds": [],
+                      "stepId": "worker",
+                      "workflowExecutionId": "${step:1:/session/sessionId}"
+                    },
+                    "antigravityAdditionalArgs": [
+                      "--synthetic-variable"
+                    ],
+                    "availableMemories": {
+                      "node": [],
+                      "workflow": []
+                    },
+                    "memoryCommandHelp": "",
+                    "nodeId": "worker",
+                    "nodeKind": "worker",
+                    "runtimeVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [],
+                        "messages": [],
+                        "sourceStepIds": [],
+                        "stepId": "worker",
+                        "workflowExecutionId": "${step:1:/session/sessionId}"
+                      }
+                    },
+                    "workflowDescription": "Synthetic antigravity-agent step.",
+                    "workflowId": "antigravity-run"
+                  },
+                  "promptText": "Return the synthetic result.",
+                  "resumedPromptText": "Return the synthetic result.",
+                  "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"worker\",\"workflowExecutionId\":\"${step:1:/session/sessionId}\"}}"
+                },
+                "lastBackendEventAt": "2026-12-10T05:23:57Z",
+                "lastBackendEventType": "stop",
+                "nodeId": "worker",
+                "recentBackendEvents": [
+                  {
+                    "at": "2026-12-10T05:23:57Z",
+                    "channel": "tool",
+                    "eventType": "tool_call",
+                    "sequence": 1
+                  },
+                  {
+                    "at": "2026-12-10T05:23:57Z",
+                    "channel": "assistant",
+                    "content": "--output-format stream-json --model gemini-4-neon --disable-slash-commands --effort high --sandbox --dangerously-skip-permissions --synthetic-policy --synthetic-variable -p",
+                    "eventType": "agent_message_chunk",
+                    "sequence": 2
+                  },
+                  {
+                    "at": "2026-12-10T05:23:57Z",
+                    "channel": "usage",
+                    "eventType": "usage_update",
+                    "sequence": 3
+                  },
+                  {
+                    "at": "2026-12-10T05:23:57Z",
+                    "channel": "lifecycle",
+                    "eventType": "reported_model",
+                    "sequence": 4
+                  },
+                  {
+                    "at": "2026-12-10T05:23:57Z",
+                    "channel": "lifecycle",
+                    "eventType": "stop",
+                    "sequence": 5
+                  }
+                ],
+                "status": "completed",
+                "stepId": "worker",
+                "streamedResponseText": "--output-format stream-json --model gemini-4-neon --disable-slash-commands --effort high --sandbox --dangerously-skip-permissions --synthetic-policy --synthetic-variable -p",
+                "updatedAt": "2026-12-10T05:23:57Z",
+                "usage": {
+                  "inputTokens": 7,
+                  "outputTokens": 3,
+                  "providerRaw": {},
+                  "totalTokens": 42
+                }
+              }
+            ],
+            "instanceConfiguration": {},
+            "instanceIdentity": "default",
+            "instanceKind": "default",
+            "lastCompletedStepId": "worker",
+            "loopEvidenceRecorded": false,
+            "reviewFindingCount": 0,
+            "reviewFindings": [],
+            "rootSessionId": "${step:1:/session/sessionId}",
+            "sessionId": "${step:1:/session/sessionId}",
+            "status": "completed",
+            "workflowName": "antigravity-run"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

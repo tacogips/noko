@@ -1,0 +1,97 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "plug-addon-riela-git-push-e1dce569",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 1,
+        "exit_class": "failure",
+        "stdout": "{\"error\":\"AdapterExecutionError(code: RielaCore.AdapterExecutionErrorCode.policyBlocked, message: \\\"riela\\/git-push version 1 refuses local and file transports\\\", isRetryable: Optional(false), retryAfter: nil, failureKind: nil, effectOutcome: nil)\",\"exitCode\":1,\"failureKind\":\"policyBlocked\",\"persistedSession\":true,\"sessionId\":\"git-parity-session-1\",\"sessionStore\":\"${case_tmp}\\/sessions\",\"status\":\"failed\",\"target\":\"git-parity\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "error": "AdapterExecutionError(code: RielaCore.AdapterExecutionErrorCode.policyBlocked, message: \"riela/git-push version 1 refuses local and file transports\", isRetryable: Optional(false), retryAfter: nil, failureKind: nil, effectOutcome: nil)",
+            "exitCode": 1,
+            "failureKind": "policyBlocked",
+            "persistedSession": true,
+            "sessionId": "git-parity-session-1",
+            "sessionStore": "${case_tmp}/sessions",
+            "status": "failed",
+            "target": "git-parity"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [
+          {
+            "remote": "${case_tmp}/remote.git",
+            "tracking": "origin/riela/task/parity"
+          }
+        ],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "master": "e77545663a5c22277729bc3967216615139265d2120468dac1e0a33ac1976f8a",
+          "riela/task/parity": "e77545663a5c22277729bc3967216615139265d2120468dac1e0a33ac1976f8a"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "config": "54f55a35842075f37cf73054f0eb35c4dfb701273751af6e1654276565f5140a"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

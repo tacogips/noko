@@ -20,6 +20,8 @@ struct Command {
     base_url: Option<String>,
     key: Option<String>,
     models: Vec<String>,
+    label: Option<String>,
+    clear_models: bool,
 }
 pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
     let mut scan = Scanner::new(argv);
@@ -38,34 +40,47 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
         base_url: None,
         key: None,
         models: vec![],
+        label: None,
+        clear_models: false,
     };
     while let Some(token) = scan.next_token() {
         match token {
             Token::Positional(v) if c.id.is_none() => c.id = Some(v),
+            Token::LongFlag(flag) if flag == "clear-custom-models" && !c.clear_models => {
+                c.clear_models = true;
+            }
             Token::LongFlag(flag) => {
                 let v = scan
                     .consume_value(true)
                     .map_err(|_| UsageError(format!("missing value for --{flag}")))?;
                 match flag.as_str() {
+                    "id" if top == TopLevel::Provider && c.action == "add" && c.id.is_none() => {
+                        c.id = Some(v)
+                    }
                     "output" if c.output.is_none() => c.output = Some(v),
                     "provider" if c.provider.is_none() => c.provider = Some(v),
                     "driver" if c.driver.is_none() => c.driver = Some(v),
                     "kind" if c.kind.is_none() => c.kind = Some(v),
                     "base-url" if c.base_url.is_none() => c.base_url = Some(v),
                     "api-key-env" if c.key.is_none() => c.key = Some(v),
-                    "model" => c.models.push(v),
+                    "model" | "custom-model" => c.models.push(v),
+                    "label" if c.label.is_none() => c.label = Some(v),
                     _ => return Err(UsageError(format!("unexpected option --{flag}"))),
                 }
             }
             _ => return Err(UsageError("invalid catalog arguments".into())),
         }
     }
+    let mut seen = std::collections::HashSet::new();
+    c.models.retain(|model| seen.insert(model.clone()));
     let output_ok = matches!(c.output.as_deref(), None | Some("text" | "json"));
     let save_opts = c.driver.is_some()
         || c.kind.is_some()
         || c.base_url.is_some()
         || c.key.is_some()
-        || !c.models.is_empty();
+        || !c.models.is_empty()
+        || c.label.is_some()
+        || c.clear_models;
     let valid = output_ok
         && match (top, c.action.as_str()) {
             (TopLevel::Model, "list") => c.id.is_none() && !save_opts,
@@ -78,15 +93,40 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
                 c.provider.is_none() && !save_opts && c.output.is_none()
             }
             (TopLevel::Provider, "save") => {
-                c.id.is_some() && c.driver.is_some() && c.provider.is_none() && c.output.is_none()
+                c.id.is_some()
+                    && c.driver.is_some()
+                    && c.provider.is_none()
+                    && c.output.is_none()
+                    && !c.clear_models
+            }
+            (TopLevel::Provider, "add") => {
+                c.id.is_some()
+                    && c.driver.is_some()
+                    && c.provider.is_none()
+                    && c.output.is_none()
+                    && c.kind.is_none()
+                    && c.base_url.is_none()
+                    && !c.clear_models
+            }
+            (TopLevel::Provider, "update") => {
+                c.id.is_some()
+                    && (c.key.is_some()
+                        || c.label.is_some()
+                        || !c.models.is_empty()
+                        || c.clear_models)
+                    && c.provider.is_none()
+                    && c.output.is_none()
+                    && c.driver.is_none()
+                    && c.kind.is_none()
+                    && c.base_url.is_none()
             }
             _ => false,
         };
     if !valid {
         return Err(UsageError("invalid catalog arguments".into()));
     }
-    if c.action == "save" {
-        providers::instance(
+    if matches!(c.action.as_str(), "save" | "add") {
+        let mut instance = providers::instance(
             c.id.as_deref().unwrap_or_default(),
             c.driver.as_deref().unwrap_or_default(),
             c.kind.as_deref(),
@@ -95,6 +135,8 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
             c.models.clone(),
         )
         .map_err(|e| UsageError(e.to_string()))?;
+        instance.label = c.label.clone();
+        instance.validate().map_err(|e| UsageError(e.to_string()))?;
     }
     Ok(Box::new(c))
 }
@@ -170,21 +212,36 @@ impl Invocation for Command {
                             }
                             print_data(&models[0], self.output.as_deref() == Some("json"))?;
                         } else {
-                            print_data(&models, self.output.as_deref() == Some("json"))?;
+                            if self.output.as_deref() == Some("json") {
+                                print_data(&serde_json::json!({"models": models}), true)?;
+                            } else {
+                                print_data(&models, false)?;
+                            }
                         }
                     }
                     (TopLevel::Provider, "list") => {
-                        print_data(&registry.list()?, self.output.as_deref() == Some("json"))?
+                        let providers = registry.list()?;
+                        if self.output.as_deref() == Some("json") {
+                            print_data(&serde_json::json!({"providers": providers}), true)?
+                        } else {
+                            print_data(&providers, false)?
+                        }
                     }
                     (TopLevel::Provider, "show") => {
                         let id = ProviderId::parse(self.id.as_deref().unwrap_or_default())?;
                         let p = registry
                             .get(&id)?
                             .ok_or(CatalogError::Validation("provider_unknown"))?;
-                        print_data(&p, false)?;
+                        let models: Vec<_> = registry
+                            .catalog()?
+                            .models
+                            .into_iter()
+                            .filter(|model| model.backend == p.driver)
+                            .collect();
+                        print_data(&serde_json::json!({"provider": p, "models": models}), false)?;
                     }
-                    (TopLevel::Provider, "save") => {
-                        let p = providers::instance(
+                    (TopLevel::Provider, "save" | "add") => {
+                        let mut p = providers::instance(
                             self.id.as_deref().unwrap_or_default(),
                             self.driver.as_deref().unwrap_or_default(),
                             self.kind.as_deref(),
@@ -192,11 +249,53 @@ impl Invocation for Command {
                             self.key,
                             self.models,
                         )?;
+                        p.label = self.label;
+                        registry.save(p)?;
+                    }
+                    (TopLevel::Provider, "update") => {
+                        let id = ProviderId::parse(self.id.as_deref().unwrap_or_default())?;
+                        let mut p = registry
+                            .get(&id)?
+                            .ok_or(CatalogError::Validation("provider_unknown"))?;
+                        if let Some(key) = self.key {
+                            let key = noko_modelcatalog::EnvVarName::parse(&key)?;
+                            match &mut p.kind {
+                                noko_modelcatalog::ProviderKind::ApiKey { api_key_env, .. }
+                                | noko_modelcatalog::ProviderKind::DecisionEngine {
+                                    api_key_env,
+                                    ..
+                                } => *api_key_env = key,
+                                _ => {
+                                    return Err(CatalogError::Validation(
+                                        "invalid_provider_options",
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(label) = self.label {
+                            p.label = Some(label);
+                        }
+                        if self.clear_models {
+                            p.custom_models.clear();
+                        }
+                        for id in self.models {
+                            if !p.custom_models.iter().any(|model| model.id == id) {
+                                p.custom_models.push(noko_modelcatalog::CustomModel {
+                                    label: id.clone(),
+                                    id,
+                                    options: Default::default(),
+                                });
+                            }
+                        }
                         registry.save(p)?;
                     }
                     (TopLevel::Provider, "remove") => {
                         let id = ProviderId::parse(self.id.as_deref().unwrap_or_default())?;
+                        if registry.get(&id)?.is_none() {
+                            return Err(CatalogError::Validation("provider_unknown"));
+                        }
                         registry.remove(&id)?;
+                        print_data(&registry.list()?, false)?;
                     }
                     (TopLevel::Provider, "refresh") => {
                         let instances = registry.list()?;
@@ -212,7 +311,8 @@ impl Invocation for Command {
                             .filter(|p| self.id.as_deref().is_none_or(|id| id == p.id.as_str()))
                         {
                             let report = probe.availability(&p, &ctx.env).await;
-                            registry.record_report(report)?;
+                            registry.record_report(report.clone())?;
+                            print_data(&report, false)?;
                         }
                     }
                     _ => unreachable!(),
@@ -224,7 +324,8 @@ impl Invocation for Command {
                 Ok(()) => ExitStatus::Success,
                 Err(e) => {
                     eprintln!("{e}");
-                    if matches!(e, CatalogError::Validation(_)) {
+                    if matches!(e, CatalogError::Validation(reason) if reason != "provider_unknown")
+                    {
                         ExitStatus::Usage
                     } else {
                         ExitStatus::Failure
@@ -237,7 +338,9 @@ impl Invocation for Command {
 pub(crate) fn help(top: TopLevel) -> &'static str {
     match top {
         TopLevel::Model => "Usage: noko model <list|show> [arguments]",
-        TopLevel::Provider => "Usage: noko provider <list|show|save|remove|refresh> [arguments]",
+        TopLevel::Provider => {
+            "Usage: noko provider <list|show|add|save|update|remove|refresh> [arguments]"
+        }
         _ => unreachable!(),
     }
 }

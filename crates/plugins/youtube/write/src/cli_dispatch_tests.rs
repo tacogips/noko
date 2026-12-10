@@ -49,6 +49,7 @@ async fn dispatches_one_subscription_mutation_and_redacts_provider_error() {
             "--channel-id",
             "target",
         ]);
+        assert!(crate::cli_dispatch::validate_args(&arguments).is_ok());
         let client = YouTubeTransport::default();
         let cancel = CancellationToken::new();
         let result = TEST_ORIGIN
@@ -267,4 +268,102 @@ async fn caption_rejects_unusable_files_before_provider_requests() {
         assert_eq!(result, Err(expected));
     }
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn video_upload_dispatches_resumable_session_and_maps_failures() {
+    for failure in [false, true] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/youtube/v3/channels"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"items":[{"id":"owner"}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/upload/youtube/v3/videos"))
+            .respond_with(ResponseTemplate::new(200).insert_header(
+                "location",
+                "https://www.googleapis.com/upload/youtube/v3/videos?upload_id=synthetic",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/upload/youtube/v3/videos"))
+            .and(header("content-range", "bytes 0-2/3"))
+            .respond_with(if failure {
+                ResponseTemplate::new(503).set_body_string("sensitive provider detail")
+            } else {
+                ResponseTemplate::new(200).set_body_string("{\"id\":\"video\"}")
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"abc").unwrap();
+        let file_name = file.path().to_str().unwrap();
+        let arguments = args(&[
+            "video-upload",
+            "--scope",
+            "force-ssl",
+            "--expected-channel",
+            "owner",
+            "--title",
+            "title",
+            "--media-type",
+            "video/mp4",
+            "--file",
+            file_name,
+        ]);
+        let result = TEST_ORIGIN
+            .scope(
+                server.uri(),
+                dispatch(
+                    &arguments,
+                    "synthetic-token",
+                    &YouTubeTransport::default(),
+                    &CancellationToken::new(),
+                ),
+            )
+            .await;
+        if failure {
+            assert_eq!(result.unwrap_err(), "write request failed");
+        } else {
+            assert_eq!(result.unwrap(), "{\"id\":\"video\"}");
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn video_upload_rejects_invalid_files_and_options_before_network() {
+    let directory = tempfile::tempdir().unwrap();
+    let name = directory.path().to_str().unwrap();
+    let arguments = args(&[
+        "video-upload",
+        "--scope",
+        "force-ssl",
+        "--expected-channel",
+        "owner",
+        "--title",
+        "title",
+        "--media-type",
+        "video/mp4",
+        "--file",
+        name,
+    ]);
+    assert_eq!(
+        dispatch(
+            &arguments,
+            "token",
+            &YouTubeTransport::default(),
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap_err(),
+        "cannot read video file"
+    );
 }

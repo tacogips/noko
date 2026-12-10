@@ -1,6 +1,7 @@
 //! Event contracts and source execution.
 pub mod contract;
 pub mod cursors;
+pub mod dedupe;
 pub mod error;
 pub mod plugin_hooks;
 pub mod receipts;

@@ -105,7 +105,7 @@ async fn external_unknown_callee_rejected_before_effects() {
         match variant {
             0 => h.resolver.definitions.lock().unwrap().clear(),
             1 => {
-                h.resolver.definitions.lock().unwrap().insert("worker".into(), support::definition(json!({"id":"worker","nodes":[{"id":"w1","kind":"agent"}],"transitions":[{"fromStepId":"w1","target":{"kind":"crossWorkflow","workflowId":"other"}}]})));
+                h.resolver.definitions.lock().unwrap().insert("worker".into(), support::definition(json!({"id":"worker","nodes":[{"id":"w1","kind":"agent"}],"transitions":[{"fromStepId":"w1","target":{"kind":"local","toStepId":"ghost"}}]})));
             }
             2 => {
                 h.resolver.definitions.lock().unwrap().insert(
@@ -132,13 +132,7 @@ async fn external_unknown_callee_rejected_before_effects() {
                     2 => "concurrency_requires_read_only",
                     _ => "external fanout requires a trusted callee resolver",
                 };
-                assert!(
-                    failure.message.contains(expected)
-                        || (variant == 1
-                            && failure.message.contains("external_callee_nested_dispatch")),
-                    "{}",
-                    failure.message
-                );
+                assert!(failure.message.contains(expected), "{}", failure.message);
             }
             other => panic!("unexpected: {other:?}"),
         }

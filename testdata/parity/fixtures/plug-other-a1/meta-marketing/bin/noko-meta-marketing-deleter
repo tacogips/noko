@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "${prebuilt_bin}/noko-meta-marketing-deleter" "$@"

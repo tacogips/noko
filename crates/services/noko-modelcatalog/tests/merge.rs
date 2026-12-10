@@ -73,7 +73,10 @@ fn merge_is_deterministic_under_permutation() {
         entry.backend = backend;
         entry.reasoning_efforts = vec!["high".into()];
         let result = merge_models(vec![entry], vec![], vec![], vec![]);
-        let expected = if matches!(backend, ExecutionBackend::Codex | ExecutionBackend::OpenAi) {
+        let expected = if matches!(
+            backend,
+            ExecutionBackend::Codex | ExecutionBackend::OpenAi | ExecutionBackend::Antigravity
+        ) {
             vec!["high"]
         } else {
             vec![]
@@ -89,4 +92,47 @@ fn model_unknown_diagnostic() {
         .resolve(ExecutionBackend::Codex, "missing")
         .unwrap_err();
     assert!(error.to_string().contains("model_unknown"));
+}
+
+#[test]
+fn antigravity_manifest_keeps_reasoning_models_through_merge() {
+    let merged = merge_models(vec![], noko_modelcatalog::manifest_models(), vec![], vec![]);
+    let antigravity: Vec<_> = merged
+        .iter()
+        .filter(|model| model.backend == ExecutionBackend::Antigravity)
+        .collect();
+    assert_eq!(
+        antigravity
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "antigravity",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "gemini-3.8-flash",
+            "gemini-4-argon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+        ]
+    );
+    for model in antigravity {
+        let expected: &[&str] = if model.id == "antigravity" {
+            &[]
+        } else {
+            &["low", "medium", "high", "xhigh"]
+        };
+        assert_eq!(model.reasoning_efforts, expected, "{}", model.id);
+    }
+}
+
+#[test]
+fn antigravity_provider_runs_agy() {
+    assert!(noko_modelcatalog::builtin_providers().contains(&(
+        ExecutionBackend::Antigravity,
+        noko_modelcatalog::ProviderKind::CliAgent {
+            binary: "agy".into()
+        }
+    )));
 }

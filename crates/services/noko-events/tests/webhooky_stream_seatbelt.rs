@@ -86,6 +86,7 @@ async fn real_seatbelt_stream_dispatches_twenty_records() {
             build_runtime_parent: Some(builds),
             build_tools: BTreeMap::new(),
         },
+        std::sync::Arc::new(|_, _, _| Ok(Box::new(()) as Box<dyn Send>)),
     ));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -95,6 +96,7 @@ async fn real_seatbelt_stream_dispatches_twenty_records() {
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
                     for i in 0..20 {
                         writeln!(
                             stream,

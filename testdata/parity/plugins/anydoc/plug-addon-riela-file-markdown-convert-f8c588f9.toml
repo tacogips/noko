@@ -1,0 +1,37 @@
+# Compare missing workflow input against the corresponding Riela addon.
+id = "plug-addon-riela-file-markdown-convert-f8c588f9"
+products = ["noko", "riela"]
+netguard = "product"
+fixture = "fixtures/plug-other-b2/anydoc"
+private_fixture_dirs = ["home", "home/.noko"]
+mocks = []
+normalize = []
+
+[env]
+HOME = "${fixture}/home"
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "install", "${fixture}/plugin"]
+args_riela = ["--help"]
+difference = "DIFF-P11-OTHER-B2-WORKFLOW"
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "action", "anydoc", "workflow-convert"]
+args_riela = ["node", "run", "riela/file-markdown-convert", "--variables", "{}", "--output", "json"]
+difference = "DIFF-P11-OTHER-B2-WORKFLOW"
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/1/stderr"
+rule = "noko-contract"

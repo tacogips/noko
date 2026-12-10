@@ -20,6 +20,7 @@ use crate::{
     index::{IndexError, PublicationRecord},
     integrity::{IntegrityError, inspect_pinned_package},
     loop_readiness::{decode_workflow_loop, loop_notification_warnings, loop_readiness_issues},
+    runner::ExternalResolver,
 };
 
 /// Publication mode for an existing local registry checkout.
@@ -190,7 +191,32 @@ pub async fn publish_local_registry(
     environment: &GitEnvironment,
     pr: &dyn PullRequestTransport,
 ) -> Result<PublishRecord, PublishError> {
-    publish_with_registry_mode(request, clock, runner, environment, pr, None, true).await
+    publish_local_registry_with_resolver(request, clock, runner, environment, pr, None).await
+}
+
+/// [`publish_local_registry`] with a host-authorized resolver for parents that
+/// live outside the package, used for backend inference.
+pub async fn publish_local_registry_with_resolver(
+    request: &PublishRequest,
+    clock: &dyn Clock,
+    runner: &dyn ProcessRunner,
+    environment: &GitEnvironment,
+    pr: &dyn PullRequestTransport,
+    external: Option<&(dyn ExternalResolver + Sync)>,
+) -> Result<PublishRecord, PublishError> {
+    let mode = PublishTarget {
+        registry: None,
+        local_only: true,
+        external,
+    };
+    publish_with_registry_mode(request, clock, runner, environment, pr, mode).await
+}
+
+/// How one publication reaches its registry and its external parents.
+struct PublishTarget<'a> {
+    registry: Option<PinnedRoot>,
+    local_only: bool,
+    external: Option<&'a (dyn ExternalResolver + Sync)>,
 }
 
 async fn publish_with_registry(
@@ -201,7 +227,12 @@ async fn publish_with_registry(
     pr: &dyn PullRequestTransport,
     registry: Option<PinnedRoot>,
 ) -> Result<PublishRecord, PublishError> {
-    publish_with_registry_mode(request, clock, runner, environment, pr, registry, false).await
+    let mode = PublishTarget {
+        registry,
+        local_only: false,
+        external: None,
+    };
+    publish_with_registry_mode(request, clock, runner, environment, pr, mode).await
 }
 
 async fn publish_with_registry_mode(
@@ -210,9 +241,13 @@ async fn publish_with_registry_mode(
     runner: &dyn ProcessRunner,
     environment: &GitEnvironment,
     pr: &dyn PullRequestTransport,
-    registry: Option<PinnedRoot>,
-    local_only: bool,
+    target: PublishTarget<'_>,
 ) -> Result<PublishRecord, PublishError> {
+    let PublishTarget {
+        registry,
+        local_only,
+        external,
+    } = target;
     if !request.dry_run && !request.yes && !request.force {
         return Err(PublishError::ConfirmationRequired);
     }
@@ -258,7 +293,11 @@ async fn publish_with_registry_mode(
     if source_digest(&source, synthesized.is_some())? != digest {
         return Err(PublishError::DigestMismatch);
     }
-    let backends = backends::infer(source.root(), &view)?;
+    let backends = backends::infer(
+        source.root(),
+        &view,
+        external.map(|resolver| resolver as &dyn ExternalResolver),
+    )?;
     source.require_configured_path_identity()?;
     if source_digest(&source, synthesized.is_some())? != digest {
         return Err(PublishError::DigestMismatch);

@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+#[ignore = "requires an explicitly configured Apple Container runtime"]
 async fn live_apple_media_ffmpeg() {
     use noko_procrun::SystemProcessRunner;
     use noko_sandbox::{

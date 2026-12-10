@@ -21,6 +21,58 @@ fn task_read_missing_store_has_no_effect() {
 }
 
 #[test]
+fn task_list_json_envelopes_real_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let store = seed_store(root.path());
+    let output = task(
+        root.path(),
+        &[
+            "task",
+            "list",
+            "--session-store",
+            store.to_str().unwrap(),
+            "--output",
+            "json",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["tasks"].as_array().unwrap().len(), 1);
+    assert!(value["tasks"][0].to_string().contains("task-1"));
+}
+
+#[test]
+fn task_list_validates_and_applies_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let store = seed_store(root.path());
+    let db = noko_store_sqlite::schema::open(&store).unwrap();
+    db.connection().execute(
+        "INSERT INTO work_tasks SELECT 'task-2', intent_id, version, fence, state, payload_json FROM work_tasks WHERE id='task-1'",
+        [],
+    ).unwrap();
+    for limit in ["not-a-number", "0", "-1"] {
+        let output = task(root.path(), &["task", "list", "--limit", limit]);
+        assert_eq!(output.status.code(), Some(2), "{limit}: {output:?}");
+    }
+    let output = task(
+        root.path(),
+        &[
+            "task",
+            "list",
+            "--session-store",
+            store.to_str().unwrap(),
+            "--output",
+            "json",
+            "--limit",
+            "1",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["tasks"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn task_takeover_token_from_env_only() {
     let root = tempfile::tempdir().unwrap();
     let result = task(
@@ -261,6 +313,20 @@ fn task_handover_suspended_exit_5() {
     );
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains(&id));
+    let output = task(
+        root.path(),
+        &[
+            "task",
+            "handovers",
+            "--session-store",
+            store.to_str().unwrap(),
+            "--output",
+            "json",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["handovers"][0]["id"], id);
 }
 
 #[test]

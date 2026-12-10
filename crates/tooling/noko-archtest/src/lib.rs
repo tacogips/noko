@@ -1,5 +1,7 @@
 //! Architectural checks for a workspace.
 pub mod metadata;
+pub mod policy;
+pub use policy::{PolicyAllowlist, check_cutover_policy};
 pub mod rules;
 pub mod scan;
 
@@ -18,6 +20,10 @@ pub enum RuleId {
     GatewayBan,
     FileLengthLimit,
     CoreIsolation,
+    CutoverWording,
+    LegacyNamespace,
+    AppleWorkflowPlugin,
+    UnsafeExactSet,
 }
 
 /// A rule violation and its location.

@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 struct Auth {
     action: String,
     argument: Option<String>,
-    json: bool,
+    json: Option<bool>,
     help: bool,
 }
 
@@ -23,7 +23,7 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
     let mut command = Auth {
         action,
         argument: None,
-        json: false,
+        json: None,
         help: false,
     };
     if command.action.is_empty() || matches!(command.action.as_str(), "--help" | "-h") {
@@ -42,8 +42,8 @@ pub(crate) fn parse(top: TopLevel, argv: &[String]) -> Parsed {
             "--help" | "-h" => command.help = true,
             "--output" if command.action == "users" => {
                 command.json = match args.next().map(String::as_str) {
-                    Some("json") => true,
-                    Some("text") => false,
+                    Some("json") => Some(true),
+                    Some("text") => Some(false),
                     _ => return Err(UsageError("output must be text or json".into())),
                 };
             }
@@ -117,9 +117,15 @@ impl Auth {
             }
             "users" => {
                 let users = service.users()?;
-                if self.json {
+                if self.json != Some(false) {
                     let users: Vec<_> = users.iter().map(|user| serde_json::json!({"id": user.id.to_string(), "name": user.name, "enabled": user.enabled})).collect();
-                    println!("{}", serde_json::Value::Array(users));
+                    if self.json == Some(true) {
+                        println!("{}", serde_json::json!({"users": users}));
+                    } else if users.is_empty() {
+                        println!("[\n\n]");
+                    } else {
+                        println!("{:#}", serde_json::json!(users));
+                    }
                 } else {
                     for user in users {
                         println!(

@@ -1,0 +1,90 @@
+[[difference]]
+id = "DIFF-P11-GMAIL-LIFECYCLE"
+case_ids = ["plug-binary-noko-gmail-draft-f2d0da5e", "plug-plugin-gmail-actions-draft-066256d8", "plug-plugin-gmail-commands-gmail-draft-62c40699", "plug-tool-noko-gmail-draft-3936ce2e"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Synthetic executables check the Noko host lifecycle, not actual plugin binaries."
+test = "plug-binary-noko-gmail-draft-f2d0da5e"
+[difference.expected_noko]
+error_class = ""
+exit = 0
+stdout_contract = "literal:{\"fixture\":\"noko-gmail-draft\",\"status\":\"ok\"}\n"
+
+[[difference]]
+id = "DIFF-P11-GMAIL-LIFECYCLE-CONTRACT-2"
+case_ids = ["plug-binary-noko-gmail-message-box-9a967296", "plug-plugin-gmail-actions-message-box-65608d0f", "plug-plugin-gmail-commands-gmail-message-box-2b653404", "plug-tool-noko-gmail-message-box-d56e3175"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Synthetic executables check the Noko host lifecycle, not actual plugin binaries."
+test = "plug-binary-noko-gmail-message-box-9a967296"
+[difference.expected_noko]
+error_class = ""
+exit = 0
+stdout_contract = "literal:{\"fixture\":\"noko-gmail-message-box\",\"status\":\"ok\"}\n"
+
+[[difference]]
+id = "DIFF-P11-GMAIL-LIFECYCLE-CONTRACT-3"
+case_ids = ["plug-binary-noko-gmail-reader-8621ce98", "plug-plugin-gmail-actions-collect-91626b00", "plug-plugin-gmail-actions-read-30744d55", "plug-plugin-gmail-commands-gmail-reader-a334e801", "plug-tool-noko-gmail-reader-4e6209a6"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Synthetic executables check the Noko host lifecycle, not actual plugin binaries."
+test = "plug-binary-noko-gmail-reader-8621ce98"
+[difference.expected_noko]
+error_class = ""
+exit = 0
+stdout_contract = "literal:{\"fixture\":\"noko-gmail-reader\",\"status\":\"ok\"}\n"
+
+[[difference]]
+id = "DIFF-P11-GMAIL-LIFECYCLE-CONTRACT-4"
+case_ids = ["plug-binary-noko-gmail-sender-53b5810e", "plug-plugin-gmail-actions-send-239e688d", "plug-plugin-gmail-commands-gmail-sender-2c1400f2", "plug-tool-noko-gmail-sender-7cd90671"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Synthetic executables check the Noko host lifecycle, not actual plugin binaries."
+test = "plug-binary-noko-gmail-sender-53b5810e"
+[difference.expected_noko]
+error_class = ""
+exit = 0
+stdout_contract = "literal:{\"fixture\":\"noko-gmail-sender\",\"status\":\"ok\"}\n"
+
+[[difference]]
+id = "DIFF-P11-GMAIL-LIFECYCLE-CONTRACT-5"
+case_ids = ["plug-binary-noko-gmail-threads-38587a52", "plug-plugin-gmail-actions-threads-593a6480", "plug-plugin-gmail-commands-gmail-threads-21ff80d9", "plug-tool-noko-gmail-threads-439d073e"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Synthetic executables check the Noko host lifecycle, not actual plugin binaries."
+test = "plug-binary-noko-gmail-threads-38587a52"
+[difference.expected_noko]
+error_class = ""
+exit = 0
+stdout_contract = "literal:{\"fixture\":\"noko-gmail-threads\",\"status\":\"ok\"}\n"
+
+[[difference]]
+id = "DIFF-P11-GMAIL-LIFECYCLE-CONTRACT-6"
+case_ids = ["plug-plugin-gmail-actions-digest-82b2121a"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Synthetic executables check the Noko host lifecycle, not actual plugin binaries."
+test = "plug-plugin-gmail-actions-digest-82b2121a"
+[difference.expected_noko]
+error_class = "stderr-contains:plugin command requires a plugin host API that plugin exec does not provide"
+exit = 1
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-P11-GMAIL-LIFECYCLE-CONTRACT-7"
+case_ids = ["plug-gmail-lifecycle-install-contract", "plug-gmail-lifecycle-disable-contract", "plug-gmail-lifecycle-enable-contract", "plug-gmail-lifecycle-uninstall-contract"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Synthetic executables check the Noko host lifecycle, not actual plugin binaries."
+test = "plug-gmail-lifecycle-install-contract"
+[difference.expected_noko]
+error_class = ""
+exit = 0
+stdout_contract = "literal:"
