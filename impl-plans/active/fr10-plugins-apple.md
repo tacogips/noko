@@ -84,7 +84,13 @@ pub trait OsaRunner: Send + Sync {
 
 Record focused red/green runs (exact command + `EXIT_STATUS`, using isolated `HOME`/`NOKO_STATE_DIR` under `target/IMPL-07/tmp/final-review/apple/`) under `target/IMPL-07/evidence/FINAL-REVIEW/fr10-plugins-apple.log`:
 - `HOME="$PWD/target/IMPL-07/tmp/final-review/apple/home" NOKO_STATE_DIR="$PWD/target/IMPL-07/tmp/final-review/apple/state" CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --locked --offline -p noko-plugin-apple-osa -p noko-plugin-apple-native -p noko-plugin-apple-calendar -p noko-plugin-apple-cli` -> must exit `0`.
-- `mise exec -- rustfmt --check crates/plugins/apple/osa/src/lib.rs crates/plugins/apple/native/src/platform/permissions.rs crates/plugins/apple/native/src/platform/calendar.rs crates/plugins/apple/calendar/src/lib.rs crates/plugins/apple/cli/src/lib.rs crates/plugins/apple/cli/tests/dispatch.rs` -> must exit `0`.
+- `mise exec -- rustfmt --edition 2024 --check crates/plugins/apple/osa/src/lib.rs crates/plugins/apple/native/src/platform/permissions.rs crates/plugins/apple/native/src/platform/calendar.rs crates/plugins/apple/calendar/src/lib.rs crates/plugins/apple/cli/src/lib.rs crates/plugins/apple/cli/tests/dispatch.rs` -> must exit `0`.
+
+## Amendment 2026-12-10 (blocked-wave-scope-or-contract, round 1)
+- **Decision**:
+  1. **Approved Cargo output configuration (`artifactRoots: []`)**: Standard Cargo compiler/test build outputs in the repository's gitignored `target/` directory are shared runtime compiler caches outside plan-tracked `writePaths`/`artifactRoots` (declaring `target/` in `artifactRoots` is forbidden because parallel Cargo waves share it and sibling plans declare nested paths under `target/`). Keeping `artifactRoots: []` with `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` unset and isolating `HOME`/`NOKO_STATE_DIR` under `target/IMPL-07/tmp/final-review/apple/` is the explicitly approved configuration; this plan is authorized to invoke `mise exec -- cargo nextest run --locked --offline ...` writing compiler outputs to the default gitignored `target/` directory (matching all sibling Wave 1 Rust plans).
+  2. Amended standalone `rustfmt --check` to include `--edition 2024` matching workspace `Cargo.toml`.
+- **Resume**: Implement T1–T3 with red/green synthetic regression tests, verify `CR-07` green (leaving `FR-15a` deferred to 1.1), and run the focused `nextest` and `--edition 2024` `rustfmt` gates.
 
 ## 5. Completion Criteria
 

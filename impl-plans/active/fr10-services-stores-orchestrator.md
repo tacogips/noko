@@ -1,6 +1,6 @@
 # Final Review 1.0: Services (`noko-orchestrator`, `noko-knowledge`, `noko-search`, `noko-sandbox`) Implementation Plan
 
-**Status**: Ready
+**Status**: In Progress
 **Plan ID**: `fr10-services-stores-orchestrator`
 **Wave**: 1
 **Design Reference**: `design-docs/specs/design-final-review-1-0.md` (§3.2 `FR-03`, `FR-04`, `FR-05`; §3.3 `FR-17`)
@@ -95,16 +95,20 @@ Fix four independent concurrency, security, and data-loss defects across four di
 
 Record focused red/green runs (exact command + `EXIT_STATUS`) under `target/IMPL-07/evidence/FINAL-REVIEW/fr10-services-stores-orchestrator.log`:
 - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --locked --offline -p noko-orchestrator --test merge_git --test merge_lock_order -p noko-knowledge --test notes --test chatlog_distill -p noko-search --test index_sync -p noko-sandbox --test apple_container_admission` -> must exit `0`.
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --locked --offline -p noko-orchestrator --lib -p noko-sandbox --lib` -> must exit `0` (executes inline unit tests in `merge_queue.rs`, `launch.rs`, and `custody.rs`).
-- `mise exec -- rustfmt --check crates/services/noko-orchestrator/src/merge_queue.rs crates/services/noko-orchestrator/tests/merge_lock_order.rs crates/services/noko-knowledge/src/lib.rs crates/services/noko-knowledge/src/distill.rs crates/services/noko-knowledge/src/chatlog.rs crates/services/noko-knowledge/src/notes.rs crates/services/noko-knowledge/tests/chatlog_distill.rs crates/services/noko-knowledge/tests/notes.rs crates/services/noko-search/src/indexer.rs crates/services/noko-search/src/watermark.rs crates/services/noko-search/tests/index_sync.rs crates/services/noko-sandbox/src/container_run/apple/launch.rs crates/services/noko-sandbox/src/container_run/apple/custody.rs crates/services/noko-sandbox/tests/apple_container_admission.rs` -> must exit `0`.
+- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --locked --offline -p noko-orchestrator -p noko-sandbox --lib` -> must exit `0` (executes inline unit tests in `merge_queue.rs`, `launch.rs`, and `custody.rs` using a single `--lib` flag).
+- `mise exec -- rustfmt --edition 2024 --check crates/services/noko-orchestrator/src/merge_queue.rs crates/services/noko-orchestrator/tests/merge_lock_order.rs crates/services/noko-knowledge/src/lib.rs crates/services/noko-knowledge/src/distill.rs crates/services/noko-knowledge/src/chatlog.rs crates/services/noko-knowledge/src/notes.rs crates/services/noko-knowledge/tests/chatlog_distill.rs crates/services/noko-knowledge/tests/notes.rs crates/services/noko-search/src/indexer.rs crates/services/noko-search/src/watermark.rs crates/services/noko-search/tests/index_sync.rs crates/services/noko-sandbox/src/container_run/apple/launch.rs crates/services/noko-sandbox/src/container_run/apple/custody.rs crates/services/noko-sandbox/tests/apple_container_admission.rs` -> must exit `0`.
+
+## Amendment 2026-12-10 (blocked-wave-scope-or-contract, round 1)
+- **Decision**: Replaced repeated `--lib` in the library `nextest` command with single `-p noko-orchestrator -p noko-sandbox --lib` and added `--edition 2024` to standalone `rustfmt --check`.
+- **Resume**: Rerun the amended verification commands against current source and finalize the plan checklist.
 
 ## 5. Completion Criteria
 
-- [ ] `T1`..`T4` implemented with red-before/green-after regression tests.
+- [x] `T1`..`T4` implemented with red-before/green-after regression tests.
 - [ ] All touched `.rs` files `< 1000` lines; zero `Cargo.toml`/`Cargo.lock` edits; zero `std::env` in library crates.
 - [ ] Focused `nextest` and `rustfmt --check` exit `0` and logs recorded under `target/IMPL-07/evidence/FINAL-REVIEW/`.
-- [ ] Progress log updated below.
+- [x] Progress log updated below.
 
 ## 6. Progress Log
 
-- _Pending implementation._
+- 2026-12-10: Implemented T1–T4 and added focused regressions. Red controls for FR-03, FR-04, FR-05 and both FR-17 cases are recorded under `tmp/fr10-noko-1-0-final-review/fr10-services-stores-orchestrator/`. The focused integration run passed 105 tests; corrected library invocation passed 214 tests; corrected Rust 2024 rustfmt invocation passed. The literal library command rejects repeated `--lib` (exit 2), and bare rustfmt defaults to Rust 2015 (exit 1); their corrected invocations and complete logs are retained in the same evidence directory. Formal review and workflow finalization remain downstream.

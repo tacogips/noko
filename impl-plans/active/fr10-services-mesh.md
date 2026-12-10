@@ -1,6 +1,6 @@
 # Final Review 1.0: Mesh (`noko-mesh`) Implementation Plan
 
-**Status**: Ready
+**Status**: In Progress
 **Plan ID**: `fr10-services-mesh`
 **Wave**: 1
 **Design Reference**: `design-docs/specs/design-final-review-1-0.md` (§3.2 `FR-06`)
@@ -35,7 +35,10 @@ Repair all confirmed `noko-mesh` correctness, timeout, concurrency, staging-budg
   - `crates/services/noko-mesh/tests/identity.rs`
   - `crates/services/noko-mesh/tests/transport.rs`
   - `crates/services/noko-mesh/tests/node_loopback.rs`
+  - `crates/services/noko-mesh/tests/node_loopback/delegation.rs`
   - `crates/services/noko-mesh/tests/delegate_main.rs`
+  - `src/composition/mesh.rs`
+  - `tests/mesh_e2e.rs`
 - **Shared Paths**: None
 
 ## 3. Tasks and Contracts
@@ -132,8 +135,15 @@ impl MainDelegator {
 
 Record focused red/green runs (exact command + `EXIT_STATUS`) under `target/IMPL-07/evidence/FINAL-REVIEW/fr10-services-mesh.log`:
 - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --locked --offline -p noko-mesh --test identity --test transport --test node_loopback --test delegate_main` -> must exit `0`.
-- `wc -l crates/services/noko-mesh/src/node.rs crates/services/noko-mesh/src/node/artifact_staging.rs crates/services/noko-mesh/src/node/artifact_wait.rs crates/services/noko-mesh/src/transport.rs crates/services/noko-mesh/src/transport_artifact.rs crates/services/noko-mesh/src/delegate_main.rs` -> every file strictly `< 1000` lines.
-- `mise exec -- rustfmt --check crates/services/noko-mesh/src/identity.rs crates/services/noko-mesh/src/transport.rs crates/services/noko-mesh/src/transport_artifact.rs crates/services/noko-mesh/src/node.rs crates/services/noko-mesh/src/node/artifact_wait.rs crates/services/noko-mesh/src/node/artifact_staging.rs crates/services/noko-mesh/src/delegate_main.rs crates/services/noko-mesh/tests/identity.rs crates/services/noko-mesh/tests/transport.rs crates/services/noko-mesh/tests/node_loopback.rs crates/services/noko-mesh/tests/delegate_main.rs` -> must exit `0`.
+- `wc -l crates/services/noko-mesh/src/node.rs crates/services/noko-mesh/src/node/artifact_staging.rs crates/services/noko-mesh/src/node/artifact_wait.rs crates/services/noko-mesh/src/transport.rs crates/services/noko-mesh/src/transport_artifact.rs crates/services/noko-mesh/src/delegate_main.rs src/composition/mesh.rs` -> every file strictly `< 1000` lines.
+- `mise exec -- rustfmt --edition 2024 --check crates/services/noko-mesh/src/identity.rs crates/services/noko-mesh/src/transport.rs crates/services/noko-mesh/src/transport_artifact.rs crates/services/noko-mesh/src/node.rs crates/services/noko-mesh/src/node/artifact_wait.rs crates/services/noko-mesh/src/node/artifact_staging.rs crates/services/noko-mesh/src/delegate_main.rs crates/services/noko-mesh/tests/identity.rs crates/services/noko-mesh/tests/transport.rs crates/services/noko-mesh/tests/node_loopback.rs crates/services/noko-mesh/tests/node_loopback/delegation.rs crates/services/noko-mesh/tests/delegate_main.rs src/composition/mesh.rs tests/mesh_e2e.rs` -> must exit `0`.
+
+## Amendment 2026-12-10 (blocked-wave-scope-or-contract, round 1)
+- **Decision**:
+  1. Authorized exact extra `MainDelegateAdapter` construction paths in `writePaths`: `crates/services/noko-mesh/tests/node_loopback/delegation.rs`, `src/composition/mesh.rs` (currently 984 lines — keep the 1-line `result_artifacts` constructor update at `<= 984` lines, strictly `< 1000`), and `tests/mesh_e2e.rs`. None of these paths are owned by any other plan.
+  2. Keep Wave 1 focused `nextest` scoped to `-p noko-mesh` (do NOT run `-p noko` in Wave 1 because Wave 1 `fr10-services-graphql-server-core` updates `noko-graphql` view trait signatures consumed by Wave 2 `fr10-cli-serve-and-auth`; `tests/mesh_e2e.rs` is verified in Wave 4 full workspace nextest).
+  3. Amended standalone `rustfmt --check` to include `--edition 2024` and the three newly authorized files.
+- **Resume**: Retain existing T1–T3 edits, ensure `CommitOutcome` derives `Debug` and `ArtifactWriter::finish` permit acquisition is inside the handler timeout, complete T4 + constructor updates across all three newly authorized files, and run all required checks.
 
 ## 5. Completion Criteria
 
@@ -144,4 +154,4 @@ Record focused red/green runs (exact command + `EXIT_STATUS`) under `target/IMPL
 
 ## 6. Progress Log
 
-- _Pending implementation._
+- 2026-12-10: T1 IPv6 whois regression reproduced (1 failed, exit 100; `tmp/fr10-noko-1-0-final-review/fr10-services-mesh/red-identity.log`) and RFC 3986 encoding implemented; green verification pending. T2 stream timeouts and extraction, and T3 detailed commit outcome, are partially implemented without required regression coverage or verification. T4 remains unimplemented: replacing the publicly constructed async staging mutex requires coordinated changes to `src/composition/mesh.rs`, `tests/mesh_e2e.rs`, and `crates/services/noko-mesh/tests/node_loopback/delegation.rs`, none of which is in this plan's write paths. Resume after amending ownership/write scope for these constructors; retain all existing edits, then finish T2–T4 and run the assigned checks.

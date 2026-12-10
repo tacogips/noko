@@ -1,6 +1,6 @@
 # Final Review 1.0: Foundation (`noko-fsafe`, `noko-httpx`, `noko-pkg`) Implementation Plan
 
-**Status**: Ready
+**Status**: In Progress
 **Plan ID**: `fr10-foundation-fsafe-httpx`
 **Wave**: 1
 **Design Reference**: `design-docs/specs/design-final-review-1-0.md` (§3.2 `FR-12`, `FR-13`; §3.3 `FR-19`, `FR-21`)
@@ -41,10 +41,10 @@ Provide the shared foundation and package-catalog primitives required by Wave 2 
 
 | Task | Finding | Deliverables | Status |
 |---|---|---|---|
-| T1 | `FR-19(a)`, `FR-21(c)` | `crates/foundation/noko-fsafe/src/private.rs`, `tests/fsafe_security.rs` | NOT_STARTED |
-| T2 | `FR-13` hook | `crates/foundation/noko-httpx/src/ssrf.rs`, `crates/foundation/noko-httpx/src/client.rs` | NOT_STARTED |
-| T3 | `FR-12` | `crates/foundation/noko-httpx/src/json_post.rs`, `tests/json_post.rs` | NOT_STARTED |
-| T4 | `FR-12` | `crates/core/noko-pkg/src/plugin_catalog.rs`, `tests/registry_index.rs` | NOT_STARTED |
+| T1 | `FR-19(a)`, `FR-21(c)` | `crates/foundation/noko-fsafe/src/private.rs`, `tests/fsafe_security.rs` | IN_PROGRESS |
+| T2 | `FR-13` hook | `crates/foundation/noko-httpx/src/ssrf.rs`, `crates/foundation/noko-httpx/src/client.rs` | IN_PROGRESS |
+| T3 | `FR-12` | `crates/foundation/noko-httpx/src/json_post.rs`, `tests/json_post.rs` | IN_PROGRESS |
+| T4 | `FR-12` | `crates/core/noko-pkg/src/plugin_catalog.rs`, `tests/registry_index.rs` | IN_PROGRESS |
 
 ### T1: `noko-fsafe` Concurrent `EEXIST` Recovery and `platform_defaults()`
 - **Target**: `crates/foundation/noko-fsafe/src/private.rs:1-80`
@@ -100,15 +100,21 @@ pub trait IpGuard: Send + Sync {
 Record focused red/green runs (exact command + `EXIT_STATUS`) under `target/IMPL-07/evidence/FINAL-REVIEW/fr10-foundation-fsafe-httpx.log`:
 - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --locked --offline -p noko-fsafe -p noko-httpx -p noko-pkg --test fsafe_security --test json_post --test httpx_conformance --test registry_index` -> must exit `0` with all new integration regressions passing.
 - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --locked --offline -p noko-httpx --lib` -> must exit `0` with T2's `validate_endpoint_ip` unit test executing and passing.
-- `mise exec -- rustfmt --check crates/foundation/noko-fsafe/src/private.rs crates/foundation/noko-fsafe/tests/fsafe_security.rs crates/foundation/noko-httpx/src/ssrf.rs crates/foundation/noko-httpx/src/client.rs crates/foundation/noko-httpx/src/json_post.rs crates/foundation/noko-httpx/tests/json_post.rs crates/core/noko-pkg/src/plugin_catalog.rs crates/core/noko-pkg/tests/registry_index.rs` -> must exit `0`.
+- `mise exec -- rustfmt --edition 2024 --check crates/foundation/noko-fsafe/src/private.rs crates/foundation/noko-fsafe/tests/fsafe_security.rs crates/foundation/noko-httpx/src/ssrf.rs crates/foundation/noko-httpx/src/client.rs crates/foundation/noko-httpx/src/json_post.rs crates/foundation/noko-httpx/tests/json_post.rs crates/core/noko-pkg/src/plugin_catalog.rs crates/core/noko-pkg/tests/registry_index.rs` -> must exit `0`.
+
+## Amendment 2026-12-10 (blocked-wave-scope-or-contract, round 1)
+- **Decision**: Amended the scoped standalone `rustfmt` verification command to include `--edition 2024` matching workspace `Cargo.toml` (`edition = "2024"`). Do NOT create or modify `rustfmt.toml`, `Cargo.toml`, or the dispatch manifest.
+- **Resume**: Rerun the amended `--edition 2024` `rustfmt` gate and focused `nextest` checks on current source, preserving existing T1–T4 edits.
 
 ## 5. Completion Criteria
 
 - [ ] `T1`..`T4` implemented with red-before/green-after regression tests.
 - [ ] All touched `.rs` files remain `< 1000` lines; zero `std::env` in library crates.
 - [ ] Focused `nextest` and `rustfmt --check` exit `0` and logs recorded under `target/IMPL-07/evidence/FINAL-REVIEW/`.
-- [ ] Progress log updated below (edit this plan file only).
+- [x] Progress log updated below (edit this plan file only).
 
 ## 6. Progress Log
 
-- _Pending implementation._
+- 2026-12-10: Implemented T1–T4 and added focused regressions. JSON body regression red evidence: `tmp/fr10-noko-1-0-final-review/fr10-foundation-fsafe-httpx/red-json.log` (exit 100); controlled post-implementation negative mutations reproduced the T1, T2 and T4 regressions (logs `red-fsafe-mutation.log`, `red-endpoint-mutation.log`, and `red-catalog-mutation.log` in the same evidence directory); pre-fix runs for these remain outstanding. The exact rustfmt command defaults to edition 2015 and fails on async syntax; the same check with `--edition 2024` passes. Final focused integration and HTTPX library suites passed 51/51 and 3/3, respectively; exact rustfmt remains failed (exit 1), and the edition-2024 equivalent passed. Complete combined log: `target/IMPL-07/evidence/FINAL-REVIEW/fr10-foundation-fsafe-httpx.log`. Formal review remains pending.
+
+- 2026-12-10 continuation: The exact standalone rustfmt gate requires an edition configuration absent from the repository; `Cargo.toml` specifies edition 2024. Resume after the dispatch command is amended with `--edition 2024` or an edition-configuring `rustfmt.toml` is authorized. Mutation logs reproduce failures but omit exact commands and mutated-source hashes, so original pre-fix evidence remains unproven.

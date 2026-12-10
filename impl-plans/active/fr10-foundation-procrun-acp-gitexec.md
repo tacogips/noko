@@ -1,6 +1,6 @@
 # Final Review 1.0: Foundation (`noko-acp`, `noko-procrun`, `noko-google-auth`, `noko-gitexec`) Implementation Plan
 
-**Status**: Ready
+**Status**: In Progress
 **Plan ID**: `fr10-foundation-procrun-acp-gitexec`
 **Wave**: 1
 **Design Reference**: `design-docs/specs/design-final-review-1-0.md` (§3.2 `FR-10`; §3.3 `FR-18`, `FR-22`)
@@ -104,7 +104,11 @@ impl GitPlumbing {
 
 Record focused red/green runs (exact command + `EXIT_STATUS`) under `target/IMPL-07/evidence/FINAL-REVIEW/fr10-foundation-procrun-acp-gitexec.log`:
 - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --locked --offline -p noko-acp --test conn_races -p noko-procrun --test runner --test shutdown_proof -p noko-google-auth --test callback -p noko-gitexec --test commit --test plumbing` -> must exit `0`.
-- `mise exec -- rustfmt --check crates/sdk/noko-acp/src/conn.rs crates/sdk/noko-acp/tests/conn_races.rs crates/foundation/noko-procrun/src/runner_unix.rs crates/foundation/noko-procrun/tests/runner.rs crates/foundation/noko-procrun/tests/shutdown_proof.rs crates/sdk/noko-google-auth/src/callback.rs crates/sdk/noko-google-auth/tests/callback.rs crates/core/noko-gitexec/src/plumbing.rs crates/core/noko-gitexec/src/process.rs crates/core/noko-gitexec/src/prepare.rs crates/core/noko-gitexec/tests/commit.rs crates/core/noko-gitexec/tests/plumbing.rs` -> must exit `0`.
+- `mise exec -- rustfmt --edition 2024 --check crates/sdk/noko-acp/src/conn.rs crates/sdk/noko-acp/tests/conn_races.rs crates/foundation/noko-procrun/src/runner_unix.rs crates/foundation/noko-procrun/tests/runner.rs crates/foundation/noko-procrun/tests/shutdown_proof.rs crates/sdk/noko-google-auth/src/callback.rs crates/sdk/noko-google-auth/tests/callback.rs crates/core/noko-gitexec/src/plumbing.rs crates/core/noko-gitexec/src/process.rs crates/core/noko-gitexec/src/prepare.rs crates/core/noko-gitexec/tests/commit.rs crates/core/noko-gitexec/tests/plumbing.rs` -> must exit `0`.
+
+## Amendment 2026-12-10 (blocked-wave-scope-or-contract, round 1)
+- **Decision**: Amended the scoped standalone `rustfmt` verification command to include `--edition 2024` matching workspace `Cargo.toml` (`edition = "2024"`). Do NOT create or modify `rustfmt.toml` or `Cargo.toml`.
+- **Resume**: Complete T4 diagnosis/fix and rerun the focused `nextest` and amended `--edition 2024` `rustfmt` gates.
 
 ## 5. Completion Criteria
 
@@ -115,4 +119,4 @@ Record focused red/green runs (exact command + `EXIT_STATUS`) under `target/IMPL
 
 ## 6. Progress Log
 
-- _Pending implementation._
+- 2026-12-10: Implemented T1–T4 source and initial regression tests. T1–T3 focused run passed 23 tests; red controls are recorded under `tmp/fr10-noko-1-0-final-review/fr10-foundation-procrun-acp-gitexec/`. The combined focused run failed one T4 integration test (34 passed, 1 failed); fixture diagnostics were added afterward and require a fresh run. Exact-file rustfmt command failed because it assumes edition 2015 while this workspace uses edition 2024. The prescribed command needs an approved correction or an authorized configuration change. Final gate, exact revised process-drop negative control, and plan completion remain pending.

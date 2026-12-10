@@ -40,6 +40,8 @@ Fix four carried residual items (`CR-02`, `CR-04`, `CR-06` service side, `CR-09`
   - `crates/plugins/webhooky/cli/src/lib.rs`
   - `bins/noko-instagram-writer/src/main.rs`
   - `bins/noko-tiktok-business-reader/src/main.rs`
+  - `target/parity-mock-tests`
+- **Artifact Roots**: `target/parity-mock-tests`
 - **Shared Paths**: None
 
 ## 3. Tasks and Contracts
@@ -129,10 +131,18 @@ impl PluginLifecycle {
 ## 4. Verification Commands and Evidence
 
 Record focused red/green runs (exact command + `EXIT_STATUS`) under `target/IMPL-07/evidence/FINAL-REVIEW/fr10-parity-x-wrike-plugin-lifecycle.log` (plus `cr-09-baseline.log` and `cr-09-repaired.log`):
-- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --locked --offline -p noko-parity --lib --test mocks -p noko-plugin-x-read --test stream -p noko-plugin --test catalog_install_contract -p noko-plugin-wrike-core --lib` -> must exit `0` (excludes `wrike_live` and `x/read` live targets).
+- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --locked --offline -p noko-parity -p noko-plugin-wrike-core --lib` -> must exit `0` (single `--lib` flag; excludes `wrike_live`).
+- `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --locked --offline -p noko-parity --test mocks -p noko-plugin-x-read --test stream -p noko-plugin --test catalog_install_contract` -> must exit `0` (excludes `x/read` live targets).
 - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --locked --offline -p noko-plugin-x-cli -p noko-plugin-webhooky-cli -p noko-x-reader -p noko-instagram-writer -p noko-tiktok-business-reader` -> must exit `0` (executes all lib, bin, and offline integration tests including `webhooky-cli --test cli` and binary-only crates).
 - `CARGO_TERM_QUIET=true mise exec -- cargo rustc --release --locked --offline -p noko-plugin-wrike-core -- -D unused-mut` -> baseline exits `101`, repaired exits `0`.
-- `mise exec -- rustfmt --check crates/tooling/noko-parity/src/mocks/egress_recorder.rs crates/tooling/noko-parity/tests/mocks.rs crates/plugins/x/read/src/stream.rs crates/plugins/x/read/tests/stream.rs crates/plugins/wrike/core/src/executor.rs crates/services/noko-plugin/src/lifecycle.rs crates/services/noko-plugin/src/lifecycle/installed.rs crates/services/noko-plugin/tests/catalog_install_contract.rs bins/noko-x-reader/src/main.rs crates/plugins/x/cli/src/lib.rs crates/plugins/webhooky/cli/src/lib.rs bins/noko-instagram-writer/src/main.rs bins/noko-tiktok-business-reader/src/main.rs` -> must exit `0`.
+- `mise exec -- rustfmt --edition 2024 --check crates/tooling/noko-parity/src/mocks/egress_recorder.rs crates/tooling/noko-parity/tests/mocks.rs crates/plugins/x/read/src/stream.rs crates/plugins/x/read/tests/stream.rs crates/plugins/wrike/core/src/executor.rs crates/services/noko-plugin/src/lifecycle.rs crates/services/noko-plugin/src/lifecycle/installed.rs crates/services/noko-plugin/tests/catalog_install_contract.rs bins/noko-x-reader/src/main.rs crates/plugins/x/cli/src/lib.rs crates/plugins/webhooky/cli/src/lib.rs bins/noko-instagram-writer/src/main.rs bins/noko-tiktok-business-reader/src/main.rs` -> must exit `0`.
+
+## Amendment 2026-12-10 (blocked-wave-scope-or-contract, round 1)
+- **Decision**:
+  1. Authorized `target/parity-mock-tests` in both `writePaths` and `artifactRoots` so `crates/tooling/noko-parity/tests/mocks.rs` (`TestDir`) is explicitly covered for its ephemeral mock executables without tracking `target/` globally.
+  2. Standard Cargo compiler outputs in gitignored `target/` (with `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` left unset) and evidence/tmp files under `target/IMPL-07/` are shared runtime build/log outputs outside plan-tracked `writePaths`/`artifactRoots` and are explicitly authorized for all required `cargo nextest` and `cargo rustc` invocations.
+  3. Split repeated `--lib` in verification into separate `--lib` and `--test` commands and added `--edition 2024` to standalone `rustfmt --check`.
+- **Resume**: Implement T1–T5 with red/green regression tests (recording `cr-09-baseline.log` and `cr-09-repaired.log`) and execute all amended verification commands.
 
 ## 5. Completion Criteria
 

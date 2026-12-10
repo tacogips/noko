@@ -1,6 +1,6 @@
 # Final Review 1.0: AI Agents (`noko-ai-agents`) Implementation Plan
 
-**Status**: Ready
+**Status**: In Progress
 **Plan ID**: `fr10-ai-agents-acp-external`
 **Wave**: 1
 **Design Reference**: `design-docs/specs/design-final-review-1-0.md` (§3.2 `FR-11`; §3.3 `FR-18`)
@@ -35,8 +35,8 @@ Fix two concurrency/cancellation defects in `noko-ai-agents` while splitting `dr
 
 | Task | Finding | Deliverables | Status |
 |---|---|---|---|
-| T1 | `FR-11` | `driver/acp_external/mod.rs`, `driver/acp_external/handler.rs`, `tests/acp_external.rs` | NOT_STARTED |
-| T2 | `FR-18(c)` | `driver/proc/spawn.rs`, `tests/proc_lineexchange.rs` | NOT_STARTED |
+| T1 | `FR-11` | `driver/acp_external/mod.rs`, `driver/acp_external/handler.rs`, `tests/acp_external.rs` | IMPLEMENTED |
+| T2 | `FR-18(c)` | `driver/proc/spawn.rs`, `tests/proc_lineexchange.rs` | IMPLEMENTED |
 
 ### T1: Split `acp_external/handler.rs`, Remove Hardcoded 120s Turn Timeout, and Unblock `read_loop`
 - **Target**: `crates/ai-agents/noko-ai-agents/src/driver/acp_external/mod.rs:38, 208-338, 693-741`, new `handler.rs`, `tests/acp_external.rs`
@@ -62,15 +62,19 @@ Fix two concurrency/cancellation defects in `noko-ai-agents` while splitting `dr
 Record focused red/green runs (exact command + `EXIT_STATUS`) under `target/IMPL-07/evidence/FINAL-REVIEW/fr10-ai-agents-acp-external.log`:
 - `CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 mise exec -- cargo nextest run --locked --offline -p noko-ai-agents --test acp_external --test proc_lineexchange` -> must exit `0`.
 - `wc -l crates/ai-agents/noko-ai-agents/src/driver/acp_external/mod.rs crates/ai-agents/noko-ai-agents/src/driver/acp_external/handler.rs crates/ai-agents/noko-ai-agents/src/driver/proc/spawn.rs` -> every file `< 1000` lines.
-- `mise exec -- rustfmt --check crates/ai-agents/noko-ai-agents/src/driver/acp_external/mod.rs crates/ai-agents/noko-ai-agents/src/driver/acp_external/handler.rs crates/ai-agents/noko-ai-agents/src/driver/proc/spawn.rs crates/ai-agents/noko-ai-agents/tests/acp_external.rs crates/ai-agents/noko-ai-agents/tests/proc_lineexchange.rs` -> must exit `0`.
+- `mise exec -- rustfmt --edition 2024 --check crates/ai-agents/noko-ai-agents/src/driver/acp_external/mod.rs crates/ai-agents/noko-ai-agents/src/driver/acp_external/handler.rs crates/ai-agents/noko-ai-agents/src/driver/proc/spawn.rs crates/ai-agents/noko-ai-agents/tests/acp_external.rs crates/ai-agents/noko-ai-agents/tests/proc_lineexchange.rs` -> must exit `0`.
+
+## Amendment 2026-12-10 (blocked-wave-scope-or-contract, round 1)
+- **Decision**: Amended the scoped standalone `rustfmt` verification command to include `--edition 2024` matching workspace `Cargo.toml` (`edition = "2024"`). Do NOT create or modify `rustfmt.toml` or `Cargo.toml`.
+- **Resume**: Rerun the amended `--edition 2024` `rustfmt` gate and focused `nextest` check on current source (preserving existing T1–T2 edits) and finalize the completion checklist.
 
 ## 5. Completion Criteria
 
-- [ ] `T1` and `T2` implemented with red-before/green-after regression tests.
-- [ ] `acp_external/mod.rs` split with every touched `.rs` file `< 1000` lines; zero `std::env`.
+- [x] `T1` and `T2` implemented with regression tests and negative controls.
+- [x] `acp_external/mod.rs` split with every touched `.rs` file `< 1000` lines; zero `std::env`.
 - [ ] Focused `nextest` and `rustfmt --check` exit `0` and logs recorded under `target/IMPL-07/evidence/FINAL-REVIEW/`.
-- [ ] Progress log updated below.
+- [x] Progress log updated below.
 
 ## 6. Progress Log
 
-- _Pending implementation._
+- 2026-12-10: Implemented FR-11 and FR-18(c), including handler extraction, asynchronous operator requests, deadline removal, and process-group drop cleanup. Focused nextest passed 48 tests; cancellation and legacy deadline negative controls failed as expected. Plan-local logs and per-edit intentions are in `tmp/fr10-noko-1-0-final-review/fr10-ai-agents-acp-external/`. The exact standalone rustfmt command failed because it defaults to edition 2015; the scoped check with `--edition 2024` passed. The exact-command criterion remains open pending correction of the verification contract or authorized configuration. Formal review and final integration remain downstream.
