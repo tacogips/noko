@@ -40,7 +40,7 @@ Apply these standards when:
 - **Dependents**: add direct dependents (`cargo tree -i <crate> -e normal --depth 1`) only when a public API, shared type, trait, or serialized format of the changed crate changed.
 - **Narrow further when possible**: filter to the touched test binary or module (`--test <name>`, `-E 'test(module::)'`) while iterating; run the whole changed crate once before reporting.
 - **Full-workspace tests** (`cargo nextest run --workspace`, `cargo test --workspace`, or a bare `cargo nextest run` at a workspace root) run **only when the user or the task's written acceptance criteria explicitly ask for them** (for example a release or merge gate).
-- **Release builds** (`cargo build --release`, `--profile release`) run **only when explicitly asked**. Otherwise use `cargo check` or a dev-profile `cargo build -p <crate>`.
+- **Release builds** (`cargo build --release`, `--profile release`) run **only when actually cutting a release** (packaging or distributing binaries) or when the user explicitly asks. E2E and smoke tests, gates, and binary checks use dev-profile binaries (`target/debug`); otherwise use `cargo check` or a dev-profile `cargo build -p <crate>`.
 - **Report the scope**: state which packages were tested, so a full run can be requested when it is needed.
 
 ## Quick Reference

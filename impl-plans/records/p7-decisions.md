@@ -1752,3 +1752,5 @@ Accepted: the out-of-write-set noko-work orphan.rs call, and synthetic test host
   - bot_host ephemeral_host_runs_send_to_completion timed out once under load (passed 20/20 stress and the full run; suspected race with the 500 ms idle exit);
   - the 64 KiB stack buffer in s3 backend-posix metadata() is now reached from the recursive walk();
   - QF-09 specialist lane cancellation.
+
+- D-VERIFY-SCOPE amendment (owner, 2026-12-11): release builds run only when actually cutting a release. E2E and smoke tests, gates and binary checks use dev-profile binaries. The goal's final binary check therefore ran on target/debug at f30fa64 (built 07:59-08:16, after the last .rs edit at 06:38): 54/54 binaries OK, and the only non-zero result was the expected negative `s3 check --config /nonexistent` (rc=2), the same as the baseline. Evidence: target/IMPL-07/evidence/FINAL-HEAD/smoke-debug.log. A release rebuild started at 09:00 was stopped.

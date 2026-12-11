@@ -96,7 +96,7 @@ Follow this workflow:
    - If check fails: Investigate the cause, fix the code, and repeat until check passes
 7. **Run cargo clippy**: Execute `CARGO_TERM_QUIET=true cargo clippy --all-targets -- -D warnings`
    - If clippy reports warnings: Fix them and repeat steps 5-6
-8. **Run tests for the changed crates**: Execute `cargo nextest run -p <changed-crate>` (or `cargo test -p <changed-crate>`); run `--workspace` tests or `--release` builds only when explicitly requested
+8. **Run tests for the changed crates**: Execute `cargo nextest run -p <changed-crate>` (or `cargo test -p <changed-crate>`); run `--workspace` tests only when explicitly requested, and `--release` builds only when cutting a release
    - If tests fail: Investigate the cause, fix the code, and repeat until all tests pass
 9. **Return Final Code**: Return the final implemented code in the specified format
 

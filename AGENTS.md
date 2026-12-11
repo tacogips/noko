@@ -210,7 +210,7 @@ This is noko - a Rust project with mise-managed development environment.
 
 **Coding Policy**: Any touched Rust source file at **1000+ lines** must be split according to `.claude/skills/rust-coding-standards/SKILL.md` (Codex: `.codex/skills/rust-coding-standards/SKILL.md`) unless the user explicitly excludes that work.
 
-**Verification Scope**: Test, lint, and build only the Cargo packages the change touches (`-p <crate>`; add direct dependents only when a public API changed). Run full-workspace tests (`--workspace`) and release builds (`--release`) only when the user or the task's acceptance criteria explicitly ask for them. See the Verification Scope section of `.claude/skills/rust-coding-standards/SKILL.md` (Codex: `.codex/skills/rust-coding-standards/SKILL.md`).
+**Verification Scope**: Test, lint, and build only the Cargo packages the change touches (`-p <crate>`; add direct dependents only when a public API changed). Run full-workspace tests (`--workspace`) only when the user or the task's acceptance criteria explicitly ask for them. Run release builds (`--release`) only when actually cutting a release or when explicitly asked; e2e and smoke tests use dev-profile binaries. See the Verification Scope section of `.claude/skills/rust-coding-standards/SKILL.md` (Codex: `.codex/skills/rust-coding-standards/SKILL.md`).
 
 **Cargo Output Configuration**: When running cargo commands, use `CARGO_TERM_QUIET=true` to reduce noise. For nextest, use `NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1`.
 
