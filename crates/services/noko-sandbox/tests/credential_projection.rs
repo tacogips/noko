@@ -50,6 +50,7 @@ impl Fixture {
             working_dir,
             read_paths: vec![],
             write_paths: vec![],
+            deny_write_paths: Vec::new(),
             credential_paths: vec![source.clone()],
             environment: HashMap::new(),
         };

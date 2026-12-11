@@ -95,6 +95,7 @@ fn fixture(store: &SqliteStore, count: usize) -> (FanoutJoinWave, Vec<NestedRese
     (
         FanoutJoinWave {
             join_step_id: Some(StepId::new("join").unwrap()),
+            shared_workspace: false,
             key,
             branches,
             context: json!({"version":1,"identityKey":"id","context":null,"batchDigests":digests}),
@@ -199,6 +200,23 @@ fn empty_and_ambiguous_waves_fail_closed() {
         store.prepare_fanout_join(&other),
         Err(StoreError::InvocationConflict)
     ));
+}
+
+#[test]
+fn empty_shared_wave_preserves_ownership_annotation_after_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(&root);
+    let (mut wave, _) = fixture(&store, 0);
+    wave.shared_workspace = true;
+    store.prepare_fanout_join(&wave).unwrap();
+    drop(store);
+    let store = open(&root);
+    let join = store.publish_fanout_join(&wave.key).unwrap();
+    assert_eq!(
+        join["writeOwnership"],
+        json!({"mode": "shared-workspace", "isolated": false})
+    );
+    assert_eq!(store.read_fanout_join(&wave.key).unwrap(), Some(join));
 }
 
 #[test]
@@ -468,6 +486,8 @@ fn local_fanout_claimed_journal_reopens_and_fences_generation() {
         entry: StepId::new("branch").unwrap(),
         input: json!({}),
         context: None,
+        failure_policy: None,
+        concurrency: 1,
         branches: vec![LocalFanoutBranch {
             index: 0,
             item: json!("arbitrary"),
@@ -696,7 +716,16 @@ fn local_fanout_claimed_journal_reopens_and_fences_generation() {
     let receipt = LocalFanoutReceipt {
         status: LocalFanoutStatus::Failed,
         output: None,
+        failure_kind: Some(noko_session::FailureKind::BudgetExceeded),
+        blocked_by: Vec::new(),
     };
+    let mut wrong_reason = receipt.clone();
+    wrong_reason.failure_kind = Some(noko_session::FailureKind::AdapterFailure);
+    assert!(
+        claim
+            .settle_local_fanout(&active, &wave, &key, &wrong_reason)
+            .is_err()
+    );
 
     assert!(
         store
@@ -720,6 +749,8 @@ fn local_fanout_claimed_journal_reopens_and_fences_generation() {
     let different = LocalFanoutReceipt {
         status: LocalFanoutStatus::Completed,
         output: Some(json!(1)),
+        failure_kind: None,
+        blocked_by: Vec::new(),
     };
     assert!(
         claim
@@ -803,6 +834,8 @@ fn local_success_publication_is_atomic_and_survives_reopen() {
         entry: StepId::new("branch").unwrap(),
         input: json!({"items":["a"]}),
         context: None,
+        failure_policy: None,
+        concurrency: 1,
         branches: vec![LocalFanoutBranch {
             index: 0,
             item: json!("a"),
@@ -831,12 +864,26 @@ fn local_success_publication_is_atomic_and_survives_reopen() {
     let mut terminal = next.executions[0].clone();
     terminal.accepted_output = Some(json!({"ok":true}));
     terminal.set_completes_root_without_output(true);
-    child.executions.push(terminal);
+    let mut cancelled = terminal.clone();
+    cancelled.status = ExecutionStatus::Cancelled;
+    child.executions.push(cancelled);
     store.save(&child).unwrap();
     let receipt = LocalFanoutReceipt {
         status: LocalFanoutStatus::Completed,
         output: Some(json!({"ok":true})),
+        failure_kind: None,
+        blocked_by: Vec::new(),
     };
+    // A non-Completed, non-Failed terminal is never accepted as an advisory end.
+    assert!(
+        claim
+            .settle_local_fanout(&active, &wave, &key, &receipt)
+            .is_err(),
+        "a Cancelled terminal with completes_root_without_output must be refused"
+    );
+    child.executions.clear();
+    child.executions.push(terminal);
+    store.save(&child).unwrap();
     claim
         .settle_local_fanout(&active, &wave, &key, &receipt)
         .unwrap();
@@ -867,8 +914,21 @@ fn local_success_publication_is_atomic_and_survives_reopen() {
     drop(store);
     let store = open(&root);
     let delivered = SessionStore::load(&store, &base.session_id).unwrap();
-    assert_eq!(delivered.current_step_id, Some(wave.join));
+    assert_eq!(delivered.current_step_id, Some(wave.join.clone()));
     assert_eq!(delivered.messages.len(), 1);
+    assert_eq!(
+        store
+            .read_local_fanout_join(
+                &active.workflow_id,
+                &active.session_id,
+                &wave.execution,
+                &wave.group,
+                &wave.join
+            )
+            .unwrap()
+            .unwrap(),
+        delivered.messages[0].payload["fanoutJoin"]
+    );
     assert_eq!(
         delivered.messages[0].payload["fanoutJoin"]["branches"][0]["output"],
         json!({"ok":true})

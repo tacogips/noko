@@ -2,6 +2,7 @@
 
 mod claimed;
 mod disk;
+mod force_orphan;
 mod producer;
 mod runtime;
 mod suspension;
@@ -12,6 +13,9 @@ pub use runtime::{
 };
 
 use std::sync::Arc;
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use zeroize::Zeroizing;
 
 use async_graphql::{
     Context, InputObject, Object, ScalarType, SimpleObject, async_trait::async_trait,
@@ -30,6 +34,25 @@ pub enum HandoverErrorCode {
     Conflict,
     Unauthorized,
     Internal,
+}
+
+/// Decode an opaque lease token, rejecting malformed or incorrectly sized values.
+pub fn decode_lease_token(value: &str) -> Result<Zeroizing<Vec<u8>>, HandoverErrorCode> {
+    let bytes = Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(value)
+            .map_err(|_| HandoverErrorCode::Unauthorized)?,
+    );
+    if bytes.len() != 32 {
+        return Err(HandoverErrorCode::Unauthorized);
+    }
+    Ok(bytes)
+}
+
+/// Encode a lease credential for transport.
+#[must_use]
+pub fn encode_lease_token(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// A rejection exposed as part of a handover response.
@@ -101,9 +124,11 @@ pub struct AnswerTaskInput {
 #[derive(InputObject)]
 pub struct TakeoverTaskInput {
     pub task_id: String,
-    pub handover_id: String,
-    pub host_id: String,
-    pub traits: Vec<String>,
+    pub handover_id: Option<String>,
+    pub host_id: Option<String>,
+    pub traits: Option<Vec<String>>,
+    pub principal: Option<String>,
+    pub force_orphan: Option<bool>,
     pub backend: Option<String>,
     pub model: Option<String>,
 }
@@ -145,6 +170,7 @@ pub struct TaskHandoverMutationPayload {
 }
 #[derive(Default, SimpleObject)]
 pub struct TakeoverTaskPayload {
+    pub host_id: Option<String>,
     pub attempt_id: Option<String>,
     pub session_id: Option<String>,
     pub fence: Option<i32>,
@@ -313,7 +339,15 @@ impl HandoverMutation {
         input: TakeoverTaskInput,
     ) -> TakeoverTaskPayload {
         let result = match actor(ctx) {
-            Ok(actor) => self.0.takeover_task(actor, input).await,
+            Ok(actor)
+                if input
+                    .principal
+                    .as_ref()
+                    .is_none_or(|principal| principal == &actor.id) =>
+            {
+                self.0.takeover_task(actor, input).await
+            }
+            Ok(_) => Err(HandoverErrorCode::Unauthorized),
             Err(error) => Err(error),
         };
         result.unwrap_or_else(|error| TakeoverTaskPayload {

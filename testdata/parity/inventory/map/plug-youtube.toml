@@ -1,0 +1,45 @@
+# Inventory selection; these mappings do not claim behavioral completion.
+
+[[mapping]]
+id = "addon:riela/youtube-collect"
+scenarios = ["plug-addon-riela-youtube-collect-4e91bbf3"]
+
+[[mapping]]
+id = "addon:riela/youtube-gateway-read"
+scenarios = ["plug-addon-riela-youtube-gateway-read-8036aee1"]
+
+[[mapping]]
+id = "binary:noko-youtube"
+scenarios = ["plug-binary-noko-youtube-4c7b9a08"]
+
+[[mapping]]
+id = "binary:noko-youtube-reader"
+scenarios = ["plug-binary-noko-youtube-reader-6cb9c328"]
+
+[[mapping]]
+id = "plugin:youtube:actions:collect"
+scenarios = ["plug-plugin-youtube-actions-collect-d5615554"]
+
+[[mapping]]
+id = "plugin:youtube:actions:read"
+scenarios = ["plug-plugin-youtube-actions-read-57641d28"]
+
+[[mapping]]
+id = "plugin:youtube:actions:write"
+scenarios = ["plug-youtube-unverifiable-outbound"]
+
+[[mapping]]
+id = "plugin:youtube:commands:youtube"
+scenarios = ["plug-youtube-unverifiable-outbound"]
+
+[[mapping]]
+id = "plugin:youtube:commands:youtube-reader"
+scenarios = ["plug-plugin-youtube-commands-youtube-reader-58aa3956"]
+
+[[mapping]]
+id = "tool:noko-youtube"
+scenarios = ["plug-youtube-unverifiable-outbound"]
+
+[[mapping]]
+id = "tool:noko-youtube-reader"
+scenarios = ["plug-tool-noko-youtube-reader-add586d1"]

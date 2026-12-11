@@ -146,6 +146,8 @@ async fn admitted_child_runs_through_normal_claimed_runner_and_reopens() {
         join: StepId::new("join").unwrap(),
         input: json!({"items":["value"]}),
         context: None,
+        failure_policy: None,
+        concurrency: 1,
         branches: vec![LocalFanoutBranch {
             index: 0,
             item: json!("value"),
@@ -161,6 +163,7 @@ async fn admitted_child_runs_through_normal_claimed_runner_and_reopens() {
         }],
     };
     let parent_claim = ClaimedStore::bind(&store, &staged, "owner", "parent-generation").unwrap();
+    assert!(!parent_claim.is_local_fanout_child(&staged).unwrap());
     parent_claim.pin_local_fanout(&staged, &wave).unwrap();
     let initial = snapshot(child_id.clone(), Some(parent.session_id.clone()));
     parent_claim
@@ -198,6 +201,8 @@ async fn admitted_child_runs_through_normal_claimed_runner_and_reopens() {
             .is_err()
     );
     let child_claim = ClaimedStore::bind(&store, &initial, "owner", "child-generation").unwrap();
+    assert!(child_claim.is_local_fanout_child(&initial).unwrap());
+    assert!(child_claim.is_local_fanout_child(&staged).is_err());
     let driver = Synthetic(AtomicUsize::new(0));
     let payloads = NodePayloads::new();
     let catalog = PluginCatalog::default();

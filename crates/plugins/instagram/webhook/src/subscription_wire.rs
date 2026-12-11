@@ -28,15 +28,21 @@ async fn run(
 
 #[tokio::test]
 async fn subscription_wire_operations_are_single_dispatch() {
-    for (operation, verb, body) in [
-        (SubscriptionOperation::List, "GET", ""),
-        (
-            SubscriptionOperation::Subscribe(&["comments", "story_insights"]),
-            "POST",
-            "subscribed_fields=comments%2Cstory_insights",
-        ),
-        (SubscriptionOperation::Unsubscribe, "DELETE", ""),
-    ] {
+    let cases = vec![(SubscriptionOperation::List, "GET", "")];
+    #[cfg(feature = "subscription-write")]
+    let cases = [
+        cases,
+        vec![
+            (
+                SubscriptionOperation::Subscribe(&["comments", "story_insights"]),
+                "POST",
+                "subscribed_fields=comments%2Cstory_insights",
+            ),
+            (SubscriptionOperation::Unsubscribe, "DELETE", ""),
+        ],
+    ]
+    .concat();
+    for (operation, verb, body) in cases {
         let server = MockServer::start().await;
         Mock::given(method(verb))
             .and(path("/v26.0/123/subscribed_apps"))
@@ -64,6 +70,7 @@ async fn subscription_wire_operations_are_single_dispatch() {
     }
 }
 
+#[cfg(feature = "subscription-write")]
 #[tokio::test]
 async fn subscription_failure_is_redacted_and_never_retried() {
     for status in [307, 500] {

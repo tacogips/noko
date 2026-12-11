@@ -1,0 +1,51 @@
+# The standalone runner cannot invoke executables directly; execute the prebuilt wrapper through the installed plugin.
+id = "plug-binary-noko-resend-writer-448ede53"
+products = ["noko", "riela"]
+netguard = "product"
+fixture = "fixtures/plug-other-a2/resend"
+private_fixture_dirs = ["home", "home/.noko"]
+mocks = []
+normalize = []
+
+[env]
+HOME = "${fixture}/home"
+
+[expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:Resend commands"
+
+[[steps]]
+kind = "cli"
+args_riela = ["--help"]
+difference = "DIFF-P11-OTHER-A2-STANDALONE"
+args = ["plugin", "install", "${fixture}/plugin"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args_riela = ["--help"]
+difference = "DIFF-P11-OTHER-A2-STANDALONE"
+args = ["plugin", "exec", "resend-writer", "--", "--help"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args_riela = ["--help"]
+difference = "DIFF-P11-OTHER-A2-STANDALONE"
+args = ["plugin", "exec", "resend-writer", "--", "--invalid-parity-argument"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/2/exit"
+rule = "noko-contract"
+
+
+# Assert the observed diagnostic; exit status alone does not identify the failure.
+[[compare]]
+projection = "/steps/2/stderr"
+rule = "noko-contract"

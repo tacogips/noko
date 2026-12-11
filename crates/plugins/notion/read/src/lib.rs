@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub mod formal_hooks;
+
 pub mod resolvers;
 
 use http::Method;

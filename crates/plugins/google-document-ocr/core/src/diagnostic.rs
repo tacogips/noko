@@ -28,19 +28,18 @@ fn sensitive_key(key: &str) -> bool {
     )
 }
 
-fn scrub_text(text: &str, secrets: &[&str]) -> String {
-    let mut result = text.to_owned();
-    for secret in secrets.iter().filter(|s| !s.is_empty()) {
-        result = result.replace(secret, REDACTED);
-    }
-    let Ok(bearer) = regex::Regex::new(r#"(?i)bearer\s+[^\s"']+"#) else {
+fn scrub_text(text: &str) -> String {
+    static BEARER: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"(?i)bearer\s+[^\s"']+"#));
+    static PEM: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?s)-----BEGIN [^-\r\n]+-----.*?-----END [^-\r\n]+-----")
+        });
+    let Ok(bearer) = BEARER.as_ref() else {
         return REDACTED.into();
     };
-    result = bearer
-        .replace_all(&result, "Bearer [REDACTED]")
-        .into_owned();
-    let Ok(pem) = regex::Regex::new(r"(?s)-----BEGIN [^-\r\n]+-----.*?-----END [^-\r\n]+-----")
-    else {
+    let mut result = bearer.replace_all(text, "Bearer [REDACTED]").into_owned();
+    let Ok(pem) = PEM.as_ref() else {
         return REDACTED.into();
     };
     result = pem.replace_all(&result, REDACTED).into_owned();
@@ -50,22 +49,20 @@ fn scrub_text(text: &str, secrets: &[&str]) -> String {
     result
 }
 
-fn scrub_value(value: &mut Value, depth: usize, secrets: &[&str]) {
+fn scrub_value(value: &mut Value, depth: usize) {
     if depth >= 32 {
         *value = Value::String(REDACTED.into());
         return;
     }
     match value {
-        Value::String(text) => *text = scrub_text(text, secrets),
-        Value::Array(values) => values
-            .iter_mut()
-            .for_each(|v| scrub_value(v, depth + 1, secrets)),
+        Value::String(text) => *text = scrub_text(text),
+        Value::Array(values) => values.iter_mut().for_each(|v| scrub_value(v, depth + 1)),
         Value::Object(values) => {
             for (key, value) in values {
                 if sensitive_key(key) {
                     *value = Value::String(REDACTED.into());
                 } else {
-                    scrub_value(value, depth + 1, secrets);
+                    scrub_value(value, depth + 1);
                 }
             }
         }
@@ -74,16 +71,24 @@ fn scrub_value(value: &mut Value, depth: usize, secrets: &[&str]) {
 }
 
 /// Sanitize bounded diagnostics, refusing to echo malformed or oversized input.
-#[must_use]
-pub fn sanitize_diagnostic(raw: &[u8], secrets: &[&str]) -> String {
-    if raw.len() > LIMIT {
-        return REDACTED.into();
+pub fn sanitize_diagnostic(
+    raw: &[u8],
+    secrets: &[&str],
+) -> Result<String, noko_redact::RedactionFailure> {
+    if raw.is_empty() || raw.len() > LIMIT {
+        return Err(noko_redact::RedactionFailure);
     }
-    let Ok(mut value) = serde_json::from_slice::<Value>(raw) else {
-        return REDACTED.into();
-    };
-    scrub_value(&mut value, 0, secrets);
-    serde_json::to_string(&value).unwrap_or_else(|_| REDACTED.into())
+    let raw = std::str::from_utf8(raw).map_err(|_| noko_redact::RedactionFailure)?;
+    let mut redactor = noko_redact::Redactor::with_min_secret_len(1);
+    for secret in secrets {
+        redactor.register_secret(*secret);
+    }
+    let clean = redactor.scrub_json_response(raw)?;
+    let mut value: Value =
+        serde_json::from_str(&clean).map_err(|_| noko_redact::RedactionFailure)?;
+    scrub_value(&mut value, 0);
+    let output = serde_json::to_string(&value).map_err(|_| noko_redact::RedactionFailure)?;
+    redactor.scrub_json_response(&output)
 }
 
 /// Wrap valid JSON without reserializing the provider response.
@@ -100,25 +105,58 @@ pub fn error_envelope(
     message: &str,
 ) -> Value {
     let unknown = capability != OcrCapability::Reader && transport_or_server_failure;
-    json!({"error": {"message": scrub_text(message, &[]), "outcomeUnknown": unknown}})
+    json!({"error": {"message": scrub_text(message), "outcomeUnknown": unknown}})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    proptest! {
+        #[test]
+        fn generated_diagnostic_overlap_repetition_and_scalars(part in "[qxyz]{2,8}") {
+            let secret = format!("q{part}q");
+            let overlap = &secret[1..];
+            let input = serde_json::json!({"message": format!("prefix:{secret}{secret}{overlap}:suffix")}).to_string();
+            let output = sanitize_diagnostic(input.as_bytes(), &[&secret, overlap]).expect("safe response");
+            prop_assert!(!output.contains(&secret));
+            prop_assert!(!output.contains(overlap));
+            for scalar in ["null", "0", "1"] {
+                let input = serde_json::json!({"message": format!("prefix:{scalar}{scalar}:suffix")}).to_string();
+                let output = sanitize_diagnostic(input.as_bytes(), &[scalar]).expect("safe scalar string");
+                prop_assert!(!output.contains(scalar));
+            }
+            let failure = sanitize_diagnostic(br#"{"message":"REDACTED"}"#, &["REDACTED"]);
+            prop_assert!(failure.is_err());
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn generated_diagnostics_do_not_expose_repeated_secrets(secret in "[a-z]{3,12}") {
+            let raw = serde_json::json!({"message": format!("{secret}{secret}{secret}")}).to_string();
+            let clean = sanitize_diagnostic(raw.as_bytes(), &[&secret]).unwrap();
+            prop_assert!(!clean.contains(&secret));
+        }
+    }
 
     #[test]
-    fn bounded_diagnostics_hide_secrets() {
-        let input = br#"{"access_token":"abc","nested":{"message":"Bearer xyz secret"},"private_key":"key"}"#;
-        let output = sanitize_diagnostic(input, &["secret"]);
-        assert!(
-            !output.contains("abc")
-                && !output.contains("xyz")
-                && !output.contains("secret\"")
-                && !output.contains("key\"}")
-        );
-        assert_eq!(sanitize_diagnostic(&vec![b'a'; LIMIT + 1], &[]), REDACTED);
-        assert_eq!(sanitize_diagnostic(b"not json", &[]), REDACTED);
+    fn diagnostics_fail_closed_or_redact_secrets() {
+        let output = sanitize_diagnostic(
+            br#"{"message":"Bearer xyz secret","token":"abc"}"#,
+            &["secret"],
+        )
+        .unwrap();
+        assert!(!output.contains("secret"));
+        assert!(!output.contains("xyz"));
+        assert!(!output.contains("abc"));
+        for secret in ["REDACTED", "0", "1", "null"] {
+            let raw = format!(r#"{{"message":"{secret}","number":0,"one":1,"nullValue":null}}"#);
+            assert!(sanitize_diagnostic(raw.as_bytes(), &[secret]).is_err());
+        }
+        assert!(sanitize_diagnostic(b"", &[]).is_err());
+        assert!(sanitize_diagnostic(b"not json", &[]).is_err());
+        assert!(sanitize_diagnostic(&vec![b'a'; LIMIT + 1], &[]).is_err());
     }
 
     #[test]

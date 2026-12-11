@@ -296,7 +296,8 @@ impl Root {
         max_bytes: u64,
         check: &OwnerCheck,
     ) -> Result<Vec<u8>, FsafeError> {
-        self.read_pinned_file(rel, max_bytes, Some(check), None)
+        self.read_pinned_file(rel, max_bytes, Some(check), None, false)
+            .map(|v| v.0)
     }
     /// Read a bounded, single-link regular file only if its open descriptor
     /// matches an independently admitted identity.
@@ -306,15 +307,17 @@ impl Root {
         max_bytes: u64,
         expected: Identity,
     ) -> Result<Vec<u8>, FsafeError> {
-        self.read_pinned_file(rel, max_bytes, None, Some(expected))
+        self.read_pinned_file(rel, max_bytes, None, Some(expected), false)
+            .map(|v| v.0)
     }
-    fn read_pinned_file(
+    pub(crate) fn read_pinned_file(
         &self,
         rel: &str,
         max_bytes: u64,
         check: Option<&OwnerCheck>,
         expected: Option<Identity>,
-    ) -> Result<Vec<u8>, FsafeError> {
+        reject_acl: bool,
+    ) -> Result<(Vec<u8>, Identity), FsafeError> {
         let (parent, leaf) = split_leaf(rel)?;
         let parent = self.open_dir(&parent)?;
         self.hook(FaultPoint::BeforeLeafOpen, rel)?;
@@ -330,6 +333,9 @@ impl Root {
         let info = sys_unix::info(&fd)?;
         if let Some(check) = check {
             crate::check_owner_policy(&info, check, rustix::process::geteuid().as_raw())?;
+        }
+        if reject_acl && sys_unix::has_extended_acl(&fd)? {
+            return Err(FsafeError::PermissiveMode);
         }
         if let Some(expected) = expected {
             if info.identity != expected {
@@ -358,7 +364,7 @@ impl Root {
         if bytes.len() as u64 > max_bytes {
             return Err(FsafeError::TooLarge);
         }
-        Ok(bytes)
+        Ok((bytes, info.identity))
     }
     /// Unlink a leaf relative to its pinned parent without following symbolic links.
     pub fn remove_file(&self, rel: &str) -> Result<(), FsafeError> {

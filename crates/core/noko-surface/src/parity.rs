@@ -130,7 +130,12 @@ pub fn invariant_violations(catalog: &[Operation]) -> Vec<ParityViolation> {
                     "implemented surface has no binding",
                 ),
                 Some(Availability::Blocked { .. } | Availability::Excluded { .. })
-                    if bindings.contains(&surface) =>
+                    if bindings.contains(&surface)
+                        && !(surface == SurfaceKind::Cli
+                            && availability.get(&surface)
+                                == Some(&Availability::Excluded {
+                                    reason: "Retired by D25",
+                                })) =>
                 {
                     violation(
                         &mut out,

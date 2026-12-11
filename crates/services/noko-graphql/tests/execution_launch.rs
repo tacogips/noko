@@ -1,4 +1,9 @@
 #![cfg(unix)]
+
+type Principal = noko_graphql::execution::ExecutionPrincipal;
+
+#[path = "execution_launch/callfree_resume.rs"]
+mod callfree_resume;
 #[path = "execution_launch/claimed_suspension.rs"]
 mod claimed_suspension;
 #[path = "execution_launch/git_resume.rs"]
@@ -12,6 +17,8 @@ mod resume_fixture_support;
 mod resume_fixtures;
 #[path = "execution_launch/route_history.rs"]
 mod route_history;
+#[path = "execution_launch/serve_resume.rs"]
+mod serve_resume;
 use noko_clock::{Clock, SystemClock};
 use noko_graphql::{
     Scope,
@@ -98,13 +105,25 @@ impl ExecutionFactory for Factory {
         name: &str,
         instance: Option<&str>,
     ) -> Result<TrustedWorkflow, ExecutionRejection> {
-        if name != "trusted" || instance.is_some() {
+        if !matches!(name, "trusted" | "pool") || instance.is_some() {
             return Err(ExecutionRejection {
                 code: "NOT_FOUND".into(),
                 message: "Unknown workflow".into(),
             });
         }
-        Ok(TrustedWorkflow { name: "trusted".into(), definition: WorkflowDefinition::materialize(serde_json::from_value(json!({"id":"fixture", "nodes":[{"id":"start","kind":"projection"},{"id":"wait","kind":"sleep"}], "transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"wait"}}]})).unwrap()).unwrap(), payloads: NodePayloads::new(), catalog: PluginCatalog::default(), actions: vec![], max_loop_iterations: 0 })
+        let mut workflow = json!({"id":"fixture", "nodes":[{"id":"start","kind":"projection"},{"id":"wait","kind":"sleep"}], "transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"wait"}}]});
+        if name == "pool" {
+            workflow["defaults"] = json!({"autonomousPool": {"enabled": true}});
+        }
+        Ok(TrustedWorkflow {
+            name: name.into(),
+            definition: WorkflowDefinition::materialize(serde_json::from_value(workflow).unwrap())
+                .unwrap(),
+            payloads: NodePayloads::new(),
+            catalog: PluginCatalog::default(),
+            actions: vec![],
+            max_loop_iterations: 0,
+        })
     }
     fn driver(
         &self,
@@ -142,15 +161,12 @@ impl ExecutionFactory for Factory {
         })
     }
 }
-fn principal(id: &str) -> ExecutionPrincipal {
-    ExecutionPrincipal {
-        id: id.into(),
-        locally_trusted: true,
-        scope: Scope::Operate,
-    }
+fn principal(id: &str) -> Principal {
+    ExecutionPrincipal::for_test(id, Scope::Operate, true)
 }
 fn input() -> ExecuteWorkflowInput {
     ExecuteWorkflowInput {
+        topic: None,
         workflow_name: "trusted".into(),
         runtime_variables: Some(
             noko_graphql::registry::WorkflowJsonObject::new(json!({"answer":42})).unwrap(),
@@ -173,6 +189,88 @@ fn stop(session: &str, workflow: &str) -> StopSessionInput {
         reason: None,
         manager_session_id: None,
     }
+}
+
+#[tokio::test]
+async fn endpoint_rejects_direct_run_with_enabled_pool() {
+    let root = std::env::temp_dir().join(format!("noko-pool-launch-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Arc::new(SqliteStore::from_database(
+        schema::open(&root.canonicalize().unwrap()).unwrap(),
+    ));
+    let (tx, _rx) = oneshot::channel();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let provider = SqliteExecutionProvider::new(
+        store,
+        Arc::new(Factory {
+            clock: clock.clone(),
+            output: Arc::new(Output(Mutex::new(Some(tx)))),
+            wait_seconds: 60,
+        }),
+        clock,
+    );
+    let mut request = input();
+    request.workflow_name = "pool".into();
+    let error = provider
+        .execute_workflow(&principal("owner"), request)
+        .await
+        .err()
+        .expect("enabled pool must be rejected");
+    assert_eq!(error.code, "INVALID_EXECUTION");
+    assert!(error.message.contains("only available under noko serve"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[tokio::test]
+async fn serve_launch_rejects_disabled_topic_and_deferred_autonomy() {
+    let root = std::env::temp_dir().join(format!("noko-topic-launch-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Arc::new(SqliteStore::from_database(
+        schema::open(&root.canonicalize().unwrap()).unwrap(),
+    ));
+    let (tx, _rx) = oneshot::channel();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let provider = SqliteExecutionProvider::new(
+        store,
+        Arc::new(Factory {
+            clock: clock.clone(),
+            output: Arc::new(Output(Mutex::new(Some(tx)))),
+            wait_seconds: 60,
+        }),
+        clock,
+    );
+    let mut request = input();
+    request.topic = Some("topic:disabled".into());
+    let error = provider
+        .execute_serve_workflow_with_options(
+            &principal("owner"),
+            request,
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "TOPIC_POOL_NOT_ENABLED");
+    let mut request = input();
+    request.workflow_name = "pool".into();
+    let error = provider
+        .execute_serve_workflow_with_options(
+            &principal("owner"),
+            request,
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "AUTONOMY_NOT_AVAILABLE");
+    assert_eq!(
+        error.message,
+        "autonomous pools are not available in this release"
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 #[tokio::test]
 async fn real_runner_owner_scoped_stop_is_persisted() {
@@ -351,8 +449,33 @@ async fn trusted_run_completes_and_denied_requests_do_not_launch() {
         }),
         clock,
     );
+    let rejection = provider
+        .execute_workflow(&principal(""), input())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(rejection.code, "INVALID_EXECUTION");
+    assert_eq!(rejection.message, "Owner identity is required");
+    store
+        .transaction(|tx| {
+            for table in [
+                "workflow_runtime_snapshots",
+                "workflow_runtime_executions",
+                "workflow_execution_owners",
+            ] {
+                let count: i64 = tx
+                    .connection()
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(count, 0, "unexpected persisted rows in {table}");
+            }
+            Ok(())
+        })
+        .unwrap();
     let mut denied = input();
-    denied.node_patch = Some(noko_graphql::registry::WorkflowJsonObject::new(json!({})).unwrap());
+    denied.bot_id = Some("bot".into());
     assert_eq!(
         provider
             .execute_workflow(&principal("owner"), denied)

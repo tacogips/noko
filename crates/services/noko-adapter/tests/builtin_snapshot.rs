@@ -27,7 +27,14 @@ async fn expired_label_reuse_ignores_old_payload_budget_and_remains_scoped_after
     let clock = FakeClock::new(SystemClock.now());
     let workflow = WorkflowId::new("flow").unwrap();
     let host = || MemoryBuiltinWorkflow {
-        store: OwnerMemoryStore::new(&OwnerRoot::new(&dir, "test-owner").unwrap(), &clock),
+        store: OwnerMemoryStore::new(
+            &OwnerRoot::new(
+                &dir,
+                &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("test-owner"),
+            )
+            .unwrap(),
+            &clock,
+        ),
         workflow_id: workflow.clone(),
         allowed_memories: BTreeSet::from(["allowed".into()]),
         query_limits: Default::default(),
@@ -100,7 +107,14 @@ async fn authored_snapshot_retention_reopen_and_authority() {
     let workflow = WorkflowId::new("flow").unwrap();
     let other = WorkflowId::new("other").unwrap();
     let host = || MemoryBuiltinWorkflow {
-        store: OwnerMemoryStore::new(&OwnerRoot::new(&dir, "test-owner").unwrap(), &clock),
+        store: OwnerMemoryStore::new(
+            &OwnerRoot::new(
+                &dir,
+                &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("test-owner"),
+            )
+            .unwrap(),
+            &clock,
+        ),
         workflow_id: workflow.clone(),
         allowed_memories: BTreeSet::from(["allowed".into()]),
         query_limits: Default::default(),

@@ -19,7 +19,8 @@ inductive ManifestSandboxField where | mode (value : SandboxMode) | noneRejected
 inductive WorkflowIdKind where | excluded | allowed deriving DecidableEq, BEq
 
 def isExcludedWorkflowId (s : String) : Bool :=
-  ["kaiba/", "noko/apple-", "riela/apple-", "riela/calendar-", "riela/event-"].any (·.isPrefixOf s)
+  ["kaiba/", "noko/apple-", "riela/apple-", "riela/calendar-", "riela/event-",
+    "vemna/apple-", "vemna/calendar-", "vemna/event-"].any (·.isPrefixOf s)
 
 def validPluginId (id : String) : Bool :=
   !id.isEmpty && id.length ≤ 63 && id.toList.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'z') || c == '-') &&
@@ -32,8 +33,15 @@ def validSlug (s : String) : Bool :=
 
 def validWorkflowId (s : String) : Bool :=
   !isExcludedWorkflowId s && (match s.splitOn "/" with
-  | [ns, slug] => (ns == "noko" || ns == "riela") && validSlug slug
+  | [ns, slug] => ["noko", "riela"].contains ns && validSlug slug &&
+      !slug.startsWith "apple-" &&
+      (ns != "riela" || !(slug.startsWith "calendar-" || slug.startsWith "event-"))
   | _ => false)
+
+example : validWorkflowId "foo/apple-x" = false := by native_decide
+example : validWorkflowId "other/run" = false := by native_decide
+example : validWorkflowId "noko/run" = true := by native_decide
+example : validWorkflowId "riela/report" = true := by native_decide
 
 def validExecutable (s : String) : Bool :=
   !s.isEmpty && !s.startsWith "/" && (s.splitOn "..").length == 1 &&
@@ -132,7 +140,7 @@ def applyLifecycle (op : LifecycleOp) (r : PluginRecord) : Except String PluginR
 theorem unlink_preserves_linked_source {r out} (h : applyLifecycle .unlink r = .ok out) : out.sourceDirDeleted = false := by
   simp only [applyLifecycle] at h
   split at h
-  · cases h; rfl
+  · cases h; simp_all
   · contradiction
 
 theorem update_rejects_linked (r : PluginRecord) (h : r.installKind = .linked) :
@@ -217,6 +225,37 @@ theorem launchPlugin_socket_path_matches_bound (hp : HostPaths) (s : Confinement
   · rename_i condition
     cases h
     simp_all
+  · contradiction
+
+structure LaunchedCommand where
+  ipcProfile : SandboxIpcProfile
+  injectedSocketPath : Option String
+  bearerIssued : Bool
+  confinementEstablished : Bool
+  deriving DecidableEq
+
+def launchPluginCommand (hp : HostPaths) (state : ConfinementState) (cmd : CommandSpec) : Except String LaunchedCommand :=
+  if state.available && state.ipcProfile == .generalCommand && cmd.declaredHostScopes.isEmpty &&
+      !(state.mountedPaths.any (overlapsReservedOwnerPath hp)) &&
+      !(state.mountedPaths.any (fun p => pathContains p hp.pluginSocketPath || pathContains hp.pluginSocketPath p)) &&
+      state.mountedPaths.all canonicalPath then
+    .ok ⟨.generalCommand, none, false, true⟩ else .error "policy blocked"
+
+theorem launchPluginCommand_fails_closed_without_confinement (hp : HostPaths) (s : ConfinementState) (cmd : CommandSpec)
+    (h : s.available = false ∨ s.mountedPaths.any (overlapsReservedOwnerPath hp) = true) :
+    launchPluginCommand hp s cmd = .error "policy blocked" := by
+  rcases h with h | h <;> simp [launchPluginCommand, h]
+
+theorem launchPluginCommand_rejects_host_scopes (hp : HostPaths) (s : ConfinementState) (cmd : CommandSpec)
+    (h : cmd.declaredHostScopes ≠ []) : launchPluginCommand hp s cmd = .error "policy blocked" := by
+  simp [launchPluginCommand, h]
+
+theorem launchPluginCommand_no_socket_no_bearer (hp : HostPaths) (s : ConfinementState) (cmd : CommandSpec) (out : LaunchedCommand)
+    (h : launchPluginCommand hp s cmd = .ok out) : out.injectedSocketPath = none ∧ out.bearerIssued = false ∧
+      out.confinementEstablished = true ∧ out.ipcProfile = .generalCommand := by
+  unfold launchPluginCommand at h
+  split at h
+  · cases h; simp
   · contradiction
 
 structure PluginInvocationContext where
@@ -385,7 +424,8 @@ structure PluginExecConfig where
   deriving DecidableEq
 
 def effectiveExecConfig (userCfg projectCfg : PluginExecConfig) (offlineFlag : Bool) : PluginExecConfig :=
-  { deniedCommands := userCfg.deniedCommands ++ projectCfg.deniedCommands
+  { deniedCommands := projectCfg.deniedCommands.foldl
+      (fun rules rule => if rule ∈ rules then rules else rules ++ [rule]) userCfg.deniedCommands
     sandbox := userCfg.sandbox
     unsandboxedReleases := userCfg.unsandboxedReleases
     autoInstall := userCfg.autoInstall && projectCfg.autoInstall && !offlineFlag }
@@ -406,8 +446,17 @@ theorem effectiveExecConfig_project_cannot_relax_denials
     (vf : List String) (cmdName : String) (argv : List String)
     (h : isDeniedCommand userCfg vf cmdName argv = true) :
     isDeniedCommand (effectiveExecConfig userCfg projectCfg offline) vf cmdName argv = true := by
-  simp only [isDeniedCommand, effectiveExecConfig, List.any_append, Bool.or_eq_true]
-  exact Or.inl h
+  simp only [isDeniedCommand, effectiveExecConfig] at *
+  generalize userCfg.deniedCommands = rules at *
+  induction projectCfg.deniedCommands generalizing rules with
+  | nil => simpa using h
+  | cons rule rest ih =>
+    simp only [List.foldl_cons]
+    apply ih
+    split
+    · exact h
+    · simp only [List.any_append, Bool.or_eq_true]
+      exact Or.inl h
 
 theorem effectiveExecConfig_project_cannot_disable_sandbox
     (userCfg projectCfg : PluginExecConfig) (offline : Bool) :
@@ -472,6 +521,7 @@ theorem packageCommandMatches_empty_when_no_commands (pkg : CatalogPackage) (cmd
 inductive ExecPlanError where
   | deniedByConfig
   | resolution (err : ResolveError)
+  | ipcHostUnavailable
   | installBlocked
   | trustAnchorInvalid
   | checksumMismatch
@@ -498,7 +548,7 @@ def planPluginExec
     (catalog : List CatalogPackage) (hostPlatform : Platform) (hostVer : SemVer)
     (userCfg projectCfg : PluginExecConfig) (offline : Bool)
     (valueFlags : List String) (cmdName : String) (callerArgs : List String)
-    (trustVerified digestVerified : ReleaseId → Bool) (sandboxAvailable : Bool) :
+    (trustVerified digestVerified : ReleaseId → Bool) (sandboxAvailable ipcHostAvailable : Bool) :
     Except ExecPlanError ExecPlan :=
   let cfg := effectiveExecConfig userCfg projectCfg offline
   match resolveExecTarget catalog cmdName with
@@ -506,27 +556,28 @@ def planPluginExec
   | .ok target =>
     let finalArgv := target.cmd.fixedArgs ++ callerArgs
     if isDeniedCommand cfg valueFlags cmdName finalArgv then .error .deniedByConfig
+    else if !target.cmd.declaredHostScopes.isEmpty && !ipcHostAvailable then .error .ipcHostUnavailable
     else
       match target.pkg.state with
       | .installed true _ | .linked true =>
         let useSandbox := !canRunUnconfined cfg target.pkg
         if useSandbox && !sandboxAvailable then .error .sandboxRequiredButUnavailable
-        else .ok ⟨target.pkg.release, target.cmd.pinnedExecutable, finalArgv, useSandbox, useSandbox, false, false⟩
+        else .ok ⟨target.pkg.release, target.cmd.pinnedExecutable, finalArgv, useSandbox, useSandbox && !target.cmd.declaredHostScopes.isEmpty && ipcHostAvailable, false, false⟩
       | .available false =>
         if !cfg.autoInstall then .error .installBlocked
         else if !manifestValid hostPlatform hostVer target.pkg.manifest then .error .installBlocked
         else if !trustVerified target.pkg.release then .error .trustAnchorInvalid
         else if !digestVerified target.pkg.release then .error .checksumMismatch
         else if !sandboxAvailable then .error .sandboxRequiredButUnavailable
-        else .ok ⟨target.pkg.release, target.cmd.pinnedExecutable, finalArgv, true, true, true, true⟩
+        else .ok ⟨target.pkg.release, target.cmd.pinnedExecutable, finalArgv, true, true && !target.cmd.declaredHostScopes.isEmpty && ipcHostAvailable, true, true⟩
       | _ => .error (.resolution .disabled)
 
 theorem planPluginExec_unconfined_never_issues_plugin_token
     (catalog : List CatalogPackage) (hp : Platform) (hv : SemVer)
     (uCfg pCfg : PluginExecConfig) (offline : Bool) (vf : List String)
-    (cmdName : String) (args : List String) (tv dv : ReleaseId → Bool) (sb : Bool) (plan : ExecPlan)
-    (h : planPluginExec catalog hp hv uCfg pCfg offline vf cmdName args tv dv sb = .ok plan) :
-    plan.issuePluginToken = plan.useSandbox := by
+    (cmdName : String) (args : List String) (tv dv : ReleaseId → Bool) (sb ipc : Bool) (plan : ExecPlan)
+    (h : planPluginExec catalog hp hv uCfg pCfg offline vf cmdName args tv dv sb ipc = .ok plan) :
+    plan.issuePluginToken = true → plan.useSandbox = true := by
   unfold planPluginExec at h
   cases hr : resolveExecTarget catalog cmdName with
   | error e => simp [hr] at h
@@ -534,34 +585,75 @@ theorem planPluginExec_unconfined_never_issues_plugin_token
     simp only [hr] at h
     split at h
     · contradiction
-    · cases hs : target.pkg.state with
-      | installed en gen =>
-        cases en with
-        | false => simp [hs] at h
-        | true =>
-          simp only [hs] at h
-          split at h <;> (try contradiction)
-          cases h; rfl
-      | linked en =>
-        cases en with
-        | false => simp [hs] at h
-        | true =>
-          simp only [hs] at h
-          split at h <;> (try contradiction)
-          cases h; rfl
-      | available sup =>
-        cases sup with
-        | true => simp [hs] at h
-        | false =>
-          simp only [hs] at h
-          repeat (split at h <;> try contradiction)
-          cases h; rfl
+    · split at h
+      · contradiction
+      · cases hs : target.pkg.state with
+        | installed en gen =>
+          cases en with
+          | false => simp [hs] at h
+          | true =>
+            simp only [hs] at h
+            split at h <;> (try contradiction)
+            cases h; simp_all
+        | linked en =>
+          cases en with
+          | false => simp [hs] at h
+          | true =>
+            simp only [hs] at h
+            split at h <;> (try contradiction)
+            cases h; simp_all
+        | available sup =>
+          cases sup with
+          | true => simp [hs] at h
+          | false =>
+            simp only [hs] at h
+            repeat (split at h <;> try contradiction)
+            cases h; simp_all
+
+theorem planPluginExec_empty_scopes_never_issues_token
+    (catalog : List CatalogPackage) (hp : Platform) (hv : SemVer)
+    (uCfg pCfg : PluginExecConfig) (offline : Bool) (vf : List String)
+    (cmdName : String) (args : List String) (tv dv : ReleaseId → Bool) (sb ipc : Bool)
+    (target : ResolvedExecTarget) (plan : ExecPlan)
+    (hr : resolveExecTarget catalog cmdName = .ok target) (he : target.cmd.declaredHostScopes = [])
+    (h : planPluginExec catalog hp hv uCfg pCfg offline vf cmdName args tv dv sb ipc = .ok plan) :
+    plan.issuePluginToken = false := by
+  unfold planPluginExec at h
+  simp only [hr] at h
+  split at h <;> try contradiction
+  split at h <;> try contradiction
+  cases hs : target.pkg.state with
+  | installed en gen =>
+    cases en <;> simp only [hs] at h
+    · contradiction
+    · split at h <;> try contradiction
+      cases h; simp [he]
+  | linked en =>
+    cases en <;> simp only [hs] at h
+    · contradiction
+    · split at h <;> try contradiction
+      cases h; simp [he]
+  | available sup =>
+    cases sup <;> simp only [hs] at h
+    · repeat (split at h <;> try contradiction)
+      cases h; simp [he]
+    · contradiction
+
+theorem planPluginExec_scoped_without_ipc_fails_closed
+    (catalog : List CatalogPackage) (hp : Platform) (hv : SemVer)
+    (uCfg pCfg : PluginExecConfig) (offline : Bool) (vf : List String)
+    (cmdName : String) (args : List String) (tv dv : ReleaseId → Bool) (sb : Bool)
+    (target : ResolvedExecTarget) (hr : resolveExecTarget catalog cmdName = .ok target)
+    (hs : target.cmd.declaredHostScopes ≠ [])
+    (hd : isDeniedCommand (effectiveExecConfig uCfg pCfg offline) vf cmdName (target.cmd.fixedArgs ++ args) = false) :
+    planPluginExec catalog hp hv uCfg pCfg offline vf cmdName args tv dv sb false = .error .ipcHostUnavailable := by
+  simp [planPluginExec, hr, hd, hs]
 
 theorem planPluginExec_newly_downloaded_always_sandboxed_and_hook_free
     (catalog : List CatalogPackage) (hp : Platform) (hv : SemVer)
     (uCfg pCfg : PluginExecConfig) (offline : Bool) (vf : List String)
-    (cmdName : String) (args : List String) (tv dv : ReleaseId → Bool) (sb : Bool) (plan : ExecPlan)
-    (h : planPluginExec catalog hp hv uCfg pCfg offline vf cmdName args tv dv sb = .ok plan)
+    (cmdName : String) (args : List String) (tv dv : ReleaseId → Bool) (sb ipc : Bool) (plan : ExecPlan)
+    (h : planPluginExec catalog hp hv uCfg pCfg offline vf cmdName args tv dv sb ipc = .ok plan)
     (hd : plan.downloaded = true) :
     plan.useSandbox = true ∧ plan.hookFreeInstall = true ∧ tv plan.release = true ∧ dv plan.release = true := by
   unfold planPluginExec at h
@@ -571,33 +663,35 @@ theorem planPluginExec_newly_downloaded_always_sandboxed_and_hook_free
     simp only [hr] at h
     split at h
     · contradiction
-    · cases hs : target.pkg.state with
-      | installed en gen =>
-        cases en with
-        | false => simp [hs] at h
-        | true =>
-          simp only [hs] at h
-          split at h <;> (try contradiction)
-          cases h; simp at hd
-      | linked en =>
-        cases en with
-        | false => simp [hs] at h
-        | true =>
-          simp only [hs] at h
-          split at h <;> (try contradiction)
-          cases h; simp at hd
-      | available sup =>
-        cases sup with
-        | true => simp [hs] at h
-        | false =>
-          simp only [hs] at h
-          split at h; · contradiction
-          split at h; · contradiction
-          split at h; · contradiction
-          split at h; · contradiction
-          split at h; · contradiction
-          cases h
-          simp_all
+    · split at h
+      · contradiction
+      · cases hs : target.pkg.state with
+        | installed en gen =>
+          cases en with
+          | false => simp [hs] at h
+          | true =>
+            simp only [hs] at h
+            split at h <;> (try contradiction)
+            cases h; simp at hd
+        | linked en =>
+          cases en with
+          | false => simp [hs] at h
+          | true =>
+            simp only [hs] at h
+            split at h <;> (try contradiction)
+            cases h; simp at hd
+        | available sup =>
+          cases sup with
+          | true => simp [hs] at h
+          | false =>
+            simp only [hs] at h
+            split at h; · contradiction
+            split at h; · contradiction
+            split at h; · contradiction
+            split at h; · contradiction
+            split at h; · contradiction
+            cases h
+            simp_all
 
 example : effectiveScopes ["read", "write"] ["read"] = ["read"] := by decide
 example : authorizeHostCall .apiHttp ⟨"p", ["read"], true, true⟩ (.scoped (some "p") "read") = true := by decide
@@ -647,5 +741,145 @@ theorem exact_creation_grant_can_publish_missing_branch (tracking : Bool) :
   simp [selectPublishPlan]
 
 end GitPublishBranch
+
+inductive EventMode where | oneshot | stream deriving DecidableEq, BEq
+inductive NetworkGrant where | none | egress deriving DecidableEq, BEq
+structure EventHookSpec where
+  name : String
+  on : List String
+  mode : EventMode
+  network : NetworkGrant
+  envGrant : List String
+  declaredHostScopes : List HostScope
+  timeoutSeconds : Nat
+
+def reservedEnvName (n : String) : Bool :=
+  ["PATH", "HOME", "TMPDIR", "TMP", "TEMP"].contains n ||
+    ["NOKO_", "LD_", "DYLD_", "RIELA_", "VEMNA_"].any (·.isPrefixOf n)
+
+def eventHookValid (h : EventHookSpec) : Bool :=
+  (match h.mode with
+   | .stream => h.on == ["source.stream"] && 1 ≤ h.timeoutSeconds && h.timeoutSeconds ≤ 86400
+   | .oneshot => !h.on.contains "source.stream" && 1 ≤ h.timeoutSeconds && h.timeoutSeconds ≤ 3600) &&
+  h.envGrant.Nodup && h.envGrant.all (fun n => !reservedEnvName n) && h.envGrant.length ≤ 32
+
+structure StreamRequest where
+  wantEgress : Bool
+  envNames : List String
+structure LaunchedEventStream where
+  injectedSocketPath : String
+  ipcProfile : SandboxIpcProfile
+  bearerIssued : Bool
+  networkEgress : Bool
+  injectedEnv : List String
+  confinementEstablished : Bool
+
+def launchEventStream (hp : HostPaths) (st : ConfinementState) (h : EventHookSpec)
+    (req : StreamRequest) (digestMatches : Bool) : Except String LaunchedEventStream :=
+  if digestMatches && h.mode == .stream && (!req.wantEgress || h.network == .egress) &&
+      req.envNames.all (h.envGrant.contains ·) && req.envNames.all (fun n => !reservedEnvName n) &&
+      req.envNames.Nodup && (launchPlugin hp st).isOk then
+    .ok ⟨hp.pluginSocketPath, .pluginIpc, true, req.wantEgress, req.envNames, true⟩
+  else .error "policy blocked"
+
+theorem launchEventStream_fails_closed_without_confinement (hp : HostPaths) (st : ConfinementState)
+    (h : EventHookSpec) (req : StreamRequest) (d : Bool)
+    (bad : st.available = false ∨ st.mountedPaths.any (overlapsReservedOwnerPath hp) = true) :
+    launchEventStream hp st h req d = .error "policy blocked" := by
+  simp [launchEventStream, launchPlugin_fails_closed_without_confinement hp st bad, Except.isOk, Except.toBool]
+
+theorem launchEventStream_digest_bound (hp : HostPaths) (st : ConfinementState)
+    (h : EventHookSpec) (req : StreamRequest) :
+    launchEventStream hp st h req false = .error "policy blocked" := by simp [launchEventStream]
+
+theorem launchEventStream_conditions {hp st h req d out}
+    (ok : launchEventStream hp st h req d = .ok out) :
+    (!req.wantEgress || h.network == .egress) = true ∧
+    req.envNames.all (h.envGrant.contains ·) = true ∧
+    req.envNames.all (fun n => !reservedEnvName n) = true ∧
+    out = ⟨hp.pluginSocketPath, .pluginIpc, true, req.wantEgress, req.envNames, true⟩ := by
+  unfold launchEventStream at ok
+  split at ok
+  · rename_i valid
+    simp only [Bool.and_eq_true] at valid
+    cases ok
+    exact ⟨valid.1.1.1.1.2, valid.1.1.1.2, valid.1.1.2, rfl⟩
+  · contradiction
+
+theorem launchEventStream_network_requires_grant {hp st h req d out}
+    (ok : launchEventStream hp st h req d = .ok out) (net : out.networkEgress = true) :
+    h.network = .egress := by
+  obtain ⟨grant, _, _, rfl⟩ := launchEventStream_conditions ok
+  simp at net
+  cases hn : h.network with
+  | none =>
+    simp only [net, Bool.not_true, Bool.false_or] at grant
+    rw [hn] at grant
+    change false = true at grant
+    contradiction
+  | egress => rfl
+
+theorem launchEventStream_default_deny_network {hp st h req d out}
+    (none : h.network = .none) (ok : launchEventStream hp st h req d = .ok out) :
+    out.networkEgress = false := by
+  cases e : out.networkEgress
+  · rfl
+  · have grant := launchEventStream_network_requires_grant ok e
+    simp [none] at grant
+
+theorem launchEventStream_env_subset_grant {hp st h req d out}
+    (ok : launchEventStream hp st h req d = .ok out) :
+    ∀ n ∈ out.injectedEnv, n ∈ h.envGrant ∧ reservedEnvName n = false := by
+  obtain ⟨_, subset, safe, rfl⟩ := launchEventStream_conditions ok
+  intro n hn
+  have a := List.all_eq_true.mp subset n hn
+  have b := List.all_eq_true.mp safe n hn
+  simpa using And.intro a b
+
+theorem launchEventStream_no_env_without_grant {hp st h req d out}
+    (empty : h.envGrant = []) (ok : launchEventStream hp st h req d = .ok out) :
+    out.injectedEnv = [] := by
+  cases e : out.injectedEnv with
+  | nil => rfl
+  | cons n ns =>
+    have mem : n ∈ out.injectedEnv := by simp [e]
+    have := (launchEventStream_env_subset_grant ok n mem).1
+    simp [empty] at this
+
+theorem launchEventStream_socket_and_bearer {hp st h req d out}
+    (ok : launchEventStream hp st h req d = .ok out) :
+    out.injectedSocketPath = hp.pluginSocketPath ∧ out.bearerIssued = true ∧ out.ipcProfile = .pluginIpc := by
+  obtain ⟨_, _, _, rfl⟩ := launchEventStream_conditions ok
+  simp
+
+inductive StreamOutcome where
+  | cancelled | deadline | exited (code : Nat) (signaled : Bool) | grantDenied | transientFailure
+inductive NextStep where | stop | restartNow | restartAfter (secs : Nat) | failClosed deriving DecidableEq
+
+def nextBackoff (b : Nat) (productive : Bool) : Nat := if productive then 1 else min (2*b) 60
+
+def nextStep (outcome : StreamOutcome) (productive : Bool) (backoff : Nat) : NextStep :=
+  match outcome with
+  | .cancelled => .stop
+  | .deadline => .restartNow
+  | .grantDenied => .failClosed
+  | .exited 0 false => .restartNow
+  | .exited 2 false | .exited 4 false => .failClosed
+  | _ => .restartAfter (if productive then 1 else backoff)
+
+theorem nextStep_cancel_stops (p : Bool) (b : Nat) : nextStep .cancelled p b = .stop := rfl
+theorem nextStep_exit4_fail_closed (p : Bool) (b : Nat) : nextStep (.exited 4 false) p b = .failClosed := rfl
+theorem nextStep_exit2_fail_closed (p : Bool) (b : Nat) : nextStep (.exited 2 false) p b = .failClosed := rfl
+theorem nextStep_grant_denied_fail_closed (p : Bool) (b : Nat) : nextStep .grantDenied p b = .failClosed := rfl
+theorem nextStep_never_restarts_after_cancel (p : Bool) (b n : Nat) :
+    nextStep .cancelled p b ≠ .restartNow ∧ nextStep .cancelled p b ≠ .restartAfter n := by simp [nextStep]
+theorem nextBackoff_bounded (b : Nat) (p : Bool) (lo : 1 ≤ b) (_hi : b ≤ 60) :
+    1 ≤ nextBackoff b p ∧ nextBackoff b p ≤ 60 := by
+  cases p <;> simp [nextBackoff, Nat.le_min, Nat.min_le_right] <;> omega
+
+example : eventHookValid ⟨"relay", ["source.stream"], .stream, .egress,
+    ["WEBHOOKY_BASE_URL", "WEBHOOKY_API_KEY", "WEBHOOKY_API_SECRET"], [], 3600⟩ = true := by native_decide
+example : eventHookValid ⟨"relay", ["source.stream"], .stream, .egress,
+    ["NOKO_PLUGIN_ID"], [], 3600⟩ = false := by native_decide
 
 end NokoSpec.Services.PluginSystem

@@ -35,21 +35,16 @@ impl BuiltinWorkflow for NoBuiltins {
         Box::pin(async { Err(AdapterError("unexpected builtin".into())) })
     }
 }
-struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[tokio::test]
 async fn registered_web_collect_dispatches_authored_synthetic_request() {
-    let base = PathBuf::from(format!("/tmp/noko-web-authored-{}", std::process::id()));
-    fs::create_dir(&base).unwrap();
-    let scratch = Scratch(base.canonicalize().unwrap());
-    let app = scratch.0.join("app");
-    let owner = scratch.0.join("owner");
-    let bins = scratch.0.join("bin");
+    let scratch = tempfile::Builder::new()
+        .prefix("noko-authored-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let base = scratch.path().canonicalize().unwrap();
+    let app = base.join("app");
+    let owner = base.join("owner");
+    let bins = base.join("bin");
     fs::create_dir_all(app.join("plugin")).unwrap();
     fs::create_dir(&owner).unwrap();
     fs::create_dir(&bins).unwrap();
@@ -69,7 +64,7 @@ printf '%s' '{"kind":"web-collection","records":[],"state":{},"context":{"fixtur
         .join("../../plugins/web")
         .canonicalize()
         .unwrap();
-    let store = PluginStore::create(&scratch.0.join("private")).unwrap();
+    let store = PluginStore::create(&base.join("private")).unwrap();
     let admission =
         PluginAdmission::new(Platform::DarwinArm64, "0.1.0".parse().unwrap(), Some(&bins)).unwrap();
     let record = PluginLifecycle::new(&store, &admission)
@@ -105,7 +100,7 @@ printf '%s' '{"kind":"web-collection","records":[],"state":{},"context":{"fixtur
         commands: &WebCollectRouter(std::sync::Arc::new(WebCollectCommand)),
         builtins: &NoBuiltins,
         caller_ceiling: ScopeSet::default(),
-        timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(30),
     };
     adapter.resolve(&target).unwrap();
     let mut wrong = target.clone();

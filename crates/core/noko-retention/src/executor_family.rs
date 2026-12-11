@@ -29,6 +29,14 @@ pub trait SessionFamilyDeleter {
         conn: &Connection,
         family: &Family,
     ) -> Result<(), FamilyExecutionError>;
+    /// Remove results without deleting independently retained messages.
+    fn delete_family_preserving_messages_tx(
+        &self,
+        _conn: &Connection,
+        _family: &Family,
+    ) -> Result<(), FamilyExecutionError> {
+        Err(FamilyExecutionError::IndependentMessagesUnsupported)
+    }
 }
 /// Crash injection boundaries.
 #[derive(Clone, Copy)]
@@ -58,8 +66,8 @@ pub enum FamilyExecutionError {
     PendingCleanup,
     #[error("family changed during admission")]
     ChangedDuringAdmission,
-    #[error("unsupported message-only deletion")]
-    MessageOnly,
+    #[error("results adapter cannot preserve independently retained messages")]
+    IndependentMessagesUnsupported,
     #[error("retention fault injected")]
     Fault,
     #[error("payload byte count is invalid")]
@@ -91,8 +99,26 @@ pub fn execute_family(
     adapters: &FamilyAdapters<'_>,
     cleanup: &impl SecondaryCleanup,
 ) -> Result<(), FamilyExecutionError> {
+    execute_family_mode(
+        registry, expected, policy, now, context, adapters, cleanup, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_family_mode(
+    registry: &SessionExecutionLockRegistry,
+    expected: &Family,
+    policy: &FamilyPolicy,
+    now: i64,
+    context: &FamilyContext<'_>,
+    adapters: &FamilyAdapters<'_>,
+    cleanup: &impl SecondaryCleanup,
+    preserve_messages: bool,
+) -> Result<(), FamilyExecutionError> {
     if matches!(policy.byte_kind, ByteKind::Messages) {
-        return Err(FamilyExecutionError::MessageOnly);
+        return crate::executor_messages::execute_message_family(
+            registry, expected, policy, now, context, adapters,
+        );
     }
     let mut ids: Vec<_> = expected
         .members
@@ -102,7 +128,7 @@ pub fn execute_family(
     ids.sort_unstable();
     let mut guards = Vec::with_capacity(ids.len());
     for id in &ids {
-        guards.push(registry.acquire(id, false)?);
+        guards.push(registry.acquire(id, true)?);
     }
     adapters
         .fault
@@ -143,7 +169,13 @@ pub fn execute_family(
         tx.execute("INSERT INTO session_retention_tombstones(session_id,workflow_id,root_id,pruned_at,artifact_root,memory_root,payload_bytes,cleanup_pending) VALUES (?1,?2,?3,?4,?5,?6,?7,1)", (&member.session_id, &member.workflow_id, &selected.root_id, context.pruned_at, context.artifact_root, context.memory_root, bytes))?;
     }
     adapters.bot_deleter.delete_runtime_rows(&tx, selected)?;
-    adapters.family_deleter.delete_family_tx(&tx, selected)?;
+    if preserve_messages {
+        adapters
+            .family_deleter
+            .delete_family_preserving_messages_tx(&tx, selected)?;
+    } else {
+        adapters.family_deleter.delete_family_tx(&tx, selected)?;
+    }
     tx.commit()?;
     adapters
         .fault

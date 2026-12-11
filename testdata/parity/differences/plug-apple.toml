@@ -1,0 +1,65 @@
+[[difference]]
+id = "DIFF-PLUG-APPLE-D16-STANDALONE"
+case_ids = ["feat-difference-0013"]
+class = "d21-remediation"
+decision_ref = "design-docs/specs/decisions.md#D16"
+origin = "p11-parity"
+reason = "D16 excludes the Riela apple-* workflow catalog entries; Noko provides standalone Apple tools instead. DIFF-0013 is the inventory registry entry for this same decision; this overlay supplies Apple-specific evidence. PENDING: Riela node list reports no package roots found; searched: ${fixture}/.riela/packages; pass --registry-url <github-repo> or --local-path <registry-checkout>."
+test = "feat-difference-0013"
+[difference.expected_noko]
+exit = 1
+error_class = "stderr-contains:unknown workflow"
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-P11-APPLE-CLI"
+case_ids = ["plug-other-b3-apple-help", "plug-other-b3-apple-reader-help"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "p11-parity"
+reason = "Riela exposes Apple workflows rather than the Noko standalone command interface. PENDING: node run apple-gateway-config-validate reports missing add-on resolver for apple-gateway-config-validate."
+test = "plug-other-b3-apple-help"
+[difference.expected_noko]
+exit = 2
+error_class = "stderr-contains:INVALID_ARGUMENT"
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-P11-APPLE-LIFECYCLE"
+case_ids = ["plug-other-b3-lifecycle"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "p11-parity"
+reason = "Riela has no Noko plugin install, enable, disable, or uninstall lifecycle."
+test = "plug-other-b3-lifecycle"
+[difference.expected_noko]
+# The empty stdout contract describes installation; subsequent list states are asserted per step.
+exit = 0
+error_class = ""
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-P11-APPLE-CONFIG"
+case_ids = ["plug-other-b3-apple-config", "plug-other-b3-apple-reader-config"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "p11-parity"
+reason = "Standalone tools validate local configuration; Apple tools have no credentials. This tests a missing config file, not a permission denial. PENDING: node run apple-gateway-config-validate reports missing add-on resolver for apple-gateway-config-validate."
+test = "plug-other-b3-apple-config"
+[difference.expected_noko]
+exit = 3
+error_class = "stderr-contains:INVALID_CONFIG"
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-P11-APPLE-OUTBOUND"
+case_ids = ["plug-other-b3-unverifiable-outbound"]
+class = "upstream-absent"
+decision_ref = "D-P11-BUCKET-A-RULINGS"
+origin = "p11-parity"
+reason = "The standalone_alarm_create_sends_automation_with_input test verifies delivery and content at the injected loopback automation boundary; notification delivery through HelperTransport is not covered by this mock. The parity help fixture remains a separate projection."
+test = "plug-other-b3-unverifiable-outbound"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:Usage: noko-apple ["

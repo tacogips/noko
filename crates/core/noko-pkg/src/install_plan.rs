@@ -20,6 +20,8 @@ pub struct Requirement {
 pub struct Candidate<'a> {
     pub inspection: &'a PackageInspection,
     pub source: LockSource,
+    /// Registry identity independently established during acquisition.
+    pub registry: Option<String>,
     /// Branch independently established by acquisition, if any.
     pub branch: Option<String>,
     /// Trusted externally supplied framed digest, never taken from package metadata.
@@ -59,6 +61,9 @@ pub struct InstallPlan {
     pub dependencies: BTreeMap<String, Vec<String>>,
     pub order: Vec<String>,
     pub changes: Vec<Change>,
+    /// Manifest registries of installed dependencies the plan was checked
+    /// against, keyed by package identity. Empty unless an upsert needed them.
+    pub retained_registries: BTreeMap<String, String>,
 }
 
 fn require_lock_size(bytes: &[u8]) -> Result<(), PlanError> {
@@ -167,11 +172,22 @@ fn entry(candidate: &Candidate<'_>) -> Result<(LockEntry, Vec<Requirement>), Pla
     let requirements = requirements(candidate.inspection)?;
     let mut plugins: Vec<LockPlugin> = plugins;
     plugins.sort();
+    let source = candidate.source.clone();
+    if !matches!(
+        source.kind.as_str(),
+        "Archive" | "Source" | "Registry" | "Installed" | "GitHub"
+    ) {
+        return Err(PlanError::Invalid(format!(
+            "unsupported lock source kind: {}",
+            source.kind
+        )));
+    }
     let lock = LockEntry {
         name,
         version,
         kind,
-        registry,
+        registry: candidate.registry.clone().or(registry),
+        branch: candidate.branch.clone(),
         integrity: Some(ManifestIntegrity {
             algorithm: "sha256".into(),
             format: Some(INTEGRITY_FORMAT.into()),
@@ -180,7 +196,7 @@ fn entry(candidate: &Candidate<'_>) -> Result<(LockEntry, Vec<Requirement>), Pla
         }),
         checksum,
         checksum_algorithm,
-        source: candidate.source.clone(),
+        source,
         dependencies: requirements.iter().map(|r| r.package_id.clone()).collect(),
         plugins,
     };
@@ -249,13 +265,33 @@ pub fn plan_upsert(
     existing: &LockFile,
     candidates: &[Candidate<'_>],
 ) -> Result<InstallPlan, PlanError> {
+    plan_upsert_retaining(existing, candidates, &BTreeMap::new())
+}
+
+fn manifest_registry(inspection: &PackageInspection) -> Option<&str> {
+    let (_, workflow) = inspection.manifests().workflow.as_ref()?;
+    workflow.registry.as_deref()
+}
+
+/// [`plan_upsert`] with the manifest registries of installed dependencies that
+/// are not candidates. The caller must have verified each against its lock pin.
+///
+/// A required registry names either the identity recorded in the lock or, as in
+/// Riela, the registry declared by the dependency's own manifest. A required
+/// branch binds only a dependency acquired by this plan: as in Riela, an
+/// installed dependency satisfies any pin and callers may report a difference.
+pub(crate) fn plan_upsert_retaining(
+    existing: &LockFile,
+    candidates: &[Candidate<'_>],
+    retained_registries: &BTreeMap<String, String>,
+) -> Result<InstallPlan, PlanError> {
     let mut lock = existing.clone();
     let mut incoming = BTreeMap::new();
-    let mut branches = BTreeMap::new();
+    let mut declared = BTreeMap::new();
     for candidate in candidates {
         let (entry, requirements) = entry(candidate)?;
         let name = entry.name.clone();
-        branches.insert(name.clone(), candidate.branch.clone());
+        declared.insert(name.clone(), manifest_registry(candidate.inspection));
         if incoming
             .insert(name.clone(), (entry, requirements))
             .is_some()
@@ -275,14 +311,16 @@ pub fn plan_upsert(
                     package: id.clone(),
                     dependency: req.package_id.clone(),
                 })?;
+            let manifest = match declared.get(&req.package_id) {
+                Some(registry) => *registry,
+                None => retained_registries.get(&req.package_id).map(String::as_str),
+            };
+            let acquired = incoming.contains_key(&req.package_id);
             if req.kind.is_some_and(|kind| kind != dep.kind)
-                || req
-                    .registry
-                    .as_ref()
-                    .is_some_and(|registry| dep.registry.as_ref() != Some(registry))
-                || req.branch.as_ref().is_some_and(|branch| {
-                    branches.get(&req.package_id).and_then(Option::as_ref) != Some(branch)
+                || req.registry.as_deref().is_some_and(|registry| {
+                    dep.registry.as_deref() != Some(registry) && manifest != Some(registry)
                 })
+                || (acquired && req.branch.is_some() && req.branch != dep.branch)
             {
                 return Err(PlanError::Conflict(req.package_id.clone()));
             }
@@ -302,6 +340,7 @@ pub fn plan_upsert(
         dependencies,
         order,
         changes,
+        retained_registries: retained_registries.clone(),
     })
 }
 
@@ -333,6 +372,7 @@ pub fn plan_remove(existing: &LockFile, package: &str) -> Result<InstallPlan, Pl
         dependencies,
         order,
         changes: vec![Change::Remove(package.into())],
+        retained_registries: BTreeMap::new(),
     })
 }
 
@@ -353,8 +393,37 @@ pub fn plan_ci(
     trusted_bytes: &[u8],
     candidates: &[Candidate<'_>],
 ) -> Result<InstallPlan, PlanError> {
+    plan_ci_selection(trusted_bytes, candidates, None)
+}
+
+/// Replay one lock entry while retaining the entire trusted lock byte-for-byte.
+pub fn plan_ci_selected(
+    trusted_bytes: &[u8],
+    candidates: &[Candidate<'_>],
+    name: &str,
+) -> Result<InstallPlan, PlanError> {
+    plan_ci_selection(trusted_bytes, candidates, Some(&[name.to_owned()]))
+}
+
+/// Replay a specified set of lock entries in a single transaction.
+pub fn plan_ci_selected_set(
+    trusted_bytes: &[u8],
+    candidates: &[Candidate<'_>],
+    names: &[String],
+) -> Result<InstallPlan, PlanError> {
+    plan_ci_selection(trusted_bytes, candidates, Some(names))
+}
+
+fn plan_ci_selection(
+    trusted_bytes: &[u8],
+    candidates: &[Candidate<'_>],
+    selected: Option<&[String]>,
+) -> Result<InstallPlan, PlanError> {
     require_lock_size(trusted_bytes)?;
     let lock = LockFile::decode(trusted_bytes).map_err(|e| PlanError::Invalid(e.to_string()))?;
+    if selected.is_some_and(|names| names.iter().any(|name| !lock.packages.contains_key(name))) {
+        return Err(PlanError::Invalid("unknown selected package".into()));
+    }
     let mut seen = BTreeSet::new();
     for candidate in candidates {
         // Derive the id from typed inspection before looking up the trusted pin.
@@ -375,6 +444,7 @@ pub fn plan_ci(
         let checked = Candidate {
             inspection: candidate.inspection,
             source: candidate.source.clone(),
+            registry: candidate.registry.clone(),
             branch: candidate.branch.clone(),
             expected_digest: digest,
         };
@@ -385,22 +455,33 @@ pub fn plan_ci(
             || actual.name != trusted.name
             || actual.version != trusted.version
             || actual.kind != trusted.kind
+            || actual.registry != trusted.registry
             || actual.source != trusted.source
             || actual.dependencies != expected_dependencies
         {
             return Err(PlanError::LockMismatch(name.into()));
         }
     }
-    if seen.len() != lock.packages.len() {
+    if let Some(names) = selected {
+        if seen.len() != names.len() || names.iter().any(|name| !seen.contains(name)) {
+            return Err(PlanError::Invalid("locked candidate set incomplete".into()));
+        }
+    } else if seen.len() != lock.packages.len() {
         return Err(PlanError::Invalid("locked candidate set incomplete".into()));
     }
     let (dependencies, order) = topology(&lock)?;
-    let changes = order.iter().cloned().map(Change::Upsert).collect();
+    let changes = order
+        .iter()
+        .filter(|name| selected.is_none_or(|names| names.contains(name)))
+        .cloned()
+        .map(Change::Upsert)
+        .collect();
     Ok(InstallPlan {
         lock,
         lock_bytes: trusted_bytes.to_vec(),
         dependencies,
         order,
         changes,
+        retained_registries: BTreeMap::new(),
     })
 }

@@ -29,7 +29,7 @@ fn reserve_inner(
         return Err(StoreError::InvalidId);
     }
     let changed = tx.connection().execute(
-        "INSERT INTO workflow_attempt_proofs(session_id, attempt_id, owner) SELECT session_id, ?3, owner FROM workflow_execution_owners WHERE session_id=?1 AND owner=?2 AND NOT EXISTS (SELECT 1 FROM workflow_attempt_proofs WHERE session_id=?1 AND (settled=0 OR attempt_id=?3)) AND ((?4 IS NULL AND NOT EXISTS (SELECT 1 FROM workflow_claim_protocol WHERE session_id=?1) AND NOT EXISTS (SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND phase IN ('reserved','active'))) OR (?4 IS NOT NULL AND EXISTS (SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND owner=?2 AND generation=?4 AND phase='active' AND execution_id=?3)))",
+        "INSERT INTO workflow_attempt_proofs(session_id, attempt_id, owner) SELECT session_id, ?3, owner FROM workflow_execution_owners WHERE session_id=?1 AND owner=?2 AND NOT EXISTS (SELECT 1 FROM workflow_monitor_restarts WHERE session_id=?1) AND NOT EXISTS (SELECT 1 FROM workflow_attempt_proofs WHERE session_id=?1 AND (settled=0 OR attempt_id=?3)) AND ((?4 IS NULL AND NOT EXISTS (SELECT 1 FROM workflow_claim_protocol WHERE session_id=?1) AND NOT EXISTS (SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND phase IN ('reserved','active'))) OR (?4 IS NOT NULL AND EXISTS (SELECT 1 FROM workflow_session_claims WHERE session_id=?1 AND owner=?2 AND generation=?4 AND phase='active' AND execution_id=?3)))",
         params![session.as_str(), owner, attempt.as_str(), generation],
     ).map_err(backend)?;
     if changed != 1 {
@@ -60,7 +60,7 @@ pub fn settle(
 /// This must run inside the same immediate transaction as the recovery mutation.
 pub fn require_settled(tx: &Tx<'_>, session: &SessionId, owner: &str) -> Result<(), StoreError> {
     let allowed: bool = tx.connection().query_row(
-        "SELECT EXISTS(SELECT 1 FROM workflow_execution_owners WHERE session_id=?1 AND owner=?2) AND NOT EXISTS(SELECT 1 FROM workflow_attempt_proofs WHERE session_id=?1 AND settled=0)",
+        "SELECT EXISTS(SELECT 1 FROM workflow_execution_owners WHERE session_id=?1 AND owner=?2) AND NOT EXISTS(SELECT 1 FROM workflow_attempt_proofs WHERE session_id=?1 AND settled=0) AND NOT EXISTS(SELECT 1 FROM workflow_monitor_restarts WHERE session_id=?1)",
         params![session.as_str(), owner], |row| row.get(0),
     ).map_err(backend)?;
     if !allowed {
@@ -158,7 +158,7 @@ pub(crate) fn insert_claim(
         return Err(StoreError::InvalidId);
     }
     let changed = tx.connection().execute(
-        "INSERT OR IGNORE INTO workflow_session_claims(session_id,generation,owner,phase) SELECT ?1,?3,?2,'reserved' WHERE EXISTS(SELECT 1 FROM workflow_claim_protocol WHERE session_id=?1 AND version=1) AND EXISTS(SELECT 1 FROM workflow_execution_owners WHERE session_id=?1 AND owner=?2) AND NOT EXISTS(SELECT 1 FROM workflow_attempt_proofs WHERE session_id=?1 AND settled=0)",
+        "INSERT OR IGNORE INTO workflow_session_claims(session_id,generation,owner,phase) SELECT ?1,?3,?2,'reserved' WHERE EXISTS(SELECT 1 FROM workflow_claim_protocol WHERE session_id=?1 AND version=1) AND EXISTS(SELECT 1 FROM workflow_execution_owners WHERE session_id=?1 AND owner=?2) AND NOT EXISTS(SELECT 1 FROM workflow_attempt_proofs WHERE session_id=?1 AND settled=0) AND NOT EXISTS(SELECT 1 FROM workflow_monitor_restarts WHERE session_id=?1)",
         params![session.as_str(), owner, generation],
     ).map_err(backend)?;
     if changed != 1 {
@@ -504,7 +504,27 @@ impl<'a> ClaimedStore<'a> {
     }
 }
 
+#[path = "attempt_proof/claimed_git.rs"]
+mod claimed_git;
+
 impl noko_session::ClaimedSessionStore for ClaimedStore<'_> {
+    fn git_finalization(&self) -> Option<&dyn noko_session::GitFinalizationStore> {
+        Some(self)
+    }
+    fn is_local_fanout_child(
+        &self,
+        expected: &noko_session::SessionSnapshot,
+    ) -> Result<bool, StoreError> {
+        self.check_session(expected)?;
+        self.store.immediate_transaction(|tx| {
+            check_claim(tx, expected, &self.owner, &self.generation)?;
+            tx.connection().query_row(
+                "SELECT EXISTS(SELECT 1 FROM workflow_local_fanout_child_claims WHERE child_session_id=?1 AND child_generation=?2)",
+                params![self.session.as_str(), self.generation],
+                |row| row.get(0),
+            ).map_err(backend)
+        })
+    }
     fn record_route(
         &self,
         expected: &noko_session::SessionSnapshot,
@@ -542,6 +562,15 @@ impl noko_session::ClaimedSessionStore for ClaimedStore<'_> {
         self.store.immediate_transaction(|tx| {
             release_claimed_in_transaction(tx, expected, next, &self.owner, &self.generation)
         })
+    }
+    fn cancel_claimed_family(
+        &self,
+        expected: &noko_session::SessionSnapshot,
+        next: &noko_session::SessionSnapshot,
+    ) -> Result<(), StoreError> {
+        self.check_session(expected)?;
+        self.store
+            .cancel_claimed_family(expected, next, &self.owner, &self.generation)
     }
     fn transfer_claimed(
         &self,
@@ -584,6 +613,7 @@ impl noko_session::ClaimedSessionStore for ClaimedStore<'_> {
         group: &str,
         join: &noko_workflow::model::StepId,
         context: &serde_json::Value,
+        shared_workspace: bool,
     ) -> Result<(), StoreError> {
         self.check_session(expected)?;
         let wave = crate::fanout::FanoutJoinWave {
@@ -596,6 +626,7 @@ impl noko_session::ClaimedSessionStore for ClaimedStore<'_> {
             branches: Vec::new(),
             context: serde_json::json!({"version": 1, "identityKey": "id", "context": context, "batchDigests": []}),
             join_step_id: Some(join.clone()),
+            shared_workspace,
         };
         self.store
             .prepare_claimed_fanout_join(&wave, expected, &self.owner, &self.generation)
@@ -637,6 +668,88 @@ impl noko_session::ClaimedSessionStore for ClaimedStore<'_> {
         self.check_session(expected)?;
         self.store
             .recover_local(expected, execution, group, &self.owner, &self.generation)
+    }
+    fn verify_local_fanout_wave(
+        &self,
+        expected: &noko_session::SessionSnapshot,
+        wave: &noko_session::LocalFanoutWave,
+    ) -> Result<(), StoreError> {
+        self.check_session(expected)?;
+        self.store
+            .verify_local_wave(expected, wave, &self.owner, &self.generation)
+    }
+    fn read_local_fanout_receipts(
+        &self,
+        expected: &noko_session::SessionSnapshot,
+        wave: &noko_session::LocalFanoutWave,
+    ) -> Result<
+        Vec<(
+            noko_session::InvocationKey,
+            noko_session::LocalFanoutReceipt,
+        )>,
+        StoreError,
+    > {
+        self.check_session(expected)?;
+        self.store
+            .read_local_receipts(expected, wave, &self.owner, &self.generation)
+    }
+    fn skip_local_fanout_branch(
+        &self,
+        expected: &noko_session::SessionSnapshot,
+        wave: &noko_session::LocalFanoutWave,
+        key: &noko_session::InvocationKey,
+        receipt: &noko_session::LocalFanoutReceipt,
+    ) -> Result<noko_session::NestedInvocation, StoreError> {
+        self.check_session(expected)?;
+        self.store
+            .skip_local(expected, wave, key, receipt, &self.owner, &self.generation)
+    }
+    fn unsettled_local_fanout_descendant(
+        &self,
+        expected: &noko_session::SessionSnapshot,
+        wave: &noko_session::LocalFanoutWave,
+    ) -> Result<Option<SessionId>, StoreError> {
+        self.check_session(expected)?;
+        self.store
+            .unsettled_local_descendant(expected, wave, &self.owner, &self.generation)
+    }
+    fn fail_unsettled_local_fanout(
+        &self,
+        expected: &noko_session::SessionSnapshot,
+        next: &noko_session::SessionSnapshot,
+        wave: &noko_session::LocalFanoutWave,
+        reason: &str,
+        receipt: Option<&noko_session::AcceptedReviewReceipt>,
+    ) -> Result<(), StoreError> {
+        self.check_session(expected)?;
+        self.store.fail_unsettled_local(
+            expected,
+            next,
+            wave,
+            reason,
+            receipt,
+            &self.owner,
+            &self.generation,
+        )
+    }
+    fn fence_local_fanout(
+        &self,
+        expected: &noko_session::SessionSnapshot,
+        wave: &noko_session::LocalFanoutWave,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        self.check_session(expected)?;
+        self.store
+            .fence_local(expected, wave, reason, &self.owner, &self.generation)
+    }
+    fn hold_local_fanout(
+        &self,
+        expected: &noko_session::SessionSnapshot,
+        wave: &noko_session::LocalFanoutWave,
+    ) -> Result<(), StoreError> {
+        self.check_session(expected)?;
+        self.store
+            .hold_local(expected, wave, &self.owner, &self.generation)
     }
     fn reserve_local_fanout(
         &self,
@@ -713,8 +826,78 @@ impl noko_session::ClaimedSessionStore for ClaimedStore<'_> {
         wave: &noko_session::LocalFanoutWave,
     ) -> Result<(), StoreError> {
         self.check_session(expected)?;
-        self.store
-            .publish_local(expected, next, wave, &self.owner, &self.generation)
+        self.store.publish_local(
+            expected,
+            next,
+            wave,
+            None,
+            None,
+            &self.owner,
+            &self.generation,
+        )
+    }
+    fn publish_reviewed_local_fanout(
+        &self,
+        expected: &noko_session::SessionSnapshot,
+        next: &noko_session::SessionSnapshot,
+        wave: &noko_session::LocalFanoutWave,
+        receipt: &noko_session::AcceptedReviewReceipt,
+    ) -> Result<(), StoreError> {
+        self.check_session(expected)?;
+        self.store.publish_local(
+            expected,
+            next,
+            wave,
+            None,
+            Some(receipt),
+            &self.owner,
+            &self.generation,
+        )
+    }
+    fn resume_staged_publication(
+        &self,
+        expected: &noko_session::SessionSnapshot,
+        execution: &ExecutionId,
+    ) -> Result<(), StoreError> {
+        self.check_session(expected)?;
+        self.store.immediate_transaction(|tx| {
+            check_claim(tx, expected, &self.owner, &self.generation)?;
+            let changed = tx.connection().execute(
+                "UPDATE workflow_session_claims SET phase='active', execution_id=?4 WHERE session_id=?1 AND owner=?2 AND generation=?3 AND (phase='reserved' OR (phase='active' AND execution_id=?4)) AND EXISTS(SELECT 1 FROM workflow_attempt_proofs WHERE session_id=?1 AND owner=?2 AND attempt_id=?4 AND settled=1) AND NOT EXISTS(SELECT 1 FROM workflow_attempt_proofs WHERE session_id=?1 AND settled=0)",
+                params![self.session.as_str(), self.owner, self.generation, execution.as_str()],
+            ).map_err(backend)?;
+            if changed == 1 {
+                Ok(())
+            } else {
+                Err(StoreError::InvocationConflict)
+            }
+        })
+    }
+    fn check_review_stage(
+        &self,
+        snapshot: &noko_session::SessionSnapshot,
+        execution: &ExecutionId,
+    ) -> Result<bool, StoreError> {
+        self.check_session(snapshot)?;
+        noko_session::ReviewPublisher::check_review_stage(self.store, snapshot, execution)
+    }
+    fn publish_local_fanout_with_evidence(
+        &self,
+        expected: &noko_session::SessionSnapshot,
+        next: &noko_session::SessionSnapshot,
+        wave: &noko_session::LocalFanoutWave,
+        evidence: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        self.check_session(expected)?;
+        self.store.publish_local(
+            expected,
+            next,
+            wave,
+            Some(evidence),
+            None,
+            &self.owner,
+            &self.generation,
+        )
     }
     fn settle_fanout(
         &self,

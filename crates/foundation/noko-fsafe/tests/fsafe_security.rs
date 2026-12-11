@@ -377,3 +377,52 @@ fn tree_rejects_leaf_replaced_during_hook() {
         b"replacement"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn concurrent_private_directory_creation_and_hostile_leaves() {
+    use noko_fsafe::{PrivateDirOptions, ensure_private_dir};
+    use std::{
+        os::unix::fs::symlink,
+        sync::{Arc, Barrier},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    for n in 0..20 {
+        let target = base.join(format!("{n}/nested"));
+        let barrier = Arc::new(Barrier::new(12));
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..12)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    let target = &target;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        ensure_private_dir(target, &PrivateDirOptions::platform_defaults())
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap().unwrap();
+            }
+        });
+    }
+    std::fs::write(base.join("file"), b"x").unwrap();
+    symlink(&base, base.join("link")).unwrap();
+    for name in ["file", "link"] {
+        assert!(
+            ensure_private_dir(&base.join(name), &PrivateDirOptions::platform_defaults()).is_err()
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn platform_defaults_allow_macos_tmp() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    noko_fsafe::ensure_private_dir(
+        &temp.path().join("private"),
+        &noko_fsafe::PrivateDirOptions::platform_defaults(),
+    )
+    .unwrap();
+}

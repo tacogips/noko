@@ -1,0 +1,26 @@
+[[difference]]
+id = "DIFF-I11-TRUSTA-01"
+case_ids = ["feat-impl11-trusta-set-sandbox-unverified"]
+class = "upstream-absent"
+decision_ref = "D23"
+origin = "DIFF-0042"
+reason = "The slice requested noko-only; Riela uses an addon trust model and has no equivalent per-release sandbox approval."
+test = "feat-impl11-trusta-set-sandbox-unverified"
+[difference.expected_noko]
+exit = 1
+error_class = ""
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-I11-TRUSTA-02"
+case_ids = ["feat-impl11-trusta-set-sandbox-project-scope"]
+class = "upstream-absent"
+decision_ref = "D23"
+origin = "DIFF-0042"
+reason = "The slice requested noko-only; Riela uses an addon trust model and has no equivalent per-release sandbox approval."
+test = "feat-impl11-trusta-set-sandbox-project-scope"
+[difference.expected_noko]
+exit = 1
+error_class = ""
+stdout_contract = "literal:"
+

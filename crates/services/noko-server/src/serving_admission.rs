@@ -19,6 +19,18 @@ pub const DEFAULT_LEASE_SECONDS: i64 = 120;
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 const ABORT_JOIN_GRACE: Duration = Duration::from_millis(100);
 
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub mod formal_hooks {
+    pub fn shutdown_grace() -> std::time::Duration {
+        super::SHUTDOWN_GRACE
+    }
+
+    pub fn abort_join_grace() -> std::time::Duration {
+        super::ABORT_JOIN_GRACE
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Generation(pub u64);
 

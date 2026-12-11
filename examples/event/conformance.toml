@@ -1,0 +1,7 @@
+scope = "in-scope"
+argv = ["events", "emit", "source", "--event-root", "{home}", "--event-file", "{bundle}/event.json", "--mock-scenario", "{bundle}/scenario.json", "--session-store", "{home}/sessions", "--output", "json"]
+expected_exit = 0
+expected_stdout_json_subset = [{ event_id = "example-1", outcome = { kind = "dispatched" } }]
+expected_session_variables = { text = "hello" }
+expected_session_output = { value = 1 }
+mocks = ["event-source", "scenario.json"]

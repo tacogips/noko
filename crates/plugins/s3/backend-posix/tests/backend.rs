@@ -152,3 +152,225 @@ async fn managed_keys_support_prefix_collisions_and_long_names() {
         .unwrap();
     assert_eq!(page.objects.len(), 3);
 }
+
+#[tokio::test]
+async fn wildcard_conditional_put_preserves_existing_and_rejects_second_create() {
+    use noko_plugin_s3_core::EntityTag;
+    let (_dir, backend, bucket) = setup();
+    put(&backend, &bucket, "existing", b"original")
+        .await
+        .unwrap();
+    let request = |key: &str, body: &[u8]| PutObjectRequest {
+        bucket: bucket.clone(),
+        key: ObjectKey::parse(key).unwrap(),
+        body: body.to_vec(),
+        conditions: WriteConditions {
+            if_match: None,
+            if_none_match: Some(EntityTag::parse("*").unwrap()),
+        },
+    };
+    assert_eq!(
+        backend
+            .put_object(request("existing", b"replacement"))
+            .await
+            .unwrap_err(),
+        BackendError::PreconditionFailed
+    );
+    assert_eq!(
+        backend
+            .get_object(
+                &bucket,
+                &ObjectKey::parse("existing").unwrap(),
+                None,
+                &ReadConditions::default()
+            )
+            .await
+            .unwrap()
+            .body,
+        b"original"
+    );
+    let (first, second) = tokio::join!(
+        backend.put_object(request("new", b"first")),
+        backend.put_object(request("new", b"second"))
+    );
+    assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
+    assert!(
+        matches!(first, Err(BackendError::PreconditionFailed))
+            || matches!(second, Err(BackendError::PreconditionFailed))
+    );
+}
+
+#[test]
+fn recovery_rejects_deep_directory_tree_without_recursing() {
+    let dir = tempfile::tempdir().unwrap();
+    use rustix::fs::{self, Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut fd = fs::open(dir.path(), flags, Mode::empty()).unwrap();
+    for _ in 0..521 {
+        fs::mkdirat(&fd, "d", Mode::from_raw_mode(0o700)).unwrap();
+        fd = fs::openat(&fd, "d", flags, Mode::empty()).unwrap();
+    }
+    drop(fd);
+    assert!(matches!(
+        PosixBackend::open(
+            &dir.path().canonicalize().unwrap(),
+            LayoutPolicy::SharedLocalDirectory,
+            DurabilityMode::Relaxed
+        ),
+        Err(BackendError::RecoveryLimitExceeded)
+    ));
+    // Lift each child to the root before removing its now-empty parent.
+    // This avoids both PATH_MAX and repeatedly reopening the whole chain.
+    let root = fs::open(dir.path(), flags, Mode::empty()).unwrap();
+    for _ in 1..521 {
+        let child = fs::openat(&root, "d", flags, Mode::empty()).unwrap();
+        fs::renameat(&child, "d", &root, "next").unwrap();
+        fs::unlinkat(&root, "d", fs::AtFlags::REMOVEDIR).unwrap();
+        fs::renameat(&root, "next", &root, "d").unwrap();
+    }
+    fs::unlinkat(&root, "d", fs::AtFlags::REMOVEDIR).unwrap();
+}
+
+#[tokio::test]
+async fn recovery_reopens_deepest_valid_shared_key() {
+    let old_limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    rustix::process::setrlimit(
+        rustix::process::Resource::Nofile,
+        rustix::process::Rlimit {
+            current: Some(256),
+            maximum: old_limit.maximum,
+        },
+    )
+    .unwrap();
+    let (dir, backend, bucket) = setup();
+    let key = format!("{}x", "a/".repeat(511));
+    put(&backend, &bucket, &key, b"value").await.unwrap();
+    drop(backend);
+    let reopened = PosixBackend::open(
+        &dir.path().canonicalize().unwrap(),
+        LayoutPolicy::SharedLocalDirectory,
+        DurabilityMode::Relaxed,
+    )
+    .unwrap();
+    assert_eq!(
+        reopened
+            .get_object(
+                &bucket,
+                &ObjectKey::parse(&key).unwrap(),
+                None,
+                &ReadConditions::default()
+            )
+            .await
+            .unwrap()
+            .body,
+        b"value"
+    );
+    rustix::process::setrlimit(rustix::process::Resource::Nofile, old_limit).unwrap();
+}
+
+#[test]
+fn recovery_opens_wide_store_over_old_directory_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..10_001 {
+        std::fs::create_dir(dir.path().join(format!("d{i}"))).unwrap();
+    }
+    assert!(
+        PosixBackend::open(
+            &dir.path().canonicalize().unwrap(),
+            LayoutPolicy::SharedLocalDirectory,
+            DurabilityMode::Relaxed
+        )
+        .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn wildcard_read_conditions_follow_object_existence() {
+    use noko_plugin_s3_core::EntityTag;
+    let (_dir, backend, bucket) = setup();
+    let key = ObjectKey::parse("object").unwrap();
+    let wildcard = EntityTag::parse("*").unwrap();
+    let matches = ReadConditions {
+        if_match: Some(wildcard.clone()),
+        if_none_match: None,
+    };
+    assert_eq!(
+        backend
+            .get_object(&bucket, &key, None, &matches)
+            .await
+            .unwrap_err(),
+        BackendError::PreconditionFailed
+    );
+    put(&backend, &bucket, "object", b"value").await.unwrap();
+    assert_eq!(
+        backend
+            .get_object(&bucket, &key, None, &matches)
+            .await
+            .unwrap()
+            .body,
+        b"value"
+    );
+    let none = ReadConditions {
+        if_match: None,
+        if_none_match: Some(wildcard),
+    };
+    assert_eq!(
+        backend
+            .get_object(&bucket, &key, None, &none)
+            .await
+            .unwrap_err(),
+        BackendError::NotModified
+    );
+}
+
+#[tokio::test]
+async fn head_streams_large_objects_and_read_respects_limit() {
+    let (dir, backend, bucket) = setup();
+    let backend = backend.with_max_object_bytes(16);
+    let body = vec![42u8; 150_000];
+    std::fs::write(dir.path().join("bucket/large"), &body).unwrap();
+    let key = ObjectKey::parse("large").unwrap();
+    let metadata = backend.head_object(&bucket, &key).await.unwrap();
+    let expected = ring::digest::digest(&ring::digest::SHA256, &body)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    assert_eq!(metadata.size, body.len() as u64);
+    assert_eq!(metadata.etag.unwrap().as_str(), expected);
+    assert_eq!(
+        backend
+            .get_object(&bucket, &key, None, &ReadConditions::default())
+            .await
+            .unwrap_err(),
+        BackendError::EntityTooLarge
+    );
+}
+
+#[tokio::test]
+async fn listing_hashes_multiple_buffers_and_preserves_off_page_limit_errors() {
+    let (dir, backend, bucket) = setup();
+    let backend = backend.with_max_object_bytes(150_000);
+    let body = vec![42; 140_000];
+    std::fs::write(dir.path().join("bucket/a"), &body).unwrap();
+    let request = ListRequest {
+        bucket,
+        prefix: String::new(),
+        delimiter: None,
+        continuation_token: None,
+        max_keys: 1,
+    };
+    let page = backend.list_objects_v2(&request).await.unwrap();
+    let expected = ring::digest::digest(&ring::digest::SHA256, &body)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    assert_eq!(page.objects[0].size, body.len() as u64);
+    assert_eq!(page.objects[0].etag.as_ref().unwrap().as_str(), expected);
+    std::fs::write(dir.path().join("bucket/z"), vec![0; 150_001]).unwrap();
+    assert_eq!(
+        backend.list_objects_v2(&request).await.unwrap_err(),
+        BackendError::EntityTooLarge
+    );
+}

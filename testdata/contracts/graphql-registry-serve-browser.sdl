@@ -1,0 +1,178 @@
+input ConsolidateWorkflowsInput {
+	sources: [WorkflowTargetInput!]!
+	replacement: WorkflowBundleReferenceInput!
+	retireMode: WorkflowRetireMode!
+	activateReplacement: Boolean = true
+}
+
+input DeleteMutableWorkflowInput {
+	target: WorkflowTargetInput!
+	expectedDefinitionRevision: String
+}
+
+scalar JSONObject
+
+type Mutation {
+	registerMutableWorkflow(input: RegisterMutableWorkflowInput!): WorkflowMutationPayload!
+	updateMutableWorkflow(input: UpdateMutableWorkflowInput!): WorkflowMutationPayload!
+	deleteMutableWorkflow(input: DeleteMutableWorkflowInput!): WorkflowMutationPayload!
+	activateWorkflow(input: SetWorkflowActivationInput!): WorkflowMutationPayload!
+	deactivateWorkflow(input: SetWorkflowActivationInput!): WorkflowMutationPayload!
+	consolidateWorkflows(input: ConsolidateWorkflowsInput!): WorkflowMutationPayload!
+}
+
+type Query {
+	workflows(filter: WorkflowFilter): WorkflowListPayload!
+	workflow(target: WorkflowTargetInput!): WorkflowQueryPayload!
+}
+
+input RegisterMutableWorkflowInput {
+	bundle: WorkflowBundleReferenceInput
+	definition: JSONObject
+	overwrite: Boolean = false
+	activationState: WorkflowActivationState
+}
+
+input SetWorkflowActivationInput {
+	target: WorkflowTargetInput!
+	expectedDefinitionRevision: String
+	expectedActivationState: WorkflowActivationState
+}
+
+input UpdateMutableWorkflowInput {
+	target: WorkflowTargetInput!
+	bundle: WorkflowBundleReferenceInput
+	definition: JSONObject
+	expectedDefinitionRevision: String
+}
+
+enum WorkflowActivationState {
+	ACTIVE
+	DEACTIVATED
+}
+
+input WorkflowBundleReferenceInput {
+	kind: WorkflowBundleReferenceKind!
+	value: String!
+}
+
+enum WorkflowBundleReferenceKind {
+	LOCAL_PATH
+	MANAGED_REFERENCE
+}
+
+input WorkflowFilter {
+	query: String
+	description: String
+	scope: WorkflowRegistryScope
+	sourceKind: WorkflowSourceKind
+	provenance: WorkflowProvenance
+	mutable: Boolean
+	activationState: WorkflowActivationState
+}
+
+type WorkflowListPayload {
+	workflows: [WorkflowRegistryEntry!]!
+	errors: [WorkflowRegistryError!]!
+}
+
+type WorkflowMutationPayload {
+	accepted: Boolean!
+	overwritten: Boolean!
+	workflow: WorkflowRegistryEntry
+	retiredWorkflows: [WorkflowRegistryEntry!]!
+	errors: [WorkflowRegistryError!]!
+}
+
+enum WorkflowProvenance {
+	MUTABLE
+	IMMUTABLE
+}
+
+type WorkflowQueryPayload {
+	workflow: WorkflowRegistryEntry
+	errors: [WorkflowRegistryError!]!
+}
+
+type WorkflowRegistryDiagnostic {
+	severity: String!
+	path: String
+	message: String!
+}
+
+type WorkflowRegistryEntry {
+	originId: String!
+	workflowId: String!
+	name: String!
+	description: String
+	scope: WorkflowRegistryScope!
+	sourceKind: WorkflowSourceKind!
+	provenance: WorkflowProvenance!
+	mutable: Boolean!
+	activationState: WorkflowActivationState!
+	valid: Boolean!
+	packageName: String
+	packageVersion: String
+	definition: JSONObject
+	definitionRevision: String
+	diagnostics: [WorkflowRegistryDiagnostic!]!
+}
+
+type WorkflowRegistryError {
+	code: WorkflowRegistryErrorCode!
+	message: String!
+	workflowId: String
+	originId: String
+}
+
+enum WorkflowRegistryErrorCode {
+	WORKFLOW_NOT_FOUND
+	WORKFLOW_DEACTIVATED
+	IMMUTABLE_WORKFLOW
+	DUPLICATE_WORKFLOW
+	INVALID_WORKFLOW
+	INVALID_ORIGIN
+	INVALID_FILTER
+	INVALID_RETIRE_MODE
+	UNSUPPORTED_BUNDLE_REFERENCE
+	WORKFLOW_REGISTRY_UNAVAILABLE
+	UNAUTHENTICATED
+	FORBIDDEN
+	REGISTRY_CONFLICT
+	REGISTRY_IO_FAILURE
+}
+
+enum WorkflowRegistryScope {
+	AUTO
+	PROJECT
+	USER
+}
+
+enum WorkflowRetireMode {
+	DEACTIVATE
+	DELETE
+}
+
+enum WorkflowSourceKind {
+	WORKFLOW
+	PACKAGE
+}
+
+input WorkflowTargetInput {
+	workflowId: String!
+	scope: WorkflowRegistryScope = AUTO
+	originId: String
+}
+
+"""
+Directs the executor to include this field or fragment only when the `if` argument is true.
+"""
+directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+"""
+Directs the executor to skip this field or fragment when the `if` argument is true.
+"""
+directive @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+schema {
+	query: Query
+	mutation: Mutation
+}

@@ -1,0 +1,68 @@
+id = "feat-surface-configuration-create-profile-361760cc"
+products = ["riela", "noko"]
+netguard = "sandbox"
+ports = ["api"]
+fixture = "fixtures/configuration"
+private_fixture_dirs = ["home", "home/.noko", "home/.noko/nokoapp", "home/.noko/nokoapp/api-auth", "home/.riela", "home/.riela/rielaapp", "home/.riela/rielaapp/api-auth"]
+mocks = []
+normalize = []
+[env]
+HOME = "${fixture}/home"
+[[steps]]
+kind = "daemon-start"
+difference = "DIFF-CONFIGURATION-ROUTINE-UNAVAILABLE"
+args = ["serve", "--host", "127.0.0.1", "--port", "${port:api}"]
+ready_port = "${port:api}"
+timeout_ms = 15000
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/home"
+paths = [".riela/rielaapp/configuration.json", ".noko/nokoapp/configuration.json"]
+timeout_ms = 10000
+[[steps]]
+kind = "http"
+difference = "DIFF-CONFIGURATION-ROUTINE-UNAVAILABLE"
+method = "POST"
+url = "http://127.0.0.1:${port:api}/graphql"
+headers = { Authorization = "Bearer riela_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "Content-Type" = "application/json" }
+body = "{\"query\":\"mutation { createProfileConfiguration(input: {expectedRevision: 0, expectedProfile: \\\"default\\\", name: \\\"parity-profile\\\"}) { profile revision } }\"}"
+timeout_ms = 5000
+[[steps]]
+kind = "http"
+method = "POST"
+url = "http://127.0.0.1:${port:api}/graphql"
+headers = { Authorization = "Bearer riela_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "Content-Type" = "application/json" }
+body = "{\"query\":\"mutation { createProfileConfiguration(input: {}) { profile revision } }\"}"
+timeout_ms = 5000
+# Read-back uses the authored profile name and revision; Riela returns a transport error rather than a mutation ID, and HTTP stdout includes a status line.
+[[steps]]
+kind = "http"
+method = "POST"
+url = "http://127.0.0.1:${port:api}/graphql"
+headers = { Authorization = "Bearer riela_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "Content-Type" = "application/json" }
+body = "{\"query\":\"{ configuration { profile revision profiles workflowDirectories appearance { colorScheme } } }\"}"
+timeout_ms = 5000
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/home"
+paths = [".riela/rielaapp/configuration.json", ".noko/nokoapp/configuration.json"]
+timeout_ms = 10000
+[[steps]]
+kind = "shutdown"
+signal = "TERM"
+port = "${port:api}"
+timeout_ms = 10000
+[[compare]]
+projection = "/steps/2/api_responses/0/body/data"
+projection_riela = "/steps/2/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/3/api_responses/0/body/errors/0/message"
+projection_riela = "/steps/3/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/4/api_responses/0/body/data"
+projection_riela = "/steps/4/exit"
+rule = "noko-contract"

@@ -1,0 +1,660 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-impl11-nested-two-level",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"activationState\":\"active\",\"inputPath\":\"${fixture}\\/riela\\/worker\",\"mutable\":true,\"overwritten\":false,\"provenance\":\"mutable\",\"scope\":\"user\",\"sourceKind\":\"workflow\",\"workflowDirectory\":\"${home}\\/.riela\\/temporary-workflows\\/worker\",\"workflowId\":\"worker\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "activationState": "active",
+            "inputPath": "${fixture}/riela/worker",
+            "mutable": true,
+            "overwritten": false,
+            "provenance": "mutable",
+            "scope": "user",
+            "sourceKind": "workflow",
+            "workflowDirectory": "${home}/.riela/temporary-workflows/worker",
+            "workflowId": "worker"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"activationState\":\"active\",\"inputPath\":\"${fixture}\\/riela\\/leaf\",\"mutable\":true,\"overwritten\":false,\"provenance\":\"mutable\",\"scope\":\"user\",\"sourceKind\":\"workflow\",\"workflowDirectory\":\"${home}\\/.riela\\/temporary-workflows\\/leaf\",\"workflowId\":\"leaf\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "activationState": "active",
+            "inputPath": "${fixture}/riela/leaf",
+            "mutable": true,
+            "overwritten": false,
+            "provenance": "mutable",
+            "scope": "user",
+            "sourceKind": "workflow",
+            "workflowDirectory": "${home}/.riela/temporary-workflows/leaf",
+            "workflowId": "leaf"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"exitCode\":0,\"nodeExecutions\":2,\"recovery\":{\"attemptNumber\":1,\"childSessionIds\":[],\"entryMode\":\"run\",\"inputReusePolicy\":\"fresh-input\",\"preservedFailureEvidenceRefs\":[],\"reason\":\"initial run\"},\"rootOutput\":{\"result\":\"join\"},\"session\":{\"createdAt\":\"2026-12-10T05:23:47Z\",\"currentStepId\":\"join\",\"definitionSource\":{\"digest\":\"7728e0f7a6f22439b7fdf09fac54e1fbcd535410a74bc671f6bd2aa65340e7f0\",\"kind\":\"file\",\"sourcePath\":\"${fixture}\\/riela\\/parent\",\"sourceScope\":\"direct\",\"workflowName\":\"parent\"},\"effectiveStepBudget\":6,\"entryStepId\":\"source\",\"executions\":[{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T05:23:47Z\",\"isRootOutput\":false,\"payload\":{\"items\":[{\"paths\":[\"alpha\"]},{\"paths\":[\"beta\"]}]},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"synthetic\",\"provider\":\"scenario-mock\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"codex-agent\",\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:23:47Z\",\"executionId\":\"source-attempt-1-exec-1\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6\",\"payloadDigest\":\"f5fb7af362c9cb5dff13b3b7017e5e6bfbd6d2b87bd15cfe2f27982dd5af1c6a\",\"variablesDigest\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"workflowDigest\":\"84ff9b0d4c605fefb55b63caf521a4167683349927087e01a4010a0b89eb3ae3\"},\"arguments\":{},\"freshPromptText\":\"Return the synthetic result.\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"source\",\"workflowExecutionId\":\"parent-session-1\"},\"availableMemories\":{\"node\":[],\"workflow\":[]},\"memoryCommandHelp\":\"\",\"nodeId\":\"source\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"source\",\"workflowExecutionId\":\"parent-session-1\"}},\"workflowDescription\":\"Synthetic fanout ownership parity.\",\"workflowId\":\"parent\"},\"promptText\":\"Return the synthetic result.\",\"resumedPromptText\":\"Return the synthetic result.\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[],\\\"messages\\\":[],\\\"sourceStepIds\\\":[],\\\"stepId\\\":\\\"source\\\",\\\"workflowExecutionId\\\":\\\"parent-session-1\\\"}}\"},\"nodeId\":\"source\",\"status\":\"completed\",\"stepId\":\"source\",\"updatedAt\":\"2026-12-10T05:23:49Z\"},{\"acceptedOutput\":{\"acceptedAt\":\"2026-12-10T05:23:49Z\",\"isRootOutput\":true,\"payload\":{\"result\":\"join\"},\"when\":{\"always\":true}},\"adapterOutput\":{\"completionPassed\":true,\"model\":\"synthetic\",\"provider\":\"scenario-mock\",\"when\":{\"always\":true}},\"attempt\":1,\"backend\":\"codex-agent\",\"backendWorkingDirectory\":\"${fixture}\",\"createdAt\":\"2026-12-10T05:23:49Z\",\"executionId\":\"join-attempt-1-exec-22\",\"inputSnapshot\":{\"_rielaHistoryContract\":{\"inputDigest\":\"e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6\",\"payloadDigest\":\"cb01038b90344f34e1e12ed62a3cf485603f71918fe9faa6100e120750547c51\",\"variablesDigest\":\"4eae1cc365b6859b3b97957053dcbc4b2572227171eaeeb3e080d8e37b1eab8d\",\"workflowDigest\":\"aaf85bf4490ae22012ba986d948303cb8d04fee6d015d439964301a255285736\"},\"arguments\":{\"fanoutJoin\":{\"allBranchesCompleted\":true,\"branches\":[{\"branchId\":\"0\",\"index\":0,\"item\":{\"paths\":[\"alpha\"]},\"output\":{\"result\":\"join\"},\"sessionId\":\"nested-v1-4617c4d20913d1cb3db7bb5715ecadfd1fa32716e3ba82cae1ae9789a7945686\",\"status\":\"completed\"},{\"branchId\":\"1\",\"index\":1,\"item\":{\"paths\":[\"beta\"]},\"output\":{\"result\":\"join\"},\"sessionId\":\"nested-v1-3ae48044f53c0a216634a389edd09f435ebef6e5249afdb9150e296f633127f9\",\"status\":\"completed\"}],\"completedBranchIds\":[],\"dispatchedBranchIds\":[\"0\",\"1\"],\"failurePolicy\":\"fail-fast\",\"fanoutGroupRunId\":\"wave:source-attempt-1-exec-1\",\"groupId\":\"wave\",\"joinStepId\":\"join\",\"pendingBranchIds\":[],\"resultOrder\":\"input\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"sourceStepId\":\"source\",\"targetStepId\":\"source\"}},\"freshPromptText\":\"Return the synthetic result.\",\"mergedVariables\":{\"_rielaInput\":{\"communicationIds\":[\"comm-000007\"],\"latest\":{\"communicationId\":\"comm-000007\",\"createdOrder\":7,\"deliveryKind\":\"direct\",\"fromStepId\":\"source\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"fanoutJoin\":{\"allBranchesCompleted\":true,\"branches\":[{\"branchId\":\"0\",\"index\":0,\"item\":{\"paths\":[\"alpha\"]},\"output\":{\"result\":\"join\"},\"sessionId\":\"nested-v1-4617c4d20913d1cb3db7bb5715ecadfd1fa32716e3ba82cae1ae9789a7945686\",\"status\":\"completed\"},{\"branchId\":\"1\",\"index\":1,\"item\":{\"paths\":[\"beta\"]},\"output\":{\"result\":\"join\"},\"sessionId\":\"nested-v1-3ae48044f53c0a216634a389edd09f435ebef6e5249afdb9150e296f633127f9\",\"status\":\"completed\"}],\"completedBranchIds\":[],\"dispatchedBranchIds\":[\"0\",\"1\"],\"failurePolicy\":\"fail-fast\",\"fanoutGroupRunId\":\"wave:source-attempt-1-exec-1\",\"groupId\":\"wave\",\"joinStepId\":\"join\",\"pendingBranchIds\":[],\"resultOrder\":\"input\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"sourceStepId\":\"source\",\"targetStepId\":\"source\"}},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"toStepId\":\"join\",\"workflowExecutionId\":\"parent-session-1\"},\"messages\":[{\"communicationId\":\"comm-000007\",\"createdOrder\":7,\"deliveryKind\":\"direct\",\"fromStepId\":\"source\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"fanoutJoin\":{\"allBranchesCompleted\":true,\"branches\":[{\"branchId\":\"0\",\"index\":0,\"item\":{\"paths\":[\"alpha\"]},\"output\":{\"result\":\"join\"},\"sessionId\":\"nested-v1-4617c4d20913d1cb3db7bb5715ecadfd1fa32716e3ba82cae1ae9789a7945686\",\"status\":\"completed\"},{\"branchId\":\"1\",\"index\":1,\"item\":{\"paths\":[\"beta\"]},\"output\":{\"result\":\"join\"},\"sessionId\":\"nested-v1-3ae48044f53c0a216634a389edd09f435ebef6e5249afdb9150e296f633127f9\",\"status\":\"completed\"}],\"completedBranchIds\":[],\"dispatchedBranchIds\":[\"0\",\"1\"],\"failurePolicy\":\"fail-fast\",\"fanoutGroupRunId\":\"wave:source-attempt-1-exec-1\",\"groupId\":\"wave\",\"joinStepId\":\"join\",\"pendingBranchIds\":[],\"resultOrder\":\"input\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"sourceStepId\":\"source\",\"targetStepId\":\"source\"}},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"toStepId\":\"join\",\"workflowExecutionId\":\"parent-session-1\"}],\"sourceStepIds\":[\"source\"],\"stepId\":\"join\",\"workflowExecutionId\":\"parent-session-1\"},\"availableMemories\":{\"node\":[],\"workflow\":[]},\"fanoutJoin\":{\"allBranchesCompleted\":true,\"branches\":[{\"branchId\":\"0\",\"index\":0,\"item\":{\"paths\":[\"alpha\"]},\"output\":{\"result\":\"join\"},\"sessionId\":\"nested-v1-4617c4d20913d1cb3db7bb5715ecadfd1fa32716e3ba82cae1ae9789a7945686\",\"status\":\"completed\"},{\"branchId\":\"1\",\"index\":1,\"item\":{\"paths\":[\"beta\"]},\"output\":{\"result\":\"join\"},\"sessionId\":\"nested-v1-3ae48044f53c0a216634a389edd09f435ebef6e5249afdb9150e296f633127f9\",\"status\":\"completed\"}],\"completedBranchIds\":[],\"dispatchedBranchIds\":[\"0\",\"1\"],\"failurePolicy\":\"fail-fast\",\"fanoutGroupRunId\":\"wave:source-attempt-1-exec-1\",\"groupId\":\"wave\",\"joinStepId\":\"join\",\"pendingBranchIds\":[],\"resultOrder\":\"input\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"sourceStepId\":\"source\",\"targetStepId\":\"source\"},\"memoryCommandHelp\":\"\",\"nodeId\":\"join\",\"nodeKind\":\"worker\",\"runtimeVariables\":{\"_rielaInput\":{\"communicationIds\":[\"comm-000007\"],\"latest\":{\"communicationId\":\"comm-000007\",\"createdOrder\":7,\"deliveryKind\":\"direct\",\"fromStepId\":\"source\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"fanoutJoin\":{\"allBranchesCompleted\":true,\"branches\":[{\"branchId\":\"0\",\"index\":0,\"item\":{\"paths\":[\"alpha\"]},\"output\":{\"result\":\"join\"},\"sessionId\":\"nested-v1-4617c4d20913d1cb3db7bb5715ecadfd1fa32716e3ba82cae1ae9789a7945686\",\"status\":\"completed\"},{\"branchId\":\"1\",\"index\":1,\"item\":{\"paths\":[\"beta\"]},\"output\":{\"result\":\"join\"},\"sessionId\":\"nested-v1-3ae48044f53c0a216634a389edd09f435ebef6e5249afdb9150e296f633127f9\",\"status\":\"completed\"}],\"completedBranchIds\":[],\"dispatchedBranchIds\":[\"0\",\"1\"],\"failurePolicy\":\"fail-fast\",\"fanoutGroupRunId\":\"wave:source-attempt-1-exec-1\",\"groupId\":\"wave\",\"joinStepId\":\"join\",\"pendingBranchIds\":[],\"resultOrder\":\"input\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"sourceStepId\":\"source\",\"targetStepId\":\"source\"}},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"toStepId\":\"join\",\"workflowExecutionId\":\"parent-session-1\"},\"messages\":[{\"communicationId\":\"comm-000007\",\"createdOrder\":7,\"deliveryKind\":\"direct\",\"fromStepId\":\"source\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"fanoutJoin\":{\"allBranchesCompleted\":true,\"branches\":[{\"branchId\":\"0\",\"index\":0,\"item\":{\"paths\":[\"alpha\"]},\"output\":{\"result\":\"join\"},\"sessionId\":\"nested-v1-4617c4d20913d1cb3db7bb5715ecadfd1fa32716e3ba82cae1ae9789a7945686\",\"status\":\"completed\"},{\"branchId\":\"1\",\"index\":1,\"item\":{\"paths\":[\"beta\"]},\"output\":{\"result\":\"join\"},\"sessionId\":\"nested-v1-3ae48044f53c0a216634a389edd09f435ebef6e5249afdb9150e296f633127f9\",\"status\":\"completed\"}],\"completedBranchIds\":[],\"dispatchedBranchIds\":[\"0\",\"1\"],\"failurePolicy\":\"fail-fast\",\"fanoutGroupRunId\":\"wave:source-attempt-1-exec-1\",\"groupId\":\"wave\",\"joinStepId\":\"join\",\"pendingBranchIds\":[],\"resultOrder\":\"input\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"sourceStepId\":\"source\",\"targetStepId\":\"source\"}},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"toStepId\":\"join\",\"workflowExecutionId\":\"parent-session-1\"}],\"sourceStepIds\":[\"source\"],\"stepId\":\"join\",\"workflowExecutionId\":\"parent-session-1\"},\"fanoutJoin\":{\"allBranchesCompleted\":true,\"branches\":[{\"branchId\":\"0\",\"index\":0,\"item\":{\"paths\":[\"alpha\"]},\"output\":{\"result\":\"join\"},\"sessionId\":\"nested-v1-4617c4d20913d1cb3db7bb5715ecadfd1fa32716e3ba82cae1ae9789a7945686\",\"status\":\"completed\"},{\"branchId\":\"1\",\"index\":1,\"item\":{\"paths\":[\"beta\"]},\"output\":{\"result\":\"join\"},\"sessionId\":\"nested-v1-3ae48044f53c0a216634a389edd09f435ebef6e5249afdb9150e296f633127f9\",\"status\":\"completed\"}],\"completedBranchIds\":[],\"dispatchedBranchIds\":[\"0\",\"1\"],\"failurePolicy\":\"fail-fast\",\"fanoutGroupRunId\":\"wave:source-attempt-1-exec-1\",\"groupId\":\"wave\",\"joinStepId\":\"join\",\"pendingBranchIds\":[],\"resultOrder\":\"input\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"sourceStepId\":\"source\",\"targetStepId\":\"source\"}},\"workflowDescription\":\"Synthetic fanout ownership parity.\",\"workflowId\":\"parent\"},\"promptText\":\"Return the synthetic result.\",\"resumedPromptText\":\"Return the synthetic result.\",\"systemPromptText\":\"Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\\n{\\\"_rielaInput\\\":{\\\"communicationIds\\\":[\\\"comm-000007\\\"],\\\"latest\\\":{\\\"communicationId\\\":\\\"comm-000007\\\",\\\"createdOrder\\\":7,\\\"deliveryKind\\\":\\\"direct\\\",\\\"fromStepId\\\":\\\"source\\\",\\\"lifecycleStatus\\\":\\\"delivered\\\",\\\"payload\\\":{\\\"$rielaSameAs\\\":\\\"\\/_rielaInput\\/messages\\/0\\/payload\\\"},\\\"routingScope\\\":\\\"workflow\\\",\\\"sourceStepExecutionId\\\":\\\"source-attempt-1-exec-1\\\",\\\"toStepId\\\":\\\"join\\\",\\\"workflowExecutionId\\\":\\\"parent-session-1\\\"},\\\"messages\\\":[{\\\"communicationId\\\":\\\"comm-000007\\\",\\\"createdOrder\\\":7,\\\"deliveryKind\\\":\\\"direct\\\",\\\"fromStepId\\\":\\\"source\\\",\\\"lifecycleStatus\\\":\\\"delivered\\\",\\\"payload\\\":{\\\"$rielaElidedKeys\\\":[\\\"fanoutJoin\\\"]},\\\"routingScope\\\":\\\"workflow\\\",\\\"sourceStepExecutionId\\\":\\\"source-attempt-1-exec-1\\\",\\\"toStepId\\\":\\\"join\\\",\\\"workflowExecutionId\\\":\\\"parent-session-1\\\"}],\\\"sourceStepIds\\\":[\\\"source\\\"],\\\"stepId\\\":\\\"join\\\",\\\"workflowExecutionId\\\":\\\"parent-session-1\\\"},\\\"fanoutJoin\\\":{\\\"allBranchesCompleted\\\":true,\\\"branches\\\":[{\\\"branchId\\\":\\\"0\\\",\\\"index\\\":0,\\\"item\\\":{\\\"paths\\\":[\\\"alpha\\\"]},\\\"output\\\":{\\\"result\\\":\\\"join\\\"},\\\"sessionId\\\":\\\"nested-v1-4617c4d20913d1cb3db7bb5715ecadfd1fa32716e3ba82cae1ae9789a7945686\\\",\\\"status\\\":\\\"completed\\\"},{\\\"branchId\\\":\\\"1\\\",\\\"index\\\":1,\\\"item\\\":{\\\"paths\\\":[\\\"beta\\\"]},\\\"output\\\":{\\\"result\\\":\\\"join\\\"},\\\"sessionId\\\":\\\"nested-v1-3ae48044f53c0a216634a389edd09f435ebef6e5249afdb9150e296f633127f9\\\",\\\"status\\\":\\\"completed\\\"}],\\\"completedBranchIds\\\":[],\\\"dispatchedBranchIds\\\":[\\\"0\\\",\\\"1\\\"],\\\"failurePolicy\\\":\\\"fail-fast\\\",\\\"fanoutGroupRunId\\\":\\\"wave:source-attempt-1-exec-1\\\",\\\"groupId\\\":\\\"wave\\\",\\\"joinStepId\\\":\\\"join\\\",\\\"pendingBranchIds\\\":[],\\\"resultOrder\\\":\\\"input\\\",\\\"sourceStepExecutionId\\\":\\\"source-attempt-1-exec-1\\\",\\\"sourceStepId\\\":\\\"source\\\",\\\"targetStepId\\\":\\\"source\\\"}}\"},\"nodeId\":\"join\",\"status\":\"completed\",\"stepId\":\"join\",\"updatedAt\":\"2026-12-10T05:23:49Z\"}],\"instanceConfiguration\":{},\"instanceIdentity\":\"default\",\"instanceKind\":\"default\",\"reviewFindings\":[],\"rootSessionId\":\"parent-session-1\",\"sessionId\":\"parent-session-1\",\"status\":\"completed\",\"updatedAt\":\"2026-12-10T05:23:49Z\",\"workflowId\":\"parent\"},\"status\":\"completed\",\"transitions\":1,\"workflowId\":\"parent\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "exitCode": 0,
+            "nodeExecutions": 2,
+            "recovery": {
+              "attemptNumber": 1,
+              "childSessionIds": [],
+              "entryMode": "run",
+              "inputReusePolicy": "fresh-input",
+              "preservedFailureEvidenceRefs": [],
+              "reason": "initial run"
+            },
+            "rootOutput": {
+              "result": "join"
+            },
+            "session": {
+              "createdAt": "2026-12-10T05:23:47Z",
+              "currentStepId": "join",
+              "definitionSource": {
+                "digest": "7728e0f7a6f22439b7fdf09fac54e1fbcd535410a74bc671f6bd2aa65340e7f0",
+                "kind": "file",
+                "sourcePath": "${fixture}/riela/parent",
+                "sourceScope": "direct",
+                "workflowName": "parent"
+              },
+              "effectiveStepBudget": 6,
+              "entryStepId": "source",
+              "executions": [
+                {
+                  "acceptedOutput": {
+                    "acceptedAt": "2026-12-10T05:23:47Z",
+                    "isRootOutput": false,
+                    "payload": {
+                      "items": [
+                        {
+                          "paths": [
+                            "alpha"
+                          ]
+                        },
+                        {
+                          "paths": [
+                            "beta"
+                          ]
+                        }
+                      ]
+                    },
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "adapterOutput": {
+                    "completionPassed": true,
+                    "model": "synthetic",
+                    "provider": "scenario-mock",
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "attempt": 1,
+                  "backend": "codex-agent",
+                  "backendWorkingDirectory": "${fixture}",
+                  "createdAt": "2026-12-10T05:23:47Z",
+                  "executionId": "source-attempt-1-exec-1",
+                  "inputSnapshot": {
+                    "_rielaHistoryContract": {
+                      "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+                      "payloadDigest": "f5fb7af362c9cb5dff13b3b7017e5e6bfbd6d2b87bd15cfe2f27982dd5af1c6a",
+                      "variablesDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                      "workflowDigest": "84ff9b0d4c605fefb55b63caf521a4167683349927087e01a4010a0b89eb3ae3"
+                    },
+                    "arguments": {},
+                    "freshPromptText": "Return the synthetic result.",
+                    "mergedVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [],
+                        "messages": [],
+                        "sourceStepIds": [],
+                        "stepId": "source",
+                        "workflowExecutionId": "parent-session-1"
+                      },
+                      "availableMemories": {
+                        "node": [],
+                        "workflow": []
+                      },
+                      "memoryCommandHelp": "",
+                      "nodeId": "source",
+                      "nodeKind": "worker",
+                      "runtimeVariables": {
+                        "_rielaInput": {
+                          "communicationIds": [],
+                          "messages": [],
+                          "sourceStepIds": [],
+                          "stepId": "source",
+                          "workflowExecutionId": "parent-session-1"
+                        }
+                      },
+                      "workflowDescription": "Synthetic fanout ownership parity.",
+                      "workflowId": "parent"
+                    },
+                    "promptText": "Return the synthetic result.",
+                    "resumedPromptText": "Return the synthetic result.",
+                    "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[],\"messages\":[],\"sourceStepIds\":[],\"stepId\":\"source\",\"workflowExecutionId\":\"parent-session-1\"}}"
+                  },
+                  "nodeId": "source",
+                  "status": "completed",
+                  "stepId": "source",
+                  "updatedAt": "2026-12-10T05:23:49Z"
+                },
+                {
+                  "acceptedOutput": {
+                    "acceptedAt": "2026-12-10T05:23:49Z",
+                    "isRootOutput": true,
+                    "payload": {
+                      "result": "join"
+                    },
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "adapterOutput": {
+                    "completionPassed": true,
+                    "model": "synthetic",
+                    "provider": "scenario-mock",
+                    "when": {
+                      "always": true
+                    }
+                  },
+                  "attempt": 1,
+                  "backend": "codex-agent",
+                  "backendWorkingDirectory": "${fixture}",
+                  "createdAt": "2026-12-10T05:23:49Z",
+                  "executionId": "join-attempt-1-exec-22",
+                  "inputSnapshot": {
+                    "_rielaHistoryContract": {
+                      "inputDigest": "e43304cdc38fad600ef0e54f337923da0abc1a1d827c172c97a60a708bf448b6",
+                      "payloadDigest": "cb01038b90344f34e1e12ed62a3cf485603f71918fe9faa6100e120750547c51",
+                      "variablesDigest": "4eae1cc365b6859b3b97957053dcbc4b2572227171eaeeb3e080d8e37b1eab8d",
+                      "workflowDigest": "aaf85bf4490ae22012ba986d948303cb8d04fee6d015d439964301a255285736"
+                    },
+                    "arguments": {
+                      "fanoutJoin": {
+                        "allBranchesCompleted": true,
+                        "branches": [
+                          {
+                            "branchId": "0",
+                            "index": 0,
+                            "item": {
+                              "paths": [
+                                "alpha"
+                              ]
+                            },
+                            "output": {
+                              "result": "join"
+                            },
+                            "sessionId": "nested-v1-4617c4d20913d1cb3db7bb5715ecadfd1fa32716e3ba82cae1ae9789a7945686",
+                            "status": "completed"
+                          },
+                          {
+                            "branchId": "1",
+                            "index": 1,
+                            "item": {
+                              "paths": [
+                                "beta"
+                              ]
+                            },
+                            "output": {
+                              "result": "join"
+                            },
+                            "sessionId": "nested-v1-3ae48044f53c0a216634a389edd09f435ebef6e5249afdb9150e296f633127f9",
+                            "status": "completed"
+                          }
+                        ],
+                        "completedBranchIds": [],
+                        "dispatchedBranchIds": [
+                          "0",
+                          "1"
+                        ],
+                        "failurePolicy": "fail-fast",
+                        "fanoutGroupRunId": "wave:source-attempt-1-exec-1",
+                        "groupId": "wave",
+                        "joinStepId": "join",
+                        "pendingBranchIds": [],
+                        "resultOrder": "input",
+                        "sourceStepExecutionId": "source-attempt-1-exec-1",
+                        "sourceStepId": "source",
+                        "targetStepId": "source"
+                      }
+                    },
+                    "freshPromptText": "Return the synthetic result.",
+                    "mergedVariables": {
+                      "_rielaInput": {
+                        "communicationIds": [
+                          "comm-000007"
+                        ],
+                        "latest": {
+                          "communicationId": "comm-000007",
+                          "createdOrder": 7,
+                          "deliveryKind": "direct",
+                          "fromStepId": "source",
+                          "lifecycleStatus": "delivered",
+                          "payload": {
+                            "fanoutJoin": {
+                              "allBranchesCompleted": true,
+                              "branches": [
+                                {
+                                  "branchId": "0",
+                                  "index": 0,
+                                  "item": {
+                                    "paths": [
+                                      "alpha"
+                                    ]
+                                  },
+                                  "output": {
+                                    "result": "join"
+                                  },
+                                  "sessionId": "nested-v1-4617c4d20913d1cb3db7bb5715ecadfd1fa32716e3ba82cae1ae9789a7945686",
+                                  "status": "completed"
+                                },
+                                {
+                                  "branchId": "1",
+                                  "index": 1,
+                                  "item": {
+                                    "paths": [
+                                      "beta"
+                                    ]
+                                  },
+                                  "output": {
+                                    "result": "join"
+                                  },
+                                  "sessionId": "nested-v1-3ae48044f53c0a216634a389edd09f435ebef6e5249afdb9150e296f633127f9",
+                                  "status": "completed"
+                                }
+                              ],
+                              "completedBranchIds": [],
+                              "dispatchedBranchIds": [
+                                "0",
+                                "1"
+                              ],
+                              "failurePolicy": "fail-fast",
+                              "fanoutGroupRunId": "wave:source-attempt-1-exec-1",
+                              "groupId": "wave",
+                              "joinStepId": "join",
+                              "pendingBranchIds": [],
+                              "resultOrder": "input",
+                              "sourceStepExecutionId": "source-attempt-1-exec-1",
+                              "sourceStepId": "source",
+                              "targetStepId": "source"
+                            }
+                          },
+                          "routingScope": "workflow",
+                          "sourceStepExecutionId": "source-attempt-1-exec-1",
+                          "toStepId": "join",
+                          "workflowExecutionId": "parent-session-1"
+                        },
+                        "messages": [
+                          {
+                            "communicationId": "comm-000007",
+                            "createdOrder": 7,
+                            "deliveryKind": "direct",
+                            "fromStepId": "source",
+                            "lifecycleStatus": "delivered",
+                            "payload": {
+                              "fanoutJoin": {
+                                "allBranchesCompleted": true,
+                                "branches": [
+                                  {
+                                    "branchId": "0",
+                                    "index": 0,
+                                    "item": {
+                                      "paths": [
+                                        "alpha"
+                                      ]
+                                    },
+                                    "output": {
+                                      "result": "join"
+                                    },
+                                    "sessionId": "nested-v1-4617c4d20913d1cb3db7bb5715ecadfd1fa32716e3ba82cae1ae9789a7945686",
+                                    "status": "completed"
+                                  },
+                                  {
+                                    "branchId": "1",
+                                    "index": 1,
+                                    "item": {
+                                      "paths": [
+                                        "beta"
+                                      ]
+                                    },
+                                    "output": {
+                                      "result": "join"
+                                    },
+                                    "sessionId": "nested-v1-3ae48044f53c0a216634a389edd09f435ebef6e5249afdb9150e296f633127f9",
+                                    "status": "completed"
+                                  }
+                                ],
+                                "completedBranchIds": [],
+                                "dispatchedBranchIds": [
+                                  "0",
+                                  "1"
+                                ],
+                                "failurePolicy": "fail-fast",
+                                "fanoutGroupRunId": "wave:source-attempt-1-exec-1",
+                                "groupId": "wave",
+                                "joinStepId": "join",
+                                "pendingBranchIds": [],
+                                "resultOrder": "input",
+                                "sourceStepExecutionId": "source-attempt-1-exec-1",
+                                "sourceStepId": "source",
+                                "targetStepId": "source"
+                              }
+                            },
+                            "routingScope": "workflow",
+                            "sourceStepExecutionId": "source-attempt-1-exec-1",
+                            "toStepId": "join",
+                            "workflowExecutionId": "parent-session-1"
+                          }
+                        ],
+                        "sourceStepIds": [
+                          "source"
+                        ],
+                        "stepId": "join",
+                        "workflowExecutionId": "parent-session-1"
+                      },
+                      "availableMemories": {
+                        "node": [],
+                        "workflow": []
+                      },
+                      "fanoutJoin": {
+                        "allBranchesCompleted": true,
+                        "branches": [
+                          {
+                            "branchId": "0",
+                            "index": 0,
+                            "item": {
+                              "paths": [
+                                "alpha"
+                              ]
+                            },
+                            "output": {
+                              "result": "join"
+                            },
+                            "sessionId": "nested-v1-4617c4d20913d1cb3db7bb5715ecadfd1fa32716e3ba82cae1ae9789a7945686",
+                            "status": "completed"
+                          },
+                          {
+                            "branchId": "1",
+                            "index": 1,
+                            "item": {
+                              "paths": [
+                                "beta"
+                              ]
+                            },
+                            "output": {
+                              "result": "join"
+                            },
+                            "sessionId": "nested-v1-3ae48044f53c0a216634a389edd09f435ebef6e5249afdb9150e296f633127f9",
+                            "status": "completed"
+                          }
+                        ],
+                        "completedBranchIds": [],
+                        "dispatchedBranchIds": [
+                          "0",
+                          "1"
+                        ],
+                        "failurePolicy": "fail-fast",
+                        "fanoutGroupRunId": "wave:source-attempt-1-exec-1",
+                        "groupId": "wave",
+                        "joinStepId": "join",
+                        "pendingBranchIds": [],
+                        "resultOrder": "input",
+                        "sourceStepExecutionId": "source-attempt-1-exec-1",
+                        "sourceStepId": "source",
+                        "targetStepId": "source"
+                      },
+                      "memoryCommandHelp": "",
+                      "nodeId": "join",
+                      "nodeKind": "worker",
+                      "runtimeVariables": {
+                        "_rielaInput": {
+                          "communicationIds": [
+                            "comm-000007"
+                          ],
+                          "latest": {
+                            "communicationId": "comm-000007",
+                            "createdOrder": 7,
+                            "deliveryKind": "direct",
+                            "fromStepId": "source",
+                            "lifecycleStatus": "delivered",
+                            "payload": {
+                              "fanoutJoin": {
+                                "allBranchesCompleted": true,
+                                "branches": [
+                                  {
+                                    "branchId": "0",
+                                    "index": 0,
+                                    "item": {
+                                      "paths": [
+                                        "alpha"
+                                      ]
+                                    },
+                                    "output": {
+                                      "result": "join"
+                                    },
+                                    "sessionId": "nested-v1-4617c4d20913d1cb3db7bb5715ecadfd1fa32716e3ba82cae1ae9789a7945686",
+                                    "status": "completed"
+                                  },
+                                  {
+                                    "branchId": "1",
+                                    "index": 1,
+                                    "item": {
+                                      "paths": [
+                                        "beta"
+                                      ]
+                                    },
+                                    "output": {
+                                      "result": "join"
+                                    },
+                                    "sessionId": "nested-v1-3ae48044f53c0a216634a389edd09f435ebef6e5249afdb9150e296f633127f9",
+                                    "status": "completed"
+                                  }
+                                ],
+                                "completedBranchIds": [],
+                                "dispatchedBranchIds": [
+                                  "0",
+                                  "1"
+                                ],
+                                "failurePolicy": "fail-fast",
+                                "fanoutGroupRunId": "wave:source-attempt-1-exec-1",
+                                "groupId": "wave",
+                                "joinStepId": "join",
+                                "pendingBranchIds": [],
+                                "resultOrder": "input",
+                                "sourceStepExecutionId": "source-attempt-1-exec-1",
+                                "sourceStepId": "source",
+                                "targetStepId": "source"
+                              }
+                            },
+                            "routingScope": "workflow",
+                            "sourceStepExecutionId": "source-attempt-1-exec-1",
+                            "toStepId": "join",
+                            "workflowExecutionId": "parent-session-1"
+                          },
+                          "messages": [
+                            {
+                              "communicationId": "comm-000007",
+                              "createdOrder": 7,
+                              "deliveryKind": "direct",
+                              "fromStepId": "source",
+                              "lifecycleStatus": "delivered",
+                              "payload": {
+                                "fanoutJoin": {
+                                  "allBranchesCompleted": true,
+                                  "branches": [
+                                    {
+                                      "branchId": "0",
+                                      "index": 0,
+                                      "item": {
+                                        "paths": [
+                                          "alpha"
+                                        ]
+                                      },
+                                      "output": {
+                                        "result": "join"
+                                      },
+                                      "sessionId": "nested-v1-4617c4d20913d1cb3db7bb5715ecadfd1fa32716e3ba82cae1ae9789a7945686",
+                                      "status": "completed"
+                                    },
+                                    {
+                                      "branchId": "1",
+                                      "index": 1,
+                                      "item": {
+                                        "paths": [
+                                          "beta"
+                                        ]
+                                      },
+                                      "output": {
+                                        "result": "join"
+                                      },
+                                      "sessionId": "nested-v1-3ae48044f53c0a216634a389edd09f435ebef6e5249afdb9150e296f633127f9",
+                                      "status": "completed"
+                                    }
+                                  ],
+                                  "completedBranchIds": [],
+                                  "dispatchedBranchIds": [
+                                    "0",
+                                    "1"
+                                  ],
+                                  "failurePolicy": "fail-fast",
+                                  "fanoutGroupRunId": "wave:source-attempt-1-exec-1",
+                                  "groupId": "wave",
+                                  "joinStepId": "join",
+                                  "pendingBranchIds": [],
+                                  "resultOrder": "input",
+                                  "sourceStepExecutionId": "source-attempt-1-exec-1",
+                                  "sourceStepId": "source",
+                                  "targetStepId": "source"
+                                }
+                              },
+                              "routingScope": "workflow",
+                              "sourceStepExecutionId": "source-attempt-1-exec-1",
+                              "toStepId": "join",
+                              "workflowExecutionId": "parent-session-1"
+                            }
+                          ],
+                          "sourceStepIds": [
+                            "source"
+                          ],
+                          "stepId": "join",
+                          "workflowExecutionId": "parent-session-1"
+                        },
+                        "fanoutJoin": {
+                          "allBranchesCompleted": true,
+                          "branches": [
+                            {
+                              "branchId": "0",
+                              "index": 0,
+                              "item": {
+                                "paths": [
+                                  "alpha"
+                                ]
+                              },
+                              "output": {
+                                "result": "join"
+                              },
+                              "sessionId": "nested-v1-4617c4d20913d1cb3db7bb5715ecadfd1fa32716e3ba82cae1ae9789a7945686",
+                              "status": "completed"
+                            },
+                            {
+                              "branchId": "1",
+                              "index": 1,
+                              "item": {
+                                "paths": [
+                                  "beta"
+                                ]
+                              },
+                              "output": {
+                                "result": "join"
+                              },
+                              "sessionId": "nested-v1-3ae48044f53c0a216634a389edd09f435ebef6e5249afdb9150e296f633127f9",
+                              "status": "completed"
+                            }
+                          ],
+                          "completedBranchIds": [],
+                          "dispatchedBranchIds": [
+                            "0",
+                            "1"
+                          ],
+                          "failurePolicy": "fail-fast",
+                          "fanoutGroupRunId": "wave:source-attempt-1-exec-1",
+                          "groupId": "wave",
+                          "joinStepId": "join",
+                          "pendingBranchIds": [],
+                          "resultOrder": "input",
+                          "sourceStepExecutionId": "source-attempt-1-exec-1",
+                          "sourceStepId": "source",
+                          "targetStepId": "source"
+                        }
+                      },
+                      "workflowDescription": "Synthetic fanout ownership parity.",
+                      "workflowId": "parent"
+                    },
+                    "promptText": "Return the synthetic result.",
+                    "resumedPromptText": "Return the synthetic result.",
+                    "systemPromptText": "Runtime variables are available under `runtimeVariables`. Use this JSON as the authoritative runtimeVariables object:\n`$rielaElidedKeys` lists message payload keys whose values equal the top-level runtimeVariables entry of the same name; `$rielaSameAs` points to an identical payload elsewhere in this object.\n{\"_rielaInput\":{\"communicationIds\":[\"comm-000007\"],\"latest\":{\"communicationId\":\"comm-000007\",\"createdOrder\":7,\"deliveryKind\":\"direct\",\"fromStepId\":\"source\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"$rielaSameAs\":\"/_rielaInput/messages/0/payload\"},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"toStepId\":\"join\",\"workflowExecutionId\":\"parent-session-1\"},\"messages\":[{\"communicationId\":\"comm-000007\",\"createdOrder\":7,\"deliveryKind\":\"direct\",\"fromStepId\":\"source\",\"lifecycleStatus\":\"delivered\",\"payload\":{\"$rielaElidedKeys\":[\"fanoutJoin\"]},\"routingScope\":\"workflow\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"toStepId\":\"join\",\"workflowExecutionId\":\"parent-session-1\"}],\"sourceStepIds\":[\"source\"],\"stepId\":\"join\",\"workflowExecutionId\":\"parent-session-1\"},\"fanoutJoin\":{\"allBranchesCompleted\":true,\"branches\":[{\"branchId\":\"0\",\"index\":0,\"item\":{\"paths\":[\"alpha\"]},\"output\":{\"result\":\"join\"},\"sessionId\":\"nested-v1-4617c4d20913d1cb3db7bb5715ecadfd1fa32716e3ba82cae1ae9789a7945686\",\"status\":\"completed\"},{\"branchId\":\"1\",\"index\":1,\"item\":{\"paths\":[\"beta\"]},\"output\":{\"result\":\"join\"},\"sessionId\":\"nested-v1-3ae48044f53c0a216634a389edd09f435ebef6e5249afdb9150e296f633127f9\",\"status\":\"completed\"}],\"completedBranchIds\":[],\"dispatchedBranchIds\":[\"0\",\"1\"],\"failurePolicy\":\"fail-fast\",\"fanoutGroupRunId\":\"wave:source-attempt-1-exec-1\",\"groupId\":\"wave\",\"joinStepId\":\"join\",\"pendingBranchIds\":[],\"resultOrder\":\"input\",\"sourceStepExecutionId\":\"source-attempt-1-exec-1\",\"sourceStepId\":\"source\",\"targetStepId\":\"source\"}}"
+                  },
+                  "nodeId": "join",
+                  "status": "completed",
+                  "stepId": "join",
+                  "updatedAt": "2026-12-10T05:23:49Z"
+                }
+              ],
+              "instanceConfiguration": {},
+              "instanceIdentity": "default",
+              "instanceKind": "default",
+              "reviewFindings": [],
+              "rootSessionId": "parent-session-1",
+              "sessionId": "parent-session-1",
+              "status": "completed",
+              "updatedAt": "2026-12-10T05:23:49Z",
+              "workflowId": "parent"
+            },
+            "status": "completed",
+            "transitions": 1,
+            "workflowId": "parent"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

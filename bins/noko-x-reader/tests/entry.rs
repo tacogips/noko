@@ -6,7 +6,11 @@ use serde_json::{Value, json};
 
 fn command(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_noko-x-reader"));
+    static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let home = HOME.get_or_init(|| tempfile::tempdir().expect("temporary HOME"));
     command
+        .env("HOME", home.path())
+        .env("NOKO_STATE_DIR", home.path().join("state"))
         .args(args)
         .env_remove("X_BEARER_TOKEN")
         .env_remove("X_GW_USER_MEMORY_JSON")

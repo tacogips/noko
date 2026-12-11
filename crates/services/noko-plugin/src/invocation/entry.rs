@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use crate::{
     manifest::{PluginId, PluginManifest},
-    resolution::ResolvedAction,
+    resolution::{ResolvedAction, ResolvedCommand},
 };
 
 use super::InvocationError;
@@ -49,6 +49,7 @@ impl ScopeSet {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
     Action,
+    Command,
     Event,
     Startup,
     Build,
@@ -85,6 +86,16 @@ impl InvocationEntry {
             kind: EntryKind::Action,
             name: action.action_name().to_owned(),
             declared_scopes: ScopeSet::declared(action.declared_host_scopes()),
+        }
+    }
+
+    /// Preserve the selected command and its declared host scopes.
+    pub fn for_resolved_command(command: &ResolvedCommand) -> Self {
+        Self {
+            plugin_id: command.plugin_id().clone(),
+            kind: EntryKind::Command,
+            name: command.command().name.clone(),
+            declared_scopes: ScopeSet::declared(&command.command().host_scopes),
         }
     }
 

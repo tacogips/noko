@@ -1,0 +1,64 @@
+[[difference]]
+id = "DIFF-P11-OTHER-B2-LIFECYCLE"
+case_ids = ["plug-other-b2-anydoc-lifecycle"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Riela does not expose the Noko plugin lifecycle commands."
+test = "plug-other-b2-anydoc-lifecycle"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "JSON plugin listings reflect install, disable, enable and uninstall."
+
+[[difference]]
+id = "DIFF-P11-OTHER-B2-DIRECT"
+case_ids = ["plug-other-b2-anydoc-help", "plug-other-b2-anydoc-formats", "plug-other-b2-anydoc-unverifiable-outbound", "plug-binary-noko-anydoc-4be5bdca", "plug-tool-noko-anydoc-4cc6c151", "plug-plugin-anydoc-commands-anydoc-18e25de8"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Riela exposes the conversion addon through node execution, not this standalone CLI."
+test = "plug-other-b2-anydoc-help"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "Standalone usage and argument contracts are specified per case."
+
+[[difference]]
+id = "DIFF-P11-OTHER-B2-WORKFLOW"
+case_ids = ["plug-addon-riela-file-markdown-convert-f8c588f9", "plug-plugin-anydoc-actions-workflow-convert-be998287"]
+class = "upstream-absent"
+decision_ref = "D-P11-EXIT2-ARGUMENTS"
+origin = "D-P11-7"
+reason = "Noko uses an installed plugin action; Riela runs the addon node. Missing input yields Noko invalidArgument (exit 2) and Riela policyBlocked (exit 1)."
+test = "plug-addon-riela-file-markdown-convert-f8c588f9"
+[difference.expected_noko]
+exit = 2
+error_class = ""
+stdout_contract = "Missing input is rejected."
+
+[[difference]]
+id = "DIFF-P11-OTHER-B2-DENIAL"
+case_ids = ["plug-other-b2-anydoc-invalid", "plug-other-b2-anydoc-convert-invalid", "plug-other-b2-anydoc-convert", "plug-other-b2-anydoc-detect"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Riela has no installed anydoc direct command; Noko denies it before parsing."
+test = "plug-other-b2-anydoc-invalid"
+[difference.expected_noko]
+exit = 1
+error_class = "policyBlocked"
+stdout_contract = "Installed direct commands are denied."
+
+[[difference]]
+id = "DIFF-P11-OTHER-B2-MEDIA"
+case_ids = ["plug-other-b2-media-detect", "plug-addon-riela-video-frames-85e6495d"]
+class = "platform-denial"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D26"
+reason = "On macOS Noko refuses media tools before workflow dispatch until Apple Container admission; artifact attachment support remains pending."
+test = "plug-addon-riela-video-frames-85e6495d"
+[difference.expected_noko]
+exit = 1
+error_class = "stderr-contains:media-tools-unavailable"
+stdout_contract = "macOS media tools admission is denied before workflow dispatch."

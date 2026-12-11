@@ -88,6 +88,53 @@ fn inactive() -> Option<ActivationRecord> {
         reason: "chosen".into(),
     })
 }
+
+fn riela_journal() -> serde_json::Value {
+    serde_json::from_slice(include_bytes!(
+        "../../../../testdata/golden/interop/c-registry/prepared/interrupted/.registry-state/transactions/capture-registry.json"
+    ))
+    .unwrap()
+}
+
+fn write_private_journal(f: &Fixture, name: &str, journal: &serde_json::Value) {
+    let state = f.registry.join(".registry-state");
+    for directory in ["staging", "backups"] {
+        fs::create_dir_all(state.join(directory)).unwrap();
+        fs::set_permissions(state.join(directory), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = state.join("transactions").join(name);
+    fs::write(&path, serde_json::to_vec(journal).unwrap()).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn riela_recovery_rejects_multiple_journals_explicitly() {
+    let f = Fixture::new();
+    let mut other = riela_journal();
+    other["workflowId"] = "other".into();
+    other["destinationPath"] = "other".into();
+    let id = other["transactionId"].as_str().unwrap();
+    other["backupPath"] = format!(".registry-state/backups/other/{id}").into();
+    write_private_journal(&f, "capture-registry.json", &riela_journal());
+    write_private_journal(&f, "other.json", &other);
+    assert!(matches!(
+        f.store().open("adjacent", &|_| true),
+        Err(MutableError::RecoveryRequired)
+    ));
+}
+
+#[test]
+fn riela_recovery_rejects_journal_without_original_explicitly() {
+    let f = Fixture::new();
+    let mut journal = riela_journal();
+    journal["hadOriginal"] = false.into();
+    journal["backupPath"] = serde_json::Value::Null;
+    write_private_journal(&f, "capture-registry.json", &journal);
+    assert!(matches!(
+        f.store().open("adjacent", &|_| true),
+        Err(MutableError::RecoveryRequired)
+    ));
+}
 #[test]
 fn registration_service_publishes_revision_and_preserves_neighbors() {
     let f = Fixture::new();
@@ -365,4 +412,36 @@ fn registration_recovers_partial_owned_stage_through_public_read() {
     for dir in ["transactions", "staging", "retirement"] {
         assert_eq!(f.count(dir), 0);
     }
+}
+
+#[test]
+fn registration_and_replacement_reject_derived_workflows_actionably() {
+    let f = Fixture::new();
+    let plain = fs::read(f.candidate.join("workflow.json")).unwrap();
+    let derived = br#"{"workflowId":"sample","extends":{"workflowId":"adjacent"}}"#;
+    fs::write(f.candidate.join("workflow.json"), derived).unwrap();
+    let error = f
+        .store()
+        .register("sample", &f.candidate, None, &|_| true)
+        .unwrap_err();
+    assert!(matches!(error, MutableError::DerivedUnsupported), "{error}");
+    assert!(error.to_string().contains("--workflow-definition-dir"));
+    assert!(!f.registry.join("sample").exists());
+    assert_eq!(f.count("transactions"), 0);
+    assert_eq!(f.count("staging"), 0);
+
+    fs::write(f.candidate.join("workflow.json"), &plain).unwrap();
+    f.store()
+        .register("sample", &f.candidate, None, &|_| true)
+        .unwrap();
+    fs::write(f.candidate.join("workflow.json"), derived).unwrap();
+    let error = f
+        .store()
+        .replace("sample", &f.candidate, &|_| true)
+        .unwrap_err();
+    assert!(matches!(error, MutableError::DerivedUnsupported), "{error}");
+    assert_eq!(
+        fs::read(f.registry.join("sample/workflow.json")).unwrap(),
+        plain
+    );
 }

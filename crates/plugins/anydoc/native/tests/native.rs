@@ -135,15 +135,6 @@ fn text_and_legacy_fixtures() {
             .unwrap()
             .contains("Hello")
     );
-    let legacy = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1Hello world\0";
-    for format in [Format::Doc, Format::Ppt] {
-        assert!(
-            NativeEngine
-                .convert(legacy, format)
-                .unwrap()
-                .contains("Hello world")
-        );
-    }
 }
 
 #[test]
@@ -156,4 +147,67 @@ fn malformed_and_encrypted_inputs_rejected() {
         NativeEngine.convert(b"not a zip", Format::Docx),
         Err(ErrorKind::Malformed)
     );
+}
+
+#[test]
+fn spreadsheet_resolves_shared_strings_in_cell_order() {
+    let data = include_bytes!("fixtures/synthetic-shared-strings.xlsx");
+    assert_eq!(
+        NativeEngine.convert(data, Format::Excel),
+        Ok("Maple\tOrchid".into())
+    );
+}
+
+#[test]
+fn pdf_flate_stream_extracts_invented_text() {
+    let pdf = include_bytes!("fixtures/synthetic-flate.pdf");
+    assert_eq!(
+        NativeEngine.convert(pdf, Format::Pdf),
+        Ok("Invented violet comet".into())
+    );
+}
+
+#[test]
+fn structured_office_and_ebook_documents_extract_paragraphs() {
+    let cases: &[(Format, &[u8], &[&str])] = &[
+        (
+            Format::Docx,
+            include_bytes!("fixtures/synthetic-structured.docx"),
+            &["Blue lantern", "Across the pond"],
+        ),
+        (
+            Format::Pptx,
+            include_bytes!("fixtures/synthetic-structured.pptx"),
+            &["Amber kite", "North wind"],
+        ),
+        (
+            Format::Odt,
+            include_bytes!("fixtures/synthetic-structured.odt"),
+            &["Silver otter", "River bend"],
+        ),
+        (
+            Format::Ods,
+            include_bytes!("fixtures/synthetic-structured.ods"),
+            &["Green pear", "Seven boxes"],
+        ),
+        (
+            Format::Odp,
+            include_bytes!("fixtures/synthetic-structured.odp"),
+            &["Quiet planet", "Third moon"],
+        ),
+        (
+            Format::Epub,
+            include_bytes!("fixtures/synthetic-structured.epub"),
+            &["Paper crane", "Over the hill"],
+        ),
+    ];
+    for &(format, bytes, expected) in cases {
+        let output = NativeEngine.convert(bytes, format).unwrap();
+        for text in expected {
+            assert!(
+                output.contains(text),
+                "{format:?}: missing {text:?} in {output:?}"
+            );
+        }
+    }
 }

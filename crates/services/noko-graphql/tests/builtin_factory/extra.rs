@@ -107,11 +107,7 @@ async fn genuine_external_and_mixed_workflows_and_forwarding() {
         base.clone(),
         Arc::new(RejectHost),
     ));
-    let principal = ExecutionPrincipal {
-        id: "owner".into(),
-        locally_trusted: true,
-        scope: Scope::Operate,
-    };
+    let principal = ExecutionPrincipal::for_test("owner", Scope::Operate, true);
     let provider =
         SqliteExecutionProvider::new(store.clone(), external_factory, Arc::new(SystemClock));
     let result = provider

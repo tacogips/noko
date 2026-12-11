@@ -136,3 +136,27 @@ fn load_from_path_enforces_private_file_and_valid_configuration() {
     fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
     assert!(matches!(load_from_path(&path), Err(ConfigError::Invalid)));
 }
+
+#[test]
+fn upstream_endpoint_requires_secure_origin() {
+    use noko_plugin_s3_config::{BackendConfig, UpstreamBackendConfig};
+    let mut c = config();
+    for (endpoint, expected) in [
+        ("https://storage.example.test/path", true),
+        ("http://127.0.0.1:9000", true),
+        ("http://localhost:9000", false),
+        ("http://storage.example.test", false),
+        ("https://@storage.example.test", false),
+        ("https://user@storage.example.test", false),
+        ("https://storage.example.test?token=x", false),
+        ("https://storage.example.test#fragment", false),
+    ] {
+        c.backend = BackendConfig::S3(UpstreamBackendConfig {
+            endpoint: endpoint.into(),
+            region: "us-east-1".into(),
+            ca_cert_path: None,
+            staging_dir: "staging".into(),
+        });
+        assert_eq!(c.validate().is_ok(), expected, "{endpoint}");
+    }
+}

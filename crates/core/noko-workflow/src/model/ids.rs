@@ -33,7 +33,15 @@ macro_rules! identifier {
             /// Construct a validated identifier.
             pub fn new(value: impl Into<String>) -> Result<Self, IdentifierError> {
                 let value = value.into();
-                if valid_component(&value) {
+                if valid_component(&value)
+                    || ($label == "transition label"
+                        && super::branch_label::evaluate_branch_label(
+                            &value,
+                            &serde_json::Map::new(),
+                            &serde_json::Value::Null,
+                        )
+                        .is_some())
+                {
                     Ok(Self(value))
                 } else {
                     Err(IdentifierError {
@@ -91,7 +99,6 @@ impl PluginId {
         let valid = if let Some((package, action)) = normalized.split_once('/') {
             valid_component(package)
                 && valid_component(action)
-                && package != "kaiba"
                 && !action.starts_with("noko-apple-")
         } else {
             valid_component(&normalized) && !normalized.starts_with("noko-apple-")
@@ -142,7 +149,9 @@ mod tests {
         assert!(StepId::new("a/../b").is_err());
         let id: PluginId = serde_json::from_str("\"vemna/git-commit\"").unwrap();
         assert_eq!(serde_json::to_string(&id).unwrap(), "\"noko/git-commit\"");
-        assert!(PluginId::new("kaiba/action").is_err());
+        // Namespaced ids are grammatical; availability is decided by binding.
+        assert!(PluginId::new("kaiba/action").is_ok());
+        assert!(PluginId::new("kaiba/a/b").is_err());
         assert!(PluginId::new("noko-apple-calendar").is_err());
     }
 }

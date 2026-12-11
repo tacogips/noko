@@ -31,6 +31,15 @@ pub(crate) fn insert(tx: &Tx<'_>, id: &SessionId, bytes: &[u8]) -> Result<(), St
     Ok(())
 }
 
+/// True when the admission record belongs to a Work attempt (kind starts with
+/// `work`: workStart, workTakeover, ...). The one Work-ownership predicate.
+pub fn is_work_owned(admission: &Value) -> bool {
+    admission
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.starts_with("work"))
+}
+
 pub(crate) fn read(tx: &Tx<'_>, id: &SessionId) -> Result<Option<Value>, StoreError> {
     let stored: Option<(i64, Vec<u8>)> = tx
         .connection()

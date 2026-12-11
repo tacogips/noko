@@ -100,50 +100,76 @@ impl ContainerRegistry {
         self.resolve_workflow_selection(selection, env, inventory)
     }
 
+    /// The runtime a workflow selection names, before any inventory lookup.
+    #[must_use]
+    pub fn workflow_runtime(
+        &self,
+        selection: WorkflowSelection<'_>,
+        env: &EnvMap,
+    ) -> Option<ContainerRuntime> {
+        let selection = host_selection(selection).ok()??;
+        self.selected_runtime(&selection, env)
+    }
+
     fn resolve_workflow_selection<'a>(
         &self,
         selection: WorkflowSelection<'a>,
         env: &EnvMap,
         inventory: &ContainerInventory,
     ) -> Result<WorkflowContainer<'a>, WorkflowContainerError> {
-        let selection = match selection {
-            WorkflowSelection::Default => ContainerSelection::Default,
-            WorkflowSelection::Profile {
-                name,
-                image,
-                runner_path,
-            } => ContainerSelection::Concrete(ContainerTarget::Profile {
-                name: name.to_owned(),
-                image: image.map(str::to_owned),
-                runner_path: runner_path.map(PathBuf::from),
-            }),
-            WorkflowSelection::Runtime {
-                runtime,
-                image,
-                runner_path,
-            } => {
-                let runtime = match runtime {
-                    Runtime::Auto => {
-                        return Ok(WorkflowContainer::LegacyAuto { image, runner_path });
-                    }
-                    Runtime::Default => {
-                        return Err(WorkflowContainerError::InvalidDeclaration(
-                            "registered default must use the default selector",
-                        ));
-                    }
-                    Runtime::AppleContainer => ContainerRuntime::AppleContainer,
-                    Runtime::Docker => ContainerRuntime::Docker,
-                    Runtime::Podman => ContainerRuntime::Podman,
-                };
-                ContainerSelection::Concrete(ContainerTarget::Runtime {
-                    runtime,
-                    image: image.map(str::to_owned),
-                    runner_path: runner_path.map(PathBuf::from),
-                })
-            }
+        let Some(selection) = host_selection(selection)? else {
+            let WorkflowSelection::Runtime {
+                image, runner_path, ..
+            } = selection
+            else {
+                return Err(WorkflowContainerError::InvalidDeclaration(
+                    "unsupported container selection",
+                ));
+            };
+            return Ok(WorkflowContainer::LegacyAuto { image, runner_path });
         };
         Ok(WorkflowContainer::Resolved(
             self.resolve(&selection, env, inventory)?,
         ))
     }
+}
+
+/// The host form of a workflow selection; `None` for the legacy automatic runtime.
+fn host_selection(
+    selection: WorkflowSelection<'_>,
+) -> Result<Option<ContainerSelection>, WorkflowContainerError> {
+    Ok(Some(match selection {
+        WorkflowSelection::Default => ContainerSelection::Default,
+        WorkflowSelection::Profile {
+            name,
+            image,
+            runner_path,
+        } => ContainerSelection::Concrete(ContainerTarget::Profile {
+            name: name.to_owned(),
+            image: image.map(str::to_owned),
+            runner_path: runner_path.map(PathBuf::from),
+        }),
+        WorkflowSelection::Runtime {
+            runtime,
+            image,
+            runner_path,
+        } => {
+            let runtime = match runtime {
+                Runtime::Auto => return Ok(None),
+                Runtime::Default => {
+                    return Err(WorkflowContainerError::InvalidDeclaration(
+                        "registered default must use the default selector",
+                    ));
+                }
+                Runtime::AppleContainer => ContainerRuntime::AppleContainer,
+                Runtime::Docker => ContainerRuntime::Docker,
+                Runtime::Podman => ContainerRuntime::Podman,
+            };
+            ContainerSelection::Concrete(ContainerTarget::Runtime {
+                runtime,
+                image: image.map(str::to_owned),
+                runner_path: runner_path.map(PathBuf::from),
+            })
+        }
+    }))
 }

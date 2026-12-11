@@ -12,7 +12,7 @@
 
 Implement the two owner-approved Unix descriptor-level extended-ACL helpers in `crates/foundation/noko-fsafe` with **zero** `Cargo.toml` or `Cargo.lock` changes, retaining `[lints.rust] unsafe_code = "deny"` and `[lints.clippy] all = "deny"`:
 
-1. **Option A (`IMPL01B-DESIGN-FRESH-DIR-UMASK`, APPROVED)**: `#[cfg(unix)] pub fn has_extended_acl(fd: impl AsFd) -> Result<bool, FsafeError>` — strictly truthful extended-ACL presence predicate used unconditionally on final credential directories, existing/temporary credential files, and refresh lock files in `noko-google-auth`.
+1. **Option A (`IMPL01B-DESIGN-FRESH-DIR-UMASK`, APPROVED)**: `#[cfg(unix)] pub fn has_extended_acl(fd: impl AsFd) -> Result<bool, FsafeError>` — strictly truthful extended-ACL presence predicate used unconditionally on final authentication directories, existing/temporary authentication files, and refresh lock files in `noko-google-auth`.
 2. **Option 3A (`IMPL01B-DARWIN-HOME-ACL`, APPROVED)**: `#[cfg(unix)] pub fn staging_parent_acl_safe(fd: impl AsFd) -> Result<bool, FsafeError>` — narrow staging-parent classifier used ONLY on immediate staging parents during missing-directory creation in `noko-google-auth`, permitting stock macOS `$HOME`'s non-inheritable `0: group:everyone deny delete` ACE while failing closed on any allow/permit ACE, any inheritance flag, any other flag/right, any truncation/parse mismatch, or any unverifiable ACL inspection error (including Linux `EOPNOTSUPP`).
 
 `crates/foundation/noko-fsafe/Cargo.toml` ALREADY depends on `libc = "=0.2.191"` and `rustix = { version = "=1.1.6", features = ["fs", "process", "param"] }` on Unix. No manifest or lockfile edits are needed or permitted.

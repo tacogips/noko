@@ -36,11 +36,11 @@ Per binding owner ruling **D25** ([decisions.md](decisions.md)), this architectu
 | `noko run <workflow> [flags]` | Executes a specific workflow definition directly (clean top-level replacement for direct workflow invocation, analogous in role to `riela exec` without carrying over legacy flags). | Workflow development, CI/automation, debugging, and deterministic runs where the caller explicitly chooses the workflow. |
 | `noko send <instruction> [flags]` | Sends a natural-language instruction or question to the machine's **Main Bot**. | Everyday interactive work: the Main Bot resolves the **Topic**, locates or generates an appropriate workflow, places it on a local or remote node, spawns a **Drone**, monitors it, and delivers results back to the user. |
 
-### 1.3 Entity Hierarchy — Single Bot Per Noko Instance (`D30`)
+### 1.3 Entity Hierarchy — Single Bot Per Noko Instance (`D38`)
 
 *(Terminology note: "Bot" and "Drone" draw their mental model from Martha Wells' *The Murderbot Diaries* — an autonomous, persona-driven Bot supervising lightweight, scoped Drones over a live feed.)*
 
-Per binding owner ruling **`D30`**, every `noko` instance runs **exactly 1 human-facing Bot** (dropping the earlier two-bot split between a separate `Main Bot` and `Knowledge / Research Bot`):
+Per binding owner ruling **`D38`**, every `noko` instance runs **exactly 1 human-facing Bot** (dropping the earlier two-bot split between a separate `Main Bot` and `Knowledge / Research Bot`):
 
 1. **Bot (`MainBot`, Human-Facing — exactly 1 per `noko` instance)**:
    - Realized as a long-lived **workflow instance** (dogfooding `noko`'s workflow runtime rather than hard-coding orchestration logic).
@@ -265,7 +265,7 @@ pub struct DroneCompletionReceipt {
 - **Strict Bot Context Isolation**: Only the strictly typed `DroneCompletionReceipt` (zero untrusted free-text summary, never the raw `output_ref` body) enters the Bot's LLM conversation history. If the user asks to summarize or follow up on a Drone artifact, the Bot routes `previous_output_refs` to an isolated read-only **Research Drone** or follow-up **Execution Drone** — never ingesting untrusted output into the privileged Bot prompt.
 - **Resolved-Launch Approval Binding**: Policy and user-approval checks run on the **fully resolved `LaunchPlan`** (equally covering registered workflows, archetype parameters, and generated workflows), binding any approval to the immutable SHA-256 digest of `(workflow_digest, resolved_params, workspace_snapshot, executor, effective_d24_policy)` so parameter or resolution drift invalidates approval.
 
-### 4.4 `kaiba` Knowledge Model, `monja` Hierarchical Kanban & Read-Only Research Drones (`D30`)
+### 4.4 `kaiba` Knowledge Model, `monja` Hierarchical Kanban & Read-Only Research Drones (`D38`)
 
 #### Native Adoption of `kaiba` and `monja` Data Models (Distinct from Excluded `riela` Shims)
 
@@ -284,7 +284,7 @@ While `D1`-`D13` excluded legacy `riela`'s external `kaiba/*` plugin shims and `
    - **Unified CLI & Tool Access for Bot and Drones**: Search and read/write operations over `kaiba` knowledge and `monja` tasks are exposed both as `noko` CLI commands (`noko search`, `noko knowledge ...`, `noko task ...`) and as structured tools available to the **Bot** and **each Drone** (gated by capability/sandbox policy — read-only Drones receive read-only search/show access; authorized Bot/Drones may create tasks, comments, or distilled notes).
    - **Boundary with `noko-memory`**: `noko-memory` holds short-to-medium-term operational Bot state (Persona directives, rolling `BotSessionEpoch` handover snapshots, active Drone receipts). The `kaiba`-model Knowledge Store holds durable, searchable, category-organized long-term knowledge and archived chat transcripts.
 
-#### Research Flow and Two-Stage `kaiba` Knowledge Distillation (`D30`)
+#### Research Flow and Two-Stage `kaiba` Knowledge Distillation (`D38`)
 
 When a user sends a question or research request to the **Bot** (`noko send`, `noko research`, or GPUI/TUI):
 
@@ -307,7 +307,7 @@ sequenceDiagram
     B->>STORE: Distill & link structured summary -> kaiba [knowledge category]
 ```
 
-- **Single Thread UX (`D30`)**: Questions, research results, and execution tasks all stay in the single per-instance Bot's Topic-scoped timeline—no second bot identity, no inter-bot handoff, and no split portal card. Deep research payloads stream directly from read-only Research Drones via `DroneOutputRef`.
+- **Single Thread UX (`D38`)**: Questions, research results, and execution tasks all stay in the single per-instance Bot's Topic-scoped timeline—no second bot identity, no inter-bot handoff, and no split portal card. Deep research payloads stream directly from read-only Research Drones via `DroneOutputRef`.
 - **Two-Stage `kaiba` Archival and Distillation**:
   1. **Raw Transcript Archival (`chat-log` category)**: Research exchanges are saved as provenance-tagged notes in `kaiba`'s `chat-log` category (tagged with `topic:<slug>` and linked to any Research Drone artifacts).
   2. **Category Distillation**: At thread completion (or via periodic upkeep), the Bot distills durable findings into the appropriate `kaiba` knowledge categories (updating existing notes or creating linked category notes with backlinks to the raw `chat-log` source), avoiding duplicate noise in RAG retrieval.

@@ -271,8 +271,10 @@ async fn transcribe_inner(
         })?;
     let mut redact = Redactor::with_min_secret_len(1);
     redact.register_secret(key.clone());
-    let clean = redact.redact_str(&String::from_utf8_lossy(&response.body));
     if !(200..300).contains(&response.status) {
+        let clean = redact
+            .scrub_response(&String::from_utf8_lossy(&response.body))
+            .unwrap_or_else(|_| "response could not be safely redacted".to_owned());
         let value: serde_json::Value = serde_json::from_slice(&response.body).unwrap_or_default();
         let (vendor_quota, vendor_rate_limit) = provider_failure_signals(&value);
         return Err(TranscriptionError {

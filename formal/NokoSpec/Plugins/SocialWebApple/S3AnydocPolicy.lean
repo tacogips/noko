@@ -3,7 +3,7 @@ import NokoSpec.Common.ListLemmas
 namespace NokoSpec.Plugins.SocialWebApple.S3AnydocPolicy
 open NokoSpec.Foundation
 
-def validS3ObjectKey (k : Fsafe.Path) : Bool := Fsafe.validRel k
+def validS3ObjectKey (k : Fsafe.Path) : Bool := decide (k.length ≤ 1024) && Fsafe.validRel k
 inductive PayloadPolicy where
   | unsignedPayload | sha256Hex64 | streaming | other
   deriving DecidableEq, Repr
@@ -115,8 +115,11 @@ def selectConverter (mode : ExecMode) (operatorBin workflowOverride : Option Str
   | .standaloneCli, none, none => .ok .native
 
 theorem s3_valid_key_contained_in_bucket (k : Fsafe.Path) (bucketRoot : List Fsafe.Comp)
-    (h : validS3ObjectKey k = true) : bucketRoot <+: Fsafe.resolve bucketRoot (Fsafe.split k) :=
-  (Fsafe.validRel_resolve_prefix bucketRoot k h).1
+    (h : validS3ObjectKey k = true) : bucketRoot <+: Fsafe.resolve bucketRoot (Fsafe.split k) := by
+  have hvalid : Fsafe.validRel k = true := by
+    simp only [validS3ObjectKey, Bool.and_eq_true] at h
+    exact h.2
+  exact (Fsafe.validRel_resolve_prefix bucketRoot k hvalid).1
 
 theorem s3_streaming_payload_always_rejected (inp : SigV4PolicyInput)
     (h : inp.payload = .streaming) : verifySigV4Policy inp = false := by

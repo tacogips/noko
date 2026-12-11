@@ -17,6 +17,12 @@ pub enum SnapshotError {
     Json(#[from] serde_json::Error),
     #[error("invalid or corrupt snapshot")]
     Integrity,
+    /// The requested snapshot cursor does not exist.
+    #[error("SNAPSHOT_NOT_FOUND")]
+    NotFound,
+    /// A paging parameter is invalid.
+    #[error("invalid snapshot paging parameter")]
+    InvalidPaging,
 }
 
 /// A single history-owned file and its schema-2 chunk references.
@@ -54,6 +60,15 @@ fn check_path(path: &Path, pinned: &Root) -> Result<(), SnapshotError> {
         return Err(SnapshotError::Integrity);
     }
     Ok(())
+}
+
+/// Whether a snapshot cursor is a safe path component.
+#[must_use]
+pub fn is_safe_snapshot_cursor(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains('/')
+        && !value.contains("..")
+        && !value.chars().any(char::is_control)
 }
 
 fn safe_name(value: &str) -> bool {

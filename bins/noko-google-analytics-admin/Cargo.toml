@@ -21,6 +21,8 @@ noko-google-auth = { path = "../../crates/sdk/noko-google-auth" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-util = { workspace = true }
 noko-plugin-ganalytics-core = { path = "../../crates/plugins/google-analytics/core" }
+noko-plugin-ganalytics-admin = { path = "../../crates/plugins/google-analytics/admin" }
+noko-plugin-ganalytics-write = { path = "../../crates/plugins/google-analytics/write" }
 noko-plugin-ganalytics-read = { path = "../../crates/plugins/google-analytics/read" }
 noko-plugin-ganalytics-cli = { path = "../../crates/plugins/google-analytics/cli" }
 noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
@@ -28,4 +30,3 @@ noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-wo
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-wiremock = { workspace = true }

@@ -2,6 +2,9 @@
 
 struct Handler;
 impl noko_plugin_gservice_cli::TierHandler for Handler {
+    fn credentials(&self) -> Vec<&str> {
+        vec![]
+    }
     fn handle<'a>(
         &'a self,
         args: &'a [String],
@@ -9,8 +12,7 @@ impl noko_plugin_gservice_cli::TierHandler for Handler {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + 'a>> {
         Box::pin(async move {
             use noko_plugin_gservice_cli::{
-                access_token, check_allowed, dispatch, parse_flags, parse_quota_value, required,
-                serde_json,
+                access_token, check_allowed, parse_flags, parse_quota_value, required, serde_json,
             };
             use noko_plugin_gservice_write::{WriteOperation, build_request};
             let index = args
@@ -113,7 +115,7 @@ impl noko_plugin_gservice_cli::TierHandler for Handler {
             let credential = access_token(env, noko_plugin_gservice_cli::Tier::Writer).await?;
             let token = credential.expose_secret();
             let request = build_request(op, token).map_err(|_| "Invalid request")?;
-            dispatch(request, token).await.map_err(str::to_owned)
+            noko_plugin_gservice_cli::dispatch_detailed(request, token).await
         })
     }
 }

@@ -10,6 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+noko-httpx = { path = "../../../foundation/noko-httpx" }
 noko-fsafe = { path = "../../../foundation/noko-fsafe" }
 base64 = { workspace = true }
 bytes = { workspace = true }

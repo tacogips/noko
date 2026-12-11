@@ -1,0 +1,22 @@
+{
+  "module": "Services.RetainedScopePolicy",
+  "seeds": {
+    "authorizeRetained": "a2738dc21382a6f29dec810c1c87af09",
+    "authorizeRetainedDocument": "31cfc6a600eea2d10e6704c3f33a7a92",
+    "retainedRequiredScope": "5b5688d86eb9a6cfc580107c7b627620",
+    "supersededRoots": "dae5fa74a386c6f457cb36ca89ed0f49"
+  },
+  "counts": {
+    "authorizeRetained": 612,
+    "authorizeRetainedDocument": 613,
+    "retainedRequiredScope": 204,
+    "supersededRoots": 1
+  },
+  "vectorsSha256": "18974fdd52797c92e083a1768b18a5f23690748d04b2de0fead0ad70cb742bc5",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/services_admission/retained_scope_policy.rs": "f9bec8547a298459fdde1005269e9fd8ef50794e2c462408e16035c4e9731784",
+    "formal/NokoSpec/Services/RetainedScopePolicy.lean": "bea0070569565dd5fe39318696c6927ffe5b550282c73b7a8b777089f574add0",
+    "formal/Oracle/Groups/ServicesAdmission/Codecs/RetainedScopePolicy.lean": "e3735b8ba4160251fa60fa3821557695cc1e22e679e3f938affc64252325bcd1",
+    "formal/Oracle/Groups/ServicesAdmission/RetainedScopePolicy.lean": "ff24ae2bdf1efdffd1bbdb3cb007bbccee066db0e4da33745ab672d168fb88ea"
+  }
+}

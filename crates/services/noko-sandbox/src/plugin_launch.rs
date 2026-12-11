@@ -1,5 +1,8 @@
 //! Prepared plugin confinement with a separate host credential handoff.
 
+mod stream;
+pub use stream::{PluginLineSink, PluginStreamOutput, StreamFraming, StreamRunResult};
+
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -16,7 +19,7 @@ use crate::{
 };
 
 const TOKEN: &str = "NOKO_PLUGIN_AUTH_TOKEN";
-const HOST_ENVIRONMENT: &[&str] = &[
+pub(crate) const HOST_ENVIRONMENT: &[&str] = &[
     "NOKO_BIN_PATH",
     "NOKO_API_URL",
     "NOKO_PLUGIN_ID",
@@ -33,6 +36,8 @@ const HOST_ENVIRONMENT: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginRootAccess {
     ReadOnly,
+    /// General commands grant only explicitly requested writable paths.
+    ExplicitWrites,
     /// For host-verified private staging used by an install or update hook.
     Writable,
 }
@@ -61,6 +66,11 @@ impl PreparedPluginLaunch {
         if cancel.is_cancelled() {
             return Err(ProcrunError::Cancelled);
         }
+        self.recheck()?;
+        inject_environment(&mut self.command, host_env, bearer, self.allow_api_url)?;
+        runner.run(self.command, cancel).await
+    }
+    fn recheck(&self) -> Result<(), ProcrunError> {
         require_executable(&self.executable, self.executable_identity).map_err(|_| {
             ProcrunError::InvalidCommand("prepared plugin executable changed".into())
         })?;
@@ -71,8 +81,7 @@ impl PreparedPluginLaunch {
                 ));
             }
         }
-        inject_environment(&mut self.command, host_env, bearer, self.allow_api_url)?;
-        runner.run(self.command, cancel).await
+        Ok(())
     }
 }
 
@@ -82,13 +91,44 @@ impl PreparedPluginLaunch {
 pub async fn prepare_plugin_launch(
     policy: &SandboxPolicy,
     host: &HostPaths,
-    mut command: CommandSpec,
+    command: CommandSpec,
     access: PluginRootAccess,
     executable_identity: Identity,
     runner: &dyn ProcessRunner,
     cancel: CancellationToken,
 ) -> Result<PreparedPluginLaunch, SandboxError> {
-    if policy.ipc != SandboxIpcProfile::PluginIpc || cancel.is_cancelled() {
+    let (command, bindings, executable, executable_identity) = prepare_confined(
+        policy,
+        host,
+        command,
+        access,
+        executable_identity,
+        runner,
+        cancel,
+        SandboxIpcProfile::PluginIpc,
+    )
+    .await?;
+    Ok(PreparedPluginLaunch {
+        command,
+        bindings,
+        executable,
+        executable_identity,
+        allow_api_url: policy.network == NetworkPolicy::EgressAllowed,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_confined(
+    policy: &SandboxPolicy,
+    host: &HostPaths,
+    mut command: CommandSpec,
+    access: PluginRootAccess,
+    executable_identity: Identity,
+    runner: &dyn ProcessRunner,
+    cancel: CancellationToken,
+    expected_ipc: SandboxIpcProfile,
+) -> Result<(CommandSpec, Vec<(PathBuf, FileInfo)>, PathBuf, Identity), SandboxError> {
+    if policy.ipc != expected_ipc || cancel.is_cancelled() {
         return Err(blocked(
             "plugin isolation was not requested or was cancelled",
         ));
@@ -173,13 +213,7 @@ pub async fn prepare_plugin_launch(
         }
         bindings.push((path.to_owned(), info));
     }
-    Ok(PreparedPluginLaunch {
-        command,
-        bindings,
-        executable,
-        executable_identity,
-        allow_api_url: policy.network == NetworkPolicy::EgressAllowed,
-    })
+    Ok((command, bindings, executable, executable_identity))
 }
 
 fn prepare_backend(
@@ -214,14 +248,14 @@ fn binding_paths(policy: &ValidatedPolicy) -> BTreeSet<&Path> {
         .collect()
 }
 
-fn same_binding(current: FileInfo, expected: FileInfo) -> bool {
+pub(crate) fn same_binding(current: FileInfo, expected: FileInfo) -> bool {
     current.identity == expected.identity
         && current.kind == expected.kind
         && current.uid == expected.uid
         && current.mode == expected.mode
 }
 
-fn require_executable(path: &Path, expected: Identity) -> Result<(), SandboxError> {
+pub(crate) fn require_executable(path: &Path, expected: Identity) -> Result<(), SandboxError> {
     let info = path_info(path)?;
     if info.identity != expected
         || info.kind != FileKind::Regular
@@ -233,7 +267,7 @@ fn require_executable(path: &Path, expected: Identity) -> Result<(), SandboxErro
     Ok(())
 }
 
-fn path_info(path: &Path) -> Result<FileInfo, SandboxError> {
+pub(crate) fn path_info(path: &Path) -> Result<FileInfo, SandboxError> {
     let blocked = || blocked("plugin sandbox path is unavailable");
     if !path.is_absolute() {
         return Err(blocked());

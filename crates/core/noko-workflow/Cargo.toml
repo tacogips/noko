@@ -14,8 +14,10 @@ noko-clock = { path = "../../foundation/noko-clock" }
 noko-cron = { path = "../../foundation/noko-cron" }
 noko-routine = { path = "../../foundation/noko-routine" }
 noko-jsengine = { path = "../../foundation/noko-jsengine" }
+base64 = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 chrono-tz = { workspace = true }
+ring = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

@@ -1,0 +1,29 @@
+id = "plug-plugin-meta-marketing-actions-delete-9bd74472"
+products = ["noko"]
+netguard = "product"
+fixture = "fixtures/plug-other-a1/meta-marketing"
+private_fixture_dirs = ["home", "home/.noko"]
+mocks = []
+normalize = []
+
+[expected_noko]
+exit = 2
+error_class = "stderr-contains:invalid command"
+stdout_contract = "literal:"
+
+[env]
+HOME = "${fixture}/home"
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "install", "${fixture}/plugin"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "action", "meta-marketing", "delete"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/1"
+rule = "upstream-absent"

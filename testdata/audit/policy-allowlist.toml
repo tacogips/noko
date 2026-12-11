@@ -1,0 +1,70 @@
+[[entries]]
+path = "crates/services/noko-plugin/src/manifest/validate.rs"
+word = "kaiba"
+reason = "Rejects reserved namespace and slug prefixes in plugin manifests."
+decision = "D26"
+
+[[entries]]
+path = "crates/services/noko-plugin/src/manifest/validate.rs"
+word = "monja"
+reason = "Rejects reserved slug and name prefixes in plugin manifests."
+decision = "D26"
+
+[[entries]]
+path = "crates/core/noko-pkg/src/plugin_manifest.rs"
+word = "kaiba"
+reason = "Rejects reserved prefixes in package plugin IDs and commands."
+decision = "D26"
+
+[[entries]]
+path = "crates/core/noko-pkg/src/plugin_manifest.rs"
+word = "monja"
+reason = "Rejects reserved prefixes in package plugin IDs and commands."
+decision = "D26"
+
+[[entries]]
+path = "crates/services/noko-plugin/src/resolution.rs"
+word = "kaiba"
+reason = "Routes reserved namespaces to canonical validation, which rejects the excluded identifier."
+decision = "D26"
+
+[[entries]]
+path = "crates/core/noko-workflow/src/model/ids.rs"
+word = "kaiba"
+reason = "Rejects the excluded namespace in workflow plugin identifiers."
+decision = "D26"
+
+[[entries]]
+path = "crates/core/noko-workflow/src/handover.rs"
+word = "kaiba"
+reason = "Tests rejection of the excluded handover sink kind."
+decision = "D26"
+
+[[entries]]
+path = "crates/core/noko-work/src/deliverables.rs"
+word = "kaiba"
+reason = "Excludes legacy store projections from work deliverables."
+decision = "D26"
+
+[[entries]]
+path = "crates/core/noko-surface/src/parity.rs"
+word = "kaiba"
+reason = "Rejects forbidden legacy text in surface parity checks."
+decision = "D12"
+
+[[entries]]
+path = "crates/core/noko-surface/src/parity.rs"
+word = "monja"
+reason = "Rejects forbidden legacy text in surface parity checks."
+decision = "D12"
+
+[[entries]]
+path = "crates/core/noko-workflow/src/plugin.rs"
+word = "kaiba"
+reason = "Excludes the reserved namespace from custom plugin identifiers."
+decision = "D26"
+
+[unsafe]
+expected = ["noko-fsafe", "noko-flock", "noko-procrun"]
+absent = ["noko-plugin-apple", "noko-desktop"]
+reason = "Only the three foundation crates use deny; desktop is deferred and Apple bridges use forbid."

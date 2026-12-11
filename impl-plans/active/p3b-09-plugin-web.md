@@ -97,3 +97,17 @@ Run in foreground:
 ### Session: 2026-12-01 — authored collector dispatch
 - Bound the explicitly authorized web manifest action through the existing built-in collision, retained normal built-in precedence, and connected the server command router. The host requires the selected catalog origin to match the grant origin for this action; provisioning the verified official origin remains a host responsibility.
 - The focused catalog regression passed before its additional fixed-argument denial case (exit 0, `target/web-collect-dispatch-verification/catalog-test.log`); the authored subprocess regression passed (exit 0, `target/web-authored-launch-test.log`). Final verification and production/live checks remain subject to the session handoff.
+
+### Session: 2026-12-05 — web LLM integration
+- Wired optional ACP, command and HTTP LLM configuration into extraction and strategy learning, with an explicitly supplied environment, bounded adapters and public-web HTTP checks. Unconfigured LLM extraction fails closed; feed discovery remains available without an LLM.
+- Added transport, configuration, response parsing and learning coverage. Final verification evidence is recorded under `target/IMPL-07/evidence/P11-REST-WEB-LLM/`; broader plan completion remains open.
+
+### Session: 2026-12-05 — LLM review follow-up
+- Added adapter-level ACP negotiation, configured command extraction and learning validation, and authenticated HTTP redaction tests. Scoped nextest (41 tests), strict Clippy, formatting, architecture (28 tests and dependency check), and release smoke passed; logs are in `target/IMPL-07/evidence/P11-REST-WEB-LLM/`.
+- Command mode defaults to `noko-ai-agents` without a subcommand; the current executable rejects that invocation. Configure an explicit working command. Command mode does not forward vendor or model options.
+- HTTP responses use an OpenAI-style `choices[0].message.content` envelope; this changes the previous raw-text HTTP contract.
+- When configured, LLM learning currently bypasses feed discovery. Synchronous extraction and sample validation create a thread and runtime per call and block the caller; serve and REST integrations should account for this.
+- Follow-up: pass parsed LLM options through fetch directly to avoid overlapping flag/value windows on malformed arguments.
+
+### Session: 2026-12-05 — extraction prompt review
+- LLM extraction now sends the requested count, page URL, instructions or hints, schema, strict array response direction, and up to 60,000 Unicode characters of page content. The existing 8 MiB input check still applies to the original body. Command-based and Unicode-boundary tests cover the prompt.

@@ -1,0 +1,18 @@
+{
+  "capture_script_sha256": "18568e198f827a53c4da3f2f773a37f16ca4f538147e5511f4fbe01abec9d2c5",
+  "fixtures": {
+    "a-session/gen13.sql": "baf9a6a51f9f2020879ba429e58c4f84b5f7288ec3901b8b320b6f391044d62d",
+    "b-resume/killed.sql": "9d91ce7ead68baf325fcc10c6160620d2baddb24730996f24760ba8e42d0c17e",
+    "b-resume/suspended.sql": "bf73eb740a103b28f946c17523aad88d422ce9ff2a73d56a0684bf155cac3ecd"
+  },
+  "generation_12": "not produced by installed Riela; no generation override available",
+  "killed": "SIGKILL after persisted stepStarted marker",
+  "produced_generation": 13,
+  "riela_binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+  "riela_commit": "1ef4e014f076884356fb6bab608ac72bef31b64c",
+  "riela_resumes_noko": "superseded by D25: Riela cannot read generation 14",
+  "riela_version": "0.3.13",
+  "sql_dump": "SQLite SQL dump preserves the committed logical state including WAL frames and is reviewable; binary database and transient WAL/SHM are not portable immutable fixtures.",
+  "suspended": "bundled task-handover-answer mock suspends at the plan step",
+  "wal_shm": "presence and byte sizes recorded before dump"
+}

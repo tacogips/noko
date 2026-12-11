@@ -1,0 +1,60 @@
+id = "feat-impl11-csrf-browser-mutation"
+products = ["riela", "noko"]
+netguard = "sandbox"
+ports = ["api"]
+fixture = "fixtures/serve"
+# Noko refuses group/other-readable credential trees; the harness sets the modes.
+private_fixture_dirs = ["home"]
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "daemon-start"
+args = ["serve", "--host", "127.0.0.1", "--port", "${port:api}"]
+env = { HOME = "${fixture}/home" }
+timeout_ms = 15000
+ready_port = "${port:api}"
+
+# Do not fetch bootstrap here: the harness persists HTTP response bodies and
+# process arguments, which would disclose a live CSRF token in run evidence.
+[[steps]]
+kind = "http"
+method = "POST"
+url = "http://127.0.0.1:${port:api}/graphql"
+headers = { Origin = "http://127.0.0.1:${port:api}" }
+body = '{"query":"mutation { __typename }"}'
+timeout_ms = 5000
+
+[[steps]]
+kind = "http"
+method = "POST"
+url = "http://127.0.0.1:${port:api}/graphql"
+headers = { Origin = "http://127.0.0.1:${port:api}", X-Riela-CSRF = "synthetic-invalid-token" }
+body = '{"query":"mutation { __typename }"}'
+timeout_ms = 5000
+
+[[steps]]
+kind = "http"
+method = "POST"
+url = "http://127.0.0.1:${port:api}/graphql"
+headers = { Authorization = "Bearer riela_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
+body = '{"query":"{ __typename }"}'
+timeout_ms = 5000
+
+[[steps]]
+kind = "shutdown"
+signal = "TERM"
+port = "${port:api}"
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/api_responses/0/status"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/api_responses/0/status"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/3/api_responses/0/status"
+rule = "equivalent"

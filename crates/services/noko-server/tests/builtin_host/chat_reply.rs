@@ -201,12 +201,9 @@ async fn scenario(outcome: Outcome, concurrent: bool, crash_resume: bool) {
         SqliteExecutionProvider::new(store.clone(), factory, Arc::new(SystemClock))
             .with_local_routes(),
     );
-    let principal = ExecutionPrincipal {
-        id: "owner-a".into(),
-        locally_trusted: true,
-        scope: noko_graphql::Scope::Operate,
-    };
+    let principal = ExecutionPrincipal::for_test("owner-a", noko_graphql::Scope::Operate, true);
     let input = ExecuteWorkflowInput {
+        topic: None,
         workflow_name: "fixture".into(),
         runtime_variables: None,
         instance_identity: None,

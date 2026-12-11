@@ -21,6 +21,8 @@ pub struct WorkflowGrants {
     pub workflow_ops: Option<crate::workflow_ops::WorkflowOpsGrant>,
     /// Exact catalog-bound Git commit authority.
     pub git_commit: Option<GitCommitGrant>,
+    /// An operator's opt-in commit and push authority for a local run.
+    pub local_git: Option<LocalGitGrant>,
     /// Explicitly admitted transport; absent by default.
     pub git_transport: Option<GitTransportGrant>,
     /// Trusted fresh apply policy for this exact invocation.
@@ -35,6 +37,10 @@ pub struct WorkflowGrants {
     pub home_assistant: Option<HomeAssistantGrant>,
     /// Exact vendor grants provisioned by the host.
     pub sdk_workers: BTreeMap<sdk_worker::SdkWorkerKind, sdk_worker::SdkWorkerGrant>,
+    /// Host-owned TypeSafe decision authority.
+    pub typesafe: Option<typesafe_binding::TypeSafeGrant>,
+    /// Host-owned OpenRouter decision authority.
+    pub openrouter_decisions: Option<openrouter_decisions_binding::OpenRouterDecisionsGrant>,
 }
 
 /// Explicit host-provisioned transport resources for one owner and catalog revision.
@@ -61,6 +67,8 @@ pub struct CommandGrant {
 
 /// Shared host-owned command execution and admission resources.
 pub struct CommandPorts {
+    #[cfg(all(test, unix))]
+    pub(super) media_runner: Option<Arc<dyn super::media::container::MediaContainerRunner>>,
     pub runner: Arc<dyn noko_procrun::ProcessRunner>,
     pub pool: Arc<noko_sandbox::AdmissionPool>,
     pub lifecycle: Arc<CommandLifecycle>,

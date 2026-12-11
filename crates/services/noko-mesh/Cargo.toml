@@ -1,0 +1,40 @@
+[package]
+name = "noko-mesh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
+noko-orchestrator = { version = "0.1", path = "../../services/noko-orchestrator" }
+noko-tasks = { version = "0.1", path = "../../services/noko-tasks" }
+noko-sandbox = { version = "0.1", path = "../../services/noko-sandbox" }
+noko-workflow = { version = "0.1", path = "../../core/noko-workflow" }
+noko-procrun = { version = "0.1", path = "../../foundation/noko-procrun" }
+noko-sqlitex = { version = "0.1", path = "../../foundation/noko-sqlitex" }
+noko-clock = { version = "0.1", path = "../../foundation/noko-clock" }
+noko-redact = { version = "0.1", path = "../../foundation/noko-redact" }
+noko-fsafe = { version = "0.1", path = "../../foundation/noko-fsafe" }
+noko-flock = { version = "0.1", path = "../../foundation/noko-flock" }
+ring = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
+tokio-util = { workspace = true, features = ["compat"] }
+yamux = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+rustix = { workspace = true, features = ["fs"] }
+uuid = { workspace = true, features = ["v7", "serde"] }
+tempfile = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

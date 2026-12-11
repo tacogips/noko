@@ -1,0 +1,12 @@
+[[difference]]
+id = "DIFF-I11-NODEWORKER-01"
+case_ids = ["feat-impl11-nodeworker-command-node"]
+class = "upstream-absent"
+decision_ref = "D25"
+origin = "node-worker-protocol"
+reason = "Supersedes DIFF-0052's PolicyBlocked contract: command nodes execute in a verified guest. Unverified by parity because the harness supplies null stdin and cannot send a worker request. Riela uses a different worker protocol."
+test = "feat-impl11-nodeworker-command-node"
+[difference.expected_noko]
+exit_class = "unverified"
+error_class = "unverified-fail-closed"
+stdout_contract = "literal:"

@@ -29,18 +29,15 @@ pub trait ProvidersProvider: Send + Sync + 'static {
         &self,
         principal: &BotPrincipal,
         provider_instance_id: Option<String>,
-        remote: Option<String>,
     ) -> Result<ModelCatalogPayload, ProviderError>;
     async fn providers(
         &self,
         principal: &BotPrincipal,
-        remote: Option<String>,
     ) -> Result<ProviderListPayload, ProviderError>;
     async fn provider(
         &self,
         principal: &BotPrincipal,
         instance_id: String,
-        remote: Option<String>,
     ) -> Result<ProviderPayload, ProviderError>;
     async fn refresh_providers(
         &self,
@@ -88,14 +85,13 @@ impl ProvidersQuery {
             .model_catalog(
                 principal(ctx, RootKind::Query, "modelCatalog")?,
                 provider_instance_id,
-                None,
             )
             .await
             .map_err(ProviderError::graphql)
     }
     async fn providers(&self, ctx: &Context<'_>) -> async_graphql::Result<ProviderListPayload> {
         self.0
-            .providers(principal(ctx, RootKind::Query, "providers")?, None)
+            .providers(principal(ctx, RootKind::Query, "providers")?)
             .await
             .map_err(ProviderError::graphql)
     }
@@ -105,11 +101,7 @@ impl ProvidersQuery {
         instance_id: String,
     ) -> async_graphql::Result<ProviderPayload> {
         self.0
-            .provider(
-                principal(ctx, RootKind::Query, "provider")?,
-                instance_id,
-                None,
-            )
+            .provider(principal(ctx, RootKind::Query, "provider")?, instance_id)
             .await
             .map_err(ProviderError::graphql)
     }

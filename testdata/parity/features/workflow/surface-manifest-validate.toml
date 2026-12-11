@@ -1,0 +1,40 @@
+id = "feat-surface-workflow-manifest-validate-f72b0ee9"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/workflow"
+mocks = []
+normalize = []
+
+[env]
+HOME = "${home}"
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/manifest-package"
+paths = ["**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "manifest", "validate", "${fixture}/manifest-package/riela-package.json", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/manifest-package"
+paths = ["**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/events/0/valid"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2

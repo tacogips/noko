@@ -1,0 +1,12 @@
+[[difference]]
+id = "DIFF-I11-TRUSTB-01"
+case_ids = ["feat-impl11-trustb-grant-cwd-read"]
+class = "upstream-absent"
+decision_ref = "D23"
+origin = "DIFF-0038"
+reason = "Explicit cwd grants are a Noko plugin command contract."
+test = "feat-impl11-trustb-grant-cwd-read"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:cwd grant fixture"

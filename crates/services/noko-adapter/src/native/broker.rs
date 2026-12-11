@@ -3,7 +3,7 @@ use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
 use noko_procrun::{CommandSpec, RunResult, ShutdownProof};
 use noko_sandbox::{
-    ContainerLimits, ContainerRuntime, HostPaths, ResolvedContainer, SandboxPolicy,
+    ContainerLimits, ContainerRuntime, HostPaths, ResolvedContainer, SandboxPolicy, StdioLimits,
     mount_broker::{DockerEngine, EngineIoControl, HostEngineConfig},
 };
 use noko_session::AdapterError;
@@ -109,6 +109,8 @@ impl NativeAdapter {
     pub(super) async fn run_linux_broker(
         &self,
         target: &ResolvedContainer,
+        policy: &SandboxPolicy,
+        host: &HostPaths,
         command: CommandSpec,
         cancel: CancellationToken,
         teardown_timeout: std::time::Duration,
@@ -149,12 +151,13 @@ impl NativeAdapter {
             }
             state.proof = Some(ShutdownProof::Unverified);
         }
+        let limits = StdioLimits::of(&command);
         let report = broker
             .port
             .execute(LinuxBrokerExecution {
                 target,
-                policy: &self.config.policy,
-                host: &self.config.host,
+                policy,
+                host,
                 limits: self.config.container_limits,
                 command,
                 engine: &broker.engine,
@@ -174,10 +177,7 @@ impl NativeAdapter {
         let result = report
             .result
             .map_err(|_| AdapterError("container execution failed".into()))?;
-        if result.stdout.len() as u64 > super::MAX_IO
-            || result.stderr.len() as u64 > super::MAX_IO
-            || result.stdout.len() as u64 + result.stderr.len() as u64 > super::MAX_IO
-        {
+        if !limits.admits(result.stdout.len(), result.stderr.len()) {
             return Err(AdapterError("container output exceeds limit".into()));
         }
         Ok(result)

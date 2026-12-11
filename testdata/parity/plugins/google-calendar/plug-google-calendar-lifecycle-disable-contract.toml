@@ -1,0 +1,65 @@
+# Synthetic executables test the Noko host lifecycle only, not the real plugin binaries.
+id = "plug-google-calendar-lifecycle-disable-contract"
+products = ["noko"]
+netguard = "product"
+fixture = "fixtures/plug-google-calendar"
+private_fixture_dirs = ["home", "home/.noko"]
+mocks = []
+normalize = []
+
+[expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:"
+
+[env]
+HOME = "${fixture}/home"
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/home"
+paths = [".noko/config.toml"]
+exclude = ["**/*.lock", "**/*.sqlite*"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "install", "${fixture}/plugin"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "exec", "google-calendar-reader", "--", "--help"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "disable", "google-calendar"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "enable", "google-calendar"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "uninstall", "google-calendar"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/home"
+paths = [".noko/config.toml"]
+exclude = ["**/*.lock", "**/*.sqlite*"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/3"
+rule = "upstream-absent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 6

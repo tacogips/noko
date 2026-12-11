@@ -110,8 +110,11 @@ fn adapter(root: &Path, workflow: &str, grants: &[&str]) -> Arc<WorkflowPluginAd
     let ports = Box::leak(Box::new(Ports));
     let builtin = Box::leak(Box::new(CacheBuiltinWorkflow {
         store: noko_adapter::workflow_plugin::composition::OwnerCacheStore::new(
-            &noko_adapter::workflow_plugin::composition::OwnerRoot::new(root, "test-owner")
-                .unwrap(),
+            &noko_adapter::workflow_plugin::composition::OwnerRoot::new(
+                root,
+                &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("test-owner"),
+            )
+            .unwrap(),
         ),
         workflow_id: WorkflowId::new(workflow).unwrap(),
         allowed_scopes: grants
@@ -483,9 +486,12 @@ async fn reserved_runtime_cache_maintenance_uses_stored_policy_without_row_acces
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let store = CacheStore::new(
-        noko_adapter::workflow_plugin::composition::OwnerRoot::new(&root, "test-owner")
-            .unwrap()
-            .as_path(),
+        noko_adapter::workflow_plugin::composition::OwnerRoot::new(
+            &root,
+            &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("test-owner"),
+        )
+        .unwrap()
+        .as_path(),
     );
     let old = Utc::now() - chrono::Duration::seconds(10);
     store
@@ -511,8 +517,11 @@ async fn reserved_runtime_cache_maintenance_uses_stored_policy_without_row_acces
             old.timestamp_millis(),
         )
         .unwrap();
-    let owner_root =
-        noko_adapter::workflow_plugin::composition::OwnerRoot::new(&root, "test-owner").unwrap();
+    let owner_root = noko_adapter::workflow_plugin::composition::OwnerRoot::new(
+        &root,
+        &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("test-owner"),
+    )
+    .unwrap();
     std::fs::rename(
         owner_root.as_path().join("seed.cache.sqlite"),
         owner_root.as_path().join("x-gateway-test.cache.sqlite"),

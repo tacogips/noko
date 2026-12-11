@@ -245,7 +245,14 @@ impl Conn {
                         None => false,
                     }
                 };
-                if queued { Err(cancelled_error()) } else { receiver.await.unwrap_or_else(|_| Err(closed_error())) }
+                if queued {
+                    Err(cancelled_error())
+                } else {
+                    match tokio::time::timeout(std::time::Duration::from_millis(250), receiver).await {
+                        Ok(result) => result.unwrap_or_else(|_| Err(closed_error())),
+                        Err(_) => Err(cancelled_error()),
+                    }
+                }
             }
         }
     }

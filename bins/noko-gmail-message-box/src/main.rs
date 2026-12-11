@@ -1,13 +1,22 @@
 #![forbid(unsafe_code)]
 
-fn main() -> std::process::ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let response =
-        noko_plugin_gmail_cli::dispatch(noko_plugin_gmail_core::GmailMode::MessageBox, &args);
-    if response.exit_code == 0 {
-        println!("{}", response.output);
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let env = std::env::vars().collect();
+    let (status, output) = noko_plugin_gmail_cli::run(
+        noko_plugin_gmail_core::GmailMode::MessageBox,
+        &args,
+        &env,
+        |resolvers, context| {
+            noko_plugin_gmail_ingest::register_ingest_resolvers(resolvers, context.clone());
+        },
+    )
+    .await;
+    if status == 0 {
+        println!("{output}");
     } else {
-        eprintln!("{}", response.output);
+        eprintln!("{output}");
     }
-    std::process::ExitCode::from(response.exit_code)
+    std::process::ExitCode::from(status)
 }

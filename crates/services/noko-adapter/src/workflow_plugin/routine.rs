@@ -690,8 +690,12 @@ mod tests {
 
     #[tokio::test]
     async fn execute_with_activator_redacts_store_failure() {
-        struct Allowed;
+        struct Allowed(Arc<std::sync::atomic::AtomicBool>);
         impl Activator for Allowed {
+            fn validate_deactivation_target(&self, _: &str) -> Result<(), String> {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
             fn deactivate(&self, _: &str) -> Result<(), String> {
                 Ok(())
             }
@@ -708,12 +712,17 @@ mod tests {
         }
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let owner = OwnerRoot::new(&root, "test-owner").unwrap();
+        let owner = OwnerRoot::new(
+            &root,
+            &crate::workflow_plugin::AuthenticatedOwner::for_test("test-owner"),
+        )
+        .unwrap();
         let workflow = WorkflowId::new("flow").unwrap();
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let handler = RoutineBuiltinWorkflow::new(
             &owner,
             workflow.clone(),
-            Some(Arc::new(Allowed)),
+            Some(Arc::new(Allowed(reached.clone()))),
             None,
             &Fallback,
         )
@@ -755,6 +764,18 @@ mod tests {
             raw.contains(path),
             "raw store error did not contain path: {raw}"
         );
+        let count_before: i64 = handler
+            .store
+            .transaction(|tx| {
+                Ok(tx
+                    .connection()
+                    .query_row("SELECT COUNT(*) FROM routines", [], |row| row.get(0))
+                    .unwrap())
+            })
+            .unwrap();
+        let mut request = request;
+        request.input["name"] = json!("second");
+        reached.store(false, std::sync::atomic::Ordering::SeqCst);
         let error = handler
             .execute_for_workflow(
                 "noko/routine-create",
@@ -764,8 +785,48 @@ mod tests {
             )
             .await
             .unwrap_err();
+        assert!(reached.load(std::sync::atomic::Ordering::SeqCst));
+        let count_after: i64 = handler
+            .store
+            .transaction(|tx| {
+                Ok(tx
+                    .connection()
+                    .query_row("SELECT COUNT(*) FROM routines", [], |row| row.get(0))
+                    .unwrap())
+            })
+            .unwrap();
+        assert_eq!(count_before, 1);
+        assert_eq!(count_after, count_before);
         assert_eq!(error.0, "invalid or unauthorized routine request");
         assert!(!error.0.contains(root.to_str().unwrap()));
+        handler
+            .store
+            .transaction(|tx| {
+                tx.connection()
+                    .execute_batch("DROP TRIGGER fail_routine_insert")
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        handler
+            .execute_for_workflow(
+                "noko/routine-create",
+                &request,
+                PluginAuthoredContext::default(),
+                &workflow,
+            )
+            .await
+            .unwrap();
+        let count: i64 = handler
+            .store
+            .transaction(|tx| {
+                Ok(tx
+                    .connection()
+                    .query_row("SELECT COUNT(*) FROM routines", [], |row| row.get(0))
+                    .unwrap())
+            })
+            .unwrap();
+        assert_eq!(count, 2);
     }
 
     #[test]

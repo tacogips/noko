@@ -1,0 +1,41 @@
+{
+  "workflowId": "xwf-recur",
+  "description": "Synthetic cross-workflow fixture",
+  "defaults": {
+    "maxLoopIterations": 2,
+    "nodeTimeoutMs": 60000
+  },
+  "entryStepId": "spin",
+  "nodes": [
+    {
+      "id": "spin",
+      "nodeFile": "nodes/node-spin.json"
+    },
+    {
+      "id": "settle",
+      "nodeFile": "nodes/node-settle.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "spin",
+      "nodeId": "spin",
+      "transitions": [
+        {
+          "toStepId": "spin",
+          "toWorkflowId": "xwf-recur",
+          "resumeStepId": "settle",
+          "label": "again"
+        },
+        {
+          "toStepId": "settle",
+          "label": "!(again)"
+        }
+      ]
+    },
+    {
+      "id": "settle",
+      "nodeId": "settle"
+    }
+  ]
+}

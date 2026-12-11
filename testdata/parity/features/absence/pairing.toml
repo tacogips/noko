@@ -1,0 +1,14 @@
+id = "feat-difference-0005"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["serve", "pairing", "list"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0"
+rule = "deferred"

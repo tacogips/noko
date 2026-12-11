@@ -4,7 +4,6 @@ use std::{
     collections::BTreeMap,
     io,
     path::Path,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -33,8 +32,6 @@ const MAX_FILE_BYTES: usize = 512 * 1024;
 const MAX_DELTA_BYTES: usize = 800_000;
 const MAX_ROWS: usize = 10_000;
 const TTL_MICROS: i64 = 30 * 86_400 * 1_000_000;
-const LOCK_WAIT: Duration = Duration::from_secs(2);
-const LOCK_POLL: Duration = Duration::from_millis(5);
 
 const PRIVATE_ROOT: OwnerCheck = OwnerCheck {
     want_dir: true,
@@ -438,40 +435,14 @@ impl AuthorCache {
         mode: LockMode,
         budget: Option<&ReadBudget>,
     ) -> Result<(LockFile, Identity), AuthorCacheError> {
-        let started = Instant::now();
-        let (file, info) = loop {
-            check_cache_budget(budget)?;
-            match self.root.open_lock_file(LOCK, 0o600) {
-                Ok(opened) => break opened,
-                // A concurrent first creation can make openat transiently report
-                // ENOENT on macOS. The parent is already held by descriptor.
-                Err(FsafeError::Io { source, .. })
-                    if source.kind() == io::ErrorKind::NotFound
-                        && started.elapsed() < LOCK_WAIT =>
-                {
-                    thread::sleep(LOCK_POLL);
-                }
-                Err(error) => return Err(unavailable(error)),
-            }
-        };
-        check_owner_policy(&info, &PRIVATE_FILE, current_euid()).map_err(unavailable)?;
-        let lock = LockFile::from_file(file);
-        loop {
-            check_cache_budget(budget)?;
-            if lock
-                .try_lock(mode)
-                .map_err(|_| AuthorCacheError::Unavailable)?
-            {
-                break;
-            }
-            if started.elapsed() >= LOCK_WAIT {
-                return Err(AuthorCacheError::Unavailable);
-            }
-            thread::sleep(LOCK_POLL);
-        }
-        self.check_lock(info.identity)?;
+        let (lock, stat) =
+            crate::private_lock::acquire(&self.root, LOCK, mode, || check_cache_budget(budget))
+                .map_err(|error| match error {
+                    crate::private_lock::LockError::Checkpoint(error) => error,
+                    _ => AuthorCacheError::Unavailable,
+                })?;
         check_cache_budget(budget)?;
-        Ok((lock, info.identity))
+        Ok((lock, stat.info.identity))
     }
 
     fn check_lock(&self, identity: Identity) -> Result<(), AuthorCacheError> {

@@ -31,6 +31,7 @@ pub(in crate::mutable) fn recover_all(
     private_directory(&state.open_dir("backups")?)?;
     let locks = state.open_dir("locks")?;
     let mut records = Vec::new();
+    let single = names.len() == 1;
     for name in names {
         let info = transactions.stat_at(&name)?.info;
         if info.kind != noko_fsafe::FileKind::Regular
@@ -42,6 +43,16 @@ pub(in crate::mutable) fn recover_all(
         }
         let raw = transactions.read_file(&name, 65536)?;
         let json: serde_json::Value = serde_json::from_slice(&raw)?;
+        if json.get("schemaVersion").is_some() {
+            // Validate legacy journal paths before attempting any recovery. Legacy
+            // recovery is deliberately fail-closed until its topology is handled.
+            super::riela::validate(&name, &raw)?;
+            if !single {
+                return Err(MutableError::RecoveryRequired);
+            }
+            super::riela::recover(registry, state, owner, &name, &raw)?;
+            return Ok(());
+        }
         if json
             .get("record")
             .and_then(|v| v.get("operation"))

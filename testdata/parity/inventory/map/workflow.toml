@@ -1,0 +1,144 @@
+# Surface inventory rows use their exact scenario IDs.
+
+[[mapping]]
+id = "surface:workflow.activate"
+scenarios = ["feat-surface-workflow-activate-8074cffd"]
+
+[[mapping]]
+id = "surface:workflow.checkout"
+scenarios = ["feat-surface-workflow-checkout-f13951f0"]
+
+[[mapping]]
+id = "surface:workflow.consolidate"
+scenarios = ["feat-surface-workflow-consolidate-3d19d9db"]
+
+[[mapping]]
+id = "surface:workflow.create"
+scenarios = ["feat-surface-workflow-create-9650e1d4"]
+
+[[mapping]]
+id = "surface:workflow.deactivate"
+scenarios = ["feat-surface-workflow-deactivate-70562ccc"]
+
+[[mapping]]
+id = "surface:workflow.definition.diff"
+scenarios = ["feat-surface-workflow-definition-diff-087f76d8"]
+
+[[mapping]]
+id = "surface:workflow.definition.export"
+scenarios = ["feat-surface-workflow-definition-export-426dfa52"]
+
+[[mapping]]
+id = "surface:workflow.definition.history"
+scenarios = ["feat-surface-workflow-definition-history-27837069"]
+
+[[mapping]]
+id = "surface:workflow.definition.import"
+scenarios = ["feat-surface-workflow-definition-import-ea2dfad3"]
+
+[[mapping]]
+id = "surface:workflow.definition.prune"
+scenarios = ["feat-surface-workflow-definition-prune-0192303d"]
+
+[[mapping]]
+id = "surface:workflow.definition.purge-history"
+scenarios = ["feat-surface-workflow-definition-purge-history-3534b88b"]
+
+[[mapping]]
+id = "surface:workflow.definition.redo"
+scenarios = ["feat-surface-workflow-definition-redo-aeae55f7"]
+
+[[mapping]]
+id = "surface:workflow.definition.restore"
+scenarios = ["feat-surface-workflow-definition-restore-88adaea7"]
+
+[[mapping]]
+id = "surface:workflow.definition.show"
+scenarios = ["feat-surface-workflow-definition-show-9551b8da"]
+
+[[mapping]]
+id = "surface:workflow.definition.undo"
+scenarios = ["feat-surface-workflow-definition-undo-2b762696"]
+
+[[mapping]]
+id = "surface:workflow.definition.update"
+scenarios = ["feat-surface-workflow-definition-update-d33694a0"]
+
+[[mapping]]
+id = "surface:workflow.definition.update-prompt"
+scenarios = ["feat-surface-workflow-definition-update-prompt-90e5ab53"]
+
+[[mapping]]
+id = "surface:workflow.delete"
+scenarios = ["feat-surface-workflow-delete-30e754ca"]
+
+[[mapping]]
+id = "surface:workflow.execution-summary"
+scenarios = ["feat-surface-workflow-execution-summary-bc7086f0"]
+
+[[mapping]]
+id = "surface:workflow.inspect"
+scenarios = ["feat-surface-workflow-inspect-01d32c4e"]
+
+[[mapping]]
+id = "surface:workflow.list"
+scenarios = ["feat-surface-workflow-list-f046c3bf"]
+
+[[mapping]]
+id = "surface:workflow.manifest-validate"
+scenarios = ["feat-surface-workflow-manifest-validate-f72b0ee9"]
+
+[[mapping]]
+id = "surface:workflow.package"
+scenarios = ["feat-surface-workflow-package-24e4186b"]
+
+[[mapping]]
+id = "surface:workflow.register"
+scenarios = ["feat-surface-workflow-register-2d29084b"]
+
+[[mapping]]
+id = "surface:workflow.restore"
+scenarios = ["feat-surface-workflow-restore-17191631"]
+
+[[mapping]]
+id = "surface:workflow.run"
+scenarios = ["feat-surface-workflow-run-fefbaca1", "feat-p11-riela-fanout-read-only-proof", "feat-p11-riela-fanout-advisory-join", "feat-p11-riela-fanout-nodefile-read-only", "feat-p11-riela-loop-tokens-derived-total", "feat-p11-antigravity-run", "feat-p11-antigravity-error", "feat-p11-session-reuse"]
+difference = "DIFF-P11-RIELA-FANOUT-READ-ONLY-PROOF"
+
+[[mapping]]
+id = "surface:workflow.self-improve"
+scenarios = ["feat-surface-workflow-self-improve-cf2b2f27"]
+
+[[mapping]]
+id = "surface:workflow.status"
+scenarios = ["feat-surface-workflow-status-86533fa6"]
+
+[[mapping]]
+id = "surface:workflow.update"
+scenarios = ["feat-surface-workflow-update-24ce94c2"]
+
+[[mapping]]
+id = "surface:workflow.usage"
+scenarios = ["feat-surface-workflow-usage-08609a1c"]
+
+[[mapping]]
+id = "surface:workflow.validate"
+scenarios = ["feat-surface-workflow-validate-e6beb0ba", "feat-p11-riela-loop-conditional-schema", "feat-p11-riela-loop-kaiba-addon"]
+difference = "DIFF-P11-RIELA-LOOP-KAIBA-ADDONS"
+
+[[mapping]]
+id = "surface:workflow.version"
+scenarios = ["feat-surface-workflow-version-085bce0b"]
+
+[[mapping]]
+id = "surface:workflow.version.diff"
+scenarios = ["feat-surface-workflow-version-diff-3defe0db"]
+
+[[mapping]]
+id = "surface:workflow.version.show"
+scenarios = ["feat-surface-workflow-version-show-4babd90b"]
+
+[[mapping]]
+id = "surface:workflow.versions"
+scenarios = ["feat-surface-workflow-versions-4b364680"]
+

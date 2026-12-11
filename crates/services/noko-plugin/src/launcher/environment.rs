@@ -52,7 +52,7 @@ pub(super) fn prepare_build_runtime(
         return Err(PluginLaunchError::InvalidInput);
     }
     let container = Container::create(parent, BUILD_PREFIX)
-        .map_err(|_| PluginLaunchError::SandboxUnavailable)?;
+        .map_err(|_| PluginLaunchError::sandbox_blocked("build runtime creation failed"))?;
     let directory = container.path().to_owned();
     let runtime = BuildRuntime(Some(container));
     let actor = root
@@ -62,16 +62,18 @@ pub(super) fn prepare_build_runtime(
                 .and_then(|name| name.to_str())
                 .ok_or(PluginLaunchError::InvalidInput)?,
         )
-        .map_err(|_| PluginLaunchError::SandboxUnavailable)?;
+        .map_err(|_| PluginLaunchError::sandbox_blocked("build runtime directory unavailable"))?;
     if runtime.0.as_ref().map(|c| c.root().identity()) != Some(actor.identity()) {
-        return Err(PluginLaunchError::SandboxUnavailable);
+        return Err(PluginLaunchError::sandbox_blocked(
+            "build runtime identity changed",
+        ));
     }
-    actor
-        .mkdir_at("config", 0o700)
-        .map_err(|_| PluginLaunchError::SandboxUnavailable)?;
+    actor.mkdir_at("config", 0o700).map_err(|_| {
+        PluginLaunchError::sandbox_blocked("build config directory creation failed")
+    })?;
     actor
         .mkdir_at("state", 0o700)
-        .map_err(|_| PluginLaunchError::SandboxUnavailable)?;
+        .map_err(|_| PluginLaunchError::sandbox_blocked("build state directory creation failed"))?;
     let paths = PluginStoragePaths {
         installed: directory.join("unused"),
         config: directory.join("config"),
@@ -159,6 +161,24 @@ pub(super) fn build_environment(
     })
 }
 
+pub(super) fn command_environment(
+    entry: &Entry,
+) -> Result<Vec<(String, String)>, PluginLaunchError> {
+    let mut variables = Vec::new();
+    for (name, path) in [
+        ("NOKO_PLUGIN_ROOT", &entry.root),
+        ("NOKO_PLUGIN_CONFIG_DIR", &entry.storage.config),
+        ("NOKO_PLUGIN_STATE_DIR", &entry.storage.state),
+    ] {
+        variables.push((name.to_owned(), absolute_utf8(path)?.to_owned()));
+    }
+    variables.push((
+        "NOKO_PLUGIN_ID".to_owned(),
+        entry.registration.plugin_id().as_str().to_owned(),
+    ));
+    Ok(variables)
+}
+
 pub(super) fn event_payload(value: &serde_json::Value) -> Result<String, PluginLaunchError> {
     let payload = serde_json::to_string(value).map_err(|_| PluginLaunchError::InvalidInput)?;
     bounded(&payload)?;
@@ -205,4 +225,14 @@ fn bounded(value: &str) -> Result<(), PluginLaunchError> {
         return Err(PluginLaunchError::InvalidInput);
     }
     Ok(())
+}
+
+/// Ensure explicitly granted values cannot override trusted host variables.
+pub(super) fn grants_disjoint(
+    variables: &[(String, String)],
+    grants: &[(String, zeroize::Zeroizing<String>)],
+) -> bool {
+    grants
+        .iter()
+        .all(|(name, _)| variables.iter().all(|(host_name, _)| host_name != name))
 }

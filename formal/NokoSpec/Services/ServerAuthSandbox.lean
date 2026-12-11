@@ -181,6 +181,139 @@ theorem gate_requires_host (g : RequestGate) (h : g.hostValid = false) : checkRe
 
 inductive SandboxBackend where | auto | seatbelt | bubblewrap | container deriving DecidableEq, Repr
 inductive HostOs where | macos | linux | other deriving DecidableEq, Repr
+inductive ContainerRuntime where | docker | podman | appleContainer deriving DecidableEq, Repr
+
+def containerRuntimeAdmitted (rt : ContainerRuntime) (os : HostOs) (appleAdmitted : Bool) : Bool :=
+  match rt, os with
+  | .appleContainer, .macos => appleAdmitted
+  | .appleContainer, _ => false
+  | .docker, .linux | .podman, .linux => true
+  | _, _ => false
+
+/-- The mountless route (D-P11-CONTAINER-FIELDS-ACCEPT, D-P11-LINUX-MOUNTLESS): Docker on
+macOS Docker Desktop, and Docker or Podman on Linux without a host mount broker. It shares
+no host path with the container (zero host bind mounts) and refuses a plugin IPC socket.
+Apple Container is never on this route, and Podman is not admitted on macOS. -/
+def mountlessAdmitted (rt : ContainerRuntime) (os : HostOs) (hostBinds : Nat)
+    (pluginIpc : Bool) : Bool :=
+  (match rt, os with
+   | .docker, .macos => true
+   | .docker, .linux => true
+   | .podman, .linux => true
+   | _, _ => false) && hostBinds == 0 && !pluginIpc
+
+theorem mountless_requires_zero_host_binds (rt : ContainerRuntime) (os : HostOs) (n : Nat)
+    (p : Bool) (h : mountlessAdmitted rt os n p = true) : n = 0 := by
+  unfold mountlessAdmitted at h
+  cases rt <;> cases os <;> simp_all
+
+theorem mountless_rejects_plugin_ipc (rt : ContainerRuntime) (os : HostOs) (n : Nat) :
+    mountlessAdmitted rt os n true = false := by
+  simp [mountlessAdmitted]
+
+theorem mountless_never_apple (os : HostOs) (n : Nat) (p : Bool) :
+    mountlessAdmitted .appleContainer os n p = false := by
+  simp [mountlessAdmitted]
+
+theorem mountless_podman_not_on_macos (n : Nat) (p : Bool) :
+    mountlessAdmitted .podman .macos n p = false := by
+  simp [mountlessAdmitted]
+
+theorem mountless_docker_macos_admitted :
+    mountlessAdmitted .docker .macos 0 false = true := by decide
+
+theorem mountless_unbrokered_linux_admitted (rt : ContainerRuntime) (h : rt ≠ .appleContainer) :
+    mountlessAdmitted rt .linux 0 false = true := by
+  cases rt <;> simp_all [mountlessAdmitted]
+
+structure AppleCliFacts where
+  absolute : Bool
+  machO : Bool
+  ownerTrusted : Bool
+  fileWritableByOthers : Bool
+  ancestorWritableByOthers : Bool
+  versionAllowed : Bool
+
+def appleCliVerified (cli : AppleCliFacts) : Bool :=
+  cli.absolute && cli.machO && cli.ownerTrusted && !cli.fileWritableByOthers &&
+    !cli.ancestorWritableByOthers && cli.versionAllowed
+
+structure AppleAdmission where
+  cli : AppleCliFacts
+  identity : Nat
+  custodyHeld : Bool
+
+def appleLaunchAllowed (os : HostOs) (adm : Option AppleAdmission) (current : Nat) : Bool :=
+  match adm with
+  | none => false
+  | some a => os == .macos && appleCliVerified a.cli && a.custodyHeld && a.identity == current
+
+inductive DispatchOutcome where
+  | launched (rt : ContainerRuntime)
+  | guardFailure (code : Nat)
+  deriving DecidableEq, Repr
+
+def dispatchContainer (rt : ContainerRuntime) (os : HostOs) (adm : Option AppleAdmission)
+    (current : Nat) : DispatchOutcome :=
+  if containerRuntimeAdmitted rt os (appleLaunchAllowed os adm current) then .launched rt
+  else .guardFailure 125
+
+inductive AppleNetwork where | denied | egress deriving DecidableEq, Repr
+
+def appleNetworkFlag : AppleNetwork → String
+  | .denied => "none"
+  | .egress => "default"
+
+inductive AppleSettlement where | removed | retained deriving DecidableEq, Repr
+
+def settleApple (deleteVerified : Bool) : AppleSettlement :=
+  if deleteVerified then .removed else .retained
+
+theorem apple_launch_none_denied (os : HostOs) (current : Nat) :
+    appleLaunchAllowed os none current = false := by rfl
+
+theorem apple_launch_requires_identity_binding (os : HostOs) (a : AppleAdmission) (current : Nat)
+    (h : appleLaunchAllowed os (some a) current = true) : a.identity = current := by
+  simp [appleLaunchAllowed] at h
+  exact h.2
+
+theorem apple_launch_requires_verified_cli (os : HostOs) (a : AppleAdmission) (current : Nat)
+    (h : appleLaunchAllowed os (some a) current = true) : appleCliVerified a.cli = true := by
+  simp [appleLaunchAllowed] at h
+  exact h.1.1.2
+
+theorem apple_launch_requires_custody (os : HostOs) (a : AppleAdmission) (current : Nat)
+    (h : appleLaunchAllowed os (some a) current = true) : a.custodyHeld = true := by
+  simp [appleLaunchAllowed] at h
+  exact h.1.2
+
+theorem apple_dispatch_no_fallback (os : HostOs) (adm : Option AppleAdmission) (c : Nat)
+    (r : ContainerRuntime) (h : dispatchContainer .appleContainer os adm c = .launched r) :
+    r = .appleContainer := by
+  unfold dispatchContainer at h
+  split at h <;> simp_all
+
+theorem apple_unadmitted_exit_125 (os : HostOs) (adm : Option AppleAdmission) (c : Nat)
+    (h : appleLaunchAllowed os adm c = false) :
+    dispatchContainer .appleContainer os adm c = .guardFailure 125 := by
+  cases os <;> simp [dispatchContainer, containerRuntimeAdmitted, h]
+
+theorem apple_never_launched_on_linux (adm : Option AppleAdmission) (c : Nat) :
+    dispatchContainer .appleContainer .linux adm c = .guardFailure 125 := by rfl
+
+theorem apple_denied_network_none : appleNetworkFlag .denied = "none" := by rfl
+
+theorem apple_settle_never_drops (b : Bool) (h : settleApple b = .removed) : b = true := by
+  cases b <;> simp_all [settleApple]
+
+theorem apple_requires_admission (os : HostOs) (admitted : Bool)
+    (h : containerRuntimeAdmitted .appleContainer os admitted = true) : admitted = true := by
+  cases os <;> simp_all [containerRuntimeAdmitted]
+
+theorem apple_never_admitted_on_linux (admitted : Bool) :
+    containerRuntimeAdmitted .appleContainer .linux admitted = false := by
+  rfl
+
 def selectBackend (backend : SandboxBackend) (os : HostOs) (available : Bool) : Option SandboxBackend :=
   if !available then none else match backend, os with
   | .auto, .macos => some .seatbelt | .auto, .linux => some .bubblewrap
@@ -202,6 +335,15 @@ structure SandboxPolicy where
   environment : List String
 
 def overlaps (a b : List String) : Bool := a.isPrefixOf b || b.isPrefixOf a
+def appleMountsAdmitted (mounts pluginRoots : List (List String)) : Bool :=
+  mounts.all (fun m => pluginRoots.all (fun r => !overlaps m r))
+
+theorem apple_mounts_exclude_plugin_roots (mounts roots : List (List String))
+    (ok : appleMountsAdmitted mounts roots = true) (m r : List String)
+    (hm : m ∈ mounts) (hr : r ∈ roots) : overlaps m r = false := by
+  simp only [appleMountsAdmitted, List.all_eq_true] at ok
+  simpa using ok m hm r hr
+
 def safeEnvironment (key : String) : Bool := !(key.startsWith "LD_") && !(key.startsWith "DYLD_")
 def validateSandboxPolicy (p : SandboxPolicy) : Bool :=
   let paths := p.workingDir :: p.readPaths ++ p.writePaths ++ p.credentialPaths

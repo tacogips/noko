@@ -1,7 +1,7 @@
 # IMPL-03B-CONT Wave 2: Apple GraphQL Engine, Schema Catalog & Shared CLI Core
 
 **Plan ID**: `p3b-13b-apple-gql-schema-cli-core`
-**Status**: Ready
+**Status**: In Progress
 **Parent Plan**: `impl-plans/active/p3b-13-apple-macos.md`
 **Depends On**: `["p3b-13a-apple-foundation"]`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§6.1–§6.2)
@@ -74,3 +74,8 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B-CONT` Wave 2.
+
+### Session: 2026-12-03 (P11 Apple schema)
+- **GraphQL**: Existing subset parser, validator, executor, and role gate are exercised alongside the schema; this slice does not modify the GraphQL engine.
+- **Schema**: Added the role-filtered Apple operation catalog, deterministic SDL and golden fixture, search, operation descriptions, and platform-independent validation tests. Complex operation payloads use the declared JSON scalar.
+- **Remaining**: Shared CLI and full plan completion remain separate; verification results are recorded in `target/IMPL-07/evidence/P11-PLUG-APPLE-SCHEMA/`.

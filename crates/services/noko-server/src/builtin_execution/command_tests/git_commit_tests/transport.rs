@@ -52,17 +52,22 @@ impl ProcessRunner for Git {
             let has = |v: &str| args.iter().any(|a| a == v);
             let last = args.last().map(String::as_str).unwrap_or("");
             let mut out = RunResult::default();
-            if spec.stdout_limit == Some(4096) {
+            if spec.args.iter().any(|arg| arg == "rev-parse")
+                && spec
+                    .args
+                    .last()
+                    .is_some_and(|arg| arg == "--show-object-format")
+            {
                 let git = self.top.join(".git");
-                let value = match last {
-                    "--show-toplevel" => self.top.clone(),
-                    "--absolute-git-dir" | "--git-common-dir" => git.clone(),
-                    "objects" => git.join("objects"),
-                    "index" => git.join("index"),
-                    "--show-object-format" => PathBuf::from("sha1"),
-                    _ => panic!("unexpected discovery {args:?}"),
-                };
-                out.stdout = format!("{}\n", value.display()).into_bytes();
+                out.stdout = format!(
+                    "{}\n{}\n{}\n{}\n{}\nsha1\n",
+                    self.top.display(),
+                    git.display(),
+                    git.display(),
+                    git.join("objects").display(),
+                    git.join("index").display()
+                )
+                .into_bytes();
             } else if has("symbolic-ref") {
                 if last == "HEAD" {
                     out.stdout = b"refs/heads/main\n".to_vec();
@@ -464,7 +469,11 @@ async fn catalog_runner_transport_branch_creation_and_replay() {
         let runner = WorkflowRunner::default();
         let workflow = runner.prepare(request(), &validation).unwrap().workflow;
         let mut driver = factory
-            .driver_for_owner(&workflow, &trusted.payloads, "owner")
+            .driver_for_owner(
+                &workflow,
+                &trusted.payloads,
+                &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("owner"),
+            )
             .unwrap()
             .with_local_routes(&trusted.payloads)
             .unwrap();

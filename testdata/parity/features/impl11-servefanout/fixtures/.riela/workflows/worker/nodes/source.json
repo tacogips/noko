@@ -1,0 +1,9 @@
+{
+  "id": "source",
+  "description": "Synthetic source.",
+  "executionBackend": "cursor-cli-agent",
+  "model": "auto",
+  "promptTemplate": "Return the synthetic result.",
+  "variables": {},
+  "agentSandbox": "read-only"
+}

@@ -482,3 +482,133 @@ fn fence_rejects_settled_and_superseded_intents() {
         assert!(store.fence_definition_apply(&intent, "tx").is_err());
     }
 }
+
+#[test]
+fn local_operator_binding_and_running_session_regression() {
+    use noko_session::{
+        CommunicationId, MessageDeliveryKind, MessageLifecycleStatus, WorkflowMessage,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store =
+        SqliteStore::from_database(schema::open(&dir.path().canonicalize().unwrap()).unwrap());
+    let (mut snap, mut intent, admission) = fixture();
+    // The pre-existing running-session path still accepts its original operation ID.
+    store
+        .create_owned_snapshot_with_admission(&snap, "owner", "workflow", &admission)
+        .unwrap();
+    assert!(
+        store
+            .begin_local_definition_apply(&intent, "owner")
+            .is_err()
+    );
+    assert!(store.begin_definition_apply(&intent).is_ok());
+
+    let dir2 = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir2.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let local =
+        SqliteStore::from_database(schema::open(&dir2.path().canonicalize().unwrap()).unwrap());
+    snap.status = SessionStatus::Failed;
+    snap.executions[0].status = ExecutionStatus::Failed;
+    let make_execution = |name: &str, payload: serde_json::Value| {
+        let mut e = snap.executions[0].clone();
+        e.execution_id = ExecutionId::new(name).unwrap();
+        e.step_id = StepId::new(name).unwrap();
+        e.status = ExecutionStatus::Completed;
+        e.output_digest = Some(
+            ring::digest::digest(
+                &ring::digest::SHA256,
+                &serde_json::to_vec(&payload).unwrap(),
+            )
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+        );
+        e.accepted_output = Some(payload);
+        e
+    };
+    let context = serde_json::json!({"context": true});
+    let proposal = serde_json::json!({"proposal": true});
+    let ctx_exec = make_execution("context", context.clone());
+    let prop_exec = make_execution("proposer", proposal.clone());
+    snap.executions.insert(0, prop_exec);
+    snap.executions.insert(0, ctx_exec);
+    let message = |id: &str, from: &str, to: &str, payload| WorkflowMessage {
+        communication_id: CommunicationId::new(id).unwrap(),
+        from_step_id: StepId::new(from).unwrap(),
+        to_step_id: StepId::new(to).unwrap(),
+        source_step_execution_id: ExecutionId::new(from).unwrap(),
+        lifecycle_status: MessageLifecycleStatus::Delivered,
+        delivery_kind: MessageDeliveryKind::Direct,
+        payload,
+        created_order: 0,
+        created_at: Utc::now(),
+        transition_condition: None,
+    };
+    snap.messages = vec![
+        message("one", "context", "proposer", context.clone()),
+        message("two", "proposer", "apply", proposal.clone()),
+    ];
+    let hash = |v: &serde_json::Value| {
+        ring::digest::digest(&ring::digest::SHA256, &serde_json::to_vec(v).unwrap())
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    intent.context_sha256 = hash(&context);
+    intent.proposal_sha256 = hash(&proposal);
+    let derived = hash(&serde_json::json!([
+        intent.session_id,
+        "proposer",
+        intent.context_sha256,
+        intent.proposal_sha256,
+        intent.base_revision
+    ]));
+    intent.operation_id = format!("cs-{}", &derived[..32]);
+    local
+        .create_owned_snapshot_with_admission(&snap, "owner", "workflow", &admission)
+        .unwrap();
+    assert!(local.begin_definition_apply(&intent).is_err());
+    assert!(
+        local
+            .begin_local_definition_apply(&intent, "other")
+            .is_err()
+    );
+    let mut forged = intent.clone();
+    forged.operation_id = "cs-forged".into();
+    assert!(
+        local
+            .begin_local_definition_apply(&forged, "owner")
+            .is_err()
+    );
+    assert_eq!(
+        local
+            .begin_local_definition_apply(&intent, "owner")
+            .unwrap(),
+        local
+            .begin_local_definition_apply(&intent, "owner")
+            .unwrap()
+    );
+    local
+        .fence_local_definition_apply(&intent, "owner", "tx")
+        .unwrap();
+    assert!(
+        local
+            .reject_unfenced_local_definition_apply(&intent, "owner", "definition_conflict")
+            .is_err()
+    );
+    let result = DefinitionApplySettlement::Committed {
+        new_revision: intent.new_revision.clone(),
+    };
+    assert_eq!(
+        local
+            .settle_fenced_local_definition_apply(&intent, "owner", "tx", &result)
+            .unwrap(),
+        local
+            .settle_fenced_local_definition_apply(&intent, "owner", "tx", &result)
+            .unwrap()
+    );
+}

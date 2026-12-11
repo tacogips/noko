@@ -1,0 +1,1 @@
+{"mode": "strict", "nodes": {"agent": [{"output": {"answer_markdown": "evidence found", "cited_doc_keys": [], "needs_research_drone": false, "research_plan": ""}}]}, "turns": {"distill": {"proposals": [{"title": "Evidence finding", "notebook": "research", "body_markdown": "Evidence found", "tags": []}]}}}

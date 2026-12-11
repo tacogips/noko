@@ -1,0 +1,40 @@
+id = "feat-example-mock-schedule"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[http_mocks]]
+name = "scheduled"
+
+[[http_mocks.routes]]
+method = "GET"
+path = "/scheduled"
+responses = [
+  { status = 503, body = "retry", delay_ms = 10 },
+  { status = 200, body = "ready" },
+]
+
+[[steps]]
+kind = "http"
+method = "GET"
+url = "${mock:scheduled}/scheduled"
+timeout_ms = 30000
+
+[[steps]]
+kind = "http"
+method = "GET"
+url = "${mock:scheduled}/scheduled"
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/1"
+rule = "side-effects"
+
+[[compare]]
+projection = "/steps/0/api_responses"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/1/api_responses"
+rule = "equivalent"

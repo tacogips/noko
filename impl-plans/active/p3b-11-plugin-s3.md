@@ -61,3 +61,13 @@ Run in foreground after `p3b-11e-s3-cli-manifest`:
 
 ### Session: 2026-11-29 — `IMPL-03B-CONT` reconciliation & decomposition
 - **Status**: Reconciled with `IMPL-03B-CONT-DREV-01` (manifest fixed `args`, `<NOKO_PLUGIN_CONFIG_DIR>/config.json` resolution, `check` anti-escalation) and partitioned into 5 write-disjoint executable plans (`p3b-11a`..`p3b-11e`).
+
+### Session: 2026-12-03 — P11-FIX-S3-SMB
+- Samba configuration now reaches the SMB backend constructor and reports the missing approved SMB2/3 transport explicitly. The existing transport seam is covered by offline fake-share tests.
+- Production SMB support remains blocked on the client-intake owner decision recorded in `target/IMPL-07/evidence/P11-FIX-S3-SMB/findings.md`; it is not a completed production backend.
+- Scoped locked offline nextest, architecture nextest, strict clippy, package formatting, and hakari verify passed; complete logs are in `target/IMPL-07/evidence/P11-FIX-S3-SMB/`.
+
+### Session: 2026-12-03 — SMB review repair
+- Passed Samba configuration to the fail-closed production constructor and added a binary `check --config` regression test for its specific diagnostic.
+- Scoped offline nextest passed 16 tests and architecture nextest passed 28; strict clippy, package formatting, and hakari verify passed. Logs with exit statuses are under `target/IMPL-07/evidence/P11-FIX-S3-SMB/`.
+- Production transport and root-prefix confinement testing remain pending approved SMB client intake.

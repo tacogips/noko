@@ -77,5 +77,18 @@ Run in foreground:
 
 ## Progress Log
 
+### Session: 2026-12-03 — P11-FIX-BIN-S3
+- Wired the standalone binary and CLI for POSIX and upstream S3, including owner-config policy, credential loading, shutdown handling, and binary integration tests.
+- Added fixed startup and action arguments to the plugin manifest.
+- Samba remains incomplete: the existing backend provides a `Share` interface and fake implementation but no production transport. Samba configuration fails closed.
+- Locked offline binary/CLI nextest (5 tests), architecture nextest (28 tests), strict Clippy, package formatting, Hakari verification, release build, and help/POSIX check smokes passed. Logs are under `target/IMPL-07/evidence/P11-FIX-BIN-S3/`.
+- Completion remains open pending the Samba transport.
+
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B-CONT` Wave 3.
+
+### Session: 2026-12-03 — review repairs
+- Added binary coverage for version output, standalone missing config, and plugin mode with missing, empty, or absent owner configuration.
+- Refreshed binary/CLI and architecture nextest, strict Clippy, and package format evidence; release-units nextest also passed. Logs are in `target/IMPL-07/evidence/P11-FIX-BIN-S3/`.
+- Replaced a terminated release-build log with a foreground locked offline build (exit 0), then reran the help and POSIX check smokes (both exit 0); see `release.log`, `smoke-help.log`, and `smoke-check.log` in that evidence directory.
+- Remaining follow-ups: production Samba transport, deeper shutdown and upstream-backend coverage, and a structured TOML manifest assertion. Completion remains open.

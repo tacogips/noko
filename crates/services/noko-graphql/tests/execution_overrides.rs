@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+type Principal = noko_graphql::execution::ExecutionPrincipal;
+
 use std::{
     collections::BTreeMap,
     os::unix::fs::PermissionsExt,
@@ -229,15 +231,12 @@ impl ExecutionFactory for Factory {
         Ok(self.monitored())
     }
 }
-fn principal(id: &str) -> ExecutionPrincipal {
-    ExecutionPrincipal {
-        id: id.into(),
-        locally_trusted: true,
-        scope: Scope::Operate,
-    }
+fn principal(id: &str) -> Principal {
+    ExecutionPrincipal::for_test(id, Scope::Operate, true)
 }
 fn input() -> ExecuteWorkflowInput {
     ExecuteWorkflowInput {
+        topic: None,
         workflow_name: "trusted".into(),
         runtime_variables: None,
         instance_identity: None,

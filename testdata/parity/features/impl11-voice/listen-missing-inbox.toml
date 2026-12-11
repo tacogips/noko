@@ -1,0 +1,14 @@
+id = "feat-impl11-voice-listen-missing-inbox"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["voice", "listen"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"

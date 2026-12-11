@@ -2,6 +2,7 @@
 
 mod record;
 mod storage;
+mod suppression;
 
 use std::collections::BTreeMap;
 
@@ -11,7 +12,7 @@ use thiserror::Error;
 
 use crate::manifest::PluginId;
 
-pub use record::{ManifestDigest, PluginRecord, PluginSource};
+pub use record::{ManifestDigest, PluginRecord, PluginSource, PluginTrustTier};
 pub use storage::{PluginStoragePaths, PluginStore};
 
 pub(crate) const INSTALLED_DIR: &str = "installed";
@@ -30,6 +31,10 @@ pub enum RegistryError {
     Filesystem(#[from] FsafeError),
     #[error("plugin registry lock: {0}")]
     Lock(#[from] noko_flock::FlockError),
+    #[error(
+        "plugin registry lock timed out while an installed transaction was active; the installed build may be waiting on registry access"
+    )]
+    LockTimeout,
     #[error("invalid plugin registry storage")]
     InvalidStorage,
     #[error("invalid plugin registry document")]

@@ -127,3 +127,13 @@ Verification: before the final test-only additions, 48 scoped builtin tests and 
 M0/M1 delivered scope is evidenced by `target/IMPL-06/p6-closeout/P6C-08b/tests.log` and P6C-15. Remaining expiry, playback, durability, cancel-after-attempt-file custody and distinct VoiceVox credential error are deferred to IMPL-11 (P6C-D5). VoiceVox credentials are rejected at grant validation. Identical requests may reuse content-addressed custody across nodes. The real ffmpeg/ffprobe path is deferred to a pinned container in IMPL-07 (`target/IMPL-06/p7-ffmpeg-container-design`); host-binary admission remains fail-closed. P6C-09d non-root FFmpeg smoke passed (`target/IMPL-06/p6-closeout/P6C-09d/ffmpeg-smoke-nonroot.log`, exit 0); root admission refused by policy. Historical unchecked milestone bullets remain subject to these dispositions and the P6C-12 gate.
 
 Final Apple Container bind-time rejection evidence: `target/IMPL-06/p6-closeout/P6C-17/apple-container-guest.log` and P6C-17b; Apple Say rejection is in P6C-09d `apple-rejections.log`.
+
+### Session: 2026-12-04 — IMPL-11 media durability
+
+**Status**: In Progress. The proposed lifecycle and recovery contract is recorded in `design-docs/specs/design-media-durability.md` pending owner ratification. Probe-cache persistence and the cancellation fault boundary are implemented; request expiry is distinguished from artifact retention. VoiceVox credential classification remains open. Expiry and orphan recovery require an enumerable, conditionally removable authority and a journal coordinated with publication; the existing binding interface does not supply those operations. No uncoordinated destructive sweep should be used as a substitute.
+
+- [ ] Implement and verify durable probe-cache admission and digest eviction.
+- [x] Verify cancellation after attempt write and quarantine.
+- [ ] Return and verify distinct VoiceVox credential errors.
+- [ ] Implement and verify coordinated expiry, playback and orphan recovery once the required authority contract is available.
+- [ ] Run focused checks and parity scenarios and record final evidence.

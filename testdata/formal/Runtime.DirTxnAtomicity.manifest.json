@@ -1,0 +1,32 @@
+{
+  "module": "Runtime.DirTxnAtomicity",
+  "seeds": {
+    "TxnPhase.isTerminal": "fd5ea2046885c040930c2a1994dbb733",
+    "decideConsolidationRecovery": "3ffb719038816a3eca217e7af2c13b10",
+    "decideDetachedRecovery": "f1d6893c28d3abe0491b444a7bae1b0f",
+    "decideMutableDeletionRecovery": "65ad8a44f84ea32cc4726376c7c960a0",
+    "decideMutableRecovery": "6c359baf42f80cf5a6379b40da823501",
+    "decideRecovery": "b0c9bcd6b09bb103c7df1fc097e23739",
+    "markerOK": "a311e1fc7518688274411732c51a56f8",
+    "validGenerationChain": "55a10a2ccbee015746fb77f075812c8a",
+    "validateTransition": "e2480968aa259338d0cc78c70efdccc6"
+  },
+  "counts": {
+    "TxnPhase.isTerminal": 8,
+    "decideConsolidationRecovery": 32,
+    "decideDetachedRecovery": 554,
+    "decideMutableDeletionRecovery": 80,
+    "decideMutableRecovery": 160,
+    "decideRecovery": 468,
+    "markerOK": 12,
+    "validGenerationChain": 514,
+    "validateTransition": 64
+  },
+  "vectorsSha256": "5c5c9b9e74c7e65bd6c40590e9e571bb4face02020239dbd1ef5f1a9abc83c1c",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/runtime/dir_txn_atomicity.rs": "f87acc84f348f7dead82f7ce3aa429e558d56e44ed4735a8bf5f66bdcdc73dad",
+    "formal/NokoSpec/Runtime/DirTxnAtomicity.lean": "137b2ebad9b2536ffcecf4feb26dd0afae8bfc10b1eeecc132e7a7ac7fc0168e",
+    "formal/Oracle/Groups/Runtime/Codecs/DirTxnAtomicity.lean": "788a3b1005cf0b7a038c13ef4e47cdc50b2133a0cf5d78adebccbf7a3814070a",
+    "formal/Oracle/Groups/Runtime/DirTxnAtomicity.lean": "25ce755833b6833a6eac53686969f974c820523e9a4cd59d94dc50d49c5d9f6a"
+  }
+}

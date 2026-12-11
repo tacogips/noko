@@ -6,7 +6,7 @@ use crate::{
     legacy_md5::LegacyMd5,
     manifest::{
         MANIFEST_LIMIT, ManifestError, ManifestSource, NOKO_MANIFEST, PLUGIN_MANIFEST,
-        PackageManifests, RIELA_MANIFEST, valid_sha256,
+        PackageManifests, RIELA_MANIFEST, WorkflowManifest, valid_sha256,
     },
 };
 use icu_normalizer::{ComposingNormalizer, ComposingNormalizerBorrowed};
@@ -110,7 +110,8 @@ impl PackageInspection {
     }
 
     /// Require each package-relative action to have framed regular bytes and
-    /// a framed owner-execute bit. Bare shipped names are host catalog references.
+    /// a framed owner-execute bit. Bare action names may reference the host catalog;
+    /// command executables must always be included in the package.
     #[must_use]
     pub fn action_payloads_covered(&self) -> bool {
         self.action_payloads_covered
@@ -172,23 +173,28 @@ pub fn inspect_pinned_package(root: &Root) -> Result<PackageInspection, Integrit
         let selected = workflow_files(root, source, &manifests)?;
         let metadata = Metadata::from_manifests(&manifests)?;
         let workflow = manifests.workflow.as_ref();
-        let legacy_expected = workflow.and_then(|(source, manifest)| {
-            (*source == ManifestSource::Riela && manifest.integrity.is_none())
-                .then_some(manifest.checksum.as_deref())
-                .flatten()
-        });
+        let riela = workflow
+            .filter(|(source, _)| *source == ManifestSource::Riela)
+            .map(|(_, manifest)| RielaDigests::declared(manifest))
+            .unwrap_or_default();
         let result = hash_tree(
             root,
             source,
             &metadata,
             &selected,
-            legacy_expected,
+            riela,
             legacy_plugin_bytes.as_deref(),
         )?;
-        let declared_checksum_matches = workflow
+        // A `sha256:` digest names the Noko v1 digest. Every declared digest
+        // must match: one correct value never covers for a wrong one.
+        let v1_matches = workflow
             .and_then(|(_, manifest)| manifest.integrity.as_ref())
-            .map(|integrity| integrity.digest.eq_ignore_ascii_case(&result.digest))
-            .or(result.legacy_matches);
+            .filter(|integrity| integrity.format.is_some())
+            .map(|integrity| integrity.digest.eq_ignore_ascii_case(&result.digest));
+        let declared_checksum_matches = [v1_matches, result.riela_matches]
+            .into_iter()
+            .flatten()
+            .reduce(|all, next| all && next);
         let action_payloads_covered = action_payloads_covered(root, source, &manifests);
         Ok(PackageInspection {
             manifests,
@@ -205,7 +211,15 @@ pub fn inspect_pinned_package(root: &Root) -> Result<PackageInspection, Integrit
 pub fn digest_tree(path: &Path, metadata: &Metadata) -> Result<String, IntegrityError> {
     let root = open_package(path)?;
     let digest = with_inventory(&root, |source| {
-        hash_tree(&root, source, metadata, &BTreeMap::new(), None, None).map(|result| result.digest)
+        hash_tree(
+            &root,
+            source,
+            metadata,
+            &BTreeMap::new(),
+            RielaDigests::default(),
+            None,
+        )
+        .map(|result| result.digest)
     })?;
     if open_package(path)?.identity() != root.identity() {
         return Err(unsafe_entry(path));
@@ -345,28 +359,33 @@ fn with_inventory<T>(
 
 fn action_payloads_covered(root: &Root, source: &Inventory, manifests: &PackageManifests) -> bool {
     let nfc = ComposingNormalizer::new_nfc();
-    manifests
-        .plugin
-        .as_ref()
-        .and_then(|plugin| plugin.actions.as_deref())
+    let Some(plugin) = manifests.plugin.as_ref() else {
+        return true;
+    };
+    let covered = |executable: &str| {
+        let Ok(path) = normalized_path(&nfc, executable) else {
+            return false;
+        };
+        source.get(&path).is_some_and(|entry| {
+            framed_file(entry)
+                && entry.stat.info.mode & 0o100 != 0
+                && root
+                    .stat_at(executable)
+                    .is_ok_and(|resolved| resolved == entry.stat)
+        })
+    };
+    plugin
+        .actions
+        .as_deref()
         .unwrap_or_default()
         .iter()
-        .all(|action| {
-            let executable = &action.executable;
-            if is_shipped_executable_name(executable) {
-                return true;
-            }
-            let Ok(path) = normalized_path(&nfc, executable) else {
-                return false;
-            };
-            source.get(&path).is_some_and(|entry| {
-                framed_file(entry)
-                    && entry.stat.info.mode & 0o100 != 0
-                    && root
-                        .stat_at(executable)
-                        .is_ok_and(|resolved| resolved == entry.stat)
-            })
-        })
+        .all(|action| is_shipped_executable_name(&action.executable) || covered(&action.executable))
+        && plugin
+            .commands
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .all(|command| covered(&command.executable))
 }
 
 fn definition_buffer(entry: &Entry) -> Result<Vec<u8>, IntegrityError> {
@@ -426,9 +445,72 @@ fn workflow_files(
     Ok(selected)
 }
 
+/// Digests a Riela manifest declares over the Riela payload: for each file in
+/// path order, `path:<rel>\n`, the bytes, then `\n`.
+#[derive(Default, Clone, Copy)]
+struct RielaDigests<'a> {
+    md5: Option<&'a str>,
+    sha256: Option<&'a str>,
+}
+
+impl<'a> RielaDigests<'a> {
+    fn declared(manifest: &'a WorkflowManifest) -> Self {
+        Self {
+            md5: manifest.checksum.as_deref(),
+            sha256: manifest
+                .integrity
+                .as_ref()
+                .filter(|integrity| integrity.format.is_none())
+                .map(|integrity| integrity.digest.as_str()),
+        }
+    }
+}
+
+struct RielaPayload<'a> {
+    md5: Option<(LegacyMd5, &'a str)>,
+    sha256: Option<(Context, &'a str)>,
+}
+
+impl<'a> RielaPayload<'a> {
+    fn new(declared: RielaDigests<'a>) -> Self {
+        Self {
+            md5: declared.md5.map(|expected| (LegacyMd5::new(), expected)),
+            sha256: declared
+                .sha256
+                .map(|expected| (Context::new(&SHA256), expected)),
+        }
+    }
+
+    fn is_declared(&self) -> bool {
+        self.md5.is_some() || self.sha256.is_some()
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        if let Some((md5, _)) = &mut self.md5 {
+            md5.update(bytes);
+        }
+        if let Some((sha256, _)) = &mut self.sha256 {
+            sha256.update(bytes);
+        }
+    }
+
+    fn matches(self) -> Option<bool> {
+        let md5 = self.md5.map(|(md5, expected)| md5.matches(expected));
+        let sha256 = self.sha256.map(|(hash, expected)| {
+            digest_hex(hash)
+                .strip_prefix("sha256:")
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+        });
+        [md5, sha256]
+            .into_iter()
+            .flatten()
+            .reduce(|all, next| all && next)
+    }
+}
+
 struct TreeHash {
     digest: String,
-    legacy_matches: Option<bool>,
+    riela_matches: Option<bool>,
     workflows: Vec<WorkflowEntry>,
 }
 
@@ -437,13 +519,13 @@ fn hash_tree(
     source: &Inventory,
     metadata: &Metadata,
     selected: &BTreeMap<String, PathBuf>,
-    legacy_expected: Option<&str>,
+    riela: RielaDigests<'_>,
     plugin_bytes: Option<&[u8]>,
 ) -> Result<TreeHash, IntegrityError> {
     let mut hash = Context::new(&SHA256);
     let files = source.values().filter(|entry| framed_file(entry)).count();
     frame_header(metadata, files, &mut |bytes| hash.update(bytes))?;
-    let mut legacy = legacy_expected.map(|_| LegacyMd5::new());
+    let mut riela = RielaPayload::new(riela);
     let mut workflows = Vec::new();
     let mut ids = BTreeSet::new();
     for (path, entry) in source {
@@ -451,9 +533,9 @@ fn hash_tree(
             continue;
         }
         let framed = framed_file(entry);
-        let mut old = legacy
-            .as_mut()
-            .filter(|_| !entry.raw.split('/').any(|part| part == RIELA_MANIFEST));
+        let mut old = Some(&mut riela).filter(|riela| {
+            riela.is_declared() && !entry.raw.split('/').any(|part| part == RIELA_MANIFEST)
+        });
         if !framed && old.is_none() {
             continue;
         }
@@ -463,10 +545,10 @@ fn hash_tree(
                 hash.update(bytes)
             });
         }
-        if let Some(md5) = &mut old {
-            md5.update(b"path:");
-            md5.update(entry.raw.as_bytes());
-            md5.update(b"\n");
+        if let Some(payload) = &mut old {
+            payload.update(b"path:");
+            payload.update(entry.raw.as_bytes());
+            payload.update(b"\n");
         }
         let directory = selected.get(path);
         let mut definition = directory.map(|_| definition_buffer(entry)).transpose()?;
@@ -474,8 +556,8 @@ fn hash_tree(
             if framed {
                 hash.update(bytes);
             }
-            if let Some(md5) = &mut old {
-                md5.update(bytes);
+            if let Some(payload) = &mut old {
+                payload.update(bytes);
             }
             if let Some(definition) = &mut definition {
                 definition.extend_from_slice(bytes);
@@ -486,14 +568,14 @@ fn hash_tree(
         } else {
             stream_file(root, source, entry, &mut emit)?;
         }
-        if let Some(md5) = old {
-            md5.update(b"\n");
+        if let Some(payload) = old {
+            payload.update(b"\n");
         }
         if let Some((directory, bytes)) = directory.zip(definition) {
-            let workflow: noko_workflow::model::AuthoredWorkflow = serde_json::from_slice(&bytes)
-                .map_err(|error| {
-                ManifestError::InvalidManifest(format!("invalid workflow definition: {error}"))
-            })?;
+            let workflow =
+                noko_workflow::inherit::riela::authored_identity(&bytes).map_err(|error| {
+                    ManifestError::InvalidManifest(format!("invalid workflow definition: {error}"))
+                })?;
             let id = workflow.id.as_str().to_owned();
             if !ids.insert(id.clone()) {
                 return Err(
@@ -508,9 +590,7 @@ fn hash_tree(
     }
     Ok(TreeHash {
         digest: digest_hex(hash),
-        legacy_matches: legacy
-            .zip(legacy_expected)
-            .map(|(md5, expected)| md5.matches(expected)),
+        riela_matches: riela.matches(),
         workflows,
     })
 }
@@ -647,11 +727,10 @@ fn emit_frame(
 }
 
 fn digest_hex(hash: Context) -> String {
-    use std::fmt::Write as _;
-    let mut output = String::from("sha256:");
-    for byte in hash.finish().as_ref() {
-        let _ = write!(output, "{byte:02x}");
-    }
+    let digest = hash.finish();
+    let mut output = String::with_capacity(7 + digest.as_ref().len() * 2);
+    output.push_str("sha256:");
+    crate::hex::append_hex(&mut output, digest.as_ref());
     output
 }
 

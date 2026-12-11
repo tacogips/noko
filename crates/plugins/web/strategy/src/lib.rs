@@ -26,12 +26,23 @@ pub enum StrategyError {
     InvalidUrl,
     #[error("invalid date")]
     InvalidDate,
+    #[error("LLM extraction failed")]
+    LlmFailed,
 }
 
 /// Reject DTD and entity declarations before parsing an RSS or Atom document.
 pub fn validate_feed_xml(xml: &str) -> Result<(), StrategyError> {
     let upper = xml.to_ascii_uppercase();
-    if upper.contains("<!DOCTYPE") || upper.contains("<!ENTITY") {
+    if [
+        "<!DOCTYPE",
+        "<!ENTITY",
+        "<!ELEMENT",
+        "<!ATTLIST",
+        "<!NOTATION",
+    ]
+    .iter()
+    .any(|marker| upper.contains(marker))
+    {
         return Err(StrategyError::ForbiddenXmlDeclaration);
     }
     Ok(())
@@ -132,6 +143,13 @@ mod tests {
             validate_feed_xml("<!ENTITY a 'x'>"),
             Err(StrategyError::ForbiddenXmlDeclaration)
         );
+        for marker in [
+            "<!element a ANY>",
+            "<!ATTLIST a b CDATA #IMPLIED>",
+            "<!NOTATION n SYSTEM 'x'>",
+        ] {
+            assert!(validate_feed_xml(marker).is_err(), "{marker}");
+        }
         assert!(validate_feed_xml("<rss><channel/></rss>").is_ok());
     }
     #[test]
@@ -190,10 +208,13 @@ pub fn extract_feed(xml: &str, base: &str, limit: usize) -> Result<Vec<Item>, St
 
 /// Strip tags and script/style content from a fragment for plain-text display.
 pub fn strip_html(input: &str) -> String {
-    let without_scripts =
-        regex::Regex::new(r"(?is)<(script|style)\b[^>]*>.*?</(?:script|style)\s*>");
-    let without_tags = regex::Regex::new(r"(?s)<[^>]*>");
-    match (without_scripts, without_tags) {
+    static WITHOUT_SCRIPTS: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?is)<(script|style)\b[^>]*>.*?</(?:script|style)\s*>")
+        });
+    static WITHOUT_TAGS: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)<[^>]*>"));
+    match (&*WITHOUT_SCRIPTS, &*WITHOUT_TAGS) {
         (Ok(scripts), Ok(tags)) => tags
             .replace_all(&scripts.replace_all(input, " "), " ")
             .split_whitespace()

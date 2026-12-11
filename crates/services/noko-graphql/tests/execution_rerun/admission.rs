@@ -85,3 +85,13 @@ pub(super) fn tampered_timeout_admissions(snapshot: &SessionSnapshot) -> [Sessio
     edited.metadata["_nokoRecoveryWitness"]["defaultTimeoutMs"] = json!(30001);
     [removed, edited]
 }
+
+pub(super) fn set_admission(root: &std::path::Path, id: &SessionId, value: &Value) {
+    let db = noko_store_sqlite::schema::open(root).unwrap();
+    db.connection()
+        .execute(
+            "UPDATE workflow_execution_admissions SET admission_json=?1 WHERE session_id=?2",
+            (serde_json::to_vec(value).unwrap(), id.as_str()),
+        )
+        .unwrap();
+}

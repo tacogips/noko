@@ -297,60 +297,115 @@ mod tests {
     }
 }
 
-/// Validate a send request locally before using an idempotency key.
-pub fn validate_email(value: &serde_json::Value) -> Result<(), &'static str> {
-    let obj = value.as_object().ok_or("email must be an object")?;
-    if obj
-        .get("from")
-        .and_then(|v| v.as_str())
-        .is_none_or(|s| s.trim().is_empty())
-    {
+/// Retain a provider JSON response without normalizing its representation.
+pub fn raw_response(
+    body: &str,
+) -> Result<noko_plugin_resend_model::RawResponse, serde_json::Error> {
+    serde_json::from_str(body)
+}
+
+/// Validate the original JSON body for writer payloads before credentials or transport.
+pub fn validate_payload(operation: &str, body: &str) -> Result<(), &'static str> {
+    use noko_plugin_resend_model::{
+        Automation, BatchSend, Broadcast, Contact, ContactProperty, SendEmail,
+    };
+    match operation {
+        "emails send" => {
+            let email: SendEmail = serde_json::from_str(body).map_err(|_| "invalid email input")?;
+            validate_typed_email(&email)
+        }
+        "emails batch" => {
+            let emails: BatchSend =
+                serde_json::from_str(body).map_err(|_| "invalid batch input")?;
+            if emails.is_empty() || emails.len() > 100 {
+                return Err("batch must contain 1 to 100 messages");
+            }
+            for email in &emails {
+                validate_typed_email(email)?;
+            }
+            Ok(())
+        }
+        "broadcasts create" | "broadcasts update" | "broadcasts send" => {
+            serde_json::from_str::<Broadcast>(body).map_err(|_| "invalid broadcast input")?;
+            Ok(())
+        }
+        "contacts create" | "contacts update" => {
+            serde_json::from_str::<Contact>(body).map_err(|_| "invalid contact input")?;
+            Ok(())
+        }
+        "contact-properties create" | "contact-properties update" => {
+            serde_json::from_str::<ContactProperty>(body)
+                .map_err(|_| "invalid contact property input")?;
+            Ok(())
+        }
+        "automations create" | "automations update" => {
+            serde_json::from_str::<Automation>(body).map_err(|_| "invalid automation input")?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_typed_email(email: &noko_plugin_resend_model::SendEmail) -> Result<(), &'static str> {
+    use noko_plugin_resend_model::Recipients;
+    fn addresses(recipients: &Recipients) -> &[String] {
+        match recipients {
+            Recipients::One(value) => std::slice::from_ref(value),
+            Recipients::Many(values) => values,
+        }
+    }
+    if email.from.trim().is_empty() {
         return Err("from is required");
     }
-    let to = obj
-        .get("to")
-        .and_then(|v| v.as_array())
-        .ok_or("to is required")?;
+    let has_template = email.extra.get("template").is_some_and(|v| !v.is_null());
+    if !has_template && email.subject.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        return Err("subject is required");
+    }
+    let to = addresses(&email.to);
+    if to.is_empty() || to.iter().any(|s| s.trim().is_empty()) {
+        return Err("to is required");
+    }
     if to.len() > 50 {
         return Err("at most 50 recipients are allowed");
     }
-    if to.iter().any(|v| !v.is_string()) {
-        return Err("recipients must be strings");
-    }
-    if to.is_empty()
-        || to
-            .iter()
-            .all(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+    if email.from.contains(['\r', '\n'])
+        || email
+            .subject
+            .as_deref()
+            .is_some_and(|s| s.contains(['\r', '\n']))
     {
-        return Err("to is required");
+        return Err("header fields must not contain CR or LF");
     }
-    if obj.get("template").is_none_or(serde_json::Value::is_null) {
-        if obj
-            .get("subject")
-            .and_then(|v| v.as_str())
-            .is_none_or(|s| s.trim().is_empty())
-        {
-            return Err("subject is required");
+    if email.from.len() > 254 {
+        return Err("address is too long");
+    }
+    for address in std::iter::once(&email.to)
+        .chain(email.cc.iter())
+        .chain(email.bcc.iter())
+        .chain(email.reply_to.iter())
+        .flat_map(addresses)
+    {
+        if address.contains(['\r', '\n']) {
+            return Err("header fields must not contain CR or LF");
         }
-        if obj.get("html").is_none_or(serde_json::Value::is_null)
-            && obj.get("text").is_none_or(serde_json::Value::is_null)
-        {
-            return Err("html or text is required");
+        if address.len() > 254 {
+            return Err("address is too long");
         }
+    }
+    if email.html.is_none() && email.text.is_none() && !has_template {
+        return Err("html or text is required");
     }
     Ok(())
 }
 
+/// Validate a send request locally before using an idempotency key.
+pub fn validate_email(value: &serde_json::Value) -> Result<(), &'static str> {
+    validate_payload("emails send", &value.to_string())
+}
+
 /// Validate all messages in a batch, which must contain 1 to 100 messages.
 pub fn validate_batch(value: &serde_json::Value) -> Result<(), &'static str> {
-    let items = value.as_array().ok_or("batch must be an array")?;
-    if items.is_empty() || items.len() > 100 {
-        return Err("batch must contain 1 to 100 messages");
-    }
-    for item in items {
-        validate_email(item)?;
-    }
-    Ok(())
+    validate_payload("emails batch", &value.to_string())
 }
 
 /// Build the file part of a multipart CSV import without altering file bytes.
@@ -418,6 +473,14 @@ mod validation_tests {
         assert!(validate_email(&email).is_ok());
         assert!(validate_batch(&serde_json::json!([email])).is_ok());
         assert!(validate_batch(&serde_json::json!([])).is_err());
+        for bad in [
+            serde_json::json!({"from":"a@example.com\r\nBcc: x@example.com","to":["b@example.com"],"subject":"s","text":"t"}),
+            serde_json::json!({"from":"a@example.com","to":["b@example.com\n"],"subject":"s","text":"t"}),
+            serde_json::json!({"from":"a@example.com","to":["b@example.com"],"subject":"s\r\nX: y","text":"t"}),
+            serde_json::json!({"from":"a@example.com","to":[format!("{}@example.com", "a".repeat(250))],"subject":"s","text":"t"}),
+        ] {
+            assert!(validate_email(&bad).is_err(), "{bad}");
+        }
         let body =
             multipart_csv("contacts.csv", b"email\r\na@example.com\r\n", "boundary123").unwrap();
         let expected = b"a@example.com\r\n\r\n--boundary123--\r\n";

@@ -1,0 +1,38 @@
+{
+  "module": "Plugins.SocialWebApple.S3AnydocPolicy",
+  "seeds": {
+    "authorizeS3": "b26b232368cde9c0e07b602803a22e8f",
+    "checkBoundedRead": "ce3eba40f72ee13c5e07f7e7c3b1c806",
+    "checkRootWalk": "9a6f6627ab024d71d1b95622bcf2c1de",
+    "formatFromExtension": "598f657bc996cf0e32ad3cca2bffefe2",
+    "parseFormat": "c81c0b6a3680943b10ce7ec8bb79e05a",
+    "resolveFormat": "3e3c57dd400364cef4dfec25e79ca29d",
+    "selectConverter": "c197193ec5bec46b1cf45bf565da87b3",
+    "truncatedLen": "25a946e6beb1d7f3239df0f12593d699",
+    "validAnydocLimits": "e321f83a1d25e2da28a2c40015f05597",
+    "validS3ObjectKey": "383297eeb3f64b4d53b847d6e97f32f8",
+    "verifyPageTokenScope": "fca84ebb7eda7805ca93b26578ca62f3",
+    "verifySigV4Policy": "f85670a9c2cd924c94868da50cfae428"
+  },
+  "counts": {
+    "authorizeS3": 200,
+    "checkBoundedRead": 200,
+    "checkRootWalk": 200,
+    "formatFromExtension": 200,
+    "parseFormat": 200,
+    "resolveFormat": 200,
+    "selectConverter": 200,
+    "truncatedLen": 200,
+    "validAnydocLimits": 200,
+    "validS3ObjectKey": 200,
+    "verifyPageTokenScope": 200,
+    "verifySigV4Policy": 200
+  },
+  "vectorsSha256": "4df228c15f9efd0a6667c5245cca7c4eeee17feaee7baae9a41a0b0a830060b4",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_swa/s3_anydoc_policy.rs": "89b8a83ddc15826532b8dbe656a3d74af7f1c75c66409a564f2f60eda966e878",
+    "formal/NokoSpec/Plugins/SocialWebApple/S3AnydocPolicy.lean": "f46184a5f2320d65cd6b4eaeef0c33b114ee4471f5e4e1c51bec37eaf060804e",
+    "formal/Oracle/Groups/PluginsSWA/Codecs/S3AnydocPolicy.lean": "7c103877e5410a8e5706a0341ac44d5a40650377e61b8864535e99c275768d0e",
+    "formal/Oracle/Groups/PluginsSWA/S3AnydocPolicy.lean": "5ac9b4741f2b9c79945897e166bde10589eb25bc86e1d45bc15cd344a6a89c84"
+  }
+}

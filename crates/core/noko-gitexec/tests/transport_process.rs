@@ -57,16 +57,18 @@ fn test_fixture() -> (
     let store = FinalizationStore::open(&dir.path().join("state"), &repo, &[]).unwrap();
     let hooks = store.empty_hooks().unwrap();
     let mut discover = |command: CommandSpec| {
-        let value = match command.args.last().unwrap().as_str() {
-            "--show-toplevel" => repo.clone(),
-            "--absolute-git-dir" | "--git-common-dir" => repo.join(".git"),
-            "objects" => repo.join(".git/objects"),
-            "index" => repo.join(".git/index"),
-            "--show-object-format" => PathBuf::from("sha1"),
-            _ => panic!("unexpected query"),
-        };
+        assert_eq!(command.args.last().unwrap(), "--show-object-format");
+        let git_dir = repo.join(".git");
+        let value = format!(
+            "{}\n{}\n{}\n{}\n{}\nsha1",
+            repo.display(),
+            git_dir.display(),
+            git_dir.display(),
+            git_dir.join("objects").display(),
+            git_dir.join("index").display()
+        );
         Ok(RunResult {
-            stdout: format!("{}\n", value.display()).into_bytes(),
+            stdout: format!("{value}\n").into_bytes(),
             ..RunResult::default()
         })
     };

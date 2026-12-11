@@ -3,12 +3,16 @@
 use std::{sync::Arc, time::Duration};
 
 use noko_clock::{Clock, InstantUtc};
-use noko_session::{AdapterError, NodeOutcome, NodePayload, ToolPolicyPreset};
+use noko_session::{
+    AdapterError, NodeOutcome, NodePayload, SessionSnapshot, ToolPolicyPreset, resolve_prompt_input,
+};
+use noko_workflow::model::StepId;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     attempt::{AttemptResult, TeardownOptions, supervise_attempt, verify_failed_completion},
     dispatch::{AttemptExecutionContext, MonitoredNodeAdapter},
+    runner::execution::EVIDENCE_PATH_KEY,
 };
 
 /// Inputs owned by one monitored agent attempt.
@@ -22,6 +26,43 @@ pub struct AgentAttempt {
     pub watchdog_claim: CancellationToken,
     pub teardown_timeout: Duration,
     pub force_read_only: bool,
+}
+
+/// Key under which an agent payload receives the dispatching step's prompt input.
+pub const STEP_INPUT_KEY: &str = "stepInput";
+
+/// Attach the step's prompt input to an object-shaped agent payload.
+///
+/// A tracked fanout branch also receives `fanoutChangeEvidencePath`, the record
+/// captured before this attempt.
+///
+/// Adapters with a null payload (scripted and brokered backends) are unchanged.
+#[must_use]
+pub fn with_step_input(
+    payload: &NodePayload,
+    snapshot: &SessionSnapshot,
+    step: &StepId,
+) -> NodePayload {
+    let mut result = payload.clone();
+    if let Some(input) = result.input.as_object_mut()
+        && let Ok(mut step_input) = resolve_prompt_input(snapshot, step)
+    {
+        let evidence = snapshot
+            .executions
+            .iter()
+            .rev()
+            .find(|execution| &execution.step_id == step)
+            .and_then(|execution| execution.input_snapshot.get(EVIDENCE_PATH_KEY));
+        if let Some(path) = evidence
+            && let Some(variables) = step_input
+                .get_mut("requestVariables")
+                .and_then(serde_json::Value::as_object_mut)
+        {
+            variables.insert(EVIDENCE_PATH_KEY.into(), path.clone());
+        }
+        input.insert(STEP_INPUT_KEY.into(), step_input);
+    }
+    result
 }
 
 /// Produce an execution copy without mutating the original node definition.

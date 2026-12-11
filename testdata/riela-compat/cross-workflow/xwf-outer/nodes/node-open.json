@@ -1,0 +1,14 @@
+{
+  "id": "open",
+  "nodeType": "agent",
+  "executionBackend": "codex-agent",
+  "model": "synthetic-model",
+  "variables": {},
+  "promptTemplate": "Synthetic {{_rielaInput.stepId}}",
+  "output": {
+    "description": "Synthetic.",
+    "jsonSchema": {
+      "type": "object"
+    }
+  }
+}

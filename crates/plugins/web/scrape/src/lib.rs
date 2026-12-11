@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 //! Scrape backend selection and guarded direct fetching.
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response, header::LOCATION};
+pub use noko_httpx::validate_endpoint;
 use noko_plugin_web_core::{
     ssrf::{self, BackendKind, ExecContext, SsrfPolicyError, WebMode},
     transport,
@@ -47,9 +50,8 @@ fn hosted_request(options: &HostedOptions<'_>) -> Result<(Url, Request<Bytes>), 
             return Err(invalid_hosted());
         }
     }
-    if options.api_key.is_empty()
-        || options.base_url.query().is_some()
-        || options.base_url.fragment().is_some()
+    if noko_httpx::validate_endpoint(options.base_url.as_str()).is_err()
+        || options.api_key.is_empty()
     {
         return Err(invalid_hosted());
     }
@@ -162,6 +164,29 @@ pub async fn fetch_hosted_provider(
     allow_private: bool,
     limit: usize,
 ) -> Result<String, std::io::Error> {
+    fetch_hosted_with_connector(
+        options,
+        context,
+        allow_private,
+        limit,
+        async |url, request, limit| {
+            transport::send_standalone(url, request, limit, context, allow_private).await
+        },
+    )
+    .await
+}
+
+async fn fetch_hosted_with_connector(
+    options: &HostedOptions<'_>,
+    context: ExecContext,
+    allow_private: bool,
+    limit: usize,
+    mut send: impl AsyncFnMut(
+        &Url,
+        Request<Bytes>,
+        usize,
+    ) -> Result<Response<Vec<u8>>, Box<dyn Error + Send + Sync>>,
+) -> Result<String, std::io::Error> {
     authorize(options.backend, context, allow_private).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -169,7 +194,7 @@ pub async fn fetch_hosted_provider(
         )
     })?;
     let (endpoint, request) = hosted_request(options)?;
-    let response = transport::send_standalone(&endpoint, request, limit, context, allow_private)
+    let response = send(&endpoint, request, limit)
         .await
         .map_err(|_| std::io::Error::other("hosted scraper request failed"))?;
     if response.status().is_redirection() || !response.status().is_success() {
@@ -179,6 +204,9 @@ pub async fn fetch_hosted_provider(
     }
     decode_hosted(options.backend, response.body())
 }
+
+#[cfg(test)]
+mod hosted_connector_tests;
 
 /// Validate policy before a backend starts. Browser egress is unavailable until a
 /// sandbox can enforce all traffic through a guarded proxy.
@@ -333,6 +361,33 @@ mod tests {
             assert!(authorize(backend, ExecContext::WorkflowPlugin, false).is_err());
         }
         assert!(authorize(Backend::Http, ExecContext::WorkflowPlugin, true).is_err());
+    }
+
+    #[test]
+    fn hosted_origin_requires_https_or_loopback_ip_http() {
+        let target = Url::parse("https://site.example/").unwrap();
+        for (input, allowed) in [
+            ("https://provider.example/", true),
+            ("http://127.0.0.1:1234/", true),
+            // The URL parser canonicalizes these numeric spellings to 127.0.0.1.
+            ("http://2130706433:1234/", true),
+            ("http://0x7f.1:1234/", true),
+            ("http://[::1]:1234/", true),
+            ("http://localhost:1234/", false),
+            ("http://example.com/", false),
+            ("https://user@provider.example/", false),
+        ] {
+            let base = Url::parse(input).unwrap();
+            let options = HostedOptions {
+                backend: Backend::Firecrawl,
+                base_url: &base,
+                target: &target,
+                api_key: "synthetic",
+                account_id: None,
+                render_js: false,
+            };
+            assert_eq!(hosted_request(&options).is_ok(), allowed, "{input}");
+        }
     }
 
     #[test]

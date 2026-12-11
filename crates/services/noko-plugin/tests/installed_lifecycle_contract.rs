@@ -5,16 +5,19 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::{Mutex, mpsc},
+    thread,
+    time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Utc};
 use noko_plugin::{
     lifecycle::{
         BuildHookFailure, ConfinedBuildRunner, InstallOptions, LifecycleError, PluginAdmission,
-        PluginLifecycle,
+        PluginLifecycle, StagedPluginBuild,
     },
     manifest::{BuildHook, MANIFEST_FILE, Platform, PluginId},
-    registry::{PluginRecord, PluginSource, PluginStore},
+    registry::{PluginRecord, PluginSource, PluginStore, RegistryError},
 };
 use semver::Version;
 
@@ -123,9 +126,260 @@ impl ConfinedBuildRunner for BuildFixture<'_> {
         if self.succeeds {
             Ok(())
         } else {
-            Err(BuildHookFailure)
+            Err(BuildHookFailure::Failed)
         }
     }
+}
+
+struct SnapshotRunner {
+    observed: Cell<bool>,
+}
+
+impl ConfinedBuildRunner for SnapshotRunner {
+    fn run_confined(&self, _root: &Path, _hook: &BuildHook) -> Result<(), BuildHookFailure> {
+        panic!("expected staged capability")
+    }
+
+    fn run_staged(&self, stage: StagedPluginBuild<'_>) -> Result<(), BuildHookFailure> {
+        self.observed
+            .set(stage.registry_snapshot().get(&id()).is_some());
+        Err(BuildHookFailure::Failed)
+    }
+}
+
+#[test]
+fn installed_build_registry_reentry_uses_snapshot_without_waiting() {
+    let fixture = Fixture::new();
+    let source = fixture.source("v1", Some(b"existing executable"));
+    let lifecycle = fixture.lifecycle();
+    lifecycle
+        .install_local(
+            &source,
+            time(),
+            InstallOptions {
+                no_build: true,
+                build_runner: None,
+            },
+        )
+        .unwrap();
+    let replacement = fixture.source("v2", Some(b"replacement executable"));
+    let runner = SnapshotRunner {
+        observed: Cell::new(false),
+    };
+    let started = Instant::now();
+    let result = lifecycle.update_local(
+        &id(),
+        &replacement,
+        time(),
+        InstallOptions {
+            no_build: false,
+            build_runner: Some(&runner),
+        },
+    );
+    assert!(matches!(result, Err(LifecycleError::BuildFailed)));
+    assert!(runner.observed.get());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        fs::read(fixture.installed().root_path().join("bin/inspect")).unwrap(),
+        b"existing executable"
+    );
+    fixture.require_clean(&["fixture"]);
+}
+
+struct LongBuildRunner {
+    store_path: PathBuf,
+    succeeds: bool,
+    reader: Mutex<Option<thread::JoinHandle<()>>>,
+    receiver: Mutex<
+        Option<mpsc::Receiver<Result<noko_plugin::registry::RegistrySnapshot, RegistryError>>>,
+    >,
+}
+
+impl ConfinedBuildRunner for LongBuildRunner {
+    fn run_confined(&self, root: &Path, _: &BuildHook) -> Result<(), BuildHookFailure> {
+        let path = self.store_path.clone();
+        let (tx, rx) = mpsc::channel();
+        *self.reader.lock().unwrap() = Some(thread::spawn(move || {
+            tx.send(PluginStore::open(&path).and_then(|store| store.read()))
+                .unwrap();
+        }));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(2300)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        *self.receiver.lock().unwrap() = Some(rx);
+        write_executable(&root.join("bin/inspect"), b"built executable");
+        if self.succeeds {
+            Ok(())
+        } else {
+            Err(BuildHookFailure::Failed)
+        }
+    }
+}
+
+#[test]
+fn unrelated_reader_waits_for_installed_build_and_reads_committed_state() {
+    let fixture = Fixture::new();
+    let source = fixture.source("v1", Some(b"old executable"));
+    let lifecycle = fixture.lifecycle();
+    lifecycle
+        .install_local(
+            &source,
+            time(),
+            InstallOptions {
+                no_build: true,
+                build_runner: None,
+            },
+        )
+        .unwrap();
+    let replacement = fixture.source("v2", Some(b"replacement executable"));
+    let runner = LongBuildRunner {
+        store_path: fixture.store.path().to_path_buf(),
+        succeeds: true,
+        reader: Mutex::new(None),
+        receiver: Mutex::new(None),
+    };
+    let record = lifecycle
+        .update_local(
+            &id(),
+            &replacement,
+            time(),
+            InstallOptions {
+                no_build: false,
+                build_runner: Some(&runner),
+            },
+        )
+        .unwrap();
+    let snapshot = runner
+        .receiver
+        .into_inner()
+        .unwrap()
+        .unwrap()
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.get(&id()), Some(&record));
+    runner.reader.into_inner().unwrap().unwrap().join().unwrap();
+    assert_eq!(
+        fs::read(record.root_path().join("bin/inspect")).unwrap(),
+        b"built executable"
+    );
+    fixture.require_clean(&["fixture"]);
+}
+
+#[test]
+fn unrelated_reader_waits_for_failed_build_and_reads_original_state() {
+    let fixture = Fixture::new();
+    let source = fixture.source("v1", Some(b"old executable"));
+    let lifecycle = fixture.lifecycle();
+    let before = lifecycle
+        .install_local(
+            &source,
+            time(),
+            InstallOptions {
+                no_build: true,
+                build_runner: None,
+            },
+        )
+        .unwrap();
+    let replacement = fixture.source("v2", Some(b"replacement executable"));
+    let runner = LongBuildRunner {
+        store_path: fixture.store.path().to_path_buf(),
+        succeeds: false,
+        reader: Mutex::new(None),
+        receiver: Mutex::new(None),
+    };
+    let result = lifecycle.update_local(
+        &id(),
+        &replacement,
+        time(),
+        InstallOptions {
+            no_build: false,
+            build_runner: Some(&runner),
+        },
+    );
+    assert!(matches!(result, Err(LifecycleError::BuildFailed)));
+    let snapshot = runner
+        .receiver
+        .into_inner()
+        .unwrap()
+        .unwrap()
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.get(&id()), Some(&before));
+    runner.reader.into_inner().unwrap().unwrap().join().unwrap();
+    assert_eq!(
+        fs::read(before.root_path().join("bin/inspect")).unwrap(),
+        b"old executable"
+    );
+    fixture.require_clean(&["fixture"]);
+}
+
+struct TimeoutRunner;
+impl ConfinedBuildRunner for TimeoutRunner {
+    fn run_confined(&self, _: &Path, _: &BuildHook) -> Result<(), BuildHookFailure> {
+        Err(BuildHookFailure::Registry(RegistryError::LockTimeout))
+    }
+}
+
+#[test]
+fn installed_build_preserves_registry_timeout() {
+    let fixture = Fixture::new();
+    let source = fixture.source("v1", Some(b"existing executable"));
+    let result = fixture.lifecycle().install_local(
+        &source,
+        time(),
+        InstallOptions {
+            no_build: false,
+            build_runner: Some(&TimeoutRunner),
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(LifecycleError::Registry(RegistryError::LockTimeout))
+    ));
+    assert!(fixture.store.read().unwrap().get(&id()).is_none());
+    fixture.require_clean(&[]);
+}
+
+#[test]
+fn ordinary_registry_reader_waits_for_long_exclusive_update() {
+    let fixture = Fixture::new();
+    let path = fixture.store.path().to_path_buf();
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let writer = thread::spawn(move || {
+        let store = PluginStore::open(&path).unwrap();
+        store
+            .update(|_| {
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    held_rx.recv().unwrap();
+    let path = fixture.store.path().to_path_buf();
+    let (reader_tx, reader_rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        reader_tx
+            .send(PluginStore::open(&path).and_then(|store| store.read()))
+            .unwrap();
+    });
+    assert!(matches!(
+        reader_rx.recv_timeout(Duration::from_millis(2300)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    release_tx.send(()).unwrap();
+    assert!(
+        reader_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_ok()
+    );
+    writer.join().unwrap();
+    reader.join().unwrap();
 }
 
 #[test]

@@ -1,0 +1,1 @@
+{"workflowId":"fixture","description":"Synthetic custom action","entryStepId":"run","nodes":[{"id":"run","addon":{"name":"fixture/action","version":"1","config":{}}}],"steps":[{"id":"run","nodeId":"run","role":"worker"}],"defaults":{"maxLoopIterations":3,"nodeTimeoutMs":30000}}

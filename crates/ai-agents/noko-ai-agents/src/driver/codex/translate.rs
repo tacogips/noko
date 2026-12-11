@@ -153,7 +153,7 @@ pub fn translate(
     }
     if out.ephemeral && has_resume_id {
         return Err(CodexError::InvalidParams(
-            "ephemeral sessions cannot resume".into(),
+            crate::core::RESUME_REFUSED_EPHEMERAL.into(),
         ));
     }
     if !approval_set && permissions != PermissionMode::Ask {

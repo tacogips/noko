@@ -48,6 +48,7 @@ impl WorkflowRunner {
                 claim: None,
                 boundary: Some(boundary),
                 stop_before: None,
+                changes: None,
             },
         )
         .await
@@ -187,6 +188,7 @@ impl WorkflowRunner {
                 claim,
                 boundary: continuation.boundary,
                 stop_before: None,
+                changes: None,
             },
             runtime.store.execution_persistence(),
         )
@@ -200,6 +202,8 @@ pub(super) struct RunCapabilities<'a> {
     pub(super) claim: Option<&'a dyn noko_session::ClaimedSessionStore>,
     pub(super) boundary: Option<&'a dyn SuspensionBoundary>,
     pub(super) stop_before: Option<&'a StepId>,
+    /// Change tracking of the fanout branch this run belongs to.
+    pub(super) changes: Option<&'a super::change_tracking::BranchChanges>,
 }
 
 pub(super) fn at_boundary(

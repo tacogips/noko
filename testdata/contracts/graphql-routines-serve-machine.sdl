@@ -1,0 +1,332 @@
+input CompleteRoutineInput {
+	routineId: String!
+	note: String
+	routineStoreRoot: String
+}
+
+input ConsolidateWorkflowsInput {
+	sources: [WorkflowTargetInput!]!
+	replacement: WorkflowBundleReferenceInput!
+	retireMode: WorkflowRetireMode!
+	activateReplacement: Boolean = true
+}
+
+input CreateRoutineInput {
+	name: String!
+	instruction: String
+	task: String!
+	schedule: String
+	every: String
+	timezone: String
+	workflowName: String!
+	completionCriteria: String
+	eventRoot: String
+	routineStoreRoot: String
+	deactivateWorkflowOnCompletion: Boolean
+	overlapPolicy: EventOverlapPolicy
+	maxQueuedRuns: Int
+	maxConcurrentRuns: Int
+	botId: String
+}
+
+input DeleteMutableWorkflowInput {
+	target: WorkflowTargetInput!
+	expectedDefinitionRevision: String
+}
+
+input DeleteRoutineInput {
+	routineId: String!
+	routineStoreRoot: String
+}
+
+enum EventOverlapPolicy {
+	skip
+	cancelRunning
+	queue
+	concurrent
+}
+
+enum GraphqlRoutineStatus {
+	ACTIVE
+	DISABLED
+	COMPLETED
+}
+
+scalar JSONObject
+
+type Mutation {
+	registerMutableWorkflow(input: RegisterMutableWorkflowInput!): WorkflowMutationPayload!
+	updateMutableWorkflow(input: UpdateMutableWorkflowInput!): WorkflowMutationPayload!
+	deleteMutableWorkflow(input: DeleteMutableWorkflowInput!): WorkflowMutationPayload!
+	activateWorkflow(input: SetWorkflowActivationInput!): WorkflowMutationPayload!
+	deactivateWorkflow(input: SetWorkflowActivationInput!): WorkflowMutationPayload!
+	consolidateWorkflows(input: ConsolidateWorkflowsInput!): WorkflowMutationPayload!
+	enablePlugin(id: String!): PluginResult!
+	disablePlugin(id: String!): PluginResult!
+	runPluginAction(id: String!, action: String!, workflow: String!, arguments: [String!]): PluginResult!
+	createRoutine(input: CreateRoutineInput!): RoutineMutationPayload!
+	completeRoutine(input: CompleteRoutineInput!): RoutineMutationPayload!
+	setRoutineStatus(input: SetRoutineStatusInput!): RoutineMutationPayload!
+	setRoutineOverlapPolicy(input: SetRoutineOverlapPolicyInput!): RoutineMutationPayload!
+	deleteRoutine(input: DeleteRoutineInput!): RoutineMutationPayload!
+}
+
+"""
+Safe plugin metadata; source paths, arguments and credentials are not exposed.
+"""
+type Plugin {
+	id: String!
+	enabled: Boolean!
+	actions: [String!]!
+	events: [String!]!
+	startup: [String!]!
+	logs: [PluginLogEntry!]!
+}
+
+"""
+A bounded, structured log projection. Arbitrary plugin text is not trusted.
+"""
+type PluginLogEntry {
+	level: String!
+	message: String!
+}
+
+"""
+Result of a plugin operation without untrusted subprocess output.
+"""
+type PluginResult {
+	accepted: Boolean!
+	plugin: Plugin
+	error: String
+	exitCode: Int
+	signaled: Boolean
+	truncated: Boolean
+}
+
+type Query {
+	workflows(filter: WorkflowFilter): WorkflowListPayload!
+	workflow(target: WorkflowTargetInput!): WorkflowQueryPayload!
+	plugins: [Plugin!]!
+	plugin(id: String!): Plugin!
+	routines(filter: RoutineFilter): RoutineListPayload!
+	routine(routineId: String!, routineStoreRoot: String): RoutineQueryPayload!
+}
+
+input RegisterMutableWorkflowInput {
+	bundle: WorkflowBundleReferenceInput
+	definition: JSONObject
+	overwrite: Boolean = false
+	activationState: WorkflowActivationState
+}
+
+type Routine {
+	routineId: String!
+	name: String!
+	instruction: String
+	task: String!
+	schedule: String!
+	timezone: String
+	workflowName: String!
+	completionCriteria: String
+	status: GraphqlRoutineStatus!
+	createdAt: String!
+	updatedAt: String!
+	completedAt: String
+	completionNote: String
+	lastRunAt: String
+	runCount: Int!
+	sourceId: String!
+	bindingId: String!
+	deactivateWorkflowOnCompletion: Boolean!
+	overlapPolicy: EventOverlapPolicy
+	maxQueuedRuns: Int
+	maxConcurrentRuns: Int
+	botId: String
+}
+
+type RoutineError {
+	code: String!
+	message: String!
+}
+
+input RoutineFilter {
+	status: GraphqlRoutineStatus
+	workflowName: String
+	limit: Int
+	routineStoreRoot: String
+}
+
+type RoutineListPayload {
+	routines: [Routine!]!
+	errors: [RoutineError!]!
+}
+
+type RoutineMutationPayload {
+	accepted: Boolean!
+	routine: Routine
+	diagnostics: [String!]!
+	errors: [RoutineError!]!
+}
+
+type RoutineQueryPayload {
+	routine: Routine
+	errors: [RoutineError!]!
+}
+
+input SetRoutineOverlapPolicyInput {
+	routineId: String!
+	overlapPolicy: EventOverlapPolicy
+	maxQueuedRuns: Int
+	maxConcurrentRuns: Int
+	routineStoreRoot: String
+}
+
+input SetRoutineStatusInput {
+	routineId: String!
+	status: GraphqlRoutineStatus!
+	routineStoreRoot: String
+}
+
+input SetWorkflowActivationInput {
+	target: WorkflowTargetInput!
+	expectedDefinitionRevision: String
+	expectedActivationState: WorkflowActivationState
+}
+
+input UpdateMutableWorkflowInput {
+	target: WorkflowTargetInput!
+	bundle: WorkflowBundleReferenceInput
+	definition: JSONObject
+	expectedDefinitionRevision: String
+}
+
+enum WorkflowActivationState {
+	ACTIVE
+	DEACTIVATED
+}
+
+input WorkflowBundleReferenceInput {
+	kind: WorkflowBundleReferenceKind!
+	value: String!
+}
+
+enum WorkflowBundleReferenceKind {
+	LOCAL_PATH
+	MANAGED_REFERENCE
+}
+
+input WorkflowFilter {
+	query: String
+	description: String
+	scope: WorkflowRegistryScope
+	sourceKind: WorkflowSourceKind
+	provenance: WorkflowProvenance
+	mutable: Boolean
+	activationState: WorkflowActivationState
+}
+
+type WorkflowListPayload {
+	workflows: [WorkflowRegistryEntry!]!
+	errors: [WorkflowRegistryError!]!
+}
+
+type WorkflowMutationPayload {
+	accepted: Boolean!
+	overwritten: Boolean!
+	workflow: WorkflowRegistryEntry
+	retiredWorkflows: [WorkflowRegistryEntry!]!
+	errors: [WorkflowRegistryError!]!
+}
+
+enum WorkflowProvenance {
+	MUTABLE
+	IMMUTABLE
+}
+
+type WorkflowQueryPayload {
+	workflow: WorkflowRegistryEntry
+	errors: [WorkflowRegistryError!]!
+}
+
+type WorkflowRegistryDiagnostic {
+	severity: String!
+	path: String
+	message: String!
+}
+
+type WorkflowRegistryEntry {
+	originId: String!
+	workflowId: String!
+	name: String!
+	description: String
+	scope: WorkflowRegistryScope!
+	sourceKind: WorkflowSourceKind!
+	provenance: WorkflowProvenance!
+	mutable: Boolean!
+	activationState: WorkflowActivationState!
+	valid: Boolean!
+	packageName: String
+	packageVersion: String
+	definition: JSONObject
+	definitionRevision: String
+	diagnostics: [WorkflowRegistryDiagnostic!]!
+}
+
+type WorkflowRegistryError {
+	code: WorkflowRegistryErrorCode!
+	message: String!
+	workflowId: String
+	originId: String
+}
+
+enum WorkflowRegistryErrorCode {
+	WORKFLOW_NOT_FOUND
+	WORKFLOW_DEACTIVATED
+	IMMUTABLE_WORKFLOW
+	DUPLICATE_WORKFLOW
+	INVALID_WORKFLOW
+	INVALID_ORIGIN
+	INVALID_FILTER
+	INVALID_RETIRE_MODE
+	UNSUPPORTED_BUNDLE_REFERENCE
+	WORKFLOW_REGISTRY_UNAVAILABLE
+	UNAUTHENTICATED
+	FORBIDDEN
+	REGISTRY_CONFLICT
+	REGISTRY_IO_FAILURE
+}
+
+enum WorkflowRegistryScope {
+	AUTO
+	PROJECT
+	USER
+}
+
+enum WorkflowRetireMode {
+	DEACTIVATE
+	DELETE
+}
+
+enum WorkflowSourceKind {
+	WORKFLOW
+	PACKAGE
+}
+
+input WorkflowTargetInput {
+	workflowId: String!
+	scope: WorkflowRegistryScope = AUTO
+	originId: String
+}
+
+"""
+Directs the executor to include this field or fragment only when the `if` argument is true.
+"""
+directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+"""
+Directs the executor to skip this field or fragment when the `if` argument is true.
+"""
+directive @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+schema {
+	query: Query
+	mutation: Mutation
+}

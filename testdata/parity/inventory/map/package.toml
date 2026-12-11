@@ -1,0 +1,71 @@
+[[mapping]]
+id = "surface:package.checkout"
+scenarios = ["feat-surface-package-checkout-be8cfdf3"]
+
+[[mapping]]
+id = "surface:package.ci"
+scenarios = ["feat-surface-package-ci-91853198"]
+
+[[mapping]]
+id = "surface:package.init"
+scenarios = ["feat-surface-package-init-b9859d84"]
+
+[[mapping]]
+id = "surface:package.install"
+scenarios = ["feat-surface-package-install-8ea7bbc9"]
+
+[[mapping]]
+id = "surface:package.list"
+scenarios = ["feat-surface-package-list-6b239167"]
+
+[[mapping]]
+id = "surface:package.pack"
+scenarios = ["feat-surface-package-pack-1a71bb08"]
+
+[[mapping]]
+id = "surface:package.publish"
+scenarios = ["feat-surface-package-publish-1cf1e1e6"]
+
+[[mapping]]
+id = "surface:package.registry"
+scenarios = ["feat-surface-package-registry-7db82cba"]
+
+[[mapping]]
+id = "surface:package.registry.add"
+scenarios = ["feat-surface-package-registry-add-20f7b938"]
+
+[[mapping]]
+id = "surface:package.registry.index"
+scenarios = ["feat-surface-package-registry-index-adb6aa22"]
+
+[[mapping]]
+id = "surface:package.registry.list"
+scenarios = ["feat-surface-package-registry-list-2a350ff6"]
+
+[[mapping]]
+id = "surface:package.remove"
+scenarios = ["feat-surface-package-remove-bc60d968"]
+
+[[mapping]]
+id = "surface:package.run"
+scenarios = ["feat-surface-package-run-3cf0e667"]
+
+[[mapping]]
+id = "surface:package.search"
+scenarios = ["feat-surface-package-search-26d36905"]
+
+[[mapping]]
+id = "surface:package.status"
+scenarios = ["feat-surface-package-status-a18a5c28"]
+
+[[mapping]]
+id = "surface:package.temp-run"
+scenarios = ["feat-surface-package-temp-run-58cfbbd0"]
+
+[[mapping]]
+id = "surface:package.update"
+scenarios = ["feat-surface-package-update-61820a37"]
+
+[[mapping]]
+id = "surface:package.validate"
+scenarios = ["feat-surface-package-validate-aa209716"]

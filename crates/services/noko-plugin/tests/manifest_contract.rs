@@ -215,7 +215,7 @@ fn invalid_ids_paths_and_excluded_workflows_are_rejected() {
         "noko/-flag",
         "noko/a/b",
         "noko/UPPER",
-        "foreign/fixture",
+        "Foreign/fixture",
         "noko/fixture name",
     ] {
         let fields =
@@ -343,6 +343,7 @@ fn shipped_official_plugin_manifests_are_admitted_without_plugin_crate_dependenc
         "instagram",
         "meta-marketing",
         "notion",
+        "pdf",
         "resend",
         "s3",
         "thread",
@@ -435,4 +436,278 @@ fn commands_reject_invalid_names_paths_timeouts_and_duplicates() {
         );
     }
     assert_eq!(parse_fields("[[commands]]\nname='run'\nexecutable='bin/run'\n[[commands]]\nname='run'\nexecutable='bin/other'\n").unwrap_err(), ManifestError::Duplicate { field: "commands.name" });
+}
+
+#[test]
+fn command_flags_descriptions_and_denials_are_validated() {
+    use noko_plugin::manifest::command_allowed;
+    let base = "[[commands]]\nname='reader'\nexecutable='bin/run'\n";
+    let manifest = parse_fields(&format!(
+        "{base}[[commands.flags]]\nname='timeout-ms'\ntakes_value=true\n"
+    ))
+    .unwrap();
+    let command = &manifest.commands()[0];
+    let denied = vec!["reader digest".to_owned()];
+    assert!(!command_allowed(
+        command,
+        &["--timeout-ms".into(), "5000".into(), "digest".into()],
+        &denied
+    ));
+    assert!(command_allowed(
+        command,
+        &["--timeout-ms=5000".into(), "list".into()],
+        &denied
+    ));
+    assert!(command_allowed(
+        command,
+        &["list".into(), "--other".into()],
+        &denied
+    ));
+    assert!(!command_allowed(
+        command,
+        &["digest".into(), "--other".into()],
+        &denied
+    ));
+    assert!(!command_allowed(
+        command,
+        &["--unknown".into(), "digest".into()],
+        &denied
+    ));
+    assert!(!command_allowed(
+        &parse_fields(base).unwrap().commands()[0],
+        &["list".into()],
+        &denied
+    ));
+    assert_eq!(
+        parse_fields(&format!(
+            "{base}description={}\n",
+            toml::Value::String("a".repeat(513))
+        ))
+        .unwrap_err(),
+        ManifestError::InvalidField {
+            field: "commands.description"
+        }
+    );
+    assert_eq!(
+        parse_fields(&format!("{base}description=\"bad\\ntext\"\n")).unwrap_err(),
+        ManifestError::InvalidField {
+            field: "commands.description"
+        }
+    );
+    assert_eq!(parse_fields(&format!("{base}[[commands.flags]]\nname='x'\ntakes_value=false\n[[commands.flags]]\nname='x'\ntakes_value=true\n")).unwrap_err(), ManifestError::Duplicate { field: "commands.flags.name" });
+    assert_eq!(
+        parse_fields(&format!(
+            "{base}[[commands.flags]]\nname='Bad'\ntakes_value=false\n"
+        ))
+        .unwrap_err(),
+        ManifestError::InvalidField {
+            field: "commands.flags.name"
+        }
+    );
+}
+
+#[test]
+fn explicit_empty_flags_allow_exact_path_denials_but_absent_flags_fail_closed() {
+    use noko_plugin::manifest::command_allowed;
+    let base = "[[commands]]\nname='reader'\nexecutable='bin/run'\n";
+    let denied = vec!["reader digest".to_owned()];
+    for declaration in ["flags = []\n", "[[commands.flags]]\n"] {
+        let manifest = parse_fields(&format!("{base}{declaration}")).unwrap();
+        let encoded = toml::to_string(&manifest).unwrap();
+        assert_eq!(PluginManifest::parse(&encoded).unwrap(), manifest);
+        let command = &manifest.commands()[0];
+        assert!(!command_allowed(command, &["digest".into()], &denied));
+        assert!(command_allowed(command, &["list".into()], &denied));
+        assert!(!command_allowed(
+            command,
+            &["--unknown".into(), "list".into()],
+            &denied
+        ));
+    }
+    let manifest = parse_fields(base).unwrap();
+    assert!(!command_allowed(
+        &manifest.commands()[0],
+        &["list".into()],
+        &denied
+    ));
+    assert!(
+        parse_fields(&format!(
+            "{base}[[commands.flags]]\n[[commands.flags]]\nname='x'\ntakes_value=false\n"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn event_stream_grants_round_trip_and_defaults_are_omitted() {
+    use noko_plugin::manifest::{EventMode, NetworkGrant, STREAM_EVENT};
+
+    let fields = "[[events]]\nname='relay'\non=['source.stream']\nexecutable='bin/relay'\nmode='stream'\nnetwork='egress'\nenv=['UPSTREAM_PORT', 'SECRET_X']\ntimeout_seconds=86400\n";
+    let manifest = parse_fields(fields).unwrap();
+    let hook = &manifest.events()[0];
+    assert_eq!(hook.mode, EventMode::Stream);
+    assert_eq!(hook.network, NetworkGrant::Egress);
+    assert_eq!(hook.on, [STREAM_EVENT]);
+    assert_eq!(hook.env, ["UPSTREAM_PORT", "SECRET_X"]);
+    assert_eq!(hook.effective_timeout_seconds(), 86400);
+    let encoded = toml::to_string(&manifest).unwrap();
+    assert_eq!(PluginManifest::parse(&encoded).unwrap(), manifest);
+
+    let default =
+        parse_fields("[[events]]\nname='run'\non=['session.completed']\nexecutable='bin/run'\n")
+            .unwrap();
+    assert_eq!(default.events()[0].effective_timeout_seconds(), 120);
+    assert_eq!(default.events()[0].network, NetworkGrant::None);
+    let explicit_none = parse_fields(
+        "[[events]]\nname='run'\non=['session.completed']\nexecutable='bin/run'\nnetwork='none'\n",
+    )
+    .unwrap();
+    assert_eq!(explicit_none.events()[0].network, NetworkGrant::None);
+    let encoded = toml::to_string(&default).unwrap();
+    let value: toml::Value = encoded.parse().unwrap();
+    let event = &value["events"][0];
+    assert!(event.get("mode").is_none());
+    assert!(event.get("network").is_none());
+    assert!(event.get("env").is_none());
+
+    let stream = parse_fields(
+        "[[events]]\nname='relay'\non=['source.stream']\nexecutable='bin/relay'\nmode='stream'\n",
+    )
+    .unwrap();
+    assert_eq!(stream.events()[0].effective_timeout_seconds(), 3600);
+}
+
+#[test]
+fn event_grants_reject_invalid_names_modes_and_timeouts() {
+    let base =
+        "[[events]]\nname='relay'\non=['source.stream']\nexecutable='bin/relay'\nmode='stream'\n";
+    for env in [
+        "['PATH']".to_owned(),
+        "['NOKO_PLUGIN_X']".to_owned(),
+        "['LD_PRELOAD']".to_owned(),
+        "['lowercase']".to_owned(),
+        "['SECRET_X', 'SECRET_X']".to_owned(),
+        format!(
+            "[{}]",
+            (0..33)
+                .map(|i| format!("'KEY_{i}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    ] {
+        let expected = if env == "['SECRET_X', 'SECRET_X']" {
+            ManifestError::Duplicate {
+                field: "events.env",
+            }
+        } else {
+            ManifestError::InvalidField {
+                field: "events.env",
+            }
+        };
+        assert_eq!(
+            parse_fields(&format!("{base}env={env}\n")),
+            Err(expected),
+            "{env}"
+        );
+    }
+    for fields in [
+        "[[events]]\nname='run'\non=['session.completed']\nexecutable='bin/run'\nmode='stream'\n",
+        "[[events]]\nname='run'\non=['source.stream', 'session.completed']\nexecutable='bin/run'\nmode='stream'\n",
+        "[[events]]\nname='run'\non=['source.stream']\nexecutable='bin/run'\nmode='oneshot'\n",
+        "[[events]]\nname='run'\non=['source.stream']\nexecutable='bin/run'\nmode='stream'\ntimeout_seconds=86401\n",
+    ] {
+        let field = if fields.contains("timeout_seconds") {
+            "events.timeout_seconds"
+        } else {
+            "events.on"
+        };
+        assert_eq!(
+            parse_fields(fields),
+            Err(ManifestError::InvalidField { field }),
+            "{fields}"
+        );
+    }
+    for (mode, event, limit) in [
+        ("oneshot", "session.completed", 3600),
+        ("stream", "source.stream", 86400),
+    ] {
+        let fields = format!(
+            "[[events]]\nname='run'\non=['{event}']\nexecutable='bin/run'\nmode='{mode}'\ntimeout_seconds="
+        );
+        assert!(parse_fields(&format!("{fields}{limit}\n")).is_ok());
+        assert_eq!(
+            parse_fields(&format!("{fields}{}\n", limit + 1)),
+            Err(ManifestError::InvalidField {
+                field: "events.timeout_seconds"
+            })
+        );
+    }
+}
+
+#[test]
+fn sandbox_and_manifest_environment_grants_conform_on_common_names() {
+    let base =
+        "[[events]]\nname='relay'\non=['source.stream']\nexecutable='bin/relay'\nmode='stream'\n";
+    for name in [
+        "SECRET_X",
+        "UPSTREAM_PORT",
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LD_PRELOAD",
+        "DYLD_X",
+        "NOKO_PLUGIN_X",
+    ] {
+        let manifest_accepts = parse_fields(&format!("{base}env=['{name}']\n")).is_ok();
+        assert_eq!(
+            manifest_accepts,
+            noko_sandbox::granted_environment_name_allowed(name),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn webhooky_relay_manifest_has_stream_grants() {
+    use noko_plugin::manifest::{EventMode, NetworkGrant};
+
+    let manifest =
+        PluginManifest::parse(include_str!("../../../plugins/webhooky/noko-plugin.toml")).unwrap();
+    let relay = manifest
+        .events()
+        .iter()
+        .find(|event| event.name == "relay")
+        .unwrap();
+    assert_eq!(relay.on, ["source.stream"]);
+    assert_eq!(relay.executable.as_str(), "noko-webhooky");
+    assert_eq!(relay.args, ["stream"]);
+    assert_eq!(relay.mode, EventMode::Stream);
+    assert_eq!(relay.network, NetworkGrant::Egress);
+    assert_eq!(
+        relay.env,
+        [
+            "WEBHOOKY_BASE_URL",
+            "WEBHOOKY_API_KEY",
+            "WEBHOOKY_API_SECRET"
+        ]
+    );
+    assert_eq!(relay.timeout_seconds, Some(3600));
+}
+
+#[test]
+fn command_input_and_cwd_modes_are_validated() {
+    use noko_plugin::manifest::{CommandCwdAccess, CommandStdin};
+    let manifest = parse_fields(
+        "[[commands]]\nname='reader'\nexecutable='bin/run'\nstdin='stream'\ncwd_access='write'\n",
+    )
+    .unwrap();
+    assert_eq!(manifest.commands()[0].stdin, Some(CommandStdin::Stream));
+    assert_eq!(
+        manifest.commands()[0].cwd_access,
+        Some(CommandCwdAccess::Write)
+    );
+    assert!(
+        parse_fields("[[commands]]\nname='reader'\nexecutable='bin/run'\nstdin='unlimited'\n")
+            .is_err()
+    );
 }

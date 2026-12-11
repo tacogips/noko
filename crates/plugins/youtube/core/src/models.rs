@@ -31,6 +31,7 @@ pub enum PrivacyStatus {
 #[derive(Clone, Copy, Debug, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum ErrorKind {
+    InvalidArgument,
     Configuration,
     Authentication,
     PermissionDenied,

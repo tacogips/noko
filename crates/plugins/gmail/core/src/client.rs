@@ -79,7 +79,7 @@ fn require_pinned(url: &str, headers: &HeaderMap) -> Result<(), GmailHttpError> 
 #[derive(Clone)]
 pub struct GmailHttpClient {
     request_timeout: Duration,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     loopback_origin: Option<String>,
 }
 
@@ -88,12 +88,12 @@ impl GmailHttpClient {
     pub fn new(request_timeout: Duration) -> Self {
         Self {
             request_timeout,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             loopback_origin: None,
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn with_loopback(request_timeout: Duration, origin: &str) -> Self {
         let url = Url::parse(origin).expect("loopback origin");
         assert_eq!(url.scheme(), "http");
@@ -106,7 +106,7 @@ impl GmailHttpClient {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn to_loopback(&self, mut request: Request<Bytes>) -> Request<Bytes> {
         if let Some(origin) = &self.loopback_origin {
             let target = request.uri().path_and_query().expect("request target");
@@ -124,7 +124,7 @@ impl GmailHttpClient {
         cancel: &CancellationToken,
     ) -> Result<GmailResponse, GmailHttpError> {
         let request = request(Method::GET, url, headers, Bytes::new())?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let request = self.to_loopback(request);
         self.dispatch_get(request, limit, cancel).await
     }
@@ -175,6 +175,30 @@ impl GmailHttpClient {
         attempt: usize,
         max_retries: usize,
     ) -> Result<GmailResponse, GmailHttpError> {
+        self.mutation_once_inner(request, limit, cancel, attempt, max_retries, false)
+            .await
+    }
+
+    /// Submit a resumable upload request, allowing the protocol's 308 response.
+    pub(crate) async fn upload_once(
+        &self,
+        request: Request<Bytes>,
+        limit: u64,
+        cancel: &CancellationToken,
+    ) -> Result<GmailResponse, GmailHttpError> {
+        self.mutation_once_inner(request, limit, cancel, 0, 0, true)
+            .await
+    }
+
+    async fn mutation_once_inner(
+        &self,
+        request: Request<Bytes>,
+        limit: u64,
+        cancel: &CancellationToken,
+        attempt: usize,
+        max_retries: usize,
+        allow_resume: bool,
+    ) -> Result<GmailResponse, GmailHttpError> {
         if !matches!(
             request.method(),
             &Method::POST | &Method::PUT | &Method::PATCH | &Method::DELETE
@@ -185,7 +209,7 @@ impl GmailHttpClient {
         if cancel.is_cancelled() {
             return Err(GmailHttpError::Cancelled);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let request = self.to_loopback(request);
         let deadline = self.request_timeout.min(Duration::from_secs(30));
         let task = tokio::spawn(async move {
@@ -207,7 +231,9 @@ impl GmailHttpClient {
                                 max_retries,
                             ))
                         })?;
-                if response.status().is_redirection() {
+                if response.status().is_redirection()
+                    && !(allow_resume && response.status().as_u16() == 308)
+                {
                     return Err(GmailHttpError::Mutation(
                         MutationTransportResult::ProviderApiError,
                     ));

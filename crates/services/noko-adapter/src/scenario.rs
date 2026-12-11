@@ -144,6 +144,7 @@ mod tests {
             vec![ScenarioResponse {
                 outcome: Ok(json!("scripted")),
                 usage: Some(json!({"tokens": 2})),
+                interaction: None,
             }],
         )]);
         let now = FakeClock::new(std::time::SystemTime::now().into()).now();

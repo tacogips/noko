@@ -110,13 +110,22 @@ pub fn validate_manifest(m: &Manifest) -> Result<(), Vec<ValidationError>> {
                 fail(&mut e, format!("missing tier rule {b}"));
             }
         }
+        if u.name == "noko-pdf"
+            && !u.tier_forbids.get("noko-pdf-reader").is_some_and(|rules| {
+                ["noko-plugin-pdf-write", "noko-plugin-pdf-cli-full"]
+                    .iter()
+                    .all(|required| rules.iter().any(|rule| rule == required))
+            })
+        {
+            fail(&mut e, "missing required PDF reader tier rules");
+        }
         for f in &u.formulas {
             if !formulas.insert(f.as_str()) || f.to_lowercase().contains("gateway") {
                 fail(&mut e, format!("invalid or duplicate formula {f}"));
             }
         }
     }
-    if units.len() != 24 || bins.len() != 59 || formulas.len() != 58 || casks != 1 {
+    if units.len() != 25 || bins.len() != 61 || formulas.len() != 60 || casks != 1 {
         fail(&mut e, "incorrect catalog counts");
     }
     finish(e)

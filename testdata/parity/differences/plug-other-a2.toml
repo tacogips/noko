@@ -1,0 +1,55 @@
+[[difference]]
+id = "DIFF-P11-OTHER-A2-LIFECYCLE"
+case_ids = ["plug-other-a2-notion-lifecycle", "plug-other-a2-notion-lifecycle-text", "plug-other-a2-resend-lifecycle", "plug-other-a2-resend-lifecycle-text", "plug-other-a2-tiktok-business-lifecycle", "plug-other-a2-tiktok-business-lifecycle-text", "plug-other-a2-web-lifecycle", "plug-other-a2-web-lifecycle-text"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Plugin installation and enablement are Noko lifecycle operations."
+test = "plug-other-a2-notion-lifecycle"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "Listing is empty before install and after uninstall; installed plugin is enabled, disabled, then enabled."
+
+[[difference]]
+id = "DIFF-P11-OTHER-A2-RESOLUTION"
+case_ids = ["plug-plugin-notion-actions-publish-blocks-0a921d5c", "plug-plugin-notion-actions-read-b496e2db", "plug-plugin-notion-actions-write-32b05791", "plug-plugin-notion-commands-notion-reader-c617d24f", "plug-plugin-notion-commands-notion-writer-b6d495d9", "plug-plugin-resend-actions-read-7576e0e5", "plug-plugin-resend-actions-write-c81b40f5", "plug-plugin-resend-commands-resend-reader-b4f6cea1", "plug-plugin-resend-commands-resend-writer-df522e6f", "plug-plugin-web-actions-collect-a0a4b131", "plug-plugin-web-actions-fetch-42a305a9", "plug-plugin-web-actions-rest-0ddf65e1", "plug-plugin-web-actions-strategy-9bda25b9", "plug-plugin-web-commands-web-f6b486f8"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Installed plugin action and command resolution is a Noko CLI surface."
+test = "plug-plugin-notion-actions-publish-blocks-0a921d5c"
+[difference.expected_noko]
+exit = 2
+error_class = ""
+stdout_contract = "literal:"
+
+# PENDING outbound: notion has a fixed API origin (crates/plugins/notion/core/src/lib.rs:10 and transport.rs:31-35).
+# PENDING outbound: resend permits loopback overrides (crates/plugins/resend/core/src/auth.rs:26-45), but the plugin launcher clears step environment (crates/services/noko-plugin/src/launcher/environment.rs:164-179).
+# PENDING outbound: web has no pinned unverifiable-outbound scenario; launcher clears injected environment (crates/services/noko-plugin/src/launcher/environment.rs:164-179).
+
+[[difference]]
+id = "DIFF-P11-OTHER-A2-ADDON"
+case_ids = ["plug-addon-riela-notion-gateway-read-7a13e256", "plug-addon-riela-notion-gateway-write-2ec23757", "plug-addon-riela-web-collect-b90db3e1"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Installed plugin action dispatch and workflow usage use different CLI surfaces."
+test = "plug-addon-riela-notion-gateway-read-7a13e256"
+[difference.expected_noko]
+exit_class = "usage"
+error_class = ""
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-P11-OTHER-A2-STANDALONE"
+case_ids = ["plug-binary-noko-notion-reader-aa14f1d2", "plug-binary-noko-notion-writer-b56cb00e", "plug-tool-noko-notion-reader-1af24742", "plug-tool-noko-notion-writer-e7c91532", "plug-binary-noko-resend-reader-b6faaefa", "plug-binary-noko-resend-writer-448ede53", "plug-tool-noko-resend-reader-e0828113", "plug-tool-noko-resend-writer-a36bdff1", "plug-binary-noko-tiktok-business-reader-b54ae84e", "plug-binary-noko-tiktok-business-writer-2c733f84", "plug-binary-noko-web-4a1ad800", "plug-tool-noko-web-34f209c6"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "These cases exercise installed Noko executable wrappers."
+test = "plug-binary-noko-notion-reader-aa14f1d2"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:"

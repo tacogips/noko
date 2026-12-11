@@ -1,7 +1,7 @@
 # IMPL-03B-CONT Wave 2: Apple Permissions, Calendar/Reminders & Phone Domains
 
 **Plan ID**: `p3b-13c-apple-permissions-calendar-phone`
-**Status**: Ready
+**Status**: In Progress
 **Parent Plan**: `impl-plans/active/p3b-13-apple-macos.md`
 **Depends On**: `["p3b-13a-apple-foundation"]`
 **Design Reference**: `design-docs/specs/design-plugins-social-web-apple.md` (§6.1–§6.2)
@@ -64,8 +64,8 @@ Run in foreground:
 2. `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true cargo clippy -p noko-plugin-apple-permissions -p noko-plugin-apple-calendar -p noko-plugin-apple-phone --all-targets --locked -- -D warnings` -> exit 0.
 3. `CARGO_NET_OFFLINE=true CARGO_TERM_QUIET=true NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p noko-plugin-apple-permissions -p noko-plugin-apple-calendar -p noko-plugin-apple-phone --locked` -> exit 0.
 
-- [ ] `permissions`, `calendar`, and `phone` domain crates implemented (`< 1000` lines/file, `unsafe_code = "forbid"`, zero hidden audio CLI dispatch in `phone`).
-- [ ] All fake-injected domain, windowing, EN/JA AX, RMS, and single-attempt write tests pass under `--locked`; Progress Log updated.
+- [x] `permissions`, `calendar`, and `phone` domain crates implemented (`< 1000` lines/file, `unsafe_code = "forbid"`, zero hidden audio CLI dispatch in `phone`).
+- [x] All fake-injected domain, windowing, EN/JA AX, RMS, and single-attempt write tests pass under `--locked`; Progress Log updated.
 
 ---
 
@@ -73,3 +73,8 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B-CONT` Wave 2.
+
+### Session: 2026-12-03
+- **Status**: Slice implementation and listed completion criteria verified; overall closeout remains in progress because the fresh release build is blocked by missing modules in the concurrently edited notifications crate.
+- **Tests**: Locked offline strict clippy, domain nextest, architecture nextest, formatting, hygiene and freshness passed; evidence is under `target/IMPL-07/evidence/P11-PLUG-APPLE-PCP/`. Release build failed; the smoke test used existing binaries and must be repeated after a successful release build.
+- **Notes**: Calendar cursor checksums detect accidental changes but are not authenticated; bounded search windows require offset-bearing dates, and paging depends on native ordering and half-open filter behavior. Occurrence identity uses the native DTO's start field; a multi-occurrence Series selection without a date is ambiguous. Reminders share the calendar configuration gate.

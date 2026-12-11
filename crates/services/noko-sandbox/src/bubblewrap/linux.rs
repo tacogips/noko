@@ -9,6 +9,7 @@ use noko_fsafe::{FileKind, FsafeError, Identity, OwnerCheck, Root, current_euid}
 use noko_procrun::CommandSpec;
 use rustix::fs::{FileType, Mode, OFlags, fstat, open, openat};
 
+use super::super::resolver_trust::{EntryFacts, TrustRule, system_uid_min, trusted_chain};
 use super::{Access, Mount, build, build_browser, denied, validate_backend};
 use crate::{
     HostPaths, PluginRootAccess, SandboxError, SandboxPolicy, ValidatedPolicy,
@@ -76,7 +77,7 @@ fn prepare_with_filter(
             {
                 return None;
             }
-            let info = trusted_metadata(&physical)?;
+            let info = trusted_metadata(&physical, TrustRule::RootOnly)?;
             (info.is_file() && info.mode() & 0o111 != 0 && info.mode() & 0o6000 == 0)
                 .then_some(physical)
         })
@@ -138,18 +139,17 @@ fn pin_mount(mount: &Mount) -> Result<OwnedFd, SandboxError> {
     Ok(fd)
 }
 
-fn trusted_metadata(path: &Path) -> Option<fs::Metadata> {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if metadata.is_symlink() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-        return None;
-    }
-    path.ancestors()
-        .skip(1)
-        .all(|parent| {
-            fs::symlink_metadata(parent)
-                .is_ok_and(|info| info.is_dir() && info.uid() == 0 && info.mode() & 0o022 == 0)
-        })
-        .then_some(metadata)
+fn trusted_metadata(path: &Path, rule: TrustRule) -> Option<fs::Metadata> {
+    trusted_chain(path, rule, |entry| {
+        let metadata = fs::symlink_metadata(entry).ok()?;
+        let facts = EntryFacts {
+            uid: metadata.uid(),
+            mode: metadata.mode(),
+            is_dir: metadata.is_dir(),
+            is_symlink: metadata.is_symlink(),
+        };
+        Some((facts, metadata))
+    })
 }
 
 fn system_mounts(browser: bool) -> Result<Vec<Mount>, SandboxError> {
@@ -186,7 +186,8 @@ fn system_mounts(browser: bool) -> Result<Vec<Mount>, SandboxError> {
                 "Bubblewrap system entry resolves outside trusted roots",
             ));
         }
-        let metadata = trusted_metadata(&source)
+        let rule = TrustRule::select(&destination, &source, system_uid_min(), current_euid());
+        let metadata = trusted_metadata(&source, rule)
             .ok_or_else(|| denied("Bubblewrap system entry is not trusted"))?;
         if !metadata.is_dir() && !metadata.is_file() {
             return Err(denied("Bubblewrap system entry has an invalid file type"));
@@ -290,6 +291,25 @@ mod tests {
     }
 
     #[test]
+    fn systemd_resolver_target_is_mounted_read_only_and_pinnable() {
+        let destination = Path::new("/etc/resolv.conf");
+        let Ok(source) = fs::canonicalize(destination) else {
+            return;
+        };
+        if !source.starts_with("/run/systemd/resolve") {
+            return;
+        }
+        let mounts = system_mounts(false).unwrap();
+        let mount = mounts
+            .iter()
+            .find(|mount| mount.destination == destination)
+            .unwrap();
+        assert_eq!(mount.source, source);
+        assert!(mount.access == Access::ReadOnly);
+        assert!(pin_mount(mount).is_ok());
+    }
+
+    #[test]
     fn existing_private_runtime_directories_are_revalidated_on_reuse() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -316,6 +336,7 @@ mod tests {
             working_dir,
             read_paths: Vec::new(),
             write_paths: Vec::new(),
+            deny_write_paths: Vec::new(),
             credential_paths: Vec::new(),
             environment: Default::default(),
         };

@@ -146,3 +146,13 @@ Protocol transition invariants are formalized in Lean 4 ([TailcatBotMesh.lean](f
 - Related JSON-RPC Wire Spec: [AcpWire.lean](file:///Users/taco/gits/tacogips/noko/formal/NokoSpec/Protocol/AcpWire.lean)
 - Related Core Lease Spec: [DistributedLeaseFence.lean](file:///Users/taco/gits/tacogips/noko/formal/NokoSpec/Core/DistributedLeaseFence.lean)
 - Related Bot/Pairing Spec: [BotPairingAuth.lean](file:///Users/taco/gits/tacogips/noko/formal/NokoSpec/Services/BotPairingAuth.lean)
+
+## mesh/v2 implementation profile
+
+- **Identity and listeners (EXT-13):** Resolve the stable Tailscale node ID using tailscaled LocalAPI `whois` over the configured Unix socket, inbound before Yamux and outbound by Main; fail closed (3 s timeout, 64 KiB body). Sub binds only configured tailnet IPv4 `100.64.0.0/10` or IPv6 `fd7a:115c:a1e0::/48` and rejects other sources. Main never listens; loopback and static identity are test-only.
+- **Wire (EXT-14):** Each Yamux stream begins with a class byte (1 control, 2 task, 3 artifact), carries one request and one response, then closes. JSON-RPC frames use a u32 big-endian length checked before allocation (default 1 MiB); batches and non-u64 IDs are rejected, and params require epoch. Artifacts have a JSON header followed by exactly the declared bytes, hashed while streaming.
+- **Limits (EXT-15):** MeshLimits allow 4 control and 16 data streams, 64 KiB chunks, 256 MiB artifacts and 8 MiB bundles, with 10 s control write and 30 s handler deadlines. PriorityGate withholds data/artifact permits while control is queued (queues 64/256); excess streams reset.
+- **Errors (EXT-14):** -32700 parse; -32600 invalid request; -32601 method not found; -32602 invalid params; -32000 AuthRequired; -32010 StaleSession; -32011 StaleEpoch; -32012 ConflictingBotAtEpoch; -32013 WrongStreamClass; -32014 FrameTooLarge; -32015 RoleForbidden; -32016 HopLimitExceeded; -32017 PreReady; -32022 UnsupportedVersion.
+- **Epochs (EXT-16):** Each start holds `mesh/node.lock`, increments the persisted epoch and creates a UUID v7 bot ID. A second node fails AlreadyRunning; peer epoch and bot bindings persist before hello. Only Main–Sub pairs are valid.
+- **Durable v2 outboxes:** Main persists DroneCancel and DroneAnswer; Sub persists DroneEscalate and DroneResult until ACK. Progress is best effort. Attempt/epoch fencing and idempotent result commit precede acknowledgement (EXT-07, EXT-12, EXT-22).
+- **Catalog (D25, EXT-23):** The symmetric catalog in §4 is not implemented. Rust implements the unidirectional `MeshDelegation.WireMethod` mesh/v2 catalog; TailcatBotMesh handshake, dispatch, stream budget, heartbeat and outbox models remain applicable.

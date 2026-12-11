@@ -163,6 +163,7 @@ fn real_registered_principal_and_stage_retirement() {
         working_dir: source.clone(),
         read_paths: vec![],
         write_paths: vec![],
+        deny_write_paths: Vec::new(),
         credential_paths: vec![],
         environment: Default::default(),
     };

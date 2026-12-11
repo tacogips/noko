@@ -1,0 +1,41 @@
+# P11-FX-RIELA-FANOUT: security IntendedDifference ratified by
+# D-P11-RIELA-RUNSMOKE (B2b).
+
+[[difference]]
+id = "DIFF-P11-RIELA-FANOUT-READ-ONLY-PROOF"
+case_ids = ["feat-p11-riela-fanout-read-only-proof"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RIELA-RUNSMOKE"
+origin = "P11-FX-RIELA-FANOUT"
+reason = "Security: Noko admits writeOwnership read-only fanout only when every node of the branch chain has a provable read-only sandbox and tool policy, and names the first node and missing proof. Riela 0.3.13 admits a branch node declaring a writable sandbox."
+test = "feat-p11-riela-fanout-read-only-proof"
+[difference.expected_noko]
+exit = 1
+error_class = "stderr-contains:step 'branch' (node 'branch') lacks a read-only proof"
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-P11-ADVISORY-JOIN"
+case_ids = ["feat-p11-riela-fanout-advisory-join"]
+class = "d21-remediation"
+decision_ref = "D-P11-FANOUT-R-ACCEPT"
+origin = "ADVISORY-JOIN"
+reason = "Bucket C IntendedDifference. After an advisory failure on the last branch node Noko stops the branch before the join. Riela 1ef4e014 runs the join inside each branch and again in the parent, so the join executes twice. Verified by advisory_failure_before_the_join_completes_the_branch (crates/core/noko-runner/tests/fanout_change_tracking/advisory_join.rs)."
+test = "feat-p11-riela-fanout-advisory-join"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "The branch completes before the join and the join runs once."
+
+[[difference]]
+id = "DIFF-P11-NODEFILE-READONLY"
+case_ids = ["feat-p11-riela-fanout-nodefile-read-only"]
+class = "d21-remediation"
+decision_ref = "D-P11-FANOUT-R-ACCEPT"
+origin = "NODEFILE-READONLY"
+reason = "Bucket C IntendedDifference with package-side remediation. 15 installed packages whose nodeFile branch agents declare neither a read-only agentSandbox nor an agentToolPolicy are rejected under B2b (read-only external fanout needs a proof). Verified by inline_and_node_file_branches_get_identical_admission (crates/core/noko-runner/tests/fanout_node_file_proof.rs)."
+test = "feat-p11-riela-fanout-nodefile-read-only"
+[difference.expected_noko]
+exit = 1
+error_class = "stderr-contains:lacks a read-only proof"
+stdout_contract = "literal:"

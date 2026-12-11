@@ -567,4 +567,148 @@ theorem exhausted_restarts_never_handover_restart
   have hNotRes : ¬ (rec.restartsUsed < cfg.maxInstanceRestarts) := Nat.not_lt.mpr hRes
   cases hSt : rec.state <;> simp [evaluateMonitorTick, isCleanTerminal, hElig, hNotInt, hNotRes, hSt] at hNotClean ⊢
 
+inductive ApprovalIssuer where
+  | human
+  | policy
+  deriving DecidableEq, Repr
+
+def issuerAdmissible (origin : WorkflowOrigin) (caps : WorkflowCaps) (issuer : ApprovalIssuer) : Bool :=
+  !(origin == .generated && isMutatingWorkflow caps) || issuer == .human
+
+def canExecuteLaunchIssued (plan : ResolvedLaunch) (approval : Option ApprovalToken)
+    (issuer : ApprovalIssuer) : Bool :=
+  canExecuteLaunch plan approval && issuerAdmissible plan.origin plan.caps issuer
+
+theorem generated_mutation_requires_human_issuer (plan : ResolvedLaunch) (tok : ApprovalToken)
+    (issuer : ApprovalIssuer) : plan.origin = .generated → isMutatingWorkflow plan.caps = true →
+    canExecuteLaunchIssued plan (some tok) issuer = true → issuer = .human := by
+  intro ho hm h
+  simp [canExecuteLaunchIssued, issuerAdmissible, ho, hm] at h
+  exact h.2
+
+structure OutputSlot where
+  refId : Nat
+  committed : Bool
+  deriving DecidableEq, Repr
+
+def issueReceipt (issued : List (Nat × Nat)) (droneId attemptId : Nat) (slot : OutputSlot) :
+    Option (List (Nat × Nat)) :=
+  if slot.committed && !issued.contains (droneId, attemptId) then
+    some ((droneId, attemptId) :: issued) else none
+
+theorem receipt_requires_committed_output (issued issued' : List (Nat × Nat))
+    (d a : Nat) (slot : OutputSlot) :
+    issueReceipt issued d a slot = some issued' → slot.committed = true := by
+  intro h
+  unfold issueReceipt at h
+  split at h
+  · rename_i hcond
+    simp only [Bool.and_eq_true] at hcond
+    exact hcond.1
+  · cases h
+
+theorem receipt_issued_at_most_once (issued issued' : List (Nat × Nat))
+    (d a : Nat) (s s' : OutputSlot) :
+    issueReceipt issued d a s = some issued' → issueReceipt issued' d a s' = none := by
+  intro h
+  unfold issueReceipt at h
+  split at h
+  · cases h
+    simp [issueReceipt]
+  · cases h
+
+def authorizeFollowups (store : List StoredOutput) (allowed : List Nat) :
+    List Nat → Option (List StoredOutput)
+  | [] => some []
+  | ref :: refs =>
+      match resolveAuthorizedOutput store allowed ref, authorizeFollowups store allowed refs with
+      | some out, some outs => some (out :: outs)
+      | _, _ => none
+
+theorem followup_refs_all_authorized (store : List StoredOutput) (allowed refs : List Nat)
+    (outs : List StoredOutput) : authorizeFollowups store allowed refs = some outs →
+    ∀ o ∈ outs, o.canonicalTopicId ∈ allowed := by
+  induction refs generalizing outs with
+  | nil =>
+      intro h
+      simp [authorizeFollowups] at h
+      subst outs
+      simp
+  | cons ref refs ih =>
+      intro h
+      simp only [authorizeFollowups] at h
+      cases hr : resolveAuthorizedOutput store allowed ref with
+      | none => simp [hr] at h
+      | some out =>
+          cases ht : authorizeFollowups store allowed refs with
+          | none => simp [hr, ht] at h
+          | some tail =>
+              simp [hr, ht] at h
+              subst outs
+              intro o ho
+              simp only [List.mem_cons] at ho
+              rcases ho with rfl | ho
+              · exact canonical_output_lookup_blocks_unauthorized_topic store allowed ref o hr
+              · exact ih tail ht o ho
+
+/-- vector_bd_01: concrete lifecycle rule. -/
+theorem vector_bd_01 : stepDrone .queued .placed = .starting := by decide
+
+/-- vector_bd_02: concrete lifecycle rule. -/
+theorem vector_bd_02 : stepDrone .starting .firstProgress = .running := by decide
+
+/-- vector_bd_03: concrete lifecycle rule. -/
+theorem vector_bd_03 : stepDrone .running .escalationOpened = .waitingUser := by decide
+
+/-- vector_bd_04: concrete lifecycle rule. -/
+theorem vector_bd_04 : stepDrone .waitingUser .nodeLost = .disconnected := by decide
+
+/-- vector_bd_05: concrete lifecycle rule. -/
+theorem vector_bd_05 : stepDrone .stalled (.watchdogTick ⟨3, 3, 1, 1⟩) = .failedStalled := by decide
+
+/-- vector_bd_06: concrete lifecycle rule. -/
+theorem vector_bd_06 : stepDrone .stalled (.watchdogTick ⟨1, 3, 0, 1⟩) = .stalled := by decide
+
+/-- vector_bd_07: concrete lifecycle rule. -/
+theorem vector_bd_07 : stepDrone .completed .failError = .completed := by decide
+
+/-- vector_bd_08: concrete lifecycle rule. -/
+theorem vector_bd_08 : stepDrone .running .cancelRequested = .cancelling := by decide
+
+/-- vector_bd_09: concrete lifecycle rule. -/
+theorem vector_bd_09 : stepDrone .cancelling .completeOk = .cancelling := by decide
+
+/-- vector_bd_10: concrete lifecycle rule. -/
+theorem vector_bd_10 : stepDrone .disconnected .nodeReconnected = .running := by decide
+
+/-- vector_bd_11: concrete lifecycle rule. -/
+theorem vector_bd_11 : (resolveEscalation ⟨1, 2, .pending⟩ 1 2 3).bind (fun r => resolveEscalation r 1 2 4) = none ∧ resolveEscalation ⟨1, 2, .pending⟩ 1 2 3 = some ⟨1, 2, .answered 3⟩ := by decide
+
+/-- vector_bd_12: concrete lifecycle rule. -/
+theorem vector_bd_12 : canExecuteLaunch ⟨.generated, ⟨true, false, false⟩, true, true, ⟨1, 2, 3, 4, 5⟩⟩ none = false := by decide
+
+/-- vector_bd_13: concrete lifecycle rule. -/
+theorem vector_bd_13 : canExecuteLaunch ⟨.generated, ⟨true, false, false⟩, true, true, ⟨1, 2, 3, 4, 5⟩⟩ (some ⟨⟨1, 2, 3, 4, 5⟩, false⟩) = true := by decide
+
+/-- vector_bd_14: concrete lifecycle rule. -/
+theorem vector_bd_14 : canExecuteLaunch ⟨.generated, ⟨true, false, false⟩, true, true, ⟨1, 2, 3, 4, 5⟩⟩ (some ⟨⟨9, 2, 3, 4, 5⟩, false⟩) = false := by decide
+
+/-- vector_bd_15: concrete lifecycle rule. -/
+theorem vector_bd_15 : canExecuteLaunch ⟨.registered, ⟨false, false, false⟩, true, true, ⟨1, 2, 3, 4, 5⟩⟩ none = true := by decide
+
+/-- vector_bd_16: concrete lifecycle rule. -/
+theorem vector_bd_16 : resolveAuthorizedOutput [⟨1, 2⟩] [3] 1 = none := by decide
+
+/-- vector_bd_17: concrete lifecycle rule. -/
+theorem vector_bd_17 : resolveAuthorizedOutput [⟨1, 2⟩] [2] 1 = some ⟨1, 2⟩ := by decide
+
+/-- vector_bd_18: concrete lifecycle rule. -/
+theorem vector_bd_18 : issueReceipt [] 1 2 ⟨3, false⟩ = none := by decide
+
+/-- vector_bd_19: concrete lifecycle rule. -/
+theorem vector_bd_19 : (issueReceipt [] 1 2 ⟨3, true⟩).bind (fun issued => issueReceipt issued 1 2 ⟨3, true⟩) = none := by decide
+
+/-- vector_bd_20: concrete lifecycle rule. -/
+theorem vector_bd_20 : canExecuteLaunchIssued ⟨.generated, ⟨true, false, false⟩, true, true, ⟨1, 2, 3, 4, 5⟩⟩ (some ⟨⟨1, 2, 3, 4, 5⟩, false⟩) .policy = false := by decide
+
 end NokoSpec.Services.BotDroneLifecycle

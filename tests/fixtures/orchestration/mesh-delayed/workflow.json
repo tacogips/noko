@@ -1,0 +1,40 @@
+{
+  "id": "simple",
+  "nodes": [
+    {
+      "id": "one",
+      "kind": "agent",
+      "agentSandbox": "read-only",
+      "agentToolPolicy": {
+        "preset": "none"
+      }
+    },
+    {
+      "id": "two",
+      "kind": "agent",
+      "agentSandbox": "read-only",
+      "agentToolPolicy": {
+        "preset": "none"
+      }
+    }
+  ],
+  "steps": [
+    {
+      "id": "one",
+      "nodeId": "one"
+    },
+    {
+      "id": "two",
+      "nodeId": "two"
+    }
+  ],
+  "transitions": [
+    {
+      "fromStepId": "one",
+      "target": {
+        "kind": "local",
+        "toStepId": "two"
+      }
+    }
+  ]
+}

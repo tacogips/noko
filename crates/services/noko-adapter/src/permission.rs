@@ -81,7 +81,10 @@ impl Transport for TrackedTransport {
             if let Some(value) = line
                 .as_deref()
                 .and_then(|v| serde_json::from_slice::<Value>(v).ok())
-                && value.get("method").and_then(Value::as_str) == Some("session/request_permission")
+                && matches!(
+                    value.get("method").and_then(Value::as_str),
+                    Some("session/request_permission" | "session/request_question")
+                )
                 && let Some(id) = value.get("id")
             {
                 self.lifetime
@@ -261,11 +264,22 @@ impl ClientHandler for PermissionHandler {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, AcpError>> + Send + 'a>>
     {
         Box::pin(async move {
-            if method != "session/request_permission" {
+            if method != "session/request_permission" && method != "session/request_question" {
                 return Err(AcpError::new(
                     ErrorCode::MethodNotFound,
                     "unsupported request",
                 ));
+            }
+            let mut params = params;
+            if let Some(title) = params.pointer_mut("/toolCall/title")
+                && let Some(text) = title.as_str()
+            {
+                *title = Value::String(self.redactor.redact_str(text));
+            }
+            if let Some(prompt) = params.get_mut("prompt")
+                && let Some(text) = prompt.as_str()
+            {
+                *prompt = Value::String(self.redactor.redact_str(text));
             }
             tokio::select! {
                 () = self.lifetime.cancel.cancelled() => Ok(json!({"outcome":{"outcome":"cancelled"}})),

@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
+pub mod auth;
 pub mod models;
 pub mod oauth;
+pub mod refresh;
 pub mod store;
 
 /// Maximum permitted response size in bytes.
@@ -123,15 +125,48 @@ pub fn parse_timeout(input: &str) -> Result<f64, &'static str> {
     Ok(value)
 }
 
-/// Remove known secret values from a provider reason; public identifiers are not secrets.
-#[must_use]
-pub fn scrub_reason(reason: &str, secrets: &[&str]) -> String {
-    secrets
-        .iter()
-        .filter(|s| !s.is_empty())
-        .fold(reason.to_owned(), |text, secret| {
-            text.replace(secret, "[REDACTED]")
-        })
+/// Remove configured secrets from a provider reason, or fail if safe output
+/// cannot be produced. Public identifiers are not secrets.
+pub fn scrub_reason(
+    reason: &str,
+    secrets: &[&str],
+) -> Result<String, noko_redact::RedactionFailure> {
+    let mut redactor = noko_redact::Redactor::with_min_secret_len(1);
+    let mut patterns = Vec::new();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        redactor.register_exact_secret(*secret);
+        redactor.register_exact_secret(secret.replace(' ', "+"));
+        let form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("", secret)
+            .finish();
+        if let Some(value) = form.strip_prefix('=') {
+            redactor.register_exact_secret(value);
+        }
+        for value in [*secret, form.strip_prefix('=').unwrap_or_default()] {
+            let pattern = regex::RegexBuilder::new(&regex::escape(value))
+                .case_insensitive(true)
+                .build()
+                .map_err(|_| noko_redact::RedactionFailure)?;
+            patterns.push(pattern);
+        }
+    }
+    let mut output = reason.to_owned();
+    for _ in 0..=reason.len().saturating_add(1) {
+        for pattern in &patterns {
+            for found in pattern.find_iter(&output) {
+                redactor.register_exact_secret(found.as_str());
+            }
+        }
+        let next = redactor.scrub_response(&output)?;
+        if patterns.iter().all(|pattern| !pattern.is_match(&next)) {
+            return Ok(next);
+        }
+        if next == output {
+            return Err(noko_redact::RedactionFailure);
+        }
+        output = next;
+    }
+    Err(noko_redact::RedactionFailure)
 }
 
 #[cfg(test)]
@@ -150,9 +185,82 @@ mod tests {
     #[test]
     fn scrub_preserves_public_identifier() {
         assert_eq!(
-            scrub_reason("client-id secret token", &["secret", "token"]),
+            scrub_reason("client-id secret token", &["secret", "token"]).unwrap(),
             "client-id [REDACTED] [REDACTED]"
         );
+    }
+
+    #[test]
+    fn scrub_never_reconstructs_overlapping_or_marker_secrets() {
+        for (input, secrets) in [
+            ("abc", vec!["bc", "a[REDACTED]"]),
+            ("secretsecret", vec!["secret", "REDACTED"]),
+            ("aaaa", vec!["aa", "[REDACTED][REDACTED]"]),
+        ] {
+            assert!(scrub_reason(input, &secrets).is_err());
+        }
+        assert!(scrub_reason("secretsecret", &["secret", "REDACTED"]).is_err());
+        let output = scrub_reason("prefix null 0 1 suffix", &["null", "0", "1"]).unwrap();
+        assert!(
+            ["null", "0", "1"]
+                .iter()
+                .all(|secret| !output.contains(secret))
+        );
+        assert!(scrub_reason("secret", &["secret"]).is_err());
+    }
+
+    #[test]
+    fn scrub_removes_encoded_credentials_and_reaches_fixpoint() {
+        let secret = "a/b c";
+        let output = scrub_reason("prefix a/b c a%2fb%20c a%2fb+c suffix", &[secret]).unwrap();
+        for value in [secret, "a%2fb%20c", "a%2fb+c"] {
+            assert!(!output.contains(value));
+        }
+        assert_eq!(scrub_reason(&output, &[secret]).unwrap(), output);
+    }
+
+    #[test]
+    fn scrub_preserves_case_insensitive_matching() {
+        let output = scrub_reason("prefix SeCrEt suffix", &["secret"]).unwrap();
+        assert!(!output.contains("SeCrEt"));
+        assert_eq!(scrub_reason(&output, &["secret"]).unwrap(), output);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn generated_scrub_reason_overlap_repetition_and_scalars(part in "[qxyz]{2,8}") {
+            let secret = format!("q{part}q");
+            let overlap = &secret[1..];
+            let input = format!("prefix:{secret}{secret}{overlap}:suffix");
+            let output = scrub_reason(&input, &[&secret, overlap]).expect("safe provider response");
+            proptest::prop_assert!(!output.contains(&secret));
+            proptest::prop_assert!(!output.contains(overlap));
+            for scalar in ["null", "0", "1"] {
+                let output = scrub_reason(&format!("prefix:{scalar}{scalar}:suffix"), &[scalar]).expect("safe scalar string");
+                proptest::prop_assert!(!output.contains(scalar));
+            }
+            proptest::prop_assert!(scrub_reason("prefix:REDACTED:suffix", &["REDACTED"]).is_err());
+        }
+    }
+    proptest::proptest! {
+        #[test]
+        fn scrub_repeated_and_adjacent_secrets_is_safe(secret in "[a-z]{2,12}") {
+            let input = format!("prefix {secret}{secret} suffix");
+            let result = scrub_reason(&input, &[&secret]);
+            if "[redacted]".contains(&secret) {
+                proptest::prop_assert!(result.is_err());
+                return Ok(());
+            }
+            let output = result.expect("safe response must scrub");
+            proptest::prop_assert!(!output.contains(&secret));
+            proptest::prop_assert_eq!(scrub_reason(&output, &[&secret]).unwrap(), output);
+        }
+    }
+
+    #[test]
+    fn case_insensitive_marker_collision_fails_closed() {
+        assert!(scrub_reason("prefix ctct suffix", &["ct"]).is_err());
+        assert!(scrub_reason("prefix xyxy suffix", &["xy"]).is_ok());
     }
 
     #[test]

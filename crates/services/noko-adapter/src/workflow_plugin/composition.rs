@@ -18,7 +18,7 @@ use noko_session::{
 use noko_workflow::model::WorkflowId;
 
 use super::{
-    BuiltinWorkflow,
+    AuthenticatedOwner, BuiltinWorkflow,
     cache::CacheBuiltinWorkflow,
     data::{DataBuiltinWorkflow, DataConfigProvider},
     discovery::{DiscoveryBuiltinWorkflow, DiscoveryCredentials, FixedExa},
@@ -36,14 +36,13 @@ pub struct OwnerRoot(PathBuf);
 
 impl OwnerRoot {
     /// Create the private storage root for a nonempty authenticated identity.
-    pub fn new(root: &std::path::Path, owner: &str) -> Result<Self, noko_fsafe::FsafeError> {
-        // Reject absent identities before any storage can be created.
-        if owner.is_empty() {
-            return Err(noko_fsafe::FsafeError::InvalidPath);
-        }
+    pub fn new(
+        root: &std::path::Path,
+        owner: &AuthenticatedOwner,
+    ) -> Result<Self, noko_fsafe::FsafeError> {
         let path = root
             .join(".noko/host-state/owners")
-            .join(noko_memory::digest::sha256_hex(owner.as_bytes()));
+            .join(noko_memory::digest::sha256_hex(owner.as_str().as_bytes()));
         noko_fsafe::ensure_private_dir(&path, &Default::default())?;
         Ok(Self(path))
     }
@@ -482,5 +481,18 @@ impl<F: GuardedFetch + Sync, B: BrowserBridge + Sync> BuiltinWorkflow for Builti
             data.execute_for_workflow(id, request, authored, workflow_id)
                 .await
         })
+    }
+}
+
+#[cfg(test)]
+mod owner_layout_tests {
+    use super::*;
+    #[test]
+    fn owner_root_layout_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let owner = AuthenticatedOwner::for_test("test-owner");
+        let actual = OwnerRoot::new(&root_path, &owner).unwrap();
+        assert_eq!(actual.as_path(), root_path.join(".noko/host-state/owners/6ac7d958de501c93a3300a8551c85a0fadf2637b60d8d7da425459137862fdcb"));
     }
 }

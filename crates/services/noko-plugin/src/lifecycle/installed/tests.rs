@@ -62,7 +62,13 @@ fn check_recovery(boundary: Interruption) {
             let live = identity_at(&installed, id.as_str())?;
             let (container, mut operation) =
                 start(scope, &installed, &id, Some(before.clone()), live)?;
-            let (stage, _) = lifecycle.stage(&header, &container, InstallOptions::default())?;
+            let (stage, _, _) = lifecycle.stage(
+                &header,
+                &container,
+                InstallOptions::default(),
+                after.root_path(),
+                snapshot,
+            )?;
             operation.change = Change::Ready {
                 after: Some(Box::new(after.clone())),
                 stage: Some(stage),
@@ -87,6 +93,53 @@ fn check_recovery(boundary: Interruption) {
             Ok(())
         })
         .unwrap();
+
+    // A stale journal from the simulated crash must not impose a lock deadline.
+    // Recovery runs while the unrelated reader waits, before it can observe state.
+    if matches!(boundary, Interruption::OldInBackup) {
+        use std::{sync::mpsc, thread, time::Duration};
+        let path = store.path().to_path_buf();
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            let store = PluginStore::open(&path).unwrap();
+            store
+                .update_installed(|scope, snapshot| -> Result<_, LifecycleError> {
+                    held_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    let installed = open_installed(scope)?;
+                    journal::recover(scope, &installed, snapshot, store.path())
+                })
+                .unwrap();
+        });
+        held_rx.recv().unwrap();
+        let path = store.path().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            tx.send(PluginStore::open(&path).and_then(|store| store.read()))
+                .unwrap();
+        });
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(2300)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+                .get(&id),
+            Some(&before)
+        );
+        writer.join().unwrap();
+        reader.join().unwrap();
+        assert_eq!(
+            fs::read(before.root_path().join("run")).unwrap(),
+            b"previous installed fixture"
+        );
+        assert!(!store.path().join(INSTALLED_JOURNAL).exists());
+        return;
+    }
 
     let reopened = PluginStore::open(store.path()).unwrap();
     assert!(matches!(
@@ -274,7 +327,7 @@ fn reinstall_prepares_data_after_recovering_a_committed_purge() {
         Err(RegistryError::PendingInstalledTransaction)
     ));
     let reinstalled = lifecycle
-        .replace_admitted(&header, None, when, InstallOptions::default())
+        .replace_admitted(&header, None, when, InstallOptions::default(), None)
         .unwrap();
 
     for path in [

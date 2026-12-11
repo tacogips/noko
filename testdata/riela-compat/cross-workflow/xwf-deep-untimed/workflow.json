@@ -1,0 +1,36 @@
+{
+  "workflowId": "xwf-deep-untimed",
+  "description": "Synthetic cross-workflow fixture",
+  "defaults": {
+    "maxLoopIterations": 2,
+    "nodeTimeoutMs": 60000
+  },
+  "entryStepId": "open",
+  "nodes": [
+    {
+      "id": "open",
+      "nodeFile": "nodes/node-open.json"
+    },
+    {
+      "id": "done",
+      "nodeFile": "nodes/node-done.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "open",
+      "nodeId": "open",
+      "transitions": [
+        {
+          "toStepId": "start",
+          "toWorkflowId": "xwf-untimed-caller",
+          "resumeStepId": "done"
+        }
+      ]
+    },
+    {
+      "id": "done",
+      "nodeId": "done"
+    }
+  ]
+}

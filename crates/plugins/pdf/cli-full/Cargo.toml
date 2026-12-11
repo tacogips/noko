@@ -1,0 +1,20 @@
+[package]
+name = "noko-plugin-pdf-cli-full"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+noko-plugin-pdf-cli = { path = "../cli" }
+noko-plugin-pdf-core = { path = "../core" }
+noko-plugin-pdf-write = { path = "../write" }
+serde_json = { workspace = true }
+noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
+
+[dev-dependencies]
+tempfile = { workspace = true }

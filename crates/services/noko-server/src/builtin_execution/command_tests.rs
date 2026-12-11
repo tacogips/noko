@@ -142,6 +142,7 @@ fn fixture() -> (
         )]
         .into(),
         command: Some(CommandPorts {
+            media_runner: None,
             runner: runner.clone(),
             pool: Arc::new(
                 noko_sandbox::AdmissionPool::new(
@@ -536,9 +537,14 @@ mod home_assistant_tests;
 #[path = "command_tests/apple_say_smoke.rs"]
 mod apple_say_smoke;
 
+#[cfg(target_os = "linux")]
 #[path = "command_tests/audio_dispatch_tests.rs"]
 mod audio_dispatch_tests;
+#[cfg(target_os = "linux")]
+#[path = "command_tests/media_container_fixture.rs"]
+mod media_container_fixture;
 #[path = "command_tests/video_dispatch_tests.rs"]
+#[cfg(target_os = "linux")]
 mod video_dispatch_tests;
 
 #[cfg(target_os = "macos")]

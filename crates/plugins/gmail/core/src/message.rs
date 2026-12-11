@@ -31,6 +31,8 @@ pub enum MessageError {
     Status,
     #[error("invalid Gmail message response")]
     InvalidResponse,
+    #[error(transparent)]
+    Redaction(#[from] noko_redact::RedactionFailure),
 }
 
 /// Build the only supported message request, with an explicit field mask.

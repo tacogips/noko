@@ -87,6 +87,13 @@ pub trait OsaRunner: Send + Sync {
         &'a self,
         script: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<String, OsaError>> + Send + 'a>>;
+    fn run_with_timeout<'a>(
+        &'a self,
+        script: &'a str,
+        _timeout: std::time::Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<String, OsaError>> + Send + 'a>> {
+        self.run(script)
+    }
     fn run_with_evidence<'a>(
         &'a self,
         script: &'a str,
@@ -129,18 +136,29 @@ impl OsaRunner for SystemOsaRunner {
         &'a self,
         script: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<OsaOutput, OsaError>> + Send + 'a>> {
+        self.run_evidence_timeout(script, std::time::Duration::from_secs(30))
+    }
+    fn run_with_timeout<'a>(
+        &'a self,
+        script: &'a str,
+        timeout: std::time::Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<String, OsaError>> + Send + 'a>> {
+        Box::pin(async move { Ok(self.run_evidence_timeout(script, timeout).await?.stdout) })
+    }
+}
+
+impl SystemOsaRunner {
+    fn run_evidence_timeout<'a>(
+        &'a self,
+        script: &'a str,
+        timeout: std::time::Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<OsaOutput, OsaError>> + Send + 'a>> {
         #[cfg(target_os = "macos")]
         {
-            use noko_procrun::{CommandSpec, ProcessRunner, SystemProcessRunner};
+            use noko_procrun::{ProcessRunner, SystemProcessRunner};
             use tokio_util::sync::CancellationToken;
             Box::pin(async move {
-                let mut spec = CommandSpec::new("/usr/bin/osascript");
-                spec.args = vec!["-l".into(), "JavaScript".into(), "-e".into(), script.into()];
-                spec.inherit_env = false;
-                spec.stdout_limit = Some(1024 * 1024);
-                spec.stderr_limit = Some(1024 * 1024);
-                spec.output_limit = Some(2 * 1024 * 1024);
-                spec.deadline = Some(chrono::Utc::now() + chrono::Duration::seconds(30));
+                let spec = osa_spec(script, timeout);
                 let output = SystemProcessRunner
                     .run(spec, CancellationToken::new())
                     .await?;
@@ -168,15 +186,47 @@ impl OsaRunner for SystemOsaRunner {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = script;
+            let _ = (script, timeout);
             Box::pin(async { Err(AppleError::PlatformUnavailable.into()) })
         }
     }
 }
 
+#[cfg(target_os = "macos")]
+fn osa_spec(script: &str, timeout: std::time::Duration) -> noko_procrun::CommandSpec {
+    let mut spec = noko_procrun::CommandSpec::new("/usr/bin/osascript");
+    spec.args = vec!["-l".into(), "JavaScript".into(), "-e".into(), script.into()];
+    spec.inherit_env = false;
+    spec.stdout_limit = Some(1024 * 1024);
+    spec.stderr_limit = Some(1024 * 1024);
+    spec.output_limit = Some(2 * 1024 * 1024);
+    spec.deadline = Some(
+        chrono::Utc::now()
+            + chrono::Duration::from_std(timeout.clamp(
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(180),
+            ))
+            .expect("bounded timeout"),
+    );
+    spec
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn command_spec_clamps_deadline() {
+        for (input, expected) in [(0, 1), (30, 30), (130, 130), (999, 180)] {
+            let before = chrono::Utc::now();
+            let spec = osa_spec("1", std::time::Duration::from_secs(input));
+            let after = chrono::Utc::now();
+            let deadline = spec.deadline.unwrap();
+            assert!(deadline >= before + chrono::Duration::seconds(expected));
+            assert!(deadline <= after + chrono::Duration::seconds(expected));
+        }
+    }
 
     #[test]
     fn classification_requires_pre_marker_evidence() {

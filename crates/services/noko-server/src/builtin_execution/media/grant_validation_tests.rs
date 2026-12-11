@@ -140,6 +140,7 @@ fn fixture() -> (
         )]
         .into(),
         command: Some(CommandPorts {
+            media_runner: None,
             runner: runner.clone(),
             pool: Arc::new(
                 noko_sandbox::AdmissionPool::new(
@@ -353,6 +354,7 @@ async fn apple_container_server_grant_binds_then_rejects_before_spawn() {
         working_dir: root.join("work"),
         read_paths: vec![],
         write_paths: vec![],
+        deny_write_paths: Vec::new(),
         credential_paths: vec![],
         environment: Default::default(),
     };

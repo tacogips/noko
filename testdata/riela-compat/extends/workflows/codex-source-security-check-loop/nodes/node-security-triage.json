@@ -1,0 +1,16 @@
+{
+  "id": "security-triage",
+  "description": "Reduce parallel source-review evidence and deterministic scanner output.",
+  "executionBackend": "codex-agent",
+  "model": "gpt-5.6-sol",
+  "modelFreeze": false,
+  "promptTemplateFile": "prompts/security-triage.md",
+  "variables": {},
+  "output": {
+    "description": "Return complete fanout coverage plus deduplicated high, medium, and low findings with fixes and verification.",
+    "jsonSchema": {
+      "type": "object"
+    }
+  },
+  "agentSandbox": "workspace-write"
+}

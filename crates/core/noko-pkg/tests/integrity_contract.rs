@@ -715,3 +715,23 @@ fn action_digest_coverage_checks_root_executables_and_filesystem_aliases() {
         assert_action_mismatch(&root, unicode.digest(), decomposed_name);
     }
 }
+
+#[test]
+fn inspection_identifies_a_derived_workflow_without_resolving_its_parent() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("package");
+    fs::create_dir_all(root.join("flows/derived")).unwrap();
+    fs::write(
+        root.join("flows/derived/workflow.json"),
+        br#"{"workflowId":"derived","extends":{"workflowId":"base-elsewhere"}}"#,
+    )
+    .unwrap();
+    write_current(&root, &stamp(), json!(["derived"]));
+    let pinned = Root::open(&root, true, None).unwrap();
+    let view = inspect_pinned_package(&pinned)
+        .unwrap()
+        .registry_view(None)
+        .unwrap();
+    assert_eq!(view.workflows.len(), 1);
+    assert_eq!(view.workflows[0].id, "derived");
+}

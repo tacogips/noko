@@ -1,0 +1,108 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-typesafe-cancellation",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 1,
+        "exit_class": "failure",
+        "stdout": "{\"error\":\"CancellationError()\",\"exitCode\":1,\"failureKind\":\"cancelled\",\"persistedSession\":true,\"sessionId\":\"synthetic-agent-session-1\",\"sessionStore\":\"${case_tmp}\\/sessions\",\"status\":\"failed\",\"target\":\"synthetic-agent\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "error": "CancellationError()",
+            "exitCode": 1,
+            "failureKind": "cancelled",
+            "persistedSession": true,
+            "sessionId": "synthetic-agent-session-1",
+            "sessionStore": "${case_tmp}/sessions",
+            "status": "failed",
+            "target": "synthetic-agent"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "[{\"currentStepId\":\"main-worker\",\"executionCount\":1,\"failureKind\":\"cancelled\",\"rootSessionId\":\"synthetic-agent-session-1\",\"sessionId\":\"synthetic-agent-session-1\",\"sessionStore\":\"${case_tmp}\\/sessions\",\"status\":\"cancelled\",\"updatedAt\":\"2026-12-10T05:26:22Z\",\"workflowName\":\"synthetic-agent\"}]\n",
+        "stderr": "",
+        "events": [
+          [
+            {
+              "currentStepId": "main-worker",
+              "executionCount": 1,
+              "failureKind": "cancelled",
+              "rootSessionId": "synthetic-agent-session-1",
+              "sessionId": "synthetic-agent-session-1",
+              "sessionStore": "${case_tmp}/sessions",
+              "status": "cancelled",
+              "updatedAt": "2026-12-10T05:26:22Z",
+              "workflowName": "synthetic-agent"
+            }
+          ]
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "runtime-records/.riela/runtime-schema.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "runtime-records/execution-locks/synthetic-agent-session-1.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "runtime-records/runtime-message-log.sqlite": "892bf4a213477943828050f798ee2da8936353c32aee760894e67fd5d712620e",
+          "runtime-records/runtime-message-log.sqlite-shm": "fd4c9fda9cd3f9ae7c962b0ddf37232294d55580e1aa165aa06129b8549389eb",
+          "runtime-records/runtime-message-log.sqlite-wal": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

@@ -1,0 +1,1 @@
+{"mode": "strict", "nodes": {"agent": [{"output": {"kind": "Task", "archetype": "code-task", "workflow_hint": null, "generate": false, "followup_of": [], "needs_mutation": true}, "delayMs": 8000}]}, "turns": {"route": {"kind": "Task", "archetype": "code-task", "workflow_hint": null, "generate": false, "followup_of": [], "needs_mutation": true}}}

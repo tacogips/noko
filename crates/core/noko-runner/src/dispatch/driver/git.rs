@@ -1,11 +1,12 @@
 //! Git finalization is dispatched only with an exact durable runner reservation.
 use super::{DispatchDriver, DispatchNode, fanout_join_context, plugin_node, validate_route};
 use crate::{
+    attempt::TeardownResult,
     dispatch::plugin::operation_id,
     runner::execution::{StagedStepOutput, StepFailure},
 };
 use noko_session::{
-    ExecutionId, GitAttemptRecord, GitAttemptRequest, GitDisposition, GitRoute,
+    ExecutionId, FailureKind, GitAttemptRecord, GitAttemptRequest, GitDisposition, GitRoute,
     PluginAuthoredContext, PluginDispatchContext, PluginExecutionIdentity, PluginExecutionRequest,
     SessionSnapshot,
 };
@@ -28,6 +29,19 @@ pub(super) fn route(step: &ValidatedStep) -> Option<GitRoute> {
         "noko/git-publish-branch" => Some(GitRoute::Publish),
         _ => None,
     }
+}
+
+/// Whether the host can cancel this git route and prove its processes stopped.
+pub(super) fn cancellable(driver: &DispatchDriver, step: &ValidatedStep) -> bool {
+    let (Some(_), Some(target)) = (route(step), step.plugin_target.as_ref()) else {
+        return false;
+    };
+    matches!(
+        driver.nodes.get(&step.step.node_id),
+        Some(DispatchNode::Plugin { .. })
+    ) && driver.plugin_executor.as_ref().is_some_and(|executor| {
+        executor.supports_step_timeout(&driver.workflow.definition.authored().id, target)
+    })
 }
 
 fn authored<'a>(
@@ -166,6 +180,7 @@ pub(super) async fn execute(
                 .map_err(|e| failure(e.to_string()))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let cancelled = cancel.clone();
     let execution = PluginExecutionRequest {
         operation_id: operation_id(
             snapshot.session_id.as_str(),
@@ -187,14 +202,37 @@ pub(super) async fn execute(
         execution_identity: Some(&identity),
         fanout_join: fanout_join_context(snapshot, &step.step.id),
     };
-    let outcome = executor
+    let result = executor
         .execute_git_finalization(target, &execution, authored(kind)?, context, record)
-        .await
-        .map_err(|e| failure(e.to_string()))?;
-    if matches!(outcome.disposition, GitDisposition::NoEffect) {
+        .await;
+    if cancellable(driver, step) && cancelled.is_cancelled() {
+        // A cancelled attempt never publishes. The runner keeps it ambiguous
+        // unless the host proves that every git process stopped.
+        let verified =
+            executor.step_teardown_verified(&driver.workflow.definition.authored().id, target);
+        return Err(StepFailure {
+            kind: FailureKind::Cancelled,
+            message: match result {
+                Err(error) => error.to_string(),
+                Ok(_) => "git operation finished as it was cancelled".into(),
+            },
+            rerun_restart: None,
+            teardown: Some(if verified {
+                TeardownResult::Verified
+            } else {
+                TeardownResult::Unverified
+            }),
+        });
+    }
+    let outcome = result.map_err(|e| failure(e.to_string()))?;
+    // A host's refusal reason travels to the failure message, never to output.
+    let refusal = outcome.output.get("refusal").filter(|v| v.is_string());
+    if matches!(outcome.disposition, GitDisposition::NoEffect)
+        || (matches!(outcome.disposition, GitDisposition::Ambiguous) && refusal.is_some())
+    {
         return Ok((
             StagedStepOutput {
-                accepted_output: serde_json::Value::Null,
+                accepted_output: refusal.cloned().unwrap_or_default(),
                 pending_route_publication: serde_json::Value::Null,
             },
             outcome.disposition,

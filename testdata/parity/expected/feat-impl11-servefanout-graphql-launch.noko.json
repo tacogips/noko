@@ -1,0 +1,5 @@
+{
+  "/steps/2/api_responses/0/body/errors/0/extensions/code": {
+    "const": "external_callee_unauthorized"
+  }
+}

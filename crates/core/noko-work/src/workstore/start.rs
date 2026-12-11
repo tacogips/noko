@@ -109,6 +109,103 @@ pub fn apply_human_full_rerun(
     })
 }
 
+/// Apply a human terminal decision to the latest reconciled attempt.
+/// Acceptance is admitted only when all recorded completion requirements are met.
+pub fn apply_human_terminal_decision(
+    tx: &Tx<'_>,
+    expected_version: u64,
+    decision: &Decision,
+) -> Result<(), TransitionError> {
+    atomic(tx, || {
+        let conn = tx.connection();
+        let mut task = load_task(conn, decision.task_id.as_str())?;
+        if task.version != expected_version
+            || task.state != TaskState::NeedsDecision
+            || decision.producer != DecisionProducer::Human
+            || !matches!(
+                decision.kind,
+                DecisionKind::Accept | DecisionKind::Reject { .. }
+            )
+        {
+            return Err(TransitionError::Conflict);
+        }
+        let attempt = load_attempt(
+            conn,
+            decision
+                .attempt_id
+                .as_ref()
+                .ok_or(TransitionError::Conflict)?
+                .as_str(),
+        )?;
+        let latest: bool = conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM work_attempts WHERE task_id=?1 AND ((generation>=?2 AND attempt_id<>?3) OR state IN ('prepared','running'))) AND NOT EXISTS(SELECT 1 FROM work_leases l JOIN work_attempts a ON a.session_id=l.session_id WHERE a.task_id=?1 AND l.state='active') AND NOT EXISTS(SELECT 1 FROM work_pending_reservations WHERE task_id=?1 AND consumed=0) AND NOT EXISTS(SELECT 1 FROM work_cancellations WHERE session_id=?4 AND (pending!=0 OR pending_handover!=0))",
+            params![task.id.as_str(), num(attempt.generation)?, attempt.id.as_str(), attempt.session_id], |r| r.get(0),
+        ).map_err(backend)?;
+        if !latest
+            || attempt.task_id != task.id
+            || attempt.state != AttemptState::Reconciled
+            || attempt.superseded_by_fence != Some(task.fence)
+        {
+            return Err(TransitionError::Conflict);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for evidence in &decision.caused_by {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_evidence WHERE id=?1 AND task_id=?2 AND session_id=?3)",
+                params![evidence.as_str(), task.id.as_str(), attempt.session_id], |row| row.get(0),
+            ).map_err(backend)?;
+            if !exists || !seen.insert(evidence.as_str()) {
+                return Err(TransitionError::Conflict);
+            }
+        }
+        let recorded = terminal_policy::recorded(tx, &task, &attempt)?;
+        if matches!(decision.kind, DecisionKind::Accept) {
+            let session_id =
+                noko_session::SessionId::new(attempt.session_id.clone()).map_err(backend)?;
+            let snapshot = noko_store_sqlite::session::load(tx, &session_id).map_err(backend)?;
+            if !terminal_policy::guard_evidence(tx, &task, &attempt, &snapshot, &recorded)?
+                .is_clear()
+            {
+                return Err(TransitionError::Conflict);
+            }
+        }
+        let completion = attempt
+            .outcome
+            .as_ref()
+            .map(|outcome| {
+                crate::decide::completion::evaluate_completion(
+                    &task.completion,
+                    outcome,
+                    &recorded.ledger,
+                )
+            })
+            .unwrap_or(crate::decide::completion::CompletionVerdict::Unmet(vec![]));
+        let projection =
+            crate::decide::applier::apply_decision(decision, &task, Some(&attempt), &completion)
+                .map_err(|_| TransitionError::Conflict)?;
+        conn.execute(
+            "INSERT INTO work_decisions(id,task_id,session_id,payload_json) VALUES(?1,?2,?3,?4)",
+            params![
+                decision.id.as_str(),
+                task.id.as_str(),
+                attempt.session_id,
+                serde_json::to_string(decision).map_err(backend)?
+            ],
+        )
+        .map_err(backend)?;
+        let application = json!({"attemptId":attempt.id.as_str(),"taskId":task.id.as_str(),"fromVersion":task.version,"toVersion":advance(task.version)?});
+        conn.execute(
+            "INSERT INTO work_decision_applications(decision_id,payload_json) VALUES(?1,?2)",
+            params![decision.id.as_str(), application.to_string()],
+        )
+        .map_err(backend)?;
+        let (version, fence) = (task.version, task.fence);
+        task.version = advance(version)?;
+        task.state = projection.state;
+        update_task(conn, &task, version, fence)
+    })
+}
+
 /// Reserve and launch an attempt and create its exact claimed session atomically.
 /// Repeats currently require a persisted full-rerun decision; other entries fail closed.
 pub fn reserve_and_admit(tx: &Tx<'_>, input: StartInput<'_>) -> Result<Attempt, TransitionError> {
@@ -403,4 +500,92 @@ pub fn reserve_and_admit(tx: &Tx<'_>, input: StartInput<'_>) -> Result<Attempt, 
         .map_err(backend)?;
         load_attempt(conn, attempt.id.as_str())
     })
+}
+
+#[cfg(test)]
+mod human_terminal_tests {
+    use super::*;
+    use crate::{enums::AttemptState, ids::IntentId, task::Task, workstore::schema};
+    use rusqlite::TransactionBehavior;
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_checks_version_and_records_transition_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut db = noko_store_sqlite::schema::open(&root).unwrap();
+        let txn = db
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let tx = Tx::new(&txn);
+        schema::initialize(&tx, &root.join("runtime-message-log.sqlite")).unwrap();
+        txn.execute("INSERT INTO work_intents VALUES('intent','{}')", [])
+            .unwrap();
+        let mut task = Task::new(
+            TaskId::new("task").unwrap(),
+            IntentId::new("intent").unwrap(),
+            "title".into(),
+            "instruction".into(),
+        );
+        task.state = TaskState::NeedsDecision;
+        task.version = 3;
+        task.fence = 2;
+        txn.execute(
+            "INSERT INTO work_tasks VALUES('task','intent',3,2,'needsDecision',?1)",
+            [serde_json::to_string(&task).unwrap()],
+        )
+        .unwrap();
+        let attempt = Attempt {
+            id: AttemptId::new("attempt").unwrap(),
+            task_id: task.id.clone(),
+            generation: 1,
+            session_id: "session".into(),
+            entry: AttemptEntry::Start,
+            lineage: None,
+            isolation: None,
+            state: AttemptState::Reconciled,
+            outcome: None,
+            launch: None,
+            judged_attempt_id: None,
+            takeover_lineage: None,
+            superseded_by_fence: Some(2),
+        };
+        txn.execute("INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,payload_json,superseded_by_fence) VALUES('session','attempt','task','reconciled',1,?1,2)", [serde_json::to_string(&attempt).unwrap()]).unwrap();
+        let decision = Decision {
+            id: DecisionId::new("decision").unwrap(),
+            task_id: task.id.clone(),
+            attempt_id: Some(attempt.id),
+            producer: DecisionProducer::Human,
+            kind: DecisionKind::Reject {
+                reason: "reject".into(),
+            },
+            reason: "human".into(),
+            caused_by: vec![],
+            created_at: Utc::now(),
+        };
+        assert!(apply_human_terminal_decision(&tx, 2, &decision).is_err());
+        assert_eq!(
+            txn.query_row("SELECT count(*) FROM work_decisions", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        apply_human_terminal_decision(&tx, 3, &decision).unwrap();
+        assert_eq!(
+            txn.query_row("SELECT state FROM work_tasks WHERE id='task'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            "failed"
+        );
+        assert_eq!(
+            txn.query_row("SELECT count(*) FROM work_decision_applications", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
 }

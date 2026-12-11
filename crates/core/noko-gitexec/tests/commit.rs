@@ -332,3 +332,120 @@ fn branch_moved_is_durable_even_if_head_is_reset() {
     ));
     assert_eq!(fake.advances, 0);
 }
+
+#[test]
+fn real_commit_preserves_dash_and_comma_filenames() {
+    use noko_clock::Clock;
+    use noko_gitexec::{
+        GitInvocation, GitStateRoot, PreparePolicy, RepositoryIdentity, TrustedGitExecutable,
+        prepare_commit,
+    };
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let (temp, _) = fixture();
+    let repo = temp.path().join("work");
+    std::fs::create_dir(&repo).unwrap();
+    let git = Path::new("/usr/bin/git");
+    let setup = |args: &[&str]| {
+        let output = Command::new(git)
+            .args(args)
+            .current_dir(&repo)
+            .env_clear()
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    setup(&["init", "-q"]);
+    std::fs::write(repo.join("initial"), b"initial").unwrap();
+    setup(&["add", "--", "initial"]);
+    setup(&["commit", "-qm", "initial"]);
+    let names = ["-notes.md", "notes,2026.md", "-notes,2026.md"];
+    for name in names {
+        std::fs::write(repo.join(name), name).unwrap();
+    }
+
+    let executable = TrustedGitExecutable::admit(git).unwrap();
+    let bootstrap = FinalizationStore::open(&temp.path().join("discovery"), &repo, &[]).unwrap();
+    let hooks = bootstrap.empty_hooks().unwrap();
+    let deadline = noko_clock::SystemClock.now() + std::time::Duration::from_secs(30);
+    let mut run = |spec: noko_procrun::CommandSpec| {
+        let mut command = Command::new(git);
+        command
+            .args(&spec.args)
+            .env_clear()
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "")
+            .envs(spec.env)
+            .current_dir(spec.dir.unwrap());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        if spec.stdin.is_some() {
+            command.stdin(Stdio::piped());
+        }
+        let mut child = command.spawn().unwrap();
+        if let Some(input) = spec.stdin {
+            child.stdin.take().unwrap().write_all(&input).unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        if !output.status.success() {
+            eprintln!(
+                "git {:?}: {}",
+                spec.args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(noko_procrun::RunResult {
+            stdout: output.stdout,
+            stderr: output.stderr,
+            exit_code: output.status.code().unwrap_or(1),
+            ..Default::default()
+        })
+    };
+    let repository =
+        RepositoryIdentity::discover(&repo, &executable, &hooks, deadline, &mut run).unwrap();
+    let state = GitStateRoot::open(&temp.path().join("git-state"), &[]).unwrap();
+    let store = state.store(&repository, &[]).unwrap();
+    let hooks = store.empty_hooks().unwrap();
+    let invocation = GitInvocation {
+        git: &executable,
+        repository: &repository,
+        empty_hooks: &hooks,
+        store: &store,
+        deadline,
+    };
+    let input = CommitInput {
+        files: names.into_iter().map(str::to_owned).collect(),
+        message: "test".into(),
+    };
+    let (journal, _) = prepare_commit(
+        &invocation,
+        &store,
+        &binding(1),
+        &input,
+        &"a".repeat(32),
+        &PreparePolicy {
+            verified_owner_noreply: None,
+            environment: &[],
+        },
+        &mut run,
+    )
+    .unwrap();
+    let tree = setup(&["ls-tree", "--name-only", "-z", &journal.candidate]);
+    let entries: Vec<_> = tree.split(|b| *b == 0).collect();
+    for name in names {
+        assert!(entries.contains(&name.as_bytes()), "missing {name}");
+    }
+}

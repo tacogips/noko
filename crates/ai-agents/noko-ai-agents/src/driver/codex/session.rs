@@ -302,37 +302,33 @@ impl CodexSession {
             }
             conn.notify("initialized", json!({}))
                 .map_err(|e| transport(e.message))?;
-            let reply = if let Some(id) = &self.thread {
-                call(
-                    &conn,
-                    "thread/resume",
-                    json!({"threadId":id,"excludeTurns":true}),
-                )
-                .await?
-            } else {
-                let t = &self.translation.thread;
-                let mut params = json!({"ephemeral":t.ephemeral});
-                let obj = params
-                    .as_object_mut()
-                    .ok_or_else(|| transport("invalid thread parameters"))?;
-                if let Some(v) = t.model.as_ref().or(self.config.model.as_ref()) {
-                    obj.insert("model".into(), json!(v));
-                }
-                if let Some(v) = t
-                    .cwd
-                    .as_deref()
-                    .or_else(|| self.config.working_dir.as_ref().and_then(|p| p.to_str()))
-                {
-                    obj.insert("cwd".into(), json!(v));
-                }
-                if let Some(v) = &t.sandbox {
-                    obj.insert("sandbox".into(), json!(v));
-                }
-                if let Some(v) = &t.approval_policy {
-                    obj.insert("approvalPolicy".into(), json!(v));
-                }
-                call(&conn, "thread/start", params).await?
+            // A resumed thread takes the same authored restrictions as a new
+            // one; otherwise it would run with whatever it was created with.
+            let t = &self.translation.thread;
+            let (method, mut params) = match &self.thread {
+                Some(id) => ("thread/resume", json!({"threadId":id,"excludeTurns":true})),
+                None => ("thread/start", json!({"ephemeral":t.ephemeral})),
             };
+            let obj = params
+                .as_object_mut()
+                .ok_or_else(|| transport("invalid thread parameters"))?;
+            if let Some(v) = t.model.as_ref().or(self.config.model.as_ref()) {
+                obj.insert("model".into(), json!(v));
+            }
+            if let Some(v) = t
+                .cwd
+                .as_deref()
+                .or_else(|| self.config.working_dir.as_ref().and_then(|p| p.to_str()))
+            {
+                obj.insert("cwd".into(), json!(v));
+            }
+            if let Some(v) = &t.sandbox {
+                obj.insert("sandbox".into(), json!(v));
+            }
+            if let Some(v) = &t.approval_policy {
+                obj.insert("approvalPolicy".into(), json!(v));
+            }
+            let reply = call(&conn, method, params).await?;
             let id = reply
                 .pointer("/thread/id")
                 .or_else(|| reply.get("threadId"))
@@ -451,6 +447,8 @@ impl CodexSession {
                 .activate(identity, running.conn.clone(), cancel.clone());
         }
         let mut result_text = String::new();
+        // The last thread total reported during this turn.
+        let mut usage = None;
         let mut poll = tokio::time::interval(std::time::Duration::from_millis(20));
         loop {
             tokio::select! { biased;
@@ -466,7 +464,7 @@ impl CodexSession {
                 _ = running.stderr_failure.cancelled() => { self.dead = self.translation.ephemeral; self.stop().await; return Err(transport("Codex stderr exceeded limit")); },
                 _ = poll.tick() => { if running.overflow.load(Ordering::Acquire) { self.dead = self.translation.ephemeral; self.stop().await; return Err(transport("Codex stdout exceeded limit")); } },
                 status = running.child.wait() => { let _ = status; self.dead = self.translation.ephemeral; self.stop().await; return Err(transport("Codex process exited")); },
-                notice = running.notices.recv() => match notice { Some(Notice::Event(event)) => { match &event { AgentEvent::TextDelta(t) => result_text.push_str(t), AgentEvent::ResponseSnapshot(t) => result_text = t.clone(), _ => {} } sink.emit(event).await?; }, Some(Notice::Complete(v)) => { let observed_thread = v.get("threadId").and_then(Value::as_str); let observed_turn = v.pointer("/turn/id").or_else(|| v.get("turnId")).and_then(Value::as_str); if observed_thread.is_some_and(|id| Some(id) != self.thread.as_deref()) || observed_turn.is_some_and(|id| Some(id) != self.turn.as_deref()) { continue; } self.turn = None; let status = v.pointer("/turn/status").and_then(Value::as_str).unwrap_or("completed"); if status != "completed" && status != "interrupted" { return Err(transport("Codex turn failed")); } return Ok(TurnResult { result_text, vendor_session_id:self.thread.clone(), usage:None, stop_reason:if status == "interrupted" { "cancelled" } else { "end_turn" }.into() }); }, None => { let message = if running.overflow.load(Ordering::Acquire) { "Codex stdout exceeded limit" } else { "Codex connection closed" }; self.turn = None; self.dead = self.translation.ephemeral; self.stop().await; return Err(transport(message)); } }
+                notice = running.notices.recv() => match notice { Some(Notice::Event(event)) => { match &event { AgentEvent::TextDelta(t) => result_text.push_str(t), AgentEvent::ResponseSnapshot(t) => result_text = t.clone(), AgentEvent::Usage(u) => usage = Some(u.clone()), _ => {} } sink.emit(event).await?; }, Some(Notice::Complete(v)) => { let observed_thread = v.get("threadId").and_then(Value::as_str); let observed_turn = v.pointer("/turn/id").or_else(|| v.get("turnId")).and_then(Value::as_str); if observed_thread.is_some_and(|id| Some(id) != self.thread.as_deref()) || observed_turn.is_some_and(|id| Some(id) != self.turn.as_deref()) { continue; } self.turn = None; let status = v.pointer("/turn/status").and_then(Value::as_str).unwrap_or("completed"); if status != "completed" && status != "interrupted" { return Err(transport("Codex turn failed")); } return Ok(TurnResult { result_text, vendor_session_id:if self.translation.ephemeral { None } else { self.thread.clone() }, usage, stop_reason:if status == "interrupted" { "cancelled" } else { "end_turn" }.into() }); }, None => { let message = if running.overflow.load(Ordering::Acquire) { "Codex stdout exceeded limit" } else { "Codex connection closed" }; self.turn = None; self.dead = self.translation.ephemeral; self.stop().await; return Err(transport(message)); } }
             }
         }
     }
@@ -482,7 +480,7 @@ impl Executor for CodexDriver {
             if let Some(preset) = config.tool_policy_preset {
                 argv.extend(crate::policy::codex_preset_arguments(
                     preset,
-                    config.vendor_session_id.is_some(),
+                    config.vendor_session_id.is_some() || config.session_reuse,
                     !config.mcp_servers.is_empty(),
                 ));
             }
@@ -602,6 +600,10 @@ impl Session for CodexSession {
         })
     }
     fn vendor_session_id(&self) -> Option<&str> {
+        // An ephemeral thread is not stored by Codex, so it cannot be resumed.
+        if self.translation.ephemeral {
+            return None;
+        }
         self.thread.as_deref()
     }
     fn close(&mut self) -> BoxFuture<'_, Result<(), AgentError>> {

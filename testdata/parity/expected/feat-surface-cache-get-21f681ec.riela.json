@@ -1,0 +1,215 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-cache-get-21f681ec",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"deletedCount\":0,\"results\":[],\"stats\":{\"byteCount\":0,\"entryCount\":0,\"evictedCount\":0,\"expiredCount\":0,\"policy\":{\"maxBytes\":268435456,\"ttlSeconds\":31536000},\"protectedByteCount\":0}}\n",
+        "stderr": "",
+        "events": [
+          {
+            "deletedCount": 0,
+            "results": [],
+            "stats": {
+              "byteCount": 0,
+              "entryCount": 0,
+              "evictedCount": 0,
+              "expiredCount": 0,
+              "policy": {
+                "maxBytes": 268435456,
+                "ttlSeconds": 31536000
+              },
+              "protectedByteCount": 0
+            }
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "cache/parity.cache.sqlite": "3d024e4aae00dfec28bee22fab69ab9db7717b2338e6c03d7d1e5629ddbb014b"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"deletedCount\":0,\"results\":[{\"entry\":{\"byteCount\":544,\"expiresAt\":\"2027-12-04T00:00:00.000Z\",\"fetchedAt\":\"2026-12-04T00:00:00.000Z\",\"key\":\"sample\",\"protectFromEviction\":false,\"revision\":\"9cd0c2e365dc3881bed967c4076556de105df43224dcf35bcec5c474945dbbaa\",\"scope\":\"example\"},\"key\":\"sample\",\"status\":\"stored\"}],\"stats\":{\"byteCount\":544,\"entryCount\":1,\"evictedCount\":0,\"expiredCount\":0,\"policy\":{\"maxBytes\":268435456,\"ttlSeconds\":31536000},\"protectedByteCount\":0}}\n",
+        "stderr": "",
+        "events": [
+          {
+            "deletedCount": 0,
+            "results": [
+              {
+                "entry": {
+                  "byteCount": 544,
+                  "expiresAt": "2027-12-04T00:00:00.000Z",
+                  "fetchedAt": "2026-12-04T00:00:00.000Z",
+                  "key": "sample",
+                  "protectFromEviction": false,
+                  "revision": "9cd0c2e365dc3881bed967c4076556de105df43224dcf35bcec5c474945dbbaa",
+                  "scope": "example"
+                },
+                "key": "sample",
+                "status": "stored"
+              }
+            ],
+            "stats": {
+              "byteCount": 544,
+              "entryCount": 1,
+              "evictedCount": 0,
+              "expiredCount": 0,
+              "policy": {
+                "maxBytes": 268435456,
+                "ttlSeconds": 31536000
+              },
+              "protectedByteCount": 0
+            }
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"deletedCount\":0,\"results\":[{\"entry\":{\"byteCount\":544,\"expiresAt\":\"2027-12-04T00:00:00.000Z\",\"fetchedAt\":\"2026-12-04T00:00:00.000Z\",\"key\":\"sample\",\"payload\":{\"value\":\"example\"},\"protectFromEviction\":false,\"revision\":\"9cd0c2e365dc3881bed967c4076556de105df43224dcf35bcec5c474945dbbaa\",\"scope\":\"example\"},\"key\":\"sample\",\"status\":\"hit\"}],\"stats\":{\"byteCount\":544,\"entryCount\":1,\"evictedCount\":0,\"expiredCount\":0,\"policy\":{\"maxBytes\":268435456,\"ttlSeconds\":31536000},\"protectedByteCount\":0}}\n",
+        "stderr": "",
+        "events": [
+          {
+            "deletedCount": 0,
+            "results": [
+              {
+                "entry": {
+                  "byteCount": 544,
+                  "expiresAt": "2027-12-04T00:00:00.000Z",
+                  "fetchedAt": "2026-12-04T00:00:00.000Z",
+                  "key": "sample",
+                  "payload": {
+                    "value": "example"
+                  },
+                  "protectFromEviction": false,
+                  "revision": "9cd0c2e365dc3881bed967c4076556de105df43224dcf35bcec5c474945dbbaa",
+                  "scope": "example"
+                },
+                "key": "sample",
+                "status": "hit"
+              }
+            ],
+            "stats": {
+              "byteCount": 544,
+              "entryCount": 1,
+              "evictedCount": 0,
+              "expiredCount": 0,
+              "policy": {
+                "maxBytes": 268435456,
+                "ttlSeconds": 31536000
+              },
+              "protectedByteCount": 0
+            }
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {
+          "cache/parity.cache.sqlite": "d6bc86e1d5320bb1d9d62c6fcc045e985e9a63d5f2d29f1bb457158fa4c55070"
+        },
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"error\":\"Unknown option '--unknown-option'\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "error": "Unknown option '--unknown-option'"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"deletedCount\":0,\"results\":[{\"key\":\"missing\",\"reason\":\"notFound\",\"status\":\"miss\"}],\"stats\":{\"byteCount\":544,\"entryCount\":1,\"evictedCount\":0,\"expiredCount\":0,\"policy\":{\"maxBytes\":268435456,\"ttlSeconds\":31536000},\"protectedByteCount\":0}}\n",
+        "stderr": "",
+        "events": [
+          {
+            "deletedCount": 0,
+            "results": [
+              {
+                "key": "missing",
+                "reason": "notFound",
+                "status": "miss"
+              }
+            ],
+            "stats": {
+              "byteCount": 544,
+              "entryCount": 1,
+              "evictedCount": 0,
+              "expiredCount": 0,
+              "policy": {
+                "maxBytes": 268435456,
+                "ttlSeconds": 31536000
+              },
+              "protectedByteCount": 0
+            }
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

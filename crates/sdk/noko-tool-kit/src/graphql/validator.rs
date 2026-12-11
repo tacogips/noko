@@ -10,6 +10,26 @@ use crate::error::ResourceLimitKind;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub mod formal_hooks {
+    use super::{Catalog, GraphqlError, TypeRef, Value};
+
+    pub fn json_nodes(value: &Value, total: &mut usize) -> Result<(), GraphqlError> {
+        super::json_nodes(value, total)
+    }
+
+    pub fn default_nodes(
+        value: Option<&Value>,
+        ty: &TypeRef,
+        catalog: &Catalog,
+        nodes: &mut usize,
+        depth: usize,
+    ) -> Result<(), GraphqlError> {
+        super::default_nodes(value, ty, catalog, nodes, depth)
+    }
+}
+
 fn json_nodes(value: &Value, total: &mut usize) -> Result<(), GraphqlError> {
     let mut stack = vec![(value, 1)];
     while let Some((item, depth)) = stack.pop() {

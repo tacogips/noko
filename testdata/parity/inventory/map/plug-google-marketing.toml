@@ -1,0 +1,33 @@
+# Per-row lifecycle probes; broader behavior remains unverified.
+
+[[mapping]]
+id = "plugin:google-marketing:actions:admin"
+scenarios = ["plug-plugin-google-marketing-actions-admin-4fc09e41"]
+
+[[mapping]]
+id = "plugin:google-marketing:actions:delete"
+scenarios = ["plug-plugin-google-marketing-actions-delete-b00fbce9"]
+
+[[mapping]]
+id = "plugin:google-marketing:actions:read"
+scenarios = ["plug-plugin-google-marketing-actions-read-7c824cd8"]
+
+[[mapping]]
+id = "plugin:google-marketing:actions:write"
+scenarios = ["plug-plugin-google-marketing-actions-write-12f1ac24"]
+
+[[mapping]]
+id = "plugin:google-marketing:commands:google-marketing-admin"
+scenarios = ["plug-plugin-google-marketing-commands-google-marketing-admin-16440761"]
+
+[[mapping]]
+id = "plugin:google-marketing:commands:google-marketing-deleter"
+scenarios = ["plug-plugin-google-marketing-commands-google-marketing-deleter-6d2f5ea1"]
+
+[[mapping]]
+id = "plugin:google-marketing:commands:google-marketing-reader"
+scenarios = ["plug-plugin-google-marketing-commands-google-marketing-reader-ab87a7c7"]
+
+[[mapping]]
+id = "plugin:google-marketing:commands:google-marketing-writer"
+scenarios = ["plug-plugin-google-marketing-commands-google-marketing-writer-4a5e0310"]

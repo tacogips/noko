@@ -1,0 +1,3 @@
+[[mapping]]
+id = "surface:workflow.run"
+scenarios = ["feat-openrouter-decisions-decision-noul", "feat-openrouter-decisions-decision-choice", "feat-openrouter-decisions-decision-score", "feat-openrouter-decisions-extraction-span", "feat-openrouter-decisions-refusal-fail-closed", "feat-openrouter-decisions-error-402", "feat-openrouter-decisions-error-429-retry"]

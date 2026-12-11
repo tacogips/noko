@@ -64,19 +64,38 @@ pub fn init_schema_tx(tx: &mut Tx<'_>) -> Result<(), SpecialistError> {
     );")?;
     dispatch::init_dispatch_schema_tx(tx)?;
     delivery::init_outbox_schema_tx(tx)?;
-    tx.connection().execute_batch("CREATE TRIGGER IF NOT EXISTS specialist_task_insert_event
+    tx.connection().execute_batch("DROP TRIGGER IF EXISTS specialist_task_insert_event;
+        DROP TRIGGER IF EXISTS specialist_task_update_event;
+        CREATE TRIGGER specialist_task_insert_event
         AFTER INSERT ON specialist_tasks BEGIN
-        INSERT INTO specialist_outbox(task_id,destination,payload,created_at)
-        VALUES(NEW.task_id,NEW.principal,json_object('state',NEW.state,'version',NEW.version,'owner',NEW.owner),NEW.event_at);
+        INSERT INTO specialist_outbox(task_id,destination,payload,created_at,operation)
+        VALUES(NEW.task_id,NEW.principal,json_object('state',NEW.state,'version',NEW.version,'owner',NEW.owner),NEW.event_at,NEW.state);
         END;
-        CREATE TRIGGER IF NOT EXISTS specialist_task_update_event
+        CREATE TRIGGER specialist_task_update_event
         AFTER UPDATE OF version ON specialist_tasks BEGIN
-        INSERT INTO specialist_outbox(task_id,destination,payload,created_at)
-        VALUES(NEW.task_id,NEW.principal,json_object('state',NEW.state,'version',NEW.version,'owner',NEW.owner),NEW.event_at);
+        INSERT INTO specialist_outbox(task_id,destination,payload,created_at,operation)
+        VALUES(NEW.task_id,NEW.principal,json_object('state',NEW.state,'version',NEW.version,'owner',NEW.owner),NEW.event_at,CASE WHEN OLD.owner IS NOT NEW.owner THEN 'ownership' ELSE NEW.state END);
         END;")?;
     lease::init_lease_schema_tx(tx)?;
     monitor::init_monitor_schema_tx(tx)?;
     status_reply::init_status_schema_tx(tx)?;
+    crate::transport_store::init_schema_tx(tx)?;
+    tx.connection().execute_batch("DROP TRIGGER IF EXISTS specialist_task_tracker_event;
+        CREATE TRIGGER specialist_task_tracker_event AFTER UPDATE OF version ON specialist_tasks
+        WHEN NEW.owner IS NOT NULL AND EXISTS(SELECT 1 FROM specialist_intake_metadata WHERE task_id=NEW.task_id)
+        BEGIN
+        INSERT INTO specialist_outbox(task_id,destination,payload,created_at,operation)
+        VALUES(NEW.task_id,'tracker',json_object('state',NEW.state,'version',NEW.version,'owner',NEW.owner),NEW.event_at,CASE WHEN OLD.owner IS NOT NEW.owner THEN 'ownership' ELSE NEW.state END);
+        END;")?;
+    tx.connection().execute_batch("CREATE TRIGGER IF NOT EXISTS specialist_outbox_recipient
+        AFTER INSERT ON specialist_outbox BEGIN
+        UPDATE specialist_outbox SET
+            account_id=(SELECT account_id FROM specialist_intake_metadata WHERE task_id=NEW.task_id),
+            actor_id=(SELECT actor_id FROM specialist_intake_metadata WHERE task_id=NEW.task_id),
+            room_id=(SELECT room_id FROM specialist_intake_metadata WHERE task_id=NEW.task_id),
+            thread_id=(SELECT thread_id FROM specialist_intake_metadata WHERE task_id=NEW.task_id)
+        WHERE seq=NEW.seq AND EXISTS(SELECT 1 FROM specialist_intake_metadata WHERE task_id=NEW.task_id);
+        END;")?;
     Ok(())
 }
 
@@ -421,5 +440,38 @@ impl SqliteSpecialistStore<'_> {
         generation: i64,
     ) -> Result<bool, SpecialistError> {
         self.immediate(|tx| Ok(lease::release_lease_tx(tx, name, holder, generation)?))
+    }
+}
+
+impl SqliteSpecialistStore<'_> {
+    pub fn list_pending(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<delivery::OutboxHead>, SpecialistError> {
+        self.immediate(|tx| Ok(delivery::list_pending_tx(tx, now)?))
+    }
+    pub fn list_uncertain(&self) -> Result<Vec<delivery::OutboxHead>, SpecialistError> {
+        self.immediate(|tx| Ok(delivery::list_uncertain_tx(tx)?))
+    }
+    pub fn mark_uncertain(&self, seq: i64, generation: i64) -> Result<bool, SpecialistError> {
+        self.immediate(|tx| Ok(delivery::mark_uncertain_tx(tx, seq, generation)?))
+    }
+    pub fn complete_delivery_with_receipt(
+        &self,
+        seq: i64,
+        generation: i64,
+        receipt: &str,
+    ) -> Result<(), SpecialistError> {
+        self.immediate(|tx| {
+            delivery::complete_delivery_with_receipt_tx(tx, seq, generation, receipt)
+        })
+    }
+    pub fn reconcile_delivery(
+        &self,
+        event_id: &str,
+        generation: i64,
+        receipt: &str,
+    ) -> Result<(), SpecialistError> {
+        self.immediate(|tx| delivery::reconcile_delivery_tx(tx, event_id, generation, receipt))
     }
 }

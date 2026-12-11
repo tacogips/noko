@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+/// Access to production helpers for differential verification.
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 /// Maximum serialized message size (25 MiB).

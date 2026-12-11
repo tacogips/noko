@@ -8,11 +8,12 @@ pub(super) fn read(
     store: &dyn GitFinalizationStore,
     snapshot: &SessionSnapshot,
     record: &GitAttemptRecord,
-    claimed: bool,
+    unfenced: bool,
 ) -> Option<GitCommitPredecessorReceipt> {
-    // The claimed runner does not expose a generation-bearing read capability.
-    // Do not substitute a caller-provided generation or downgrade to legacy.
-    if claimed || !matches!(record.binding.route, GitRoute::Push | GitRoute::Publish) {
+    // `unfenced` marks a claimed run reading through a store that does not bind
+    // the claim generation. A claim-fenced store supplies its own generation;
+    // never substitute a caller-provided one or downgrade to legacy.
+    if unfenced || !matches!(record.binding.route, GitRoute::Push | GitRoute::Publish) {
         return None;
     }
     let active = snapshot.executions.last()?;

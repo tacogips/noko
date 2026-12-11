@@ -1,0 +1,46 @@
+{
+  "module": "Plugins.Google.CalendarDocsApis",
+  "seeds": {
+    "authorizeCommand": "a5839fd43e5a2bfdca607b3cc66f73a6",
+    "calendarBaseAccepted": "d7caeb7983f0b059cb0a6b7dab98bb51",
+    "calendarBaseSpec": "df5858c7e9513cc00a8afe84dd66cb5f",
+    "calendarEndpointSegment": "eb9fe3d324a687868375b98429a0d256",
+    "defaultPageLimit": "72abad9925e41869ffd45b985d607497",
+    "docCommands": "6ebff7ab2aa17d8f0be2c63e38ab163c",
+    "docScope": "7afd4debc26334c634a8f304cd99d47d",
+    "exhaustedProviderFailureSpec": "86f428e235e2ac6258f5da1ed7a9b9f5",
+    "freeBusyAccepted": "f1eddb57ddaeee45959405cf356ed847",
+    "freeBusySpec": "ecc2a8e707b278b89e8d55493c8515f5",
+    "inlineLimits": "d2d1133b88497cba58c98cedda8cd572",
+    "ioCause": "f15dbd9857bae9d4b4fbd2aa7f45da13",
+    "nextOffset": "bdc61bc727b1c9f95e78709c89f238b1",
+    "pageLimit": "31bc91763894c5282c58e8eb316cbe68",
+    "readerRejectsMutation": "d7551de3b475f75211e57602ac4a634d",
+    "uploadSessionAccepted": "a7fe6f1eb03afa7ff809c834ab451579"
+  },
+  "counts": {
+    "authorizeCommand": 80,
+    "calendarBaseAccepted": 24,
+    "calendarBaseSpec": 16,
+    "calendarEndpointSegment": 10,
+    "defaultPageLimit": 1,
+    "docCommands": 6,
+    "docScope": 6,
+    "exhaustedProviderFailureSpec": 2,
+    "freeBusyAccepted": 32,
+    "freeBusySpec": 81,
+    "inlineLimits": 200,
+    "ioCause": 8,
+    "nextOffset": 200,
+    "pageLimit": 200,
+    "readerRejectsMutation": 200,
+    "uploadSessionAccepted": 16
+  },
+  "vectorsSha256": "f9cdbcc9897ffb94b6d50563d049891b0ad9f09fb31ce51b773d0fa57839305e",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_gp/calendar_docs_apis.rs": "1903ae30b8bd8b49c3276af86beed07644a5693884be2955dee41de610c94aab",
+    "formal/NokoSpec/Plugins/Google/CalendarDocsApis.lean": "ddd5c95c1100e5db488d47405cf55c08becde258e7ebdde879b3312d0dbfe3cd",
+    "formal/Oracle/Groups/PluginsGP/CalendarDocsApis.lean": "abe74d0aee40ea4f6b8fc74249c4b52fa43bcb2df35d739164381b759c2a0544",
+    "formal/Oracle/Groups/PluginsGP/Codecs/CalendarDocsApis.lean": "f5acb8c17723cfc1045ed9ebee4bd4244686582d0d704ad76d7c0f51ed686923"
+  }
+}

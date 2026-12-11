@@ -17,7 +17,7 @@ pub fn confirmed_identifier<'a>(
         value
             .as_str()
             .or_else(|| value.get("id").and_then(serde_json::Value::as_str))
-            .filter(|id| !id.is_empty())
+            .filter(|id| !id.is_empty() && *id == validated_request_id)
     });
     response_id.or_else(|| {
         (data.is_empty()
@@ -30,6 +30,27 @@ pub fn confirmed_identifier<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn response_identifier_must_match_the_request() {
+        let response = [serde_json::json!({"id": "other"})];
+        assert_eq!(
+            confirmed_identifier(
+                DeletionConfirmation::ResponseIdentifier,
+                &response,
+                "requested"
+            ),
+            None
+        );
+        let response = [serde_json::json!({"id": "requested"})];
+        assert_eq!(
+            confirmed_identifier(
+                DeletionConfirmation::ResponseIdentifier,
+                &response,
+                "requested"
+            ),
+            Some("requested")
+        );
+    }
     #[test]
     fn only_reviewed_empty_responses_confirm() {
         assert_eq!(

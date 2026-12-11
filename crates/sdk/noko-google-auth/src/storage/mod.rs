@@ -112,6 +112,8 @@ pub enum StorageError {
     TooLarge,
     #[error("credential not found")]
     NotFound,
+    #[error("credential recovery is required")]
+    RecoveryRequired,
     #[error("credential storage I/O failed: {0}")]
     Io(#[from] io::Error),
 }

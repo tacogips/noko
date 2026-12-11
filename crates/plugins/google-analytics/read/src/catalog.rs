@@ -90,3 +90,16 @@ pub fn account_catalog() -> Catalog {
     });
     catalog
 }
+
+/// Catalog for the reader binary, including Analytics Data reports.
+#[must_use]
+pub fn reader_catalog() -> Catalog {
+    let mut catalog = account_catalog();
+    crate::reports::add_report_catalog(&mut catalog);
+    crate::singles::add_single_catalog(&mut catalog);
+    crate::lists::add_list_catalog(&mut catalog);
+    crate::gtm_special::add_catalog(&mut catalog);
+    crate::unsupported::add_unsupported_catalog(&mut catalog);
+    crate::models::add_models(&mut catalog);
+    catalog
+}

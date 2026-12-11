@@ -9,7 +9,12 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+formal-hooks = []
+
 [dependencies]
+noko-workflow = { path = "../../core/noko-workflow" }
+noko-modelcatalog = { path = "../../services/noko-modelcatalog" }
 noko-acp = { path = "../../sdk/noko-acp" }
 noko-buildinfo = { path = "../../foundation/noko-buildinfo" }
 noko-cliargs = { path = "../../foundation/noko-cliargs" }

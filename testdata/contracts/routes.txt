@@ -1,0 +1,5 @@
+GET /api/v1/auth/status
+GET /healthz
+GET /overview
+POST /api/v1/plugin/fixture-operation/fixture
+POST /graphql

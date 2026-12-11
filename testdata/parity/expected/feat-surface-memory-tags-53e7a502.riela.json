@@ -1,0 +1,91 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-memory-tags-53e7a502",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"databasePath\":\"${fixture}\\/memory\\/demo.sqlite\",\"memoryId\":\"demo\",\"record\":{\"files\":[],\"memoryId\":\"demo\",\"payload\":{\"text\":\"fixture\"},\"recordId\":1,\"registeredAt\":\"2026-12-10T05:24:58Z\",\"relatedRecordIds\":[],\"tags\":[\"red\"],\"workflowId\":\"wf\"}}\n",
+        "stderr": "",
+        "events": [
+          {
+            "databasePath": "${fixture}/memory/demo.sqlite",
+            "memoryId": "demo",
+            "record": {
+              "files": [],
+              "memoryId": "demo",
+              "payload": {
+                "text": "fixture"
+              },
+              "recordId": 1,
+              "registeredAt": "2026-12-10T05:24:58Z",
+              "relatedRecordIds": [],
+              "tags": [
+                "red"
+              ],
+              "workflowId": "wf"
+            }
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"allWorkflows\":false,\"databasePath\":\"${fixture}\\/memory\\/demo.sqlite\",\"limit\":30,\"memoryId\":\"demo\",\"offset\":0,\"sortOrder\":\"value-asc\",\"values\":[\"red\"],\"workflowId\":\"wf\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "allWorkflows": false,
+            "databasePath": "${fixture}/memory/demo.sqlite",
+            "limit": 30,
+            "memoryId": "demo",
+            "offset": 0,
+            "sortOrder": "value-asc",
+            "values": [
+              "red"
+            ],
+            "workflowId": "wf"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 2,
+        "exit_class": "usage",
+        "stdout": "{\"command\":\"tags\",\"error\":\"memory tags requires a memory id\",\"exitCode\":2,\"scope\":\"memory\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "tags",
+            "error": "memory tags requires a memory id",
+            "exitCode": 2,
+            "scope": "memory"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

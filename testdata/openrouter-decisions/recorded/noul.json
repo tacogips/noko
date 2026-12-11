@@ -1,0 +1,22 @@
+{
+  "answers": {
+    "answer": {
+      "noul": 0.9986897368524218,
+      "type": "noul"
+    }
+  },
+  "id": "gen-dec-RECORDED-noul",
+  "model": "perplexity/pplx-decider-flash-v1.3-20261112",
+  "provider": "Perplexity",
+  "usage": {
+    "cost": 0,
+    "cost_details": {
+      "upstream_inference_completions_cost": 0,
+      "upstream_inference_cost": 0,
+      "upstream_inference_prompt_cost": 0
+    },
+    "input_tokens": 77,
+    "is_byok": false,
+    "output_tokens": 1
+  }
+}

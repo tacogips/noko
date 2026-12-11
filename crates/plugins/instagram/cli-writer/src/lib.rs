@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 use noko_plugin_instagram_cli::Arguments;
 
 /// Validate writer commands before configuration and network access.
@@ -7,6 +10,14 @@ pub fn preflight(args: &Arguments) -> Result<bool, &'static str> {
     match args.command.as_slice() {
         [command, subcommand] if command == "config" && subcommand == "validate" => Ok(false),
         [command] if command == "doctor" && args.offline => Ok(false),
+        [command, subcommand]
+            if command == "subscriptions"
+                && matches!(subcommand.as_str(), "subscribe" | "delete") =>
+        {
+            noko_plugin_instagram_write::require_confirmation(args.yes)?;
+            Ok(true)
+        }
+        [command, ..] if command == "subscriptions" => Err("UNSUPPORTED"),
         [command, ..]
             if matches!(
                 command.as_str(),
@@ -136,6 +147,13 @@ pub async fn run(
     if !is_mutation {
         return Ok(serde_json::json!({"valid": true}));
     }
+    if args
+        .command
+        .first()
+        .is_some_and(|command| command == "subscriptions")
+    {
+        return subscriptions(args, profile, env).await;
+    }
     if let [command, uri, path, offset] = args.command.as_slice()
         && command == "upload"
     {
@@ -144,7 +162,7 @@ pub async fn run(
         let token = noko_plugin_instagram_cli::token(profile, env)
             .await
             .map_err(|code| (3, code))?;
-        return noko_plugin_instagram_write::upload::upload_file(
+        let response = noko_plugin_instagram_write::upload::upload_file(
             uri,
             &token,
             std::path::Path::new(path),
@@ -152,7 +170,8 @@ pub async fn run(
             &tokio_util::sync::CancellationToken::new(),
         )
         .await
-        .map_err(|code| (5, code));
+        .map_err(|code| (5, code))?;
+        return scrub_output(&response, &token);
     }
     let (operation, target, input, schema, recipient) =
         mutation(&args.command).map_err(|code| (5, code))?;
@@ -215,21 +234,97 @@ pub async fn run(
     let token = noko_plugin_instagram_cli::token(profile, env)
         .await
         .map_err(|code| (3, code))?;
-    noko_plugin_instagram_write::service::WriterService::new(mode, token.to_string())
-        .with_authorization(get_list("scopes"), get_list("features"))
-        .execute(
-            operation,
-            target,
-            payload,
-            &tokio_util::sync::CancellationToken::new(),
-        )
+    let response =
+        noko_plugin_instagram_write::service::WriterService::new(mode, token.to_string())
+            .with_authorization(get_list("scopes"), get_list("features"))
+            .execute(
+                operation,
+                target,
+                payload,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .map_err(|code| (5, code))?;
+    scrub_output(&response, &token)
+}
+
+async fn subscriptions(
+    args: &Arguments,
+    profile: &noko_plugin_instagram_core::config::Credential,
+    env: &noko_tool_kit::EnvMap,
+) -> Result<serde_json::Value, (i32, &'static str)> {
+    use noko_plugin_instagram_core::transport::LoginMode;
+    use noko_plugin_instagram_webhook::subscription::{SubscriptionOperation, manage_subscription};
+    let account = args.options.get("account").ok_or((3, "CONFIG_INVALID"))?;
+    let fields: Vec<&str> = args.fields.iter().map(String::as_str).collect();
+    let operation = match args.command.as_slice() {
+        [_, action] if action == "subscribe" => {
+            if fields.is_empty()
+                || fields.iter().any(|field| {
+                    !noko_plugin_instagram_webhook::subscription::SUBSCRIPTION_FIELDS
+                        .contains(field)
+                })
+            {
+                return Err((3, "CONFIG_INVALID"));
+            }
+            SubscriptionOperation::Subscribe(&fields)
+        }
+        [_, action] if action == "delete" && fields.is_empty() => {
+            SubscriptionOperation::Unsubscribe
+        }
+        _ => return Err((3, "CONFIG_INVALID")),
+    };
+    let mode = match profile
+        .fields
+        .get("login_type")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("facebook")
+    {
+        "facebook" => LoginMode::Facebook,
+        "instagram" => LoginMode::Instagram,
+        _ => return Err((3, "CONFIG_INVALID")),
+    };
+    let token = noko_plugin_instagram_cli::token(profile, env)
         .await
-        .map_err(|code| (5, code))
+        .map_err(|code| (3, code))?;
+    let response = manage_subscription(
+        mode,
+        account,
+        &token,
+        operation,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .map_err(|code| (if code == "CONFIG_INVALID" { 3 } else { 5 }, code))?;
+    scrub_output(&response, &token)
+}
+
+fn scrub_output(
+    value: &serde_json::Value,
+    credential: &str,
+) -> Result<serde_json::Value, (i32, &'static str)> {
+    let output = noko_plugin_instagram_core::redact_json(value, &[credential])
+        .map_err(|_| (2, "REDACTION_FAILURE"))?;
+    let envelope = noko_plugin_instagram_cli::success(output.clone(), None);
+    let checked = noko_plugin_instagram_core::redact_json(&envelope, &[credential])
+        .map_err(|_| (2, "REDACTION_FAILURE"))?;
+    if checked != envelope {
+        return Err((2, "REDACTION_FAILURE"));
+    }
+    Ok(output)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn output_envelope_rejects_credential_in_static_key() {
+        assert_eq!(
+            scrub_output(&serde_json::json!({"value":"safe"}), "ok"),
+            Err((2, "REDACTION_FAILURE"))
+        );
+    }
+
     #[test]
     fn mutations_require_confirmation_and_reads_are_denied() {
         let mut args = Arguments {
@@ -241,6 +336,8 @@ mod tests {
         assert_eq!(preflight(&args), Ok(true));
         args.command = vec!["account".into(), "123".into()];
         assert_eq!(preflight(&args), Err("UNSUPPORTED"));
+        args.command = vec!["subscriptions".into(), "bogus".into()];
+        assert_eq!(preflight(&args), Err("UNSUPPORTED"));
     }
 }
 
@@ -250,6 +347,7 @@ mod invocation_tests {
     #[tokio::test]
     async fn confirmation_precedes_missing_configuration_for_all_mutations() {
         for command in [
+            "subscriptions",
             "publish",
             "upload",
             "moderate",
@@ -260,7 +358,11 @@ mod invocation_tests {
             "shopping",
         ] {
             let args = Arguments {
-                command: vec![command.into()],
+                command: if command == "subscriptions" {
+                    vec![command.into(), "subscribe".into()]
+                } else {
+                    vec![command.into()]
+                },
                 ..Arguments::default()
             };
             assert_eq!(
@@ -292,6 +394,25 @@ mod invocation_tests {
             Err((4, "PERMISSION_DENIED"))
         );
     }
+    #[tokio::test]
+    async fn unknown_subscription_fields_are_invalid() {
+        let profile = noko_plugin_instagram_core::config::Credential {
+            id: "one".into(),
+            access_mode: "write".into(),
+            fields: Default::default(),
+        };
+        let mut args = Arguments {
+            command: vec!["subscriptions".into(), "subscribe".into()],
+            fields: vec!["unknown".into()],
+            yes: true,
+            ..Arguments::default()
+        };
+        args.options.insert("account".into(), "123".into());
+        assert_eq!(
+            subscriptions(&args, &profile, &Default::default()).await,
+            Err((3, "CONFIG_INVALID"))
+        );
+    }
     #[test]
     fn strict_commands_and_bounded_payloads() {
         let command = |args: &[&str]| args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -305,5 +426,23 @@ mod invocation_tests {
         )
         .expect("write");
         assert!(read_input(file.path().to_str(), None).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "formal-hooks"))]
+mod formal_hook_tests {
+    #[test]
+    fn mutation_hook_tracks_actual_parser() {
+        assert!(super::formal_hooks::mutation(&[
+            "publish".into(),
+            "publish".into(),
+            "123".into(),
+            "input".into()
+        ]));
+        assert!(!super::formal_hooks::mutation(&[
+            "publish".into(),
+            "bogus".into(),
+            "123".into()
+        ]));
     }
 }

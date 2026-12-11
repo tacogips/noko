@@ -300,6 +300,16 @@ pub(crate) fn authorize_plugin_document(
     Ok(())
 }
 
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub fn formal_authorize_plugin_document(
+    document: &ExecutableDocument,
+    variables: &async_graphql::Variables,
+    authorize: impl FnMut(&str, &str) -> Result<(), GraphqlError>,
+) -> Result<(), GraphqlError> {
+    authorize_plugin_document(document, variables, authorize)
+}
+
 #[cfg(test)]
 mod plugin_authorization_tests {
     use super::*;

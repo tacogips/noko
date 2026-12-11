@@ -80,7 +80,11 @@ async fn authorized_routine_operations_survive_reopen_and_preserve_origin() {
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let root = root.canonicalize().unwrap();
     let workflow = WorkflowId::new("flow").unwrap();
-    let owner = OwnerRoot::new(&root, "test-owner").unwrap();
+    let owner = OwnerRoot::new(
+        &root,
+        &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("test-owner"),
+    )
+    .unwrap();
     let events = owner
         .as_path()
         .join("routines")
@@ -230,7 +234,11 @@ async fn authorized_routine_operations_survive_reopen_and_preserve_origin() {
         );
     }
     {
-        let other = OwnerRoot::new(&root, "other-owner").unwrap();
+        let other = OwnerRoot::new(
+            &root,
+            &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("other-owner"),
+        )
+        .unwrap();
         let builtins =
             RoutineBuiltinWorkflow::new(&other, workflow.clone(), None, None, &ports).unwrap();
         let adapter = WorkflowPluginAdapter {

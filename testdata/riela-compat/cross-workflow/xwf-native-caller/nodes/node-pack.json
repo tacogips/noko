@@ -1,0 +1,11 @@
+{
+  "id": "pack",
+  "nodeType": "container",
+  "container": {
+    "runtime": "default",
+    "command": [
+      "/bin/echo",
+      "synthetic"
+    ]
+  }
+}

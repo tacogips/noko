@@ -8,6 +8,18 @@ pub struct Root {
     _private: (),
 }
 impl Root {
+    /// Identity-bound quarantine is unsupported on this platform.
+    pub fn quarantine_if_identity(&self, _: &str, _: &str, _: Identity) -> Result<(), FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Private descriptor-bound reads are unsupported on this platform.
+    pub fn read_private_with_identity(
+        &self,
+        _: &str,
+        _: u64,
+    ) -> Result<(Vec<u8>, Identity), FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
     /// Open a root.
     pub fn open(_: &Path, _: bool, _: Option<Arc<dyn FaultHooks>>) -> Result<Self, FsafeError> {
         Err(FsafeError::Unsupported)
@@ -149,6 +161,10 @@ impl Root {
     }
     /// Inventory the tree.
     pub fn inventory(&self) -> Result<Vec<TreeEntry>, FsafeError> {
+        Err(FsafeError::Unsupported)
+    }
+    /// Inventory at most the limit plus one entry.
+    pub fn inventory_bounded(&self, _: usize) -> Result<Option<Vec<TreeEntry>>, FsafeError> {
         Err(FsafeError::Unsupported)
     }
     /// Remove tree contents.

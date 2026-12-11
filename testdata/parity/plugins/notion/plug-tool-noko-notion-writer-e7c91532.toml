@@ -1,0 +1,52 @@
+# The standalone runner cannot invoke executables directly; execute the prebuilt wrapper through the installed plugin.
+id = "plug-tool-noko-notion-writer-e7c91532"
+products = ["noko", "riela"]
+netguard = "product"
+fixture = "fixtures/plug-other-a2/notion"
+private_fixture_dirs = ["home", "home/.noko"]
+mocks = []
+normalize = []
+
+[env]
+HOME = "${fixture}/home"
+
+[expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:Usage"
+
+[[steps]]
+kind = "cli"
+args_riela = ["--help"]
+difference = "DIFF-P11-OTHER-A2-STANDALONE"
+args = ["plugin", "install", "${fixture}/plugin"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args_riela = ["--help"]
+difference = "DIFF-P11-OTHER-A2-STANDALONE"
+args = ["plugin", "exec", "notion-writer", "--", "--help"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args_riela = ["--help"]
+difference = "DIFF-P11-OTHER-A2-STANDALONE"
+args = ["plugin", "exec", "notion-writer", "--", "--invalid-parity-argument"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "noko-contract"
+
+[[compare]]
+projection = "/steps/2/exit"
+rule = "noko-contract"
+
+
+# This probe reaches capability denial; it is not a malformed-argument test.
+# Assert the diagnostic as well as the exit status.
+[[compare]]
+projection = "/steps/2/stdout"
+rule = "noko-contract"

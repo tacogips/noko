@@ -21,6 +21,12 @@ pub trait GitTransportDispatchAuthority: Send + Sync {
         context: PluginDispatchContext<'_>,
         record: &GitAttemptRecord,
     ) -> bool;
+
+    /// Re-validate the claim authorized by `authorize` immediately before the
+    /// remote mutation starts; a claim fenced since then must not mutate.
+    fn recheck_before_mutation(&self, _record: &GitAttemptRecord) -> bool {
+        true
+    }
 }
 
 /// Explicitly provisioned host and pre-admitted repository capability.
@@ -120,6 +126,9 @@ impl GitTransportPort for SupervisedGitTransportPort {
                     .map(ToString::to_string)
                     .collect(),
             };
+            if !self.authority.recheck_before_mutation(record) {
+                return Ok(refusal());
+            }
             let intent = GitTransportIntent::for_predecessor(binding, base, self.grant.clone());
             let result = self
                 .host

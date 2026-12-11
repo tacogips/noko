@@ -112,7 +112,11 @@ fn adapter(root: &Path, workflow: &str, _grants: &[&str]) -> Arc<WorkflowPluginA
     let ports = Box::leak(Box::new(Ports));
     let builtin = Box::leak(Box::new(MemoryBuiltinWorkflow {
         store: OwnerMemoryStore::new(
-            &OwnerRoot::new(root, "test-owner").unwrap(),
+            &OwnerRoot::new(
+                root,
+                &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("test-owner"),
+            )
+            .unwrap(),
             Box::leak(Box::new(SystemClock)),
         ),
         workflow_id: WorkflowId::new(workflow).unwrap(),

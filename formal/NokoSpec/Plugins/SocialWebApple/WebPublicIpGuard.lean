@@ -225,13 +225,42 @@ theorem subresource_sound (s : SubresourceRequest) (ok : evalSubresource s = .ok
   split at ok <;> simp_all
   cases hc : checkAllAddrs s.resolvedAddrs <;> simp_all
 
+theorem mapped_hi (x y : UInt8) : ((x.toUInt16 <<< 8 ||| y.toUInt16) >>> 8).toUInt8 = x := by
+  apply UInt8.toNat_inj.mp
+  simp only [UInt16.toNat_toUInt8, UInt16.toNat_shiftRight, UInt16.toNat_or,
+    UInt16.toNat_shiftLeft, UInt8.toNat_toUInt16]
+  have hx := UInt8.toNat_lt x
+  have hy := UInt8.toNat_lt y
+  simp only [UInt16.toNat_ofNat, Nat.reduceMod, Nat.reducePow]
+  have hm : (x.toNat <<< 8) % 65536 = x.toNat <<< 8 := by
+    rw [Nat.mod_eq_of_lt]
+    simp only [Nat.shiftLeft_eq, Nat.reducePow]
+    omega
+  rw [hm, ← Nat.shiftLeft_add_eq_or_of_lt (i := 8) hy]
+  simp only [Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow]
+  omega
+
+theorem mapped_lo (x y : UInt8) : (x.toUInt16 <<< 8 ||| y.toUInt16).toUInt8 = y := by
+  apply UInt8.toNat_inj.mp
+  simp only [UInt16.toNat_toUInt8, UInt16.toNat_or, UInt16.toNat_shiftLeft, UInt8.toNat_toUInt16]
+  have hx := UInt8.toNat_lt x
+  have hy := UInt8.toNat_lt y
+  simp only [UInt16.toNat_ofNat, Nat.reduceMod, Nat.reducePow]
+  have hm : (x.toNat <<< 8) % 65536 = x.toNat <<< 8 := by
+    rw [Nat.mod_eq_of_lt]
+    simp only [Nat.shiftLeft_eq, Nat.reducePow]
+    omega
+  rw [hm, ← Nat.shiftLeft_add_eq_or_of_lt (i := 8) hy]
+  simp only [Nat.shiftLeft_eq]
+  omega
+
 theorem ipv4_mapped_ipv6_matches_ipv4 (v : IPv4) :
     isPublicIp (.v6 (mkIPv4Mapped v)) = isPublicIPv4 v := by
   cases v with
   | mk a b c d =>
     have h : extractMappedIPv4 (mkIPv4Mapped ⟨a, b, c, d⟩) = ⟨a, b, c, d⟩ := by
       simp only [extractMappedIPv4, mkIPv4Mapped, IPv4.mk.injEq]
-      bv_decide
+      exact ⟨mapped_hi a b, mapped_lo a b, mapped_hi c d, mapped_lo c d⟩
     have mapped : isIPv4Mapped (mkIPv4Mapped ⟨a, b, c, d⟩) = true := rfl
     simp only [isPublicIp, isPublicIPv6, mapped, ite_true]
     exact congrArg isPublicIPv4 h
@@ -248,9 +277,9 @@ theorem ipv4_private_loopback_linklocal_cgnat_blocked (b c d e : UInt8) :
     isPublicIPv4 ⟨192, 0, 0, 9⟩ = true ∧
     isPublicIPv4 ⟨192, 0, 0, 10⟩ = true ∧
     (d ≠ 9 → d ≠ 10 → isPublicIPv4 ⟨192, 0, 0, d⟩ = false) := by
-  simp only [isPublicIPv4]
-  bv_decide
+  simp [isPublicIPv4] <;> repeat' (constructor <;> intros) <;> simp_all
 
+set_option maxRecDepth 4096 in
 theorem ipv6_loopback_ula_linklocal_doc_blocked (v : IPv6) :
     isPublicIPv6 ⟨0, 0, 0, 0, 0, 0, 0, 1⟩ = false ∧
     ((v.h0 &&& 0xfe00) = 0xfc00 → isPublicIPv6 v = false) ∧
@@ -260,8 +289,44 @@ theorem ipv6_loopback_ula_linklocal_doc_blocked (v : IPv6) :
     (v.h0 = 0x3fff → v.h1 < 0x1000 → isPublicIPv6 v = false) := by
   cases v with
   | mk a b c d e f g h =>
-    simp only [isPublicIPv6, isIPv4Mapped]
-    bv_decide
+    constructor
+    · decide
+    constructor
+    · intro hv
+      have hm : a &&& 0xe000 = (0xe000 : UInt16) := by
+        calc
+          a &&& 0xe000 = (a &&& 0xfe00) &&& 0xe000 := by
+            rw [UInt16.and_assoc]
+            rfl
+          _ = 0xe000 := by rw [hv]; rfl
+      have hn : a ≠ 0 := by intro he; subst a; contradiction
+      simp [isPublicIPv6, isIPv4Mapped, hn, hm]
+    constructor
+    · intro hv
+      have hm : a &&& 0xe000 = (0xe000 : UInt16) := by
+        calc
+          a &&& 0xe000 = (a &&& 0xffc0) &&& 0xe000 := by
+            rw [UInt16.and_assoc]
+            rfl
+          _ = 0xe000 := by rw [hv]; rfl
+      have hn : a ≠ 0 := by intro he; subst a; contradiction
+      simp [isPublicIPv6, isIPv4Mapped, hn, hm]
+    constructor
+    · intro ha hb
+      change a = 0x2001 at ha
+      change b = 0x0db8 at hb
+      subst a; subst b
+      simp [isPublicIPv6, isIPv4Mapped]
+    constructor
+    · intro ha
+      change a = 0x2002 at ha
+      subst a
+      simp [isPublicIPv6, isIPv4Mapped]
+    · intro ha hb
+      change a = 0x3fff at ha
+      change b < 0x1000 at hb
+      subst a
+      simp [isPublicIPv6, isIPv4Mapped, hb]
 
 theorem checkAllAddrs_sound (addrs : List IpAddr) (pinned : IpAddr)
     (h : checkAllAddrs addrs = .ok pinned) :

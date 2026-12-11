@@ -1,0 +1,15 @@
+{
+  "module": "Services.AutonomousTaskPool",
+  "seeds": {
+    "resolveEffectiveMaxSlots": "4137e4da8b2cef524c647569c2d4da3d"
+  },
+  "counts": {
+    "resolveEffectiveMaxSlots": 200
+  },
+  "vectorsSha256": "52667fef7c6a109a9a6858b423a5ed2c75d89ef8e4e873c227b62046bdfde87e",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/services_platform/w10.rs": "3a364735763ee76c71471974e3e0a81830289dfb1dceb9012bc681ecf6503887",
+    "formal/NokoSpec/Services/AutonomousTaskPool.lean": "0d4f6e5f93efa9069b94264f40c0beac4e111b8c7e22ad24f7918d7d292f7970",
+    "formal/Oracle/Groups/ServicesPlatform/AutonomousTaskPool.lean": "dfb276a4ac117974d489df8135909eea656ba9173a29798b0f2d606b5810327f"
+  }
+}

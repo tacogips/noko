@@ -1,0 +1,13 @@
+[[difference]]
+id = "DIFF-IMPL11-NESTED-CYCLE"
+case_ids = ["feat-impl11-nested-cycle"]
+class = "d15-rust-native"
+decision_ref = "D-P11-NESTED #2"
+origin = "nested-external-cycle"
+reason = "Noko rejects a cyclic nested external chain at admission; Riela 0.3.13 times out."
+test = "feat-impl11-nested-cycle"
+expected_reference = "timeout"
+[difference.expected_noko]
+exit_class = "failure"
+error_class = "external_callee_cycle"
+stdout_contract = "literal:"

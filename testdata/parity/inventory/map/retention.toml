@@ -1,0 +1,3 @@
+[[mapping]]
+id = "surface:gc.sweep"
+scenarios = ["feat-surface-gc-sweep-e4a1afec"]

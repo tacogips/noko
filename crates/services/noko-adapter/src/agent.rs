@@ -10,6 +10,10 @@ pub enum AgentBackend {
     ClaudeCode,
     CursorCli,
     CursorAcp,
+    KiroAcp,
+    OpenCodeAcp,
+    PiRpc,
+    Antigravity,
     OpenAi,
     Anthropic,
     Gemini,
@@ -25,10 +29,40 @@ impl AgentBackend {
             Self::ClaudeCode => Vendor::ClaudeCode,
             Self::CursorCli => Vendor::Cursor,
             Self::CursorAcp => Vendor::CursorAcp,
+            Self::KiroAcp => Vendor::KiroAcp,
+            Self::OpenCodeAcp => Vendor::OpenCodeAcp,
+            Self::PiRpc => Vendor::PiRpc,
+            Self::Antigravity => Vendor::Antigravity,
             Self::OpenAi => Vendor::OpenAi,
             Self::Anthropic => Vendor::Anthropic,
             Self::Gemini => Vendor::Gemini,
             Self::CursorSdk => Vendor::CursorApi,
+        }
+    }
+}
+
+impl AgentBackend {
+    /// Whether a conversation of one turn can be continued by a later one.
+    #[must_use]
+    pub const fn resumes_vendor_session(self) -> bool {
+        !matches!(self, Self::OpenCodeAcp | Self::PiRpc)
+    }
+
+    /// The backend as named in diagnostics.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::ClaudeCode => "Claude Code",
+            Self::CursorCli | Self::CursorAcp => "Cursor",
+            Self::KiroAcp => "Kiro ACP",
+            Self::OpenCodeAcp => "OpenCode ACP",
+            Self::PiRpc => "Pi RPC",
+            Self::Antigravity => "Antigravity",
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::Gemini => "Gemini",
+            Self::CursorSdk => "Cursor SDK",
         }
     }
 }
@@ -42,6 +76,10 @@ impl FromStr for AgentBackend {
             "claudeCodeAgent" => Ok(Self::ClaudeCode),
             "cursorCliAgent" => Ok(Self::CursorCli),
             "cursorAcpAgent" => Ok(Self::CursorAcp),
+            "kiroAcpAgent" => Ok(Self::KiroAcp),
+            "opencodeAcpAgent" => Ok(Self::OpenCodeAcp),
+            "piRpcAgent" => Ok(Self::PiRpc),
+            "antigravityAgent" => Ok(Self::Antigravity),
             "officialOpenAISDK" => Ok(Self::OpenAi),
             "officialAnthropicSDK" => Ok(Self::Anthropic),
             "officialGeminiSDK" => Ok(Self::Gemini),
@@ -62,6 +100,10 @@ mod tests {
             ("claudeCodeAgent", Vendor::ClaudeCode),
             ("cursorCliAgent", Vendor::Cursor),
             ("cursorAcpAgent", Vendor::CursorAcp),
+            ("kiroAcpAgent", Vendor::KiroAcp),
+            ("opencodeAcpAgent", Vendor::OpenCodeAcp),
+            ("piRpcAgent", Vendor::PiRpc),
+            ("antigravityAgent", Vendor::Antigravity),
             ("officialOpenAISDK", Vendor::OpenAi),
             ("officialAnthropicSDK", Vendor::Anthropic),
             ("officialGeminiSDK", Vendor::Gemini),

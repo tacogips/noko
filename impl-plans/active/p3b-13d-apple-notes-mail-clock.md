@@ -70,3 +70,19 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B-CONT` Wave 2.
+
+### Session: 2026-12-03
+- **Status**: In progress; Notes, Mail, and Clock domain implementations and fake-runner tests added.
+- **Notes**: Notes mutations use opaque framed scripts and conservative retry; Mail uses caller-supplied snapshot paths, MIME parsing and cache materialization; Clock rejects ambiguous label selectors before mutation.
+- **Remaining**: Consolidated verification and review. The shared snapshot helper does not preserve underlying I/O errors, so permission errors after initial source preflight cannot be classified precisely. Live application UI behavior has not been validated.
+- **Verification**: Format, strict Clippy, 10 domain tests, 28 architecture tests, hygiene and freshness passed. Release build and fresh-binary smoke passed after the concurrently edited Notifications modules became available. See `target/IMPL-07/evidence/P11-PLUG-APPLE-NMC/summary.md`.
+
+### Session: 2026-12-03 (review repair)
+- **Status**: Repaired both blocking Mail parsing findings.
+- **Notes**: RFC 2047 delimiters are located after the encoding field; mailbox URL percent decoding preserves raw ampersands and plus signs. Regression cases cover Q and B encoded UTF-8 and mailbox escape variants.
+- **Remaining**: Snapshot error classification after preflight, snapshot retention, charset fallback reporting, and live application behavior remain subject to the review limitations. Verification evidence is in `target/IMPL-07/evidence/P11-PLUG-APPLE-NMC/`.
+
+### Session: 2026-12-03 (second review repair)
+- **Status**: Repaired mailbox-scoped Mail writes and batched Notes metadata hydration.
+- **Notes**: Mail resolves source and move destination mailbox specifiers with JSON-encoded account and path values before the write marker. Notes retrieves metadata through collection property getters and reads each body once during search. Fake-runner tests cover mailbox schemes, escaping, and the bulk getter shape.
+- **Remaining**: Live application behavior and the non-blocking review limitations remain unverified or outstanding. Consolidated verification is recorded under `target/IMPL-07/evidence/P11-PLUG-APPLE-NMC/`.

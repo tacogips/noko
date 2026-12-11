@@ -201,10 +201,26 @@ fn parse(args: &[String]) -> Result<Options, String> {
     }
     Ok(options)
 }
-pub(super) fn config(vendor: Vendor, env: EnvMap, permission: PermissionMode) -> AgentConfig {
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub mod formal_hooks {
+    pub fn parse_client_flags(args: &[String]) -> Result<(), String> {
+        super::parse(args).map(|_| ())
+    }
+}
+
+pub(super) fn config(vendor: Vendor, mut env: EnvMap, permission: PermissionMode) -> AgentConfig {
+    let mut extra_env = ChildEnvironment::new();
+    if vendor == Vendor::OpenCodeAcp
+        && let Some(name) = env.get("NOKO_OPENCODE_ACP_CREDENTIAL_ENV").cloned()
+        && let Some(value) = env.remove(&name)
+    {
+        extra_env.insert("OPENROUTER_API_KEY", value);
+    }
     AgentConfig {
         default_vendor: vendor,
         permission_cancel_grace: Duration::from_millis(250),
+        allowed_tool_kinds: Default::default(),
         default_config: SessionConfig {
             vendor,
             protocol_version: "1.0".into(),
@@ -214,7 +230,7 @@ pub(super) fn config(vendor: Vendor, env: EnvMap, permission: PermissionMode) ->
             executable: None,
             arguments: vec![],
             env,
-            extra_env: ChildEnvironment::new(),
+            extra_env,
             base_url: None,
             provider_name: None,
             api_key_env: None,
@@ -224,6 +240,7 @@ pub(super) fn config(vendor: Vendor, env: EnvMap, permission: PermissionMode) ->
             permissions: permission,
             mcp_servers: vec![],
             vendor_session_id: None,
+            session_reuse: false,
             retry: RetryPolicy {
                 max_attempts: 1,
                 initial_delay_ms: 0,
@@ -469,6 +486,12 @@ pub(super) async fn run(
         let selected = client.version().unwrap_or(1);
         let cwd_key = if options.agent.is_none() && vendor == Vendor::CursorAcp {
             super::CURSOR_ACP_WORKING_DIR
+        } else if options.agent.is_none() && vendor == Vendor::KiroAcp {
+            super::KIRO_ACP_WORKING_DIR
+        } else if options.agent.is_none() && vendor == Vendor::PiRpc {
+            super::PI_RPC_WORKING_DIR
+        } else if options.agent.is_none() && vendor == Vendor::OpenCodeAcp {
+            super::OPENCODE_ACP_WORKING_DIR
         } else {
             "PWD"
         };

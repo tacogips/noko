@@ -1,0 +1,17 @@
+# DIFF-P11-NODEFILE-READONLY: a nodeFile branch agent without a read-only proof.
+id = "feat-p11-riela-fanout-nodefile-read-only"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/p11-parity-fix-fanout"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "run", "node-file-proof", "--workflow-definition-dir", "${fixture}/shared", "--mock-scenario", "${fixture}/shared/node-file-proof/mock-scenario.json", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+timeout_ms = 60000
+difference = "DIFF-P11-NODEFILE-READONLY"
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"

@@ -39,7 +39,7 @@ fn contention_and_retirement_are_enforced() {
         ));
     }
     conn.execute(
-        "INSERT INTO session_message_retention_tombstones VALUES ('messages','t')",
+        "INSERT INTO session_message_retention_tombstones(session_id,pruned_at) VALUES ('messages','t')",
         [],
     )
     .unwrap();

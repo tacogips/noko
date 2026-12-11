@@ -260,7 +260,12 @@ impl FileJobController {
         let eligible: Vec<String> = state
             .terminal_order
             .iter()
-            .filter(|id| state.jobs.get(*id).is_some_and(archive_eligible))
+            .filter(|id| {
+                state
+                    .jobs
+                    .get(*id)
+                    .is_some_and(|job| job.status.is_terminal() && archive_eligible(job))
+            })
             .cloned()
             .collect();
         let keep_from = eligible.len().saturating_sub(16);

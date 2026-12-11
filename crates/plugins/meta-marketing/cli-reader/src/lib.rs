@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 use noko_plugin_meta_core::{ApiVersion, GraphPath, GraphQuery};
 use noko_tool_kit::{EnvMap, RunResult, Runner};
 use std::{collections::BTreeMap, future::Future, pin::Pin};
@@ -182,26 +185,52 @@ impl Runner for Cli {
                 )
                 .await
                 {
-                    Ok(result) => output(
-                        serde_json::json!({"ok":true,"operation":"meta.graph.collect","apiVersion":version.as_str(),"pages":result.pages,"bytes":result.bytes,"items":noko_plugin_meta_core::sanitize_json(&serde_json::Value::Array(result.items), token)}),
-                    ),
+                    Ok(result) => match noko_plugin_meta_core::sanitize_json(
+                        &serde_json::Value::Array(result.items),
+                        token,
+                    ) {
+                        Ok(items) => output(
+                            serde_json::json!({"ok":true,"operation":"meta.graph.collect","apiVersion":version.as_str(),"pages":result.pages,"bytes":result.bytes,"items":items}),
+                        ),
+                        Err(_) => error(2, "response redaction failed"),
+                    },
                     Err(_) => error(4, "collection failed"),
                 };
             }
-            match noko_plugin_meta_read::transport::get_with_query(
+            #[cfg(feature = "mock-provider")]
+            let response = if let Some(origin) = env.get("NOKO_META_MOCK_ORIGIN") {
+                noko_plugin_meta_read::transport::get_mock(
+                    origin, &version, &path, &query, token, &cancel,
+                )
+                .await
+            } else {
+                noko_plugin_meta_read::transport::get_with_query(
+                    &version, &path, &query, token, &cancel,
+                )
+                .await
+            };
+            #[cfg(not(feature = "mock-provider"))]
+            let response = noko_plugin_meta_read::transport::get_with_query(
                 &version, &path, &query, token, &cancel,
             )
-            .await
-            {
+            .await;
+            match response {
                 Ok((status, body)) if status.is_success() => {
                     match serde_json::from_slice::<serde_json::Value>(&body) {
-                        Ok(provider) => output(
-                            serde_json::json!({"ok":true,"operation":operation,"apiVersion":version.as_str(),"status":status.as_u16(),"provider":noko_plugin_meta_core::sanitize_json(&provider, token)}),
-                        ),
+                        Ok(provider) => {
+                            match noko_plugin_meta_core::sanitize_json(&provider, token) {
+                                Ok(provider) => output(
+                                    serde_json::json!({"ok":true,"operation":operation,"apiVersion":version.as_str(),"status":status.as_u16(),"provider":provider}),
+                                ),
+                                Err(_) => error(2, "response redaction failed"),
+                            }
+                        }
                         Err(_) => error(4, "invalid response"),
                     }
                 }
                 Ok(_) => error(4, "provider failure"),
+                #[cfg(feature = "mock-provider")]
+                Err("invalid mock origin") => error(2, "invalid mock origin"),
                 Err(_) => error(5, "transport failure"),
             }
         })

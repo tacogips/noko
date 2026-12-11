@@ -1,0 +1,125 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-routine-disable-e2c7c539",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"command\":\"create\",\"records\":[\"routine=routine-parity-56764092 name=parity status=active schedule=\\\"0 *\\/30 * * * *\\\" workflow=example runs=0\",\"routineStore=${case_tmp}\\/routines\\/routines.sqlite\",\"source=${case_tmp}\\/events\\/sources\\/routine-parity-56764092-cron.json\",\"binding=${case_tmp}\\/events\\/bindings\\/routine-parity-56764092-binding.json\",\"note=restart 'riela events serve' to pick up the new routine schedule\"],\"scope\":\"routine\",\"status\":\"ok\",\"target\":\"routine-parity-56764092\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "create",
+            "records": [
+              "routine=routine-parity-56764092 name=parity status=active schedule=\"0 */30 * * * *\" workflow=example runs=0",
+              "routineStore=${case_tmp}/routines/routines.sqlite",
+              "source=${case_tmp}/events/sources/routine-parity-56764092-cron.json",
+              "binding=${case_tmp}/events/bindings/routine-parity-56764092-binding.json",
+              "note=restart 'riela events serve' to pick up the new routine schedule"
+            ],
+            "scope": "routine",
+            "status": "ok",
+            "target": "routine-parity-56764092"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"command\":\"disable\",\"records\":[\"routine=${step:0:/target} name=parity status=disabled schedule=\\\"0 *\\/30 * * * *\\\" workflow=example runs=0\",\"disabled=${case_tmp}\\/events\\/sources\\/routine-parity-56764092-cron.json\",\"disabled=${case_tmp}\\/events\\/bindings\\/routine-parity-56764092-binding.json\"],\"scope\":\"routine\",\"status\":\"ok\",\"target\":\"${step:0:/target}\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "disable",
+            "records": [
+              "routine=${step:0:/target} name=parity status=disabled schedule=\"0 */30 * * * *\" workflow=example runs=0",
+              "disabled=${case_tmp}/events/sources/routine-parity-56764092-cron.json",
+              "disabled=${case_tmp}/events/bindings/routine-parity-56764092-binding.json"
+            ],
+            "scope": "routine",
+            "status": "ok",
+            "target": "${step:0:/target}"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "{\"command\":\"inspect\",\"records\":[\"routine=${step:0:/target}\",\"name=parity\",\"status=disabled\",\"schedule=0 *\\/30 * * * *\",\"timezone=UTC\",\"workflow=example\",\"task=synthetic task\",\"completionCriteria=-\",\"createdAt=2026-12-10T05:25:19.537Z\",\"updatedAt=2026-12-10T05:25:19.603Z\",\"lastRunAt=-\",\"runCount=0\",\"eventRoot=${case_tmp}\\/events\",\"sourceId=routine-parity-56764092-cron\",\"bindingId=routine-parity-56764092-binding\",\"deactivateWorkflowOnCompletion=false\",\"overlapPolicy=inherit\"],\"scope\":\"routine\",\"status\":\"ok\",\"target\":\"${step:0:/target}\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "inspect",
+            "records": [
+              "routine=${step:0:/target}",
+              "name=parity",
+              "status=disabled",
+              "schedule=0 */30 * * * *",
+              "timezone=UTC",
+              "workflow=example",
+              "task=synthetic task",
+              "completionCriteria=-",
+              "createdAt=2026-12-10T05:25:19.537Z",
+              "updatedAt=2026-12-10T05:25:19.603Z",
+              "lastRunAt=-",
+              "runCount=0",
+              "eventRoot=${case_tmp}/events",
+              "sourceId=routine-parity-56764092-cron",
+              "bindingId=routine-parity-56764092-binding",
+              "deactivateWorkflowOnCompletion=false",
+              "overlapPolicy=inherit"
+            ],
+            "scope": "routine",
+            "status": "ok",
+            "target": "${step:0:/target}"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 1,
+        "exit_class": "failure",
+        "stdout": "{\"command\":\"disable\",\"error\":\"Unknown option '--unknown-option'\",\"exitCode\":1,\"scope\":\"routine\"}\n",
+        "stderr": "",
+        "events": [
+          {
+            "command": "disable",
+            "error": "Unknown option '--unknown-option'",
+            "exitCode": 1,
+            "scope": "routine"
+          }
+        ],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

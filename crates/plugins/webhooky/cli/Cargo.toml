@@ -6,10 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+formal-hooks = []
+
 [lints]
 workspace = true
 
 [dependencies]
+noko-redact = { path = "../../../foundation/noko-redact" }
 noko-sqlitex = { path = "../../../foundation/noko-sqlitex" }
 base64 = { workspace = true }
 bytes = { workspace = true }

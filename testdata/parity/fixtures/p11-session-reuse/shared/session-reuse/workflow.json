@@ -1,0 +1,32 @@
+{
+  "workflowId": "session-reuse",
+  "description": "Three Claude Code steps that continue one another's conversation.",
+  "entryStepId": "first",
+  "nodes": [
+    { "id": "first", "nodeFile": "nodes/first.json" },
+    { "id": "second", "nodeFile": "nodes/second.json" },
+    { "id": "third", "nodeFile": "nodes/third.json" }
+  ],
+  "steps": [
+    {
+      "id": "first",
+      "nodeId": "first",
+      "role": "worker",
+      "transitions": [{ "toStepId": "second" }]
+    },
+    {
+      "id": "second",
+      "nodeId": "second",
+      "role": "worker",
+      "sessionPolicy": { "mode": "reuse", "inheritFromStepId": "first" },
+      "transitions": [{ "toStepId": "third" }]
+    },
+    {
+      "id": "third",
+      "nodeId": "third",
+      "role": "worker",
+      "sessionPolicy": { "mode": "reuse" }
+    }
+  ],
+  "defaults": { "maxLoopIterations": 3, "nodeTimeoutMs": 60000 }
+}

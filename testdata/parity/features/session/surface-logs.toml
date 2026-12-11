@@ -1,0 +1,48 @@
+id = "feat-surface-session-logs-e2bb9379"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/session"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "run", "synthetic-worker", "--workflow-definition-dir", "${fixture}/riela", "--mock-scenario", "${fixture}/riela/synthetic-worker/mock-scenario.json", "--session-store", "sessions", "--artifact-root", "artifacts", "--output", "json"]
+args_noko = ["workflow", "run", "synthetic-worker", "--workflow-definition-dir", "${fixture}/noko", "--mock-scenario", "${fixture}/noko/synthetic-worker/mock-scenario.json", "--session-store", "sessions", "--artifact-root", "artifacts", "--output", "json"]
+difference = "DIFF-SESSION-MOCK-FORMAT"
+timeout_ms = 30000
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["sessions/**", "artifacts/**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["session", "logs", '${step:0:/session/sessionId}', "--session-store", "sessions", "--output", "json"]
+args_noko = ["session", "logs", '${step:0:/sessionId}', "--session-store", "sessions", "--output", "json"]
+difference = "DIFF-SESSION-RUN-OUTPUT"
+timeout_ms = 30000
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["sessions/**", "artifacts/**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/events/0/status"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/2/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/2/events"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 1
+after_step = 3

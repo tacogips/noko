@@ -1,0 +1,119 @@
+{
+  "baseline_digest": "0f403733d87fc57f5da17f59fa2079016ffb866eb47f8334ad7ef106fa950552",
+  "evidence": {
+    "case_id": "feat-container-execution-apple",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 1,
+        "exit_class": "failure",
+        "stdout": "",
+        "stderr": "CLIUsageError(message: \"usage: riela sandbox run --backend auto|container|seatbelt|bubblewrap [options] -- executable [arguments]\")\n",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 1,
+        "exit_class": "failure",
+        "stdout": "",
+        "stderr": "CLIUsageError(message: \"usage: riela sandbox run --backend auto|container|seatbelt|bubblewrap [options] -- executable [arguments]\")\n",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 1,
+        "exit_class": "failure",
+        "stdout": "",
+        "stderr": "CLIUsageError(message: \"usage: riela sandbox run --backend auto|container|seatbelt|bubblewrap [options] -- executable [arguments]\")\n",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "ffmpeg version 7.1.5 Copyright (c) 2000-2026 the FFmpeg developers\nbuilt with gcc 12 (Debian 12.2.0-14+deb12u1)\nconfiguration: --prefix=/opt/ffmpeg --pkg-config-flags=--static --extra-cflags=-I/opt/lame/include --extra-ldflags='-L/opt/lame/lib -static' --extra-libs='-lm -lpthread' --disable-everything --disable-x86asm --disable-network --disable-autodetect --disable-doc --disable-debug --disable-ffplay --enable-static --disable-shared --enable-ffprobe --enable-libmp3lame --enable-swscale --enable-swresample --enable-protocol='file,pipe,fd' --enable-demuxer='wav,mp3,flac,ogg,mov,matroska,aac' --enable-parser='aac,aac_latm,flac,h264,hevc,mjpeg,mpegaudio,opus,png,vp3,vp8,vp9,vorbis' --enable-decoder='pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_u8,pcm_s8,pcm_f32le,pcm_f64le,mp3,mp3float,flac,vorbis,opus,aac,h264,hevc,vp8,vp9,mjpeg,png' --enable-encoder='libmp3lame,mjpeg,rawvideo,pcm_s16le,wrapped_avframe' --enable-muxer='mp3,image2pipe,rawvideo,null' --enable-filter='silencedetect,aresample,aformat,anull,scale,fps,format,null,trim,atrim,transpose,hflip,vflip,rotate,crop'\nlibavutil      59. 39.100 / 59. 39.100\nlibavcodec     61. 19.101 / 61. 19.101\nlibavformat    61.  7.103 / 61.  7.103\nlibavdevice    61.  3.100 / 61.  3.100\nlibavfilter    10.  5.100 / 10.  5.100\nlibswscale      8.  3.100 /  8.  3.100\nlibswresample   5.  3.100 /  5.  3.100\n",
+        "stderr": "[0/6] [0s]\n[1/6] Fetching image [0s]\n[2/6] Unpacking image [0s]\n[3/6] Fetching kernel [0s]\n[4/6] Fetching init image [0s]\n[5/6] Unpacking init image [0s]\n[6/6] Starting container [0s]\n[6/6] Starting container [1s]\n\n",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "ffmpeg version 7.1.5 Copyright (c) 2000-2026 the FFmpeg developers\nbuilt with gcc 12 (Debian 12.2.0-14+deb12u1)\nconfiguration: --prefix=/opt/ffmpeg --pkg-config-flags=--static --extra-cflags=-I/opt/lame/include --extra-ldflags='-L/opt/lame/lib -static' --extra-libs='-lm -lpthread' --disable-everything --disable-x86asm --disable-network --disable-autodetect --disable-doc --disable-debug --disable-ffplay --enable-static --disable-shared --enable-ffprobe --enable-libmp3lame --enable-swscale --enable-swresample --enable-protocol='file,pipe,fd' --enable-demuxer='wav,mp3,flac,ogg,mov,matroska,aac' --enable-parser='aac,aac_latm,flac,h264,hevc,mjpeg,mpegaudio,opus,png,vp3,vp8,vp9,vorbis' --enable-decoder='pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_u8,pcm_s8,pcm_f32le,pcm_f64le,mp3,mp3float,flac,vorbis,opus,aac,h264,hevc,vp8,vp9,mjpeg,png' --enable-encoder='libmp3lame,mjpeg,rawvideo,pcm_s16le,wrapped_avframe' --enable-muxer='mp3,image2pipe,rawvideo,null' --enable-filter='silencedetect,aresample,aformat,anull,scale,fps,format,null,trim,atrim,transpose,hflip,vflip,rotate,crop'\nlibavutil      59. 39.100 / 59. 39.100\nlibavcodec     61. 19.101 / 61. 19.101\nlibavformat    61.  7.103 / 61.  7.103\nlibavdevice    61.  3.100 / 61.  3.100\nlibavfilter    10.  5.100 / 10.  5.100\nlibswscale      8.  3.100 /  8.  3.100\nlibswresample   5.  3.100 /  5.  3.100\n",
+        "stderr": "[0/6] [0s]\n[1/6] Fetching image [0s]\n[2/6] Unpacking image [0s]\n[3/6] Fetching kernel [0s]\n[4/6] Fetching init image [0s]\n[5/6] Unpacking init image [0s]\n[6/6] Starting container [0s]\n[6/6] Starting container [1s]\n[6/6] Starting container [1s]\n\n",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

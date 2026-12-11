@@ -244,6 +244,19 @@ libexec = []
 tier_forbids = {}
 
 [[units]]
+name = "noko-pdf"
+kind = "formula"
+standalone_only = false
+plugin_dir = "crates/plugins/pdf"
+binaries = ["noko-pdf", "noko-pdf-reader"]
+formulas = ["noko-pdf", "noko-pdf-reader"]
+targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
+version_command = "--version"
+description = "Tier-isolated PDF inspection and manipulation CLI and plugin tools"
+libexec = []
+tier_forbids = { "noko-pdf-reader" = ["noko-plugin-pdf-write", "noko-plugin-pdf-cli-full"] }
+
+[[units]]
 name = "noko-resend"
 kind = "formula"
 standalone_only = false

@@ -10,6 +10,10 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+noko-plugin-ganalytics-core = { path = "../core" }
+noko-plugin-ganalytics-write = { path = "../write" }
+noko-httpx = { path = "../../../foundation/noko-httpx" }
+noko-tool-kit = { path = "../../../sdk/noko-tool-kit" }
 base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }

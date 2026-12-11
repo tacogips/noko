@@ -4,6 +4,7 @@
 pub mod activation;
 pub mod bundle;
 pub mod catalog;
+pub mod catalog_owner;
 pub mod compact;
 pub mod coordinator;
 pub mod definition;

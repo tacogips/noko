@@ -1,0 +1,52 @@
+[[mapping]]
+id = "surface:memory.history"
+scenarios = ["feat-surface-memory-history-e7bb3049"]
+
+[[mapping]]
+id = "surface:memory.load"
+scenarios = ["feat-surface-memory-load-89bc22a0"]
+
+[[mapping]]
+id = "surface:memory.metadata"
+scenarios = ["feat-surface-memory-metadata-5cf2d8e3"]
+
+[[mapping]]
+id = "surface:memory.redo"
+scenarios = ["feat-surface-memory-redo-e50b1cf6"]
+
+[[mapping]]
+id = "surface:memory.related-ids"
+scenarios = ["feat-surface-memory-related-ids-f722f3aa"]
+
+[[mapping]]
+id = "surface:memory.restore-version"
+scenarios = ["feat-surface-memory-restore-version-ddfd0ffa"]
+
+[[mapping]]
+id = "surface:memory.retire-history"
+scenarios = ["feat-surface-memory-retire-history-71c346d4"]
+
+[[mapping]]
+id = "surface:memory.save"
+scenarios = ["feat-surface-memory-save-1561ed3a"]
+
+[[mapping]]
+id = "surface:memory.search"
+scenarios = ["feat-surface-memory-search-f06f3655"]
+
+[[mapping]]
+id = "surface:memory.show-version"
+scenarios = ["feat-surface-memory-show-version-eff6dcd4"]
+
+[[mapping]]
+id = "surface:memory.tags"
+scenarios = ["feat-surface-memory-tags-53e7a502"]
+
+[[mapping]]
+id = "surface:memory.undo"
+scenarios = ["feat-surface-memory-undo-c33ea00a"]
+
+[[mapping]]
+id = "surface:memory.update"
+scenarios = ["feat-surface-memory-update-1fca11b3"]
+

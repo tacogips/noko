@@ -24,6 +24,12 @@ fn job(status: JobStatus) -> Job {
 }
 
 #[test]
+fn archive_fence_accepts_nonterminal_jobs() {
+    assert!(archive_eligible(&job(JobStatus::Queued)));
+    assert!(archive_eligible(&job(JobStatus::Leased)));
+}
+
+#[test]
 fn capacity_limits_accept_boundary_and_reject_overflow() {
     let queued = job(JobStatus::Queued);
     assert!(validate_capacity(&vec![queued.clone(); 10_000], 1_024).is_ok());

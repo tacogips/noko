@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+#MISE description="Run the macOS platform and formal gates"
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)" || exit 2
+E=target/IMPL-07/evidence/P10-C5-MACOS-PLATFORM
+mkdir -p "$E" || exit 2
+if [[ $(uname -sm) != 'Darwin arm64' ]]; then
+    printf 'Requires Darwin arm64; found %s\n' "$(uname -sm)" >&2
+    exit 1
+fi
+# Mirror the offline API test script's environment sanitization without sourcing
+# its test runner; also cover new live opt-in variables automatically.
+while read -r directive names; do
+    [[ $directive == unset ]] || continue
+    for name in $names; do unset "$name"; done
+done < scripts/test-external-api-offline.sh
+while IFS= read -r name; do unset "$name"; done < <(compgen -A variable NOKO_TEST_LIVE_ || true)
+export CARGO_TERM_QUIET=true
+export NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1
+revision=$(git rev-parse HEAD) || exit 2
+{
+    printf 'git revision: %s\n' "$revision"
+    printf 'dirty-tree status:\n'
+    git status --short
+    printf 'toolchain versions:\n'
+    mise --version
+    cargo --version
+    rustc --version
+    cargo nextest --version
+} > "$E/summary.txt" 2>&1
+failed=0
+run_step() {
+    local name=$1 command=$2 code
+    shift 2
+    printf '%s\n' "$command" > "$E/$name.log"
+    printf 'git revision: %s\n' "$revision" >> "$E/$name.log"
+    "$@" >> "$E/$name.log" 2>&1
+    code=$?
+    printf 'EXIT_STATUS=%s\n' "$code" >> "$E/$name.log"
+    printf '%s: %s\n' "$name" "$code" >> "$E/summary.txt"
+    printf '%s: %s\n' "$name" "$code"
+    (( code == 0 )) || failed=1
+}
+run_step build 'cargo build --workspace --locked --offline' cargo build --workspace --locked --offline
+run_step clippy 'cargo clippy --workspace --all-targets --locked --offline -- -D warnings' cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+run_step nextest 'cargo nextest run --workspace --locked --offline --no-fail-fast' cargo nextest run --workspace --locked --offline --no-fail-fast
+run_step archtest 'mise run archtest' mise run archtest
+run_step formal-verify 'mise run formal:verify' mise run formal:verify
+run_step formal-test 'NOKO_FORMAL_ORACLE=1 mise run formal:test' env NOKO_FORMAL_ORACLE=1 mise run formal:test
+run_step audit 'mise run audit' mise run audit
+exit "$failed"

@@ -191,12 +191,7 @@ impl S3Config {
                 return Err(ConfigError::Invalid);
             }
             BackendConfig::S3(config) => {
-                let endpoint =
-                    url::Url::parse(&config.endpoint).map_err(|_| ConfigError::Invalid)?;
-                if !matches!(endpoint.scheme(), "http" | "https")
-                    || endpoint.host().is_none()
-                    || !endpoint.username().is_empty()
-                    || endpoint.password().is_some()
+                if noko_httpx::validate_endpoint(&config.endpoint).is_err()
                     || config.region.is_empty()
                     || config.staging_dir.as_os_str().is_empty()
                     || config

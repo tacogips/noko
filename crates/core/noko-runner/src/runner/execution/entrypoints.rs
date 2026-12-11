@@ -117,6 +117,7 @@ impl WorkflowRunner {
                 claim: Some(claim),
                 boundary: None,
                 stop_before: None,
+                changes: None,
             },
         )
         .await

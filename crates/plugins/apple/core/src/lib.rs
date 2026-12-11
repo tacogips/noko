@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod error;
-pub use error::{Encoder, ErrorCode};
+pub use error::{EncodeSecretError, Encoder, ErrorCode};
 
 /// Operating systems relevant to Apple capabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

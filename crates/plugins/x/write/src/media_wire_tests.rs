@@ -1,6 +1,7 @@
 //! Offline wire-level coverage of the production multipart upload path.
 
 use super::*;
+use url::Url;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
 struct Fixture {

@@ -37,6 +37,9 @@ serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 noko-plugin-anydoc-core = { path = "../core" }
+noko-plugin-anydoc-native = { path = "../native" }
+noko-plugin-anydoc-external = { path = "../external" }
+noko-procrun = { path = "../../../foundation/noko-procrun" }
 noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]

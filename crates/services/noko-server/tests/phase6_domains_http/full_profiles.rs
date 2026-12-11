@@ -51,14 +51,12 @@ impl ProvidersProvider for Domains {
         &self,
         _principal: &BotPrincipal,
         _provider_instance_id: Option<String>,
-        _remote: Option<String>,
     ) -> Result<ModelCatalogPayload, ProviderError> {
         unreachable!("unexpected fixture dispatch: model_catalog")
     }
     async fn providers(
         &self,
         principal: &BotPrincipal,
-        _remote: Option<String>,
     ) -> Result<ProviderListPayload, ProviderError> {
         self.observe("providers", principal);
         Ok(providers_list())
@@ -67,7 +65,6 @@ impl ProvidersProvider for Domains {
         &self,
         _principal: &BotPrincipal,
         _instance_id: String,
-        _remote: Option<String>,
     ) -> Result<ProviderPayload, ProviderError> {
         unreachable!("unexpected fixture dispatch: provider")
     }
@@ -97,12 +94,40 @@ impl ProvidersProvider for Domains {
 }
 
 fn sdl_roots(graph: &GraphqlSchema) -> BTreeSet<(RootKind, String)> {
+    const PROVIDER_FIELDS: &[&str] = &[
+        "modelCatalog",
+        "providers",
+        "provider",
+        "refreshProviders",
+        "saveProviderInstance",
+        "removeProviderInstance",
+    ];
+    let mut provider_count = 0;
+    let mut provider_input_count = 0;
     let document = parse_schema(graph.sdl()).unwrap();
     let mut roots = BTreeSet::new();
     for node in document.definitions {
         let TypeSystemDefinition::Type(ty) = node else {
             continue;
         };
+        if [
+            "SaveProviderInstanceInput",
+            "RefreshProvidersInput",
+            "RemoveProviderInstanceInput",
+        ]
+        .contains(&ty.node.name.node.as_str())
+        {
+            let TypeKind::InputObject(input) = &ty.node.kind else {
+                panic!("provider input is not an input object");
+            };
+            provider_input_count += 1;
+            assert!(
+                input
+                    .fields
+                    .iter()
+                    .all(|field| field.node.name.node.as_str() != "remote")
+            );
+        }
         let kind = match ty.node.name.node.as_str() {
             "Query" => RootKind::Query,
             "Mutation" => RootKind::Mutation,
@@ -112,9 +137,30 @@ fn sdl_roots(graph: &GraphqlSchema) -> BTreeSet<(RootKind, String)> {
             panic!("root is not an object")
         };
         for field in object.fields {
-            assert!(roots.insert((kind, field.node.name.node.to_string())));
+            let name = field.node.name.node.as_str();
+            if PROVIDER_FIELDS.contains(&name) {
+                provider_count += 1;
+                assert!(
+                    field
+                        .node
+                        .arguments
+                        .iter()
+                        .all(|argument| argument.node.name.node.as_str() != "remote"),
+                    "{name} has a remote argument"
+                );
+            }
+            assert!(roots.insert((kind, name.to_owned())));
         }
     }
+    assert_eq!(
+        provider_input_count, 3,
+        "expected all provider inputs in the executable schema"
+    );
+    assert_eq!(
+        provider_count,
+        PROVIDER_FIELDS.len(),
+        "expected all provider fields in the executable schema"
+    );
     roots
 }
 
@@ -278,6 +324,12 @@ async fn full_profiles_match_policy_and_dispatch_authenticated_domains_over_http
             false,
         ));
         let actual = sdl_roots(&graph);
+        for (kind, name) in &actual {
+            assert!(
+                profile.required_scope(*kind, name).is_some(),
+                "{profile:?}: {name}"
+            );
+        }
         let expected: BTreeSet<_> = profile
             .roots()
             .map(|field| (field.kind, field.name.to_owned()))
@@ -286,6 +338,7 @@ async fn full_profiles_match_policy_and_dispatch_authenticated_domains_over_http
         assert_executable_policy(&graph, profile).await;
         union.extend(actual.iter().cloned());
 
+        // Mirrors supersededRoots in formal/NokoSpec/Services/RetainedScopePolicy.lean.
         let retired = [
             (RootKind::Query, "askConversations"),
             (RootKind::Query, "askConversation"),
@@ -325,7 +378,7 @@ async fn full_profiles_match_policy_and_dispatch_authenticated_domains_over_http
         ];
         for (kind, name) in retired {
             assert!(
-                !actual.contains(&(kind, name.to_owned())),
+                !actual.iter().any(|(_, field_name)| field_name == name),
                 "{profile:?}: {name}"
             );
             assert_eq!(

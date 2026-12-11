@@ -1,0 +1,4 @@
+{
+  "/steps/1/api_responses": [{"status": 200, "body": {"accepted": true}}],
+  "/steps/2/events": ["first", "second"]
+}

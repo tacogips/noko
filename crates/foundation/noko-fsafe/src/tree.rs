@@ -96,6 +96,80 @@ impl Root {
         walk(self, "", &mut out)?;
         Ok(out)
     }
+    /// Inventory at most `limit + 1` entries, skipping individual entries that race.
+    /// Returns `None` when the limit is exceeded, including skipped entries.
+    pub fn inventory_bounded(&self, limit: usize) -> Result<Option<Vec<TreeEntry>>, FsafeError> {
+        fn walk(
+            root: &Root,
+            prefix: &str,
+            limit: usize,
+            out: &mut Vec<TreeEntry>,
+            seen: &mut usize,
+        ) -> Result<(), FsafeError> {
+            let dir = sys_unix::retry(|| Dir::read_from(&root.fd))
+                .map_err(|e| sys_unix::error("read directory", prefix, e))?;
+            for entry in dir {
+                let entry = entry.map_err(|e| sys_unix::error("read directory", prefix, e))?;
+                let name = entry.file_name();
+                if name.to_bytes() == b"." || name.to_bytes() == b".." {
+                    continue;
+                }
+                *seen = seen.saturating_add(1);
+                if *seen > limit {
+                    return Ok(());
+                }
+                let Ok(name) = name.to_str() else {
+                    continue;
+                };
+                let rel = if prefix.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                let info = match inspect(root, name) {
+                    Ok(info) => info,
+                    Err(error) => {
+                        eprintln!("file inventory skipped {rel}: {error}");
+                        continue;
+                    }
+                };
+                if let Err(error) = root.hook(
+                    if info.kind == FileKind::Directory {
+                        FaultPoint::ChildDirectory
+                    } else {
+                        FaultPoint::LeafFile
+                    },
+                    &rel,
+                ) {
+                    eprintln!("file inventory skipped {rel}: {error}");
+                    continue;
+                }
+                out.push(TreeEntry {
+                    path: rel.clone(),
+                    info,
+                });
+                if info.kind == FileKind::Directory {
+                    match root.open_dir(name) {
+                        Ok(child) if child.identity() == info.identity => {
+                            if let Err(error) = walk(&child, &rel, limit, out, seen) {
+                                eprintln!("file inventory skipped {rel}: {error}");
+                            }
+                        }
+                        Ok(_) => eprintln!("file inventory skipped {rel}: identity changed"),
+                        Err(error) => eprintln!("file inventory skipped {rel}: {error}"),
+                    }
+                    if *seen > limit {
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(())
+        }
+        let mut out = Vec::new();
+        let mut seen = 0;
+        walk(self, "", limit, &mut out, &mut seen)?;
+        Ok((seen <= limit).then_some(out))
+    }
     /// Remove all children while keeping the pinned directory.
     pub fn remove_tree_contents(&self) -> Result<(), FsafeError> {
         for name in entries(self)? {

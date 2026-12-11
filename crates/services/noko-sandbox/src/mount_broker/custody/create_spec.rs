@@ -58,7 +58,7 @@ impl Workload {
         if command
             .stdin
             .as_ref()
-            .is_some_and(|input| input.len() > 1024 * 1024)
+            .is_some_and(|input| input.len() as u64 > crate::MAX_STDIO_INPUT)
         {
             return Err(crate::SandboxError::PolicyBlocked(
                 "OCI helper stdin is too large",
@@ -116,7 +116,9 @@ impl Workload {
         let Some(program) = self.argv.first() else {
             return false;
         };
-        if self.stdin_len.is_some_and(|len| len > 1024 * 1024)
+        if self
+            .stdin_len
+            .is_some_and(|len| len as u64 > crate::MAX_STDIO_INPUT)
             || !std::path::Path::new(&self.working_dir).is_absolute()
             || self.working_dir.contains('\0')
             || !(64..=32768).contains(&self.memory_mib)

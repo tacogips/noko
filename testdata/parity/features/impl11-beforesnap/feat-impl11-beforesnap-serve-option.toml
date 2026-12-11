@@ -1,0 +1,16 @@
+id = "feat-impl11-beforesnap-serve-option"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["serve", "status", "--before-snapshot", "cursor", "--output", "json"]
+args_riela = ["serve", "status", "--before-snapshot", "cursor", "--output", "json"]
+difference = "DIFF-I11-BEFORESNAP-01"
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "noko-contract"

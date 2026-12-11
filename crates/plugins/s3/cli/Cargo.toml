@@ -36,6 +36,13 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 uuid = { workspace = true, features = ["v4"] }
 noko-workspace-hack = { version = "0.1", path = "../../../foundation/noko-workspace-hack" }
 
+noko-buildinfo = { path = "../../../foundation/noko-buildinfo" }
+noko-plugin-s3-app = { path = "../app" }
+noko-plugin-s3-config = { path = "../config" }
+noko-plugin-s3-core = { path = "../core" }
+noko-plugin-s3-credfile = { path = "../credfile" }
+noko-plugin-s3-server = { path = "../server" }
+
 [dev-dependencies]
 proptest = { workspace = true }
 rcgen = { workspace = true }

@@ -330,7 +330,40 @@ impl PluginProvider for HostPluginProvider {
             return Err(PluginError);
         }
         let stores: Vec<_> = self.stores.iter().collect();
-        let launcher = PluginLauncher::new(&self.invocations, &stores, &self.admission, &self.host);
+        let resolver = noko_plugin::resolution::PluginResolver::new(&stores, &self.admission);
+        let noko_plugin::resolution::ResolvedWorkflowAction::External(resolved) =
+            resolver.resolve(workflow).map_err(|_| PluginError)?
+        else {
+            return Err(PluginError);
+        };
+        if resolved.plugin_id() != &id || resolved.action_name() != action {
+            return Err(PluginError);
+        }
+        let policy = noko_adapter::workflow_plugin::pinned_policy::PinnedLaunchPolicy::new(
+            &self.host.app_root,
+            &stores,
+            &id,
+            resolved.pinned_executable(),
+            noko_adapter::workflow_plugin::pinned_policy::required_tier(
+                resolved.declared_host_scopes(),
+                false,
+            )
+            .map_err(|_| PluginError)?,
+        )
+        .map_err(|_| PluginError)?;
+        let authorize = |path: &std::path::Path| {
+            policy
+                .authorize(path)
+                .map(|permit| Box::new(permit) as Box<dyn Send>)
+                .map_err(|_| noko_plugin::launcher::PluginLaunchError::EntryUnavailable)
+        };
+        let launcher = PluginLauncher::new(
+            &self.invocations,
+            &stores,
+            &self.admission,
+            &self.host,
+            &authorize,
+        );
         let mut options = PluginLaunchOptions::isolated(Duration::from_secs(30));
         options.arguments = arguments;
         if let Some(ceiling) = ceiling {

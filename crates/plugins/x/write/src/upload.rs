@@ -1,6 +1,13 @@
 //! Size-limited input for media upload requests.
 
-use std::io::{self, Read};
+use std::{
+    io::{self, Read},
+    time::Duration,
+};
+
+use noko_plugin_x_core::error::XErrorCode;
+use serde_json::{Value, json};
+use url::Url;
 
 /// Default upload limit: 512 MiB.
 pub const DEFAULT_UPLOAD_LIMIT: u64 = 512 * 1024 * 1024;
@@ -27,6 +34,316 @@ pub fn read_bounded<R: Read>(reader: R, advertised_size: u64, limit: u64) -> io:
     Ok(bytes)
 }
 
+/// Provider operations required for a chunked media upload.
+///
+/// The returned futures are not required to be `Send`.
+#[allow(async_fn_in_trait)]
+pub trait UploadTransport {
+    /// Maximum provider-requested delay between status polls, in seconds.
+    fn max_poll_delay_secs(&self) -> u64 {
+        MAX_POLL_DELAY_SECS
+    }
+
+    async fn init(&mut self, total_bytes: u64, media_type: &str) -> Result<String, XErrorCode>;
+    async fn append(
+        &mut self,
+        media_id: &str,
+        segment: u32,
+        bytes: &[u8],
+    ) -> Result<(), XErrorCode>;
+    async fn finalize(&mut self, media_id: &str) -> Result<ProcessingStatus, XErrorCode>;
+    async fn status(&mut self, media_id: &str) -> Result<ProcessingStatus, XErrorCode>;
+}
+
+/// The provider's processing state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProcessingStatus {
+    Pending { check_after_secs: u64 },
+    Succeeded,
+    Failed,
+}
+
+#[cfg(test)]
+pub(crate) const STAGE_COMMANDS: [&str; 3] = ["INIT", "APPEND", "FINALIZE"];
+
+pub const MAX_SEGMENT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_STATUS_POLLS: usize = 10;
+pub const MAX_POLL_DELAY_SECS: u64 = 5;
+
+/// Upload a known-length source and wait for provider processing to complete.
+pub async fn upload_chunked<R: Read, T: UploadTransport>(
+    mut reader: R,
+    transport: &mut T,
+    total_bytes: u64,
+    media_type: &str,
+    limit: u64,
+    segment_bytes: usize,
+) -> Result<String, XErrorCode> {
+    if total_bytes == 0
+        || total_bytes > limit
+        || media_type.trim().is_empty()
+        || segment_bytes == 0
+        || segment_bytes > MAX_SEGMENT_BYTES
+    {
+        return Err(XErrorCode::ValidationError);
+    }
+    let media_id = transport.init(total_bytes, media_type).await?;
+    if media_id.is_empty() {
+        return Err(XErrorCode::UpstreamFailure);
+    }
+    let mut remaining = total_bytes;
+    let mut segment = 0_u32;
+    let mut buffer = vec![0_u8; segment_bytes];
+    while remaining > 0 {
+        let take = usize::try_from(remaining.min(segment_bytes as u64))
+            .map_err(|_| XErrorCode::ValidationError)?;
+        reader
+            .read_exact(&mut buffer[..take])
+            .map_err(|_| XErrorCode::ValidationError)?;
+        transport
+            .append(&media_id, segment, &buffer[..take])
+            .await?;
+        remaining -= take as u64;
+        if remaining > 0 {
+            segment = segment.checked_add(1).ok_or(XErrorCode::ValidationError)?;
+        }
+    }
+    let mut extra = [0_u8; 1];
+    if reader
+        .read(&mut extra)
+        .map_err(|_| XErrorCode::ValidationError)?
+        != 0
+    {
+        return Err(XErrorCode::ValidationError);
+    }
+    let mut state = transport.finalize(&media_id).await?;
+    for _ in 0..MAX_STATUS_POLLS {
+        match state {
+            ProcessingStatus::Succeeded => return Ok(media_id),
+            ProcessingStatus::Failed => return Err(XErrorCode::UpstreamFailure),
+            ProcessingStatus::Pending { check_after_secs } => {
+                tokio::time::sleep(Duration::from_secs(
+                    check_after_secs.clamp(1, transport.max_poll_delay_secs().max(1)),
+                ))
+                .await;
+                state = transport.status(&media_id).await?;
+            }
+        }
+    }
+    if state == ProcessingStatus::Succeeded {
+        Ok(media_id)
+    } else {
+        Err(XErrorCode::UpstreamFailure)
+    }
+}
+
+fn processing(value: &Value) -> Result<ProcessingStatus, XErrorCode> {
+    let Some(info) = value
+        .pointer("/data/processing_info")
+        .or_else(|| value.get("processing_info"))
+    else {
+        return Ok(ProcessingStatus::Succeeded);
+    };
+    match info.get("state").and_then(Value::as_str) {
+        Some("succeeded") => Ok(ProcessingStatus::Succeeded),
+        Some("pending" | "in_progress") => Ok(ProcessingStatus::Pending {
+            check_after_secs: info
+                .get("check_after_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(1),
+        }),
+        _ => Ok(ProcessingStatus::Failed),
+    }
+}
+
+/// V2 bearer or OAuth1 upload transport.
+pub(crate) struct V2Transport<'a> {
+    pub base: &'a Url,
+    pub token: &'a str,
+    pub credentials: Option<&'a crate::oauth1::Credentials>,
+    pub timeout: Duration,
+    pub category: &'a str,
+    pub mime: &'a str,
+    pub max_poll_delay_secs: u64,
+}
+impl UploadTransport for V2Transport<'_> {
+    fn max_poll_delay_secs(&self) -> u64 {
+        self.max_poll_delay_secs
+    }
+
+    async fn init(&mut self, size: u64, mime: &str) -> Result<String, XErrorCode> {
+        let data =
+            json!({"media_type": mime, "total_bytes": size, "media_category": self.category});
+        let response = crate::attachments::json_request(
+            self.base,
+            self.token,
+            self.credentials,
+            self.timeout,
+            "POST",
+            "/2/media/upload/initialize",
+            Some(&data),
+        )
+        .await?;
+        response
+            .pointer("/data/id")
+            .or_else(|| response.pointer("/data/media_id"))
+            .or_else(|| response.get("media_id"))
+            .and_then(crate::attachments::provider_id)
+            .ok_or(XErrorCode::UpstreamFailure)
+    }
+    async fn append(&mut self, id: &str, segment: u32, bytes: &[u8]) -> Result<(), XErrorCode> {
+        let boundary = format!("noko-{}", uuid::Uuid::new_v4().simple());
+        if bytes
+            .windows(boundary.len())
+            .any(|v| v == boundary.as_bytes())
+        {
+            return Err(XErrorCode::ValidationError);
+        }
+        let mut body = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"segment_index\"\r\n\r\n{segment}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"media\"; filename=\"media\"\r\nContent-Type: {}\r\n\r\n", self.mime).into_bytes();
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        crate::attachments::request(
+            self.base,
+            self.token,
+            self.credentials,
+            self.timeout,
+            "POST",
+            &format!("/2/media/upload/{id}/append"),
+            (
+                body,
+                Some(&format!("multipart/form-data; boundary={boundary}")),
+            ),
+        )
+        .await?;
+        Ok(())
+    }
+    async fn finalize(&mut self, id: &str) -> Result<ProcessingStatus, XErrorCode> {
+        processing(
+            &crate::attachments::json_request(
+                self.base,
+                self.token,
+                self.credentials,
+                self.timeout,
+                "POST",
+                &format!("/2/media/upload/{id}/finalize"),
+                None,
+            )
+            .await?,
+        )
+    }
+    async fn status(&mut self, id: &str) -> Result<ProcessingStatus, XErrorCode> {
+        processing(
+            &crate::attachments::json_request(
+                self.base,
+                self.token,
+                self.credentials,
+                self.timeout,
+                "GET",
+                &format!("/2/media/upload?media_id={id}"),
+                None,
+            )
+            .await?,
+        )
+    }
+}
+
+/// Legacy OAuth1 upload transport.
+pub(crate) struct LegacyTransport<'a> {
+    pub base: &'a str,
+    pub credentials: &'a crate::oauth1::Credentials,
+    pub timeout: Duration,
+    pub category: &'a str,
+    pub mime: &'a str,
+}
+impl UploadTransport for LegacyTransport<'_> {
+    async fn init(&mut self, size: u64, mime: &str) -> Result<String, XErrorCode> {
+        let size = size.to_string();
+        let form = [
+            ("command", "INIT"),
+            ("total_bytes", size.as_str()),
+            ("media_type", mime),
+            ("media_category", self.category),
+        ];
+        let response = crate::oauth1::request(
+            self.base,
+            self.credentials,
+            self.timeout,
+            "POST",
+            "/1.1/media/upload.json",
+            (&[], &form),
+            (
+                Some("application/x-www-form-urlencoded"),
+                noko_plugin_x_core::auth::encode_request_query(&form).into_bytes(),
+            ),
+        )
+        .await?;
+        response
+            .get("media_id_string")
+            .or_else(|| response.get("media_id"))
+            .and_then(crate::attachments::provider_id)
+            .ok_or(XErrorCode::UpstreamFailure)
+    }
+    async fn append(&mut self, id: &str, segment: u32, bytes: &[u8]) -> Result<(), XErrorCode> {
+        let boundary = format!("noko-{}", uuid::Uuid::new_v4().simple());
+        if bytes
+            .windows(boundary.len())
+            .any(|v| v == boundary.as_bytes())
+        {
+            return Err(XErrorCode::ValidationError);
+        }
+        let mut body = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"command\"\r\n\r\nAPPEND\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"media_id\"\r\n\r\n{id}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"segment_index\"\r\n\r\n{segment}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"media\"; filename=\"media\"\r\nContent-Type: {}\r\n\r\n", self.mime).into_bytes();
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        crate::oauth1::request(
+            self.base,
+            self.credentials,
+            self.timeout,
+            "POST",
+            "/1.1/media/upload.json",
+            (&[], &[]),
+            (
+                Some(&format!("multipart/form-data; boundary={boundary}")),
+                body,
+            ),
+        )
+        .await?;
+        Ok(())
+    }
+    async fn finalize(&mut self, id: &str) -> Result<ProcessingStatus, XErrorCode> {
+        let form = [("command", "FINALIZE"), ("media_id", id)];
+        processing(
+            &crate::oauth1::request(
+                self.base,
+                self.credentials,
+                self.timeout,
+                "POST",
+                "/1.1/media/upload.json",
+                (&[], &form),
+                (
+                    Some("application/x-www-form-urlencoded"),
+                    noko_plugin_x_core::auth::encode_request_query(&form).into_bytes(),
+                ),
+            )
+            .await?,
+        )
+    }
+    async fn status(&mut self, id: &str) -> Result<ProcessingStatus, XErrorCode> {
+        let query = [("command", "STATUS"), ("media_id", id)];
+        processing(
+            &crate::oauth1::request(
+                self.base,
+                self.credentials,
+                self.timeout,
+                "GET",
+                "/1.1/media/upload.json",
+                (&query, &[]),
+                (None, vec![]),
+            )
+            .await?,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DEFAULT_UPLOAD_LIMIT, read_bounded};
@@ -48,182 +365,5 @@ mod tests {
     fn caps_growth_and_accepts_boundary() {
         assert!(read_bounded(&b"12345"[..], 3, 4).is_err());
         assert_eq!(read_bounded(&b"1234"[..], 4, 4).unwrap(), b"1234");
-    }
-}
-
-/// Provider operations required for a chunked media upload.
-/// Implementations must not retry mutating requests automatically.
-pub trait UploadTransport {
-    /// Start an upload of a known size and return its provider media identifier.
-    fn init(&mut self, total_bytes: u64, media_type: &str) -> io::Result<String>;
-    /// Append a numbered segment.
-    fn append(&mut self, media_id: &str, segment: u32, bytes: &[u8]) -> io::Result<()>;
-    /// Finalize all appended segments.
-    fn finalize(&mut self, media_id: &str) -> io::Result<ProcessingStatus>;
-    /// Query the processing state after finalization.
-    fn status(&mut self, media_id: &str) -> io::Result<ProcessingStatus>;
-}
-
-/// Provider processing state returned by FINALIZE or STATUS.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ProcessingStatus {
-    /// Upload is still processing; caller controls when to check again.
-    Pending { check_after_secs: u64 },
-    /// The media is ready to use.
-    Succeeded,
-    /// The provider could not process the media.
-    Failed,
-}
-
-/// Largest in-memory upload segment, independent of the total upload limit.
-pub const MAX_SEGMENT_BYTES: usize = 5 * 1024 * 1024;
-
-/// Upload a known-length source in bounded segments, without automatic retries.
-///
-/// The advertised size is checked before INIT or reading. If the source is
-/// shorter or longer than advertised, FINALIZE is not called.
-pub fn upload_chunked<R: Read, T: UploadTransport>(
-    mut reader: R,
-    transport: &mut T,
-    total_bytes: u64,
-    media_type: &str,
-    limit: u64,
-    segment_bytes: usize,
-) -> io::Result<(String, ProcessingStatus)> {
-    if total_bytes == 0 || total_bytes > limit || media_type.trim().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid upload metadata",
-        ));
-    }
-    if segment_bytes == 0 || segment_bytes > MAX_SEGMENT_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid segment size",
-        ));
-    }
-    let media_id = transport.init(total_bytes, media_type)?;
-    if media_id.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "empty media identifier",
-        ));
-    }
-    let mut remaining = total_bytes;
-    let mut segment = 0_u32;
-    let mut buffer = vec![0_u8; segment_bytes];
-    while remaining > 0 {
-        let take = usize::try_from(remaining.min(segment_bytes as u64))
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid segment size"))?;
-        reader.read_exact(&mut buffer[..take])?;
-        transport.append(&media_id, segment, &buffer[..take])?;
-        remaining -= take as u64;
-        if remaining > 0 {
-            segment = segment.checked_add(1).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "too many upload segments")
-            })?;
-        }
-    }
-    let mut extra = [0_u8; 1];
-    if reader.read(&mut extra)? != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "upload source grew",
-        ));
-    }
-    let status = transport.finalize(&media_id)?;
-    Ok((media_id, status))
-}
-
-#[cfg(test)]
-mod chunked_tests {
-    use super::{ProcessingStatus, UploadTransport, upload_chunked};
-    use std::io;
-
-    #[derive(Default)]
-    struct Mock {
-        calls: Vec<String>,
-        fail_append: bool,
-    }
-    impl UploadTransport for Mock {
-        fn init(&mut self, size: u64, kind: &str) -> io::Result<String> {
-            self.calls.push(format!("INIT:{size}:{kind}"));
-            Ok("media-1".into())
-        }
-        fn append(&mut self, _: &str, segment: u32, bytes: &[u8]) -> io::Result<()> {
-            self.calls.push(format!(
-                "APPEND:{segment}:{}",
-                String::from_utf8_lossy(bytes)
-            ));
-            if self.fail_append {
-                return Err(io::Error::other("append failed"));
-            }
-            Ok(())
-        }
-        fn finalize(&mut self, _: &str) -> io::Result<ProcessingStatus> {
-            self.calls.push("FINALIZE".into());
-            Ok(ProcessingStatus::Pending {
-                check_after_secs: 1,
-            })
-        }
-        fn status(&mut self, _: &str) -> io::Result<ProcessingStatus> {
-            self.calls.push("STATUS".into());
-            Ok(ProcessingStatus::Succeeded)
-        }
-    }
-
-    #[test]
-    fn streams_segments_and_exposes_status() {
-        let mut transport = Mock::default();
-        let (id, state) =
-            upload_chunked(&b"abcde"[..], &mut transport, 5, "video/mp4", 5, 2).unwrap();
-        assert_eq!(id, "media-1");
-        assert_eq!(
-            state,
-            ProcessingStatus::Pending {
-                check_after_secs: 1
-            }
-        );
-        assert_eq!(transport.status(&id).unwrap(), ProcessingStatus::Succeeded);
-        assert_eq!(
-            transport.calls,
-            [
-                "INIT:5:video/mp4",
-                "APPEND:0:ab",
-                "APPEND:1:cd",
-                "APPEND:2:e",
-                "FINALIZE",
-                "STATUS"
-            ]
-        );
-    }
-
-    #[test]
-    fn rejects_oversize_before_transport_or_read() {
-        struct NoRead;
-        impl io::Read for NoRead {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                panic!("must not read")
-            }
-        }
-        let mut transport = Mock::default();
-        assert!(upload_chunked(NoRead, &mut transport, 6, "image/png", 5, 2).is_err());
-        assert!(transport.calls.is_empty());
-    }
-
-    #[test]
-    fn refuses_to_finalize_on_short_growth_or_append_failure() {
-        for (bytes, size, fail) in [
-            (&b"abc"[..], 4, false),
-            (&b"abcde"[..], 4, false),
-            (&b"abcd"[..], 4, true),
-        ] {
-            let mut transport = Mock {
-                fail_append: fail,
-                ..Mock::default()
-            };
-            assert!(upload_chunked(bytes, &mut transport, size, "image/png", 4, 2).is_err());
-            assert!(!transport.calls.iter().any(|call| call == "FINALIZE"));
-        }
     }
 }

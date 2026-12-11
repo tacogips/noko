@@ -5,7 +5,7 @@ mod plan;
 mod transport;
 pub mod upload;
 pub use pipeline::{
-    ApplyError, Confirmation, apply, apply_brokered, reconcile, reconcile_brokered,
+    ApplyError, Confirmation, TrustedJournal, apply, apply_brokered, reconcile, reconcile_brokered,
     recover_in_flight, recover_in_flight_brokered,
 };
 pub use plan::MutationPlan;

@@ -381,7 +381,7 @@ async fn assembled_profiles_and_http_identity() {
     for (profile, routine, handover, console, execution) in [
         (HostSurfaceProfile::ServeMachine, true, true, false, true),
         (HostSurfaceProfile::ServeBrowser, false, true, true, true),
-        (HostSurfaceProfile::CliLibrary, true, true, false, false),
+        (HostSurfaceProfile::CliLibrary, true, true, false, true),
         (HostSurfaceProfile::NokoApp, true, false, true, true),
     ] {
         let graph = build(profile);

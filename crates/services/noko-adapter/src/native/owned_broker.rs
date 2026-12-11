@@ -2,6 +2,7 @@
 use super::{LinuxBrokerExecution, LinuxBrokerPort, LinuxBrokerReport};
 use noko_procrun::{CommandSpec, RunResult, ShutdownProof, StreamKind};
 use noko_sandbox::{
+    StdioLimits,
     mount_broker::{
         EngineIoControl, HostNativeGrant, HostStageProvision, HostStageWitness, OutputPoll,
         RetirementFailure, ScopedAttempt,
@@ -191,10 +192,12 @@ fn run(
         }
     };
     let paths: Option<Vec<&str>> = destinations.iter().map(|p| p.to_str()).collect();
+    let requested = StdioLimits::of(&command);
+    // Every requested limit is bounded by the node limits, far below usize::MAX.
     let limits = (
-        command.stdout_limit.unwrap_or(65536).min(65536) as usize,
-        command.stderr_limit.unwrap_or(65536).min(65536) as usize,
-        command.output_limit.unwrap_or(65536).min(65536) as usize,
+        requested.stdout as usize,
+        requested.stderr as usize,
+        requested.total as usize,
     );
     let result =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<RunResult, ()> {

@@ -243,6 +243,18 @@ pub fn request(tx: &Tx<'_>, input: RequestInput<'_>) -> Result<HandoverRequest, 
     }
 }
 
+/// Retire the unconsumed request of a session whose root failed or was
+/// cancelled, so no consumer acts on an orphaned request. Returns the number of
+/// rows retired; the caller owns the transaction (D-P11-XWF-R4-ACCEPT).
+pub fn cancel_pending_for_session(tx: &Tx<'_>, session_id: &str) -> Result<usize, WorkStoreError> {
+    tx.connection()
+        .execute(
+            "UPDATE work_handover_requests SET consumed=1,payload_json=json_set(payload_json,'$.cancelled',json('true')) WHERE session_id=?1 AND consumed=0",
+            [session_id],
+        )
+        .map_err(backend)
+}
+
 fn backend(error: impl std::fmt::Display) -> WorkStoreError {
     WorkStoreError::Backend(error.to_string())
 }

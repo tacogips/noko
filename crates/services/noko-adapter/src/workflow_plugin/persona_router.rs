@@ -60,7 +60,7 @@ fn route(
 ) -> Result<NodeOutcome, AdapterError> {
     if request.cancel.is_cancelled()
         || workflow != &grant.workflow_id
-        || !identifier(&grant.caller)
+        || !(identifier(&grant.caller) || grant.caller == noko_workflow::LOCAL_OWNER)
         || !identifier(&grant.operation_id)
         || request.operation_id != grant.operation_id
         || !identifier(&grant.event_scope)

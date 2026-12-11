@@ -130,12 +130,13 @@ async fn catalog_owner_bound_persona_driver_persists_and_denies_wrong_identity()
         Arc::new(SystemClock),
     )
     .with_local_routes();
-    let principal = noko_graphql::execution::ExecutionPrincipal {
-        id: "owner-a".into(),
-        locally_trusted: true,
-        scope: noko_graphql::Scope::Operate,
-    };
+    let principal = noko_graphql::execution::ExecutionPrincipal::for_test(
+        "owner-a",
+        noko_graphql::Scope::Operate,
+        true,
+    );
     let input = noko_graphql::execution::ExecuteWorkflowInput {
+        topic: None,
         workflow_name: "fixture".into(),
         runtime_variables: None,
         instance_identity: None,
@@ -172,7 +173,11 @@ async fn catalog_owner_bound_persona_driver_persists_and_denies_wrong_identity()
     assert!(factory.driver(&workflow, &trusted.payloads).is_err());
     assert!(
         factory
-            .driver_for_owner(&workflow, &trusted.payloads, "owner-b")
+            .driver_for_owner(
+                &workflow,
+                &trusted.payloads,
+                &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("owner-b")
+            )
             .is_err()
     );
     let target = |id: &str| AuthorizedPluginTarget::BuiltIn {
@@ -185,7 +190,11 @@ async fn catalog_owner_bound_persona_driver_persists_and_denies_wrong_identity()
         cancel: CancellationToken::new(),
     };
     let driver = factory
-        .driver_for_owner(&workflow, &trusted.payloads, "owner-a")
+        .driver_for_owner(
+            &workflow,
+            &trusted.payloads,
+            &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("owner-a"),
+        )
         .unwrap();
     let executor = driver.plugin_executor.unwrap();
     let written = executor
@@ -214,7 +223,11 @@ async fn catalog_owner_bound_persona_driver_persists_and_denies_wrong_identity()
     )
     .unwrap();
     let reopened = reopened_factory
-        .driver_for_owner(&workflow, &trusted.payloads, "owner-a")
+        .driver_for_owner(
+            &workflow,
+            &trusted.payloads,
+            &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("owner-a"),
+        )
         .unwrap();
     let loaded = reopened
         .plugin_executor
@@ -245,7 +258,11 @@ async fn catalog_owner_bound_persona_driver_persists_and_denies_wrong_identity()
         )
         .unwrap();
         let driver = other_factory
-            .driver_for_owner(&workflow, &trusted.payloads, "owner-a")
+            .driver_for_owner(
+                &workflow,
+                &trusted.payloads,
+                &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("owner-a"),
+            )
             .unwrap();
         let other = driver
             .plugin_executor

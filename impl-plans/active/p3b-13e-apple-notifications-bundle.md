@@ -77,3 +77,10 @@ Run in foreground:
 
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B-CONT` Wave 2.
+
+### Session: 2026-12-03 — P11 Apple notifications
+- **Status**: In progress; notifications implementation and verification are recorded under `target/IMPL-07/evidence/P11-PLUG-APPLE-NOTIF/`.
+- **Notifier helper evidence**: `target/IMPL-07/evidence/P11-PLUG-APPLE-NOTIFIER/` records successful format, clippy, architecture, release, smoke, plist lint, and staging checks. Its nextest run failed in the release-units catalog test, and its hygiene check failed on legacy helper discovery spelling and test literals; see the respective logs for details.
+- **Notifications slice**: Implemented injectable helper and automation transports, domain operations and gate, bounded binary plist decoding, and a read-only usernoted snapshot reader. The final format, strict clippy, notifications/helper nextest, architecture nextest, release build, smoke, and hygiene checks all passed; complete logs are in `target/IMPL-07/evidence/P11-PLUG-APPLE-NOTIF/`.
+- **Remaining**: The earlier notifier-helper nextest and hygiene failures remain recorded above; this slice did not change notifier-helper files.
+- **Review repair**: Corrected the fallback to enable standard additions and post using the same JXA application object; the fallback test now asserts the complete generated script. Verification was rerun in the notifications evidence directory.

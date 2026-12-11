@@ -10,6 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+noko-plugin-ganalytics-write = { path = "../../crates/plugins/google-analytics/write" }
 noko-clock = { path = "../../crates/foundation/noko-clock" }
 noko-flock = { path = "../../crates/foundation/noko-flock" }
 noko-fsafe = { path = "../../crates/foundation/noko-fsafe" }

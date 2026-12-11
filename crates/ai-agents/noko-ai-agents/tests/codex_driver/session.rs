@@ -142,7 +142,7 @@ if [ "$MODE" = overflow ]; then
   /bin/sleep 60 </dev/null >/dev/null 2>&1 &
   echo $! > "$GRANDCHILD"
   : > "$MARKER"
-  while [ ! -e "$RELEASE" ]; do :; done
+  while [ ! -e "$RELEASE" ]; do /bin/sleep 0.01; done
   /usr/bin/head -c 33554433 /dev/zero | /usr/bin/tr '\000' x
   while IFS= read -r ignored; do :; done
   exit 0
@@ -164,6 +164,9 @@ if [ "$MODE" = unrelated ]; then
   printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"other-turn","status":"completed"}}}'
 fi
 printf '%s\n' '{"method":"item/agentMessage/delta","params":{"delta":"hello"}}'
+if [ "$MODE" = usage ]; then
+  printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"inputTokens":7,"outputTokens":3,"totalTokens":10}}}}'
+fi
 printf '%s\n' '{"method":"turn/completed","params":{"turn":{"id":"turn-1","status":"completed"}}}'
 while IFS= read -r ignored; do :; done
 "##,
@@ -219,6 +222,7 @@ while IFS= read -r ignored; do :; done
         permissions: PermissionMode::None,
         mcp_servers: vec![],
         vendor_session_id: None,
+        session_reuse: false,
         retry: RetryPolicy {
             max_attempts: 1,
             initial_delay_ms: 0,
@@ -353,6 +357,8 @@ async fn oversized_stdout_fails_closed_and_reaps_session() {
                 }
                 Err(rustix::io::Errno::SRCH) => tokio::time::sleep(Duration::from_millis(10)).await,
                 Ok(()) => tokio::time::sleep(Duration::from_millis(10)).await,
+                #[cfg(target_os = "macos")]
+                Err(rustix::io::Errno::PERM) => tokio::time::sleep(Duration::from_millis(10)).await,
                 Err(error) => panic!("unexpected process group check error: {error}"),
             }
         }

@@ -19,6 +19,8 @@ pub(super) struct OutputStream {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     limits: (usize, usize, usize),
+    /// Every byte seen on either stream, including dropped ones.
+    observed: usize,
     truncated: bool,
     eof: bool,
 }
@@ -33,12 +35,18 @@ impl OutputStream {
             stdout: Vec::new(),
             stderr: Vec::new(),
             limits: (stdout, stderr, total),
+            observed: 0,
             truncated: false,
             eof: false,
         }
     }
     pub(super) fn attach(&mut self, stream: ControlledStream) {
         self.stream = Some(stream);
+    }
+    /// Close the live stream, keeping what was captured. An engine blocked on
+    /// writing unread output cannot complete the container's removal.
+    pub(super) fn detach(&mut self) {
+        self.stream = None;
     }
     pub(super) fn finished(&self) -> bool {
         self.eof
@@ -52,7 +60,17 @@ impl OutputStream {
     pub(super) fn truncated(&self) -> bool {
         self.truncated
     }
+    /// Read at most one fragment. Retention follows the unbrokered process
+    /// runner: the total allowance counts observed bytes, not retained ones,
+    /// and once output exceeds it every later call fails so that the caller
+    /// stops the container.
     pub(super) fn poll(&mut self) -> io::Result<OutputPoll> {
+        if self.observed > self.limits.2 {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "container output exceeds the total limit",
+            ));
+        }
         if self.eof {
             return Ok(OutputPoll::Finished);
         }
@@ -98,10 +116,8 @@ impl OutputStream {
             Err(e) => return Err(e),
         };
         self.remaining -= n;
-        let total_left = self
-            .limits
-            .2
-            .saturating_sub(self.stdout.len() + self.stderr.len());
+        let total_left = self.limits.2.saturating_sub(self.observed);
+        self.observed = self.observed.saturating_add(n);
         let (target, limit) = if self.stderr_frame {
             (&mut self.stderr, self.limits.1)
         } else {
@@ -128,9 +144,11 @@ mod tests {
     };
 
     fn setup() -> (OutputStream, UnixStream, EngineIoControl) {
+        setup_with(OutputStream::new(2, 2, 3))
+    }
+    fn setup_with(mut output: OutputStream) -> (OutputStream, UnixStream, EngineIoControl) {
         let (client, server) = UnixStream::pair().unwrap();
-        let control = EngineIoControl::new(Instant::now() + Duration::from_secs(5));
-        let mut output = OutputStream::new(2, 2, 3);
+        let control = EngineIoControl::new(Instant::now() + Duration::from_secs(30));
         output.attach(ControlledStream::new(client, control.clone()));
         (output, server, control)
     }
@@ -160,9 +178,13 @@ mod tests {
                 bytes: b"de".to_vec()
             }
         );
-        assert_eq!(output.poll().unwrap(), OutputPoll::Finished);
+        // Five observed bytes exceed the total of three.
+        assert_eq!(
+            output.poll().unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
         assert_eq!(output.stdout(), b"ab");
-        assert_eq!(output.stderr(), b"d");
+        assert_eq!(output.stderr(), b"");
         assert!(output.truncated());
     }
     #[test]
@@ -197,10 +219,92 @@ mod tests {
                 bytes: b"d".to_vec()
             }
         );
-        assert_eq!(output.poll().unwrap(), OutputPoll::Finished);
+        assert_eq!(
+            output.poll().unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
         assert_eq!(output.stdout(), b"ab");
         assert_eq!(output.stderr(), b"c");
         assert!(output.truncated());
+    }
+    /// Feed frames from a writer thread and poll until the end or a failure.
+    fn drain(frames: Vec<(u8, usize)>) -> (OutputStream, Option<io::ErrorKind>) {
+        let most = crate::StdioLimits::NODE;
+        let (mut output, mut server, _control) = setup_with(OutputStream::new(
+            most.stdout as usize,
+            most.stderr as usize,
+            most.total as usize,
+        ));
+        let writer = std::thread::spawn(move || {
+            for (kind, length) in frames {
+                // The reader may stop early once the total limit is exceeded.
+                if server.write_all(&frame(kind, &vec![b'x'; length])).is_err() {
+                    return;
+                }
+            }
+        });
+        let failure = loop {
+            match output.poll() {
+                Ok(OutputPoll::Finished) => break None,
+                Ok(_) => {}
+                Err(error) => break Some(error.kind()),
+            }
+        };
+        // Close the reader so that a blocked writer returns.
+        output.detach();
+        writer.join().unwrap();
+        (output, failure)
+    }
+    #[test]
+    fn node_limits_retain_output_around_64_kib_whole() {
+        for length in [63 * 1024, 65 * 1024] {
+            let (output, failure) = drain(vec![(1, length)]);
+            assert_eq!(failure, None);
+            assert_eq!(output.stdout().len(), length);
+            assert!(!output.truncated());
+        }
+    }
+    #[test]
+    fn stdout_over_its_limit_is_truncated_and_finishes() {
+        let length = crate::MAX_STDIO_STDOUT as usize + 100;
+        let (output, failure) = drain(vec![(1, length)]);
+        assert_eq!(failure, None);
+        assert_eq!(
+            output.stdout().len() as u64,
+            crate::StdioLimits::NODE.stdout
+        );
+        assert!(output.truncated());
+    }
+    #[test]
+    fn stderr_over_its_limit_is_truncated_without_affecting_stdout() {
+        let stderr = crate::MAX_STDIO_STDERR as usize + 100;
+        let (output, failure) = drain(vec![(2, stderr), (1, 65 * 1024)]);
+        assert_eq!(failure, None);
+        assert_eq!(output.stderr().len() as u64, crate::MAX_STDIO_STDERR);
+        assert_eq!(output.stdout().len(), 65 * 1024);
+        assert!(output.truncated());
+    }
+    #[test]
+    fn output_over_the_total_limit_fails() {
+        let length = crate::MAX_STDIO_TOTAL as usize + 1;
+        let (output, failure) = drain(vec![(1, length)]);
+        assert_eq!(failure, Some(io::ErrorKind::FileTooLarge));
+        assert!(output.truncated());
+        assert!(!output.finished());
+    }
+    #[test]
+    fn detaching_closes_the_stream_and_keeps_the_capture() {
+        let (mut output, mut server, _control) = setup();
+        server.write_all(&frame(1, b"ab")).unwrap();
+        assert!(matches!(
+            output.poll().unwrap(),
+            OutputPoll::Progress { .. }
+        ));
+        output.detach();
+        assert_eq!(output.stdout(), b"ab");
+        // The engine's pending writes fail instead of blocking.
+        assert!(server.write_all(&frame(1, b"c")).is_err());
+        assert!(output.poll().is_err());
     }
     #[test]
     fn malformed_and_partial_frames_fail_closed() {

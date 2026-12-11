@@ -192,3 +192,6 @@ mod tests {
         assert!(codec.verify(&(token + "x"), 9).is_err());
     }
 }
+
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;

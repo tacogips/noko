@@ -1,0 +1,38 @@
+[[difference]]
+id = "DIFF-I11-MANAGER-01"
+case_ids = ["feat-impl11-manager-send-unknown-execution"]
+class = "d15-rust-native"
+decision_ref = "D15"
+origin = "manager-cli-arguments"
+reason = "Noko names workflow and execution explicitly while Riela accepts a positional persisted session identifier."
+test = "feat-impl11-manager-send-unknown-execution"
+[difference.expected_noko]
+exit_class = "failure"
+error_class = "SESSION_NOT_FOUND"
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-I11-MANAGER-02"
+case_ids = ["feat-impl11-manager-replay-unknown"]
+class = "d15-rust-native"
+decision_ref = "D15"
+origin = "manager-cli-arguments"
+reason = "Noko names workflow, execution and communication explicitly while Riela accepts a positional communication identifier."
+test = "feat-impl11-manager-replay-unknown"
+[difference.expected_noko]
+exit_class = "failure"
+error_class = "SESSION_NOT_FOUND"
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-I11-MANAGER-03"
+case_ids = ["feat-impl11-manager-send-usage"]
+class = "d15-rust-native"
+decision_ref = "D15"
+origin = "manager-cli-usage"
+reason = "Both products now return exit 1 for missing manager arguments; Noko writes diagnostics to stderr and Riela writes them to stdout."
+test = "feat-impl11-manager-send-usage"
+[difference.expected_noko]
+exit_class = "failure"
+error_class = "unverified-plain-stderr"
+stdout_contract = "literal:"

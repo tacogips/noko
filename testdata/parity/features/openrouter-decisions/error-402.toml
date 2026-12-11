@@ -1,0 +1,32 @@
+id = "feat-openrouter-decisions-error-402"
+products = ["noko"]
+netguard = "proxy"
+fixture = "features/openrouter-decisions/fixtures/error-402"
+mocks = []
+normalize = []
+
+[[http_mocks]]
+name = "openrouter"
+
+[[http_mocks.routes]]
+method = "POST"
+path = "/alpha/decisions"
+responses = [{ status = 402, body = "{\"error\":{\"code\":402,\"message\":\"Insufficient credits\"}}" }]
+
+[env]
+NOKO_PARITY_MODE = "1"
+NOKO_PARITY_OPENROUTER_BASE_URL = "${mock:openrouter}"
+
+[expected_noko]
+exit_class = "failure"
+error_class = "insufficient-credits"
+stdout_contract = "literal:"
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "run", "fixture", "--workflow-definition-dir", "${fixture}/${product}", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/0"
+rule = "upstream-absent"

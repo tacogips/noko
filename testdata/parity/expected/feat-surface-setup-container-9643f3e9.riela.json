@@ -1,0 +1,50 @@
+{
+  "baseline_digest": "ed587cdca349e96db054b8fcd75e657c7d4150d4a63fcb95433f0058d5c60e30",
+  "evidence": {
+    "case_id": "feat-surface-setup-container-9643f3e9",
+    "product": "riela",
+    "binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+    "steps": [
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": 0,
+        "exit_class": "success",
+        "stdout": "setup container: dry-run\nrelease: https://github.com/apple/container/releases/latest\n\nactions:\n- missing Check whether Apple Container is already installed\n  command -v container\n- warning Download the latest signed Apple Container installer package\n  curl -L -o <downloaded-container.pkg> https://github.com/apple/container/releases/latest\n- warning Verify the downloaded Apple Container installer signature\n  /usr/sbin/spctl --assess --type install <downloaded-container.pkg>\n- warning Install the downloaded signed .pkg with the macOS installer\n  sudo installer -pkg <downloaded-container.pkg> -target /\n- warning Start the Apple Container system service\n  container system start\n\nnext: Install Apple Container from the signed package, then run riela setup container --yes.\n",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      },
+      {
+        "exit": null,
+        "stdout": "",
+        "stderr": "",
+        "events": [],
+        "api_responses": [],
+        "fs_snapshot": {},
+        "mock_trace": [],
+        "mock_trace_delta": [],
+        "exec_log": [],
+        "egress_log": [],
+        "egress_delta": []
+      }
+    ]
+  }
+}

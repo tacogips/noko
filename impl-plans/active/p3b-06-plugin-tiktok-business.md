@@ -91,3 +91,7 @@ Run in foreground:
 ### Session: 2026-11-29 — adversarial review revision
 - Addressed IMPL-03B-P3B06-ADV-01: response-body failures retry only safe reads; offline tests cover timeout, reset, network unreachable and host unreachable with distinct GET/POST hit counts.
 - Focused core tests passed 21/21 and core clippy passed. Final scoped verification logs: `tmp/impl-03b-p3b-plugins-social-web-apple/p3b-06-plugin-tiktok-business/adv01-final-{fmt,clippy,nextest}.log`. Independent re-review remains pending.
+
+### Session: 2026-12-03 — P11-REST-TIKTOK-PIN
+- Confirmed D-P11-REST-TIKTOK-SCOPE: the reader catalog contains exactly the six planned GET operations, and the writer catalog contains exactly the three planned status-update POST operations. Integration tests also check that other writer operation names are rejected before credential resolution.
+- Focused locked offline nextest passed 3 tests; strict clippy and package-scoped formatting checks passed. Complete logs with exit statuses: `target/IMPL-07/evidence/P11-REST-TIKTOK-PIN/{nextest,clippy,fmt}.log`.

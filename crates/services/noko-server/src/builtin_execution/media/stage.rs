@@ -8,7 +8,7 @@ use noko_session::AdapterError;
 use ring::digest::{Context, SHA256};
 use std::{
     io::{Read, Write},
-    os::{fd::OwnedFd, unix::fs::MetadataExt},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
     sync::Arc,
 };
@@ -17,14 +17,39 @@ fn invalid() -> AdapterError {
     AdapterError("media input staging failed".into())
 }
 
+// The parent is private and the directory identity is checked through the opened descriptor.
+pub(super) fn set_stage_mode(
+    path: &Path,
+    identity: Identity,
+    mode: u32,
+) -> Result<(), AdapterError> {
+    let file = std::fs::File::open(path).map_err(|_| invalid())?;
+    let metadata = file.metadata().map_err(|_| invalid())?;
+    if !metadata.is_dir() || metadata.dev() != identity.dev || metadata.ino() != identity.ino {
+        return Err(invalid());
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
+        .map_err(|_| invalid())?;
+    if file.metadata().map_err(|_| invalid())?.mode() & 0o777 != mode {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// A private directory retained by process custody until shutdown is proven.
 pub(super) struct BatchStage {
     parent: Arc<Root>,
     name: String,
     root: Root,
     identity: Identity,
+    path: std::path::PathBuf,
     work_identity: Option<Identity>,
     input_identity: Option<Identity>,
+}
+
+pub(super) struct InputMount {
+    pub path: std::path::PathBuf,
+    pub identity: Identity,
 }
 
 pub(super) struct InputPin {
@@ -34,16 +59,24 @@ pub(super) struct InputPin {
 }
 
 impl BatchStage {
-    pub fn create(parent: Arc<Root>) -> Result<Self, AdapterError> {
+    pub fn create(parent: Arc<Root>, parent_path: &Path) -> Result<Self, AdapterError> {
+        if Root::open(parent_path, true, None)
+            .map_err(|_| invalid())?
+            .identity()
+            != parent.identity()
+        {
+            return Err(invalid());
+        }
         let name = format!(".media-stage-{}", uuid::Uuid::new_v4());
         parent.mkdir_at(&name, 0o700).map_err(|_| invalid())?;
         let root = parent.open_dir(&name).map_err(|_| invalid())?;
         let info = root.stat_at("").map_err(|_| invalid())?.info;
         let mut stage = Self {
             parent,
-            name,
+            name: name.clone(),
             root,
             identity: info.identity,
+            path: parent_path.join(&name),
             work_identity: None,
             input_identity: None,
         };
@@ -65,11 +98,8 @@ impl BatchStage {
         {
             return Err(invalid());
         }
+        set_stage_mode(&stage.path, stage.identity, 0o711)?;
         Ok(stage)
-    }
-
-    pub fn work_path(&self, parent: &Path) -> std::path::PathBuf {
-        parent.join(&self.name).join("work")
     }
 
     pub fn replace_input(&mut self, bytes: &[u8]) -> Result<InputPin, AdapterError> {
@@ -88,6 +118,31 @@ impl BatchStage {
             .map_err(|_| invalid())?;
         let info = self.root.stat_at("input").map_err(|_| invalid())?.info;
         self.input_identity = Some(info.identity);
+        let file = std::fs::File::from(
+            self.root
+                .open_private_writable_descriptor("input")
+                .map_err(|_| invalid())?,
+        );
+        let before = file.metadata().map_err(|_| invalid())?;
+        if before.dev() != info.identity.dev || before.ino() != info.identity.ino {
+            return Err(invalid());
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o444))
+            .map_err(|_| invalid())?;
+        file.sync_all().map_err(|_| invalid())?;
+        let after = file.metadata().map_err(|_| invalid())?;
+        let current = self.root.stat_at("input").map_err(|_| invalid())?.info;
+        if after.dev() != info.identity.dev
+            || after.ino() != info.identity.ino
+            || after.mode() & 0o777 != 0o444
+            || current.identity != info.identity
+            || current.mode & 0o777 != 0o444
+            || current.nlink != 1
+            || current.kind != FileKind::Regular
+            || current.size != bytes.len() as u64
+        {
+            return Err(invalid());
+        }
         Ok(InputPin {
             identity: info.identity,
             size: bytes.len() as u64,
@@ -99,20 +154,29 @@ impl BatchStage {
         })
     }
 
-    /// Open a new file description so child seeks cannot affect another child.
-    pub fn child_input_fd(&self, pin: &InputPin) -> Result<OwnedFd, AdapterError> {
+    /// Recheck the pinned input before constructing each container mount.
+    pub fn input_mount(&self, pin: &InputPin) -> Result<InputMount, AdapterError> {
         if self.input_identity != Some(pin.identity) {
+            return Err(invalid());
+        }
+        let info = self.root.stat_at("input").map_err(|_| invalid())?.info;
+        if info.identity != pin.identity
+            || info.nlink != 1
+            || info.size != pin.size
+            || info.kind != FileKind::Regular
+            || info.mode & 0o777 != 0o444
+        {
             return Err(invalid());
         }
         let fd = self
             .root
             .open_readonly_descriptor_at_identity("input", pin.size, pin.identity)
             .map_err(|_| invalid())?;
-        let file = std::fs::File::from(fd);
-        if file.metadata().map_err(|_| invalid())?.len() != pin.size {
-            return Err(invalid());
-        }
-        Ok(file.into())
+        drop(fd);
+        Ok(InputMount {
+            path: self.path.clone(),
+            identity: self.identity,
+        })
     }
 
     /// Copy the exact bytes of a host-bound artifact into the private stage.
@@ -209,8 +273,17 @@ impl BatchStage {
         if copied != size || sha256 != reference.sha256 {
             return Err(invalid());
         }
+        output
+            .set_permissions(std::fs::Permissions::from_mode(0o444))
+            .map_err(|_| invalid())?;
+        output.sync_all().map_err(|_| invalid())?;
+        let descriptor = output.metadata().map_err(|_| invalid())?;
         let final_info = self.root.stat_at("input").map_err(|_| invalid())?.info;
-        if final_info.identity != info.identity
+        if descriptor.dev() != info.identity.dev
+            || descriptor.ino() != info.identity.ino
+            || descriptor.mode() & 0o777 != 0o444
+            || final_info.mode & 0o777 != 0o444
+            || final_info.identity != info.identity
             || final_info.size != size
             || final_info.nlink != 1
             || final_info.kind != FileKind::Regular
@@ -240,15 +313,48 @@ impl Drop for BatchStage {
         if let Some(identity) = self.work_identity {
             let _ = self.root.remove_private_empty_dir_at("work", identity);
         }
-        let _ = self
-            .parent
-            .remove_private_empty_dir_at(&self.name, self.identity);
+        if set_stage_mode(&self.path, self.identity, 0o700).is_ok() {
+            let _ = self
+                .parent
+                .remove_private_empty_dir_at(&self.name, self.identity);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn container_input_is_read_only_world_readable_in_private_stage() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        std::fs::write(path.join("source"), b"input").unwrap();
+        let root = Arc::new(Root::open(&path, true, None).unwrap());
+        let sha256 = ring::digest::digest(&SHA256, b"input")
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let reference = MediaArtifactReference {
+            file_path: path.join("source"),
+            mime_type: String::new(),
+            byte_length: 5,
+            sha256,
+            format: String::new(),
+            role: String::new(),
+            fingerprint: String::new(),
+        };
+        let mut stage = BatchStage::create(root.clone(), &path).unwrap();
+        let pin = stage.copy_input(&root, &path, &reference, 100).unwrap();
+        assert_eq!(stage.root.stat_at("").unwrap().info.mode & 0o777, 0o711);
+        assert_eq!(stage.root.stat_at("work").unwrap().info.mode & 0o777, 0o700);
+        assert_eq!(
+            stage.root.stat_at("input").unwrap().info.mode & 0o777,
+            0o444
+        );
+        assert!(stage.input_mount(&pin).is_ok());
+    }
 
     #[test]
     fn copies_verified_bytes_and_removes_stage() {
@@ -271,18 +377,21 @@ mod tests {
             fingerprint: String::new(),
         };
         {
-            let mut stage = BatchStage::create(root.clone()).unwrap();
+            let mut stage = BatchStage::create(root.clone(), &path).unwrap();
             let pin = stage.copy_input(&root, &path, &reference, 100).unwrap();
             assert_eq!(pin.size, 15);
             assert_eq!(pin.sha256, sha256);
-            use std::io::{Read, Seek, SeekFrom, Write};
-            let mut first = std::fs::File::from(stage.child_input_fd(&pin).unwrap());
-            let mut second = std::fs::File::from(stage.child_input_fd(&pin).unwrap());
-            first.seek(SeekFrom::Start(5)).unwrap();
-            let mut byte = [0];
-            second.read_exact(&mut byte).unwrap();
-            assert_eq!(byte[0], b's');
-            assert!(first.write_all(b"x").is_err());
+            assert_eq!(stage.root.stat_at("").unwrap().info.mode & 0o777, 0o711);
+            assert_eq!(
+                stage.root.stat_at("input").unwrap().info.mode & 0o777,
+                0o444
+            );
+            let mount = stage.input_mount(&pin).unwrap();
+            assert_eq!(mount.identity, stage.identity);
+            assert_eq!(
+                std::fs::read(mount.path.join("input")).unwrap(),
+                b"synthetic input"
+            );
             assert_eq!(
                 stage
                     .root
@@ -290,15 +399,27 @@ mod tests {
                     .unwrap(),
                 b"synthetic input"
             );
+            let replacement = stage.replace_input(b"replacement").unwrap();
+            assert_eq!(
+                stage.root.stat_at("input").unwrap().info.mode & 0o777,
+                0o444
+            );
+            assert_eq!(
+                stage
+                    .root
+                    .read_file_at_identity("input", 100, replacement.identity)
+                    .unwrap(),
+                b"replacement"
+            );
         }
         assert_eq!(root.names_at("").unwrap(), vec!["source"]);
         {
-            let mut stage = BatchStage::create(root.clone()).unwrap();
+            let mut stage = BatchStage::create(root.clone(), &path).unwrap();
             assert!(stage.copy_input(&root, &path, &reference, 14).is_err());
         }
         assert_eq!(root.names_at("").unwrap(), vec!["source"]);
         {
-            let mut stage = BatchStage::create(root.clone()).unwrap();
+            let mut stage = BatchStage::create(root.clone(), &path).unwrap();
             let mut checks = 0;
             assert!(
                 stage
@@ -312,7 +433,7 @@ mod tests {
         assert_eq!(root.names_at("").unwrap(), vec!["source"]);
         reference.sha256 = "0".repeat(64);
         {
-            let mut stage = BatchStage::create(root.clone()).unwrap();
+            let mut stage = BatchStage::create(root.clone(), &path).unwrap();
             assert!(stage.copy_input(&root, &path, &reference, 100).is_err());
         }
         assert_eq!(root.names_at("").unwrap(), vec!["source"]);

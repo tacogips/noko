@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 mod service_state;
 
 pub use service_state::{ServiceState, ServiceStateError, get_service_state};

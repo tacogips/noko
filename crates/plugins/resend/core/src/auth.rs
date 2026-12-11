@@ -18,10 +18,16 @@ pub fn environment_key<'a>(
     })
 }
 
+/// The API base URL. An override must be `https`, or `http` on a loopback
+/// IP address (local mocks); anything else returns `None` so the bearer key
+/// is never sent in cleartext to a remote host.
 #[must_use]
-pub fn base_url(env: &EnvMap) -> &str {
-    env.get("RESEND_BASE_URL")
-        .map_or("https://api.resend.com", String::as_str)
+pub fn base_url(env: &EnvMap) -> Option<&str> {
+    let value = env
+        .get("RESEND_BASE_URL")
+        .map_or("https://api.resend.com", String::as_str);
+    noko_httpx::validate_endpoint(value).ok()?;
+    Some(value)
 }
 
 /// A credential that never exposes its contents through formatting.
@@ -83,6 +89,30 @@ pub async fn resolve_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn base_url_requires_https_or_loopback_http() {
+        let with = |v: &str| EnvMap::from([("RESEND_BASE_URL".to_owned(), v.to_owned())]);
+        assert_eq!(base_url(&EnvMap::new()), Some("https://api.resend.com"));
+        assert!(base_url(&with("https://mock.example.test")).is_some());
+        assert!(base_url(&with("http://127.0.0.1:8080")).is_some());
+        assert!(base_url(&with("http://[::1]:8080")).is_some());
+        // D-P11-LOOPBACK-SPELLING: numeric and hexadecimal spellings are not canonical.
+        for bad in [
+            "http://2130706433:8080",
+            "http://0x7f.1:8080",
+            "http://api.resend.com",
+            "http://localhost.evil.test",
+            "http://localhost:8080",
+            "ftp://127.0.0.1",
+            "https://user:pw@api.resend.com",
+            "https://@api.resend.com",
+            "https://api.resend.com?x=1",
+            "https://api.resend.com#fragment",
+            "not a url",
+        ] {
+            assert!(base_url(&with(bad)).is_none(), "{bad}");
+        }
+    }
     #[tokio::test]
     async fn precedence_and_secret_debug() {
         let mut env = EnvMap::new();

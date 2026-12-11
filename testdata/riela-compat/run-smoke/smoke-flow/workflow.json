@@ -1,0 +1,19 @@
+{
+  "workflowId": "smoke-flow",
+  "description": "Synthetic smoke for {{workflowInput.subject}}",
+  "defaults": { "maxLoopIterations": 2, "nodeTimeoutMs": 60000 },
+  "prompts": { "workerSystemPromptTemplate": "Workflow {{workflowId}}: {{workflowDescription}}" },
+  "managerStepId": "manage",
+  "entryStepId": "manage",
+  "nodes": [
+    { "id": "shared", "nodeFile": "nodes/node-shared.json" },
+    { "id": "policy", "nodeFile": "nodes/node-policy.json" },
+    { "id": "typed", "nodeFile": "nodes/node-typed.json" }
+  ],
+  "steps": [
+    { "id": "manage", "nodeId": "shared", "role": "manager", "transitions": [{ "toStepId": "pick" }] },
+    { "id": "pick", "nodeId": "policy", "role": "worker", "transitions": [{ "toStepId": "judge" }] },
+    { "id": "judge", "nodeId": "typed", "role": "worker", "transitions": [{ "toStepId": "close" }] },
+    { "id": "close", "nodeId": "shared" }
+  ]
+}

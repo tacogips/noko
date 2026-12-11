@@ -1,0 +1,45 @@
+# D30: Kiro ACP is Noko-only. The launcher must enforce confinement.
+id = "feat-acp-kiro-text"
+products = ["noko"]
+netguard = "proxy"
+fixture = "features/acp/fixtures/kiro"
+mocks = []
+[[normalize]]
+path = "/steps/1/events/0/createdAt"
+rule = "timestamp"
+
+[agent_script]
+text = "Synthetic ACP response"
+model = "auto"
+request_permission = false
+wait_for_cancel = false
+
+[env]
+NOKO_PARITY_MODE = "1"
+NOKO_KIRO_ACP_CONFINED_LAUNCHER = "${agent:kiro}"
+NOKO_KIRO_ACP_WORKING_DIR = "${case_tmp}"
+
+[expected_noko]
+exit_class = "success"
+error_class = ""
+stdout_contract = "contains:Synthetic ACP response"
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "run", "synthetic-agent", "--workflow-definition-dir", "${fixture}/${product}", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["session", "status", '${step:0:/sessionId}', "--session-store", "${case_tmp}/sessions", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${case_tmp}"
+paths = ["sessions/**", "artifacts/**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0"
+rule = "upstream-absent"

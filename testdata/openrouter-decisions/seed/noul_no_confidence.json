@@ -1,0 +1,1 @@
+{"model":"perplexity/pplx-decider-v1.3","answers":{"answer":{"type":"noul","noul":0.9896}},"usage":{"input_tokens":82,"output_tokens":1,"cost":0},"provider":"Perplexity","id":"gen-dec-SEED"}

@@ -1,8 +1,13 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 use std::{collections::BTreeMap, future::Future, pin::Pin};
 
 use noko_tool_kit::{EnvMap, RunResult};
+
+mod operation_poll;
 
 pub use bytes;
 pub use http;
@@ -13,13 +18,27 @@ pub async fn access_token(
     env: &EnvMap,
     tier: Tier,
 ) -> Result<noko_google_auth::SecretString, String> {
-    access_token_with_oauth(env, tier, noko_google_auth::OAuthClient::default()).await
+    access_token_with_oauth(env, tier, noko_google_auth::OAuthClient::default(), false).await
 }
 
-async fn access_token_with_oauth(
+/// Force a refresh of the selected credential without exposing its contents.
+pub async fn refresh_credential(env: &EnvMap) -> Result<(), String> {
+    access_token_with_oauth(
+        env,
+        Tier::Auth,
+        noko_google_auth::OAuthClient::default(),
+        true,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Resolve a credential using an injected OAuth transport.
+pub async fn access_token_with_oauth(
     env: &EnvMap,
     tier: Tier,
     oauth: noko_google_auth::OAuthClient,
+    force: bool,
 ) -> Result<noko_google_auth::SecretString, String> {
     use noko_google_auth::{
         SecretString,
@@ -115,7 +134,7 @@ async fn access_token_with_oauth(
         .map_err(|_| "Authentication required")?
         .as_secs();
     provider
-        .token(false, now, tokio_util::sync::CancellationToken::new())
+        .token(force, now, tokio_util::sync::CancellationToken::new())
         .await
         .map_err(|error| {
             if let Some(detail) = error.envelope_detail() {
@@ -150,11 +169,46 @@ pub fn check_allowed(
 }
 
 /// Make exactly one request, refusing redirects and bounding the response body.
-pub async fn dispatch(
+pub async fn dispatch(request: http::Request<bytes::Bytes>, token: &str) -> Result<String, String> {
+    dispatch_detailed(request, token).await
+}
+
+/// Dispatch a request and retain the operation name when polling is inconclusive.
+pub async fn dispatch_detailed(
+    request: http::Request<bytes::Bytes>,
+    token: &str,
+) -> Result<String, String> {
+    let project = operation_poll::is_service_mutation(&request)
+        .then(|| {
+            request
+                .uri()
+                .path()
+                .strip_prefix("/v1/projects/")
+                .and_then(|path| path.split('/').next())
+                .map(str::to_owned)
+        })
+        .flatten();
+    let result = dispatch_once(request, token).await.map_err(str::to_owned)?;
+    if let Some(project) = project {
+        operation_poll::finish_for_project(
+            &result,
+            token,
+            &project,
+            &noko_clock::SystemClock,
+            |request| async move { dispatch_once(request, token).await },
+        )
+        .await
+    } else {
+        Ok(result)
+    }
+}
+
+async fn dispatch_once(
     request: http::Request<bytes::Bytes>,
     token: &str,
 ) -> Result<String, &'static str> {
     use noko_httpx::HttpDoer;
+    let mutation = operation_poll::is_service_mutation(&request);
     let client = noko_httpx::HttpxClient::new(noko_httpx::ClientOptions {
         redirect: noko_httpx::RedirectPolicy::RefuseRedirects,
         ..Default::default()
@@ -165,9 +219,24 @@ pub async fn dispatch(
         .await
         .map_err(|_| "Provider request failed")?;
     let status = response.status();
-    let body = noko_httpx::read_body(response, 1_048_576)
-        .await
-        .map_err(|_| "Provider response failed")?;
+    let body = noko_httpx::read_body(response, 1_048_576).await;
+    process_response(status, body.as_deref().map_err(|_| ()), token, mutation)
+}
+
+fn process_response(
+    status: http::StatusCode,
+    body: Result<&[u8], ()>,
+    token: &str,
+    mutation: bool,
+) -> Result<String, &'static str> {
+    let response_error = |message| {
+        if mutation && status.is_success() {
+            r#"{"error_class":"outcome_unknown"}"#
+        } else {
+            message
+        }
+    };
+    let body = body.map_err(|_| response_error("Provider response failed"))?;
     if !status.is_success() {
         return Err(if status.as_u16() == 429 {
             "Rate limited"
@@ -177,24 +246,47 @@ pub async fn dispatch(
             "Provider rejected request"
         });
     }
-    let mut value: serde_json::Value =
-        serde_json::from_slice(&body).map_err(|_| "Invalid provider response")?;
-    scrub_token(&mut value, token);
-    serde_json::to_string(&value).map_err(|_| "Invalid provider response")
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| response_error("Invalid provider response"))?;
+    let serialized =
+        serde_json::to_string(&value).map_err(|_| response_error("Invalid provider response"))?;
+    scrub_token(&serialized, token)
+        .map_err(|_| response_error("Provider response redaction failed"))
 }
 
-fn scrub_token(value: &mut serde_json::Value, token: &str) {
+fn scrub_token(value: &str, token: &str) -> Result<String, noko_redact::RedactionFailure> {
+    let mut redactor = noko_redact::Redactor::with_min_secret_len(1);
+    redactor.register_exact_secret(token);
+    let output = redactor.scrub_json_response(value)?;
+    let original: serde_json::Value =
+        serde_json::from_str(value).map_err(|_| noko_redact::RedactionFailure)?;
+    let redacted: serde_json::Value =
+        serde_json::from_str(&output).map_err(|_| noko_redact::RedactionFailure)?;
+    if json_shape(&original) != json_shape(&redacted) {
+        return Err(noko_redact::RedactionFailure);
+    }
+    Ok(output)
+}
+
+// Redacting distinct keys to the same marker must not silently discard values.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum JsonShape {
+    Scalar,
+    Array(Vec<JsonShape>),
+    Object(Vec<JsonShape>),
+}
+
+fn json_shape(value: &serde_json::Value) -> JsonShape {
     match value {
-        serde_json::Value::String(text) => *text = text.replace(token, "[REDACTED]"),
-        serde_json::Value::Array(values) => values.iter_mut().for_each(|v| scrub_token(v, token)),
-        serde_json::Value::Object(map) => {
-            let old = std::mem::take(map);
-            for (key, mut item) in old {
-                scrub_token(&mut item, token);
-                map.insert(key.replace(token, "[REDACTED]"), item);
-            }
+        serde_json::Value::Array(values) => {
+            JsonShape::Array(values.iter().map(json_shape).collect())
         }
-        _ => (),
+        serde_json::Value::Object(values) => {
+            let mut shapes: Vec<_> = values.values().map(json_shape).collect();
+            shapes.sort_unstable();
+            JsonShape::Object(shapes)
+        }
+        _ => JsonShape::Scalar,
     }
 }
 
@@ -210,6 +302,7 @@ pub enum Tier {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Operation {
+    Auth,
     Read,
     Write,
     Delete,
@@ -220,7 +313,8 @@ impl Tier {
     fn allows(self, op: Operation) -> bool {
         matches!(
             (self, op),
-            (Self::Reader | Self::Admin, Operation::Read)
+            (Self::Auth, Operation::Auth)
+                | (Self::Reader | Self::Admin, Operation::Read)
                 | (Self::Writer, Operation::Write)
                 | (Self::Deleter, Operation::Delete)
                 | (Self::Admin, Operation::BillingAdmin)
@@ -245,6 +339,10 @@ fn operation(args: &[String]) -> Option<Operation> {
         .map(String::as_str)
         .collect();
     match words.as_slice() {
+        [
+            "auth" | "oauth",
+            "status" | "login" | "refresh" | "logout" | "revoke",
+        ] => Some(Operation::Auth),
         ["services", "list" | "get"]
         | ["operations", "get"]
         | ["iam", "permissions", "test"]
@@ -294,7 +392,11 @@ pub fn parse_flags(args: &[String]) -> Result<BTreeMap<String, Option<String>>, 
                     .clone(),
             )
         };
-        if value.as_deref() == Some("") || result.insert(name.to_owned(), value).is_some() {
+        if value
+            .as_deref()
+            .is_some_and(|v| v.is_empty() || v.starts_with("--"))
+            || result.insert(name.to_owned(), value).is_some()
+        {
             return Err("Invalid or duplicate flag");
         }
         index += 1;
@@ -314,6 +416,9 @@ pub fn parse_quota_value(value: &str) -> Result<i64, &'static str> {
 
 /// An implementation linked only into the corresponding tier binary.
 pub trait TierHandler {
+    /// Return credentials held by this handler for response redaction.
+    fn credentials(&self) -> Vec<&str>;
+
     fn handle<'a>(
         &'a self,
         args: &'a [String],
@@ -325,6 +430,9 @@ pub trait TierHandler {
 pub struct UnavailableHandler;
 
 impl TierHandler for UnavailableHandler {
+    fn credentials(&self) -> Vec<&str> {
+        vec![]
+    }
     fn handle<'a>(
         &'a self,
         _: &'a [String],
@@ -342,7 +450,33 @@ fn failure(message: &str, exit_code: i32) -> RunResult {
     }
 }
 
+fn scrub_handler_output(
+    output: &str,
+    env: &EnvMap,
+    credentials: &[&str],
+) -> Result<String, noko_redact::RedactionFailure> {
+    let mut redactor = noko_redact::Redactor::with_min_secret_len(1);
+    for credential in credentials {
+        redactor.register_exact_secret(*credential);
+    }
+    for (name, value) in env {
+        if ((name.starts_with("NOKO_GOOGLE_SERVICE_")
+            || name.starts_with("GOOGLE_SERVICE_GATEWAY_"))
+            && name.ends_with("ACCESS_TOKEN"))
+            || name == "NOKO_GOOGLE_SERVICE_BILLING_PLAN_KEY"
+        {
+            redactor.register_exact_secret(value);
+        }
+    }
+    if serde_json::from_str::<serde_json::Value>(output).is_ok() {
+        redactor.scrub_json_response(output)
+    } else {
+        redactor.scrub_response(output)
+    }
+}
+
 /// Run a command using only the supplied environment snapshot.
+/// If response redaction fails, the response is suppressed and exit code 2 is returned.
 pub async fn run_with_env(
     args: &[String],
     env: &EnvMap,
@@ -363,12 +497,6 @@ pub async fn run_with_env(
             exit_code: 0,
         };
     }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "auth" || arg == "oauth")
-    {
-        return failure("Authentication command is not yet available", 2);
-    }
     let Some(op) = operation(args) else {
         return failure("Unknown command", 2);
     };
@@ -385,15 +513,25 @@ pub async fn run_with_env(
         return failure("Use noko-google-service-admin for billing", 2);
     }
     match handler.handle(args, env).await {
-        Ok(output) => RunResult {
-            stdout: format!("{output}\n").into_bytes(),
-            stderr: Vec::new(),
-            exit_code: 0,
+        Ok(output) => match scrub_handler_output(&output, env, &handler.credentials()) {
+            Ok(output) => RunResult {
+                stdout: format!("{output}\n").into_bytes(),
+                stderr: Vec::new(),
+                exit_code: 0,
+            },
+            Err(_) => failure("Response redaction failed", 2),
         },
-        Err(message) if serde_json::from_str::<serde_json::Value>(&message).is_ok() => {
-            failure(&message, 3)
+        Err(message) => {
+            let code = if serde_json::from_str::<serde_json::Value>(&message).is_ok() {
+                3
+            } else {
+                2
+            };
+            match scrub_handler_output(&message, env, &handler.credentials()) {
+                Ok(message) => failure(&message, code),
+                Err(_) => failure("Response redaction failed", 2),
+            }
         }
-        Err(message) => failure(&message, 2),
     }
 }
 
@@ -402,8 +540,169 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    #[tokio::test]
+    async fn injected_handler_output_scrubs_explicit_access_token() {
+        struct Echo;
+        impl TierHandler for Echo {
+            fn credentials(&self) -> Vec<&str> {
+                vec![]
+            }
+            fn handle<'a>(
+                &'a self,
+                _: &'a [String],
+                _: &'a EnvMap,
+            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + 'a>> {
+                Box::pin(async { Ok(r#"{"value":"prefix secret-token suffix"}"#.into()) })
+            }
+        }
+        let env = EnvMap::from([(
+            "NOKO_GOOGLE_SERVICE_ACCESS_TOKEN".into(),
+            "secret-token".into(),
+        )]);
+        let args = ["services", "list"].map(str::to_owned);
+        let result = run_with_env(&args, &env, Tier::Reader, &Echo).await;
+        assert_eq!(result.exit_code, 0);
+        assert!(
+            !String::from_utf8(result.stdout)
+                .unwrap()
+                .contains("secret-token")
+        );
+        let env = EnvMap::from([("GOOGLE_SERVICE_GATEWAY_ACCESS_TOKEN".into(), "null".into())]);
+        assert_eq!(
+            scrub_handler_output(r#"{"value":null}"#, &env, &[]),
+            Err(noko_redact::RedactionFailure)
+        );
+    }
+
+    #[tokio::test]
+    async fn injected_handler_credentials_are_scrubbed_from_success_and_error() {
+        struct Echo {
+            fail: bool,
+            access_token: String,
+            refresh_token: String,
+        }
+        impl TierHandler for Echo {
+            fn credentials(&self) -> Vec<&str> {
+                vec![&self.access_token, &self.refresh_token]
+            }
+            fn handle<'a>(
+                &'a self,
+                _: &'a [String],
+                _: &'a EnvMap,
+            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + 'a>> {
+                Box::pin(async move {
+                    let output = format!("{} {}", self.access_token, self.refresh_token);
+                    if self.fail { Err(output) } else { Ok(output) }
+                })
+            }
+        }
+        for fail in [false, true] {
+            let handler = Echo {
+                fail,
+                access_token: "access-secret".into(),
+                refresh_token: "refresh-secret".into(),
+            };
+            let args = ["services", "list"].map(str::to_owned);
+            let result = run_with_env(&args, &EnvMap::new(), Tier::Reader, &handler).await;
+            assert_eq!(result.exit_code, if fail { 2 } else { 0 });
+            let output = String::from_utf8([result.stdout, result.stderr].concat()).unwrap();
+            assert!(!output.contains("access-secret"));
+            assert!(!output.contains("refresh-secret"));
+        }
+    }
+
+    #[test]
+    fn serialized_scrub_fails_closed_for_destructive_tokens() {
+        for token in ["\"", ":", "0", "null", "REDACTED"] {
+            let value = serde_json::json!({"value": token}).to_string();
+            let result = scrub_token(&value, token);
+            if let Ok(output) = result {
+                assert!(!output.contains(token));
+                assert!(serde_json::from_str::<serde_json::Value>(&output).is_ok());
+                assert_eq!(scrub_token(&output, token).unwrap(), output);
+            }
+        }
+    }
+
+    #[test]
+    fn committed_mutation_response_failures_are_unknown() {
+        let success = http::StatusCode::OK;
+        for body in [Err(()), Ok(&b"not json"[..]), Ok(&b"{\"value\":0}"[..])] {
+            let error = process_response(success, body, "0", true).unwrap_err();
+            let value: serde_json::Value = serde_json::from_str(error).unwrap();
+            assert_eq!(value["error_class"], "outcome_unknown");
+        }
+        assert_eq!(
+            process_response(success, Ok(b"not json"), "token", false),
+            Err("Invalid provider response")
+        );
+        assert_eq!(
+            process_response(http::StatusCode::BAD_REQUEST, Ok(b"{}"), "token", true),
+            Err("Provider rejected request")
+        );
+    }
+
+    #[test]
+    fn scrub_distinct_secret_key_spellings_never_loses_values() {
+        let input = r#"{"secret":1,"s\u0065cret":2}"#;
+        // These JSON spellings decode to the same key before redaction, so use
+        // percent encoding to give the input two distinct decoded keys.
+        let input = input.replace(r#"s\u0065cret"#, "s%65cret");
+        if let Ok(output) = scrub_token(&input, "secret") {
+            let value: serde_json::Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(value.as_object().unwrap().len(), 2);
+            assert!(!output.contains("secret"));
+            assert!(!output.contains("s%65cret"));
+        }
+    }
+
+    #[test]
+    fn scrub_handles_encoded_adjacent_and_repeated_tokens() {
+        for token in ["secret", "a/b", "D]x"] {
+            let value = serde_json::json!({"value": format!("{token}{token}")}).to_string();
+            if let Ok(output) = scrub_token(&value, token) {
+                assert!(!output.contains(token));
+                assert_eq!(scrub_token(&output, token).unwrap(), output);
+            }
+        }
+        let output = scrub_token(r#"{"value":"a%2Fb"}"#, "a/b").unwrap();
+        assert!(!output.contains("a%2Fb"));
+        assert!(scrub_token(r#"{"value":"REDACTED"}"#, "REDACTED").is_err());
+        assert!(scrub_token(r#"{"value":0}"#, "0").is_err());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn generated_scrub_token_overlap_repetition_and_scalars(part in "[qxyz]{2,8}") {
+            let token = format!("q{part}q");
+            let input = serde_json::json!({"value": format!("prefix:{token}{token}{}:suffix", &token[1..])}).to_string();
+            let output = scrub_token(&input, &token).expect("safe provider response");
+            proptest::prop_assert!(!output.contains(&token));
+            for scalar in ["null", "0", "1"] {
+                let input = serde_json::json!({"value": format!("prefix:{scalar}{scalar}:suffix")}).to_string();
+                let output = scrub_token(&input, scalar).expect("safe scalar string");
+                proptest::prop_assert!(!output.contains(scalar));
+            }
+            let failure = scrub_token(r#"{"value":"REDACTED"}"#, "REDACTED");
+            proptest::prop_assert!(failure.is_err());
+        }
+    }
+    proptest::proptest! {
+        #[test]
+        fn shared_scrub_never_returns_reconstructed_token(token in "[a-z]{2,8}") {
+            let input = serde_json::json!({"value": format!("{token}{token}{token}")}).to_string();
+            if let Ok(output) = scrub_token(&input, &token) {
+                proptest::prop_assert!(!output.contains(&token));
+                proptest::prop_assert_eq!(scrub_token(&output, &token).unwrap(), output);
+            }
+        }
+    }
+
     struct Counting(Cell<usize>);
     impl TierHandler for Counting {
+        fn credentials(&self) -> Vec<&str> {
+            vec![]
+        }
         fn handle<'a>(
             &'a self,
             _: &'a [String],
@@ -440,6 +739,8 @@ mod tests {
         assert!(parse_flags(&["--no-browser".into()]).is_ok());
         assert!(parse_flags(&["--a=x".into(), "--a=y".into()]).is_err());
         assert!(parse_flags(&["--a".into()]).is_err());
+        assert!(parse_flags(&["--a".into(), "--other".into()]).is_err());
+        assert!(parse_flags(&["--a=--other".into()]).is_err());
         assert_eq!(parse_quota_value("-1"), Ok(-1));
         assert!(parse_quota_value("-2").is_err());
     }
@@ -468,6 +769,9 @@ mod tests {
         }
         struct AuthHandler(Arc<Fake>);
         impl TierHandler for AuthHandler {
+            fn credentials(&self) -> Vec<&str> {
+                vec![]
+            }
             fn handle<'a>(
                 &'a self,
                 _: &'a [String],
@@ -478,7 +782,7 @@ mod tests {
                         self.0.clone(),
                         "https://example.invalid/token",
                     );
-                    access_token_with_oauth(env, Tier::Reader, oauth).await?;
+                    access_token_with_oauth(env, Tier::Reader, oauth, false).await?;
                     panic!("downstream operation must not execute")
                 })
             }

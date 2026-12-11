@@ -1,0 +1,1686 @@
+{
+  "divergences": [
+    {
+      "module": "Protocol.AcpStateMachine",
+      "function": "submitPrompt",
+      "finding": "P9-DIV-AP-B-02: TurnCoordinator has no closed or deleted session phase and admits submissions in those states; empty or over-255-character keys produce InvalidParams in Rust",
+      "status": "fixed",
+      "source_slice": "P9-O3-ADP-AP-B",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Protocol.AcpStateMachine",
+      "function": "cancelAfterInsert",
+      "finding": "P9-DIV-AP-B-01: the public cancel-after-insert API accepts only an inserted message ID, not a cancelled outcome",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-AP-B",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Protocol.GatewayKitGqlBudget",
+      "function": "checkDocumentBudget",
+      "finding": "P9-DIV-AP-A-01: oversized documents report SYNTAX rather than documentBytes; compare only classes because successful node counts are not observable",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-AP-A",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Core.DistributedLeaseFence",
+      "function": "selectForArchiveEligible",
+      "finding": "P9-DIV-CORE-C-01: Rust predicate excluded nonterminal jobs whereas Lean excludes only unacknowledged cancelled leases",
+      "status": "fixed",
+      "source_slice": "P9-O3-ADP-CORE-C",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Core.NestedFanout",
+      "function": "advancePhase",
+      "finding": "P9-DIV-CORE-A-01: backward phase requests return the current phase in Rust and none in Lean",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-CORE-A",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Core.NestedFanout",
+      "function": "canRunChildEffect",
+      "finding": "P9-DIV-CORE-A-02: Rust permits child effects after delivery while Lean rejects them",
+      "status": "fixed",
+      "source_slice": "P9-O3-ADP-CORE-A",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Core.NodeStallWatchdog",
+      "function": "defaultConfig",
+      "finding": "P9-DIV-CORE-C-02: Rust default stall recovery is disabled whereas Lean default enabled it",
+      "status": "fixed",
+      "source_slice": "P9-O3-ADP-CORE-C",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Core.WorkflowGraph",
+      "function": "acyclicRemainingStepBound",
+      "finding": "P9-DIV-CORE-GRAPH-01: Lean counts graph steps for any start; Rust rejects invalid identifiers and returns no bound for missing steps or reachable cycles. On valid acyclic graphs Rust counts the longest reachable path, bounded by Lean’s step count.",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-CORE-A",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Foundation.Cron",
+      "function": "normalizeDow",
+      "finding": "P9-DIV-FOUNDATION-CRON-NORMALIZE: Rust rejects weekdays above 7 while Lean normalizes all natural numbers; the shared u64::MAX example records this difference",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-FND-B",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Foundation.Routine",
+      "function": "resolveOverlap",
+      "finding": "P9-DIV-FOUNDATION-ROUTINE-01: Lean decodes an invalid unselected policy while Rust ignores it; Lean accepts selected caps above u32::MAX while Rust rejects them.",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-FND-B",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Plugins.Pdf.ReadCli",
+      "function": "redactPasswords",
+      "finding": "P9-DIV-PDF-PASSWORD-CONTENT: Rust also removes retained fields and values containing passwords",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-PDFOPS2",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Plugins.Apple.Automation",
+      "function": "audioDirectoryPrivate",
+      "finding": "P9-DIV-APPLE-AUDIO-MODE: create_dir_all uses the default umask and follows symlinks",
+      "status": "fixed",
+      "source_slice": "P9-PLUGLEAN-APPLEB",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Plugins.Apple.Services",
+      "function": "encodeWithSecret",
+      "finding": "P9-DIV-APPLE-ENCODING: Rust suppresses secret leaks that the model retains",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-APPLEB",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Plugins.Apple.Services",
+      "function": "phonePreDispatchOutcome",
+      "finding": "P9-DIV-APPLE-PHONE-OUTCOME: native pre-dispatch errors are reported unknown and not retry-safe",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-APPLEB",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Plugins.Apple.GqlSchema",
+      "function": "nestedVariableValidation",
+      "finding": "P9-DIV-APPLE-GQL-NESTED-VAR: nested undeclared variable is not rejected",
+      "status": "fixed",
+      "source_slice": "P9-PLUGLEAN-APPLEA",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Plugins.Apple.GqlSchema",
+      "function": "validSchemaType",
+      "finding": "P9-DIV-APPLE-GQL-FLOAT: integer JSON rejected for Float",
+      "status": "fixed",
+      "source_slice": "P9-PLUGLEAN-APPLEA",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Plugins.Apple.GqlSchema",
+      "function": "coerceFloatInt",
+      "finding": "P9-DIV-APPLE-GQL-FLOAT: integer JSON rejected for Float",
+      "status": "fixed",
+      "source_slice": "P9-PLUGLEAN-APPLEA",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Plugins.Apple.Parsers",
+      "function": "bplistDataWithinBytes",
+      "finding": "P9-DIV-APPLE-BPLIST-BYTES: decoding has no cumulative bytes budget",
+      "status": "fixed",
+      "source_slice": "P9-PLUGLEAN-APPLEA",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Plugins.Apple.Parsers",
+      "function": "mimeMultipartBody",
+      "finding": "P9-DIV-APPLE-MIME-TRAILING: multipart trims all trailing line breaks",
+      "status": "fixed",
+      "source_slice": "P9-PLUGLEAN-APPLEA",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Plugins.Apple.Parsers",
+      "function": "mimeAdjacentWords",
+      "finding": "P9-DIV-APPLE-MIME-2047: whitespace and charset fallback differ",
+      "status": "fixed",
+      "source_slice": "P9-PLUGLEAN-APPLEA",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Plugins.Apple.Parsers",
+      "function": "mimeBody",
+      "finding": "P9-DIV-APPLE-MIME-SPLIT: CRLFCRLF is searched before an earlier LFLF",
+      "status": "fixed",
+      "source_slice": "P9-PLUGLEAN-APPLEA",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Plugins.Storage.Anydoc",
+      "function": "operatorPolicyFixture",
+      "finding": "P9-DIV-ANYDOC-OPERATOR-ALLOWLIST: absolute unlisted operator accepted",
+      "status": "fixed",
+      "source_slice": "P9-PLUGLEAN-ANYDOC",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Plugins.Storage.AnydocParsers",
+      "function": "decodeXmlEntities",
+      "finding": "P9-DIV-ANYDOC-XML-CHAR: Rust accepts XML 1.0 forbidden control characters",
+      "status": "fixed",
+      "source_slice": "P9-PLUGLEAN-ANYDOC",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Plugins.Storage.AnydocParsers",
+      "function": "zipRatioFixture",
+      "finding": "P9-DIV-ANYDOC-ZIP-RATIO: 4096 bytes exceed hypothetical ratio cap 100",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-ANYDOC",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Plugins.Storage.AnydocParsers",
+      "function": "cellCapFixture",
+      "finding": "P9-DIV-ANYDOC-CELL-CAP: two cells exceed hypothetical cap 1",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-ANYDOC",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Plugins.Storage.AnydocParsers",
+      "function": "rtfDepthFixture",
+      "finding": "P9-DIV-ANYDOC-RTF-DEPTH: depth 10000 exceeds hypothetical limit 1000",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-ANYDOC",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Plugins.Storage.AnydocParsers",
+      "function": "pdfToUnicode",
+      "finding": "P9-DIV-ANYDOC-PDF-ESCAPE: ToUnicode character mapping is ignored",
+      "status": "fixed",
+      "source_slice": "P9-PLUGLEAN-ANYDOC",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Plugins.Storage.AnydocParsers",
+      "function": "pdfOctalEscape",
+      "finding": "P9-DIV-ANYDOC-PDF-ESCAPE: PDF octal escapes are emitted as digits",
+      "status": "fixed",
+      "source_slice": "P9-PLUGLEAN-ANYDOC",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Plugins.Storage.AnydocParsers",
+      "function": "pdfHexByte",
+      "finding": "P9-DIV-ANYDOC-PDF-ESCAPE: PDF hex strings are ignored",
+      "status": "fixed",
+      "source_slice": "P9-PLUGLEAN-ANYDOC",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Plugins.Storage.AnydocParsers",
+      "function": "pdfLiteralEscape",
+      "finding": "P9-DIV-ANYDOC-PDF-ESCAPE: PDF named escapes are emitted literally",
+      "status": "fixed",
+      "source_slice": "P9-PLUGLEAN-ANYDOC",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Plugins.Social.Instagram",
+      "function": "redactTokens",
+      "finding": "P9-DIV-INSTAGRAM-REDACTION: Rust fails closed when redaction cannot guarantee safety, and merges adjacent or overlapping secret matches into one marker.",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-IG",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Plugins.Social.Instagram",
+      "function": "redactSingle",
+      "finding": "P9-DIV-INSTAGRAM-REDACTION: Rust fails closed when redaction cannot guarantee safety, and merges adjacent or overlapping secret matches into one marker.",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-IG",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Plugins.Google.DocsCalendarMutate",
+      "function": "calWriteRetry",
+      "finding": "P9-DIV-GP-A-01: Rust caps retries at five.",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-GP-A",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Plugins.Google.MarketingServicePolicy",
+      "function": "pollNextSleep",
+      "finding": "P9-DIV-GP-A-03: Rust rejects a zero interval or expired deadline while the model returns zero.",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-GP-A",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Plugins.Google.ServiceOps",
+      "function": "scrubText",
+      "finding": "P9-DIV-GSERVICE-REDACTION: Rust can fail closed where Lean returns an empty string; otherwise Rust preserves safe text around redacted credentials",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-GMS",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Plugins.Productivity.NotionTier",
+      "function": "safeFilename",
+      "finding": "P9-DIV-GP-B-01: Rust also rejects quotes and filenames longer than 200 bytes",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-GP-B",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Plugins.Productivity.NotionTier",
+      "function": "trustedFileUrl",
+      "finding": "P9-DIV-GP-B-02: Rust enforces provider-owned buckets and safe paths instead of a caller supplied host list; the adapter uses /file and does not exercise the alternate S3 path form",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-GP-B",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Plugins.Productivity.WrikeOps",
+      "function": "oauthDeniedSpec",
+      "finding": "P9-DIV-WRIKE-DENIED: access_denied callback is reported as state mismatch",
+      "status": "fixed",
+      "source_slice": "P9-PLUGLEAN-NW",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Plugins.Productivity.WrikeOps",
+      "function": "exactConfirmation",
+      "finding": "P9-DIV-WRIKE-ADMIN-CONFIRMATION: response identifiers are accepted without matching the requested identifier",
+      "status": "fixed",
+      "source_slice": "P9-PLUGLEAN-NW",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Plugins.Productivity.YoutubeOps",
+      "function": "readerAuthStatus",
+      "finding": "P9-DIV-YT-READER-TIER: reader auth status accepts missing or write-capable scopes",
+      "status": "fixed",
+      "source_slice": "P9-PLUGLEAN-OCRYT",
+      "owner_ratification": "D-P9-DIV-FIX"
+    },
+    {
+      "module": "Plugins.Productivity.YoutubeOps",
+      "function": "scrubReason",
+      "finding": "P9-DIV-YT-REASON-REDACTION: Rust fails closed for a bare redaction marker or when the model output retains a case-insensitive secret",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-OCRYT",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Plugins.Productivity.YoutubeOps",
+      "function": "validVideoIds",
+      "finding": "P9-DIV-YT-VIDEO-ID-CHARSET: production requires exactly 11 ASCII video ID characters",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-OCRYT",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Plugins.SocialWebApple.WebPublicIpGuard",
+      "function": "evalHop",
+      "finding": "P9-DIV-SWA-A-01: Rust checks userinfo before cross-origin and downgrade conditions, while Lean checks it afterward",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-SWA-A",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Runtime.PkgRegistryResolve",
+      "function": "resolvePluginWorkflowId",
+      "finding": "P9-DIV-RT-B-02: model uses caller exclusions and Rust uses fixed Apple prefixes",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-RT-B",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Runtime.PkgRegistryResolve",
+      "function": "frame",
+      "finding": "P9-DIV-RT-B-01: Lean's framed list encoding differs from Rust's canonical v1 JSON metadata and fixed-width lengths",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-RT-B",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Runtime.PkgRegistryResolve",
+      "function": "encodeFramedPackage",
+      "finding": "P9-DIV-RT-B-01: successful frame encodings differ",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-RT-B",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "revokeCredential",
+      "finding": "P9-DIV-SA-A-01: the model records an unknown credential as revoked; the Rust store returns NotFound",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-SA-A",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Services.MediaToolContainer",
+      "function": "profileKey",
+      "finding": "P9-DIV-SA-B-01: Rust rejects relative runner paths and unpinned image digests accepted by the model profile key",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-SA-B",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Services.PluginSystem",
+      "function": "resolveExecTarget",
+      "finding": "P9-DIV-PS-003: an enabled installed registration shadows an available package of the same ID in its store; Lean counts both and reports ambiguity.",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-SP-A",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Services.PluginSystem",
+      "function": "nextBackoff",
+      "finding": "P9-DIV-PS-002: productive transient failure doubles the reset backoff to two rather than one; the production overflow guard was removed after saturating backoff was implemented (P9-O3-ADP-SP-A-R)",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-SP-A",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Services.PublicWebPolicy",
+      "function": "hasDtdMarker",
+      "finding": "P9-DIV-PUBLICWEB-DTD: Lean also rejects the bare model token DTD (not XML syntax); validate_feed_xml rejects every markup declaration (DOCTYPE, ENTITY, ELEMENT, ATTLIST, NOTATION) since D-P9-WEB-DTD",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-SP-B",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Services.PublicWebPolicy",
+      "function": "validateXmlHasNoDtd",
+      "finding": "P9-DIV-PUBLICWEB-DTD: Lean also rejects the bare model token DTD (not XML syntax); validate_feed_xml rejects every markup declaration (DOCTYPE, ENTITY, ELEMENT, ATTLIST, NOTATION) since D-P9-WEB-DTD",
+      "status": "ratified",
+      "source_slice": "P9-O3-ADP-SP-B",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Foundation.Routine",
+      "function": "admit",
+      "finding": "P9-DIV-FOUNDATION-ROUTINE-CAP-ADMIT: Rust cannot decode caps above u32::MAX, while Lean admits natural numbers.",
+      "status": "ratified",
+      "source_slice": "P9-O3-CLOSE",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    },
+    {
+      "module": "Foundation.Routine",
+      "function": "completeOne",
+      "finding": "P9-DIV-FOUNDATION-ROUTINE-CAP-COMPLETE: Rust cannot decode caps above u32::MAX, while Lean accepts natural numbers.",
+      "status": "ratified",
+      "source_slice": "P9-O3-CLOSE",
+      "owner_ratification": "D-P9-DIV-RATIFY"
+    }
+  ],
+  "needs_hooks": [
+    {
+      "module": "Agents.AgentDriverPolicy",
+      "function": "dispatch",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Agents.AgentDriverPolicy",
+      "function": "cursorLaunch",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Agents.CodexIsolatedResume",
+      "function": "authStagePermissions",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Agents.CodexIsolatedResume",
+      "function": "planIsolation",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Agents.CodexIsolatedResume",
+      "function": "applyChildWrite",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Agents.CodexIsolatedResume",
+      "function": "cleanup",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Agents.CodexIsolatedResume",
+      "function": "teardownPlan",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Agents.CodexIsolatedResume",
+      "function": "applyTeardown",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Agents.CodexIsolatedResume",
+      "function": "onCrash",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Agents.CodexIsolatedResume",
+      "function": "canStartTurn",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Agents.TypeSafeDecision",
+      "function": "accepts",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Protocol.AcpStateMachine",
+      "function": "allocId",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Protocol.AcpStateMachine",
+      "function": "cancelInFlight",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Protocol.AcpStateMachine",
+      "function": "emitOnce",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Agents.AgentRpcAdmission",
+      "function": "cancelTerminal",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Agents.OpenRouterDecisions",
+      "function": "attemptsBounded",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.CacheBoundIO",
+      "function": "release",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.CacheBoundIO",
+      "function": "openRole",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.CacheBoundIO",
+      "function": "rollbackSeed",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.DistributedLeaseFence",
+      "function": "ackStopped",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.DistributedLeaseFence",
+      "function": "complete",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.DistributedLeaseFence",
+      "function": "canClaim",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.MemorySearch",
+      "function": "charge",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.NestedFanout",
+      "function": "mayStart",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.NestedFanout",
+      "function": "schedulerStep",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.NestedFanout",
+      "function": "admitExternal",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.NestedFanout",
+      "function": "externalEffects",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.NestedFanout",
+      "function": "resumeExternal",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.NestedFanout",
+      "function": "externalBranchCallee",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.NestedFanout",
+      "function": "canSettleLocalBoundary",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.NestedFanout",
+      "function": "waveEligible",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.NodeStallWatchdog",
+      "function": "trace",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.NodeStallWatchdog",
+      "function": "applyAction",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.RunnerCore",
+      "function": "totalReducibleBytes",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.RunnerCore",
+      "function": "compactPrompt",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.RunnerCore",
+      "function": "compactFuel",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.RunnerCore",
+      "function": "runSteps",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.RunnerCore",
+      "function": "replayOrDispatch",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.RunnerCore",
+      "function": "stepRun",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.RunnerCore",
+      "function": "spillReduction",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.RunnerCore",
+      "function": "reducibleBytes",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SessionStore",
+      "function": "executeDiscard",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SessionStore",
+      "function": "releaseFuel",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SessionStore",
+      "function": "releasePayloads",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SessionStore",
+      "function": "sweepStep",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SessionStore",
+      "function": "isReferenced",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SessionStore",
+      "function": "eraseFamily",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SessionStore",
+      "function": "deleteFamily",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SessionStore",
+      "function": "admitsGitRecovery",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SessionStore",
+      "function": "decideGitRecovery",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SessionStore",
+      "function": "admitsDirectRoute",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SpecialistStore",
+      "function": "mutateTask",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SpecialistStore",
+      "function": "ownerActiveCount",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SpecialistStore",
+      "function": "assignTask",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SpecialistStore",
+      "function": "advanceLaunchPhase",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SpecialistStore",
+      "function": "canRelaunch",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SpecialistStore",
+      "function": "selectHeadOfLine",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SpecialistStore",
+      "function": "completeDelivery",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SpecialistStore",
+      "function": "fenceStaleDelivering",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SpecialistStore",
+      "function": "canAutoRetry",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SpecialistStore",
+      "function": "takeoverLease",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SpecialistStore",
+      "function": "renewLease",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SpecialistStore",
+      "function": "releaseLease",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Core.SpecialistStore",
+      "function": "clampBackoff",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Plugins.Pdf.PageOps",
+      "function": "defaultEncryption",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-CLOSE",
+      "owner_ratification": "D-P9-NEEDSHOOK-RATIFIED"
+    },
+    {
+      "module": "Plugins.Google.CalendarDocsApis",
+      "function": "pagesFromSource",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-CLOSE",
+      "owner_ratification": "D-P9-NEEDSHOOK-RATIFIED"
+    },
+    {
+      "module": "Plugins.Google.DocsCalendarMutate",
+      "function": "deleteConfirmValid",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-CLOSE",
+      "owner_ratification": "D-P9-NEEDSHOOK-RATIFIED"
+    },
+    {
+      "module": "Plugins.Productivity.NotionTier",
+      "function": "hostAuthorizedRoots",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-CLOSE",
+      "owner_ratification": "D-P9-NEEDSHOOK-RATIFIED"
+    },
+    {
+      "module": "Plugins.Productivity.NotionTier",
+      "function": "effectiveUploadRoots",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-CLOSE",
+      "owner_ratification": "D-P9-NEEDSHOOK-RATIFIED"
+    },
+    {
+      "module": "Plugins.Productivity.WrikeTier",
+      "function": "wrikeLinkedCrates",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-CLOSE",
+      "owner_ratification": "D-P9-NEEDSHOOK-RATIFIED"
+    },
+    {
+      "module": "Plugins.SocialWebApple.WebPublicIpGuard",
+      "function": "evalRedirectChain",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-CLOSE",
+      "owner_ratification": "D-P9-NEEDSHOOK-RATIFIED"
+    },
+    {
+      "module": "Plugins.SocialWebApple.WebPublicIpGuard",
+      "function": "evalSubresource",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-CLOSE",
+      "owner_ratification": "D-P9-NEEDSHOOK-RATIFIED"
+    },
+    {
+      "module": "Plugins.SocialWebApple.WebPublicIpGuard",
+      "function": "checkPrivateAddrs",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-CLOSE",
+      "owner_ratification": "D-P9-NEEDSHOOK-RATIFIED"
+    },
+    {
+      "module": "Plugins.SocialWebApple.WebPublicIpGuard",
+      "function": "evalPrivateHop",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-CLOSE",
+      "owner_ratification": "D-P9-NEEDSHOOK-RATIFIED"
+    },
+    {
+      "module": "Plugins.SocialWebApple.WebPublicIpGuard",
+      "function": "evalPrivateChain",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-CLOSE",
+      "owner_ratification": "D-P9-NEEDSHOOK-RATIFIED"
+    },
+    {
+      "module": "Plugins.SocialWebApple.WebPublicIpGuard",
+      "function": "evalPrivateSubresource",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-CLOSE",
+      "owner_ratification": "D-P9-NEEDSHOOK-RATIFIED"
+    },
+    {
+      "module": "Plugins.SocialWebApple.WebhookySecurity",
+      "function": "deriveReplayId",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-CLOSE",
+      "owner_ratification": "D-P9-NEEDSHOOK-RATIFIED"
+    },
+    {
+      "module": "Plugins.SocialWebApple.WebhookySecurity",
+      "function": "hasError",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-CLOSE",
+      "owner_ratification": "D-P9-NEEDSHOOK-RATIFIED"
+    },
+    {
+      "module": "Plugins.SocialWebApple.WebhookySecurity",
+      "function": "isTerminal",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-CLOSE",
+      "owner_ratification": "D-P9-NEEDSHOOK-RATIFIED"
+    },
+    {
+      "module": "Plugins.SocialWebApple.WebhookySecurity",
+      "function": "streamNextAction",
+      "status": "ratified",
+      "source_slice": "P9-PLUGLEAN-CLOSE",
+      "owner_ratification": "D-P9-NEEDSHOOK-RATIFIED"
+    },
+    {
+      "module": "Runtime.DirTxnAtomicity",
+      "function": "applyRecovery",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Runtime.PkgRegistryResolve",
+      "function": "peel",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Runtime.PkgRegistryResolve",
+      "function": "validShape",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Runtime.RetentionPolicy",
+      "function": "canAcquireSessionLock",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Runtime.RetentionPolicy",
+      "function": "canWriteMessageRow",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Runtime.RetentionPolicy",
+      "function": "canResumeCleanup",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Runtime.RetentionPolicy",
+      "function": "checkFamilyAdmission",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Runtime.RetentionPolicy",
+      "function": "rowSessionRefs",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Runtime.RetentionPolicy",
+      "function": "canWriteSessionRow",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Runtime.RetentionPolicy",
+      "function": "planTombstoneResume",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "checkRequestGate",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "dispatchBearer",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "appleCliVerified",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "appleLaunchAllowed",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "dispatchContainer",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "checkEnvelopeLimit",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "policyAllowsPluginBinary",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "mergeSandboxPluginPolicy",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "sandboxEnforcementValid",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "sandboxCanExecPluginBinary",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "beginCeremony",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "finishCeremony",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "beginSession",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "isSessionValid",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "appleNetworkFlag",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "settleApple",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "selectBackend",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "seccompAllowSyscall",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "appleMountsAdmitted",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServerAuthSandbox",
+      "function": "safeComponent",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServingAdmission",
+      "function": "close",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ServingAdmission",
+      "function": "confirm",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ContainerSelection",
+      "function": "selectAppleArtifacts",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ContainerSelection",
+      "function": "mayReleaseAppleCustody",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ContainerSelection",
+      "function": "provesPodmanRoot",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ContainerSelection",
+      "function": "mayRemoveReopenedPodman",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ContainerSelection",
+      "function": "mayRemoveColdPodman",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ContainerSelection",
+      "function": "admitsApple",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ContainerSelection",
+      "function": "confirmsBrokerShutdown",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ContainerSelection",
+      "function": "mayUnregisterApple",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ContainerSelection",
+      "function": "mayAdoptLostPodmanCreate",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ContainerSelection",
+      "function": "mayRetireOrphanStage",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.ContainerSelection",
+      "function": "provesReopenedPodmanAbsence",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.MediaToolContainer",
+      "function": "admitTool",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.MediaToolContainer",
+      "function": "cacheAdmission",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.MediaToolContainer",
+      "function": "cacheLookup",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.PluginSystem",
+      "function": "matchesCatalogFilter",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.PluginSystem",
+      "function": "searchCatalog",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.PluginSystem",
+      "function": "launchPluginCommand",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.PluginSystem",
+      "function": "launchEventStream",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.PluginSystem",
+      "function": "canRunUnconfined",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.PluginSystem",
+      "function": "planPluginExec",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.PluginSystem",
+      "function": "downloadCatalogPackage",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.PluginSystem",
+      "function": "enabledBindings",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.PluginSystem",
+      "function": "validateManifest",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.PluginSystem",
+      "function": "launchPlugin",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.PluginSystem",
+      "function": "overlapsReservedOwnerPath",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.PluginSystem",
+      "function": "canonicalPath",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.PluginSystem",
+      "function": "pathContains",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.PluginSystem",
+      "function": "selectPublishPlan",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.PublicWebPolicy",
+      "function": "consumeContinuation",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.PublicWebPolicy",
+      "function": "stepRedirect",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.PublicWebPolicy",
+      "function": "allowBrowserEgress",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.TaskKnowledgeModel",
+      "function": "reachable",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.TaskKnowledgeModel",
+      "function": "authorizedCorpus",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    },
+    {
+      "module": "Services.TaskKnowledgeModel",
+      "function": "commitAndAdvanceWatermark",
+      "status": "ratified",
+      "source_slice": "P9-O3-HOOKS",
+      "owner_ratification": "D-P9-O3-HOOKS-RATIFIED"
+    }
+  ],
+  "storediff_divergences": [
+    {
+      "store": "work",
+      "class_id": "orphan_task_ignored",
+      "finding": "Rust fences by session and ignores the supplied task; Lean checks task admission",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "orphan_missing_backend",
+      "finding": "Rust reports a backend failure when no live leased attempt exists; Lean reports missing",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "orphan_inactive_backend",
+      "finding": "Rust reports a backend failure when no live leased attempt exists; Lean reports invalid for an inactive attempt or lease",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "reconcile_sealed_receipt_conflict",
+      "finding": "Rust rejects a repeated report whose fingerprint differs from its sealed receipt; Lean accepts reconciliation of an existing attempt",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "reserve_waiting_task",
+      "finding": "Rust rejects reservation of a task waiting on a handover; Lean permits reservation when the task is nonterminal and has no live attempt",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "cancelled_prestart_report",
+      "finding": "Rust checks report authorization before pending cancellation; Lean checks cancellation first",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "takeover_starts_successor",
+      "finding": "Rust creates and authorizes the successor and lease during takeover; Lean only consumes the handover",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "human_decision_admission",
+      "finding": "Rust requires a task awaiting a human decision; Lean admits it on an active task",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "authorized_handover_missing",
+      "finding": "Rust checks handover admission while Lean first reports the handover missing",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "seal_new_handover",
+      "finding": "Rust creates a sealed handover from an authorized report; Lean requires an existing handover",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "reserve_ready_task",
+      "finding": "Rust starts a ready task and creates its lease; Lean only records a reserved attempt",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "repeated_recovery_token",
+      "finding": "Rust rotates the launch token on recovery and rejects stale repeats; Lean recovery is idempotent",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "authorization_after_recovery",
+      "finding": "Rust recovery rotates the launch token and rejects the adapter's stale authorization token; Lean recovery preserves authorization eligibility",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "uncredentialed_prestart_report",
+      "finding": "Rust requires report authorization before reconciliation; Lean reconciles any existing attempt",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "system_decision_missing_task",
+      "finding": "The adapter only supports human decision transactions and rejects system producers before calling Rust; Lean first reports a missing task",
+      "status": "ratified",
+      "source_slice": "P9-O3-INTEG-2",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "authorize_missing_attempt",
+      "finding": "Rust reports an invalid launch token for a missing attempt; Lean reports missing",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "recover_missing_attempt",
+      "finding": "Rust reports an invalid launch token for a missing attempt; Lean reports missing",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "handover_requires_report_lease",
+      "finding": "Rust stages handover through an authorized report lease; Lean first checks for an unsealed handover",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "system_decision_requires_human_admission",
+      "finding": "The adapter only supports human decision transactions and rejects system producers before calling Rust; Lean admits system decisions directly",
+      "status": "ratified",
+      "source_slice": "P9-O3-INTEG-2",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "cancellation_missing_attempt",
+      "finding": "Rust requires an existing attempt for cancellation; Lean accepts a cancellation for any id",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "repeated_cancellation",
+      "finding": "Rust returns cancelled for a repeated pending request; Lean accepts it",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "authorized_prestart_report",
+      "finding": "Rust rejects a report before node start as conflict; Lean accepts any existing attempt",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff work",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "authorized_workflow_prestart_report",
+      "finding": "Rust reconciles a workflow task's authorized pre-start report through the full terminal path (task succeeded, attempt terminal, lease released); Lean only marks the attempt reconciled",
+      "status": "ratified",
+      "source_slice": "P11-FX-GATES",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "work",
+      "class_id": "seal_unknown_task_invalid",
+      "finding": "Rust rejects sealing for a task that does not own the attempt as invalid input; Lean reports the missing task",
+      "status": "ratified",
+      "source_slice": "P11-FX-GATES",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "specialist",
+      "class_id": "launch_requires_adjacent_phase",
+      "finding": "SQLite requires adjacent launch phases; the model accepts any strictly increasing phase",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff specialist",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "specialist",
+      "class_id": "delivery_fail_model_gap",
+      "finding": "Lean has no fail-delivery transition; the adapter applies the documented SQLite fence and due retry rule",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff specialist",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "specialist",
+      "class_id": "delivery_reconcile_model_gap",
+      "finding": "Lean has no reconciliation transition; the adapter applies the documented uncertain-state and receipt rules",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff specialist",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    },
+    {
+      "store": "specialist",
+      "class_id": "retryable_failure_deadline",
+      "finding": "SQLite delays retryable failures until next_retry_at; the model has no timed retry state",
+      "status": "ratified",
+      "source_slice": "P9-O3 storediff specialist",
+      "owner_ratification": "D-P9-DIV-STOREDIFF"
+    }
+  ]
+}

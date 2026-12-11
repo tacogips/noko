@@ -42,7 +42,11 @@ async fn run_for_owner(
 ) -> Result<Value, AdapterError> {
     let workflow_id = WorkflowId::new(workflow).unwrap();
     let builtin = WriteIntentBuiltinWorkflow {
-        owner_root: OwnerRoot::new(&root, owner).unwrap(),
+        owner_root: OwnerRoot::new(
+            &root,
+            &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test(owner),
+        )
+        .unwrap(),
         root,
         store_id: "state".into(),
         scope: scope.into(),
@@ -189,7 +193,12 @@ async fn authenticated_owner_binding_keeps_authored_scope_and_isolates_data() {
         .unwrap()
         .join(format!("noko-intent-owner-{}", uuid::Uuid::new_v4()));
     let storage = json!({"rootDirectory":root,"storeId":"state","scope":"workflow"});
-    assert!(OwnerRoot::new(&root, "").is_err());
+    assert!(
+        std::panic::catch_unwind(|| {
+            noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("")
+        })
+        .is_err()
+    );
     let stage = json!({"action":"stage","storage":storage,"key":"target","serializedJSON":"true","selectedReference":null});
     let result = run_for_owner(
         root.clone(),

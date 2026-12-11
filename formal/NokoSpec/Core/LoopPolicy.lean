@@ -3,23 +3,30 @@ import Std
 namespace NokoSpec.Core.LoopPolicy
 
 inductive EffectiveConvergencePolicy where
-  | authored (maxVisits maxRepeated : Nat)
+  | declared (maxVisits maxRepeated : Nat)
   | defaultPolicy (maxVisits maxRepeated : Nat)
-  | disabled | inactive
+  | authoredInactive | disabled
   deriving DecidableEq, Repr
 
-def effectiveConvergencePolicy (hasReviewGate : Bool) (authoredEnabled : Option Bool)
-    (authoredMaxVisits authoredMaxRepeated : Nat) : EffectiveConvergencePolicy :=
-  if !hasReviewGate then .inactive else
+/-- Runner policy selection (Riela `1ef4e014`): an authored `loop` block decides
+alone; without one the default guard applies unless the session disabled it. -/
+def effectiveConvergencePolicy (hasLoopBlock : Bool) (authoredEnabled : Option Bool)
+    (disableDefault : Bool) (authoredMaxVisits authoredMaxRepeated : Nat) :
+    EffectiveConvergencePolicy :=
+  if hasLoopBlock then
     match authoredEnabled with
-    | none => .defaultPolicy 4 2
-    | some true => .authored authoredMaxVisits authoredMaxRepeated
+    | none => .authoredInactive
+    | some true => .declared authoredMaxVisits authoredMaxRepeated
     | some false => .disabled
+  else if disableDefault then .disabled
+  else .defaultPolicy 4 2
 
-theorem effectiveConvergencePolicy_total_and_default (v r : Nat) (e : Option Bool) :
-    effectiveConvergencePolicy true none v r = .defaultPolicy 4 2 ∧
-    effectiveConvergencePolicy false e v r = .inactive ∧
-    effectiveConvergencePolicy true (some false) v r = .disabled := by
+theorem effectiveConvergencePolicy_total_and_default (v r : Nat) (e : Option Bool) (d : Bool) :
+    effectiveConvergencePolicy false e false v r = .defaultPolicy 4 2 ∧
+    effectiveConvergencePolicy false e true v r = .disabled ∧
+    effectiveConvergencePolicy true none d v r = .authoredInactive ∧
+    effectiveConvergencePolicy true (some false) d v r = .disabled ∧
+    effectiveConvergencePolicy true (some true) d v r = .declared v r := by
   simp [effectiveConvergencePolicy]
 
 def isDelim (c : Char) : Bool :=

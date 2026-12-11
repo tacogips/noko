@@ -101,8 +101,11 @@ fn adapter(root: &Path, workflow: &str) -> Arc<WorkflowPluginAdapter<'static>> {
     let ports = Box::leak(Box::new(Ports));
     let builtin = Box::leak(Box::new(WriteIntentBuiltinWorkflow {
         root: root.to_owned(),
-        owner_root: noko_adapter::workflow_plugin::composition::OwnerRoot::new(root, "test-owner")
-            .unwrap(),
+        owner_root: noko_adapter::workflow_plugin::composition::OwnerRoot::new(
+            root,
+            &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("test-owner"),
+        )
+        .unwrap(),
         store_id: "state".into(),
         scope: "scope".into(),
         workflow_id: WorkflowId::new(workflow).unwrap(),

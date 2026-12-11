@@ -1,0 +1,30 @@
+# Test-only manifest bridge invokes the actual prebuilt standalone binary without requesting permissions.
+id = "plug-binary-noko-apple-reader-0abb22bf"
+products = ["noko"]
+netguard = "product"
+fixture = "fixtures/plug-other-b3"
+private_fixture_dirs = ["home", "home/.noko"]
+mocks = []
+normalize = []
+
+[expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:Usage: noko-apple-reader ["
+
+[env]
+HOME = "${fixture}/home"
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "install", "${fixture}/plugin"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "exec", "standalone-reader-probe", "--", "--help"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/1"
+rule = "upstream-absent"

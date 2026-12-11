@@ -6,7 +6,7 @@ use std::{
 
 use serde::{Deserialize, Serialize, de};
 
-use super::{ManifestError, ManifestFields};
+use super::{EventMode, ManifestError, ManifestFields, STREAM_EVENT};
 
 /// Validated storage identifier for an external plugin.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -16,12 +16,7 @@ pub struct PluginId(String);
 impl PluginId {
     /// Validate a storage-safe identifier and reject reserved names.
     pub fn parse(value: &str) -> Result<Self, ManifestError> {
-        if !valid_slug(value)
-            || ["apple", "kaiba", "monja"]
-                .iter()
-                .any(|prefix| value.starts_with(prefix))
-            || ["noko", "all", "local"].contains(&value)
-        {
+        if !valid_slug(value) || reserved_name(value) {
             return Err(ManifestError::InvalidPluginId);
         }
         Ok(Self(value.to_owned()))
@@ -147,13 +142,24 @@ pub(super) fn validate(manifest: &ManifestFields) -> Result<(), ManifestError> {
         }
     }
     for command in &manifest.commands {
-        if ["apple", "kaiba", "monja"]
-            .iter()
-            .any(|prefix| command.name.starts_with(prefix))
-            || ["noko", "all", "local"].contains(&command.name.as_str())
-        {
+        if reserved_name(&command.name) {
             return Err(invalid("commands.name"));
         }
+        if command
+            .description
+            .as_ref()
+            .is_some_and(|text| text.len() > 512 || text.chars().any(char::is_control))
+        {
+            return Err(invalid("commands.description"));
+        }
+        unique_names(
+            command
+                .flags
+                .iter()
+                .flatten()
+                .map(|flag| flag.name.as_str()),
+            "commands.flags.name",
+        )?;
         valid_runtime_executable(&command.executable)?;
         valid_args(&command.args, "commands.args")?;
         valid_scopes(&command.host_scopes, "commands.host_scopes")?;
@@ -163,9 +169,38 @@ pub(super) fn validate(manifest: &ManifestFields) -> Result<(), ManifestError> {
         valid_runtime_executable(&event.executable)?;
         valid_args(&event.args, "events.args")?;
         valid_scopes(&event.host_scopes, "events.host_scopes")?;
-        valid_timeout(event.timeout_seconds, 3600, "events.timeout_seconds")?;
         if event.on.is_empty() || event.on.iter().any(|value| !identifier_token(value)) {
             return Err(invalid("events.on"));
+        }
+        match event.mode {
+            EventMode::Stream if event.on.as_slice() != [STREAM_EVENT] => {
+                return Err(invalid("events.on"));
+            }
+            EventMode::Oneshot if event.on.iter().any(|name| name == STREAM_EVENT) => {
+                return Err(invalid("events.on"));
+            }
+            _ => {}
+        }
+        valid_timeout(
+            event.timeout_seconds,
+            if event.mode == EventMode::Stream {
+                86400
+            } else {
+                3600
+            },
+            "events.timeout_seconds",
+        )?;
+        if event.env.len() > 32 {
+            return Err(invalid("events.env"));
+        }
+        let mut seen = HashSet::new();
+        for name in &event.env {
+            if !granted_env_name_allowed(name) {
+                return Err(invalid("events.env"));
+            }
+            if !seen.insert(name) {
+                return Err(duplicate("events.env"));
+            }
         }
     }
     for startup in &manifest.startup {
@@ -176,6 +211,8 @@ pub(super) fn validate(manifest: &ManifestFields) -> Result<(), ManifestError> {
     Ok(())
 }
 
+use noko_sandbox::granted_environment_name_allowed as granted_env_name_allowed;
+
 fn workflow_slug(id: &str) -> Result<&str, ManifestError> {
     if [
         "kaiba/",
@@ -183,6 +220,9 @@ fn workflow_slug(id: &str) -> Result<&str, ManifestError> {
         "riela/apple-",
         "riela/calendar-",
         "riela/event-",
+        "vemna/apple-",
+        "vemna/calendar-",
+        "vemna/event-",
     ]
     .iter()
     .any(|prefix| id.starts_with(prefix))
@@ -192,10 +232,24 @@ fn workflow_slug(id: &str) -> Result<&str, ManifestError> {
     let (namespace, slug) = id
         .split_once('/')
         .ok_or_else(|| invalid("actions.workflow_ids"))?;
-    if !["noko", "riela"].contains(&namespace) || !valid_slug(slug) {
+    if matches!(namespace, "noko" | "riela" | "vemna")
+        && ["apple-", "kaiba-", "monja-"]
+            .iter()
+            .any(|prefix| slug.starts_with(prefix))
+    {
+        return Err(ManifestError::ExcludedWorkflowId);
+    }
+    if !valid_slug(namespace)
+        || !valid_slug(slug)
+        || (namespace != "noko" && reserved_name(namespace))
+    {
         return Err(invalid("actions.workflow_ids"));
     }
-    Ok(slug)
+    Ok(if matches!(namespace, "noko" | "riela" | "vemna") {
+        slug
+    } else {
+        id
+    })
 }
 
 fn unique_names<'a>(
@@ -226,7 +280,14 @@ fn valid_runtime_executable(executable: &Executable) -> Result<(), ManifestError
     Ok(())
 }
 
-fn valid_slug(value: &str) -> bool {
+pub(crate) fn reserved_name(value: &str) -> bool {
+    ["apple", "kaiba", "monja"]
+        .iter()
+        .any(|prefix| value.starts_with(prefix))
+        || ["noko", "all", "local"].contains(&value)
+}
+
+pub(super) fn valid_slug(value: &str) -> bool {
     value.len() <= 63
         && value.bytes().next().is_some_and(lowercase_or_digit)
         && value
@@ -276,4 +337,34 @@ fn invalid(field: &'static str) -> ManifestError {
 
 fn duplicate(field: &'static str) -> ManifestError {
     ManifestError::Duplicate { field }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ManifestError, workflow_slug};
+
+    #[test]
+    fn custom_namespace_allows_slugs_but_reserved_namespaces_remain_fenced() {
+        for id in ["noko/apple-x", "riela/kaiba-x", "vemna/monja-x"] {
+            assert_eq!(workflow_slug(id), Err(ManifestError::ExcludedWorkflowId));
+        }
+        for id in [
+            "apple/x",
+            "kaiba/x",
+            "monja/x",
+            "monjafoo/x",
+            "kaiba-x/y",
+            "apple-music/y",
+            "all/x",
+            "local/x",
+        ] {
+            assert!(workflow_slug(id).is_err(), "{id} must be rejected");
+        }
+        for id in ["foo/report", "foo/apple-x", "foo/kaiba-x", "foo/monja-x"] {
+            assert_eq!(workflow_slug(id), Ok(id));
+        }
+        for id in ["noko/report", "riela/report", "vemna/report"] {
+            assert_eq!(workflow_slug(id), Ok("report"));
+        }
+    }
 }

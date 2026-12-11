@@ -1,0 +1,69 @@
+# The fixed fetched-at plus maximum accepted TTL expires on 2027-12-04; refresh this fixture before then.
+id = "feat-surface-cache-get-21f681ec"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/cache"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["cache", "configure", "parity", "--cache-root", "${case_tmp}/cache", "--ttl-seconds", "31536000", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${case_tmp}"
+paths = ["cache/**"]
+exclude = ["**/*.lock", "**/*-journal", "**/*-wal", "**/*-shm"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["cache", "put", "parity", "--cache-root", "${case_tmp}/cache", "--scope", "example", "--key", "sample", "--fetched-at", "2026-12-04T00:00:00.000Z", "--payload-file", "${fixture}/payload.json", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["cache", "get", "parity", "--cache-root", "${case_tmp}/cache", "--scope", "example", "--key", "sample", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${case_tmp}"
+paths = ["cache/**"]
+exclude = ["**/*.lock", "**/*-journal", "**/*-wal", "**/*-shm"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["cache", "get", "parity", "--unknown-option"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/2/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/3/events"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 1
+after_step = 4
+
+[[compare]]
+projection = "/steps/5/exit"
+rule = "exit-class"
+
+[[steps]]
+kind = "cli"
+args = ["cache", "get", "parity", "--cache-root", "${case_tmp}/cache", "--scope", "example", "--key", "missing", "--output", "json"]
+timeout_ms = 10000
+
+
+[[compare]]
+projection = "/steps/6/events"
+rule = "equivalent"

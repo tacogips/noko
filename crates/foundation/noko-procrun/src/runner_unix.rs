@@ -94,6 +94,28 @@ pub(crate) async fn stop_owner(owner: &UnverifiedProcess) -> Result<(), ProcrunE
     proctree::barrier(pid).await
 }
 
+struct KillOnDrop {
+    owner: UnverifiedProcess,
+    armed: bool,
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some(pid) = self
+                .owner
+                .process_group
+                .and_then(|id| Pid::from_raw(id as i32))
+            {
+                proctree::signal(pid, true, Signal::KILL);
+            }
+            if let Ok(mut child) = self.owner.child.try_lock() {
+                let _ = child.start_kill();
+            }
+        }
+    }
+}
+
 struct AbortTasks(Vec<tokio::task::AbortHandle>);
 impl Drop for AbortTasks {
     fn drop(&mut self) {
@@ -128,6 +150,7 @@ async fn drain<R: AsyncRead + Unpin>(mut pipe: R, state: DrainState) -> Result<(
         capped,
     } = state;
     let mut pending = Vec::new();
+    let line_cap = cap.or(limit).unwrap_or(1024 * 1024).max(1);
     let mut buf = [0; 16384];
     loop {
         let n = pipe.read(&mut buf).await?;
@@ -148,7 +171,7 @@ async fn drain<R: AsyncRead + Unpin>(mut pipe: R, state: DrainState) -> Result<(
         if let Some(cb) = &line {
             for b in &buf[..within_limit as usize] {
                 pending.push(*b);
-                if *b == b'\n' {
+                if *b == b'\n' || pending.len() as u64 >= line_cap {
                     cb(kind, &pending);
                     pending.clear();
                 }
@@ -207,7 +230,7 @@ pub(crate) async fn run_with_owner(
 }
 
 async fn run_tracked(
-    spec: CommandSpec,
+    mut spec: CommandSpec,
     cancel: CancellationToken,
     shutdown: &mut ShutdownProof,
     owner: &mut Option<UnverifiedProcess>,
@@ -218,10 +241,15 @@ async fn run_tracked(
         return Err(ProcrunError::Cancelled);
     }
     let child = spawn(&spec)?;
+    spec.extra_files.clear();
     let process_group = child.id();
     let shared = UnverifiedProcess {
         child: Arc::new(tokio::sync::Mutex::new(child)),
         process_group,
+    };
+    let mut kill_guard = KillOnDrop {
+        owner: shared.clone(),
+        armed: true,
     };
     *owner = Some(shared.clone());
     *shutdown = ShutdownProof::Unverified;
@@ -230,12 +258,17 @@ async fn run_tracked(
     let pid = Pid::from_raw(child.id().ok_or(ProcrunError::OwnershipLost)? as i32)
         .ok_or(ProcrunError::OwnershipLost)?;
     let stdin = child.stdin.take();
-    let input = spec.stdin.clone();
+    let input = spec.stdin.take();
+    let stream = spec.stdin_stream.take();
     let writer = tokio::spawn(async move {
-        if let (Some(mut stdin), Some(data)) = (stdin, input) {
-            for part in data.chunks(16384) {
-                if stdin.write_all(part).await.is_err() {
-                    break;
+        if let Some(mut stdin) = stdin {
+            if let Some(mut stream) = stream {
+                let _ = tokio::io::copy(&mut stream, &mut stdin).await;
+            } else if let Some(data) = input {
+                for part in data.chunks(16384) {
+                    if stdin.write_all(part).await.is_err() {
+                        break;
+                    }
                 }
             }
         }
@@ -303,6 +336,7 @@ async fn run_tracked(
         proctree::signal(pid, true, Signal::KILL);
         proctree::barrier(pid).await?;
         *shutdown = ShutdownProof::ConfirmedStopped;
+        kill_guard.armed = false;
     }
     writer.abort();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
@@ -319,6 +353,7 @@ async fn run_tracked(
     let out = std::mem::take(&mut *out_data.lock().unwrap_or_else(|e| e.into_inner()));
     let err = std::mem::take(&mut *err_data.lock().unwrap_or_else(|e| e.into_inner()));
     truncated |= capped.load(Ordering::Relaxed);
+    kill_guard.armed = false;
     if let Some(error) = failure {
         return Err(error);
     }

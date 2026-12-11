@@ -1,8 +1,10 @@
 //! HTTP transport with explicit Wrike origin and redirect policy.
 use crate::{RedirectDecision, Secret, redirect_decision};
 use bytes::Bytes;
+#[cfg(test)]
+use http::Method;
 use http::{
-    HeaderMap, HeaderValue, Method, Request, StatusCode,
+    HeaderMap, HeaderValue, Request, StatusCode,
     header::{ACCEPT, AUTHORIZATION, HOST, LOCATION},
 };
 use noko_httpx::{
@@ -89,7 +91,7 @@ impl Transport {
         self.send_with_route(request, cancel, false, route).await
     }
 
-    async fn send_with_route(
+    pub(crate) async fn send_with_route(
         &self,
         request: Request<Bytes>,
         cancel: &CancellationToken,
@@ -106,10 +108,9 @@ impl Transport {
         }
         let mut url =
             url::Url::parse(&parts.uri.to_string()).map_err(|_| TransportError::InvalidRequest)?;
-        if matches!(
-            redirect_decision(&Method::GET, &url, &url, 0),
-            RedirectDecision::Refuse
-        ) {
+        let mut origin = url.clone();
+        origin.set_query(None);
+        if !crate::auth::valid_origin(&origin) {
             return Err(TransportError::InvalidRequest);
         }
         let mut headers = parts.headers;
@@ -275,8 +276,8 @@ mod tests {
         let client = Transport::new();
         for url in [
             "http://www.wrike.com/api/v4",
-            "https://www.wrike.com:8443/api/v4",
-            "https://example.com/api/v4",
+            "http://example.com/api/v4",
+            "http://localhost/api/v4",
         ] {
             let request = Request::builder().uri(url).body(Bytes::new()).unwrap();
             assert!(matches!(

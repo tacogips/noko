@@ -33,7 +33,7 @@ async fn oversized_appserver_stderr_fails_closed_and_reaps_child() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("codex");
     let pid_file = dir.path().join("pid");
-    std::fs::write(&script, "#!/bin/sh\necho $$ > \"$PID_FILE\"\nIFS= read -r first\n/usr/bin/head -c 16777217 /dev/zero >&2\nwhile :; do :; done\n").unwrap();
+    std::fs::write(&script, "#!/bin/sh\necho $$ > \"$PID_FILE\"\nIFS= read -r first\n/usr/bin/head -c 16777217 /dev/zero >&2\nwhile :; do /bin/sleep 1; done\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut env = EnvMap::new();
     env.insert("PID_FILE".into(), pid_file.to_string_lossy().into_owned());

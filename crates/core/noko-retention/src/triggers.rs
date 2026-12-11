@@ -11,9 +11,18 @@ pub fn ensure_session_retention_tables(conn: &Connection) -> Result<()> {
             payload_bytes INTEGER NOT NULL, cleanup_pending INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS session_message_retention_tombstones (
-            session_id TEXT PRIMARY KEY, pruned_at TEXT NOT NULL
+            session_id TEXT PRIMARY KEY, pruned_at TEXT NOT NULL,
+            workflow_id TEXT NOT NULL DEFAULT '', message_bytes INTEGER NOT NULL DEFAULT 0
         );",
-    )
+    )?;
+    let cols = columns(conn, "session_message_retention_tombstones")?;
+    if !cols.contains("workflow_id") {
+        conn.execute_batch("ALTER TABLE session_message_retention_tombstones ADD COLUMN workflow_id TEXT NOT NULL DEFAULT ''")?;
+    }
+    if !cols.contains("message_bytes") {
+        conn.execute_batch("ALTER TABLE session_message_retention_tombstones ADD COLUMN message_bytes INTEGER NOT NULL DEFAULT 0")?;
+    }
+    Ok(())
 }
 
 fn columns(conn: &Connection, table: &str) -> Result<BTreeSet<String>> {

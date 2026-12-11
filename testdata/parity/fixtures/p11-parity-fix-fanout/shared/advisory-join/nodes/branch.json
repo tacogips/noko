@@ -1,0 +1,12 @@
+{
+  "id": "branch",
+  "description": "Synthetic branch.",
+  "executionBackend": "codex-agent",
+  "model": "gpt-6.2-sol",
+  "promptTemplate": "Return the synthetic result.",
+  "variables": {},
+  "agentSandbox": "read-only",
+  "agentToolPolicy": {
+    "preset": "none"
+  }
+}

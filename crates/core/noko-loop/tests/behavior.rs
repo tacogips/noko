@@ -3,16 +3,15 @@ use noko_loop::budget::{
 };
 use noko_loop::convergence::{ConvergenceTracker, ConvergenceViolationKind};
 use noko_loop::corridor::{
-    collect_gate_step_ids, select_terminal_corridor, select_terminal_corridor_excluding_gates,
-    terminal_reserve,
+    collect_gate_step_ids, select_gate_corridor, select_terminal_corridor, terminal_reserve,
 };
 use noko_loop::gate::{StepOutcome, parse_gate};
 use noko_loop::policy::contains_nested_process;
 use noko_loop::supporting::{CostAccumulator, structural_diff};
-use noko_loop::{AcceptWhen, Budget, Convergence, Gate, Metadata, StepMetadata, StepRole};
+use noko_loop::{AcceptWhen, Budget, Convergence, Metadata};
 use noko_workflow::model::{StepId, Transition, TransitionTarget, WorkflowGraph};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 fn id(s: &str) -> StepId {
     StepId::new(s).unwrap()
 }
@@ -40,15 +39,15 @@ fn convergence_matches_formal_traces() {
         max_repeated_finding_rounds: 5,
         ..Default::default()
     };
-    for skip in [true, false] {
+    // A skip is a blocking visit and the cap trips only when exceeded.
+    for first in ["skipped", "rejected"] {
         let mut t = ConvergenceTracker::default();
-        if skip {
-            assert!(t.observe("g", &gate("skipped"), &policy).is_none());
-            assert_eq!(t.gates["g"].blocking_visit_count, 0);
-        }
+        assert!(t.observe("g", &gate(first), &policy).is_none());
+        assert_eq!(t.gates["g"].blocking_visit_count, 1);
         assert!(t.observe("g", &gate("rejected"), &policy).is_none());
         let violation = t.observe("g", &gate("needs_work"), &policy).unwrap();
         assert_eq!(violation.kind, ConvergenceViolationKind::GateVisitsExceeded);
+        assert_eq!(violation.gate_visits, 3);
         assert!(t.observe("g", &gate("needs_work"), &policy).is_none());
     }
     let mut t = ConvergenceTracker::default();
@@ -57,58 +56,40 @@ fn convergence_matches_formal_traces() {
         ..policy
     };
     assert!(t.observe("g", &gate("rejected"), &p).is_none());
+    let violation = t.observe("g", &gate("rejected"), &p).unwrap();
     assert_eq!(
-        t.observe("g", &gate("rejected"), &p).unwrap().kind,
-        ConvergenceViolationKind::GateVisitsExceeded
+        violation.kind,
+        ConvergenceViolationKind::RepeatedFindingsStall
     );
+    assert_eq!((violation.gate_visits, violation.repeated_rounds), (2, 2));
 }
 #[test]
-fn corridor_excludes_authored_and_typed_gates() {
+fn corridor_stops_at_gate_steps() {
+    use noko_workflow::model::{AuthoredWorkflow, WorkflowDefinition};
     let graph = WorkflowGraph {
         steps: vec![id("start"), id("review"), id("finish")],
         transitions: vec![edge("start", "review"), edge("review", "finish")],
     };
-    let meta = Metadata {
-        gates: vec![Gate {
-            id: "g".into(),
-            step_id: "review".into(),
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-    assert!(select_terminal_corridor(&graph, &id("start"), None).is_some());
-    let selected = vec![graph.transitions[0].target.clone()];
-    for sel in [None, Some(selected.as_slice())] {
-        assert!(
-            select_terminal_corridor_excluding_gates(
-                &graph,
-                &id("start"),
-                sel,
-                &collect_gate_step_ids(Some(&meta), None)
-            )
-            .is_none()
-        );
+    for step_loop in [json!({"gateId":"g"}), json!({"role":"gate"})] {
+        let authored: AuthoredWorkflow = serde_json::from_value(json!({
+            "id":"w","nodes":[{"id":"n","kind":"agent"}],"steps":[
+            {"id":"start","nodeId":"n","transitions":[{"toStepId":"review"}]},
+            {"id":"review","nodeId":"n","loop":step_loop,"transitions":[{"toStepId":"finish"}]},
+            {"id":"finish","nodeId":"n"}]}))
+        .unwrap();
+        let def = WorkflowDefinition::materialize(authored).unwrap();
+        let gates = collect_gate_step_ids(&def);
+        assert_eq!(gates, BTreeSet::from([id("review")]));
+        let corridor = select_gate_corridor(&graph, &gates, &id("start"), None).unwrap();
+        assert_eq!(corridor.steps, vec![id("finish")]);
     }
-    let roles = BTreeMap::from([(
-        id("review"),
-        StepMetadata {
-            role: Some(StepRole::ReviewGate),
-            ..Default::default()
-        },
-    )]);
-    assert!(
-        select_terminal_corridor_excluding_gates(
-            &graph,
-            &id("start"),
-            None,
-            &collect_gate_step_ids(None, Some(&roles))
-        )
-        .is_none()
-    );
-    let corridor =
-        select_terminal_corridor_excluding_gates(&graph, &id("start"), None, &BTreeSet::new())
-            .unwrap();
-    assert_eq!(terminal_reserve(corridor.steps.len()), 3);
+    let corridor = select_gate_corridor(&graph, &BTreeSet::new(), &id("start"), None).unwrap();
+    assert_eq!(corridor.steps, graph.steps);
+    assert_eq!(terminal_reserve(corridor.steps.len() as u64), 3);
+    // The sink itself may be a gate; only its predecessors are excluded.
+    let sink_gate = BTreeSet::from([id("finish")]);
+    let corridor = select_gate_corridor(&graph, &sink_gate, &id("start"), None).unwrap();
+    assert_eq!(corridor.entry_step_id, id("start"));
 }
 #[test]
 fn policy_budget_and_supporting_edges() {
@@ -209,18 +190,21 @@ fn gate_and_fingerprint_contract() {
         noko_loop::GateDecision::Skipped
     );
 }
+fn flags(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    value.as_object().cloned().unwrap()
+}
 #[test]
 fn routing_and_condition_contract() {
-    use noko_loop::convergence::{RoutingFlags, reconcile_review_routing};
-    let flags = RoutingFlags {
-        always: true,
-        needs_work: true,
-        ..Default::default()
-    };
-    assert!(!reconcile_review_routing(&json!({}), &flags).flags.always);
-    let corrected = reconcile_review_routing(&json!({"decision":"needs_work"}), &flags);
-    assert!(!corrected.flags.always);
-    assert_eq!(corrected.diagnostics.len(), 1);
+    use noko_loop::convergence::reconcile_review_routing;
+    let authored = flags(json!({"always":true,"needs_work":true}));
+    let mut when = authored.clone();
+    assert!(!reconcile_review_routing(&mut when, &json!({})));
+    assert_eq!(when, authored);
+    assert!(reconcile_review_routing(
+        &mut when,
+        &json!({"decision":"needs_work"})
+    ));
+    assert_eq!(when, flags(json!({"needs_replan":false,"needs_work":true})));
     let mut graph = WorkflowGraph {
         steps: vec![id("start"), id("finish")],
         transitions: vec![edge("start", "finish")],
@@ -253,46 +237,42 @@ fn policy_roots_are_component_wise() {
 }
 
 #[test]
-fn definition_gate_aware_routing_and_reserve() {
-    use noko_loop::corridor::evaluate_terminal_corridor_reserve;
-    use noko_workflow::model::{AuthoredWorkflow, WorkflowDefinition};
-    fn definition(middle: &str, is_gate: bool) -> WorkflowDefinition {
-        let mut authored = json!({"id":"demo", "nodes":[{"id":"n","kind":"agent"}], "steps":[{"id":"start","nodeId":"n","transitions":[{"toStepId":middle}]},{"id":middle,"nodeId":"n","transitions":[{"toStepId":"finish"}]},{"id":"finish","nodeId":"n"}]});
-        if is_gate {
-            authored["loop"] = json!({"gates":[{"id":"gate","stepId":middle}]});
-        }
-        WorkflowDefinition::materialize(
-            serde_json::from_value::<AuthoredWorkflow>(authored).unwrap(),
-        )
-        .unwrap()
+fn violation_corridor_and_reserve_window() {
+    use noko_loop::corridor::{should_redirect_to_reserve, violation_corridor};
+    let graph = WorkflowGraph {
+        steps: vec![id("review"), id("revise"), id("wrapup"), id("finish")],
+        transitions: vec![
+            edge("review", "revise"),
+            edge("revise", "review"),
+            edge("review", "wrapup"),
+            edge("wrapup", "finish"),
+        ],
+    };
+    let gates = BTreeSet::from([id("review")]);
+    // The selected revision edge reaches no sink, so every edge is considered.
+    let selected = [&graph.transitions[0].target];
+    let corridor = violation_corridor(&graph, &gates, &id("review"), &selected).unwrap();
+    assert_eq!(corridor.steps, vec![id("wrapup"), id("finish")]);
+    for (maximum, visited, redirect) in [
+        (10, 7, true),
+        (10, 8, true),
+        (10, 6, false),
+        (10, 9, false),
+        (2, 0, false),
+        (3, 4, false),
+    ] {
+        assert_eq!(
+            should_redirect_to_reserve(maximum, visited, 2, None, false),
+            redirect,
+            "{maximum} {visited}"
+        );
     }
-    let gated = definition("review", true);
-    let selected = vec![gated.transitions()[0].target.clone()];
-    for selection in [None, Some(selected.as_slice())] {
-        let result = evaluate_terminal_corridor_reserve(&gated, &id("start"), selection, None, 1);
-        assert_eq!(result.route, "loop_stall");
-        assert_eq!(result.reserve, None);
-        assert!(!result.redirect);
-    }
-    let normal = definition("wrapup", false);
-    let result = evaluate_terminal_corridor_reserve(&normal, &id("start"), None, None, 1);
-    assert_eq!(result.route, "loop_guard_terminal");
-    assert_eq!(result.reserve, Some(3));
-    assert!(result.redirect);
-    let roles = BTreeMap::from([(
-        id("wrapup"),
-        StepMetadata {
-            role: Some(StepRole::ReviewGate),
-            ..Default::default()
-        },
-    )]);
-    assert_eq!(
-        evaluate_terminal_corridor_reserve(&normal, &id("start"), None, Some(&roles), 1).route,
-        "loop_stall"
-    );
+    assert!(!should_redirect_to_reserve(10, 7, 2, Some(3), false));
+    assert!(should_redirect_to_reserve(10, 7, 2, Some(4), false));
+    assert!(!should_redirect_to_reserve(10, 7, 2, None, true));
 }
 #[test]
-fn convergence_reset_and_skips_preserve_state() {
+fn convergence_counts_skips_and_resets_on_acceptance() {
     let policy = Convergence {
         max_gate_visits: 10,
         max_repeated_finding_rounds: 9,
@@ -300,15 +280,15 @@ fn convergence_reset_and_skips_preserve_state() {
     };
     let mut tracker = ConvergenceTracker::default();
     tracker.observe("g", &gate("rejected"), &policy);
-    tracker.observe("g", &gate("skipped"), &policy);
-    assert_eq!(tracker.gates["g"].blocking_visit_count, 1);
-    assert_eq!(tracker.gates["g"].repeated_rounds, 1);
     tracker.observe("g", &gate("rejected"), &policy);
     assert_eq!(tracker.gates["g"].repeated_rounds, 2);
-    tracker.observe("g", &gate("accepted"), &policy);
-    assert_eq!(tracker.gates["g"].blocking_visit_count, 2);
+    tracker.observe("g", &gate("skipped"), &policy);
+    assert_eq!(tracker.gates["g"].blocking_visit_count, 3);
     assert_eq!(tracker.gates["g"].repeated_rounds, 0);
     assert!(tracker.gates["g"].last_rejected_fingerprints.is_none());
+    tracker.observe("g", &gate("accepted"), &policy);
+    assert_eq!(tracker.gates["g"].blocking_visit_count, 0);
+    assert_eq!(tracker.gates["g"].total_visits, 4);
 }
 
 #[test]
@@ -350,7 +330,7 @@ fn corridor_bound_and_dispatch_guards() {
     assert!(!has_reachable_dispatch_boundary(
         &graph,
         &id("start"),
-        Some(&override_edge)
+        Some(&[&override_edge[0]])
     ));
     for len in 0..=5 {
         assert_eq!(terminal_reserve(len), 3.max(len));
@@ -386,47 +366,30 @@ fn fingerprints_sets_are_order_independent_and_capped() {
 }
 #[test]
 fn convergence_policy_variants_and_budget_thresholds() {
-    use noko_loop::policy::{
-        EffectiveConvergencePolicy, PolicyContext, effective_convergence_policy,
-    };
+    use noko_loop::policy::{EffectiveConvergencePolicy, effective_convergence_policy};
     let mut m = Metadata::default();
     assert!(matches!(
-        effective_convergence_policy(
-            &m,
-            &PolicyContext {
-                has_review_gate: false
-            }
-        ),
-        EffectiveConvergencePolicy::Inactive
+        effective_convergence_policy(None, false),
+        EffectiveConvergencePolicy::Default(c)
+            if (c.max_gate_visits, c.max_repeated_finding_rounds) == (4, 2)
     ));
-    assert!(matches!(
-        effective_convergence_policy(
-            &m,
-            &PolicyContext {
-                has_review_gate: true
-            }
-        ),
-        EffectiveConvergencePolicy::Default(_)
-    ));
-    m.convergence.enabled = Some(false);
-    assert!(matches!(
-        effective_convergence_policy(
-            &m,
-            &PolicyContext {
-                has_review_gate: true
-            }
-        ),
+    assert_eq!(
+        effective_convergence_policy(None, true),
         EffectiveConvergencePolicy::Disabled
-    ));
+    );
+    assert_eq!(
+        effective_convergence_policy(Some(&m), false),
+        EffectiveConvergencePolicy::AuthoredInactive
+    );
+    m.convergence.enabled = Some(false);
+    assert_eq!(
+        effective_convergence_policy(Some(&m), false),
+        EffectiveConvergencePolicy::Disabled
+    );
     m.convergence.enabled = Some(true);
     assert!(matches!(
-        effective_convergence_policy(
-            &m,
-            &PolicyContext {
-                has_review_gate: true
-            }
-        ),
-        EffectiveConvergencePolicy::Authored(_)
+        effective_convergence_policy(Some(&m), true),
+        EffectiveConvergencePolicy::Declared(_)
     ));
     let b = Budget {
         max_wall_clock_ms: Some(5),
@@ -479,7 +442,7 @@ fn convergence_policy_variants_and_budget_thresholds() {
 #[test]
 fn policy_findings_block_accepted_and_flags_are_not_bypassed() {
     use noko_loop::budget::BudgetPhase;
-    use noko_loop::convergence::{RoutingFlags, reconcile_review_routing};
+    use noko_loop::convergence::reconcile_review_routing;
     let policy = AcceptWhen {
         max_high_findings: Some(0),
         ..Default::default()
@@ -490,15 +453,12 @@ fn policy_findings_block_accepted_and_flags_are_not_bypassed() {
         &policy,
     );
     assert_eq!(result.decision, noko_loop::GateDecision::NeedsWork);
-    let flags = RoutingFlags {
-        always: true,
-        needs_work: true,
-        ..Default::default()
-    };
-    let reconciled = reconcile_review_routing(&json!({"goalAchieved":true}), &flags);
-    assert!(reconciled.flags.needs_work);
-    assert!(!reconciled.flags.always);
-    assert!(!reconciled.flags.accepted);
+    let mut when = flags(json!({"always":true,"needs_work":true,"needs_replan":false}));
+    assert!(reconcile_review_routing(
+        &mut when,
+        &json!({"goalAchieved":false})
+    ));
+    assert_eq!(when, flags(json!({"needs_replan":false,"needs_work":true})));
     let budget = Budget {
         max_session_attempts: Some(1),
         max_total_tokens: Some(1),
@@ -685,30 +645,12 @@ fn policy_checks_preflight_and_step() {
 }
 #[test]
 fn needs_replan_corrects_conflicts_and_consistent_flags_stay_unchanged() {
-    use noko_loop::convergence::{RoutingFlags, reconcile_review_routing};
-    let conflict = RoutingFlags {
-        always: true,
-        needs_work: false,
-        needs_replan: false,
-        accepted: true,
-    };
-    let corrected = reconcile_review_routing(&json!({"decision":"needs_replan"}), &conflict);
-    let expected = RoutingFlags {
-        always: false,
-        needs_work: false,
-        needs_replan: true,
-        accepted: false,
-    };
-    assert_eq!(corrected.flags, expected);
-    assert_eq!(
-        corrected.diagnostics,
-        vec![
-            "corrected needs_replan routing flag",
-            "corrected accepted routing flag",
-            "corrected always routing flag"
-        ]
-    );
-    let unchanged = reconcile_review_routing(&json!({"decision":"needs_replan"}), &expected);
-    assert_eq!(unchanged.flags, expected);
-    assert!(unchanged.diagnostics.is_empty());
+    use noko_loop::convergence::reconcile_review_routing;
+    let mut when = flags(json!({"always":true,"needs_work":false,"needs_replan":false}));
+    let payload = json!({"decision":"needs_replan"});
+    assert!(reconcile_review_routing(&mut when, &payload));
+    let expected = flags(json!({"needs_replan":true,"needs_work":false}));
+    assert_eq!(when, expected);
+    assert!(!reconcile_review_routing(&mut when, &payload));
+    assert_eq!(when, expected);
 }

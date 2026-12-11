@@ -1,0 +1,21 @@
+{
+  "module": "Foundation.Flock",
+  "seeds": {
+    "acquire": "76f9ff12cdc18fbdbc01de5540e71c5d",
+    "registryReleaseActions": "c68ec11db329c52f3fa2828e71951a3b",
+    "release": "a92489756fa4a16b25d91b1cebc340ba"
+  },
+  "counts": {
+    "acquire": 200,
+    "registryReleaseActions": 200,
+    "release": 200
+  },
+  "vectorsSha256": "e62d003ae4f9698785af4b31e9a2d7a5bfee04c27bb43f77e1bfe149150e7528",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/foundation/flock.rs": "ae8d9551d598c7b1e76dc1c21fe3ef8e79ccc1bd5d7224a3f62825238e6bf7ae",
+    "formal/NokoSpec/Foundation/Flock.lean": "229604babfe1b4e5a2a31695c4a38a8602b38a675bfe984fe31e7755355545a1",
+    "formal/Oracle/Groups/Foundation/Codecs.lean": "c30efb658ccda014d052fd923fda016beefec96712b7388ad487252dfaa6c50c",
+    "formal/Oracle/Groups/Foundation/Codecs/Flock.lean": "aae2276018b7955a5c685a56726bb9586a7cebbb01649c29487d16e788a2e7bd",
+    "formal/Oracle/Groups/Foundation/Flock.lean": "3b34de9a7255ee40cb89b7bd1b6802e6eeff951351b1342acb4dd9e4512dbf5f"
+  }
+}

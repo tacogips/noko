@@ -1,0 +1,33 @@
+id = "feat-package-install-output-option"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/package/native"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/.${product}/packages"
+paths = ["**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["package", "install", "${fixture}/riela/synthetic-package", "--scope", "project", "--output", "json"]
+args_noko = ["package", "install", "${fixture}/noko", "--scope", "project", "--output", "json"]
+difference = "DIFF-PACKAGE-NO-OUTPUT-OPTION"
+timeout_ms = 30000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}/.${product}/packages"
+paths = ["**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "noko-contract"
+[[compare]]
+projection = "/steps/1/stderr"
+rule = "noko-contract"
+

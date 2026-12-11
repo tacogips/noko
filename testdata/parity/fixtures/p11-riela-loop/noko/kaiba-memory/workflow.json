@@ -1,0 +1,23 @@
+{
+  "workflowId": "kaiba-memory",
+  "defaults": {
+    "nodeTimeoutMs": 120000,
+    "maxLoopIterations": 3
+  },
+  "entryStepId": "recall",
+  "nodes": [
+    {
+      "id": "recall",
+      "addon": {
+        "name": "kaiba/memory-recall",
+        "version": "1"
+      }
+    }
+  ],
+  "steps": [
+    {
+      "id": "recall",
+      "nodeId": "recall"
+    }
+  ]
+}

@@ -2,7 +2,10 @@
 use crate::error::CallbackError;
 use noko_clock::Clock;
 use noko_oauth::{CallbackRequest, LoopbackConfig, LoopbackListener};
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 /// The validated response to an authorization request.
@@ -51,10 +54,15 @@ impl CallbackServer {
         timeout: Duration,
         cancel: CancellationToken,
     ) -> Result<CallbackResult, CallbackError> {
+        let deadline = Instant::now() + timeout;
         for _ in 0..32 {
             let (conn, request) = self
                 .listener
-                .accept_once(clock, timeout, cancel.clone())
+                .accept_once(
+                    clock,
+                    deadline.saturating_duration_since(Instant::now()),
+                    cancel.clone(),
+                )
                 .await
                 .map_err(CallbackError::Listener)?;
             let result = request
@@ -66,9 +74,9 @@ impl CallbackServer {
                     .map_err(CallbackError::Listener)?;
                 return Ok(result);
             }
-            conn.respond(400, "text/plain", "Invalid authentication callback.")
-                .await
-                .map_err(CallbackError::Listener)?;
+            let _ = conn
+                .respond(400, "text/plain", "Invalid authentication callback.")
+                .await;
         }
         Err(CallbackError::TooManyProbes)
     }
@@ -88,13 +96,14 @@ pub fn validate_callback(
     for item in &request.query {
         if !matches!(
             item.key.as_str(),
-            "state" | "code" | "error" | "iss" | "scope" | "authuser" | "prompt"
+            "state" | "code" | "error" | "iss" | "scope" | "authuser" | "prompt" | "hd"
         ) || !seen.insert(item.key.as_str())
         {
             return Err(CallbackError::Invalid);
         }
         let value = item.value.as_deref().ok_or(CallbackError::Invalid)?;
-        if value.len() > 8192 || !value.bytes().all(|b| (33..=126).contains(&b)) {
+        let minimum = if item.key == "scope" { 32 } else { 33 };
+        if value.len() > 8192 || !value.bytes().all(|b| (minimum..=126).contains(&b)) {
             return Err(CallbackError::Invalid);
         }
         match item.key.as_str() {

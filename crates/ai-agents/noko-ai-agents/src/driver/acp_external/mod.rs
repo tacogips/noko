@@ -2,6 +2,14 @@
 //!
 //! The launcher is supplied by the trusted host and must establish all filesystem,
 //! network and process confinement before executing the selected ACP entry point.
+mod handler;
+pub mod handoff;
+pub mod opencode;
+mod setup;
+use handler::Handler;
+#[cfg(test)]
+use handler::readonly_permission;
+
 use std::{
     path::PathBuf,
     sync::{
@@ -12,7 +20,7 @@ use std::{
 };
 
 use noko_acp::{
-    conn::{AdmissionFuture, Conn, ConnHandler, Disposition, LineObserver, NotificationFuture},
+    conn::{Conn, LineObserver},
     transport::{StreamTransport, Transport, TransportFuture},
     wire::{Dialect, RequestId, WireMessage, parse_message},
 };
@@ -23,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     core::{
         AgentError, AgentEvent, ChildEnvironment, EnvMap, SessionConfig, TurnInput, TurnResult,
+        Usage,
     },
     driver::proc::{DEFAULT_KILL_GRACE, spawn_piped_group, terminate_process_group},
     executor::{BoxFuture, ClientHandle, EventSink, Executor, Session},
@@ -36,19 +45,53 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Clone, Copy)]
 pub enum AcpBackend {
     Cursor,
+    Kiro,
+    OpenCode,
 }
 
+/// Freshly render a validated host sandbox and report whether workspace writes are denied.
+pub type SeatbeltProfile = Arc<dyn Fn() -> Result<(String, bool), AgentError> + Send + Sync>;
+
 /// A host-provisioned executable which confines and launches the chosen backend.
-/// It receives exactly the argument `acp` and an empty environment. The host is
+/// It receives `acp` and an optional validated Kiro agent name, with an empty environment. The host is
 /// responsible for providing a launcher that enforces the required isolation.
 pub struct ConfinedAcpExecutor {
     backend: AcpBackend,
     launcher: PathBuf,
     cwd: PathBuf,
+    opencode_allowed_model: Option<String>,
+    seatbelt_profile: Option<SeatbeltProfile>,
     clock: Arc<dyn noko_clock::Clock>,
+    token_limit: Option<u64>,
+    handoff_registrar: Option<Arc<dyn handoff::HandoffRegistrar>>,
 }
 
 impl ConfinedAcpExecutor {
+    /// Attach a host-owned registrar carrying the validated handoff policy.
+    pub fn with_handoff_registrar(mut self, registrar: Arc<dyn handoff::HandoffRegistrar>) -> Self {
+        self.handoff_registrar = Some(registrar);
+        self
+    }
+    /// Require reported cumulative token usage and cancel when the reservation is exhausted.
+    pub fn with_token_limit(mut self, token_limit: u64) -> Self {
+        self.token_limit = Some(token_limit);
+        self
+    }
+
+    /// Wrap the ACP launcher in a host-validated Seatbelt profile.
+    /// The boolean must be derived from the same freshly validated policy used
+    /// to render the profile and is true only when writes are confined to isolated runtime state.
+    pub fn with_seatbelt_profile(mut self, profile: SeatbeltProfile) -> Self {
+        self.seatbelt_profile = Some(profile);
+        self
+    }
+
+    /// Grants one catalog-approved OpenCode model to this executor.
+    pub fn with_opencode_allowed_model(mut self, model: String) -> Self {
+        self.opencode_allowed_model = Some(model);
+        self
+    }
+
     pub fn new(
         backend: AcpBackend,
         launcher: PathBuf,
@@ -64,16 +107,21 @@ impl ConfinedAcpExecutor {
             backend,
             launcher,
             cwd,
+            opencode_allowed_model: None,
+            seatbelt_profile: None,
             clock,
+            token_limit: None,
+            handoff_registrar: None,
         })
     }
 }
 
-struct Handler {
-    updates: mpsc::Sender<Value>,
-    overflow: CancellationToken,
-    prompt_finished: Arc<AtomicBool>,
-    state: Arc<Mutex<RequestState>>,
+enum Update {
+    Notification(Value),
+    Denied {
+        tool_name: String,
+        request_id: Value,
+    },
 }
 
 #[derive(Default)]
@@ -132,37 +180,13 @@ impl Transport for AdmissionTransport {
         self.inner.close()
     }
 }
-impl ConnHandler for Handler {
-    fn on_request<'a>(
-        &'a self,
-        _: &'a RequestId,
-        method: &'a str,
-        _: Value,
-        _: CancellationToken,
-    ) -> AdmissionFuture<'a> {
-        Box::pin(async move {
-            if method == "session/request_permission" {
-                Disposition::Respond(json!({"outcome": {"outcome": "cancelled"}}))
-            } else {
-                Disposition::Unhandled
-            }
-        })
-    }
-    fn on_notify<'a>(&'a self, method: &'a str, params: Value) -> NotificationFuture<'a> {
-        Box::pin(async move {
-            let prompt_started = self
-                .state
-                .lock()
-                .map(|state| state.prompt_id.is_some())
-                .unwrap_or(false);
-            if method == "session/update"
-                && prompt_started
-                && !self.prompt_finished.load(Ordering::Acquire)
-                && self.updates.try_send(params).is_err()
-            {
-                self.overflow.cancel();
-            }
-        })
+fn accepts_readonly_preset(has_readonly_profile: bool) -> Result<(), AgentError> {
+    if has_readonly_profile {
+        Ok(())
+    } else {
+        Err(AgentError::InvalidParams(
+            "read-only ACP requires a read-only sandbox".into(),
+        ))
     }
 }
 
@@ -171,12 +195,51 @@ struct AcpSession {
     child: Child,
     pgid: Option<u32>,
     stderr: JoinHandle<()>,
-    updates: mpsc::Receiver<Value>,
+    updates: mpsc::Receiver<Update>,
     overflow: CancellationToken,
     id: String,
+    model: Option<String>,
     clock: Arc<dyn noko_clock::Clock>,
     closed: bool,
     prompted: bool,
+    token_limit: Option<u64>,
+    handoff: handoff::HandoffQueue,
+    registration: Option<Box<dyn Send + Sync>>,
+}
+
+// Only explicit cumulative token counts are spend. ACP usage_update's `used`
+// is context occupancy and must never be used as a budget meter.
+fn cumulative_usage(value: Option<&Value>) -> Result<Option<Usage>, AgentError> {
+    let Some(value) = value else { return Ok(None) };
+    let input = value.get("inputTokens").and_then(Value::as_u64);
+    let output = value.get("outputTokens").and_then(Value::as_u64);
+    match (input, output) {
+        (Some(input), Some(output)) if input.checked_add(output).is_some() => Ok(Some(Usage {
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            total_tokens: value.get("totalTokens").and_then(Value::as_u64),
+            ..Usage::default()
+        })),
+        _ => Err(AgentError::Process(
+            "invalid ACP cumulative token usage".into(),
+        )),
+    }
+}
+
+fn usage_total(usage: &Usage) -> u64 {
+    usage.total_tokens.unwrap_or_else(|| {
+        usage
+            .input_tokens
+            .unwrap_or_default()
+            .saturating_add(usage.output_tokens.unwrap_or_default())
+    })
+}
+
+fn usage_decreased(previous: &Usage, current: &Usage) -> bool {
+    current.input_tokens < previous.input_tokens
+        || current.output_tokens < previous.output_tokens
+        || current.total_tokens < previous.total_tokens
+        || usage_total(current) < usage_total(previous)
 }
 
 fn rpc_error(_: noko_acp::wire::AcpError) -> AgentError {
@@ -191,22 +254,38 @@ impl Executor for ConfinedAcpExecutor {
     fn open_session(
         &self,
         config: SessionConfig,
-        _: Arc<dyn ClientHandle>,
+        client: Arc<dyn ClientHandle>,
     ) -> BoxFuture<'_, Result<Box<dyn Session>, AgentError>> {
         Box::pin(async move {
-            if !config.arguments.is_empty()
-                || !config
-                    .extra_env
-                    .iter_exposed()
-                    .collect::<Vec<_>>()
-                    .is_empty()
+            let (sandbox_mode, arguments) = match config.arguments.as_slice() {
+                [flag, mode, rest @ ..]
+                    if flag == "--sandbox"
+                        && matches!(mode.as_str(), "read-only" | "workspace-write") =>
+                {
+                    (Some(mode.as_str()), rest)
+                }
+                args => (None, args),
+            };
+            let agent_args_allowed = matches!(self.backend, AcpBackend::Kiro)
+                && arguments.len() == 2
+                && arguments[0] == "--agent"
+                && !arguments[1].trim().is_empty()
+                && !arguments[1].starts_with('-')
+                && !arguments[1].contains('\0')
+                && arguments[1].len() <= 1024;
+            if (!arguments.is_empty() && !agent_args_allowed)
+                || (sandbox_mode.is_some() && self.seatbelt_profile.is_none())
+                || config.extra_env.iter_exposed().any(|(key, _)| {
+                    !matches!(self.backend, AcpBackend::OpenCode) || key != "OPENROUTER_API_KEY"
+                })
                 || !config.mcp_servers.is_empty()
                 || config.base_url.is_some()
                 || config.provider_name.is_some()
                 || config.api_key_env.is_some()
                 || config.web_search
-                || config.vendor_session_id.is_some()
-                || config.model.is_some()
+                || config.vendor_session_id.as_deref().is_some_and(|id| {
+                    matches!(self.backend, AcpBackend::OpenCode) || !setup::valid_session_id(id)
+                })
                 || config.effort.is_some()
                 || config.system_prompt.is_some()
                 || config
@@ -214,8 +293,11 @@ impl Executor for ConfinedAcpExecutor {
                     .as_ref()
                     .is_some_and(|cwd| cwd != &self.cwd)
                 || config.executable.is_some()
-                || config.tool_policy_preset.is_some()
-                || config.permissions != crate::core::PermissionMode::None
+                || config.tool_policy_preset.is_some_and(|preset| {
+                    preset != crate::core::ToolPolicyPreset::ShellReadonly
+                        || !crate::policy::supports_preset(config.vendor, preset)
+                        || self.seatbelt_profile.is_none()
+                })
                 || config.cursor_api.is_some()
                 || config.codex_auth_coordination != crate::core::AuthCoordinationPolicy::default()
                 || config.retry
@@ -232,20 +314,59 @@ impl Executor for ConfinedAcpExecutor {
             if !matches!(
                 (self.backend, config.vendor),
                 (AcpBackend::Cursor, crate::core::Vendor::CursorAcp)
+                    | (AcpBackend::Kiro, crate::core::Vendor::KiroAcp)
+                    | (AcpBackend::OpenCode, crate::core::Vendor::OpenCodeAcp)
             ) || config.protocol_version != crate::core::AGENT_PROTOCOL_VERSION
             {
                 return Err(AgentError::InvalidParams("ACP backend mismatch".into()));
+            }
+            if matches!(self.backend, AcpBackend::OpenCode)
+                && let Some(model) = config.model.as_deref()
+            {
+                let default = noko_modelcatalog::ExecutionBackend::OpenCodeAcp.acp_default_model();
+                if !opencode::model_admitted(model, default, self.opencode_allowed_model.as_deref())
+                {
+                    return Err(AgentError::InvalidParams(
+                        "OpenCode ACP model is not granted".into(),
+                    ));
+                }
             }
             let executable = self
                 .launcher
                 .to_str()
                 .ok_or_else(|| AgentError::InvalidParams("invalid launcher path".into()))?;
+            let mut argv = vec!["acp".into()];
+            argv.extend(arguments.iter().cloned());
+            let child_env = if matches!(self.backend, AcpBackend::OpenCode) {
+                opencode::environment(
+                    config.model.as_deref(),
+                    noko_modelcatalog::ExecutionBackend::OpenCodeAcp.acp_default_model(),
+                    &config.extra_env,
+                )
+            } else {
+                ChildEnvironment::new()
+            };
+            let shell_readonly =
+                config.tool_policy_preset == Some(crate::core::ToolPolicyPreset::ShellReadonly);
+            let mut confined_argv = Vec::new();
+            let program = if let Some(profile) = &self.seatbelt_profile {
+                let (profile, workspace_readonly) = profile()?;
+                if shell_readonly || sandbox_mode == Some("read-only") {
+                    accepts_readonly_preset(workspace_readonly)?;
+                }
+                confined_argv.extend(["-p".to_owned(), profile, executable.to_owned()]);
+                confined_argv.extend(argv);
+                "/usr/bin/sandbox-exec"
+            } else {
+                confined_argv = argv;
+                executable
+            };
             let (mut child, pgid) = spawn_piped_group(
-                executable,
-                &["acp".into()],
+                program,
+                &confined_argv,
                 Some(&self.cwd),
                 &EnvMap::new(),
-                &ChildEnvironment::new(),
+                &child_env,
             )
             .map_err(|_| AgentError::Process("ACP launcher failed".into()))?;
             let stdout = child
@@ -273,6 +394,7 @@ impl Executor for ConfinedAcpExecutor {
                 state: state.clone(),
                 failure: overflow.clone(),
             };
+            let session_id = Arc::new(Mutex::new(String::new()));
             let conn = Conn::new(
                 Arc::new(transport),
                 Dialect::acp(),
@@ -281,6 +403,10 @@ impl Executor for ConfinedAcpExecutor {
                     overflow: overflow.clone(),
                     prompt_finished: prompt_finished.clone(),
                     state: state.clone(),
+                    client,
+                    permission_mode: config.permissions,
+                    shell_readonly,
+                    session_id: session_id.clone(),
                 }),
                 Some(Arc::new(PromptBarrier {
                     state,
@@ -296,34 +422,23 @@ impl Executor for ConfinedAcpExecutor {
                 updates,
                 overflow,
                 id: String::new(),
+                model: config.model.clone(),
                 clock: self.clock.clone(),
                 closed: false,
                 prompted: false,
+                token_limit: self.token_limit,
+                handoff: handoff::HandoffQueue::default(),
+                registration: None,
             };
-            let setup = async {
-                let token = CancellationToken::new();
-                let init = session.conn.call(&token, "initialize", json!({"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "noko", "version": env!("CARGO_PKG_VERSION")}})).await.map_err(rpc_error)?;
-                if init.get("protocolVersion").and_then(Value::as_u64) != Some(1) {
-                    return Err(AgentError::InvalidParams(
-                        "unsupported ACP protocol version".into(),
-                    ));
-                }
-                let result = session
-                    .conn
-                    .call(
-                        &token,
-                        "session/new",
-                        json!({"cwd": self.cwd, "mcpServers": []}),
-                    )
-                    .await
-                    .map_err(rpc_error)?;
-                let id = result
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty() && id.len() <= 1024)
-                    .ok_or_else(|| AgentError::Process("invalid ACP session id".into()))?;
-                Ok::<_, AgentError>(id.to_owned())
-            };
+            let setup = setup::establish(
+                &session.conn,
+                setup::Request {
+                    backend: self.backend,
+                    cwd: &self.cwd,
+                    model: config.model.as_deref(),
+                    resume: config.vendor_session_id.as_deref(),
+                },
+            );
             let setup_result = tokio::select! {
                 biased;
                 _ = session.overflow.cancelled() => Err(AgentError::Process("ACP protocol error during initialization".into())),
@@ -334,7 +449,22 @@ impl Executor for ConfinedAcpExecutor {
             };
             match setup_result {
                 Ok(id) if !session.overflow.is_cancelled() => {
+                    if let Ok(mut stored) = session_id.lock() {
+                        *stored = id.clone();
+                    }
                     session.id = id;
+                    if let Some(registrar) = &self.handoff_registrar {
+                        match registrar
+                            .register(&session.id, self.backend, session.handoff.clone())
+                            .await
+                        {
+                            Ok(guard) => session.registration = Some(guard),
+                            Err(error) => {
+                                let _ = session.close().await;
+                                return Err(error);
+                            }
+                        }
+                    }
                     Ok(Box::new(session) as Box<dyn Session>)
                 }
                 result => {
@@ -360,7 +490,10 @@ impl Session for AcpSession {
                 || self.prompted
                 || !input.images.is_empty()
                 || input.output_schema.is_some()
-                || input.model_override.is_some()
+                || input
+                    .model_override
+                    .as_ref()
+                    .is_some_and(|model| Some(model) != self.model.as_ref())
                 || input.effort_override.is_some()
                 || input.prompt.len() > TEXT_LIMIT
             {
@@ -371,34 +504,76 @@ impl Session for AcpSession {
             // ACP updates lack turn identifiers. Fence subsequent prompts so a late
             // update cannot be attributed to a later turn.
             self.prompted = true;
+            let pending = self
+                .handoff
+                .start(TEXT_LIMIT.checked_sub(input.prompt.len().saturating_add(2)))
+                .map_err(|_| AgentError::Process("ACP handoff queue unavailable".into()))?;
+            let mut prompt = input.prompt;
+            let completion = if let Some((text, completion)) = pending {
+                prompt.push_str("\n\n");
+                prompt.push_str(&text);
+                Some(completion)
+            } else {
+                None
+            };
             let result_and_text = {
                 let call_cancel = CancellationToken::new();
-                let call = self.conn.call(&call_cancel, "session/prompt", json!({"sessionId": self.id, "prompt": [{"type": "text", "text": input.prompt}]}));
+                let call = self.conn.call(
+                    &call_cancel,
+                    "session/prompt",
+                    json!({"sessionId": self.id, "prompt": [{"type": "text", "text": prompt}]}),
+                );
                 tokio::pin!(call);
                 let mut text = String::new();
-                let deadline = tokio::time::sleep(TIMEOUT);
-                tokio::pin!(deadline);
+                let mut usage: Option<Usage> = None;
+                let mut prompt_reply = None;
                 let result = loop {
+                    // Notifications are queued before the response by the connection reader,
+                    // but the response may become ready after recv was polled. Drain them first.
+                    if self.updates.is_empty()
+                        && let Some(reply) = prompt_reply.take()
+                    {
+                        break reply;
+                    }
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => break Err(AgentError::Cancelled),
                         _ = self.overflow.cancelled() => break Err(AgentError::Process("ACP protocol error or update limit exceeded".into())),
-                        _ = &mut deadline => break Err(AgentError::Process("ACP prompt timed out".into())),
                         update = self.updates.recv() => {
                             let Some(update) = update else { break Err(AgentError::Process("ACP update channel closed".into())); };
+                            let update = match update {
+                                Update::Notification(update) => update,
+                                Update::Denied { tool_name, request_id } => {
+                                    if let Err(error) = sink.emit(AgentEvent::PermissionDenied { tool_name, request_id }).await { break Err(error); }
+                                    continue;
+                                }
+                            };
                             if update.get("sessionId").and_then(Value::as_str) != Some(&self.id) { break Err(AgentError::Process("ACP session mismatch".into())); }
+                            let reported = match cumulative_usage(update.pointer("/update/usage")) {
+                                Ok(value) => value,
+                                Err(_) if self.token_limit.is_none() => None,
+                                Err(error) => break Err(error),
+                            };
+                            if let Some(reported) = reported {
+                                if usage.as_ref().is_some_and(|previous| usage_decreased(previous, &reported)) {
+                                    break Err(AgentError::Process("ACP cumulative usage decreased".into()));
+                                }
+                                if self.token_limit.is_some_and(|limit| usage_total(&reported) >= limit) {
+                                    break Err(AgentError::Process("ACP token budget exhausted".into()));
+                                }
+                                usage = Some(reported);
+                            }
                             if update.pointer("/update/sessionUpdate").and_then(Value::as_str) == Some("agent_message_chunk")
                                 && let Some(chunk) = update.pointer("/update/content/text").and_then(Value::as_str) {
                                     if text.len().saturating_add(chunk.len()) > TEXT_LIMIT { break Err(AgentError::Process("ACP text limit exceeded".into())); }
                                     text.push_str(chunk);
                                     tokio::select! {
                                         _ = cancel.cancelled() => break Err(AgentError::Cancelled),
-                                        _ = &mut deadline => break Err(AgentError::Process("ACP prompt timed out".into())),
-                                        emitted = sink.emit(AgentEvent::TextDelta(chunk.into())) => if let Err(e) = emitted { break Err(e); },
+                                                        emitted = sink.emit(AgentEvent::TextDelta(chunk.into())) => if let Err(e) = emitted { break Err(e); },
                                     }
                             }
                         }
-                        reply = &mut call => break reply.map_err(rpc_error),
+                        reply = &mut call, if prompt_reply.is_none() => prompt_reply = Some(reply.map_err(rpc_error)),
                     }
                 };
                 if result.is_err() {
@@ -406,9 +581,9 @@ impl Session for AcpSession {
                         .conn
                         .notify("session/cancel", json!({"sessionId": self.id}));
                 }
-                result.map(|reply| (reply, text))
+                result.map(|reply| (reply, text, usage))
             };
-            let (reply, text) = match result_and_text {
+            let (reply, text, mut usage) = match result_and_text {
                 Ok(value) => value,
                 Err(error) => {
                     let _ = self.close().await;
@@ -425,10 +600,42 @@ impl Session for AcpSession {
                     return Err(AgentError::Process("invalid ACP stop reason".into()));
                 }
             };
+            let reported = match cumulative_usage(reply.get("usage")) {
+                Ok(value) => value,
+                Err(_) if self.token_limit.is_none() => None,
+                Err(error) => {
+                    let _ = self.close().await;
+                    return Err(error);
+                }
+            };
+            if let Some(reported) = reported {
+                if usage
+                    .as_ref()
+                    .is_some_and(|previous| usage_decreased(previous, &reported))
+                {
+                    let _ = self.close().await;
+                    return Err(AgentError::Process("ACP cumulative usage decreased".into()));
+                }
+                usage = Some(reported);
+            }
+            if let Some(limit) = self.token_limit
+                && (stop_reason == "max_tokens"
+                    || usage.as_ref().is_none_or(|u| usage_total(u) >= limit))
+            {
+                let _ = self.close().await;
+                return Err(AgentError::Process(
+                    "ACP token budget exhausted or usage unavailable".into(),
+                ));
+            }
+            if stop_reason != "cancelled"
+                && let Some(completion) = completion
+            {
+                let _ = completion.send(Ok(()));
+            }
             Ok(TurnResult {
                 result_text: text,
                 vendor_session_id: Some(self.id.clone()),
-                usage: None,
+                usage,
                 stop_reason: stop_reason.into(),
             })
         })
@@ -445,6 +652,8 @@ impl Session for AcpSession {
     }
     fn close(&mut self) -> BoxFuture<'_, Result<(), AgentError>> {
         Box::pin(async move {
+            self.handoff.close();
+            self.registration.take();
             if !self.closed {
                 self.closed = true;
                 let _ = tokio::time::timeout(DEFAULT_KILL_GRACE, self.conn.close()).await;
@@ -465,6 +674,8 @@ impl Session for AcpSession {
 
 impl Drop for AcpSession {
     fn drop(&mut self) {
+        self.handoff.close();
+        self.registration.take();
         // Drop cannot await graceful shutdown; kill the owned process group.
         #[cfg(unix)]
         if let Some(pid) = self
@@ -476,5 +687,72 @@ impl Drop for AcpSession {
         }
         let _ = self.child.start_kill();
         self.stderr.abort();
+    }
+}
+
+#[cfg(test)]
+mod readonly_tests {
+    use super::*;
+
+    #[test]
+    fn readonly_preset_requires_readonly_profile() {
+        assert!(accepts_readonly_preset(true).is_ok());
+        assert!(accepts_readonly_preset(false).is_err());
+    }
+
+    #[test]
+    fn readonly_permission_fails_closed_for_mutation() {
+        for kind in ["edit", "delete", "write", "other"] {
+            assert!(!readonly_permission(&json!({"toolCall": {"kind": kind}})));
+        }
+        assert!(!readonly_permission(&json!({})));
+        for kind in ["read", "search", "execute"] {
+            assert!(readonly_permission(&json!({"toolCall": {"kind": kind}})));
+        }
+    }
+}
+
+#[cfg(test)]
+mod usage_total_tests {
+    use super::*;
+
+    #[test]
+    fn reported_total_wins_over_the_sum_for_spend() {
+        let reported = cumulative_usage(Some(
+            &json!({"inputTokens":7,"outputTokens":3,"totalTokens":42}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(reported.total_tokens, Some(42));
+        assert_eq!(usage_total(&reported), 42);
+        let derived = cumulative_usage(Some(&json!({"inputTokens":7,"outputTokens":3})))
+            .unwrap()
+            .unwrap();
+        assert_eq!(derived.total_tokens, None);
+        assert_eq!(usage_total(&derived), 10);
+    }
+}
+
+#[cfg(test)]
+mod usage_monotonic_tests {
+    use super::*;
+
+    fn usage(input: u64, output: u64, total: Option<u64>) -> Usage {
+        Usage {
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            total_tokens: total,
+            ..Usage::default()
+        }
+    }
+
+    #[test]
+    fn decreasing_reported_total_is_a_decrease() {
+        let before = usage(5, 5, Some(100));
+        assert!(usage_decreased(&before, &usage(6, 6, Some(90))));
+        assert!(!usage_decreased(&before, &usage(6, 6, Some(100))));
+        assert!(usage_decreased(&before, &usage(6, 6, None)));
+        assert!(usage_decreased(&usage(5, 5, None), &usage(6, 6, Some(1))));
+        assert!(!usage_decreased(&usage(5, 5, None), &usage(6, 6, Some(12))));
     }
 }

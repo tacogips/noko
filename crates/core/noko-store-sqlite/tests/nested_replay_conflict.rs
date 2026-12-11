@@ -62,6 +62,7 @@ fn replay_rejects_divergent_message_in_incoming_snapshot() {
         payload: json!({"result": 1}),
         created_order: 1,
         created_at: time,
+        transition_condition: None,
     };
     let update = NestedJournalUpdate::Deliver {
         key,

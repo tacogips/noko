@@ -1,0 +1,36 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic RSA private keys and deliberately malformed PEM used solely by signing tests"
+targetRules = ["private-key"]
+paths = [
+  '''^crates/sdk/noko-google-auth/tests/fixtures/rs256-test-pkcs(1|8)\.pem$''',
+  '''^crates/sdk/noko-google-auth/tests/rs256\.rs$''',
+]
+
+[[allowlists]]
+description = "Synthetic S3 credentials in credential provider unit tests"
+targetRules = ["generic-api-key"]
+paths = ['''^crates/plugins/s3/credfile/tests/providers\.rs$''']
+
+[[allowlists]]
+description = "Formal conformance manifests contain generated hexadecimal checksums, not credentials"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^testdata/formal/(?:[^/]+\.manifest|manifest\.sha256)\.json$''']
+regexes = ['''^[a-fA-F0-9]{32}([a-fA-F0-9]{32})?$''']
+
+[[allowlists]]
+description = "Formal JSONL vectors contain synthetic inputs and expected results for model conformance"
+targetRules = ["generic-api-key"]
+paths = ['''^testdata/formal/[^/]+\.jsonl$''']
+
+[[allowlists]]
+description = "Parity expected outputs contain generated SHA-256 digests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^testdata/parity/expected/[^/]+\.riela\.json$''']
+regexes = ['''^[a-fA-F0-9]{64}$''']

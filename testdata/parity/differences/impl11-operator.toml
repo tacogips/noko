@@ -1,0 +1,12 @@
+[[difference]]
+id = "DIFF-I11-OPERATOR-01"
+case_ids = ["feat-impl11-operator-server-run-wait"]
+class = "d25-clean-break"
+decision_ref = "D25"
+origin = "operator-transport"
+reason = "Noko uses authenticated GraphQL operator fields while Riela uses instance application routes."
+test = "feat-impl11-operator-server-run-wait"
+[difference.expected_noko]
+exit_class = "failure"
+error_class = "instance_not_found"
+stdout_contract = "literal:"

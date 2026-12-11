@@ -62,6 +62,10 @@ pub enum ExecutionPersistence {
 
 /// Read and save session snapshots.
 pub trait SessionStore: Send + Sync {
+    /// Check the durable parent fanout reservation for this child.
+    fn is_fanout_child(&self, _snapshot: &SessionSnapshot) -> Result<bool, StoreError> {
+        Ok(false)
+    }
     /// Return the owner-bound Git finalization capability, when available.
     fn git_finalization_store(&self) -> Option<&dyn crate::GitFinalizationStore> {
         None
@@ -73,6 +77,13 @@ pub trait SessionStore: Send + Sync {
     }
     fn load(&self, id: &SessionId) -> Result<SessionSnapshot, StoreError>;
     fn save(&self, snapshot: &SessionSnapshot) -> Result<(), StoreError>;
+    /// Merge queued manager messages at a settled step boundary.
+    fn merge_queued_manager_messages(
+        &self,
+        _snapshot: &mut SessionSnapshot,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
     /// Reserve a durable fence before dispatching a proof-aware attempt.
     fn reserve_attempt_proof(
         &self,
@@ -297,6 +308,22 @@ impl MemStore {
     }
 }
 impl SessionStore for MemStore {
+    fn is_fanout_child(&self, snapshot: &SessionSnapshot) -> Result<bool, StoreError> {
+        let Some(parent) = &snapshot.parent_session_id else {
+            return Ok(false);
+        };
+        Ok(self
+            .state
+            .read()
+            .map_err(lock_error)?
+            .invocations
+            .values()
+            .any(|entry| {
+                &entry.reservation.parent_session_id == parent
+                    && entry.reservation.child_session_id == snapshot.session_id
+                    && entry.reservation.kind == crate::NestedInvocationKind::Fanout
+            }))
+    }
     fn load(&self, id: &SessionId) -> Result<SessionSnapshot, StoreError> {
         self.state
             .read()
@@ -464,12 +491,8 @@ impl NestedInvocationStore for MemStore {
     }
     fn ensure_child_allowed(&self, key: &InvocationKey) -> Result<(), StoreError> {
         let state = self.state.read().map_err(lock_error)?;
-        if state
-            .invocations
-            .get(key)
-            .ok_or(StoreError::NotFound)?
-            .is_fenced()
-        {
+        let entry = state.invocations.get(key).ok_or(StoreError::NotFound)?;
+        if entry.is_fenced() || entry.phase == NestedInvocationPhase::Delivered {
             Err(StoreError::InvocationConflict)
         } else {
             Ok(())

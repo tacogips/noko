@@ -3,6 +3,10 @@ use crate::{Secret, ValidationError};
 use noko_tool_kit::EnvMap;
 use tokio_util::sync::CancellationToken;
 
+mod file_store;
+pub mod oauth;
+pub use file_store::FileTokenStore;
+
 /// Values are supplied by the application; the library never reads process environment.
 pub struct AuthConfig {
     pub client_id: Option<String>,
@@ -14,40 +18,36 @@ pub struct AuthConfig {
 
 impl AuthConfig {
     pub fn from_env(env: &EnvMap) -> Result<Self, ValidationError> {
-        let raw_url = env
-            .get("WRIKE_GATEWAY_API_BASE_URL")
-            .map_or("https://www.wrike.com/api/v4", String::as_str);
-        let api_base_url = url::Url::parse(raw_url).map_err(|_| ValidationError)?;
-        if api_base_url.scheme() != "https"
-            || api_base_url.port_or_known_default() != Some(443)
-            || !api_base_url
-                .host_str()
-                .is_some_and(|host| super::ALLOWED_HOSTS.contains(&host))
-            || !api_base_url.username().is_empty()
-            || api_base_url.password().is_some()
-            || api_base_url.path().trim_end_matches('/') != "/api/v4"
-            || api_base_url.query().is_some()
-            || api_base_url.fragment().is_some()
-        {
+        let get = |suffix: &str| {
+            env.get(&format!("WRIKE_{suffix}"))
+                .or_else(|| env.get(&format!("WRIKE_GATEWAY_{suffix}")))
+        };
+        let raw_url = get("API_BASE_URL").map_or("https://www.wrike.com/api/v4", String::as_str);
+        let api_base_url = noko_httpx::validate_endpoint(raw_url).map_err(|_| ValidationError)?;
+        if !valid_base_url(&api_base_url) {
             return Err(ValidationError);
         }
-        let callback_port = env
-            .get("WRIKE_GATEWAY_OAUTH_CALLBACK_PORT")
+        let callback_port = get("OAUTH_CALLBACK_PORT")
             .map_or(Ok(0), |s| s.parse::<u16>().map_err(|_| ValidationError))?;
         Ok(Self {
-            client_id: env.get("WRIKE_GATEWAY_API_CLIENT_ID").cloned(),
-            client_secret: env
-                .get("WRIKE_GATEWAY_API_CLIENT_SECRET")
-                .cloned()
-                .map(Secret::new),
-            access_token: env
-                .get("WRIKE_GATEWAY_ACCESS_TOKEN")
-                .cloned()
-                .map(Secret::new),
+            client_id: get("API_CLIENT_ID").cloned(),
+            client_secret: get("API_CLIENT_SECRET").cloned().map(Secret::new),
+            access_token: get("ACCESS_TOKEN").cloned().map(Secret::new),
             api_base_url,
             callback_port,
         })
     }
+}
+
+pub(crate) fn valid_base_url(url: &url::Url) -> bool {
+    valid_origin(url)
+        && url.path().trim_end_matches('/') == "/api/v4"
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+pub(crate) fn valid_origin(url: &url::Url) -> bool {
+    noko_httpx::validate_endpoint(url.as_str()).is_ok()
 }
 
 /// Delegates to the foundation client, which sends secrets via stdin and enforces
@@ -92,7 +92,7 @@ mod tests {
         assert!(AuthConfig::from_env(&env).is_ok());
         env.insert(
             "WRIKE_GATEWAY_API_BASE_URL".into(),
-            "https://www.wrike.com:8443/api/v4".into(),
+            "http://example.test/api/v4".into(),
         );
         assert!(AuthConfig::from_env(&env).is_err());
         env.insert(
@@ -104,5 +104,44 @@ mod tests {
             AuthConfig::from_env(&env).map(|c| c.callback_port),
             Ok(1234)
         );
+    }
+
+    #[test]
+    fn canonical_environment_wins_and_legacy_remains_supported() {
+        let mut env = EnvMap::from([
+            ("WRIKE_GATEWAY_API_CLIENT_ID".into(), "legacy".into()),
+            ("WRIKE_GATEWAY_ACCESS_TOKEN".into(), "old".into()),
+            ("WRIKE_GATEWAY_OAUTH_CALLBACK_PORT".into(), "1234".into()),
+        ]);
+        let legacy = AuthConfig::from_env(&env).unwrap();
+        assert_eq!(legacy.client_id.as_deref(), Some("legacy"));
+        assert_eq!(legacy.access_token.unwrap().expose(), "old");
+        env.insert("WRIKE_API_CLIENT_ID".into(), "canonical".into());
+        env.insert("WRIKE_ACCESS_TOKEN".into(), "new".into());
+        env.insert("WRIKE_OAUTH_CALLBACK_PORT".into(), "4321".into());
+        let config = AuthConfig::from_env(&env).unwrap();
+        assert_eq!(config.client_id.as_deref(), Some("canonical"));
+        assert_eq!(config.access_token.unwrap().expose(), "new");
+        assert_eq!(config.callback_port, 4321);
+    }
+
+    #[test]
+    fn base_url_accepts_https_and_loopback_ip_http_only() {
+        for (value, valid) in [
+            ("https://example.test:8443/api/v4", true),
+            ("http://127.0.0.1:8080/api/v4", true),
+            ("http://[::1]:8080/api/v4", true),
+            ("http://localhost/api/v4", false),
+            ("http://192.0.2.1/api/v4", false),
+            ("https://user@example.test/api/v4", false),
+            ("https://@example.test/api/v4", false),
+            ("https://example.test/api/v4?key=value", false),
+            ("https://example.test/api/v4#fragment", false),
+            ("http://2130706433/api/v4", false),
+            ("http://0x7f.1/api/v4", false),
+        ] {
+            let env = EnvMap::from([("WRIKE_API_BASE_URL".into(), value.into())]);
+            assert_eq!(AuthConfig::from_env(&env).is_ok(), valid, "{value}");
+        }
     }
 }

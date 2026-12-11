@@ -21,3 +21,14 @@ host_scopes = []
 name = "webhooky"
 executable = "noko-webhooky"
 host_scopes = []
+
+[[events]]
+name = "relay"
+on = ["source.stream"]
+executable = "noko-webhooky"
+args = ["stream"]
+host_scopes = []
+mode = "stream"
+network = "egress"
+env = ["WEBHOOKY_BASE_URL", "WEBHOOKY_API_KEY", "WEBHOOKY_API_SECRET"]
+timeout_seconds = 3600

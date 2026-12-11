@@ -1,0 +1,9 @@
+{
+  "id": "slow",
+  "nodes": [
+    {
+      "id": "wait",
+      "kind": "agent"
+    }
+  ]
+}

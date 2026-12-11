@@ -903,6 +903,20 @@ The December 2026 owner decision selects ACP for Cursor and defers OpenCode. The
 
 An active Cursor ACP turn takes cancellation through its token. Noko sends `session/cancel` and then closes the owned process group without waiting for a peer stop reason. The separate session interrupt method requires exclusive access to the session and cannot interrupt a concurrently borrowed turn. The default server requires an embedding host to provision a workflow-bound Cursor ACP grant. Standalone CLI provisioning uses the operator-configured confined launcher and working directory.
 
+The Cursor ACP catalog entry `cursor` denotes the agent default, not a model ID to select. Noko sends `session/set_model` only for an explicitly requested model when the agent advertises model selection in its capabilities or session response; otherwise it uses the agent default. Explicit model requests remain subject to catalog membership authorization.
+
 Direct model API keys use Noko's native provider and HTTP layers. Rig is a reference for provider/transport boundaries and typed evaluation. TypeSafe AI is the provider and Jev is its structured decision model. Accept named typed questions over a shared state, validate exact answer names and kinds, and preserve the reported scores, confidence and distributions. Decision thresholds belong to the caller. Defaults use synthetic loopback fixtures, with explicit credential-gated live checks.
 
 References. [Cursor ACP](https://prod.cursor.com/docs/cli/acp), [OpenCode ACP](https://opencode.ai/docs/cli/acp/), [Rig typed evaluation](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-typesafeai), [TypeSafe API](https://docs.typesafe.ai/introduction/quickstart).
+
+## Phase 7 ACP model selection
+
+Cursor and AWS Kiro use the shared external ACP driver; Kiro launches `kiro-cli acp`. Operator configuration supplies the verified launcher and catalog grant, including authorized models and a default. The placeholder selects the agent default; a requested non-placeholder model is checked against the grant and selected only if the agent advertises selection. OpenCode ACP is supported under the 2026-12-03 decision below.
+
+## 2026-12-03 OpenCode ACP and pi RPC owner decisions
+
+D34 supersedes the OpenCode deferral in §8.2 item 8 (`IMPL02-DESIGN-OPENCODE-SCOPE`) and the Phase 6 note above, only for OpenCode over ACP; those statements remain as historical context. The `opencode-acp` backend launches the project mise-resolved `opencode acp` through a verified launcher. As with D30 Kiro, the catalog grant controls authorized models and default selection; permission requests and cancellation follow the same fail-closed rules. The OpenRouter credential reaches the child only in explicitly opted-in live mode.
+
+D35 selects the first-party `pi-rpc` backend using `pi --mode rpc` and bounded stdio JSONL, with correlated commands and responses, streaming events, model selection and cancellation. Installed pi 1.7.0 `docs/rpc.md`, `docs/rpc-commands.md` and `docs/security.md` establish the protocol and the absence of per-tool approval. Tool policy is fixed on launch: `--no-tools` by default, with only host-granted tools allowed; extension dialogs are automatically cancelled. Third-party `@geohar/pi-acp` and `pi-acp` adapters are rejected for supply-chain reasons.
+
+All agent binaries resolve via `mise which` or `mise exec` from the project `mise.toml`, never a global install: `aqua:sst/opencode` 2.4.3, `aqua:earendil-works/pi` 1.7.0, and node 26.12.1. OpenRouter Decisions is a direct HTTPS typed-decision provider as specified in D33.

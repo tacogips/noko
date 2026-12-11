@@ -70,6 +70,12 @@ Run in foreground:
 
 ## Progress Log
 
+### Continuation: 2026-12-05 — P11-REST-RESEND-MODEL
+- [x] Restored template email validation for single and batch sends; null templates remain subject to ordinary subject and content requirements, and present subjects still reject CR/LF.
+- [x] Added typed writer payload models, pre-credential validation, original request-byte forwarding, and scoped wire and boundary tests.
+- [ ] Wire `RawResponse` at the provider-response boundary in the shared CLI runner; that file has concurrent changes owned by another slice. Existing response redaction remains in place.
+- Scoped verification evidence is recorded under `target/IMPL-07/evidence/P11-REST-RESEND-MODEL/`; the broader plan completion criteria remain open.
+
 ### Session: 2026-11-29
 - **Status**: Plan authored for `IMPL-03B` Wave 4.
 

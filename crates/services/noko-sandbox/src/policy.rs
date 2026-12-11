@@ -40,6 +40,13 @@ pub struct SandboxPolicy {
     pub working_dir: PathBuf,
     pub read_paths: Vec<PathBuf>,
     pub write_paths: Vec<PathBuf>,
+    /// Paths whose contents must remain read-only even within writable roots.
+    ///
+    /// Path-based denies do not prevent writes through pre-existing hard-link
+    /// aliases. D-P7-GIT-EXEC-HARDEN must account for such aliases separately.
+    /// Linux requires each deny target to exist at launch; callers protecting
+    /// Git metadata must create `config.worktree`, `hooks/`, and `info/` first.
+    pub deny_write_paths: Vec<PathBuf>,
     pub credential_paths: Vec<PathBuf>,
     pub environment: HashMap<String, String>,
 }
@@ -70,6 +77,7 @@ pub struct ValidatedPolicy {
     working_dir: PathBuf,
     read_paths: Vec<PathBuf>,
     write_paths: Vec<PathBuf>,
+    deny_write_paths: Vec<PathBuf>,
     credential_paths: Vec<PathBuf>,
     state_dir: PathBuf,
     home_dir: PathBuf,
@@ -104,6 +112,10 @@ impl ValidatedPolicy {
     #[must_use]
     pub fn write_paths(&self) -> &[PathBuf] {
         &self.write_paths
+    }
+    #[must_use]
+    pub fn deny_write_paths(&self) -> &[PathBuf] {
+        &self.deny_write_paths
     }
     #[must_use]
     pub fn credential_paths(&self) -> &[PathBuf] {
@@ -186,7 +198,16 @@ pub(crate) fn validate_with_working_access(
     paths: &HostPaths,
     access: PluginRootAccess,
 ) -> Result<ValidatedPolicy, SandboxError> {
-    let app = admit(&paths.app_root, Requirement::Directory)?;
+    // A command can run before the host application has created its IPC root.
+    // Still reserve its prospective control paths even when it does not exist.
+    let app_requirement = if policy.ipc == SandboxIpcProfile::GeneralCommand
+        && access != PluginRootAccess::Writable
+    {
+        Requirement::DirectoryOrMissing
+    } else {
+        Requirement::Directory
+    };
+    let app = admit(&paths.app_root, app_requirement)?;
     let owner_home = admit(&paths.owner_home, Requirement::Directory)?;
     let state = admit(&paths.state_dir, Requirement::Directory)?;
     let working = admit(&policy.working_dir, Requirement::Directory)?;
@@ -221,9 +242,11 @@ pub(crate) fn validate_with_working_access(
     let mut reads = admit_all(&policy.read_paths, Requirement::EntryOrMissing)?;
     let credentials = admit_all(&policy.credential_paths, Requirement::Entry)?;
     let mut writes = admit_all(&policy.write_paths, Requirement::EntryOrMissing)?;
+    let write_denies = admit_all(&policy.deny_write_paths, Requirement::EntryOrMissing)?;
     writes.extend([state.clone(), home.clone(), temp.clone()]);
     match access {
         PluginRootAccess::Writable => writes.push(working.clone()),
+        PluginRootAccess::ExplicitWrites => reads.push(working.clone()),
         PluginRootAccess::ReadOnly => {
             if writes.iter().any(|write| overlaps(&working, write)) {
                 return Err(denied(
@@ -233,9 +256,15 @@ pub(crate) fn validate_with_working_access(
             reads.push(working.clone());
         }
     }
+    if policy.backend == SandboxBackend::Container && !write_denies.is_empty() {
+        return Err(denied(
+            "container backend cannot enforce nested write denies",
+        ));
+    }
     if reads
         .iter()
         .chain(&writes)
+        .chain(&write_denies)
         .chain(&credentials)
         .any(|mount| {
             owner_paths
@@ -264,6 +293,7 @@ pub(crate) fn validate_with_working_access(
     for mount in reads
         .iter()
         .chain(&writes)
+        .chain(&write_denies)
         .chain(&credentials)
         .chain(plugin_socket.iter())
     {
@@ -288,6 +318,7 @@ pub(crate) fn validate_with_working_access(
         working_dir: working.physical,
         read_paths: physical_paths(reads),
         write_paths: physical_paths(writes),
+        deny_write_paths: physical_paths(write_denies),
         credential_paths: physical_paths(credentials),
         state_dir: state.physical,
         home_dir: home.physical,
@@ -344,6 +375,8 @@ fn child_environment(
     }
     Ok(environment)
 }
+
+pub use crate::grant_name::granted_environment_name_allowed;
 
 fn valid_environment_key(name: &str) -> bool {
     name.bytes()

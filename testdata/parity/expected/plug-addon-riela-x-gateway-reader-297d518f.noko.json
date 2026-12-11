@@ -1,0 +1,4 @@
+{
+  "/steps/1/exit": 2,
+  "/steps/1/stderr": "{\"error\":{\"code\":\"VALIDATION_ERROR\"},\"ok\":false}\n"
+}

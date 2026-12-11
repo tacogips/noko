@@ -1,0 +1,25 @@
+[[difference]]
+id = "DIFF-SPECIALIST-CANCEL-ERROR-ENVELOPE"
+case_ids = ["feat-surface-specialist-cancel-ff23e12a"]
+class = "d15-rust-native"
+decision_ref = "D-P11-ENVELOPE"
+origin = "p11-e3-surface-sweep"
+reason = "For the missing specialist cancellation in run 1796404231778721000-96288, both products exit 1; Riela emits a JSON not_found response on stdout and Noko emits a text error on stderr."
+test = "feat-surface-specialist-cancel-ff23e12a"
+[difference.expected_noko]
+exit = 1
+error_class = ""
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-SPECIALIST-STATUS-ERROR-ENVELOPE"
+case_ids = ["feat-surface-specialist-status-492be082"]
+class = "d15-rust-native"
+decision_ref = "D-P11-ENVELOPE"
+origin = "p11-e3-surface-sweep"
+reason = "In run 1796405585885479000-41514 both exit 1 for a missing specialist; Riela emits a JSON not_found response on stdout and Noko emits a text error on stderr."
+test = "feat-surface-specialist-status-492be082"
+[difference.expected_noko]
+exit = 1
+error_class = ""
+stdout_contract = "literal:"

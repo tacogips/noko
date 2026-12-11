@@ -1,0 +1,20 @@
+{
+  "module": "Services.ServingAdmission",
+  "seeds": {
+    "publish": "1300ed2616c5e8f14f1b037a1cd5b2b9",
+    "shutdownDelayMs": "1ce8ddc5e246b70e27248cb48d2f362a",
+    "stop": "b2a6671f96b55c646e81481c49a78b89"
+  },
+  "counts": {
+    "publish": 200,
+    "shutdownDelayMs": 200,
+    "stop": 200
+  },
+  "vectorsSha256": "5fbed895f5ae49d62549476e3cac13843a09911d2b10155152324ac591a412ea",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/services_admission/serving_admission.rs": "a7074b79dfb8352e9caa57dbbc1375f47197fe0b068bd524ae656d2c0a59c3e5",
+    "formal/NokoSpec/Services/ServingAdmission.lean": "dc51ebbee8a763fa6769eb7ce0fc5672aa9337d1663fd335acfa5c0b5aca6a32",
+    "formal/Oracle/Groups/ServicesAdmission/Codecs/ServingAdmission.lean": "153c72327e805df4b6fdf0f2fcc8b7367b5ad309ed2106024de8c864e9dce9d1",
+    "formal/Oracle/Groups/ServicesAdmission/ServingAdmission.lean": "273dc765a722b494fec02fd7ed12725c364dfe3108a867aa543991b3a15f0095"
+  }
+}

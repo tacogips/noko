@@ -1,0 +1,12 @@
+[[difference]]
+id = "DIFF-CONFIGURATION-ROUTINE-UNAVAILABLE"
+case_ids = ["feat-surface-configuration-add-workflow-directory-a3faed22", "feat-surface-configuration-create-profile-361760cc", "feat-surface-configuration-read-30a7dd4f", "feat-surface-configuration-register-event-source-ffd0b549", "feat-surface-configuration-remove-profile-cac84b38", "feat-surface-configuration-switch-profile-20bf8fbd", "feat-surface-configuration-update-appearance-ad2f4616", "feat-surface-configuration-update-assistant-68ffca34", "feat-surface-configuration-update-http-server-d525175b", "feat-surface-configuration-update-workflow-instance-848de5ba", "feat-surface-configuration-update-workflow-storage-6ae6e319"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "p11-parity-review"
+reason = "Pinned Riela returns ROUTINE_UNAVAILABLE to the authenticated configuration GraphQL requests exercised by these cases."
+test = "feat-surface-configuration-add-workflow-directory-a3faed22"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:configuration"

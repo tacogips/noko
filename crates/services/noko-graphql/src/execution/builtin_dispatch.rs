@@ -1,5 +1,5 @@
 //! Per-validated-workflow built-in plugin dispatch composition.
-use super::{ExecutionFactory, ExecutionRejection, TrustedWorkflow};
+use super::{AuthenticatedOwner, ExecutionFactory, ExecutionRejection, TrustedWorkflow};
 use noko_adapter::workflow_plugin::owned::OwnedWorkflowPluginAdapter;
 use noko_runner::{
     dispatch::driver::{DispatchDriver, DispatchNode},
@@ -28,7 +28,7 @@ pub trait BuiltinDispatchHost: Send + Sync + 'static {
     fn bind_for_owner(
         &self,
         workflow: &ValidatedWorkflow,
-        _owner: &str,
+        _owner: &AuthenticatedOwner,
     ) -> Result<OwnedWorkflowPluginAdapter, ExecutionRejection> {
         self.bind(workflow)
     }
@@ -37,7 +37,7 @@ pub trait BuiltinDispatchHost: Send + Sync + 'static {
     fn bind_for_inbound(
         &self,
         _workflow: &ValidatedWorkflow,
-        _owner: &str,
+        _owner: &AuthenticatedOwner,
         _event: &super::TrustedInboundEvent,
         _session: &noko_session::SessionId,
     ) -> Result<OwnedWorkflowPluginAdapter, ExecutionRejection> {
@@ -45,6 +45,14 @@ pub trait BuiltinDispatchHost: Send + Sync + 'static {
             code: "INVALID_EXECUTION".into(),
             message: "Inbound events are unsupported".into(),
         })
+    }
+
+    /// Return host-owned artifact bindings for the resolved workflow.
+    fn artifact_binding(
+        &self,
+        _workflow: &TrustedWorkflow,
+    ) -> Result<Option<serde_json::Value>, ExecutionRejection> {
+        Ok(None)
     }
 
     /// Host authorization for one pinned Gather route and its protected dispatch identity.
@@ -307,12 +315,28 @@ impl PluginExecutor for Routes {
     }
 }
 impl ExecutionFactory for BuiltinDispatchFactory {
+    fn artifact_binding(
+        &self,
+        workflow: &TrustedWorkflow,
+    ) -> Result<Option<serde_json::Value>, ExecutionRejection> {
+        self.host.artifact_binding(workflow)
+    }
+    fn complete_session(&self, session: &noko_session::SessionId) {
+        self.base.complete_session(session);
+    }
     fn resolve(
         &self,
         name: &str,
         instance: Option<&str>,
     ) -> Result<TrustedWorkflow, ExecutionRejection> {
         self.base.resolve(name, instance)
+    }
+    fn resolve_with_instance_digest(
+        &self,
+        name: &str,
+        instance: Option<&str>,
+    ) -> Result<(TrustedWorkflow, Option<String>), ExecutionRejection> {
+        self.base.resolve_with_instance_digest(name, instance)
     }
     fn pin_receipt(
         &self,
@@ -332,7 +356,7 @@ impl ExecutionFactory for BuiltinDispatchFactory {
         &self,
         workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
-        owner: &str,
+        owner: &AuthenticatedOwner,
     ) -> Result<DispatchDriver, ExecutionRejection> {
         self.build_driver(workflow, payloads, Some(owner), None, None)
     }
@@ -340,7 +364,7 @@ impl ExecutionFactory for BuiltinDispatchFactory {
         &self,
         workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
-        owner: &str,
+        owner: &AuthenticatedOwner,
         event: &super::TrustedInboundEvent,
         session: &noko_session::SessionId,
     ) -> Result<DispatchDriver, ExecutionRejection> {
@@ -397,7 +421,7 @@ impl BuiltinDispatchFactory {
         &self,
         workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
-        owner: Option<&str>,
+        owner: Option<&AuthenticatedOwner>,
         event: Option<&super::TrustedInboundEvent>,
         session: Option<&noko_session::SessionId>,
     ) -> Result<DispatchDriver, ExecutionRejection> {
@@ -408,12 +432,6 @@ impl BuiltinDispatchFactory {
                 Some(DispatchNode::Plugin { .. })
             ) && step.plugin_target.as_ref().is_some_and(host_target)
         }) {
-            if event.is_some() {
-                return Err(ExecutionRejection {
-                    code: "INVALID_EXECUTION".into(),
-                    message: "Inbound router route unavailable".into(),
-                });
-            }
             return Ok(driver);
         }
         let builtin = match (owner, event) {
@@ -464,7 +482,7 @@ impl BuiltinDispatchFactory {
             executor: driver.plugin_executor.take(),
         });
         if let (Some(owner), Some(source)) = (owner, workflow.definition.source_pin())
-            && let Some(identity) = self.host.gather_identity(workflow, owner)
+            && let Some(identity) = self.host.gather_identity(workflow, owner.as_str())
         {
             self.gathers
                 .lock()

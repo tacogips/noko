@@ -132,6 +132,7 @@ async fn exercise_authored_reader(case: &'static str) {
                 Err(error) => panic!("loopback server failed: {error}"),
             }
         };
+        connection.set_nonblocking(false).unwrap();
         connection
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -186,9 +187,12 @@ async fn exercise_authored_reader(case: &'static str) {
             },
         )
         .unwrap();
+    let home = tempfile::tempdir().expect("temporary home");
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .env_clear()
+        .env("HOME", home.path())
+        .env("NOKO_STATE_DIR", home.path().join("state"))
         .env("NOKO_TEST_GMAIL_PORT", port.to_string())
         .env("NOKO_TEST_GMAIL_CASE", case)
         .args([

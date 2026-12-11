@@ -1,0 +1,19 @@
+{
+  "mode": "strict",
+  "nodes": {
+    "one": [
+      {
+        "output": {
+          "value": 1
+        }
+      }
+    ],
+    "two": [
+      {
+        "output": {
+          "value": "MESH_PRIVATE_OUTPUT_SENTINEL_93821"
+        }
+      }
+    ]
+  }
+}

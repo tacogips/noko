@@ -5,7 +5,6 @@ use super::{
 };
 use noko_dirtxn::pinfs::Detached;
 use noko_fsafe::{FileKind, FsafeError, Identity, StatInfo};
-use noko_workflow::model::AuthoredWorkflow;
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -161,7 +160,7 @@ fn installation_digest(
         if entries.len() != captured_entries.len() {
             return Err(CatalogError::InvalidSource);
         }
-        let workflow: AuthoredWorkflow = serde_json::from_slice(
+        let workflow = noko_workflow::inherit::riela::authored_identity(
             &capture
                 .open_dir(workflow_relative)?
                 .read_file("workflow.json", 16 * 1024 * 1024)?,

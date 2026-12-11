@@ -4,6 +4,12 @@ fn args(values: &[&str]) -> Vec<String> {
     values.iter().map(|s| (*s).to_owned()).collect()
 }
 #[test]
+fn flag_shaped_values_are_rejected_for_all_valued_options() {
+    for flag in ["--api-version", "--timeout", "--poll-interval", "--location", "--profile", "--file", "--mime-type", "--body", "--param", "--query"] {
+        assert_eq!(parse_options(&args(&[flag, "--other"])).err().as_deref(), Some("option requires a value"), "{flag}");
+    }
+}
+#[test]
 fn hosted_profile_selection_is_explicit_and_guarded() {
     let selected = selected_auth_profile(&args(&[
         "revoke",
@@ -81,4 +87,43 @@ fn body_sources_reject_duplicate_and_shared_stdin() {
             .as_deref(),
         Some("a.json")
     );
+}
+
+#[test]
+fn provider_output_cannot_echo_escaped_token() {
+    let output = scrub_output(r#"{"value":"before a\u002fb after"}"#, "a/b").unwrap();
+    let decoded: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert!(!decoded.to_string().contains("a/b"));
+    assert!(decoded.to_string().contains("[REDACTED]"));
+    assert!(scrub_output(r#"{"value":"REDACTED"}"#, "REDACTED").is_err());
+}
+
+#[tokio::test]
+async fn mocked_provider_response_is_redacted_at_output_boundary() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"{"value":"before synthetic\u002dtoken after"}"#,
+            "application/json",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let authorization = http::HeaderValue::from_static("Bearer synthetic-token");
+    let text = send_request(
+        Executable::Reader,
+        "projects.locations.processors.get",
+        &OcrTransport::default(),
+        &CancellationToken::new(),
+        &http::Method::GET,
+        &server.uri(),
+        &[],
+        "{}",
+        &authorization,
+        std::time::Duration::from_secs(3),
+    ).await.unwrap();
+    let output = scrub_output(&text, "synthetic-token").unwrap();
+    assert!(!output.contains("synthetic-token"));
+    assert!(output.contains("[REDACTED]"));
 }

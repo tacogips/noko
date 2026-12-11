@@ -201,6 +201,9 @@ fn policy_expires_even_protected_entries() {
 fn reserved_and_foreign_stores_are_refused() {
     let tmp = private_tempdir();
     let store = CacheStore::new(tmp.path());
+    assert!(store.keys("new", "scope", 1000).unwrap().is_empty());
+    assert!(store.keys("x-gateway-test", "scope", 1000).is_err());
+    assert!(!tmp.path().join("x-gateway-test.cache.sqlite").exists());
     assert!(matches!(
         store.prune("x-gateway-test", NOW),
         Err(CacheError::Invalid(_))
@@ -213,6 +216,10 @@ fn reserved_and_foreign_stores_are_refused() {
     let db = rusqlite::Connection::open(path).unwrap();
     db.execute("CREATE TABLE valuable(id INTEGER)", []).unwrap();
     drop(db);
+    assert!(matches!(
+        store.keys("foreign", "scope", 1000),
+        Err(CacheError::ForeignDatabase)
+    ));
     assert!(matches!(
         store.prune("foreign", NOW),
         Err(CacheError::ForeignDatabase)

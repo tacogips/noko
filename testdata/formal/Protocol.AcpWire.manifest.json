@@ -1,0 +1,24 @@
+{
+  "module": "Protocol.AcpWire",
+  "seeds": {
+    "ErrorCode.value": "351a626b161199f58d0cd6e45c326924",
+    "applyMetadata": "a90c0e39771c1b1c9331ac335443016a",
+    "encodeMessage": "3dcca4d46b50abbabb9e51aaa6a7b260",
+    "feed": "a049b59e861ba094a1719e59af126376",
+    "parseMessage": "c946813d5bd9988c9338e2a9bd83b6a1"
+  },
+  "counts": {
+    "ErrorCode.value": 9,
+    "applyMetadata": 200,
+    "encodeMessage": 200,
+    "feed": 200,
+    "parseMessage": 200
+  },
+  "vectorsSha256": "57479eed055b1dc6b4e119550fbdcd37b624c2b3a319070a005626d975f84b58",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/agents_protocol/acp_wire.rs": "ade6d7db42c81fda8da78b44704e64b70989b16006ca958d636f346098295ac7",
+    "formal/NokoSpec/Protocol/AcpWire.lean": "f9b923a848cc827ca6ca45dd0cf5a0323958f0e5688c943e9d1e51b3ebc6f5ab",
+    "formal/Oracle/Groups/AgentsProtocol/AcpWire.lean": "ab3f741d6276dd96ba644d4f7bfe36c2872690d512b27623bcd16b489a83a711",
+    "formal/Oracle/Groups/AgentsProtocol/Codecs/AcpWire.lean": "131dcef2d6954c67730b9080154bbdcb6c4107804a34fc59fda96c157adc2e53"
+  }
+}

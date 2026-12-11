@@ -3,6 +3,13 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
+
+use crate::{
+    dispatch::{AttemptExecutionContext, MonitoredNodeAdapter},
+    library_events::{Interaction, LibraryEvents},
+};
+use noko_session::{AdapterError, AdapterFuture, NodeOutcome, NodePayload};
 
 /// Behavior when a scenario does not provide a response for a node attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +25,55 @@ pub enum ScenarioMode {
 pub struct ScenarioResponse {
     pub outcome: Result<Value, String>,
     pub usage: Option<Value>,
+    /// Optional interaction whose answer replaces the scripted output.
+    pub interaction: Option<ScenarioInteraction>,
+}
+
+/// A scripted request to an in-process library caller.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScenarioInteraction {
+    pub request_id: String,
+    pub interaction: Interaction,
+}
+
+/// In-process scenario node adapter with an optional interaction bridge.
+pub struct ScenarioNodeAdapter {
+    pub selector: Arc<Mutex<ScenarioAdapter>>,
+    pub node_id: String,
+    pub execution_index: usize,
+    pub attempt: usize,
+    pub events: Option<LibraryEvents>,
+}
+
+impl MonitoredNodeAdapter for ScenarioNodeAdapter {
+    fn execute_monitored<'a>(
+        &'a self,
+        _payload: &'a NodePayload,
+        ctx: &'a AttemptExecutionContext,
+    ) -> AdapterFuture<'a, NodeOutcome> {
+        Box::pin(async move {
+            let selection = self
+                .selector
+                .lock()
+                .map_err(|_| AdapterError("scenario selector unavailable".into()))?
+                .select(&self.node_id, self.execution_index, self.attempt)
+                .map_err(|e| AdapterError(e.to_string()))?;
+            let ScenarioSelection::Response(response) = selection else {
+                return Err(AdapterError("scenario fallback unavailable".into()));
+            };
+            let mut output = response.outcome.map_err(AdapterError)?;
+            if let Some(interaction) = response.interaction {
+                let events = self.events.as_ref().ok_or_else(|| {
+                    AdapterError("scenario interaction bridge unavailable".into())
+                })?;
+                output = tokio::select! {
+                    result = events.request(interaction.request_id, interaction.interaction) => result.map_err(|e| AdapterError(e.to_string()))?,
+                    () = ctx.cancel.cancelled() => return Err(AdapterError("scenario execution cancelled".into())),
+                };
+            }
+            Ok(NodeOutcome { output })
+        })
+    }
 }
 
 /// Selection from the scenario, or permission to use the normal backend.
@@ -113,10 +169,12 @@ mod tests {
                 ScenarioResponse {
                     outcome: Ok(json!({"ok": true})),
                     usage: Some(json!({"tokens": 3})),
+                    interaction: None,
                 },
                 ScenarioResponse {
                     outcome: Err("provider failed".into()),
                     usage: None,
+                    interaction: None,
                 },
             ],
         )]);
@@ -125,7 +183,8 @@ mod tests {
             adapter.select("node", 1, 1),
             Ok(ScenarioSelection::Response(ScenarioResponse {
                 outcome: Ok(_),
-                usage: Some(_)
+                usage: Some(_),
+                ..
             }))
         ));
         assert!(matches!(

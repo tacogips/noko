@@ -247,12 +247,9 @@ wait "$child"
     )
     .unwrap();
     let provider = SqliteExecutionProvider::new(store.clone(), factory, clock);
-    let principal = ExecutionPrincipal {
-        id: "owner".into(),
-        locally_trusted: true,
-        scope: Scope::Operate,
-    };
+    let principal = ExecutionPrincipal::for_test("owner", Scope::Operate, true);
     let input = ExecuteWorkflowInput {
+        topic: None,
         workflow_name: "fixture".into(),
         runtime_variables: None,
         instance_identity: None,

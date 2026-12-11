@@ -3,7 +3,7 @@ use super::session_helpers::{
 };
 use super::{Agent, PermissionBridge, StreamBridge, V1_META_KEY, V2_META_KEY};
 use crate::{
-    core::{AgentError, Effort, PermissionMode, TurnInput},
+    core::{AgentError, Effort, PermissionMode, TurnInput, Usage},
     executor::{BoxFuture, ClientHandle, Session},
     routing::{AcpMcpMode, validate_mcp_servers},
 };
@@ -21,6 +21,11 @@ use std::{
 };
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
+
+/// Wire form of a turn's usage. `totalTokens` is the vendor's total or null.
+fn usage_meta(usage: &Usage) -> Value {
+    json!({"inputTokens":usage.input_tokens,"outputTokens":usage.output_tokens,"cachedInputTokens":usage.cached_input_tokens,"totalTokens":usage.total_tokens,"contextUsed":usage.context_used,"contextWindow":usage.context_window,"costUsd":usage.cost_usd})
+}
 
 pub(super) struct SessionEntry {
     pub session: Mutex<Box<dyn Session>>,
@@ -52,6 +57,19 @@ struct SessionPermissionBridge {
     turn: Arc<std::sync::atomic::AtomicU64>,
 }
 impl ClientHandle for SessionPermissionBridge {
+    fn allows_tool_kind(&self, kind: &str) -> bool {
+        self.bridge.allows_tool_kind(kind)
+    }
+
+    fn request_question(
+        &self,
+        cancel: CancellationToken,
+        prompt: String,
+        options: Vec<String>,
+    ) -> BoxFuture<'_, Option<String>> {
+        self.bridge.request_question(cancel, prompt, options)
+    }
+
     fn request_permission(
         &self,
         cancel: CancellationToken,
@@ -151,6 +169,7 @@ impl Agent {
                             v2,
                             clock: self.clock.clone(),
                             cancel_grace: self.config.permission_cancel_grace,
+                            allowed_tool_kinds: self.config.allowed_tool_kinds.clone(),
                         },
                     });
                     let mut session = entry.session.lock().await;
@@ -244,6 +263,7 @@ impl Agent {
                         v2,
                         clock: self.clock.clone(),
                         cancel_grace: self.config.permission_cancel_grace,
+                        allowed_tool_kinds: self.config.allowed_tool_kinds.clone(),
                     },
                 });
                 let session = self
@@ -374,7 +394,7 @@ impl Agent {
                     .await
                     .map_err(map_error)?;
                 let config = entry.config.lock().await;
-                let usage = result.usage.as_ref().map(|usage| json!({"inputTokens":usage.input_tokens,"outputTokens":usage.output_tokens,"cachedInputTokens":usage.cached_input_tokens,"contextUsed":usage.context_used,"contextWindow":usage.context_window,"costUsd":usage.cost_usd}));
+                let usage = result.usage.as_ref().map(usage_meta);
                 Ok(
                     json!({"stopReason":result.stop_reason,"_meta":{(V1_META_KEY):{"vendor":config.vendor.as_str(),"model":config.model,"resultText":result.result_text,"vendorSessionId":result.vendor_session_id,"usage":usage}}}),
                 )
@@ -562,7 +582,7 @@ impl Agent {
             let update = if cancelled {
                 json!({"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"})
             } else if let Ok(result) = &result {
-                let meta = json!({"vendor":config.vendor.as_str(),"model":config.model,"resultText":result.result_text,"vendorSessionId":result.vendor_session_id,"usage":result.usage.as_ref().map(|u|json!({"inputTokens":u.input_tokens,"outputTokens":u.output_tokens,"cachedInputTokens":u.cached_input_tokens,"contextUsed":u.context_used,"contextWindow":u.context_window,"costUsd":u.cost_usd}))});
+                let meta = json!({"vendor":config.vendor.as_str(),"model":config.model,"resultText":result.result_text,"vendorSessionId":result.vendor_session_id,"usage":result.usage.as_ref().map(usage_meta)});
                 json!({"sessionUpdate":"state_update","state":"idle","stopReason":result.stop_reason,"_meta":{(V2_META_KEY):meta}})
             } else if let Err(error) = &result {
                 json!({"sessionUpdate":"state_update","state":"idle","stopReason":"error","error":map_error_ref(error)})
@@ -710,5 +730,23 @@ impl Agent {
             }
             Ok(json!({"messageId":message_id}))
         }))
+    }
+}
+
+#[cfg(test)]
+mod usage_meta_tests {
+    use super::*;
+
+    #[test]
+    fn wire_usage_carries_only_the_reported_total() {
+        let mut usage = Usage {
+            input_tokens: Some(7),
+            output_tokens: Some(3),
+            total_tokens: Some(42),
+            ..Usage::default()
+        };
+        assert_eq!(usage_meta(&usage)["totalTokens"], 42);
+        usage.total_tokens = None;
+        assert!(usage_meta(&usage)["totalTokens"].is_null());
     }
 }

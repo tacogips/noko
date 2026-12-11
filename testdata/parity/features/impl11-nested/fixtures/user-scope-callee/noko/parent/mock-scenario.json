@@ -1,0 +1,62 @@
+{
+  "mode": "strict",
+  "nodes": {
+    "source": [
+      {
+        "output": {
+          "items": [
+            {
+              "paths": [
+                "alpha"
+              ]
+            },
+            {
+              "paths": [
+                "beta"
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "output": {
+          "result": "child-source"
+        }
+      },
+      {
+        "output": {
+          "result": "child-source"
+        }
+      }
+    ],
+    "branch": [
+      {
+        "output": {
+          "result": "branch"
+        }
+      },
+      {
+        "output": {
+          "result": "branch"
+        }
+      }
+    ],
+    "join": [
+      {
+        "output": {
+          "result": "join"
+        }
+      },
+      {
+        "output": {
+          "result": "join"
+        }
+      },
+      {
+        "output": {
+          "result": "join"
+        }
+      }
+    ]
+  }
+}

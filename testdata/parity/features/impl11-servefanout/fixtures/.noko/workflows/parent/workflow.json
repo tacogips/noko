@@ -1,0 +1,56 @@
+{
+  "id": "parent",
+  "nodes": [
+    {
+      "id": "source",
+      "kind": "plugin",
+      "pluginId": "noko/json-compose",
+      "version": "1",
+      "config": {
+        "payload": {
+          "items": [
+            "first"
+          ]
+        }
+      }
+    },
+    {
+      "id": "join",
+      "kind": "plugin",
+      "pluginId": "noko/json-compose",
+      "version": "1",
+      "config": {
+        "payload": {
+          "joined": true
+        }
+      }
+    }
+  ],
+  "steps": [
+    {
+      "id": "source",
+      "nodeId": "source"
+    },
+    {
+      "id": "join",
+      "nodeId": "join"
+    }
+  ],
+  "transitions": [
+    {
+      "fromStepId": "source",
+      "target": {
+        "kind": "fanout",
+        "targetStepId": "worker",
+        "joinStepId": "join",
+        "externalWorkflowId": "worker",
+        "fanoutDecl": {
+          "groupId": "g",
+          "itemsFrom": "/items",
+          "failurePolicy": "collect-all",
+          "concurrency": 1
+        }
+      }
+    }
+  ]
+}

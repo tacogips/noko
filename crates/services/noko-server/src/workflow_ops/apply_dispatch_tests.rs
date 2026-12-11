@@ -135,6 +135,7 @@ async fn fixture(runner: bool, cancellation: u8) {
         payload,
         created_order: 0,
         created_at: time,
+        transition_condition: None,
     };
     let session = SessionId::new("session").unwrap();
     let snapshot = SessionSnapshot {

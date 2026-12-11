@@ -127,6 +127,7 @@ fn native_grant_rejects_mismatched_authority_and_retains_failed_provision() {
         working_dir: stage,
         read_paths: vec![],
         write_paths: vec![],
+        deny_write_paths: Vec::new(),
         credential_paths: vec![],
         environment: HashMap::new(),
     };
@@ -220,7 +221,7 @@ fn native_grant_rejects_mismatched_authority_and_retains_failed_provision() {
             .is_err()
     );
     let provision = bound.into_provision();
-    command.stdin = Some(vec![0; 1024 * 1024 + 1]);
+    command.stdin = Some(vec![0; crate::MAX_STDIO_INPUT as usize + 1]);
     let failure = match HostNativeGrant::new(provision, target, engine, &command, &approved, limits)
     {
         Ok(_) => panic!("oversized stdin accepted"),

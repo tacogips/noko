@@ -1,0 +1,11 @@
+{
+  "id": "worker",
+  "description": "Synthetic Antigravity node.",
+  "executionBackend": "antigravity-agent",
+  "model": "gemini-4-neon",
+  "effort": "high",
+  "agentSandbox": "read-only",
+  "agentToolPolicy": { "antigravityArguments": ["--synthetic-policy"] },
+  "promptTemplate": "Return the synthetic result.",
+  "variables": { "antigravityAdditionalArgs": ["--synthetic-variable"] }
+}

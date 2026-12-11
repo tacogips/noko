@@ -122,7 +122,9 @@ impl ConnHandler for ClientIngress {
     ) -> AdmissionFuture<'a> {
         let version = self.version.load(Ordering::Acquire);
         let permitted = match method {
-            "session/request_permission" => version == 1 || version == 2,
+            "session/request_permission" | "session/request_question" => {
+                version == 1 || version == 2
+            }
             "fs/read_text_file" => version == 1 && self.read_text.load(Ordering::Acquire),
             "fs/write_text_file" => version == 1 && self.write_text.load(Ordering::Acquire),
             "elicitation/create" => version == 2 && self.elicitation.load(Ordering::Acquire),

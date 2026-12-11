@@ -1,0 +1,12 @@
+{
+  "checksum" : "0519c22ad99eb17798e74516b8efdc7c",
+  "checksumAlgorithm" : "md5",
+  "description" : "Riela workflow package for synthetic-worker",
+  "name" : "synthetic-package",
+  "registry" : "local",
+  "tags" : [
+    "workflow"
+  ],
+  "version" : "0.1.0",
+  "workflowDirectory" : "."
+}

@@ -1,5 +1,12 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub mod formal_hooks;
+
+mod resolvers;
+pub use resolvers::{MutationError, register_write_resolvers};
+
 mod correlation;
 pub use correlation::*;
 

@@ -4,7 +4,7 @@ This document specifies **`noko tui`** (binding owner decision `D28` in [decisio
 
 **Related Specifications**:
 - [decisions.md](decisions.md) — Binding owner rulings (`D1`–`D29`), especially `D18`, `D20`, `D24`, `D25`, `D26`, `D27`, `D28`, `D29`
-- [design-bot-drone-orchestration.md](design-bot-drone-orchestration.md) — Single per-instance Bot (`D30`), `Topic`, `DroneOutputRef`, `kaiba`/`monja`, `D27` `serve`-only monitors, and Tailcat mesh delegation
+- [design-bot-drone-orchestration.md](design-bot-drone-orchestration.md) — Single per-instance Bot (`D38`), `Topic`, `DroneOutputRef`, `kaiba`/`monja`, `D27` `serve`-only monitors, and Tailcat mesh delegation
 - [design-aiagents-acp.md](design-aiagents-acp.md) — `noko-acp` protocol and `noko-ai-agents` harness drivers
 - [design-gpui-desktop.md](design-gpui-desktop.md) — `noko-app-core` host bridge and GUI view inventory
 - [design-node-stall-recovery.md](design-node-stall-recovery.md) — `D18` Node Stall Watchdog and guarded manual recovery admission
@@ -90,7 +90,7 @@ flowchart LR
 
 | Key | TUI View (`TuiView`) | Parity Coverage with GUI (`noko-app`) & Bot-Drone Spec |
 |---|---|---|
-| `1` | `BotChat` | Single per-instance `Bot` (`D30`) conversation timeline with inline `DroneOutputRef` direct-delivery cards for both execution and read-only research Drones. |
+| `1` | `BotChat` | Single per-instance `Bot` (`D38`) conversation timeline with inline `DroneOutputRef` direct-delivery cards for both execution and read-only research Drones. |
 | `2` | `DroneInspector` | Live workflow DAG/step list, streaming redacted stdout/ACP activity tail, `D18` Node Stall Watchdog telemetry & guarded manual `Nudge`/`HandoverRestart`/`Cancel` (runner-authoritative), and `D27` anomaly-triggered Monitor Workflow Instance status. |
 | `3` | `NeedsYouQueue` | Pending `QuestionRequested`, `PermissionRequested`, `ResolvedLaunchPlan` approval cards, `D29` `Proposed` discovery-task approval cards (assigning `conflict_zones` + approval class), and `Blocked` / `StalledBacklog` escalations with single-resolution atomic lock and live timeout countdown. |
 | `4` | `Workflows` | Workflow catalog search/filter (`scope`, `provenance`, `activation`), validation badges, digest, variable launcher, and version history diff/restore. |

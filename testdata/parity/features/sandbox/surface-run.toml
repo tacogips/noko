@@ -1,0 +1,61 @@
+id = "feat-surface-sandbox-run-bb4cffad"
+products = ["riela", "noko"]
+netguard = "nested-seatbelt"
+mocks = []
+
+[[http_mocks]]
+name = "egress"
+
+[[http_mocks.routes]]
+method = "GET"
+path = "/probe"
+responses = [{ status = 200, body = "parity-egress-ok" }]
+[[normalize]]
+path = "/steps/1/stdout"
+rule = "path"
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = ["**"]
+exclude = ["**/*.lock", "**/*.sqlite*", "**/runtime-records/**", "**/sessions/**", "riela-sessions/**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["sandbox", "run", "--backend", "seatbelt", "--allow-network", "--", "/usr/bin/curl", "--fail", "--silent", "--noproxy", "", "${mock:egress}/probe"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${home}"
+paths = ["**"]
+exclude = ["**/*.lock", "**/*.sqlite*", "**/runtime-records/**", "**/sessions/**", "riela-sessions/**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/stdout"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2
+
+[[compare]]
+projection = "/steps/1/egress_delta"
+rule = "side-effects"
+
+[[compare]]
+projection = "/steps/1/mock_trace_delta"
+rule = "side-effects"
+
+# The request must really have reached the declared mock.
+[[compare]]
+projection = "/steps/1/mock_trace_delta/0/path"
+rule = "noko-contract"

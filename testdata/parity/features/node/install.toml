@@ -1,0 +1,26 @@
+id = "feat-surface-node-install-8b8305fe"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/node"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["node", "install", "synthetic-package", "--scope", "project", "--source", "${fixture}/.riela/packages/synthetic-package", "--output", "json"]
+args_noko = ["node", "install", "synthetic-package", "--scope", "project", "--source", "${fixture}/.noko/packages/synthetic-package"]
+difference = "DIFF-SWEEP2-NODE-INSTALL-OPTIONS"
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["node", "install", "--unknown-option"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"

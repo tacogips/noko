@@ -4,19 +4,20 @@ import NokoSpec.Common.ListLemmas
 namespace NokoSpec.Agents.AgentDriverPolicy
 
 inductive Vendor where
-  | claudeCode | codex | cursor | cursorAcp | antigravity | cursorApi | openai | anthropic | gemini | openrouter
+  | claudeCode | codex | cursor | cursorAcp | antigravity | cursorApi | openai | anthropic | gemini | openrouter | kiroAcp | openCodeAcp | piRpc
   deriving DecidableEq, Repr
 inductive DriverTarget where
-  | claudeCode | codex | cursor | cursorAcp | antigravity | cursorApi | openai | anthropic | gemini | openrouter
+  | claudeCode | codex | cursor | cursorAcp | antigravity | cursorApi | openai | anthropic | gemini | openrouter | kiroAcp | openCodeAcp | piRpc
   deriving DecidableEq, Repr
 
 def dispatch : Vendor → DriverTarget
   | .claudeCode => .claudeCode | .codex => .codex | .cursor => .cursor
   | .cursorAcp => .cursorAcp | .antigravity => .antigravity | .cursorApi => .cursorApi | .openai => .openai
   | .anthropic => .anthropic | .gemini => .gemini | .openrouter => .openrouter
+  | .kiroAcp => .kiroAcp | .openCodeAcp => .openCodeAcp | .piRpc => .piRpc
 
 def isCLI : Vendor → Bool
-  | .claudeCode | .codex | .cursor | .cursorAcp | .antigravity => true | _ => false
+  | .claudeCode | .codex | .cursor | .cursorAcp | .antigravity | .kiroAcp | .openCodeAcp | .piRpc => true | _ => false
 def supportsMCP : Vendor → Bool
   | .claudeCode | .codex => true | _ => false
 def supportsModels (v : Vendor) : Bool := !(isCLI v)

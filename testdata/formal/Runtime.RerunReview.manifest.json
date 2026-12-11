@@ -1,0 +1,18 @@
+{
+  "module": "Runtime.RerunReview",
+  "seeds": {
+    "mayCommit": "054595251f8637ed511867194af9d60f",
+    "mayReplay": "c9b4a338f3df12035364254d9687b1fd"
+  },
+  "counts": {
+    "mayCommit": 200,
+    "mayReplay": 200
+  },
+  "vectorsSha256": "d8b53c546e390a56b48a5b4c0867b0a40355f8d8106accad48b7c21e21a2f8d4",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/runtime/rerun_review.rs": "2b4e5642ffefa9641e7d29521e08818e954982257b86cf193f05230102182cae",
+    "formal/NokoSpec/Runtime/RerunReview.lean": "21e761ab676aa54b968d3592555a13c2d88b5199df0ecadb59d0f8910a102d62",
+    "formal/Oracle/Groups/Runtime/Codecs/RerunReview.lean": "2d113db5997a6f886d171a194fae8c1f351b64199a8a522d9532d76ba9bf55fd",
+    "formal/Oracle/Groups/Runtime/RerunReview.lean": "04cf1c615863a9c2f1b181205ade3cfd9ab46317f517cb594132ff7f61baf9a5"
+  }
+}

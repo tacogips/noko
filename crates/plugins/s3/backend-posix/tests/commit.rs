@@ -170,3 +170,64 @@ fn recovery_cap_is_enforced_before_mutation() {
     );
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }
+
+#[test]
+fn concurrent_create_only_publication_never_replaces() {
+    struct PublishBarrier(std::sync::Barrier);
+    impl SyncTraceHook for PublishBarrier {
+        fn on_event(&self, event: SyncEvent) -> Result<(), BackendError> {
+            if event == SyncEvent::PublishRename {
+                self.0.wait();
+            }
+            Ok(())
+        }
+        fn on_crash_point(&self, _: CrashPoint) -> Result<(), BackendError> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::File::open(dir.path()).unwrap();
+    let hook = Arc::new(PublishBarrier(std::sync::Barrier::new(2)));
+    let results = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            PosixCommitOps::new(DurabilityMode::Relaxed, hook.clone())
+                .commit_new(&root, "object", b"first")
+        });
+        let second = scope.spawn(|| {
+            PosixCommitOps::new(DurabilityMode::Relaxed, hook.clone())
+                .commit_new(&root, "object", b"second")
+        });
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| **r == Err(BackendError::PreconditionFailed))
+            .count(),
+        1
+    );
+    let body = std::fs::read(dir.path().join("object")).unwrap();
+    assert!(body == b"first" || body == b"second");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn recovery_after_link_before_unlink_preserves_committed_object() {
+    use noko_plugin_s3_backend_posix::{FaultInjector, RecoverPendingCommits};
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::File::open(dir.path()).unwrap();
+    let fault = FaultInjector {
+        crash_point: Some(CrashPoint::AfterLinkBeforeUnlink),
+        ..Default::default()
+    };
+    assert!(
+        PosixCommitOps::new(DurabilityMode::Strict, Arc::new(fault))
+            .commit_new(&root, "object", b"data")
+            .is_err()
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    assert_eq!(RecoverPendingCommits::default().recover(&root).unwrap(), 1);
+    assert_eq!(std::fs::read(dir.path().join("object")).unwrap(), b"data");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

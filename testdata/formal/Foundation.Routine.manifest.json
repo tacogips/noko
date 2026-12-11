@@ -1,0 +1,23 @@
+{
+  "module": "Foundation.Routine",
+  "seeds": {
+    "admit": "98d264657e2f4be8ace75837440d80d2",
+    "completeOne": "d09fbc6d581c00fd5fa7738feda2f016",
+    "recordRunCompletion": "44f20ec45128fee74b8ad3cbf1f73515",
+    "resolveOverlap": "a7d6401228f54515ca9794ffcbe1fe79"
+  },
+  "counts": {
+    "admit": 200,
+    "completeOne": 200,
+    "recordRunCompletion": 200,
+    "resolveOverlap": 200
+  },
+  "vectorsSha256": "11c7574e3b8733059fb6365069d1f9f7a3976248e548bedb711af2e24314771d",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/foundation/routine.rs": "2335b4752ea0204f8432eb6fffca3b7d2f74b3396f4b9ce1e9fce39de487318b",
+    "formal/NokoSpec/Foundation/Routine.lean": "b6499f12e31cbd96456cec0f7c77fbeb7ffde6c8d1f46f9fe25ec5dc5fb8e87a",
+    "formal/Oracle/Groups/Foundation/Codecs.lean": "c30efb658ccda014d052fd923fda016beefec96712b7388ad487252dfaa6c50c",
+    "formal/Oracle/Groups/Foundation/Codecs/Routine.lean": "6fe972bd5ff912a808a9e10b0d77598db55c7b89e0dc65874976206882e2b1f1",
+    "formal/Oracle/Groups/Foundation/Routine.lean": "d7070091c0d07ce75eaeadddcaf209ce3e59661bbb337ead67d320da6dd5a51b"
+  }
+}

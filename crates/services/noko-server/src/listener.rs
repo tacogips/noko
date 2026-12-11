@@ -11,7 +11,8 @@ use axum::{Extension, Router};
 use hyper::server::conn::http1;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use tokio::{
-    net::{TcpListener, TcpStream},
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
     task::JoinSet,
     time::{Instant, timeout, timeout_at},
 };
@@ -19,13 +20,92 @@ use tokio_util::sync::CancellationToken;
 
 use crate::application::{Connection, HttpApplication};
 
+#[cfg(unix)]
+mod unix;
 mod wire;
+#[cfg(unix)]
+pub use unix::{bind_private_unix, serve_unix};
+
+enum Peer {
+    Tcp(SocketAddr),
+    #[cfg(unix)]
+    Unix {
+        uid: u32,
+    },
+}
+
+impl Peer {
+    fn address(self) -> SocketAddr {
+        match self {
+            Self::Tcp(address) => address,
+            #[cfg(unix)]
+            Self::Unix { uid: _uid } => SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        }
+    }
+}
 use wire::{Head, PolicyIo, read_head, write_error};
 
 /// Raw request line and headers budget, including their final CRLF separator.
 pub const HTTP_MAX_HEADER_BYTES: usize = 32 * 1024;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const ERROR_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Debug, PartialEq, Eq)]
+enum AcceptAction {
+    Continue,
+    Backoff,
+    Fatal,
+}
+
+fn accept_action(error: &io::Error) -> AcceptAction {
+    #[cfg(unix)]
+    if matches!(
+        rustix::io::Errno::from_io_error(error),
+        Some(rustix::io::Errno::MFILE | rustix::io::Errno::NFILE)
+    ) {
+        return AcceptAction::Backoff;
+    }
+    match error.kind() {
+        io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::Interrupted
+        | io::ErrorKind::WouldBlock => AcceptAction::Continue,
+        _ => AcceptAction::Fatal,
+    }
+}
+
+#[cfg(test)]
+mod accept_action_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_accept_errors() {
+        for kind in [
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::WouldBlock,
+        ] {
+            assert_eq!(
+                accept_action(&io::Error::from(kind)),
+                AcceptAction::Continue
+            );
+        }
+        #[cfg(unix)]
+        for errno in [rustix::io::Errno::MFILE, rustix::io::Errno::NFILE] {
+            assert_eq!(
+                accept_action(&io::Error::from_raw_os_error(errno.raw_os_error())),
+                AcceptAction::Backoff
+            );
+        }
+        assert_eq!(
+            accept_action(&io::Error::from(io::ErrorKind::PermissionDenied)),
+            AcceptAction::Fatal
+        );
+    }
+}
 
 /// Bounds applied to the TCP listener and each request read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +152,7 @@ pub async fn serve(
     limits: ConnectionLimits,
     shutdown: CancellationToken,
 ) -> io::Result<()> {
+    let bound_port = Some(listener.local_addr()?.port());
     let maximum = limits.max_connections.max(1);
     let read_timeout = limits
         .request_read_timeout
@@ -87,9 +168,18 @@ pub async fn serve(
             next = listener.accept(), if tasks.len() < maximum => {
                 let (stream, peer) = match next {
                     Ok(next) => next,
-                    Err(error) => break Err(error),
+                    Err(error) => match accept_action(&error) {
+                        AcceptAction::Continue => continue,
+                        AcceptAction::Backoff => {
+                            tokio::select! {
+                                () = shutdown.cancelled() => break Ok(()),
+                                () = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                            }
+                        }
+                        AcceptAction::Fatal => break Err(error),
+                    },
                 };
-                tasks.spawn(serve_connection(stream, peer, read_timeout, router.clone(), connections.child_token()));
+                tasks.spawn(serve_connection(stream, Peer::Tcp(peer), bound_port, read_timeout, router.clone(), connections.child_token()));
             }
         }
     };
@@ -106,9 +196,10 @@ pub async fn serve(
     result
 }
 
-async fn serve_connection(
-    mut stream: TcpStream,
-    peer: SocketAddr,
+async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    peer: Peer,
+    bound_port: Option<u16>,
     read_timeout: Duration,
     router: Router,
     cancelled: CancellationToken,
@@ -133,7 +224,8 @@ async fn serve_connection(
     };
     let io = TokioIo::new(PolicyIo::new(stream, prefix));
     let service = TowerToHyperService::new(router.layer(Extension(Connection {
-        peer,
+        peer: peer.address(),
+        bound_port,
         deadline,
         cancelled,
     })));

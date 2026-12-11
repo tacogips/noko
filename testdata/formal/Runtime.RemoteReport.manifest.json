@@ -1,0 +1,18 @@
+{
+  "module": "Runtime.RemoteReport",
+  "seeds": {
+    "reconcile": "aaf9aa1fbda0e7f2c3c06dfbe34fbffa",
+    "reconcileExpiredOwner": "3883ebff16445fb59c2a82faa01cd453"
+  },
+  "counts": {
+    "reconcile": 200,
+    "reconcileExpiredOwner": 200
+  },
+  "vectorsSha256": "0ab8d93f7d6df41660b5fce17eb4688513728ca64610c78855262d61c1ef4461",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/runtime/remote_report.rs": "b0184a9e31aeceb92b625aa3b8592f8b7d4cacb27deff6daa5eed9aaf57c5a9b",
+    "formal/NokoSpec/Runtime/RemoteReport.lean": "3b4f9c9723cd38fcc2f5f4832627154f82497c4093ec4baffb89f2b1786c3957",
+    "formal/Oracle/Groups/Runtime/Codecs/RemoteReport.lean": "8f341c4211fed32d8933b1f8973946f2d2277dff78c7e42037e6ee3fa09608e3",
+    "formal/Oracle/Groups/Runtime/RemoteReport.lean": "8d0f15547ca338669db6d865e7c28fa73f7dcdf24a0b45e9820b5aa541512b30"
+  }
+}

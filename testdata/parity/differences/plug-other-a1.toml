@@ -1,0 +1,857 @@
+[[difference]]
+id = "DIFF-PLUG-BINARY-NOKO-X-READER-7A89F1A6"
+case_ids = ["plug-binary-noko-x-reader-7a89f1a6"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-binary-noko-x-reader-7a89f1a6"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:Usage: noko-x-reader <COMMAND>"
+
+[[difference]]
+id = "DIFF-PLUG-BINARY-NOKO-X-WRITER-8776EAE1"
+case_ids = ["plug-binary-noko-x-writer-8776eae1"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-binary-noko-x-writer-8776eae1"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:Usage: noko-x-writer <COMMAND>"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-X-DISABLED"
+case_ids = ["plug-other-a1-x-disabled"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-other-a1-x-disabled"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:x\tdisabled"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-X-ENABLED"
+case_ids = ["plug-other-a1-x-enabled"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-other-a1-x-enabled"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:x\tenabled"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-X-INSTALLED"
+case_ids = ["plug-other-a1-x-installed"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-other-a1-x-installed"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:x\tenabled"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-X-LIFECYCLE"
+case_ids = ["plug-other-a1-x-lifecycle"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-other-a1-x-lifecycle"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-PLUG-PLUGIN-X-COMMANDS-X-READER-F14FFF6B"
+case_ids = ["plug-plugin-x-commands-x-reader-f14fff6b"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-plugin-x-commands-x-reader-f14fff6b"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:Usage: noko-x-reader <COMMAND>"
+
+[[difference]]
+id = "DIFF-PLUG-TOOL-NOKO-X-READER-120F5E01"
+case_ids = ["plug-tool-noko-x-reader-120f5e01"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-tool-noko-x-reader-120f5e01"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:Usage: noko-x-reader <COMMAND>"
+
+[[difference]]
+id = "DIFF-PLUG-BINARY-NOKO-INSTAGRAM-READER-39E5C6DF"
+case_ids = ["plug-binary-noko-instagram-reader-39e5c6df"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-binary-noko-instagram-reader-39e5c6df"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:Usage: noko-instagram-reader <command> [options]"
+
+[[difference]]
+id = "DIFF-PLUG-BINARY-NOKO-INSTAGRAM-WRITER-A16BA45E"
+case_ids = ["plug-binary-noko-instagram-writer-a16ba45e"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-binary-noko-instagram-writer-a16ba45e"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:Usage: noko-instagram-writer <command> [options]"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-INSTAGRAM-DISABLED"
+case_ids = ["plug-other-a1-instagram-disabled"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-other-a1-instagram-disabled"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:instagram\tdisabled"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-INSTAGRAM-ENABLED"
+case_ids = ["plug-other-a1-instagram-enabled"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-other-a1-instagram-enabled"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:instagram\tenabled"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-INSTAGRAM-INSTALLED"
+case_ids = ["plug-other-a1-instagram-installed"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-other-a1-instagram-installed"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:instagram\tenabled"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-INSTAGRAM-LIFECYCLE"
+case_ids = ["plug-other-a1-instagram-lifecycle"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-other-a1-instagram-lifecycle"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-PLUG-BINARY-NOKO-THREAD-READER-4F62AAAD"
+case_ids = ["plug-binary-noko-thread-reader-4f62aaad"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-binary-noko-thread-reader-4f62aaad"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:noko-thread-reader"
+
+[[difference]]
+id = "DIFF-PLUG-BINARY-NOKO-THREAD-WRITER-6226EB04"
+case_ids = ["plug-binary-noko-thread-writer-6226eb04"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-binary-noko-thread-writer-6226eb04"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:noko-thread-writer"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-THREAD-DISABLED"
+case_ids = ["plug-other-a1-thread-disabled"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-other-a1-thread-disabled"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:thread\tdisabled"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-THREAD-ENABLED"
+case_ids = ["plug-other-a1-thread-enabled"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-other-a1-thread-enabled"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:thread\tenabled"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-THREAD-INSTALLED"
+case_ids = ["plug-other-a1-thread-installed"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-other-a1-thread-installed"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:thread\tenabled"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-THREAD-LIFECYCLE"
+case_ids = ["plug-other-a1-thread-lifecycle"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-other-a1-thread-lifecycle"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-PLUG-PLUGIN-THREAD-COMMANDS-THREAD-READER-61103321"
+case_ids = ["plug-plugin-thread-commands-thread-reader-61103321"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-plugin-thread-commands-thread-reader-61103321"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:noko-thread-reader"
+
+[[difference]]
+id = "DIFF-PLUG-PLUGIN-THREAD-COMMANDS-THREAD-WRITER-8F43D974"
+case_ids = ["plug-plugin-thread-commands-thread-writer-8f43d974"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-plugin-thread-commands-thread-writer-8f43d974"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:noko-thread-writer"
+
+[[difference]]
+id = "DIFF-PLUG-TOOL-NOKO-THREAD-READER-3B02EDD3"
+case_ids = ["plug-tool-noko-thread-reader-3b02edd3"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-tool-noko-thread-reader-3b02edd3"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:noko-thread-reader"
+
+[[difference]]
+id = "DIFF-PLUG-TOOL-NOKO-THREAD-WRITER-92ABE8FA"
+case_ids = ["plug-tool-noko-thread-writer-92abe8fa"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-tool-noko-thread-writer-92abe8fa"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:noko-thread-writer"
+
+[[difference]]
+id = "DIFF-PLUG-BINARY-NOKO-META-MARKETING-READER-DE3D320F"
+case_ids = ["plug-binary-noko-meta-marketing-reader-de3d320f"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-binary-noko-meta-marketing-reader-de3d320f"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:{\"ok\":true,\"usage\":\"graph get --api-version VERSION --path PATH \"}"
+
+[[difference]]
+id = "DIFF-PLUG-BINARY-NOKO-META-MARKETING-WRITER-2E152AB6"
+case_ids = ["plug-binary-noko-meta-marketing-writer-2e152ab6"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-binary-noko-meta-marketing-writer-2e152ab6"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:Usage: noko-meta-marketing-writer <COMMAND>"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-META-MARKETING-DISABLED"
+case_ids = ["plug-other-a1-meta-marketing-disabled"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-other-a1-meta-marketing-disabled"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:meta-marketing\tdisabled"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-META-MARKETING-ENABLED"
+case_ids = ["plug-other-a1-meta-marketing-enabled"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-other-a1-meta-marketing-enabled"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:meta-marketing\tenabled"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-META-MARKETING-INSTALLED"
+case_ids = ["plug-other-a1-meta-marketing-installed"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-other-a1-meta-marketing-installed"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:meta-marketing\tenabled"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-META-MARKETING-LIFECYCLE"
+case_ids = ["plug-other-a1-meta-marketing-lifecycle"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-other-a1-meta-marketing-lifecycle"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-PLUG-PLUGIN-META-MARKETING-COMMANDS-META-MARKETING-READER-1C408AF2"
+case_ids = ["plug-plugin-meta-marketing-commands-meta-marketing-reader-1c408af2"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-plugin-meta-marketing-commands-meta-marketing-reader-1c408af2"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:{\"ok\":true,\"usage\":\"graph get --api-version VERSION --path PATH \"}"
+
+[[difference]]
+id = "DIFF-PLUG-PLUGIN-META-MARKETING-COMMANDS-META-MARKETING-WRITER-9B99B4C5"
+case_ids = ["plug-plugin-meta-marketing-commands-meta-marketing-writer-9b99b4c5"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-plugin-meta-marketing-commands-meta-marketing-writer-9b99b4c5"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:Usage: noko-meta-marketing-writer <COMMAND>"
+
+[[difference]]
+id = "DIFF-PLUG-TOOL-NOKO-META-MARKETING-READER-4077EC5C"
+case_ids = ["plug-tool-noko-meta-marketing-reader-4077ec5c"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-tool-noko-meta-marketing-reader-4077ec5c"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:{\"ok\":true,\"usage\":\"graph get --api-version VERSION --path PATH \"}"
+
+[[difference]]
+id = "DIFF-PLUG-TOOL-NOKO-META-MARKETING-WRITER-026A9DCD"
+case_ids = ["plug-tool-noko-meta-marketing-writer-026a9dcd"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle and installed command execution have no equivalent Riela plugin CLI."
+test = "plug-tool-noko-meta-marketing-writer-026a9dcd"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:Usage: noko-meta-marketing-writer <COMMAND>"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-X-INSTALLED-JSON"
+case_ids = ["plug-other-a1-x-installed-json"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle has no equivalent Riela CLI."
+test = "plug-other-a1-x-installed-json"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:[{\"name\":\"x\",\"source\":\"installed\",\"state\":\"enabled\",\"version\":\"0.1.0\"}]\n"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-X-DISABLED-JSON"
+case_ids = ["plug-other-a1-x-disabled-json"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle has no equivalent Riela CLI."
+test = "plug-other-a1-x-disabled-json"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:\"id\":\"x\",\"enabled\":false"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-X-ENABLED-JSON"
+case_ids = ["plug-other-a1-x-enabled-json"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle has no equivalent Riela CLI."
+test = "plug-other-a1-x-enabled-json"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:\"id\":\"x\",\"enabled\":true"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-X-LIFECYCLE-JSON"
+case_ids = ["plug-other-a1-x-lifecycle-json"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle has no equivalent Riela CLI."
+test = "plug-other-a1-x-lifecycle-json"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:[]\n"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-INSTAGRAM-INSTALLED-JSON"
+case_ids = ["plug-other-a1-instagram-installed-json"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle has no equivalent Riela CLI."
+test = "plug-other-a1-instagram-installed-json"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:[{\"name\":\"instagram\",\"source\":\"installed\",\"state\":\"enabled\",\"version\":\"0.1.0\"}]\n"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-INSTAGRAM-DISABLED-JSON"
+case_ids = ["plug-other-a1-instagram-disabled-json"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle has no equivalent Riela CLI."
+test = "plug-other-a1-instagram-disabled-json"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:\"id\":\"instagram\",\"enabled\":false"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-INSTAGRAM-ENABLED-JSON"
+case_ids = ["plug-other-a1-instagram-enabled-json"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle has no equivalent Riela CLI."
+test = "plug-other-a1-instagram-enabled-json"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:\"id\":\"instagram\",\"enabled\":true"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-INSTAGRAM-LIFECYCLE-JSON"
+case_ids = ["plug-other-a1-instagram-lifecycle-json"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle has no equivalent Riela CLI."
+test = "plug-other-a1-instagram-lifecycle-json"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:[]\n"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-THREAD-INSTALLED-JSON"
+case_ids = ["plug-other-a1-thread-installed-json"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle has no equivalent Riela CLI."
+test = "plug-other-a1-thread-installed-json"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:[{\"name\":\"thread\",\"source\":\"installed\",\"state\":\"enabled\",\"version\":\"0.1.0\"}]\n"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-THREAD-DISABLED-JSON"
+case_ids = ["plug-other-a1-thread-disabled-json"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle has no equivalent Riela CLI."
+test = "plug-other-a1-thread-disabled-json"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:\"id\":\"thread\",\"enabled\":false"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-THREAD-ENABLED-JSON"
+case_ids = ["plug-other-a1-thread-enabled-json"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle has no equivalent Riela CLI."
+test = "plug-other-a1-thread-enabled-json"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:\"id\":\"thread\",\"enabled\":true"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-THREAD-LIFECYCLE-JSON"
+case_ids = ["plug-other-a1-thread-lifecycle-json"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle has no equivalent Riela CLI."
+test = "plug-other-a1-thread-lifecycle-json"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:[]\n"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-META-MARKETING-INSTALLED-JSON"
+case_ids = ["plug-other-a1-meta-marketing-installed-json"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle has no equivalent Riela CLI."
+test = "plug-other-a1-meta-marketing-installed-json"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:[{\"name\":\"meta-marketing\",\"source\":\"installed\",\"state\":\"enabled\",\"version\":\"0.1.0\"}]\n"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-META-MARKETING-DISABLED-JSON"
+case_ids = ["plug-other-a1-meta-marketing-disabled-json"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle has no equivalent Riela CLI."
+test = "plug-other-a1-meta-marketing-disabled-json"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:\"id\":\"meta-marketing\",\"enabled\":false"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-META-MARKETING-ENABLED-JSON"
+case_ids = ["plug-other-a1-meta-marketing-enabled-json"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle has no equivalent Riela CLI."
+test = "plug-other-a1-meta-marketing-enabled-json"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:\"id\":\"meta-marketing\",\"enabled\":true"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-META-MARKETING-LIFECYCLE-JSON"
+case_ids = ["plug-other-a1-meta-marketing-lifecycle-json"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Noko plugin lifecycle has no equivalent Riela CLI."
+test = "plug-other-a1-meta-marketing-lifecycle-json"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "literal:[]\n"
+
+[[difference]]
+id = "DIFF-PLUG-PLUGIN-X-ACTIONS-COLLECT-135DA900"
+case_ids = ["plug-plugin-x-actions-collect-135da900"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Installed plugin action CLI has no equivalent Riela plugin CLI."
+test = "plug-plugin-x-actions-collect-135da900"
+[difference.expected_noko]
+exit = 2
+error_class = 'stderr-contains:{"error":{"code":"VALIDATION_ERROR"},"ok":false}'
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-PLUG-PLUGIN-X-ACTIONS-DIGEST-E9FB2DCC"
+case_ids = ["plug-plugin-x-actions-digest-e9fb2dcc"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Installed plugin action CLI has no equivalent Riela plugin CLI."
+test = "plug-plugin-x-actions-digest-e9fb2dcc"
+[difference.expected_noko]
+exit = 2
+error_class = 'stderr-contains:{"error":{"code":"VALIDATION_ERROR"},"ok":false}'
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-PLUG-PLUGIN-X-ACTIONS-READ-3F1ED12E"
+case_ids = ["plug-plugin-x-actions-read-3f1ed12e"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Installed plugin action CLI has no equivalent Riela plugin CLI."
+test = "plug-plugin-x-actions-read-3f1ed12e"
+[difference.expected_noko]
+exit = 2
+error_class = 'stderr-contains:{"error":{"code":"VALIDATION_ERROR"},"ok":false}'
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-PLUG-PLUGIN-THREAD-ACTIONS-READ-C7964DB8"
+case_ids = ["plug-plugin-thread-actions-read-c7964db8"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Installed plugin action CLI has no equivalent Riela plugin CLI."
+test = "plug-plugin-thread-actions-read-c7964db8"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:noko-thread-reader"
+
+[[difference]]
+id = "DIFF-PLUG-PLUGIN-THREAD-ACTIONS-WRITE-8980B623"
+case_ids = ["plug-plugin-thread-actions-write-8980b623"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Installed plugin action CLI has no equivalent Riela plugin CLI."
+test = "plug-plugin-thread-actions-write-8980b623"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:noko-thread-writer"
+
+[[difference]]
+id = "DIFF-PLUG-PLUGIN-META-MARKETING-ACTIONS-READ-09E9AFDF"
+case_ids = ["plug-plugin-meta-marketing-actions-read-09e9afdf"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Installed plugin action CLI has no equivalent Riela plugin CLI."
+test = "plug-plugin-meta-marketing-actions-read-09e9afdf"
+[difference.expected_noko]
+exit = 2
+error_class = "stderr-contains:invalid command"
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-PLUG-PLUGIN-META-MARKETING-ACTIONS-WRITE-E2B9F67E"
+case_ids = ["plug-plugin-meta-marketing-actions-write-e2b9f67e"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Installed plugin action CLI has no equivalent Riela plugin CLI."
+test = "plug-plugin-meta-marketing-actions-write-e2b9f67e"
+[difference.expected_noko]
+exit = 2
+error_class = 'stderr-contains:{"ok":false,"error":"invalidArgument"}'
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-PLUG-PLUGIN-META-MARKETING-ACTIONS-DELETE-9BD74472"
+case_ids = ["plug-plugin-meta-marketing-actions-delete-9bd74472"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Installed plugin action CLI has no equivalent Riela plugin CLI."
+test = "plug-plugin-meta-marketing-actions-delete-9bd74472"
+[difference.expected_noko]
+exit = 2
+error_class = "stderr-contains:invalid command"
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-PLUG-BINARY-NOKO-META-MARKETING-DELETER-44068DB4"
+case_ids = ["plug-binary-noko-meta-marketing-deleter-44068db4"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Installed plugin command execution has no equivalent Riela plugin CLI."
+test = "plug-binary-noko-meta-marketing-deleter-44068db4"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = 'contains:{"ok":true,"usage":"graph delete --api-version VERSION --path PATH --confirm-path PATH"}'
+
+[[difference]]
+id = "DIFF-PLUG-TOOL-NOKO-META-MARKETING-DELETER-987A7B59"
+case_ids = ["plug-tool-noko-meta-marketing-deleter-987a7b59"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Installed plugin command execution has no equivalent Riela plugin CLI."
+test = "plug-tool-noko-meta-marketing-deleter-987a7b59"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = 'contains:{"ok":true,"usage":"graph delete --api-version VERSION --path PATH --confirm-path PATH"}'
+
+[[difference]]
+id = "DIFF-PLUG-PLUGIN-META-MARKETING-COMMANDS-META-MARKETING-DELETER-20B0D3E4"
+case_ids = ["plug-plugin-meta-marketing-commands-meta-marketing-deleter-20b0d3e4"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Installed plugin command execution has no equivalent Riela plugin CLI."
+test = "plug-plugin-meta-marketing-commands-meta-marketing-deleter-20b0d3e4"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = 'contains:{"ok":true,"usage":"graph delete --api-version VERSION --path PATH --confirm-path PATH"}'
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-X-ADDONS"
+case_ids = ["plug-addon-riela-x-collect-ac580718", "plug-other-a1-x-collect-pre-network", "plug-addon-riela-x-digest-581f312b", "plug-other-a1-x-digest-pre-network", "plug-addon-riela-x-gateway-read-593af73c", "plug-other-a1-x-gateway-read-pre-network", "plug-addon-riela-x-gateway-reader-297d518f", "plug-other-a1-x-gateway-reader-pre-network"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Riela returns exit class failure and Noko returns usage on missing input, so a direct exit-class comparison mismatches. Their stderr formats differ, and the runner has no expected-Riela contract for independent assertions; Riela evidence is recorded but not independently checked."
+test = "plug-addon-riela-x-collect-ac580718"
+[difference.expected_noko]
+exit = 2
+error_class = 'stderr-contains:VALIDATION_ERROR'
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-INSTAGRAM-OUTBOUND"
+case_ids = ["plug-instagram-unverifiable-outbound"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Fixed origin prevents loopback redirection; see crates/plugins/instagram/core/src/transport.rs:31. The runner rejects side-effects comparisons for Noko-only cases."
+test = "plug-instagram-unverifiable-outbound"
+[difference.expected_noko]
+exit = 3
+error_class = "stderr-contains:CONFIG_INVALID"
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-THREAD-OUTBOUND"
+case_ids = ["plug-thread-unverifiable-outbound"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Fixed origin prevents loopback redirection; see crates/plugins/thread/core/src/request.rs:26. The runner rejects side-effects comparisons for Noko-only cases."
+test = "plug-thread-unverifiable-outbound"
+[difference.expected_noko]
+exit = 1
+error_class = "stderr-contains:invalid Threads input"
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-META-MARKETING-OUTBOUND"
+case_ids = ["plug-meta-marketing-unverifiable-outbound"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Fixed origin prevents loopback redirection; see crates/plugins/meta-marketing/read/src/transport.rs:11. The runner rejects side-effects comparisons for Noko-only cases."
+test = "plug-meta-marketing-unverifiable-outbound"
+[difference.expected_noko]
+exit = 3
+error_class = "stderr-contains:missing credential"
+stdout_contract = "literal:"
+
+[[difference]]
+id = "DIFF-PLUG-OTHER-A1-X-OUTBOUND"
+case_ids = ["plug-x-unverifiable-outbound"]
+class = "upstream-absent"
+decision_ref = "D-P11-RATIFY-final"
+origin = "D-P11-7"
+reason = "Plugin command execution denies networking at crates/services/noko-plugin/src/launcher/command.rs:214; a loopback request remains pending. The runner does not support side-effects comparisons in Noko-only cases."
+test = "plug-x-unverifiable-outbound"
+[difference.expected_noko]
+exit = 9
+error_class = "stderr-contains:NETWORK_FAILURE"
+stdout_contract = "literal:"

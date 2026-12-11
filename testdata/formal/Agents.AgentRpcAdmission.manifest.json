@@ -1,0 +1,18 @@
+{
+  "module": "Agents.AgentRpcAdmission",
+  "seeds": {
+    "admit": "c2a9e25152ba89835f46803e3fbff6a2",
+    "opencodePermission": "49a40642487aa7f706a9c89847966e42"
+  },
+  "counts": {
+    "admit": 200,
+    "opencodePermission": 2
+  },
+  "vectorsSha256": "6f15a1b723e78fe20f927ce2f583f22d2d81ae0decbe5609fc898cf95ee2424e",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/agents_protocol/agent_rpc_admission.rs": "1f93c19ab2a74ee2be4c2fc1e5529b4039e3480d602427f994a2c166784807f7",
+    "formal/NokoSpec/Agents/AgentRpcAdmission.lean": "e6670c07bf792349f49c5e108faa5330323c2bb1f5a15296fb3c8b092b238ad5",
+    "formal/Oracle/Groups/AgentsProtocol/AgentRpcAdmission.lean": "e7fbd33e9cb36a985d2636be3f3fc3a3c54ac7e9219a9efbdc915b285ca4fc2a",
+    "formal/Oracle/Groups/AgentsProtocol/Codecs/AgentRpcAdmission.lean": "f0b5d39ea3d4d6f1da6066ec392261e17ac4ceddfa0e8c932ce49e4349cffd32"
+  }
+}

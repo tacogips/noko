@@ -1,11 +1,15 @@
 //! SQLite-backed snapshots and transaction facade.
 pub(crate) mod admission;
+mod budget;
+mod continuation;
 mod rerun;
+mod rerun_commit;
 use crate::{
     journal,
     policy::{SnapshotMeta, TerminalWriteInput, decide_terminal_write},
     tx::Tx,
 };
+pub use continuation::ContinuationAppend;
 use noko_memory::digest::{canonical_json, sha256_hex};
 use noko_session::{
     model::{
@@ -21,8 +25,31 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 use std::sync::Mutex;
 
+/// A snapshot with its optional persisted owner and admission data.
+pub type PersistedSessionRecord = (SessionSnapshot, Option<String>, Option<Value>);
+
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS workflow_runtime_snapshots (session_id TEXT PRIMARY KEY, root_session_id TEXT NOT NULL, parent_session_id TEXT, header_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS workflow_serve_admissions (session_id TEXT PRIMARY KEY NOT NULL);
+CREATE TRIGGER IF NOT EXISTS workflow_serve_admissions_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_serve_admissions WHERE session_id=OLD.session_id; END;
+CREATE TABLE IF NOT EXISTS workflow_monitor_authority (
+    session_id TEXT PRIMARY KEY NOT NULL,
+    epoch INTEGER NOT NULL CHECK(epoch >= 0),
+    active INTEGER NOT NULL CHECK(active IN (0, 1)),
+    intervention_count INTEGER NOT NULL CHECK(intervention_count >= 0),
+    restart_count INTEGER NOT NULL CHECK(restart_count >= 0)
+);
+CREATE TRIGGER IF NOT EXISTS workflow_monitor_authority_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_monitor_authority WHERE session_id=OLD.session_id; END;
+CREATE TABLE IF NOT EXISTS workflow_monitor_drains (session_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, snapshot_header TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS workflow_monitor_restarts (session_id TEXT NOT NULL, epoch INTEGER NOT NULL, successor_id TEXT NOT NULL UNIQUE, PRIMARY KEY(session_id,epoch));
+CREATE TABLE IF NOT EXISTS workflow_monitor_escalations (
+    session_id TEXT PRIMARY KEY NOT NULL,
+    epoch INTEGER NOT NULL,
+    escalation_count INTEGER NOT NULL CHECK(escalation_count > 0),
+    reason TEXT NOT NULL,
+    snapshot_header TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS workflow_monitor_escalations_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_monitor_escalations WHERE session_id=OLD.session_id; END;
 CREATE TABLE IF NOT EXISTS workflow_runtime_executions (session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, root_session_id TEXT NOT NULL, payload_sha256 TEXT NOT NULL, PRIMARY KEY(session_id,ordinal));
 CREATE TABLE IF NOT EXISTS workflow_runtime_payloads (root_session_id TEXT NOT NULL, sha256 TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(root_session_id,sha256));
 CREATE TABLE IF NOT EXISTS workflow_runtime_payload_refs (root_session_id TEXT NOT NULL, parent_sha256 TEXT NOT NULL, child_sha256 TEXT NOT NULL, PRIMARY KEY(root_session_id,parent_sha256,child_sha256));
@@ -220,6 +247,30 @@ impl SqliteStore {
         })
     }
 
+    /// Load a snapshot and its persisted owner and admission in one transaction.
+    pub fn load_snapshot_with_persisted_owner_and_admission(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<PersistedSessionRecord>, StoreError> {
+        self.transaction(|tx| {
+            let snapshot = match load(tx, id) {
+                Ok(snapshot) => snapshot,
+                Err(StoreError::NotFound) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let owner = tx
+                .connection()
+                .query_row(
+                    "SELECT owner FROM workflow_execution_owners WHERE session_id=?1",
+                    [id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(backend)?;
+            Ok(Some((snapshot, owner, admission::read(tx, id)?)))
+        })
+    }
+
     /// Load a snapshot only when its persisted binding exactly matches the owner.
     pub fn load_owned_snapshot(
         &self,
@@ -297,6 +348,19 @@ pub(crate) fn load_owned(
 }
 
 impl SessionStore for SqliteStore {
+    fn is_fanout_child(&self, snapshot: &SessionSnapshot) -> Result<bool, StoreError> {
+        let Some(parent) = &snapshot.parent_session_id else {
+            return Ok(false);
+        };
+        self.transaction(|tx| {
+            Ok(crate::journal::list_by_parent(tx, parent)?
+                .iter()
+                .any(|entry| {
+                    entry.reservation.child_session_id == snapshot.session_id
+                        && entry.reservation.kind == noko_session::NestedInvocationKind::Fanout
+                }))
+        })
+    }
     fn load(&self, id: &SessionId) -> Result<SessionSnapshot, StoreError> {
         self.transaction(|tx| tx.load_snapshot_tx(id))
     }
@@ -375,86 +439,6 @@ fn read_review_receipt(
     let json: Option<String> = tx.connection().query_row("SELECT receipt_json FROM workflow_review_receipts WHERE session_id=?1 AND execution_id=?2", params![session.as_str(), execution.as_str()], |row| row.get(0)).optional().map_err(backend)?;
     json.map(|value| serde_json::from_str(&value).map_err(backend))
         .transpose()
-}
-impl RerunStore for SqliteStore {
-    fn commit_rerun(&self, commit: &RerunCommit) -> Result<(), StoreError> {
-        self.commit_owned_rerun(commit, ExpectedAdmission::Unchecked)
-    }
-}
-
-enum ExpectedAdmission<'a> {
-    Unchecked,
-    Exact(Option<&'a Value>),
-}
-
-impl SqliteStore {
-    /// Recheck the admission observed by the caller before copying it to the rerun.
-    pub fn commit_rerun_with_admission(
-        &self,
-        commit: &RerunCommit,
-        expected_admission: Option<&Value>,
-    ) -> Result<(), StoreError> {
-        self.commit_owned_rerun(commit, ExpectedAdmission::Exact(expected_admission))
-    }
-
-    fn commit_owned_rerun(
-        &self,
-        commit: &RerunCommit,
-        expected_admission: ExpectedAdmission<'_>,
-    ) -> Result<(), StoreError> {
-        if commit.owner.is_empty() || commit.workflow_name.is_empty() {
-            return Err(StoreError::InvalidId);
-        }
-        if commit.expected_source.session_id == commit.destination.session_id
-            || commit.expected_source.workflow_id != commit.destination.workflow_id
-        {
-            return Err(StoreError::InvocationConflict);
-        }
-        self.immediate_transaction(|tx| {
-            let (workflow_name, source) =
-                load_owned(tx, &commit.expected_source.session_id, &commit.owner)?
-                    .ok_or(StoreError::NotFound)?;
-            if workflow_name != commit.workflow_name || source != commit.expected_source {
-                return Err(StoreError::InvocationConflict);
-            }
-            crate::attempt_proof::require_settled(tx, &source.session_id, &commit.owner)?;
-            // A nonterminal source may still own live work, including a run
-            // interrupted before a durable shutdown witness was introduced.
-            // Never infer quiescence from the absence of a newer fence record.
-            if !source.status.is_terminal() {
-                return Err(StoreError::InvocationConflict);
-            }
-            let source_admission = admission::read(tx, &source.session_id)?;
-            // Version 2 timeout runs predate a durable shutdown proof. Even a
-            // terminal snapshot cannot establish that their worker stopped.
-            if source_admission
-                .as_ref()
-                .is_some_and(|record| match record.get("version") {
-                    None => true,
-                    Some(version) if version.as_u64() == Some(1) => false,
-                    Some(version) if matches!(version.as_u64(), Some(2 | 3)) => {
-                        record.get("defaultTimeoutMs") != Some(&Value::Null)
-                    }
-                    Some(_) => true,
-                })
-            {
-                return Err(StoreError::InvocationConflict);
-            }
-            if let ExpectedAdmission::Exact(expected) = expected_admission
-                && source_admission.as_ref() != expected
-            {
-                return Err(StoreError::InvocationConflict);
-            }
-            rerun::validate_read_set(tx, commit, &source)?;
-            create_owned(
-                tx,
-                &commit.destination,
-                &commit.owner,
-                &commit.workflow_name,
-            )?;
-            admission::copy(tx, &source.session_id, &commit.destination.session_id)
-        })
-    }
 }
 impl SnapshotLoader for SqliteStore {
     fn load_snapshot(&self, id: &SessionId) -> Result<SessionSnapshot, StoreError> {
@@ -716,6 +700,20 @@ pub(crate) fn save_claimed_authorized(
     conn.execute("INSERT INTO workflow_runtime_snapshots VALUES(?1,?2,?3,?4) ON CONFLICT(session_id) DO UPDATE SET root_session_id=excluded.root_session_id,parent_session_id=excluded.parent_session_id,header_json=excluded.header_json", params![snap.session_id.as_str(), snap.root_session_id.as_str(), snap.parent_session_id.as_ref().map(SessionId::as_str), json]).map_err(backend)?;
     if snap.status.is_terminal() {
         conn.execute("UPDATE workflow_inbound_receipt_state SET terminal_at=COALESCE(terminal_at, unixepoch()), outcome=CASE WHEN outcome='pending' THEN 'no_effect' ELSE outcome END WHERE session_id=?1", [snap.session_id.as_str()]).map_err(backend)?;
+        if snap.status != noko_session::SessionStatus::Completed {
+            // A root that ended without completing leaves no consumer for a callee's
+            // committed handover request: retire it in this same settlement.
+            let has_table: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_handover_requests')",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(backend)?;
+            if has_table {
+                conn.execute("UPDATE work_handover_requests SET consumed=1,payload_json=json_set(payload_json,'$.cancelled',json('true')) WHERE session_id=?1 AND consumed=0", [snap.session_id.as_str()]).map_err(backend)?;
+            }
+        }
     }
     let prefix = stored
         .as_ref()
@@ -830,4 +828,67 @@ pub fn load(tx: &Tx<'_>, id: &SessionId) -> Result<SessionSnapshot, StoreError> 
     }
     header["executions"] = executions;
     serde_json::from_value(header).map_err(backend)
+}
+
+#[cfg(test)]
+mod persisted_owner_tests {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn snapshot(id: &str) -> SessionSnapshot {
+        serde_json::from_value(json!({
+            "sessionId": id, "rootSessionId": id, "workflowId": "workflow",
+            "status": "running", "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z", "executions": [], "messages": [],
+            "variables": null, "metadata": null,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn host_loader_returns_each_owner_and_admission_and_handles_legacy() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = SqliteStore::from_database(
+            crate::schema::open(&root.path().canonicalize().unwrap()).unwrap(),
+        );
+        let a = snapshot("a");
+        let b = snapshot("b");
+        let legacy = snapshot("legacy");
+        store
+            .create_owned_snapshot_with_admission(&a, "owner-a", "workflow", &json!({"key":"a"}))
+            .unwrap();
+        store
+            .create_owned_snapshot_with_admission(&b, "owner-b", "workflow", &json!({"key":"b"}))
+            .unwrap();
+        store.save(&legacy).unwrap();
+        for (snap, owner, admission) in [
+            (&a, Some("owner-a"), Some(json!({"key":"a"}))),
+            (&b, Some("owner-b"), Some(json!({"key":"b"}))),
+            (&legacy, None, None),
+        ] {
+            let (loaded, actual_owner, actual_admission) = store
+                .load_snapshot_with_persisted_owner_and_admission(&snap.session_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(loaded, *snap);
+            assert_eq!(actual_owner.as_deref(), owner);
+            assert_eq!(actual_admission, admission);
+        }
+        assert!(
+            store
+                .load_owned_snapshot(&a.session_id, "owner-b")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .load_snapshot_with_persisted_owner_and_admission(
+                    &SessionId::new("missing").unwrap()
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
 }

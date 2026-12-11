@@ -64,6 +64,7 @@ async fn close_preserves_home_kept_error() {
                 default_vendor: Vendor::Codex,
                 default_config: config(),
                 permission_cancel_grace: Duration::from_millis(250),
+                allowed_tool_kinds: Default::default(),
             },
             pipe_capacity: 32,
             clock: Arc::new(SystemClock),
@@ -156,9 +157,12 @@ async fn overlapping_permissions_leave_at_most_one_silent_request() {
         v2: false,
         clock: Arc::new(SystemClock),
         cancel_grace: Duration::from_millis(30),
+        allowed_tool_kinds: ["read".to_owned()].into_iter().collect(),
     };
     let first = bridge("one");
     let second = bridge("two");
+    assert!(first.allows_tool_kind("read"));
+    assert!(!first.allows_tool_kind("edit"));
     let first_cancel = CancellationToken::new();
     let second_cancel = CancellationToken::new();
     let first_future = first.request_permission(first_cancel.clone(), permission_prompt());

@@ -2,15 +2,25 @@
 //!
 //! This module only plans a wave. It does not dispatch children or publish a join.
 
-use std::collections::{BTreeSet, HashSet};
+pub mod change_evidence;
+mod child_initial;
+pub(super) mod concurrent;
+pub mod dependencies;
+mod dispatch;
+pub mod external;
+mod items;
+pub mod policy;
+pub mod step_outputs;
+pub use child_initial::local_child_initial;
+pub use dependencies::plan_local_wave;
+pub use dispatch::local_journal_wave;
 
-use noko_workflow::fanout::{
-    Branch, FanoutDeclaration, FanoutError, extract_context, extract_items, extract_pointer,
-    select_wave, validate_declaration,
-};
+use std::collections::HashSet;
+
+use noko_workflow::fanout::{FanoutDeclaration, FanoutError, extract_context};
 use serde_json::Value;
 
-const MAX_BRANCHES: usize = 10_000;
+const MAX_BRANCHES: usize = 256;
 const MAX_INPUT_BYTES: usize = 16_000_000;
 
 /// A selected item, retaining its original position in the input array.
@@ -19,6 +29,8 @@ pub struct PlannedBranch {
     pub index: usize,
     pub id: String,
     pub item: Value,
+    pub depends_on: Vec<String>,
+    pub pre_completed_depends_on: Vec<String>,
 }
 
 /// An immutable selection. The caller must persist it before running any branch.
@@ -28,6 +40,7 @@ pub struct FanoutWave {
     pub branches: Vec<PlannedBranch>,
     pub context: Option<Value>,
     pub concurrency: usize,
+    pub completed_branch_ids_digest: Option<String>,
 }
 
 /// A declaration or input that cannot be planned safely.
@@ -39,6 +52,14 @@ pub enum WaveError {
     InputBound,
     #[error("fanout branch identities or dependencies are ambiguous")]
     AmbiguousBranches,
+    #[error("fanout branch input conflicts with existing variables")]
+    InvalidBranchInput,
+    #[error("fanout step output is unknown")]
+    UnknownStepOutput,
+    #[error("declared fanout step output is missing")]
+    MissingStepOutput,
+    #[error("included fanout step outputs exceed 1 MiB")]
+    StepOutputsTooLarge,
     #[error("fanout concurrency limit must be positive")]
     InvalidConcurrency,
 }
@@ -67,106 +88,44 @@ pub fn plan_wave(
     input: &Value,
     max_concurrency: usize,
 ) -> Result<FanoutWave, WaveError> {
-    validate_declaration(declaration)?;
+    let graph = dependencies::plan_graph(declaration, input)?;
+    let selected: HashSet<_> = dependencies::ready(&graph, &Default::default())
+        .into_iter()
+        .collect();
+    make_wave(declaration, input, max_concurrency, graph, Some(&selected))
+}
+
+fn make_wave(
+    declaration: &FanoutDeclaration,
+    input: &Value,
+    max_concurrency: usize,
+    graph: dependencies::PinnedGraph,
+    selected: Option<&HashSet<String>>,
+) -> Result<FanoutWave, WaveError> {
     if max_concurrency == 0 {
         return Err(WaveError::InvalidConcurrency);
-    }
-    serde_json::to_writer(&mut Budget(MAX_INPUT_BYTES), input)
-        .map_err(|_| WaveError::InputBound)?;
-    let items = extract_items(
-        input,
-        declaration
-            .items_from
-            .as_deref()
-            .ok_or(FanoutError::MissingDeclaration)?,
-    )?;
-    if items.len() > MAX_BRANCHES {
-        return Err(WaveError::InputBound);
     }
     let context = declaration
         .context_from
         .as_deref()
         .map(|p| extract_context(input, p).cloned())
         .transpose()?;
-    let mut completed = BTreeSet::new();
-    let graph = if let Some(deps) = &declaration.dependencies {
-        if !declaration.branches.is_empty() {
-            return Err(WaveError::AmbiguousBranches);
-        }
-        if let Some(pointer) = &deps.completed_branch_ids_from {
-            for id in extract_items(input, pointer)? {
-                let id = id
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .ok_or(WaveError::AmbiguousBranches)?;
-                if !completed.insert(id.to_owned()) {
-                    return Err(WaveError::AmbiguousBranches);
-                }
-            }
-        }
-        items
-            .iter()
-            .map(|item| {
-                let id = extract_pointer(item, &deps.branch_id_from)?
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .ok_or(WaveError::AmbiguousBranches)?
-                    .to_owned();
-                let depends_on = extract_items(item, &deps.depends_on_from)?
-                    .iter()
-                    .map(|value| {
-                        value
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .ok_or(WaveError::AmbiguousBranches)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                if depends_on.iter().collect::<HashSet<_>>().len() != depends_on.len() {
-                    return Err(WaveError::AmbiguousBranches);
-                }
-                Ok(Branch { id, depends_on })
-            })
-            .collect::<Result<Vec<_>, WaveError>>()?
-    } else if declaration.branches.is_empty() {
-        (0..items.len())
-            .map(|index| Branch {
-                id: index.to_string(),
-                depends_on: Vec::new(),
-            })
-            .collect()
-    } else {
-        if declaration.branches.len() != items.len() {
-            return Err(WaveError::AmbiguousBranches);
-        }
-        declaration.branches.clone()
-    };
-    let ids: HashSet<_> = graph.iter().map(|branch| &branch.id).collect();
-    if graph.iter().any(|branch| {
-        branch.id.is_empty()
-            || branch.id.len() > 1024
-            || branch.depends_on.iter().collect::<HashSet<_>>().len() != branch.depends_on.len()
-    }) || completed.iter().any(|id| !ids.contains(id))
-    {
-        return Err(WaveError::AmbiguousBranches);
-    }
-    let selected: HashSet<_> = select_wave(&graph, &completed)?.into_iter().collect();
     let branches: Vec<_> = graph
+        .branches
         .into_iter()
-        .zip(items)
-        .enumerate()
-        .filter_map(|(index, (branch, item))| {
-            selected.contains(&branch.id).then(|| PlannedBranch {
-                index,
-                id: branch.id,
-                item: item.clone(),
-            })
+        .filter(|b| selected.is_none_or(|ids| ids.contains(&b.id)))
+        .map(|b| PlannedBranch {
+            index: b.index,
+            id: b.id,
+            item: b.item,
+            depends_on: b.depends_on,
+            pre_completed_depends_on: b.pre_completed_depends_on,
         })
         .collect();
     let declared = declaration
         .concurrency
         .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(usize::MAX);
+        .unwrap_or(1);
     let concurrency = branches.len().max(1).min(declared).min(max_concurrency);
     let group_id = declaration
         .group_id
@@ -180,80 +139,7 @@ pub fn plan_wave(
         branches,
         context,
         concurrency,
-    })
-}
-
-/// Convert a planned wave into concrete immutable local journal reservations.
-/// Pin this result before reserving branches; retain the same value on replay.
-pub fn local_journal_wave(
-    wave: &FanoutWave,
-    parent: &noko_session::SessionId,
-    execution: &noko_session::ExecutionId,
-    join: &noko_workflow::model::StepId,
-    entry: &noko_workflow::model::StepId,
-    input: &Value,
-) -> Result<noko_session::LocalFanoutWave, noko_session::StoreError> {
-    let branches = wave
-        .branches
-        .iter()
-        .map(|branch| {
-            let branch_id = format!("{}:{}{}", wave.group_id.len(), wave.group_id, branch.id);
-            let key = noko_session::InvocationKey::derive(parent, execution, &branch_id);
-            let child_session_id = noko_session::SessionId::new(format!("fanout-{}", key.0))
-                .map_err(|_| noko_session::StoreError::InvalidId)?;
-            Ok(noko_session::LocalFanoutBranch {
-                index: branch.index,
-                item: branch.item.clone(),
-                reservation: noko_session::NestedReservation {
-                    key,
-                    parent_session_id: parent.clone(),
-                    source_step_execution_id: execution.clone(),
-                    branch_id,
-                    kind: noko_session::NestedInvocationKind::Fanout,
-                    child_session_id,
-                    metadata: serde_json::json!({"groupId": wave.group_id, "index": branch.index}),
-                },
-            })
-        })
-        .collect::<Result<Vec<_>, noko_session::StoreError>>()?;
-    Ok(noko_session::LocalFanoutWave {
-        execution: execution.clone(),
-        group: wave.group_id.clone(),
-        join: join.clone(),
-        entry: entry.clone(),
-        input: input.clone(),
-        context: wave.context.clone(),
-        branches,
-    })
-}
-
-/// Construct the same initial child snapshot on every admission replay.
-pub(super) fn local_child_initial(
-    parent: &noko_session::SessionSnapshot,
-    wave: &noko_session::LocalFanoutWave,
-    branch: &noko_session::LocalFanoutBranch,
-) -> Result<noko_session::SessionSnapshot, noko_session::StoreError> {
-    let started_at = parent
-        .executions
-        .iter()
-        .find(|e| e.execution_id == wave.execution)
-        .ok_or(noko_session::StoreError::InvocationConflict)?
-        .started_at;
-    Ok(noko_session::SessionSnapshot {
-        session_id: branch.reservation.child_session_id.clone(),
-        root_session_id: parent.root_session_id.clone(),
-        parent_session_id: Some(parent.session_id.clone()),
-        workflow_id: parent.workflow_id.clone(),
-        status: noko_session::SessionStatus::Created,
-        failure_kind: None,
-        current_step_id: Some(wave.entry.clone()),
-        created_at: started_at,
-        updated_at: started_at,
-        executions: Vec::new(),
-        messages: Vec::new(),
-        variables: serde_json::json!({"fanout": {"groupId": wave.group, "index": branch.index, "item": branch.item, "context": wave.context}}),
-        recovery_lineage: None,
-        metadata: serde_json::json!({}),
+        completed_branch_ids_digest: graph.completed_branch_ids_digest,
     })
 }
 
@@ -310,7 +196,7 @@ mod tests {
             local_journal_wave(&wave, &parent, &execution, &join, &join, &json!({})).unwrap();
         assert_eq!(
             planned,
-            local_journal_wave(&wave, &parent, &execution, &join, &join, &json!({})).unwrap()
+            local_journal_wave(&wave, &parent, &execution, &join, &join, &json!({}),).unwrap()
         );
         assert_eq!(planned.branches[0].item, json!("x"));
         assert_eq!(planned.branches[1].index, 1);

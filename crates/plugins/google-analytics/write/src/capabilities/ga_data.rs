@@ -1,0 +1,48 @@
+use super::{ApiService, MutationSpec};
+
+pub const SPECS: &[MutationSpec] = &[
+    MutationSpec {
+        field: "gaCreateAudienceExport",
+        service: ApiService::AnalyticsDataV1Beta,
+        http_method: "POST",
+        path_template: "{parent}/audienceExports",
+        body_arg: Some("body"),
+        update_mask_arg: None,
+        query_params: &[],
+        required_args: &["parent", "body"],
+        supported: true,
+    },
+    MutationSpec {
+        field: "gaCreateAudienceList",
+        service: ApiService::AnalyticsDataV1Alpha,
+        http_method: "POST",
+        path_template: "{parent}/audienceLists",
+        body_arg: Some("body"),
+        update_mask_arg: None,
+        query_params: &[],
+        required_args: &["parent", "body"],
+        supported: true,
+    },
+    MutationSpec {
+        field: "gaCreateRecurringAudienceList",
+        service: ApiService::AnalyticsDataV1Alpha,
+        http_method: "POST",
+        path_template: "{parent}/recurringAudienceLists",
+        body_arg: Some("body"),
+        update_mask_arg: None,
+        query_params: &[],
+        required_args: &["parent", "body"],
+        supported: true,
+    },
+    MutationSpec {
+        field: "gaCreateReportTask",
+        service: ApiService::AnalyticsDataV1Alpha,
+        http_method: "POST",
+        path_template: "{parent}/reportTasks",
+        body_arg: Some("body"),
+        update_mask_arg: None,
+        query_params: &[],
+        required_args: &["parent", "body"],
+        supported: true,
+    },
+];

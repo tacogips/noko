@@ -52,7 +52,7 @@ impl TikTokExecutor {
 
     /// Construct an isolated loopback transport for offline integration tests.
     pub fn loopback_for_testing(origin: &str) -> Result<Self, TikTokError> {
-        let url = url::Url::parse(origin)
+        let url = noko_httpx::validate_endpoint(origin)
             .map_err(|_| TikTokError::InvalidArgument("invalid loopback origin".into()))?;
         let valid_ip = url
             .host_str()
@@ -259,7 +259,7 @@ impl TikTokExecutor {
                         continue;
                     }
                     return Err(TikTokError::TransportFailure(
-                        redact.scrub(&error.to_string()),
+                        redact.scrub(&error.to_string())?,
                     ));
                 }
             };
@@ -289,7 +289,7 @@ impl TikTokExecutor {
                 other => {
                     let (cause, message) = match other {
                         Err(_) => (Cause::Timeout, "request deadline exceeded".to_owned()),
-                        Ok(Err(error)) => (error_cause(&error), redact.scrub(&error.to_string())),
+                        Ok(Err(error)) => (error_cause(&error), redact.scrub(&error.to_string())?),
                         Ok(Ok(_)) => unreachable!(),
                     };
                     let class = retry::classify(Stage::ResponseReading, cause);
@@ -327,26 +327,14 @@ impl TikTokExecutor {
     }
 }
 
-fn scrub_value(value: Value, redact: &Redactor) -> Value {
-    match value {
-        Value::String(value) => Value::String(redact.scrub(&value)),
-        Value::Array(values) => Value::Array(
-            values
-                .into_iter()
-                .map(|value| scrub_value(value, redact))
-                .collect(),
-        ),
-        Value::Object(values) => Value::Object(
-            values
-                .into_iter()
-                .map(|(key, value)| (redact.scrub(&key), scrub_value(value, redact)))
-                .collect(),
-        ),
-        other => other,
-    }
+fn scrub_value(value: Value, redact: &Redactor) -> Result<Value, TikTokError> {
+    let serialized = serde_json::to_string(&value)
+        .map_err(|_| TikTokError::InvalidResponse("invalid JSON".into()))?;
+    let output = redact.scrub_json(&serialized)?;
+    serde_json::from_str(&output).map_err(|_| TikTokError::InvalidResponse("invalid JSON".into()))
 }
 
-fn classify_transport(error: &HttpxError) -> (retry::Class, bool) {
+pub(crate) fn classify_transport(error: &HttpxError) -> (retry::Class, bool) {
     let HttpxError::Transport { failure, source } = error else {
         return (retry::Class::UnknownPermanent, false);
     };
@@ -395,7 +383,7 @@ fn error_cause(source: &(dyn std::error::Error + 'static)) -> Cause {
     cause
 }
 
-fn decode_envelope(
+pub(crate) fn decode_envelope(
     status: u16,
     value: Value,
     redact: &Redactor,
@@ -405,7 +393,7 @@ fn decode_envelope(
             .get("request_id")
             .and_then(Value::as_str)
             .unwrap_or(""),
-    );
+    )?;
     let code = value
         .get("code")
         .and_then(Value::as_i64)
@@ -416,7 +404,7 @@ fn decode_envelope(
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("provider rejected request"),
-        );
+        )?;
         return Err(TikTokError::ProviderFailure {
             message,
             request_id: id,
@@ -426,10 +414,24 @@ fn decode_envelope(
         .get("data")
         .cloned()
         .ok_or_else(|| TikTokError::InvalidResponse("missing data".into()))?;
-    Ok((scrub_value(data, redact), id))
+    Ok((scrub_value(data, redact)?, id))
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scrub_value_encoded_and_marker_fails_closed() {
+        let mut redactor = super::Redactor::default();
+        redactor.add("a/b".into());
+        let input = serde_json::json!({"values": ["before a/b after", "a%2Fb"]});
+        let once = super::scrub_value(input, &redactor).expect("safe JSON");
+        assert!(!once.to_string().contains("a%2Fb"));
+        let mut unsafe_redactor = super::Redactor::default();
+        unsafe_redactor.add("REDACTED".into());
+        assert!(
+            super::scrub_value(serde_json::json!({"value":"REDACTED"}), &unsafe_redactor).is_err()
+        );
+    }
+
     use super::*;
     use serde_json::json;
     #[tokio::test]
@@ -622,6 +624,8 @@ mod tests {
         ));
         for invalid in [
             "http://example.com:1234/",
+            "http://@127.0.0.1:1234/",
+            "http://127.0.0.1:1234/#fragment",
             "https://127.0.0.1:1234/",
             "http://127.0.0.1:1234/other/",
             "http://127.0.0.1:1234/?x=1",
@@ -754,22 +758,17 @@ mod tests {
     fn success_and_failure_redact_credentials_and_request_ids() {
         let mut redact = Redactor::default();
         redact.add("a+b c".into());
-        let (data, id) = decode_envelope(
+        let result = decode_envelope(
             200,
             json!({"code":0,"data":{"value":"a+b c"},"request_id":"a%2Bb%20c"}),
             &redact,
-        )
-        .unwrap();
-        assert_eq!(data["value"], "[REDACTED]");
-        assert_eq!(id, "[REDACTED]");
-        let err = decode_envelope(
+        );
+        assert!(matches!(result, Err(TikTokError::Redaction(_))));
+        let result = decode_envelope(
             400,
             json!({"code":1,"message":"a+b c","request_id":"a%2Bb+c"}),
             &redact,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, TikTokError::ProviderFailure { message, request_id } if message == "[REDACTED]" && request_id == "[REDACTED]")
         );
+        assert!(matches!(result, Err(TikTokError::Redaction(_))));
     }
 }

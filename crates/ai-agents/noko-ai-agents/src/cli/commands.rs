@@ -1,9 +1,8 @@
 use super::CliIo;
 use crate::{
-    core::{EnvMap, RetryPolicy, Vendor},
+    core::{EnvMap, Vendor},
     driver::httpturn::StreamingHttpTransport,
     utilities::{
-        decisions::{DecisionKind, DecisionRequest, decide},
         models::{ListModelsRequest, PricingMode, list_models},
         transcription::{TranscriptionRequest, transcribe},
         usage::subscription_usage,
@@ -71,6 +70,7 @@ pub(super) async fn run(
                 "protocol-version",
                 "provider",
                 "request-stdin",
+                "route",
                 "test-loopback",
                 "model",
                 "prompt",
@@ -92,8 +92,17 @@ pub(super) async fn run(
         }
         values.insert(key, value);
     }
-    if command == "decide" && values.contains_key("provider") {
-        return super::typesafe::run(&values, env, io, cancel, transport).await;
+    if command == "decide" {
+        return match values.get("provider").map(String::as_str) {
+            Some("typesafe") => super::typesafe::run(&values, env, io, cancel, transport).await,
+            Some("openrouter") => {
+                super::openrouter_decisions::run(&values, env, io, cancel, transport).await
+            }
+            _ => {
+                let _ = io.stderr.write_all(b"UsageError: use --provider openrouter --request-stdin true; legacy decide flags no longer apply\n").await;
+                2
+            }
+        };
     }
     if values.contains_key("request-stdin") || values.contains_key("test-loopback") {
         let _ = io
@@ -121,50 +130,10 @@ pub(super) async fn run(
         .get("protocol-version")
         .map(String::as_str)
         .unwrap_or("1.0");
-    let decision_kind = if command == "decide" {
-        match values.get("kind").map(String::as_str).unwrap_or("noul") {
-            "noul" => DecisionKind::Noul,
-            "choice" => match values.get("options") {
-                Some(options) if !options.is_empty() => DecisionKind::Choice {
-                    options: options.split(',').map(str::to_owned).collect(),
-                },
-                _ => {
-                    let _ = io
-                        .stderr
-                        .write_all(b"UsageError: choice requires --options\n")
-                        .await;
-                    return 2;
-                }
-            },
-            "score" => match (
-                values.get("min").and_then(|v| v.parse().ok()),
-                values.get("max").and_then(|v| v.parse().ok()),
-            ) {
-                (Some(min), Some(max)) => DecisionKind::Score { min, max },
-                _ => {
-                    let _ = io
-                        .stderr
-                        .write_all(b"UsageError: score requires --min and --max\n")
-                        .await;
-                    return 2;
-                }
-            },
-            _ => {
-                let _ = io
-                    .stderr
-                    .write_all(b"UsageError: invalid decision kind\n")
-                    .await;
-                return 2;
-            }
-        }
-    } else {
-        DecisionKind::Noul
-    };
     let result:Result<Value,String>=match command {
         "subscription-usage"=>subscription_usage(vendor,version,values.get("executable").map(String::as_str),&env,clock.clone(),cancel.clone()).await.map(|u| json!({"vendor":u.vendor.as_str(),"status":u.status,"limitHit":u.limit_hit,"nextResetAt":u.next_reset_at,"windows":u.windows.iter().map(|w| json!({"kind":match w.kind { crate::utilities::usage::UsageWindowKind::FiveHour=>"fiveHour",crate::utilities::usage::UsageWindowKind::Weekly=>"weekly",crate::utilities::usage::UsageWindowKind::Other(_)=>"other"},"minutes":w.minutes,"utilizationPct":w.utilization_pct,"resetsAt":w.resets_at,"limitHit":w.limit_hit})).collect::<Vec<_>>() })).map_err(|e|e.to_string()),
         "models"=>{ let pricing_mode=match values.get("pricing").map(String::as_str).unwrap_or("auto") {"auto"=>PricingMode::Auto,"offline"=>PricingMode::Offline,"off"=>PricingMode::Off,_=>{let _=io.stderr.write_all(b"UsageError: invalid pricing mode\n").await;return 2;}}; list_models(ListModelsRequest{vendor,protocol_version:version.into(),base_url:values.get("base-url").cloned(),api_key_env:values.get("api-key-env").cloned(),pricing_mode,env},transport.as_ref(),clock.as_ref(),&cancel).await.map(|models|json!(models.iter().map(|m|json!({"id":m.id,"displayName":m.display_name,"contextWindow":m.context_window,"pricing":m.pricing.as_ref().map(|p|json!({"inputPerMillionUsd":p.input_per_million_usd,"outputPerMillionUsd":p.output_per_million_usd,"source":p.source}))})).collect::<Vec<_>>())).map_err(|e|e.to_string()) },
         "transcribe"=>{ let Some(path)=values.get("audio") else { let _=io.stderr.write_all(b"UsageError: --audio is required\n").await; return 2; }; transcribe(TranscriptionRequest{vendor,protocol_version:version.into(),timeout:Duration::from_secs(60),audio_path:path.into(),mime_type:values.get("mime-type").cloned().unwrap_or_else(||"audio/wav".into()),model:values.get("model").cloned(),base_url:values.get("base-url").cloned(),api_key_env:values.get("api-key-env").cloned(),env},transport.as_ref(),clock.as_ref(),&cancel).await.map(|t|json!({"text":t.text})).map_err(|e|e.to_string()) },
-        "decide"=>{ let (Some(model),Some(prompt))=(values.get("model"),values.get("prompt")) else {let _=io.stderr.write_all(b"UsageError: --model and --prompt are required\n").await;return 2;}; decide(DecisionRequest{protocol_version:version.into(),model:model.clone(),prompt:prompt.clone(),kind:decision_kind,base_url:values.get("base-url").cloned(),api_key_env:values.get("api-key-env").cloned(),safe_method:false,retry:RetryPolicy{max_attempts:1,initial_delay_ms:0,max_delay_ms:0},env},transport.as_ref(),clock.as_ref(),&cancel).await.map(|d|d.value).map_err(|e|e.to_string()) },
         _=>return 2,
     };
     match result {

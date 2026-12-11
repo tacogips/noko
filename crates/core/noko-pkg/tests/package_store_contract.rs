@@ -74,6 +74,7 @@ fn install_at_lockfile_size(excess: usize) {
             version: Some(String::new()),
             kind: PackageKind::Plugin,
             registry: None,
+            branch: None,
             integrity: None,
             checksum: None,
             checksum_algorithm: None,
@@ -91,6 +92,7 @@ fn install_at_lockfile_size(excess: usize) {
     let short = plan_upsert(
         &prior,
         &[Candidate {
+            registry: None,
             inspection: materialized.inspection(),
             source: materialized.source().clone(),
             expected_digest,
@@ -258,6 +260,7 @@ fn locked_replay_staging_rejects_drift_and_preserves_live_state() {
     fs::write(source.join("payload"), b"trusted").unwrap();
     let materialized = materialize::source(&source, &base, None).unwrap();
     let candidates = [Candidate {
+        registry: None,
         inspection: materialized.inspection(),
         source: materialized.source().clone(),
         branch: None,
@@ -363,6 +366,7 @@ fn installed_integrity_locked_replay() {
     let lock = plan_upsert(
         &LockFile::default(),
         &[Candidate {
+            registry: None,
             inspection: trusted.inspection(),
             source: trusted.source().clone(),
             branch: None,
@@ -727,6 +731,7 @@ fn public_legacy_replay_keeps_exact_bytes_then_changed_update_writes_canonical()
     let plan = plan_upsert(
         &LockFile::default(),
         &[Candidate {
+            registry: None,
             inspection: first.inspection(),
             source: first.source().clone(),
             branch: None,

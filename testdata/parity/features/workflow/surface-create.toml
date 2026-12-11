@@ -1,0 +1,58 @@
+id = "feat-surface-workflow-create-9650e1d4"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/workflow"
+mocks = []
+normalize = []
+
+[env]
+HOME = "${home}"
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "register", "${fixture}/${product}/synthetic-worker", "--mutable", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "create", "synthetic-copy", "--source", "synthetic-worker", "--destination", "${fixture}"]
+args_noko = ["workflow", "create", "synthetic-copy", "--source", "synthetic-worker", "--destination", "${fixture}/synthetic-copy"]
+difference = "DIFF-WORKFLOW-CREATE-DESTINATION"
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["workflow", "inspect", "synthetic-copy", "--workflow-definition-dir", "${fixture}", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+paths = ["synthetic-copy/**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/2/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/3/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/3/events/0/entryStepId"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 4

@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 use std::path::{Path, PathBuf};
 
 use noko_fsafe::Container;
@@ -22,8 +25,9 @@ impl<R: ProcessRunner> ExternalEngine<R> {
         binary: PathBuf,
         temporary_directory: PathBuf,
         runner: R,
+        allowlist: &[PathBuf],
     ) -> Result<Self, ErrorKind> {
-        if !binary.is_absolute() || !temporary_directory.is_absolute() {
+        if !is_operator_path(&binary, allowlist) || !temporary_directory.is_absolute() {
             return Err(ErrorKind::InvalidArgument);
         }
         Ok(Self {
@@ -160,9 +164,9 @@ fn format_name(format: Format) -> &'static str {
     }
 }
 
-/// Returns whether a configured executable is an absolute path; no PATH lookup is performed.
-pub fn is_operator_path(path: &Path) -> bool {
-    path.is_absolute()
+/// Returns whether an absolute executable is explicitly allowlisted.
+pub fn is_operator_path(path: &Path, allowlist: &[PathBuf]) -> bool {
+    path.is_absolute() && allowlist.iter().any(|allowed| allowed == path)
 }
 
 #[cfg(test)]
@@ -221,8 +225,13 @@ mod tests {
         let runner = Mock {
             seen: Mutex::new(Vec::new()),
         };
-        let engine =
-            ExternalEngine::new("/operator/anydoc".into(), temp.path().into(), runner).unwrap();
+        let engine = ExternalEngine::new(
+            "/operator/anydoc".into(),
+            temp.path().into(),
+            runner,
+            &["/operator/anydoc".into()],
+        )
+        .unwrap();
         assert_eq!(
             engine
                 .convert(b"validated", Format::Csv, CancellationToken::new())
@@ -233,10 +242,103 @@ mod tests {
         assert_eq!(engine.runner.seen.lock().unwrap().len(), 2);
     }
 
+    enum FailureMode {
+        Exit,
+        Malformed,
+        Cancelled,
+        Pending,
+    }
+
+    struct FailingRunner(FailureMode);
+    impl ProcessRunner for FailingRunner {
+        fn run<'a>(
+            &'a self,
+            spec: CommandSpec,
+            cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<RunResult, ProcrunError>> + Send + 'a>> {
+            Box::pin(async move {
+                if spec.args == ["--version"] {
+                    return Ok(RunResult {
+                        stdout: b"1.2.3 (anydoc 1.2.3)".to_vec(),
+                        ..RunResult::default()
+                    });
+                }
+                assert_eq!(std::fs::read(&spec.args[1]).unwrap(), b"validated");
+                match self.0 {
+                    FailureMode::Exit => Ok(RunResult {
+                        exit_code: 1,
+                        ..RunResult::default()
+                    }),
+                    FailureMode::Malformed => Ok(RunResult {
+                        stdout: b"invalid json".to_vec(),
+                        ..RunResult::default()
+                    }),
+                    FailureMode::Cancelled => {
+                        cancel.cancelled().await;
+                        Err(ProcrunError::Cancelled)
+                    }
+                    FailureMode::Pending => std::future::pending().await,
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cleans_container_on_failure_and_cancellation() {
+        for (mode, expected) in [
+            (FailureMode::Exit, ErrorKind::Io),
+            (FailureMode::Malformed, ErrorKind::Malformed),
+            (FailureMode::Cancelled, ErrorKind::Io),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let engine = ExternalEngine::new(
+                "/operator/anydoc".into(),
+                temp.path().into(),
+                FailingRunner(mode),
+                &["/operator/anydoc".into()],
+            )
+            .unwrap();
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            assert_eq!(
+                engine.convert(b"validated", Format::Csv, cancel).await,
+                Err(expected)
+            );
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn cleans_container_when_conversion_future_is_dropped() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = ExternalEngine::new(
+            "/operator/anydoc".into(),
+            temp.path().into(),
+            FailingRunner(FailureMode::Pending),
+            &["/operator/anydoc".into()],
+        )
+        .unwrap();
+        {
+            let future = engine.convert(b"validated", Format::Csv, CancellationToken::new());
+            tokio::pin!(future);
+            tokio::select! {
+                _ = &mut future => panic!("conversion unexpectedly finished"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {},
+            }
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+        }
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
     #[test]
     fn version_and_absolute_path_are_required() {
         assert!(valid_version("1.2.3 (anydoc 1.2.3)\n"));
         assert!(!valid_version("1.2.3 (anydoc 2.0.0)"));
-        assert!(!is_operator_path(Path::new("anydoc")));
+        assert!(!is_operator_path(Path::new("anydoc"), &["anydoc".into()]));
+        assert!(!is_operator_path(Path::new("/unlisted/tool"), &[]));
+        assert!(is_operator_path(
+            Path::new("/operator/anydoc"),
+            &["/operator/anydoc".into()]
+        ));
     }
 }

@@ -16,6 +16,7 @@ pub enum CrashPoint {
     AfterStagingWrite,
     AfterCommitRecord,
     AfterPublishBeforeCleanup,
+    AfterLinkBeforeUnlink,
 }
 /// Observes operations and may inject a failure before an operation is attempted.
 pub trait SyncTraceHook: Send + Sync {
@@ -65,6 +66,24 @@ impl PosixCommitOps {
     }
     /// Write and publish one leaf below the pinned directory.
     pub fn commit(&self, parent: impl AsFd, leaf: &str, bytes: &[u8]) -> Result<(), BackendError> {
+        self.commit_inner(parent, leaf, bytes, false)
+    }
+    /// Publish only if the destination does not exist.
+    pub fn commit_new(
+        &self,
+        parent: impl AsFd,
+        leaf: &str,
+        bytes: &[u8],
+    ) -> Result<(), BackendError> {
+        self.commit_inner(parent, leaf, bytes, true)
+    }
+    fn commit_inner(
+        &self,
+        parent: impl AsFd,
+        leaf: &str,
+        bytes: &[u8],
+        create_only: bool,
+    ) -> Result<(), BackendError> {
         if !noko_fsafe::valid_rel(leaf) || leaf.contains('/') {
             return Err(BackendError::InvalidObjectKey);
         }
@@ -112,9 +131,22 @@ impl PosixCommitOps {
                 return Err(error);
             }
             self.hook.on_event(SyncEvent::PublishRename)?;
-            fs::renameat(&parent, temp.as_str(), &parent, leaf)
-                .map_err(|_| BackendError::Internal)?;
-            published = true;
+            if create_only {
+                fs::linkat(&parent, temp.as_str(), &parent, leaf, AtFlags::empty())
+                    .map_err(link_error)?;
+                published = true;
+                if let Err(error) = self.hook.on_crash_point(CrashPoint::AfterLinkBeforeUnlink) {
+                    crashed = true;
+                    return Err(error);
+                }
+                if let Err(error) = fs::unlinkat(&parent, temp.as_str(), AtFlags::empty()) {
+                    eprintln!("S3 committed object staging cleanup failed: {error}");
+                }
+            } else {
+                fs::renameat(&parent, temp.as_str(), &parent, leaf)
+                    .map_err(|_| BackendError::Internal)?;
+                published = true;
+            }
             if let Err(error) = self
                 .hook
                 .on_crash_point(CrashPoint::AfterPublishBeforeCleanup)
@@ -135,5 +167,36 @@ impl PosixCommitOps {
             let _ = fs::unlinkat(&parent, record.as_str(), AtFlags::empty());
         }
         result
+    }
+}
+
+fn link_error(error: rustix::io::Errno) -> BackendError {
+    if error == rustix::io::Errno::EXIST {
+        BackendError::PreconditionFailed
+    } else if error == rustix::io::Errno::PERM || error == rustix::io::Errno::NOTSUP {
+        BackendError::Unsupported
+    } else {
+        BackendError::Internal
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_hard_links_are_reported_clearly() {
+        assert_eq!(
+            link_error(rustix::io::Errno::PERM),
+            BackendError::Unsupported
+        );
+        assert_eq!(
+            link_error(rustix::io::Errno::NOTSUP),
+            BackendError::Unsupported
+        );
+        assert_eq!(
+            link_error(rustix::io::Errno::EXIST),
+            BackendError::PreconditionFailed
+        );
     }
 }

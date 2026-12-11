@@ -21,6 +21,7 @@ async fn v2_held_prompts_settle_in_fifo_order() {
                 default_vendor: Vendor::Codex,
                 default_config: config(),
                 permission_cancel_grace: Duration::from_millis(30),
+                allowed_tool_kinds: Default::default(),
             },
             pipe_capacity: 32,
             clock: Arc::new(SystemClock),

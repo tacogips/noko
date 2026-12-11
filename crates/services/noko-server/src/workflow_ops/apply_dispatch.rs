@@ -19,19 +19,19 @@ pub(crate) struct ApplyPort<'a> {
     #[cfg(test)]
     pub fence_hook: &'a (dyn Fn(bool) + Send + Sync),
 }
-fn hash(bytes: &[u8]) -> String {
+pub(super) fn hash(bytes: &[u8]) -> String {
     let mut value = String::new();
     for byte in ring::digest::digest(&ring::digest::SHA256, bytes).as_ref() {
         let _ = write!(value, "{byte:02x}");
     }
     value
 }
-fn value_hash(value: &Value) -> Result<String, AdapterError> {
+pub(super) fn value_hash(value: &Value) -> Result<String, AdapterError> {
     Ok(hash(
         &serde_json::to_vec(value).map_err(|_| unauthorized())?,
     ))
 }
-fn operation(intent: &DefinitionApplyIntent) -> PinOperation {
+pub(super) fn operation(intent: &DefinitionApplyIntent) -> PinOperation {
     PinOperation {
         operation_id: intent.operation_id.clone(),
         owner: intent.owner.clone(),
@@ -45,7 +45,7 @@ fn operation(intent: &DefinitionApplyIntent) -> PinOperation {
         new_revision: intent.new_revision.clone(),
     }
 }
-fn committed(
+pub(super) fn committed(
     service: &RegistryService,
     intent: &DefinitionApplyIntent,
     workflow: &str,
@@ -270,74 +270,110 @@ pub(super) fn execute(
                 proposal_sha256: proposal_sha256.clone(),
                 request_sha256: request_sha256.clone(),
             };
-            let record = store
-                .begin_definition_apply(&intent)
-                .map_err(|_| unauthorized())?;
-            if matches!(
-                record.settlement,
-                Some(DefinitionApplySettlement::Rejected { .. })
-            ) {
-                return Err(unauthorized());
-            }
-            let op = operation(&intent);
-            if record.fence.is_some()
-                || committed(port.service, &intent, context.workflow_id.as_str())?.is_some()
-            {
-                return Err(unauthorized());
-            }
-            let receipt = port
-                .service
-                .update_definition_for_pin_with_receipt_fenced(
-                    &source,
-                    &op,
-                    query,
-                    &|id| (port.active)(id),
-                    &|current| {
-                        if current
-                            .authored_files
-                            .get("workflow.json")
-                            .map(String::as_bytes)
-                            != Some(raw)
-                        {
-                            return Err(MutableError::RegistryConflict);
-                        }
-                        Ok(replacement.to_vec())
-                    },
-                    &|transaction_id, operation| {
-                        #[cfg(test)]
-                        (port.fence_hook)(false);
-                        if request.cancel.is_cancelled() || operation != &op {
-                            return Err(MutableError::RegistryConflict);
-                        }
-                        store
-                            .fence_definition_apply(&intent, transaction_id)
-                            .map_err(|_| MutableError::RegistryConflict)?;
-                        #[cfg(test)]
-                        (port.fence_hook)(true);
-                        Ok(())
-                    },
-                )
-                .map_err(|_| unauthorized())?;
-            if receipt.operation != op
-                || receipt.workflow_id != context.workflow_id.as_str()
-                || receipt.transaction_id.is_empty()
-                || receipt.after.is_empty()
-            {
-                return Err(unauthorized());
-            }
-            store
-                .settle_fenced_definition_apply(
-                    &intent,
-                    &receipt.transaction_id,
-                    &DefinitionApplySettlement::Committed {
-                        new_revision: intent.new_revision.clone(),
-                    },
-                )
-                .map_err(|_| unauthorized())?;
-            Ok(intent.new_revision)
+            publish_fenced(
+                port,
+                store,
+                &intent,
+                &source,
+                query,
+                raw,
+                replacement,
+                context.workflow_id.as_str(),
+                &request.cancel,
+            )
+            .map_err(|_| unauthorized())
         },
     )?;
     Ok(NodeOutcome { output })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn publish_fenced(
+    port: &ApplyPort<'_>,
+    store: &noko_store_sqlite::SqliteStore,
+    intent: &DefinitionApplyIntent,
+    source: &WorkflowSourcePin,
+    query: &noko_registry::catalog::WorkflowQuery,
+    raw: &[u8],
+    replacement: &[u8],
+    workflow_id: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<String, AdapterError> {
+    let record = store
+        .begin_definition_apply(intent)
+        .map_err(|_| unauthorized())?;
+    if matches!(
+        record.settlement,
+        Some(DefinitionApplySettlement::Rejected { .. })
+    ) {
+        return Err(unauthorized());
+    }
+    let op = operation(intent);
+    if record.fence.is_some() || committed(port.service, intent, workflow_id)?.is_some() {
+        return Err(unauthorized());
+    }
+    let fence_failed = std::sync::atomic::AtomicBool::new(false);
+    let receipt = port
+        .service
+        .update_definition_for_pin_with_receipt_fenced(
+            source,
+            &op,
+            query,
+            &|id| (port.active)(id),
+            &|current| {
+                if current
+                    .authored_files
+                    .get("workflow.json")
+                    .map(String::as_bytes)
+                    != Some(raw)
+                {
+                    return Err(MutableError::RegistryConflict);
+                }
+                Ok(replacement.to_vec())
+            },
+            &|transaction_id, operation| {
+                #[cfg(test)]
+                (port.fence_hook)(false);
+                if cancel.is_cancelled() || operation != &op {
+                    fence_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Err(MutableError::RegistryConflict);
+                }
+                store
+                    .fence_definition_apply(intent, transaction_id)
+                    .map_err(|_| {
+                        fence_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        MutableError::RegistryConflict
+                    })?;
+                #[cfg(test)]
+                (port.fence_hook)(true);
+                Ok(())
+            },
+        )
+        .map_err(|e| match e {
+            noko_registry::catalog::CatalogError::Mutable(MutableError::RegistryConflict)
+                if !fence_failed.load(std::sync::atomic::Ordering::Relaxed) =>
+            {
+                AdapterError("definition_conflict".into())
+            }
+            _ => unauthorized(),
+        })?;
+    if receipt.operation != op
+        || receipt.workflow_id != workflow_id
+        || receipt.transaction_id.is_empty()
+        || receipt.after.is_empty()
+    {
+        return Err(unauthorized());
+    }
+    store
+        .settle_fenced_definition_apply(
+            intent,
+            &receipt.transaction_id,
+            &DefinitionApplySettlement::Committed {
+                new_revision: intent.new_revision.clone(),
+            },
+        )
+        .map_err(|_| unauthorized())?;
+    Ok(intent.new_revision.clone())
 }
 
 #[cfg(all(test, unix))]

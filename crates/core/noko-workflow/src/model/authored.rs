@@ -54,12 +54,87 @@ const fn default_admission_wait() -> u32 {
     600
 }
 
+/// Opt-in supervision policy for a serve-managed workflow instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MonitorInstanceConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_monitor_interval_seconds")]
+    pub interval_seconds: u64,
+    #[serde(default = "default_monitor_max_restarts")]
+    pub max_instance_restarts: u32,
+}
+
+const fn default_monitor_interval_seconds() -> u64 {
+    900
+}
+const fn default_monitor_max_restarts() -> u32 {
+    3
+}
+
+impl Default for MonitorInstanceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_seconds: default_monitor_interval_seconds(),
+            max_instance_restarts: default_monitor_max_restarts(),
+        }
+    }
+}
+
+/// Optional node or step overrides for monitor supervision.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MonitorInstanceOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_instance_restarts: Option<u32>,
+}
+
+/// Resolve node and step fields over workflow defaults.
+#[must_use]
+pub fn resolve_monitor_instance(
+    defaults: Option<&MonitorInstanceConfig>,
+    node: Option<&MonitorInstanceOverride>,
+    step: Option<&MonitorInstanceOverride>,
+) -> MonitorInstanceConfig {
+    let base = defaults.cloned().unwrap_or_default();
+    let layers = [step, node];
+    MonitorInstanceConfig {
+        enabled: layers
+            .iter()
+            .flatten()
+            .find_map(|p| p.enabled)
+            .unwrap_or(base.enabled),
+        interval_seconds: layers
+            .iter()
+            .flatten()
+            .find_map(|p| p.interval_seconds)
+            .unwrap_or(base.interval_seconds),
+        max_instance_restarts: layers
+            .iter()
+            .flatten()
+            .find_map(|p| p.max_instance_restarts)
+            .unwrap_or(base.max_instance_restarts),
+    }
+}
+
 /// Workflow-level inherited defaults.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowDefaults {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomous_pool: Option<super::AutonomousPoolConfig>,
+    #[serde(flatten, with = "super::autonomous_pool::flattened_task")]
+    pub autonomous_task: super::AutonomousTaskConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall_recovery: Option<StallRecoveryPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_instance: Option<MonitorInstanceConfig>,
     #[serde(flatten)]
     pub attributes: serde_json::Map<String, Value>,
 }
@@ -67,9 +142,11 @@ pub struct WorkflowDefaults {
 /// Minimal authored node reference. Node-specific data is retained for later validation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeRef {
+    pub autonomous_task: super::AutonomousTaskConfig,
     pub id: NodeId,
     pub kind: NodeKind,
     pub stall_recovery: Option<StallRecoveryPolicy>,
+    pub monitor_instance: Option<MonitorInstanceOverride>,
 }
 
 impl Serialize for NodeRef {
@@ -89,10 +166,25 @@ impl Serialize for NodeRef {
             "id".into(),
             serde_json::to_value(&self.id).map_err(S::Error::custom)?,
         );
+        if let Value::Object(fields) =
+            serde_json::to_value(&self.autonomous_task).map_err(S::Error::custom)?
+        {
+            for (key, value) in fields {
+                if !value.is_null() {
+                    object.insert(key, value);
+                }
+            }
+        }
         if let Some(stall) = &self.stall_recovery {
             object.insert(
                 "stallRecovery".into(),
                 serde_json::to_value(stall).map_err(S::Error::custom)?,
+            );
+        }
+        if let Some(monitor) = &self.monitor_instance {
+            object.insert(
+                "monitorInstance".into(),
+                serde_json::to_value(monitor).map_err(S::Error::custom)?,
             );
         }
         value.serialize(serializer)
@@ -106,15 +198,24 @@ impl<'de> Deserialize<'de> for NodeRef {
         #[serde(rename_all = "camelCase")]
         struct Wire {
             id: NodeId,
+            #[serde(
+                flatten,
+                deserialize_with = "super::autonomous_pool::flattened_task::deserialize"
+            )]
+            autonomous_task: super::AutonomousTaskConfig,
             #[serde(flatten)]
             kind: NodeKind,
             #[serde(default)]
             stall_recovery: Option<StallRecoveryPolicy>,
+            #[serde(default)]
+            monitor_instance: Option<MonitorInstanceOverride>,
         }
         let mut value = Value::deserialize(deserializer)?;
         let object = value
             .as_object_mut()
             .ok_or_else(|| D::Error::custom("node must be an object"))?;
+        // Node roles are accepted by Riela but do not select a step role.
+        object.remove("role");
         if object.get("kind").and_then(Value::as_str) == Some("registry") {
             return Err(D::Error::custom("invalid registry kind"));
         }
@@ -167,9 +268,29 @@ impl<'de> Deserialize<'de> for NodeRef {
         let wire: Wire = serde_json::from_value(value).map_err(D::Error::custom)?;
         Ok(Self {
             id: wire.id,
+            autonomous_task: wire.autonomous_task,
             kind: wire.kind,
             stall_recovery: wire.stall_recovery,
+            monitor_instance: wire.monitor_instance,
         })
+    }
+}
+
+/// Role assigned to an authored workflow step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NodeRole {
+    Manager,
+    Worker,
+}
+
+impl NodeRole {
+    /// Upstream prompt variable value for this role.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manager => "manager",
+            Self::Worker => "worker",
+        }
     }
 }
 
@@ -177,10 +298,16 @@ impl<'de> Deserialize<'de> for NodeRef {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StepRef {
+    #[serde(flatten, with = "super::autonomous_pool::flattened_task")]
+    pub autonomous_task: super::AutonomousTaskConfig,
     pub id: StepId,
     pub node_id: NodeId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<NodeRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall_recovery: Option<StallRecoveryPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_instance: Option<MonitorInstanceOverride>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transitions: Vec<StepTransition>,
     #[serde(flatten)]
@@ -281,14 +408,53 @@ pub enum MaterializeError {
 }
 
 impl WorkflowDefinition {
+    /// Resolve the authored loop allowance, defaulting to the existing zero allowance.
+    #[must_use]
+    pub fn effective_loop_limit(&self) -> u64 {
+        self.authored
+            .attributes
+            .get("maxLoopIterations")
+            .or_else(|| self.authored.defaults.attributes.get("maxLoopIterations"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    }
+
     /// Materialize a resolved workflow, synthesizing a step for each node if omitted.
     pub fn materialize(mut authored: AuthoredWorkflow) -> Result<Self, MaterializeError> {
+        super::upstream_stall::apply(&mut authored);
+        if let Some(value) = authored.defaults.attributes.get("nodeTimeoutMs").cloned() {
+            authored
+                .defaults
+                .attributes
+                .entry("timeoutMs")
+                .or_insert(value);
+        }
+        if let Some(value) = authored
+            .defaults
+            .attributes
+            .get("maxLoopIterations")
+            .cloned()
+        {
+            authored
+                .attributes
+                .entry("maxLoopIterations")
+                .or_insert(value);
+        }
         for node in &mut authored.nodes {
             if let Some(registry) = authored
                 .node_registry
                 .iter()
                 .find(|registry| registry.id == node.id)
             {
+                node.autonomous_task = super::resolve_autonomous_task(
+                    Some(&registry.autonomous_task),
+                    Some(&node.autonomous_task),
+                    None,
+                );
+                node.monitor_instance = crate::inherit::merge_monitor(
+                    registry.monitor_instance.clone(),
+                    node.monitor_instance.clone(),
+                );
                 node.stall_recovery = crate::inherit::merge_stall(
                     registry.stall_recovery.clone(),
                     node.stall_recovery.clone(),
@@ -302,9 +468,12 @@ impl WorkflowDefinition {
                 .iter()
                 .map(|node| {
                     Ok(StepRef {
+                        autonomous_task: node.autonomous_task.clone(),
                         id: StepId::new(node.id.as_str())?,
                         node_id: node.id.clone(),
+                        role: None,
                         stall_recovery: node.stall_recovery.clone(),
+                        monitor_instance: node.monitor_instance.clone(),
                         transitions: Vec::new(),
                         attributes: serde_json::Map::new(),
                     })
@@ -411,6 +580,22 @@ impl WorkflowDefinition {
 mod tests {
     use super::*;
     #[test]
+    fn step_role_decodes_upstream_values() {
+        for (value, expected) in [("manager", NodeRole::Manager), ("worker", NodeRole::Worker)] {
+            let step: StepRef =
+                serde_json::from_value(serde_json::json!({"id":"s","nodeId":"n","role":value}))
+                    .unwrap();
+            assert_eq!(step.role, Some(expected));
+            assert!(!step.attributes.contains_key("role"));
+        }
+        assert!(
+            serde_json::from_value::<StepRef>(
+                serde_json::json!({"id":"s","nodeId":"n","role":"reviewGate"})
+            )
+            .is_err()
+        );
+    }
+    #[test]
     fn execution_lease_lives_until_last_graph_clone() {
         let value = std::sync::Arc::new(());
         let weak = std::sync::Arc::downgrade(&value);
@@ -502,5 +687,47 @@ mod tests {
                 .stall_threshold_seconds,
             Some(120)
         );
+    }
+}
+
+#[cfg(test)]
+mod monitor_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn monitor_fields_inherit_from_workflow_node_and_step() {
+        let workflow: AuthoredWorkflow = serde_json::from_value(serde_json::json!({
+            "id":"fixture",
+            "defaults":{"monitorInstance":{"enabled":true,"intervalSeconds":45,"maxInstanceRestarts":4}},
+            "nodes":[{"id":"node","kind":"projection","monitorInstance":{"intervalSeconds":12}}],
+            "steps":[{"id":"step","nodeId":"node","monitorInstance":{"maxInstanceRestarts":1}}]
+        })).unwrap();
+        let policy = resolve_monitor_instance(
+            workflow.defaults.monitor_instance.as_ref(),
+            workflow.nodes[0].monitor_instance.as_ref(),
+            workflow.steps.as_ref().unwrap()[0]
+                .monitor_instance
+                .as_ref(),
+        );
+        assert!(policy.enabled);
+        assert_eq!(policy.interval_seconds, 12);
+        assert_eq!(policy.max_instance_restarts, 1);
+        assert!(crate::validate::validate_authored_typed(&workflow).is_ok());
+    }
+
+    #[test]
+    fn monitor_rejects_zero_node_and_step_intervals() {
+        for section in [
+            serde_json::json!({"nodes":[{"id":"n","kind":"projection","monitorInstance":{"intervalSeconds":0}}]}),
+            serde_json::json!({"steps":[{"id":"s","nodeId":"n","monitorInstance":{"intervalSeconds":0}}]}),
+        ] {
+            let mut value = serde_json::json!({"id":"fixture"});
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(section.as_object().unwrap().clone());
+            let workflow: AuthoredWorkflow = serde_json::from_value(value).unwrap();
+            assert!(crate::validate::validate_authored_typed(&workflow).is_err());
+        }
     }
 }

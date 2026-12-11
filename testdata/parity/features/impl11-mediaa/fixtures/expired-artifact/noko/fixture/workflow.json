@@ -1,0 +1,24 @@
+{
+  "id": "fixture",
+  "nodes": [
+    {
+      "id": "tts",
+      "kind": "plugin",
+      "pluginId": "noko/text-to-speech",
+      "version": "1",
+      "config": {
+        "provider": "voicevox",
+        "text": "synthetic speech",
+        "speaker": 1,
+        "maxAttempts": 1,
+        "notAfter": "2000-01-01T00:00:00Z"
+      }
+    }
+  ],
+  "steps": [
+    {
+      "id": "s",
+      "nodeId": "tts"
+    }
+  ]
+}

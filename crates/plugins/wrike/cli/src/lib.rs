@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+mod auth;
+mod catalog;
+mod execution;
+pub use auth::stored_token;
 
 /// Overrides that must never be supplied on the command line.
 pub const FORBIDDEN_FLAGS: [&str; 19] = [
@@ -108,7 +112,7 @@ pub fn parse(arguments: &[String]) -> Result<Command, String> {
             let (count, allowed): (usize, &[&str]) = match action.as_str() {
                 "query" => (1, &["--pretty", "--variables"]),
                 "query-file" => (1, &["--pretty", "--variables-file"]),
-                "schema" => (0, &["--pretty"]),
+                "schema" => (0, &["--pretty", "--include-referenced-types"]),
                 "search" => (
                     1,
                     &[
@@ -149,73 +153,130 @@ pub fn parse(arguments: &[String]) -> Result<Command, String> {
     }
 }
 
-/// Run a tier's CLI frame; operations without an executor fail closed.
-pub fn run(tier: &str, arguments: &[String], metadata: &[serde_json::Value], schema: &str) -> i32 {
-    match parse(arguments) {
-        Ok(Command::Help) => {
+/// Execute a CLI invocation with tier-specific resolvers and explicit configuration.
+pub fn run_with(
+    tier: &str,
+    arguments: &[String],
+    metadata: &[serde_json::Value],
+    schema: &str,
+    resolvers: &noko_tool_kit::graphql::runtime::ResolverMap,
+    env: &noko_tool_kit::EnvMap,
+) -> i32 {
+    run_with_opener(
+        tier,
+        arguments,
+        metadata,
+        schema,
+        resolvers,
+        env,
+        &auth::SystemOpener,
+    )
+}
+/// Execute with an injected browser opener.
+pub fn run_with_opener(
+    tier: &str,
+    arguments: &[String],
+    metadata: &[serde_json::Value],
+    schema: &str,
+    resolvers: &noko_tool_kit::graphql::runtime::ResolverMap,
+    env: &noko_tool_kit::EnvMap,
+    opener: &dyn noko_plugin_wrike_core::auth::oauth::Opener,
+) -> i32 {
+    let result: Result<i32, String> = (|| match parse(arguments)? {
+        Command::Help => {
             println!(
                 "Wrike {tier}\nUsage: graphql query|query-file|schema|search|operation; auth oauth2|status|logout"
             );
-            0
+            Ok(0)
         }
-        Ok(Command::Version) => {
+        Command::Version => {
             println!("noko-wrike-{tier} {}", env!("CARGO_PKG_VERSION"));
-            0
+            Ok(0)
         }
-        Ok(Command::Graphql { action, .. }) if action == "schema" => {
-            print!("{schema}");
-            0
-        }
-        Ok(Command::Graphql {
+        Command::Auth { action } => auth::run(&action, env, opener),
+        Command::Graphql {
             action,
-            argument: Some(pattern),
+            argument,
             options,
-        }) if action == "search" => match search(&pattern, &options, metadata) {
-            Ok(matches) => {
+        } => match action.as_str() {
+            "schema" => {
+                print!("{schema}");
+                Ok(0)
+            }
+            "search" => {
+                let mut matches = search(argument.as_deref().unwrap_or(""), &options, metadata)?;
+                if options.contains_key("--include-referenced-types") {
+                    let catalog = catalog::parse(schema, tier)?;
+                    let kinds = options
+                        .get("--kinds")
+                        .map(|s| {
+                            s.split(',')
+                                .map(|s| {
+                                    if s.trim() == "query" {
+                                        noko_tool_kit::DefinitionKind::Query
+                                    } else {
+                                        noko_tool_kit::DefinitionKind::Mutation
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let search_options = noko_tool_kit::search::SearchOptions {
+                        kinds,
+                        include_referenced_types: true,
+                        limit: None,
+                    };
+                    let results = noko_tool_kit::search::search_schema(
+                        &catalog,
+                        argument.as_deref().unwrap_or(""),
+                        &search_options,
+                    )
+                    .map_err(|_| "Invalid search expression")?;
+                    for result in results.into_iter().filter(|r| r.reason.is_some()) {
+                        matches.push(serde_json::json!({"name":result.name,"kind":format!("{:?}",result.kind),"reason":result.reason}));
+                    }
+                    if let Some(limit) =
+                        options.get("--limit").and_then(|s| s.parse::<usize>().ok())
+                    {
+                        matches.truncate(limit);
+                    }
+                }
                 let output = if options.contains_key("--pretty") {
                     serde_json::to_string_pretty(&matches)
                 } else {
                     serde_json::to_string(&matches)
-                };
-                match output {
-                    Ok(output) => {
-                        println!("{output}");
-                        0
-                    }
-                    Err(_) => {
-                        eprintln!("Unable to serialize search results.");
-                        70
-                    }
                 }
+                .map_err(|_| "Unable to serialize results")?;
+                println!("{output}");
+                Ok(0)
             }
-            Err(error) => {
-                eprintln!("{error}");
-                2
-            }
+            _ => execution::execute(
+                &action,
+                argument.as_deref().unwrap_or(""),
+                &options,
+                catalog::parse(schema, tier)?,
+                resolvers,
+            ),
         },
-        Ok(Command::Graphql {
-            action,
-            argument: Some(document),
-            ..
-        }) if action == "query" || action == "query-file" => match preflight(&action, &document) {
-            Ok(()) => {
-                eprintln!("Query execution is not yet available.");
-                70
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                2
-            }
-        },
-        Ok(_) => {
-            eprintln!("This operation is not yet available.");
-            70
-        }
+    })();
+    match result {
+        Ok(code) => code,
         Err(error) => {
             eprintln!("{error}");
             2
         }
     }
+}
+/// Compatibility entry point without credentials or resolvers.
+pub fn run(tier: &str, arguments: &[String], metadata: &[serde_json::Value], schema: &str) -> i32 {
+    run_with(
+        tier,
+        arguments,
+        metadata,
+        schema,
+        &Default::default(),
+        &Default::default(),
+    )
 }
 
 /// Validate a document before any credentials or remote operations are accessed.
@@ -243,9 +304,6 @@ pub fn search(
     options: &BTreeMap<String, String>,
     metadata: &[serde_json::Value],
 ) -> Result<Vec<serde_json::Value>, String> {
-    if options.contains_key("--include-referenced-types") {
-        return Err("Referenced type search is not yet available.".into());
-    }
     let regex = regex::Regex::new(pattern).map_err(|_| "Invalid search expression.".to_owned())?;
     let kinds = options
         .get("--kinds")

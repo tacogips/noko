@@ -144,12 +144,30 @@ fn validate_category(value: &CategoryPolicy, results: bool) -> Result<(), Config
     Ok(())
 }
 
+/// Which categories carry limits or `keepForever` from a configuration source,
+/// as opposed to the built-in defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConfiguredCategories {
+    pub results: bool,
+    pub logs: bool,
+    pub messages: bool,
+}
+
 /// Resolve home, project and environment settings without reading process environment.
 pub fn load_effective_policy(
     home: &Path,
     project: &Path,
     env: &EnvMap,
 ) -> Result<EffectiveRetentionPolicy, ConfigError> {
+    load_policy_with_sources(home, project, env).map(|(policy, _)| policy)
+}
+
+/// Resolve the effective policy and report which categories were configured.
+pub fn load_policy_with_sources(
+    home: &Path,
+    project: &Path,
+    env: &EnvMap,
+) -> Result<(EffectiveRetentionPolicy, ConfiguredCategories), ConfigError> {
     for key in ["NOKO_GC_RETENTION_DAYS", "RIELA_GC_RETENTION_DAYS"] {
         if env.get(key).is_some_and(|s| !s.is_empty()) {
             return Err(ConfigError::RemovedKey(key.into()));
@@ -167,6 +185,16 @@ pub fn load_effective_policy(
             _ => return Err(ConfigError::Invalid("automatic".into())),
         });
     }
+    let specified = |category: &Option<CategoryPolicy>| {
+        category.as_ref().is_some_and(|value| {
+            value.keep_forever || value.max_age_days.is_some() || value.max_total_bytes.is_some()
+        })
+    };
+    let configured = ConfiguredCategories {
+        results: specified(&config.results),
+        logs: specified(&config.logs),
+        messages: specified(&config.messages),
+    };
     let default_category = || CategoryPolicy {
         max_age_days: Some(30),
         ..CategoryPolicy::default()
@@ -192,5 +220,5 @@ pub fn load_effective_policy(
     if let Some(messages) = &effective.messages {
         validate_category(messages, false)?;
     }
-    Ok(effective)
+    Ok((effective, configured))
 }

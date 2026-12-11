@@ -40,7 +40,6 @@ name = "run"
 executable = "bin/run"
 args = ["action"]
 workflow_ids = ["noko/fixture-launch"]
-sandbox = "seatbelt"
 
 [[events]]
 name = "completed"
@@ -173,6 +172,37 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn ipc_action_accepts_explicit_seatbelt_sandbox() {
+    let fixture = Fixture::new();
+    let manifest = RUNTIME.replace(
+        "args = [\"action\"]",
+        "args = [\"action\"]\nsandbox = \"seatbelt\"",
+    );
+    let source = fixture.source(&manifest, "run", SCRIPT);
+    PluginLifecycle::new(&fixture.store, &fixture.admission)
+        .link(&source, "2025-01-02T03:04:05Z".parse().unwrap())
+        .unwrap();
+    let scopes = [&fixture.store];
+    let launcher = PluginLauncher::new(
+        &fixture.registry,
+        &scopes,
+        &fixture.admission,
+        &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
+    );
+    let output = launcher
+        .run_action(
+            "noko/fixture-launch",
+            PluginLaunchOptions::isolated(Duration::from_secs(5)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.exit_code, 0);
+    assert!(output.stdout.starts_with(b"action\n"));
+}
+
+#[tokio::test]
 async fn actual_seatbelt_launches_readonly_actions_events_and_startups_and_redacts() {
     let fixture = Fixture::new();
     let source = fixture.source(RUNTIME, "run", SCRIPT);
@@ -186,6 +216,7 @@ async fn actual_seatbelt_launches_readonly_actions_events_and_startups_and_redac
         &scopes,
         &fixture.admission,
         &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
     );
     let limits = || PluginLaunchOptions::isolated(Duration::from_secs(5));
     let outputs = [
@@ -247,6 +278,7 @@ async fn pre_cancelled_or_oversized_requests_and_disabled_plugins_fail_closed() 
         &scopes,
         &fixture.admission,
         &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
     );
     let cancelled = CancellationToken::new();
     cancelled.cancel();
@@ -272,7 +304,9 @@ async fn pre_cancelled_or_oversized_requests_and_disabled_plugins_fail_closed() 
         launcher
             .run_action("noko/fixture-launch", writable, CancellationToken::new())
             .await,
-        Err(PluginLaunchError::SandboxUnavailable)
+        Err(PluginLaunchError::SandboxPreparation(
+            noko_sandbox::SandboxError::PolicyBlocked(_)
+        ))
     ));
     assert!(!source.join("unwritable").exists());
     lifecycle.disable(record.id(), record.updated_at()).unwrap();
@@ -298,6 +332,7 @@ async fn real_seatbelt_startup_cancels_and_revokes_an_active_credential() {
         &scopes,
         &fixture.admission,
         &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
     );
     let state = fixture.store.paths(record.id()).state;
     let cancel = CancellationToken::new();
@@ -381,6 +416,7 @@ async fn dropped_startup_future_revokes_and_reaps_the_real_child() {
         &scopes,
         &fixture.admission,
         &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
     );
     let state = fixture.store.paths(record.id()).state;
     let mut child = Box::pin(launcher.run_startup(
@@ -428,6 +464,7 @@ async fn deadline_kills_the_real_startup_and_revokes_its_token() {
         &scopes,
         &fixture.admission,
         &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
     );
     let state = fixture.store.paths(record.id()).state;
     let child = launcher.run_startup(
@@ -485,7 +522,7 @@ struct BuildExit {
 
 impl ConfinedBuildRunner for DiagnosticBuildRunner<'_> {
     fn run_confined(&self, _: &Path, _: &BuildHook) -> Result<(), BuildHookFailure> {
-        Err(BuildHookFailure)
+        Err(BuildHookFailure::Failed)
     }
 
     fn run_staged(&self, stage: StagedPluginBuild<'_>) -> Result<(), BuildHookFailure> {
@@ -508,7 +545,7 @@ impl ConfinedBuildRunner for DiagnosticBuildRunner<'_> {
                 signaled: false,
                 truncated: false,
             }) => Ok(()),
-            _ => Err(BuildHookFailure),
+            _ => Err(BuildHookFailure::Failed),
         }
     }
 }
@@ -525,6 +562,7 @@ async fn installed_build_uses_writable_staging_and_disposable_private_runtime() 
             &stores,
             &fixture.admission,
             &fixture.host,
+            &|_| Ok(Box::new(()) as Box<dyn Send>),
         );
         let supervisor = DiagnosticBuildRunner {
             launcher: &launcher,
@@ -590,6 +628,7 @@ exec /bin/cat
         &scopes,
         &fixture.admission,
         &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
     );
     let state = fixture.store.paths(record.id()).state;
     let limits = || PluginLaunchOptions::isolated(Duration::from_secs(5));
@@ -652,4 +691,52 @@ exec /bin/cat
         Err(PluginLaunchError::InvalidInput)
     ));
     assert!(!state.join("started").exists());
+}
+
+#[tokio::test]
+async fn confined_command_uses_pinned_argv_and_preserves_exit_code() {
+    let fixture = Fixture::new();
+    let manifest = r#"
+id = "fixture"
+name = "Fictional command"
+version = "1.0.0"
+[[commands]]
+name = "fixture-cmd"
+executable = "bin/run"
+args = ["fixed"]
+flags = []
+"#;
+    let script = r#"#!/bin/sh
+set -eu
+[ "$1" = fixed ]
+[ "$2" = caller ]
+[ -S "$NOKO_SOCKET_PATH" ]
+if ( : > "$NOKO_PLUGIN_ROOT/unwritable" ) 2>/dev/null; then exit 72; fi
+printf 'confined command\n'
+exit 37
+"#;
+    let source = fixture.source(manifest, "run", script);
+    PluginLifecycle::new(&fixture.store, &fixture.admission)
+        .link(&source, "2025-01-02T03:04:05Z".parse().unwrap())
+        .unwrap();
+    let stores = [&fixture.store];
+    let command = noko_plugin::resolution::PluginResolver::new(&stores, &fixture.admission)
+        .resolve_command("fixture-cmd")
+        .unwrap();
+    let launcher = PluginLauncher::new(
+        &fixture.registry,
+        &stores,
+        &fixture.admission,
+        &fixture.host,
+        &|_| Ok(Box::new(()) as Box<dyn Send>),
+    );
+    let arguments = vec!["caller".to_owned()];
+    let mut options = PluginLaunchOptions::isolated(Duration::from_secs(30));
+    options.arguments = &arguments;
+    let output = launcher
+        .run_command(&command, options, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(output.exit_code, 37);
+    assert_eq!(output.stdout, b"confined command\n");
 }

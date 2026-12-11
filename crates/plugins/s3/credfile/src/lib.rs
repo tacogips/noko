@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use noko_plugin_s3_core::PrincipalId;
 pub use noko_plugin_s3_core::{

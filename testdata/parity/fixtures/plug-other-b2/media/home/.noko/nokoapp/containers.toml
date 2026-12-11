@@ -1,0 +1,4 @@
+[profiles.media]
+runtime = 'docker'
+image = 'localhost/noko-media-ffmpeg:local'
+runnerPath = '/usr/bin/docker'

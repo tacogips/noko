@@ -1,0 +1,55 @@
+[[difference]]
+id = "DIFF-WORKFLOW-PROMPT-FIELD"
+case_ids = ["feat-surface-workflow-definition-update-prompt-90e5ab53"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "workflow-definition-update-prompt"
+reason = "POST-1.0 COMPAT GAP: Target 1.1: Both accept --field promptTemplate, but Riela returns detailed audit and version objects while Noko returns only a version ID. The parity line-event parser cannot parse Riela multiline JSON. See P11-E5F-RATIFY/compat-gaps.md and P11-E5F-RATIFY-R/workflow-parity.log."
+test = "feat-surface-workflow-definition-update-prompt-90e5ab53"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "The workflow prompt is updated."
+
+[[difference]]
+id = "DIFF-WORKFLOW-DEFINITION-DIR"
+case_ids = ["feat-surface-workflow-definition-import-ea2dfad3"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "workflow-definition-dir"
+reason = "Noko appends the workflow reference to the supplied definition directory; the Riela import setup uses the workflow directory directly."
+test = "feat-surface-workflow-definition-import-ea2dfad3"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "The synthetic workflow definition is imported."
+
+# D-P11-REST-WF-DEFAULTS: Riela's required defaults.nodeTimeoutMs and
+# defaults.maxLoopIterations are applied by Noko, rather than recorded as a
+# parity difference. Conflicting duplicate Noko and Riela fields are rejected.
+
+[[difference]]
+id = "DIFF-WORKFLOW-CREATE-DESTINATION"
+case_ids = ["feat-surface-workflow-create-9650e1d4"]
+class = "d15-rust-native"
+decision_ref = "D-P11-RATIFY-final"
+origin = "workflow-create-destination"
+reason = "For the same destination, Riela appends the workflow name while Noko writes directly to the destination."
+test = "feat-surface-workflow-create-9650e1d4"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "The copied workflow is written at the requested destination."
+
+[[difference]]
+id = "DIFF-WORKFLOW-RUN-ARTIFACT-PERSISTENCE"
+case_ids = ["feat-surface-workflow-run-fefbaca1", "feat-workflow-run-synthetic"]
+class = "d15-rust-native"
+decision_ref = "D-P11-ARTIFACT-PERSISTENCE"
+origin = "workflow-run-artifact-persistence"
+reason = "Riela writes a runtime snapshot and message log under the specified artifact root as well as runtime records under the session store. Noko writes its runtime database and locks under the session store and creates no files under the specified artifact root in these synthetic runs. Ratified by D-P11-ARTIFACT-PERSISTENCE as Bucket C (output and storage shape, not input): the snapshot and message log are reachable through noko session and GraphQL."
+test = "feat-workflow-run-synthetic"
+[difference.expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "The synthetic workflow completes and its session is available."

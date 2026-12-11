@@ -49,3 +49,10 @@ fn secret_formatting_and_scope_requirements_are_safe() {
     assert!(read.is_satisfied(&["https://www.googleapis.com/auth/analytics.edit".into()]));
     assert!(!read.is_satisfied(&["https://www.googleapis.com/auth/tagmanager.readonly".into()]));
 }
+
+#[test]
+fn empty_scope_metadata_denies_access() {
+    use noko_plugin_ganalytics_core::scopes::ScopeRequirement;
+    assert!(!ScopeRequirement::AnalyticsReadonly.is_satisfied(&[]));
+    assert!(!ScopeRequirement::AnalyticsEdit.is_satisfied(&[]));
+}

@@ -22,6 +22,7 @@ fn inbox_elides_top_level_variables_and_reuses_identical_payloads() {
         payload: json!({"shared":{"x":1},"value":"v"}),
         created_order: order,
         created_at: now,
+        transition_condition: None,
     };
     let mut snapshot = SessionSnapshot {
         session_id: id.clone(),

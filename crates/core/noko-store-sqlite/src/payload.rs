@@ -50,7 +50,7 @@ pub fn delete_family(tx: &Tx<'_>, ids: &[SessionId]) -> Result<u64, StoreError> 
         }
         pinned |= conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM definition_pins WHERE session_id=?1)",
+                "SELECT EXISTS(SELECT 1 FROM definition_pins WHERE session_id=?1 UNION ALL SELECT 1 FROM workflow_loop_baselines WHERE session_id=?1)",
                 [id.as_str()],
                 |r| r.get::<_, bool>(0),
             )

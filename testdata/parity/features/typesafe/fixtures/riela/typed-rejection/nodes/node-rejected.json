@@ -1,0 +1,9 @@
+{
+  "id": "rejected",
+  "description": "Synthetic decision fixture.",
+  "executionBackend": "codex-agent",
+  "model": "gpt-6.2-sol",
+  "promptTemplate": "Return a synthetic result.",
+  "variables": {},
+  "agentSandbox": "read-only"
+}

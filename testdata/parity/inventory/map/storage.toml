@@ -1,0 +1,7 @@
+[[mapping]]
+id = "surface:storage.compact"
+scenarios = ["feat-surface-storage-compact-23baa684", "feat-storage-compact-apply", "feat-storage-compact-dry-run"]
+
+[[mapping]]
+id = "surface:storage.container"
+scenarios = ["feat-storage-container-deferred"]

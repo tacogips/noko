@@ -56,16 +56,21 @@ impl ProcessRunner for Fake {
             let args = &spec.args;
             let has = |needle: &str| args.iter().any(|a| a == needle);
             let mut output = RunResult::default();
-            if spec.stdout_limit == Some(4096) {
-                let value = match last {
-                    "--show-toplevel" => self.top.clone(),
-                    "--absolute-git-dir" | "--git-common-dir" => git.clone(),
-                    "objects" => git.join("objects"),
-                    "index" => git.join("index"),
-                    "--show-object-format" => PathBuf::from("sha1"),
-                    _ => panic!("unexpected discovery {args:?}"),
-                };
-                output.stdout = format!("{}\n", value.display()).into_bytes();
+            if spec.args.iter().any(|arg| arg == "rev-parse")
+                && spec
+                    .args
+                    .last()
+                    .is_some_and(|arg| arg == "--show-object-format")
+            {
+                output.stdout = format!(
+                    "{}\n{}\n{}\n{}\n{}\nsha1\n",
+                    self.top.display(),
+                    git.display(),
+                    git.display(),
+                    git.join("objects").display(),
+                    git.join("index").display()
+                )
+                .into_bytes();
             } else if has("symbolic-ref") {
                 if last == "HEAD" {
                     output.stdout = b"refs/heads/main\n".to_vec();
@@ -141,6 +146,9 @@ impl ProcessRunner for Fake {
 
 struct NoAuthority;
 impl GitCommitAuthority for NoAuthority {
+    fn recheck_before_mutation(&self, _: &GitAttemptRecord) -> bool {
+        false
+    }
     fn authorize(
         &self,
         _: &PluginExecutionRequest,
@@ -343,6 +351,7 @@ fn git_fixture() -> (
         )]
         .into(),
         command: Some(CommandPorts {
+            media_runner: None,
             runner: runner.clone(),
             pool: Arc::new(
                 noko_sandbox::AdmissionPool::new(
@@ -582,7 +591,11 @@ async fn catalog_runner_commit_replay_and_grant_refusals() {
     );
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     let mut driver = factory
-        .driver_for_owner(&workflow, &trusted.payloads, "owner")
+        .driver_for_owner(
+            &workflow,
+            &trusted.payloads,
+            &noko_adapter::workflow_plugin::AuthenticatedOwner::for_test("owner"),
+        )
         .unwrap();
     let inner = driver.plugin_executor.take().unwrap();
     driver.plugin_executor = Some(Arc::new(Probe {

@@ -1,0 +1,46 @@
+id = "feat-workflow-timeout-bounded"
+products = ["riela", "noko"]
+netguard = "proxy"
+fixture = "features/_examples/fixtures/agent-workflow"
+mocks = []
+normalize = []
+
+[agent_script]
+text = "Synthetic response"
+model = "synthetic-model"
+request_permission = false
+wait_for_cancel = true
+
+[env]
+HOME = "${home}"
+RIELA_CODEX_AGENT_EXECUTABLE = "${agent:cursor}"
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${case_tmp}"
+paths = ["sessions/**"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "bounded-run"
+args = ["workflow", "run", "synthetic-agent", "--workflow-definition-dir", "${fixture}/${product}", "--session-store", "${case_tmp}/sessions", "--artifact-root", "${case_tmp}/artifacts", "--output", "json"]
+duration_ms = 3000
+signal = "TERM"
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${case_tmp}"
+paths = ["sessions/**"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/exit_class"
+rule = "equivalent"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2
+

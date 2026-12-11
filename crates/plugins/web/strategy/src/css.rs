@@ -1,4 +1,11 @@
 use crate::{StrategyError, strip_html};
+use std::sync::LazyLock;
+
+static ATTR_PATTERN: LazyLock<Result<regex::Regex, regex::Error>> = LazyLock::new(|| {
+    regex::Regex::new(r#"(?i)([a-z_:][a-z0-9_:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?"#)
+});
+static TAG_PATTERN: LazyLock<Result<regex::Regex, regex::Error>> =
+    LazyLock::new(|| regex::Regex::new(r"(?is)<\s*(/?)\s*([a-z][a-z0-9:-]*)([^>]*)>"));
 
 struct Element<'a> {
     tag: String,
@@ -93,10 +100,7 @@ fn matches_selector(element: &Element<'_>, s: &Selector) -> bool {
 }
 
 fn attributes(input: &str) -> Vec<(String, String)> {
-    let pattern = regex::Regex::new(
-        r#"(?i)([a-z_:][a-z0-9_:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?"#,
-    );
-    match pattern {
+    match &*ATTR_PATTERN {
         Ok(re) => re
             .captures_iter(input)
             .filter_map(|m| {
@@ -115,7 +119,7 @@ fn attributes(input: &str) -> Vec<(String, String)> {
 }
 
 fn parse_html(input: &str) -> Vec<Element<'_>> {
-    let tags = match regex::Regex::new(r"(?is)<\s*(/?)\s*([a-z][a-z0-9:-]*)([^>]*)>") {
+    let tags = match &*TAG_PATTERN {
         Ok(re) => re,
         Err(_) => return Vec::new(),
     };

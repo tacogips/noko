@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod authored;
+mod autonomous_pool;
+mod conditional_schema;
+mod fanout_refs;
 mod node_validation;
 mod payload_fields;
 mod payload_semantics;
@@ -17,10 +20,13 @@ pub use authored::{
     validate_authored_bytes, validate_authored_toml, validate_authored_typed,
     validate_authored_yaml, validate_raw_value,
 };
+pub use conditional_schema::conditional_schema_issues;
 use node_validation::{
     node_attributes, schema_sources, validate_node, validate_payload_output, validate_settings,
 };
+pub use payload_semantics::supports_tool_preset;
 pub use schema::validate_output_schema;
+pub use template_dependencies::template_dependency_issues;
 
 /// A validation issue associated with an input path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +54,24 @@ pub fn validate_entry_modes(fresh: bool, resume: bool, rerun: bool) -> Result<()
         ));
     }
     Ok(())
+}
+
+fn binding_message(
+    node: &crate::model::NodeKind,
+    error: &crate::plugin::PluginBindingError,
+) -> String {
+    let plugin = match node {
+        crate::model::NodeKind::Plugin(plugin) => Some(plugin),
+        crate::model::NodeKind::Registry(registry) => registry.plugin.as_ref(),
+        _ => None,
+    };
+    match (plugin, error) {
+        (Some(plugin), crate::plugin::PluginBindingError::Missing) => format!(
+            "{} ({error})",
+            crate::plugin::not_installed_message(&plugin.plugin_id)
+        ),
+        _ => error.to_string(),
+    }
 }
 
 fn find_node<'a>(
@@ -390,6 +414,8 @@ mod tests {
 pub struct ValidatedStep {
     pub step: crate::model::StepRef,
     pub plugin_target: Option<AuthorizedPluginTarget>,
+    /// Authored agent model after selecting the validated node payload.
+    pub agent_model: Option<String>,
 }
 
 /// A workflow whose supported subset passed validation.
@@ -450,11 +476,15 @@ impl DefaultValidator {
                 ));
             }
             for (key, value) in fields {
+                if matches!(key.as_str(), "provider" | "providerProxy") {
+                    issues.push(issue(&format!("{path}/{key}"), "unsupportedUpstreamField", "upstream provider configuration affects execution and is not implemented by this runtime"));
+                    continue;
+                }
                 let Some(valid) = payload_fields::valid(key, value) else {
                     issues.push(issue(
                         &format!("{path}/{key}"),
                         "unsupported",
-                        "payload field is not yet supported",
+                        "unknown field",
                     ));
                     continue;
                 };
@@ -530,6 +560,29 @@ impl DefaultValidator {
                         "step does not exist",
                     ));
                 }
+            } else if key == "prompts" {
+                if !value.is_object() {
+                    issues.push(issue("/prompts", "type", "expected object"));
+                } else if let Some(prompts) = value.as_object() {
+                    for (name, template) in prompts {
+                        if !matches!(
+                            name.as_str(),
+                            "workerSystemPromptTemplate"
+                                | "rielaPromptTemplate"
+                                | "chatFailureMessageTemplate"
+                        ) || !(template.is_string() || template.is_null())
+                        {
+                            issues.push(issue(
+                                &format!("/prompts/{name}"),
+                                "unsupported",
+                                "unknown or invalid prompt template",
+                            ));
+                        }
+                    }
+                }
+            } else if key == "metadata" {
+                // Riela ignores package metadata while decoding workflows.
+                continue;
             } else if key == "maxLoopIterations" {
                 if value.as_u64().is_none() {
                     issues.push(issue(
@@ -539,26 +592,15 @@ impl DefaultValidator {
                     ));
                 }
             } else {
-                issues.push(issue(
-                    &format!("/{key}"),
-                    "unsupported",
-                    "workflow field is not yet supported",
-                ));
+                issues.push(issue(&format!("/{key}"), "unsupported", "unknown field"));
             }
         }
         for (index, transition) in definition.transitions().iter().enumerate() {
-            let (condition, label) = match &transition.target {
-                crate::model::TransitionTarget::Local {
-                    condition, label, ..
-                }
-                | crate::model::TransitionTarget::CrossWorkflow {
-                    condition, label, ..
-                } => (condition, label),
+            let condition = match &transition.target {
+                crate::model::TransitionTarget::Local { condition, .. }
+                | crate::model::TransitionTarget::CrossWorkflow { condition, .. } => condition,
                 crate::model::TransitionTarget::DynamicWorkflow {
-                    condition,
-                    label,
-                    policy,
-                    ..
+                    condition, policy, ..
                 } => {
                     if let Err(error) = crate::dynamic::validate_policy(policy) {
                         issues.push(issue(
@@ -567,22 +609,15 @@ impl DefaultValidator {
                             &error.to_string(),
                         ));
                     }
-                    (condition, label)
+                    condition
                 }
                 crate::model::TransitionTarget::Fanout {
                     condition,
-                    label,
                     fanout_decl,
                     ..
                 } => {
-                    if let Err(error) = crate::fanout::validate_declaration(fanout_decl) {
-                        issues.push(issue(
-                            &format!("/transitions/{index}/fanoutDecl"),
-                            "invalidFanout",
-                            &error.to_string(),
-                        ));
-                    }
-                    (condition, label)
+                    fanout_refs::check_fanout_refs(&definition, index, fanout_decl, &mut issues);
+                    condition
                 }
             };
             if let Some(condition) = condition
@@ -594,28 +629,11 @@ impl DefaultValidator {
                     &error.to_string(),
                 ));
             }
-            if !crate::model::is_unconditional_label(label.as_ref())
-                && let Some(step) = definition
-                    .steps()
-                    .iter()
-                    .find(|step| step.id == transition.from_step_id)
-                && let Some(node) = find_node(source, &step.node_id)
-                && (matches!(&node.kind, crate::model::NodeKind::Agent(_))
-                    || payloads.get(&node.id).is_some_and(|payload| {
-                        payload.get("nodeType").and_then(Value::as_str) == Some("agent")
-                            || payload.get("executionBackend").is_some()
-                    }))
-            {
-                let (schema, from) = schema_sources(&node.kind, payloads.get(&node.id));
-                if schema.is_none() && from.is_none() {
-                    issues.push(issue(
-                        &format!("/payloads/{}/output/jsonSchema", node.id),
-                        "missingSchema",
-                        "agent node driving a conditional label must declare an output schema",
-                    ));
-                }
-            }
         }
+        issues.extend(conditional_schema::conditional_schema_issues(
+            &definition,
+            payloads,
+        ));
         let mut steps = Vec::new();
         for (index, step) in definition.steps().iter().enumerate() {
             validate_settings(&step.attributes, &format!("/steps/{index}"), &mut issues);
@@ -625,7 +643,10 @@ impl DefaultValidator {
             let attrs = node_attributes(&node.kind);
             let payload = payloads.get(&node.id);
             if matches!(&node.kind, crate::model::NodeKind::Registry(reference) if reference.plugin.is_none())
-                && !payload_semantics::resolved_registry_payload(payload)
+                && !payload_semantics::resolved_registry_payload(
+                    payload,
+                    crate::agent_node::default_backend(&source.defaults),
+                )
             {
                 issues.push(issue(
                     &format!("/payloads/{}", node.id),
@@ -689,14 +710,53 @@ impl DefaultValidator {
                     issues.push(issue(
                         &format!("/steps/{index}"),
                         "pluginBinding",
-                        &error.to_string(),
+                        &binding_message(&node.kind, &error),
                     ));
                     None
                 }
             };
+            let agent_payload = match &node.kind {
+                crate::model::NodeKind::Agent(agent) => Some(
+                    payload
+                        .and_then(Value::as_object)
+                        .unwrap_or(&agent.attributes),
+                ),
+                crate::model::NodeKind::Registry(registry) if registry.plugin.is_none() => {
+                    payload.and_then(Value::as_object).filter(|_| {
+                        payload.and_then(|payload| {
+                            crate::agent_node::payload_node_type(
+                                payload,
+                                crate::agent_node::default_backend(&source.defaults),
+                            )
+                        }) == Some("agent")
+                    })
+                }
+                _ => None,
+            };
+            let agent_model = agent_payload.map(|fields| {
+                // A backend policy may supply the model of the selected backend.
+                let mut fields = fields.clone();
+                crate::agent_node::pin_backend(
+                    &mut fields,
+                    crate::agent_node::default_backend(&source.defaults),
+                );
+                fields
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|model| !model.is_empty())
+                    .unwrap_or_else(|| {
+                        if fields.get("baseURL").is_some_and(|value| !value.is_null()) {
+                            "custom"
+                        } else {
+                            ""
+                        }
+                    })
+                    .to_owned()
+            });
             steps.push(ValidatedStep {
                 step: step.clone(),
                 plugin_target: target,
+                agent_model,
             });
         }
         template_dependencies::validate_template_dependencies(&definition, payloads, &mut issues);
@@ -713,273 +773,4 @@ impl DefaultValidator {
 }
 
 #[cfg(test)]
-mod validator_tests {
-    use super::*;
-    use serde_json::json;
-    #[test]
-    fn session_inheritance_requires_reuse_and_known_step() {
-        let make = |policy| {
-            let source = serde_json::from_value(json!({"id":"demo", "nodes":[{"id":"n","kind":"agent"}], "steps":[{"id":"s","nodeId":"n","sessionPolicy":policy}]})).unwrap();
-            crate::model::WorkflowDefinition::materialize(source).unwrap()
-        };
-        let catalog = PluginCatalog::default();
-        let context = ValidationContext {
-            catalog: &catalog,
-            actions: &[],
-        };
-        assert!(
-            DefaultValidator
-                .validate(
-                    make(json!({"mode":"reuse","inheritFromStepId":"s"})),
-                    &context
-                )
-                .is_ok()
-        );
-        assert!(
-            DefaultValidator
-                .validate(
-                    make(json!({"mode":"reuse","inheritFromStepId":"missing"})),
-                    &context
-                )
-                .is_err()
-        );
-        assert!(
-            DefaultValidator
-                .validate(
-                    make(json!({"mode":"new","inheritFromStepId":"s"})),
-                    &context
-                )
-                .is_err()
-        );
-    }
-    #[test]
-    fn agent_conditional_label_requires_declared_payload_schema() {
-        let source = serde_json::from_value(json!({"id":"demo", "nodes":[{"id":"n", "kind":"agent"}], "transitions":[{"fromStepId":"n", "target":{"kind":"local", "toStepId":"n", "label":"ready"}}]})).unwrap();
-        let definition = crate::model::WorkflowDefinition::materialize(source).unwrap();
-        let node = crate::model::NodeId::new("n").unwrap();
-        let catalog = PluginCatalog::default();
-        let context = ValidationContext {
-            catalog: &catalog,
-            actions: &[],
-        };
-        assert!(
-            DefaultValidator
-                .validate(definition.clone(), &context)
-                .is_err()
-        );
-        let source = serde_json::from_value(json!({"id":"demo", "nodes":[{"id":"n", "kind":"agent", "jsonSchema":{"type":"object"}}], "transitions":[{"fromStepId":"n", "target":{"kind":"local", "toStepId":"n", "label":"ready"}}]})).unwrap();
-        assert!(
-            DefaultValidator
-                .validate(
-                    crate::model::WorkflowDefinition::materialize(source).unwrap(),
-                    &context
-                )
-                .is_ok()
-        );
-        let invalid = serde_json::from_value(json!({"id":"demo", "nodes":[{"id":"n", "kind":"agent", "jsonSchemaFrom":"not-a-pointer"}], "transitions":[{"fromStepId":"n", "target":{"kind":"local", "toStepId":"n", "label":"ready"}}]})).unwrap();
-        assert!(
-            DefaultValidator
-                .validate(
-                    crate::model::WorkflowDefinition::materialize(invalid).unwrap(),
-                    &context
-                )
-                .is_err()
-        );
-        let payload = |output| NodePayloads::from([(node.clone(), json!({"output":output}))]);
-        assert!(
-            DefaultValidator
-                .validate_with_payloads(definition.clone(), &payload(json!({})), &context)
-                .is_err()
-        );
-        assert!(
-            DefaultValidator
-                .validate_with_payloads(
-                    definition.clone(),
-                    &payload(json!({"jsonSchema":{"type":"object"}})),
-                    &context
-                )
-                .is_ok()
-        );
-        assert!(
-            DefaultValidator
-                .validate_with_payloads(
-                    definition.clone(),
-                    &payload(json!({"jsonSchemaFrom":"/schema"})),
-                    &context
-                )
-                .is_ok()
-        );
-        assert!(
-            DefaultValidator
-                .validate_with_payloads(
-                    definition,
-                    &payload(json!({"jsonSchema":{"properties":{"handover":{}}}})),
-                    &context
-                )
-                .is_err()
-        );
-    }
-    #[test]
-    fn entry_modes_are_exclusive() {
-        assert!(validate_entry_modes(false, false, false).is_ok());
-        assert!(validate_entry_modes(true, false, false).is_ok());
-        assert!(validate_entry_modes(false, true, false).is_ok());
-        assert!(validate_entry_modes(false, false, true).is_ok());
-        assert!(validate_entry_modes(true, true, false).is_err());
-        assert!(validate_entry_modes(false, true, true).is_err());
-    }
-    #[test]
-    fn fanout_transition_checks_dependency_graph() {
-        let make = |branches| {
-            let source = serde_json::from_value(json!({"id":"demo", "nodes":[{"id":"n1","kind":"agent"}], "transitions":[{"fromStepId":"n1","target":{"kind":"fanout","targetStepId":"n1","joinStepId":"n1","fanoutDecl":{"groupId":"g", "itemsFrom":"/items", "branches":branches}}}]})).unwrap();
-            crate::model::WorkflowDefinition::materialize(source).unwrap()
-        };
-        let catalog = PluginCatalog::default();
-        let context = ValidationContext {
-            catalog: &catalog,
-            actions: &[],
-        };
-        assert!(
-            DefaultValidator
-                .validate(
-                    make(json!([{"id":"a"},{"id":"b","dependsOn":["a"]}])),
-                    &context
-                )
-                .is_ok()
-        );
-        assert!(
-            DefaultValidator
-                .validate(
-                    make(json!([{"id":"a","dependsOn":["b"]},{"id":"b","dependsOn":["a"]}])),
-                    &context
-                )
-                .is_err()
-        );
-    }
-    #[test]
-    fn dynamic_transition_checks_static_policy() {
-        let make = |max_iterations| {
-            let source = serde_json::from_value(json!({"id":"demo", "nodes":[{"id":"n1","kind":"agent"}], "transitions":[{"fromStepId":"n1","target":{"kind":"dynamicWorkflow","policy":{"maxIterations":max_iterations}}}]})).unwrap();
-            crate::model::WorkflowDefinition::materialize(source).unwrap()
-        };
-        let catalog = PluginCatalog::default();
-        let context = ValidationContext {
-            catalog: &catalog,
-            actions: &[],
-        };
-        assert!(DefaultValidator.validate(make(1), &context).is_ok());
-        assert!(DefaultValidator.validate(make(0), &context).is_err());
-    }
-
-    #[test]
-    fn agent_workflow_and_semantic_exclusions() {
-        let context = ValidationContext {
-            catalog: &PluginCatalog::default(),
-            actions: &[],
-        };
-        let make = |node| {
-            let source = serde_json::from_value(json!({"id":"demo", "nodes":[node]})).unwrap();
-            crate::model::WorkflowDefinition::materialize(source).unwrap()
-        };
-        let agent =
-            make(json!({"id":"n1", "kind":"agent", "stallRecovery":{"stallThresholdSeconds":120}}));
-        assert!(DefaultValidator.validate(agent, &context).is_ok());
-        for node in [
-            json!({"id":"n1", "kind":"projection", "placement":"remote"}),
-            json!({"id":"n1", "kind":"agent", "nativeStructuredOutput":true, "sessionPolicy":{"mode":"reuse"}}),
-            json!({"id":"n1", "kind":"agent", "jsonSchema":{}, "jsonSchemaFrom":"x"}),
-            json!({"id":"n1", "kind":"agent", "jsonSchema":{"properties":{"handover":{"type":"string"}}}}),
-            json!({"id":"n1", "kind":"agent", "timeoutMs":30.0}),
-        ] {
-            assert!(DefaultValidator.validate(make(node), &context).is_err());
-        }
-        let source = serde_json::from_value(json!({"id":"demo", "nodes":[{"id":"n1", "kind":"agent"}], "transitions":[{"fromStepId":"n1", "target":{"kind":"local", "toStepId":"n1", "condition":"payload.ok == true"}}]})).unwrap();
-        assert!(
-            DefaultValidator
-                .validate(
-                    crate::model::WorkflowDefinition::materialize(source).unwrap(),
-                    &context
-                )
-                .is_ok()
-        );
-    }
-    #[test]
-    fn supplied_payloads_are_checked_against_nodes() {
-        let context = ValidationContext {
-            catalog: &PluginCatalog::default(),
-            actions: &[],
-        };
-        let source =
-            serde_json::from_value(json!({"id":"demo", "nodes":[{"id":"n1", "kind":"agent"}]}))
-                .unwrap();
-        let definition = crate::model::WorkflowDefinition::materialize(source).unwrap();
-        let id = crate::model::NodeId::new("n1").unwrap();
-        let valid = NodePayloads::from([(id.clone(), json!({"prompt":"do work", "variables":{}}))]);
-        assert!(
-            DefaultValidator
-                .validate_with_payloads(definition.clone(), &valid, &context)
-                .is_ok()
-        );
-        let bad = NodePayloads::from([(id, json!({"prompt":false}))]);
-        assert!(
-            DefaultValidator
-                .validate_with_payloads(definition.clone(), &bad, &context)
-                .is_err()
-        );
-        let missing =
-            NodePayloads::from([(crate::model::NodeId::new("missing").unwrap(), json!({}))]);
-        assert!(
-            DefaultValidator
-                .validate_with_payloads(definition, &missing, &context)
-                .is_err()
-        );
-    }
-    #[test]
-    fn rejects_unsupported_output_schema_keywords() {
-        let catalog = PluginCatalog::default();
-        let context = ValidationContext {
-            catalog: &catalog,
-            actions: &[],
-        };
-        let source =
-            serde_json::from_value(json!({"id":"demo", "nodes":[{"id":"n", "kind":"agent"}]}))
-                .unwrap();
-        let definition = crate::model::WorkflowDefinition::materialize(source).unwrap();
-        let payloads = NodePayloads::from([(
-            crate::model::NodeId::new("n").unwrap(),
-            json!({"output":{"jsonSchema":{"not":{}}}}),
-        )]);
-        assert!(
-            DefaultValidator
-                .validate_with_payloads(definition, &payloads, &context)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn supported_plugin_is_bound_and_unknown_node_fields_fail_closed() {
-        let id = crate::model::PluginId::new("noko/test").unwrap();
-        let catalog = PluginCatalog {
-            allowed: std::collections::BTreeSet::from([id]),
-        };
-        let context = ValidationContext {
-            catalog: &catalog,
-            actions: &[],
-        };
-        let make = |node| {
-            let source = serde_json::from_value(json!({"id":"demo", "nodes":[node]})).unwrap();
-            crate::model::WorkflowDefinition::materialize(source).unwrap()
-        };
-        let accepted = DefaultValidator
-            .validate(
-                make(json!({"id":"n1", "kind":"plugin", "pluginId":"noko/test"})),
-                &context,
-            )
-            .unwrap();
-        assert!(matches!(
-            accepted.steps[0].plugin_target,
-            Some(AuthorizedPluginTarget::BuiltIn { .. })
-        ));
-        assert!(DefaultValidator.validate(make(json!({"id":"n1", "kind":"plugin", "pluginId":"noko/test", "sandbox":{}, "container":{}})), &context).is_err());
-    }
-}
+mod validator_tests;

@@ -1,0 +1,46 @@
+id = "feat-surface-node-list-a62bdd09"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/node"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}"
+paths = [".riela/packages/synthetic-package/riela-package.json", ".noko/packages/synthetic-package/noko-package.json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["node", "list", "--scope", "project", "--output", "json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "fs-snapshot"
+root = "${fixture}"
+paths = [".riela/packages/synthetic-package/riela-package.json", ".noko/packages/synthetic-package/noko-package.json"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["node", "list", "--unknown-option"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/1/events"
+rule = "equivalent"
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/3/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = ""
+rule = "fs-changes"
+before_step = 0
+after_step = 2

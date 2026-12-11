@@ -1,0 +1,27 @@
+{
+  "mode": "strict",
+  "nodes": {
+    "main-worker": [
+      {
+        "output": {
+          "loopGate": {
+            "gateId": "review",
+            "stepId": "main-worker",
+            "decision": "needs_work",
+            "severityCounts": {
+              "high": 1,
+              "medium": 0
+            },
+            "blockingFindings": [
+              {
+                "id": "synthetic-finding",
+                "severity": "high",
+                "message": "Synthetic review finding"
+              }
+            ]
+          }
+        }
+      }
+    ]
+  }
+}

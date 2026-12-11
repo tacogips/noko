@@ -1,0 +1,9 @@
+{
+  "id": "derived",
+  "description": "Synthetic node whose backend reports no token total.",
+  "executionBackend": "claude-code-agent",
+  "model": "synthetic",
+  "promptTemplate": "Return the synthetic result.",
+  "variables": {},
+  "agentSandbox": "read-only"
+}

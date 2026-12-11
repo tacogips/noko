@@ -1,0 +1,41 @@
+# Per-row lifecycle probes; broader behavior remains unverified.
+
+[[mapping]]
+id = "plugin:google-service:actions:admin"
+scenarios = ["plug-plugin-google-service-actions-admin-d757c92d"]
+
+[[mapping]]
+id = "plugin:google-service:actions:auth"
+scenarios = ["plug-plugin-google-service-actions-auth-75259ee7"]
+
+[[mapping]]
+id = "plugin:google-service:actions:delete"
+scenarios = ["plug-plugin-google-service-actions-delete-68bf9811"]
+
+[[mapping]]
+id = "plugin:google-service:actions:read"
+scenarios = ["plug-plugin-google-service-actions-read-0aa801fc"]
+
+[[mapping]]
+id = "plugin:google-service:actions:write"
+scenarios = ["plug-plugin-google-service-actions-write-92e2b8d3"]
+
+[[mapping]]
+id = "plugin:google-service:commands:google-service-admin"
+scenarios = ["plug-plugin-google-service-commands-google-service-admin-69b757e1"]
+
+[[mapping]]
+id = "plugin:google-service:commands:google-service-auth"
+scenarios = ["plug-plugin-google-service-commands-google-service-auth-0b0d13f9"]
+
+[[mapping]]
+id = "plugin:google-service:commands:google-service-deleter"
+scenarios = ["plug-plugin-google-service-commands-google-service-deleter-5d8fb532"]
+
+[[mapping]]
+id = "plugin:google-service:commands:google-service-reader"
+scenarios = ["plug-plugin-google-service-commands-google-service-reader-0de1507a"]
+
+[[mapping]]
+id = "plugin:google-service:commands:google-service-writer"
+scenarios = ["plug-plugin-google-service-commands-google-service-writer-eb4678b5"]

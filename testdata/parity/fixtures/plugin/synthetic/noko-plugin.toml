@@ -1,0 +1,8 @@
+id = "parity-synthetic"
+name = "Parity synthetic plugin"
+version = "1.0.0"
+
+[[actions]]
+name = "hello"
+executable = "bin/hello"
+workflow_ids = ["noko/parity-synthetic-hello"]

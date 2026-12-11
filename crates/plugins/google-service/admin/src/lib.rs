@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 pub mod http;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -160,7 +163,7 @@ fn verify_plan(plan: &BillingPlan, key: &[u8], now: u64) -> Result<(), BillingEr
 }
 
 fn consume_plan(plan: &BillingPlan, replay_dir: &Path) -> Result<(), BillingError> {
-    ensure_private_dir(replay_dir, &PrivateDirOptions::default())?;
+    ensure_private_dir(replay_dir, &PrivateDirOptions::platform_defaults())?;
     let root = Root::open(replay_dir, true, None)?;
     // Both names are derived from an authenticated UUID; rename is atomic and no-replace.
     let staged = format!("staged-{}", plan.plan_id);

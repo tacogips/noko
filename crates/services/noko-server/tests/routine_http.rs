@@ -160,12 +160,17 @@ impl PrincipalSources for Sources {
     }
     async fn client_token(&self, token: &str) -> Option<AuthenticatedPrincipal> {
         let scope = match token {
-            "operate" => Scope::Operate,
+            "operate" | "foreign" => Scope::Operate,
             "read" => Scope::Read,
             _ => return None,
         };
         Some(AuthenticatedPrincipal {
-            id: "fixture".into(),
+            id: if token == "foreign" {
+                "foreign"
+            } else {
+                "fixture"
+            }
+            .into(),
             scope,
             authoring: false,
         })
@@ -460,4 +465,138 @@ async fn routine_profiles_and_loopback_admission() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn authenticated_routine_owner_can_complete_over_http() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Arc::new(SqliteStore::from_database(schema::open(&root).unwrap()));
+    let registry_path = root.join("temporary-workflows");
+    for path in [
+        root.join("project"),
+        registry_path.clone(),
+        registry_path.join(".registry-state"),
+        registry_path.join(".registry-state/locks"),
+        registry_path.join(".registry-state/transactions"),
+        registry_path.join("flow"),
+    ] {
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(
+        registry_path.join("flow/workflow.json"),
+        br#"{"id":"flow","nodes":[{"id":"run","kind":"agent"}]}"#,
+    )
+    .unwrap();
+    let registry = noko_registry::mutable::MutableRegistry::new(registry_path, root.clone());
+    let catalog = Arc::new(noko_registry::catalog::Catalog::new(
+        root.join("project"),
+        root.clone(),
+        registry.clone(),
+    ));
+    let service = Arc::new(
+        noko_registry::service::RegistryService::with_shared_catalog(registry, catalog.clone()),
+    );
+    let activator = noko_server::builtin_execution::host_routine_activator(
+        service,
+        catalog.clone(),
+        noko_server::builtin_execution::HostRoutineAuthority::AuthenticatedOwner,
+    );
+    let provider = Arc::new(RoutineProvider::new(
+        store.clone(),
+        root.join("events"),
+        root.to_str().unwrap().into(),
+        Some(activator),
+        None,
+    ));
+    let graph = Arc::new(GraphqlSchema::with_routines(
+        HostSurfaceProfile::NokoApp,
+        Arc::new(Registry::default()),
+        Arc::new(GraphPlugin::default()),
+        provider,
+        false,
+    ));
+    let app = Arc::new(HttpApplication::new(
+        ServerAdmission {
+            authority: "localhost".into(),
+            origin: "http://localhost".into(),
+            csrf_token: b"csrf".to_vec(),
+            anonymous_scope: None,
+        },
+        graph,
+        Arc::new(Sources),
+        ServerIdentity::new(uuid::Uuid::new_v4(), "Fixture").unwrap(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let server = tokio::spawn(serve(
+        listener,
+        app,
+        ConnectionLimits::default(),
+        stop.clone(),
+    ));
+    async fn post(address: std::net::SocketAddr, token: &str, query: &str) -> Value {
+        let body = json!({"query": query}).to_string();
+        let request = format!(
+            "POST /graphql HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut bytes = Vec::new();
+        socket.read_to_end(&mut bytes).await.unwrap();
+        let response = String::from_utf8(bytes).unwrap();
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+    let created = post(address, "operate", r#"mutation { createRoutine(input: {name: "Owned", task: "Task", every: "1h", workflowName: "flow", deactivateWorkflowOnCompletion: true}) { routine { routineId } } }"#).await;
+    let id = created["data"]["createRoutine"]["routine"]["routineId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"));
+    let query = format!(
+        "mutation {{ completeRoutine(input: {{routineId: \"{id}\"}}) {{ accepted diagnostics }} }}"
+    );
+    let denied = post(address, "foreign", &query).await;
+    assert_eq!(
+        denied["errors"][0]["extensions"]["code"], "INVALID_ROUTINE",
+        "{denied}"
+    );
+    let active_query = noko_registry::catalog::WorkflowQuery {
+        scope: noko_registry::catalog::WorkflowScope::User,
+        name: "flow".into(),
+        origin_id: None,
+        include_deactivated: true,
+    };
+    assert!(catalog.resolve(&active_query).unwrap().candidate.active);
+    assert_eq!(
+        serde_json::to_value(
+            store
+                .transaction(|tx| routine::get(tx, id))
+                .unwrap()
+                .unwrap()
+        )
+        .unwrap()["status"],
+        "active"
+    );
+    let allowed = post(address, "operate", &query).await;
+    assert_eq!(
+        allowed["data"]["completeRoutine"]["accepted"], true,
+        "{allowed}"
+    );
+    assert!(
+        allowed["data"]["completeRoutine"]["diagnostics"]
+            .to_string()
+            .contains("deactivated")
+    );
+    let query = noko_registry::catalog::WorkflowQuery {
+        scope: noko_registry::catalog::WorkflowScope::User,
+        name: "flow".into(),
+        origin_id: None,
+        include_deactivated: true,
+    };
+    assert!(!catalog.resolve(&query).unwrap().candidate.active);
+    stop.cancel();
+    server.await.unwrap().unwrap();
 }

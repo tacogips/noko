@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod runtime;
+pub use runtime::{Context, Outcome, run};
+
 use noko_plugin_anydoc_core::{ErrorKind, Limits};
 use serde_json::Value;
 

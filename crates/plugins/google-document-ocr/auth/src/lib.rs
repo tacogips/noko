@@ -1,6 +1,9 @@
 //! Isolated credential selection and service-account authentication for Document AI.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "formal-hooks")]
+pub mod formal_hooks;
+
 mod revoke;
 pub use revoke::revoke_stored_token;
 
@@ -120,15 +123,19 @@ impl ServiceAccountProvider {
     }
 
     fn claims(&self, now: i64) -> Result<ServiceAccountClaims, AuthError> {
-        Ok(ServiceAccountClaims {
-            iss: self.email.clone(),
-            scope: SCOPE.to_owned(),
-            aud: TOKEN_URI.to_owned(),
-            iat: now,
-            exp: now.checked_add(3600).ok_or(AuthError::Config)?,
-            sub: None,
-        })
+        build_claims(&self.email, now)
     }
+}
+
+fn build_claims(email: &str, now: i64) -> Result<ServiceAccountClaims, AuthError> {
+    Ok(ServiceAccountClaims {
+        iss: email.to_owned(),
+        scope: SCOPE.to_owned(),
+        aud: TOKEN_URI.to_owned(),
+        iat: now,
+        exp: now.checked_add(3600).ok_or(AuthError::Config)?,
+        sub: None,
+    })
 }
 
 impl TokenProvider for ServiceAccountProvider {

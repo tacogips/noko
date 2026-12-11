@@ -1,0 +1,22 @@
+{
+  "baseline_matches": false,
+  "design_baseline": "53f3a229",
+  "digests": {
+    "crates/tooling/noko-formal-harness/src/interop/filecompat.rs": "15c4f8a5c5784e4e246449c62721d4191941b801b8bcd5ba52d091c784b9f2e2",
+    "crates/tooling/noko-formal-harness/src/interop/normalize.rs": "9b351f481ea9eb5f2853963711536bd9e3898689c248ac9f491e5e1c77c4be5b",
+    "crates/tooling/noko-formal-harness/src/interop/registry.rs": "80e8be3ad30330c694ecb14318610d8a12f81344f3e2b90441dcbda2e98e736e",
+    "crates/tooling/noko-formal-harness/tests/interop_filecompat.rs": "7536294a41917f7bfe2803e82c3ef6fe6820d5ad88341a10280c66d72f67e206",
+    "crates/tooling/noko-formal-harness/tests/interop_registry.rs": "797133ada7416d761d6e3ca8653f8d13886fa61df595040c5a0c5dcf75716d52",
+    "scripts/interop/capture.sh": "52870b630f67642905448433de94ef63984d545a91336e5c5898101259b71d60",
+    "scripts/interop/scenarios/filecompat.sh": "857e6507ba44bdef46f326bbe88570ecca25f724e56e2203bdf1735ab50b23ed",
+    "scripts/interop/scenarios/history.sh": "b8264e00266c9842700b722068ab1b0bbdc150e28584879c80e20539153b082a",
+    "scripts/interop/scenarios/package.sh": "c0fffe4566b40b988c129fc557c438fc1de62a6c126717761c6952f068fb4c9f",
+    "scripts/interop/scenarios/registry.sh": "07e17471fd419b0ca56423f9175888f381038981de0265a66f8ed85dcf3bade1",
+    "scripts/interop/scenarios/session.sh": "18568e198f827a53c4da3f2f773a37f16ca4f538147e5511f4fbe01abec9d2c5"
+  },
+  "noko_version": "noko 0.1.0 (aarch64-apple-darwin, rust, 8c991eee9092)",
+  "riela_binary": "/opt/homebrew/Caskroom/riela/0.3.13/riela",
+  "riela_binary_sha256": "ad9472310ac1621e1bda92936e6be8615b9403438acbe721bb0f9e730123faec",
+  "riela_commit": "1ef4e014f076884356fb6bab608ac72bef31b64c",
+  "riela_version": "0.3.13"
+}

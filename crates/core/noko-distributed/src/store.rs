@@ -111,8 +111,7 @@ pub fn validate_capacity(
 /// Unacknowledged cancelled claims cannot be archived.
 #[must_use]
 pub fn archive_eligible(job: &crate::model::Job) -> bool {
-    job.status.is_terminal()
-        && !(job.status == crate::model::JobStatus::Cancelled
-            && job.lease.is_some()
-            && job.stopped_at.is_none())
+    !(job.status == crate::model::JobStatus::Cancelled
+        && job.lease.is_some()
+        && job.stopped_at.is_none())
 }

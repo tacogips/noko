@@ -1,0 +1,8 @@
+id = 'fixture-action'
+name = 'Fixture action'
+version = '1.0.0'
+
+[[actions]]
+name = 'run'
+executable = 'bin/fixture-action'
+workflow_ids = ['noko/fixture-action']

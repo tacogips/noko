@@ -3,29 +3,29 @@ use super::{ValidationIssue, issue};
 use crate::instance::Backend;
 use crate::model::{AgentToolPolicy, BackendPolicy, ToolMode, ToolPreset};
 use serde_json::{Map, Value};
-fn supported(preset: &ToolPreset, backend: &Backend) -> bool {
+/// Returns whether the execution backend can enforce the requested tool preset.
+#[must_use]
+pub fn supports_tool_preset(preset: &ToolPreset, backend: &Backend) -> bool {
     match backend {
-        Backend::CodexAgent
-        | Backend::ClaudeCodeAgent
-        | Backend::OpenAi
-        | Backend::Anthropic
-        | Backend::Gemini => true,
+        Backend::CodexAgent | Backend::ClaudeCodeAgent => true,
+        Backend::OpenAi | Backend::Anthropic | Backend::Gemini => {
+            *preset != ToolPreset::ShellReadonly
+        }
         Backend::Cursor => *preset == ToolPreset::None,
-        Backend::CursorCliAgent => false,
+        Backend::CursorCliAgent | Backend::KiroAcpAgent | Backend::OpenCodeAcpAgent => {
+            *preset == ToolPreset::ShellReadonly
+        }
+        Backend::PiRpcAgent | Backend::AntigravityAgent => false,
     }
 }
-pub(super) fn resolved_registry_payload(payload: Option<&Value>) -> bool {
-    let Some(payload) = payload else {
-        return false;
-    };
-    match payload.get("nodeType").and_then(Value::as_str) {
-        Some("agent" | "command" | "container" | "sleep" | "user-action") => true,
-        None => payload
-            .get("executionBackend")
-            .and_then(Value::as_str)
-            .is_some(),
-        _ => false,
-    }
+pub(super) fn resolved_registry_payload(
+    payload: Option<&Value>,
+    default_backend: Option<&str>,
+) -> bool {
+    matches!(
+        payload.and_then(|payload| crate::agent_node::payload_node_type(payload, default_backend)),
+        Some("agent" | "command" | "container" | "sleep" | "user-action")
+    )
 }
 pub(super) fn validate(fields: &Map<String, Value>, path: &str, issues: &mut Vec<ValidationIssue>) {
     if fields.contains_key("apiKeyEnvironment") && !fields.contains_key("baseURL") {
@@ -52,13 +52,13 @@ pub(super) fn validate(fields: &Map<String, Value>, path: &str, issues: &mut Vec
         .get("backendPolicy")
         .and_then(|v| serde_json::from_value::<BackendPolicy>(v.clone()).ok());
     let supported = if let Some(backend) = backend {
-        supported(preset, &backend)
+        supports_tool_preset(preset, &backend)
     } else if let Some(selection) = selection {
         !selection.allowed.is_empty()
             && selection
                 .allowed
                 .iter()
-                .all(|backend| supported(preset, backend))
+                .all(|backend| supports_tool_preset(preset, backend))
     } else {
         false
     };
@@ -86,8 +86,52 @@ mod tests {
                 false,
             ),
             (
+                json!({"agentToolPolicy":{"preset":"shell-readonly"},"executionBackend":"codex-agent"}),
+                true,
+            ),
+            (
+                json!({"agentToolPolicy":{"preset":"shell-readonly"},"executionBackend":"official/cursor-sdk"}),
+                false,
+            ),
+            (
                 json!({"agentToolPolicy":{"preset":"none","mode":"backend-default"},"executionBackend":"codex-agent"}),
                 false,
+            ),
+            (
+                json!({"agentToolPolicy":{"preset":"shell-readonly"},"executionBackend":"cursor-cli-agent"}),
+                true,
+            ),
+            (
+                json!({"agentToolPolicy":{"preset":"shell-readonly"},"executionBackend":"kiro-acp-agent"}),
+                true,
+            ),
+            (
+                json!({"agentToolPolicy":{"preset":"shell-readonly"},"executionBackend":"opencode-acp-agent"}),
+                true,
+            ),
+            (
+                json!({"agentToolPolicy":{"preset":"shell-readonly"},"executionBackend":"pi-rpc-agent"}),
+                false,
+            ),
+            (
+                json!({"agentToolPolicy":{"preset":"none"},"executionBackend":"cursor-cli-agent"}),
+                false,
+            ),
+            (
+                json!({"agentToolPolicy":{"preset":"none"},"executionBackend":"antigravity-agent"}),
+                false,
+            ),
+            (
+                json!({"agentToolPolicy":{"preset":"web-search"},"executionBackend":"antigravity-agent"}),
+                false,
+            ),
+            (
+                json!({"agentToolPolicy":{"preset":"shell-readonly"},"executionBackend":"antigravity-agent"}),
+                false,
+            ),
+            (
+                json!({"agentToolPolicy":{"antigravityArguments":["--flag"]},"executionBackend":"antigravity-agent"}),
+                true,
             ),
             (json!({"agentToolPolicy":{"preset":"none"}}), false),
             (json!({"apiKeyEnvironment":"TOKEN"}), false),

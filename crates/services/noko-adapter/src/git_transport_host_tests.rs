@@ -50,19 +50,23 @@ impl ProcessRunner for Fake {
                 };
             }
             let args = &spec.args;
-            let last = args.last().unwrap().as_str();
             let mut out = RunResult::default();
-            if spec.stdout_limit == Some(4096) {
+            if spec.args.iter().any(|arg| arg == "rev-parse")
+                && spec
+                    .args
+                    .last()
+                    .is_some_and(|arg| arg == "--show-object-format")
+            {
                 let git = self.top.join(".git");
-                let value = match last {
-                    "--show-toplevel" => self.top.clone(),
-                    "--absolute-git-dir" | "--git-common-dir" => git.clone(),
-                    "objects" => git.join("objects"),
-                    "index" => git.join("index"),
-                    "--show-object-format" => PathBuf::from("sha1"),
-                    _ => panic!("unexpected discovery"),
-                };
-                out.stdout = format!("{}\n", value.display()).into_bytes();
+                out.stdout = format!(
+                    "{}\n{}\n{}\n{}\n{}\nsha1\n",
+                    self.top.display(),
+                    git.display(),
+                    git.display(),
+                    git.join("objects").display(),
+                    git.join("index").display()
+                )
+                .into_bytes();
             } else if args.iter().any(|a| a == "ls-remote") {
                 self.remote_calls.fetch_add(1, Ordering::SeqCst);
                 let hash = if self.pushed.load(Ordering::SeqCst) {

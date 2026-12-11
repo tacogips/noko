@@ -1,0 +1,1 @@
+{"sources":[{"id":"source","kind":"webhook"}],"rules":[{"id":"binding-a","source":"source","workflow":"${fixture}/workflow","input_template":{}}]}

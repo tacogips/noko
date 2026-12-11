@@ -1,0 +1,20 @@
+id = "plug-binary-noko-meta-marketing-trusted-head-broker-69dadc59"
+products = ["noko"]
+netguard = "product"
+mocks = []
+normalize = []
+
+[expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:Usage: noko-meta-marketing-trusted-head-broker"
+
+[[steps]]
+kind = "executable"
+program = "${prebuilt_bin}/noko-meta-marketing-trusted-head-broker"
+args = ["--help"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/0"
+rule = "upstream-absent"

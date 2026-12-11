@@ -158,6 +158,7 @@ pub struct CatalogFixture {
     discovery_credentials:
         Option<Arc<dyn noko_adapter::workflow_plugin::discovery::DiscoveryCredentials + Send>>,
     principal_id: String,
+    sdk_allow_loopback_http: bool,
 }
 impl CatalogFixture {
     pub fn new() -> Self {
@@ -191,6 +192,7 @@ impl CatalogFixture {
             discovery_providers: vec![],
             discovery_credentials: None,
             principal_id: "fixture-owner".into(),
+            sdk_allow_loopback_http: false,
         }
     }
     pub fn write_workflow(&self, id: &str, json: Value) {
@@ -205,6 +207,10 @@ impl CatalogFixture {
     }
     pub fn allowed_plugins(mut self, ids: &[&str]) -> Self {
         self.allowed = ids.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+    pub fn allow_sdk_loopback(mut self) -> Self {
+        self.sdk_allow_loopback_http = true;
         self
     }
     pub fn grants(mut self, grants: WorkflowGrants) -> Self {
@@ -243,6 +249,7 @@ impl CatalogFixture {
             discovery_providers,
             discovery_credentials,
             principal_id,
+            sdk_allow_loopback_http,
         } = self;
         assert_eq!(
             Arc::strong_count(&store),
@@ -262,6 +269,7 @@ impl CatalogFixture {
             discovery_providers,
             discovery_credentials,
             principal_id,
+            sdk_allow_loopback_http,
         }
     }
     pub fn factory(
@@ -339,7 +347,7 @@ impl CatalogFixture {
             browser,
             discovery_providers: self.discovery_providers.clone(),
             sdk_transport: Arc::new(noko_ai_agents::driver::httpturn::HttpxTransport::new()),
-            sdk_allow_loopback_http: false,
+            sdk_allow_loopback_http: self.sdk_allow_loopback_http,
             discovery_credentials: self.discovery_credentials.clone(),
             web_timeout_ceiling: Duration::from_secs(1),
             stores: vec![],
@@ -377,15 +385,12 @@ impl CatalogFixture {
         let provider =
             SqliteExecutionProvider::new(self.store.clone(), factory, Arc::new(SystemClock))
                 .with_local_routes();
-        let principal = ExecutionPrincipal {
-            id: self.principal_id.clone(),
-            locally_trusted: true,
-            scope: Scope::Operate,
-        };
+        let principal = ExecutionPrincipal::for_test(&self.principal_id, Scope::Operate, true);
         let result = provider
             .execute_workflow(
                 &principal,
                 ExecuteWorkflowInput {
+                    topic: None,
                     workflow_name: id.into(),
                     runtime_variables: None,
                     instance_identity: None,
@@ -418,15 +423,12 @@ impl CatalogFixture {
         let provider =
             SqliteExecutionProvider::new(self.store.clone(), factory, Arc::new(SystemClock))
                 .with_local_routes();
-        let principal = ExecutionPrincipal {
-            id: self.principal_id.clone(),
-            locally_trusted: true,
-            scope: Scope::Operate,
-        };
+        let principal = ExecutionPrincipal::for_test(&self.principal_id, Scope::Operate, true);
         let result = provider
             .execute_workflow(
                 &principal,
                 ExecuteWorkflowInput {
+                    topic: None,
                     workflow_name: id.into(),
                     runtime_variables: None,
                     instance_identity: None,

@@ -1,0 +1,30 @@
+id = "plug-other-a1-instagram-installed"
+products = ["noko"]
+netguard = "product"
+fixture = "fixtures/plug-other-a1/instagram"
+private_fixture_dirs = ["home", "home/.noko"]
+mocks = []
+normalize = []
+
+[expected_noko]
+exit = 0
+error_class = ""
+stdout_contract = "contains:instagram\tenabled"
+
+[env]
+HOME = "${fixture}/home"
+
+[[steps]]
+kind = "cli"
+args = ["plugin", "install", "${fixture}/plugin"]
+timeout_ms = 30000
+
+[[steps]]
+kind = "cli"
+difference = "DIFF-PLUG-OTHER-A1-INSTAGRAM-INSTALLED"
+args = ["plugin", "list"]
+timeout_ms = 30000
+
+[[compare]]
+projection = "/steps/1"
+rule = "upstream-absent"

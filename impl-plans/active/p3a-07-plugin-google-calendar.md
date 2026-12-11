@@ -76,6 +76,8 @@ Run in foreground from repo root (all must exit `0`):
 
 - [ ] All 4 Google Calendar library crates, 2 tier binaries, and `noko-plugin.toml` implemented and tested offline `--locked`.
 - [ ] D21-01, D21-06, D12, EnvMap isolation, and `< 1000`-line limits verified; Progress Log updated below.
+- [x] Expose free-busy, method-first raw API authorization, restricted GraphQL dispatch, and token-store authentication through the tier binaries.
+- [ ] Verify complete mocked OAuth login and refresh exchanges; OAuthClient supports an injected token endpoint for login, while the production refresh provider has a fixed endpoint.
 
 ---
 
@@ -93,4 +95,15 @@ Run in foreground from repo root (all must exit `0`):
 ### Session: 2026-11-29 (Step 6 Continuation 1)
 - Added a partial mutation client, basic CLI and tier entry points, and a restricted GraphQL scanner. The scanner is not connected to execution.
 - Configuration, hosted authentication, raw API, bounded file inputs, dry run, validators, cache pruning and provider integration tests remain open.
-- The HTTP foundation exposes dispatch evidence but no typed transport cause; the writer currently fails closed for transport errors rather than performing the required eligible retries. Resolving the full cause contract requires an authorized foundation change or an approved alternative.
+- The HTTP foundation exposes dispatch evidence and an underlying I/O error; the writer uses these to retry only permitted proven pre-handoff failures.
+
+### Session: 2026-12-03 (P11-CAP-GCAL)
+- Added binary dispatch for typed free-busy, restricted GraphQL queries, raw Calendar API requests, and profile token-store authentication. Reader raw requests apply method-first authorization; mutation response retry decisions use the formal classifier.
+- Added mock API and binary command coverage, private token-store migration and permission checks. Login requests the Calendar role scopes including `calendar.freebusy`.
+- Complete mock OAuth exchange remains open: OAuthClient accepts an injected token endpoint, while the production refresh provider has a fixed endpoint. Direct access tokens have no locally inspectable scope metadata. Existing broader plan criteria remain open.
+
+### Session: 2026-12-03 (P11-CAP-GCAL review repair)
+- Rejected inline GraphQL arguments and documented that selection sets do not project returned data; dispatch arguments must be supplied separately as JSON.
+- Added mock-only free-busy validation cases, authorization URL and loopback callback tests for both roles, and a loopback guard for the reader binary's denied raw POST.
+- Refused redirects produce a terminal provider error; transport retries require positive dispatch evidence and an allowed cause. OAuth grants may include additional scopes when all requested scopes are present.
+- A successful mocked OAuth exchange remains to be covered; OAuthClient supports endpoint injection.

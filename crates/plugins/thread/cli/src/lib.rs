@@ -41,11 +41,18 @@ pub fn options(args: &[String]) -> Result<BTreeMap<String, String>, InvalidInput
                     {
                         index += 1;
                         next.clone()
-                    } else {
+                    } else if matches!(flag.as_str(), "unverified" | "ghost-post" | "spoiler-media")
+                    {
                         "true".into()
+                    } else {
+                        return Err(InvalidInput);
                     }
                 } else {
-                    "true".into()
+                    if matches!(flag.as_str(), "unverified" | "ghost-post" | "spoiler-media") {
+                        "true".into()
+                    } else {
+                        return Err(InvalidInput);
+                    }
                 };
                 (flag, value)
             }
@@ -88,20 +95,30 @@ pub fn secrets(env: &EnvMap, o: &BTreeMap<String, String>) -> Result<Vec<String>
             values.push(value);
         }
     }
-    for name in ["verify-token", "short-lived-token", "code"] {
+    for name in ["verify-token", "short-lived-token", "code", "code-verifier"] {
         if let Some(value) = o.get(name).filter(|s| !s.is_empty()) {
             values.push(value.clone());
         }
     }
     Ok(values)
 }
+/// A provider response could not be parsed or safely redacted.
+#[derive(Debug, thiserror::Error)]
+pub enum SafeJsonError {
+    #[error("invalid Threads input")]
+    InvalidInput,
+    #[error(transparent)]
+    Redaction(#[from] redact::RedactionFailure),
+}
+
 /// Render successful provider JSON, removing credential fields and configured secrets.
 pub fn safe_json(
     bytes: &[u8],
     secrets: &[String],
     allow_tokens: bool,
-) -> Result<String, InvalidInput> {
-    let mut value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| InvalidInput)?;
+) -> Result<String, SafeJsonError> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| SafeJsonError::InvalidInput)?;
     if !allow_tokens {
         fn clean(v: &mut serde_json::Value) {
             match v {
@@ -127,19 +144,73 @@ pub fn safe_json(
         }
         clean(&mut value);
     }
-    let output = serde_json::to_string_pretty(&value).map_err(|_| InvalidInput)?;
-    if allow_tokens {
-        Ok(output)
+    let output = serde_json::to_string_pretty(&value).map_err(|_| SafeJsonError::InvalidInput)?;
+    let refs = secrets.iter().map(String::as_str).collect::<Vec<_>>();
+    let output = if allow_tokens {
+        output
     } else {
-        Ok(redact::scrub(
-            &output,
-            &secrets.iter().map(String::as_str).collect::<Vec<_>>(),
-        ))
+        redact::scrub(&output, &refs)?
+    };
+    let scrubbed = redact::scrub_json(&output, &refs)?;
+    if allow_tokens {
+        let sanitized: serde_json::Value = serde_json::from_str(&scrubbed)
+            .map_err(|_| SafeJsonError::Redaction(redact::RedactionFailure))?;
+        for key in ["access_token", "refresh_token"] {
+            if value.get(key) != sanitized.get(key) {
+                return Err(SafeJsonError::Redaction(redact::RedactionFailure));
+            }
+        }
     }
+    Ok(scrubbed)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn success_output_encoded_and_marker_secrets_are_not_reconstructed() {
+        for secret in ["a/b", "[REDACTED]", "x[REDACTED]x"] {
+            let input = serde_json::json!({"data": [secret, "a%2Fb", "a%2fb"]}).to_string();
+            let Ok(first) = safe_json(input.as_bytes(), &[secret.into()], false) else {
+                assert_eq!(secret, "[REDACTED]");
+                continue;
+            };
+            assert!(!first.contains(secret));
+            if secret == "a/b" {
+                assert!(!first.contains("a%2Fb") && !first.contains("a%2fb"));
+            }
+            if !first.is_empty() {
+                assert_eq!(
+                    safe_json(first.as_bytes(), &[secret.into()], false).unwrap(),
+                    first
+                );
+            }
+        }
+    }
+    #[test]
+    fn token_response_rejects_unsafe_redaction() {
+        let failure = safe_json(
+            br#"{"access_token":"new","message":"REDACTED"}"#,
+            &["REDACTED".into()],
+            true,
+        );
+        assert!(matches!(failure, Err(SafeJsonError::Redaction(_))));
+        let output = safe_json(
+            br#"{"access_token":"fresh","message":"old-token"}"#,
+            &["old-token".into()],
+            true,
+        )
+        .unwrap();
+        assert!(output.contains("fresh"));
+        assert!(!output.contains("old-token"));
+        assert!(matches!(
+            safe_json(
+                br#"{"access_token":"old-token"}"#,
+                &["old-token".into()],
+                true
+            ),
+            Err(SafeJsonError::Redaction(_))
+        ));
+    }
     #[test]
     fn scrubs_success_output() {
         let output = safe_json(

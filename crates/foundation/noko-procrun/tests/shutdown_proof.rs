@@ -82,3 +82,44 @@ async fn dropping_run_future_keeps_owner_and_allows_confirmed_stop() {
     assert!(owner.child_id().is_some());
     owner.stop_and_wait().await.unwrap();
 }
+
+#[tokio::test]
+async fn dropping_run_future_kills_process_group() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let parent_marker = dir.path().join("parent");
+    let child_marker = dir.path().join("child");
+    let ready_marker = dir.path().join("ready");
+    let owner = Arc::new(Mutex::new(None));
+    let captured = owner.clone();
+    let observer = Arc::new(move |value| *captured.lock().unwrap() = Some(value));
+    let mut spec = CommandSpec::new("/bin/sh");
+    spec.args = vec![
+        "-c".into(),
+        format!(
+            "/bin/sh -c \"touch '{}'; sleep 2; touch '{}'\"; touch '{}'",
+            ready_marker.display(),
+            child_marker.display(),
+            parent_marker.display()
+        ),
+    ];
+    let runner = SystemProcessRunner;
+    let mut run = runner.run_with_owner(spec, CancellationToken::new(), observer);
+    std::future::poll_fn(|cx| {
+        assert!(run.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !ready_marker.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("child started before dropping runner");
+    drop(run);
+    tokio::time::sleep(Duration::from_millis(2400)).await;
+    assert!(!parent_marker.exists());
+    assert!(!child_marker.exists());
+}

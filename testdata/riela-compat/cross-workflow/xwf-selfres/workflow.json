@@ -1,0 +1,41 @@
+{
+  "workflowId": "xwf-selfres",
+  "description": "Synthetic cross-workflow fixture",
+  "defaults": {
+    "maxLoopIterations": 2,
+    "nodeTimeoutMs": 60000
+  },
+  "entryStepId": "start",
+  "nodes": [
+    {
+      "id": "start",
+      "nodeFile": "nodes/node-start.json"
+    },
+    {
+      "id": "after",
+      "nodeFile": "nodes/node-after.json"
+    }
+  ],
+  "steps": [
+    {
+      "id": "start",
+      "nodeId": "start",
+      "transitions": [
+        {
+          "toStepId": "work",
+          "toWorkflowId": "xwf-callee",
+          "resumeStepId": "start",
+          "label": "again"
+        },
+        {
+          "toStepId": "after",
+          "label": "!(again)"
+        }
+      ]
+    },
+    {
+      "id": "after",
+      "nodeId": "after"
+    }
+  ]
+}

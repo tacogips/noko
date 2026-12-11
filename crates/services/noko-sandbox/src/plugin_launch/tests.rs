@@ -38,6 +38,7 @@ impl Fixture {
             working_dir,
             read_paths: vec![],
             write_paths: vec![],
+            deny_write_paths: Vec::new(),
             credential_paths: vec![],
             environment: Default::default(),
         };
@@ -267,4 +268,312 @@ async fn failed_confinement_probe_never_exposes_environment_or_prepared_launch()
         ))
     ));
     assert_eq!(runner.0.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn stream_framer_redacts_discards_and_stops() {
+    use noko_procrun::StreamKind;
+    use std::sync::{Arc, Mutex};
+    use zeroize::Zeroizing;
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let captured = lines.clone();
+    let output = stream::PluginStreamOutput {
+        sink: Arc::new(move |line| {
+            captured.lock().unwrap().push(line.to_vec());
+            true
+        }),
+        max_line_bytes: 40,
+    };
+    let (_, callback) = stream::framer(
+        output,
+        vec![
+            Zeroizing::new(b"bearer-secret".to_vec()),
+            Zeroizing::new(b"grant-secret".to_vec()),
+        ],
+        CancellationToken::new(),
+    );
+    callback(StreamKind::Stdout, b"bearer-");
+    callback(StreamKind::Stdout, b"secret grant-secret seven77\n");
+    callback(StreamKind::Stderr, b"hidden\n");
+    callback(StreamKind::Stdout, &[b'x'; 41]);
+    callback(StreamKind::Stdout, b"\nnext\ntail");
+    assert_eq!(
+        *lines.lock().unwrap(),
+        vec![b"[REDACTED] [REDACTED] seven77".to_vec(), b"next".to_vec()]
+    );
+    let cancel = CancellationToken::new();
+    let (_, callback) = stream::framer(
+        stream::PluginStreamOutput {
+            sink: Arc::new(|_| false),
+            max_line_bytes: 10,
+        },
+        vec![],
+        cancel.clone(),
+    );
+    callback(StreamKind::Stdout, b"stop\n");
+    assert!(cancel.is_cancelled());
+}
+
+#[test]
+fn stream_grants_reject_reserved_duplicate_and_excess() {
+    use zeroize::Zeroizing;
+    for name in [
+        "PATH",
+        "NOKO_PLUGIN_ID",
+        "LD_PRELOAD",
+        "NOKO_PLUGIN_AUTH_TOKEN",
+    ] {
+        assert!(
+            stream::inject_grants(
+                &mut CommandSpec::new("/usr/bin/true"),
+                &[(name.into(), Zeroizing::new("value".into()))]
+            )
+            .is_err()
+        );
+    }
+    let duplicate = vec![
+        ("SECRET".into(), Zeroizing::new("a".into())),
+        ("SECRET".into(), Zeroizing::new("b".into())),
+    ];
+    assert!(stream::inject_grants(&mut CommandSpec::new("/usr/bin/true"), &duplicate).is_err());
+    let excess: Vec<_> = (0..33)
+        .map(|i| (format!("VAR_{i}"), Zeroizing::new("v".into())))
+        .collect();
+    assert!(stream::inject_grants(&mut CommandSpec::new("/usr/bin/true"), &excess).is_err());
+}
+
+#[test]
+fn stream_grants_reject_invalid_values_and_collisions() {
+    use zeroize::Zeroizing;
+    for value in [
+        "x".repeat(64 * 1024 + 1),
+        "a\0b".into(),
+        "a\nb".into(),
+        "a\rb".into(),
+    ] {
+        assert!(
+            stream::inject_grants(
+                &mut CommandSpec::new("/usr/bin/true"),
+                &[("SECRET".into(), Zeroizing::new(value))]
+            )
+            .is_err()
+        );
+    }
+    let mut command = CommandSpec::new("/usr/bin/true");
+    command.env.push(("SECRET".into(), "existing".into()));
+    assert!(
+        stream::inject_grants(
+            &mut command,
+            &[("SECRET".into(), Zeroizing::new("value".into()))]
+        )
+        .is_err()
+    );
+    assert!(!crate::granted_environment_name_allowed("NOKO_ARBITRARY"));
+}
+
+#[test]
+fn stream_framer_tracks_state_and_short_values() {
+    use noko_procrun::StreamKind;
+    use std::sync::{Arc, Mutex};
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let captured = lines.clone();
+    let (state, callback) = stream::framer(
+        stream::PluginStreamOutput {
+            sink: Arc::new(move |line| {
+                captured.lock().unwrap().push(line.to_vec());
+                true
+            }),
+            max_line_bytes: 12,
+        },
+        vec![zeroize::Zeroizing::new(b"longsecret".to_vec())],
+        CancellationToken::new(),
+    );
+    callback(StreamKind::Stdout, b"seven77\nlongsecret\n");
+    callback(StreamKind::Stdout, b"1234567890123\nokay\n");
+    callback(StreamKind::Stdout, b"1234567890123");
+    let state = state.lock().unwrap();
+    assert_eq!(
+        *lines.lock().unwrap(),
+        vec![
+            b"seven77".to_vec(),
+            b"[REDACTED]".to_vec(),
+            b"okay".to_vec()
+        ]
+    );
+    assert_eq!(state.delivered_lines, 3);
+    assert_eq!(state.discarded_oversized_lines, 2);
+    assert!(state.oversized);
+    assert!(state.pending.is_empty());
+    assert!(!state.sink_stopped);
+}
+
+#[tokio::test]
+async fn streaming_run_validates_caps_and_reports_stops_and_discarded_tails() {
+    use noko_procrun::StreamKind;
+    use std::{future::Future, pin::Pin, sync::Arc};
+    struct Runner(&'static [u8], bool);
+    impl ProcessRunner for Runner {
+        fn run<'a>(
+            &'a self,
+            spec: CommandSpec,
+            _: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<RunResult, ProcrunError>> + Send + 'a>> {
+            Box::pin(async move {
+                (spec.on_chunk.unwrap())(StreamKind::Stdout, self.0);
+                if self.1 {
+                    Err(ProcrunError::Cancelled)
+                } else {
+                    Ok(RunResult::default())
+                }
+            })
+        }
+    }
+    let prepared = || {
+        let executable = PathBuf::from("/usr/bin/true");
+        PreparedPluginLaunch {
+            command: CommandSpec::new(&executable),
+            bindings: vec![],
+            executable_identity: path_info(&executable).unwrap().identity,
+            executable,
+            allow_api_url: false,
+        }
+    };
+    let bearer = format!("noko_plg_{}", "a".repeat(43));
+    for max_line_bytes in [0, 16 * 1024 * 1024 + 1] {
+        let result = prepared()
+            .run_streaming_with_plugin_environment(
+                vec![],
+                vec![],
+                &bearer,
+                stream::PluginStreamOutput {
+                    sink: Arc::new(|_| true),
+                    max_line_bytes,
+                },
+                &Runner(b"", true),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(result, Err(ProcrunError::InvalidCommand(_))));
+    }
+    let result = prepared()
+        .run_streaming_with_plugin_environment(
+            vec![],
+            vec![],
+            &bearer,
+            stream::PluginStreamOutput {
+                sink: Arc::new(|_| false),
+                max_line_bytes: 8,
+            },
+            &Runner(b"stop\nignored\n", true),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(result.sink_stopped && result.signaled);
+    assert_eq!(result.delivered_lines, 1);
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let result = prepared()
+        .run_streaming_with_plugin_environment(
+            vec![],
+            vec![("SHORT".into(), zeroize::Zeroizing::new("seven77".into()))],
+            &bearer,
+            stream::PluginStreamOutput {
+                sink: Arc::new(move |line| {
+                    sink.lock().unwrap().push(line.to_vec());
+                    true
+                }),
+                max_line_bytes: 8,
+            },
+            &Runner(b"seven77\n", false),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.delivered_lines, 1);
+    assert_eq!(*lines.lock().unwrap(), vec![b"seven77".to_vec()]);
+    let tail = prepared()
+        .run_streaming_with_plugin_environment(
+            vec![],
+            vec![],
+            &bearer,
+            stream::PluginStreamOutput {
+                sink: Arc::new(|_| true),
+                max_line_bytes: 8,
+            },
+            &Runner(b"123456789", false),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(tail.unterminated_tail);
+    assert_eq!(tail.discarded_oversized_lines, 1);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        prepared()
+            .run_streaming_with_plugin_environment(
+                vec![],
+                vec![],
+                &bearer,
+                stream::PluginStreamOutput {
+                    sink: Arc::new(|_| true),
+                    max_line_bytes: 8
+                },
+                &Runner(b"", true),
+                cancel
+            )
+            .await,
+        Err(ProcrunError::Cancelled)
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires native Linux Bubblewrap and authorized user namespaces"]
+async fn bubblewrap_real_plugin_stream_redacts_grants() {
+    use std::sync::{Arc, Mutex};
+    let fixture = Fixture::new();
+    let (_socket, _listener) = fixture.socket();
+    let executable = Path::new("/usr/bin/printf");
+    let mut command = CommandSpec::new(executable);
+    command.args.push("%s\\n".into());
+    command.args.push("synthetic-secret".into());
+    let runner = noko_procrun::SystemProcessRunner;
+    let prepared = prepare_plugin_launch(
+        &fixture.policy,
+        &fixture.host,
+        command,
+        PluginRootAccess::ReadOnly,
+        path_info(executable).unwrap().identity,
+        &runner,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let result = prepared
+        .run_streaming_with_plugin_environment(
+            vec![],
+            vec![(
+                "SECRET".into(),
+                zeroize::Zeroizing::new("synthetic-secret".into()),
+            )],
+            &format!("noko_plg_{}", "a".repeat(43)),
+            stream::PluginStreamOutput {
+                sink: Arc::new(move |line| {
+                    sink.lock().unwrap().push(line.to_vec());
+                    true
+                }),
+                max_line_bytes: 1024,
+            },
+            &runner,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(result.delivered_lines, 1);
+    assert_eq!(*lines.lock().unwrap(), vec![b"[REDACTED]".to_vec()]);
 }

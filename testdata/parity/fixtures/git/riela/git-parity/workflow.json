@@ -1,0 +1,49 @@
+{
+  "workflowId": "git-parity",
+  "description": "Publish a task branch and push using its tracking configuration.",
+  "entryStepId": "publish",
+  "nodes": [
+    {
+      "id": "publish",
+      "addon": {
+        "name": "riela/git-publish-branch",
+        "version": "1",
+        "config": {
+          "allowCreateBranch": true
+        }
+      }
+    },
+    {
+      "id": "push",
+      "addon": {
+        "name": "riela/git-push",
+        "version": "1",
+        "config": {
+          "allowPush": true,
+          "expectedCommitHashTemplate": "{{inbox.latest.output.payload.git.headCommit}}"
+        }
+      }
+    }
+  ],
+  "steps": [
+    {
+      "id": "publish",
+      "nodeId": "publish",
+      "role": "worker",
+      "transitions": [
+        {
+          "toStepId": "push"
+        }
+      ]
+    },
+    {
+      "id": "push",
+      "nodeId": "push",
+      "role": "worker"
+    }
+  ],
+  "defaults": {
+    "maxLoopIterations": 3,
+    "nodeTimeoutMs": 120000
+  }
+}

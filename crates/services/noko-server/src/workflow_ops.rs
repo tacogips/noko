@@ -11,6 +11,11 @@ mod create_register_run;
 #[allow(dead_code)]
 mod digest;
 mod grant;
+mod local_apply;
+pub use local_apply::{
+    LocalApplyError, LocalApplyMode, LocalApplyOutcome, LocalApplyRequest, apply_local,
+    local_apply_plugins,
+};
 #[allow(dead_code)]
 mod improve_apply;
 #[allow(dead_code)]
@@ -25,6 +30,7 @@ pub use create_register_run::CreateHostResources;
 pub(crate) use create_register_run::{CreatePortContext, create_port};
 pub use grant::{CreatePolicy, PinnedWorkflow, PrivateBackend, PrivatePolicy, WorkflowOpsGrant};
 pub use private_workflow::PrivateHostResources;
+pub use private_workflow::worker as private_worker;
 
 use noko_adapter::workflow_plugin::BuiltinWorkflow;
 use noko_plugin::invocation::ScopeSet;

@@ -1,0 +1,5 @@
+{
+  "/steps/1/exit": 0,
+  "/steps/1/stdout": "Wrike admin\nUsage: graphql query|query-file|schema|search|operation; auth oauth2|status|logout\n",
+  "/steps/0/exit": 0
+}

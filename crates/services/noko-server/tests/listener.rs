@@ -401,6 +401,23 @@ async fn health_and_graphql_are_real_and_unmounted_routes_return_not_found() {
 }
 
 #[tokio::test]
+async fn unknown_api_route_returns_console_error_envelope() {
+    let fixture = Fixture::start(None, ConnectionLimits::default()).await;
+    for path in ["/api/v1/settings/workers", "/api/v1/auth/unknown"] {
+        let response = fixture
+            .call(format!("GET {path} HTTP/1.1\r\nHost: {HOST}\r\n\r\n"))
+            .await;
+        assert_eq!(response.status, 404);
+        response.hardened();
+        assert_eq!(
+            response.json(),
+            json!({"error":{"code":"not_found","message":"Unknown API route"},"revision":2})
+        );
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn staged_authentication_does_not_grant_implicit_or_fallback_access() {
     let fixture = Fixture::start(None, ConnectionLimits::default()).await;
     let overlapping_token = format!("Authorization: Bearer noko_plg_{}\r\n", "A".repeat(39));

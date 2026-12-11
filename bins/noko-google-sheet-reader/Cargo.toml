@@ -9,6 +9,9 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+loopback-test = ["noko-plugin-gdocs-cli/loopback-test"]
+
 [dependencies]
 noko-clock = { path = "../../crates/foundation/noko-clock" }
 noko-flock = { path = "../../crates/foundation/noko-flock" }
@@ -22,6 +25,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-util = { workspace = true }
 noko-plugin-gdocs-core = { path = "../../crates/plugins/google-documents/core" }
 noko-plugin-gdocs-cli = { path = "../../crates/plugins/google-documents/cli" }
+noko-plugin-gdocs-read = { path = "../../crates/plugins/google-documents/read" }
 noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]

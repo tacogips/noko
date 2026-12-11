@@ -20,6 +20,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::stall::progress::ProgressTracker;
 
+/// Event kind that carries the vendor conversation to resume after a
+/// successful turn. Its id is durable receipt data, not a live follow-up target.
+pub const VENDOR_SESSION_EVENT_KIND: &str = "vendor_session";
+
 /// Event observed directly from an executing backend.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObservedBackendEvent {
@@ -35,16 +39,86 @@ pub struct ObservedBackendEvent {
 pub trait AttemptEventSink: Send + Sync {
     /// Publish ingress before returning a future for receipt and forwarding.
     fn on_event(&self, event: ObservedBackendEvent) -> AdapterFuture<'_, ()>;
+    fn request<'a>(
+        &'a self,
+        _id: String,
+        _interaction: crate::library_events::Interaction,
+    ) -> AdapterFuture<'a, Value> {
+        Box::pin(async {
+            Err(noko_session::AdapterError(
+                "interaction bridge unavailable".into(),
+            ))
+        })
+    }
 }
 
 /// Durable receipt boundary for backend events.
 pub trait BackendEventReceipt: Send + Sync {
     fn persist<'a>(&'a self, event: &'a ObservedBackendEvent) -> AdapterFuture<'a, ()>;
+
+    /// Persist an event associated with a specific attempt.
+    fn persist_attempt<'a>(
+        &'a self,
+        _session: &'a noko_session::SessionId,
+        _execution: &'a noko_session::ExecutionId,
+        event: &'a ObservedBackendEvent,
+    ) -> AdapterFuture<'a, ()> {
+        self.persist(event)
+    }
+}
+
+/// Binds a receipt to the identity of one execution attempt.
+pub struct AttemptBoundReceipt {
+    inner: Arc<dyn BackendEventReceipt>,
+    session: noko_session::SessionId,
+    execution: noko_session::ExecutionId,
+}
+
+impl AttemptBoundReceipt {
+    pub fn new(
+        inner: Arc<dyn BackendEventReceipt>,
+        session: noko_session::SessionId,
+        execution: noko_session::ExecutionId,
+    ) -> Self {
+        Self {
+            inner,
+            session,
+            execution,
+        }
+    }
+}
+
+impl BackendEventReceipt for AttemptBoundReceipt {
+    fn persist<'a>(&'a self, event: &'a ObservedBackendEvent) -> AdapterFuture<'a, ()> {
+        self.inner
+            .persist_attempt(&self.session, &self.execution, event)
+    }
 }
 
 /// Observer called only after receipt persistence succeeds.
 pub trait BackendEventObserver: Send + Sync {
     fn forward<'a>(&'a self, event: &'a ObservedBackendEvent) -> AdapterFuture<'a, ()>;
+    fn request<'a>(
+        &'a self,
+        _id: String,
+        _interaction: crate::library_events::Interaction,
+    ) -> AdapterFuture<'a, Value> {
+        Box::pin(async {
+            Err(noko_session::AdapterError(
+                "interaction bridge unavailable".into(),
+            ))
+        })
+    }
+    fn node_started(&self, _session_id: &noko_session::SessionId) {}
+    /// Called once per monitored attempt, including retries. Unmonitored steps do not call this.
+    fn session_started(&self, _session_id: &noko_session::SessionId) {}
+    /// Called when the watchdog claims a stalled attempt.
+    fn stalled(
+        &self,
+        _session_id: &noko_session::SessionId,
+        _outcome: crate::stall::watchdog::WatchdogOutcome,
+    ) {
+    }
 }
 
 /// Makes live ingress visible before receipt persistence and observer forwarding.
@@ -55,9 +129,28 @@ pub struct ReceiptedAttemptEventSink {
 }
 
 impl AttemptEventSink for ReceiptedAttemptEventSink {
+    fn request<'a>(
+        &'a self,
+        id: String,
+        interaction: crate::library_events::Interaction,
+    ) -> AdapterFuture<'a, Value> {
+        match &self.observer {
+            Some(observer) => observer.request(id, interaction),
+            None => Box::pin(async {
+                Err(noko_session::AdapterError(
+                    "interaction bridge unavailable".into(),
+                ))
+            }),
+        }
+    }
     fn on_event(&self, event: ObservedBackendEvent) -> AdapterFuture<'_, ()> {
+        // The watchdog follows up only on live identities.
+        let live_id = event
+            .backend_session_id
+            .clone()
+            .filter(|_| event.kind != VENDOR_SESSION_EVENT_KIND);
         self.progress
-            .observe_backend_event(event.is_heartbeat, event.backend_session_id.clone());
+            .observe_backend_event(event.is_heartbeat, live_id);
         Box::pin(async move {
             self.receipt.persist(&event).await?;
             if let Some(observer) = &self.observer {
@@ -108,10 +201,18 @@ pub trait MonitoredNodeAdapter: Send + Sync {
     fn teardown_policy(&self) -> LegacyTeardownPolicy {
         LegacyTeardownPolicy::Monitored
     }
+    /// The run loop of `session` has ended, so anything this adapter kept in
+    /// memory for the run (such as reusable vendor conversations) is dropped.
+    fn end_session_run(&self, _session: &noko_session::SessionId) {}
 }
 
 /// Runner-owned standard I/O execution contract.
 pub trait MonitoredStdioExecutor: Send + Sync {
+    /// Whether the payload must carry the dispatching step's input, as agent
+    /// payloads do under [`agent::STEP_INPUT_KEY`].
+    fn wants_step_input(&self) -> bool {
+        false
+    }
     fn execute_stdio_monitored<'a>(
         &'a self,
         payload: &'a NodePayload,
@@ -260,5 +361,61 @@ mod tests {
         release.notify_one();
         delivery.await.unwrap();
         assert!(observer.0.load(Ordering::SeqCst));
+    }
+
+    struct Recording(std::sync::Mutex<Vec<Option<BackendSessionId>>>);
+    impl BackendEventReceipt for Recording {
+        fn persist<'a>(&'a self, event: &'a ObservedBackendEvent) -> AdapterFuture<'a, ()> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(event.backend_session_id.clone());
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn vendor_session_id_is_receipted_but_is_not_a_follow_up_target() {
+        let clock = Arc::new(FakeClock::new(chrono::Utc::now()));
+        let progress = Arc::new(ProgressTracker::new(clock.clone()));
+        let receipt = Arc::new(Recording(Default::default()));
+        let sink = ReceiptedAttemptEventSink {
+            progress: progress.clone(),
+            receipt: receipt.clone(),
+            observer: None,
+        };
+        let event = |kind: &str, id: &str| ObservedBackendEvent {
+            kind: kind.into(),
+            is_heartbeat: false,
+            backend_session_id: Some(BackendSessionId::new(id).unwrap()),
+            streamed_text_delta: None,
+            payload: Value::Null,
+            observed_at: clock.now(),
+        };
+        sink.on_event(event(VENDOR_SESSION_EVENT_KIND, "conv-1"))
+            .await
+            .unwrap();
+        assert_eq!(progress.snapshot().observed_backend_session_id, None);
+        sink.on_event(event("agent", "live-1")).await.unwrap();
+        sink.on_event(event(VENDOR_SESSION_EVENT_KIND, "conv-2"))
+            .await
+            .unwrap();
+        assert_eq!(
+            progress.snapshot().observed_backend_session_id,
+            Some(BackendSessionId::new("live-1").unwrap())
+        );
+        let persisted: Vec<_> = receipt
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|id| id.as_ref().map(ToString::to_string))
+            .collect();
+        assert_eq!(
+            persisted,
+            ["conv-1", "live-1", "conv-2"].map(|id| Some(id.to_owned()))
+        );
     }
 }

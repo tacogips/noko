@@ -514,6 +514,18 @@ impl FsafePrivateStorage {
         path: &Path,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<RefreshLock, StorageError> {
+        self.lock_refresh_with_recovery(path, cancel, || Ok(()))
+            .await
+    }
+
+    /// Acquire the lock, run the credential store's recovery, and refuse any
+    /// journal that remains. Recovery must operate on the same credential path.
+    pub async fn lock_refresh_with_recovery(
+        &self,
+        path: &Path,
+        cancel: tokio_util::sync::CancellationToken,
+        recover: impl FnOnce() -> Result<(), StorageError>,
+    ) -> Result<RefreshLock, StorageError> {
         let profile_mutex = {
             let mut entries = self
                 .mutex
@@ -625,6 +637,15 @@ impl FsafePrivateStorage {
         .map_err(|e| StorageError::Io(std::io::Error::other(e)))?;
         if identity(self.open_directory(parent, false)?)? != dir_id {
             return Err(StorageError::DirectoryIdentityChanged);
+        }
+        recover()?;
+        let mut journal = std::ffi::OsString::from(".");
+        journal.push(leaf);
+        journal.push(".journal");
+        match fs::statat(&dir, &journal, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => return Err(StorageError::RecoveryRequired),
+            Err(Errno::NOENT) => (),
+            Err(error) => return Err(io_error(error)),
         }
         Ok(RefreshLock {
             _local: local,

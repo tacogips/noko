@@ -1,0 +1,15 @@
+# Both CLIs reject this unsupported operation; this is a usage-error case.
+id = "feat-surface-session-stop-7045157c"
+products = ["riela", "noko"]
+netguard = "sandbox"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["session", "stop", "synthetic-session", "--output", "json"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"

@@ -1,0 +1,86 @@
+[[fixtures]]
+path = "seed/noul.json"
+origin = "contract-seed"
+
+[[fixtures]]
+path = "seed/choice.json"
+origin = "contract-seed"
+
+[[fixtures]]
+path = "seed/score.json"
+origin = "contract-seed"
+
+[[fixtures]]
+path = "seed/box_jev.json"
+origin = "contract-seed"
+
+[[fixtures]]
+path = "seed/refusal.json"
+origin = "contract-seed"
+
+[[fixtures]]
+path = "seed/error_400.json"
+origin = "contract-seed"
+
+[[fixtures]]
+path = "seed/error_402.json"
+origin = "contract-seed"
+
+[[fixtures]]
+path = "seed/error_429.json"
+origin = "contract-seed"
+
+[[fixtures]]
+path = "seed/extraction.json"
+origin = "contract-seed"
+route = "extractions"
+
+[[fixtures]]
+path = "seed/extraction_bad_span.json"
+origin = "contract-seed"
+
+[[fixtures]]
+path = "seed/noul_no_confidence.json"
+origin = "contract-seed"
+
+[[fixtures]]
+path = "seed/error_noul_missing_guidance.json"
+origin = "contract-seed"
+
+[[fixtures]]
+path = "seed/extraction_live_error.json"
+origin = "live-finding-seed"
+route = "extractions"
+
+[[fixtures]]
+path = "seed/extraction_live_success.json"
+origin = "live-finding-seed"
+route = "extractions"
+
+[[fixtures]]
+path = "recorded/noul.json"
+origin = "live-recorded"
+model = "perplexity/pplx-decider-flash-v1.3-20261112"
+date = "2026-12-03"
+question_kind = "noul"
+
+[[fixtures]]
+path = "recorded/choice.json"
+origin = "live-recorded"
+model = "perplexity/pplx-decider-flash-v1.3-20261112"
+date = "2026-12-03"
+question_kind = "choice"
+
+[[fixtures]]
+path = "recorded/score.json"
+origin = "live-recorded"
+model = "perplexity/pplx-decider-flash-v1.3-20261112"
+date = "2026-12-03"
+question_kind = "score"
+
+[[fixtures]]
+path = "recorded/extraction.json"
+origin = "live-recorded"
+model = "perplexity/pplx-decider-v1.3-20261112"
+date = "2026-12-03"
+question_kind = "extraction"

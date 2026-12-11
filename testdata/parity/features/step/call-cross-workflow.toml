@@ -1,0 +1,24 @@
+id = "feat-surface-step-call-cross-workflow-86e9a4de"
+products = ["riela", "noko"]
+netguard = "sandbox"
+fixture = "fixtures/step"
+mocks = []
+normalize = []
+
+[[steps]]
+kind = "cli"
+args = ["workflow-call", "synthetic-worker", "synthetic-worker"]
+timeout_ms = 10000
+
+[[steps]]
+kind = "cli"
+args = ["workflow-call", "synthetic-worker", "--unknown-option"]
+timeout_ms = 10000
+
+[[compare]]
+projection = "/steps/0/exit"
+rule = "exit-class"
+
+[[compare]]
+projection = "/steps/1/exit"
+rule = "exit-class"

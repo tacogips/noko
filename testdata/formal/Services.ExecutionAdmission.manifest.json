@@ -1,0 +1,22 @@
+{
+  "module": "Services.ExecutionAdmission",
+  "seeds": {
+    "canonical": "9b360f7316e0628485f05e344c9cfdf2",
+    "recover": "268499c9b0f5ad8f204c192d7818a0aa",
+    "totalStepLimit": "304dccbc5f578d80fc9dc65f326f84b9",
+    "validInput": "10ea2a5e369f50f458d4a47cb80ef9b1"
+  },
+  "counts": {
+    "canonical": 200,
+    "recover": 200,
+    "totalStepLimit": 200,
+    "validInput": 200
+  },
+  "vectorsSha256": "4cca59c61caf5f2645d7a7e22ee9f137b70e7332b3f18969dc9fc9ec5cb66fd6",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/services_admission/execution_admission.rs": "0423e2a61a1951fb43768b4fc9a626c17a311bbf1bac5470cf81fffea5333b7e",
+    "formal/NokoSpec/Services/ExecutionAdmission.lean": "4f03c8833e7941f2b7ee4cf2e3ebb6cbeafbe0812637d9360b886f6d4a70f93d",
+    "formal/Oracle/Groups/ServicesAdmission/Codecs/ExecutionAdmission.lean": "af6b65ed6cef63757447b1bd8d5fca80e5aa3f37999b3613f0b43d8dbb764ebf",
+    "formal/Oracle/Groups/ServicesAdmission/ExecutionAdmission.lean": "c92c9677712ccf87e6acc87d7d58234d99129b41f30074591756c50caa783636"
+  }
+}

@@ -1,0 +1,1 @@
+{"mode":"strict","nodes":{"work":[{"output":{"pass":1}},{"output":{"pass":2}}],"review":[{"output":{"decision":"needs_work"}},{"output":{"decision":"accepted"}}],"done":[{"output":{"result":"converged"}}]}}

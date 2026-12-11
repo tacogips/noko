@@ -1,0 +1,19 @@
+{
+  "mode": "strict",
+  "nodes": {
+    "one": [
+      {
+        "output": {
+          "value": 1
+        }
+      }
+    ],
+    "two": [
+      {
+        "output": {
+          "value": 2
+        }
+      }
+    ]
+  }
+}

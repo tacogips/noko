@@ -1,0 +1,10 @@
+version = 1
+[[crate]]
+path = "crates/plugins/demo/core"
+package = "demo-core"
+class = "B"
+status = "modeled"
+modules = ["NokoSpec.Plugins.Demo"]
+entries = ["Plugins.Demo/check"]
+rust = ["missing.rs:check"]
+slice = "P9-PLUGLEAN-DEMO"

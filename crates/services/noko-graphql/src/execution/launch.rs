@@ -26,8 +26,26 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 
+mod controls;
+pub use controls::LaunchControls;
+
+#[path = "launch/admission_validation.rs"]
+mod admission_validation;
+#[path = "launch/callee_preflight.rs"]
+mod callee_preflight;
+pub use callee_preflight::{ExternalCalleePreflight, ExternalCalleePreflightFuture};
 #[path = "launch/inbound.rs"]
 mod inbound;
+use admission_validation::{admission_without_source, source_pin_json, validate_source_admission};
+pub use inbound::admit_callees;
+use inbound::{calls_workflows, fans_out_externally};
+#[path = "launch/linked.rs"]
+mod linked;
+pub use linked::LaunchLineage;
+#[path = "continuation.rs"]
+mod continuation;
+#[path = "launch_overrides.rs"]
+pub(super) mod launch_overrides;
 #[path = "overrides.rs"]
 mod overrides;
 #[path = "recovery.rs"]
@@ -47,11 +65,39 @@ pub struct TrustedWorkflow {
 
 /// Host-owned catalog and concrete validated dispatch construction.
 pub trait ExecutionFactory: Send + Sync + 'static {
+    /// Return host-authorized artifact bindings for durable admission. Implementations
+    /// must derive this exclusively from host grants, never workflow input.
+    fn artifact_binding(
+        &self,
+        _workflow: &TrustedWorkflow,
+    ) -> Result<Option<serde_json::Value>, ExecutionRejection> {
+        Ok(None)
+    }
+    /// Callee resolver (and drivers) of a claimed run whose drivers bring none.
+    fn claimed_callees(
+        &self,
+    ) -> Option<Arc<dyn noko_runner::runner::fanout::external::ExternalCalleeResolver>> {
+        None
+    }
+    /// Release resources after the session's terminal state has been persisted.
+    fn complete_session(&self, _session: &SessionId) {}
     fn resolve(
         &self,
         name: &str,
         instance: Option<&str>,
     ) -> Result<TrustedWorkflow, ExecutionRejection>;
+    /// Resolve the workflow and the authoritative digest of its effective instance atomically.
+    /// Hosts without an instance provider fail closed for instance-specific launches.
+    fn resolve_with_instance_digest(
+        &self,
+        name: &str,
+        instance: Option<&str>,
+    ) -> Result<(TrustedWorkflow, Option<String>), ExecutionRejection> {
+        if instance.is_some() {
+            return Err(unavailable());
+        }
+        Ok((self.resolve(name, None)?, None))
+    }
     /// Read a durable registry receipt under the registry lock. Hosts without a
     /// registry binding fail closed rather than treating an unavailable lookup as absent.
     /// Implementations must return only the result of the locked, authenticated
@@ -75,7 +121,7 @@ pub trait ExecutionFactory: Send + Sync + 'static {
         &self,
         workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
-        _owner: &str,
+        _owner: &AuthenticatedOwner,
     ) -> Result<DispatchDriver, ExecutionRejection> {
         self.driver(workflow, payloads)
     }
@@ -84,7 +130,7 @@ pub trait ExecutionFactory: Send + Sync + 'static {
         &self,
         workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
-        owner: &str,
+        owner: &AuthenticatedOwner,
         _event: &super::TrustedInboundEvent,
         _session: &SessionId,
     ) -> Result<DispatchDriver, ExecutionRejection> {
@@ -124,232 +170,6 @@ pub trait ExecutionFactory: Send + Sync + 'static {
     }
 }
 
-struct OwnedStore<'a> {
-    store: &'a SqliteStore,
-    id: SessionId,
-    owner: &'a str,
-    name: &'a str,
-    admission: &'a serde_json::Value,
-    created: Mutex<bool>,
-    inbound: Option<&'a super::TrustedInboundEvent>,
-    receipt_error: Mutex<Option<&'static str>>,
-}
-impl noko_session::GitFinalizationStore for OwnedStore<'_> {
-    fn stage_git_attempt(
-        &self,
-        request: &noko_session::GitAttemptRequest,
-    ) -> Result<noko_session::GitAttemptRecord, noko_session::GitLineageError> {
-        if request.session_id != self.id {
-            return Err(noko_session::GitLineageError::Unresolved);
-        }
-        self.store.stage_git_attempt(request, self.owner)
-    }
-    fn git_attempt_for_reentry(
-        &self,
-        request: &noko_session::GitAttemptRequest,
-    ) -> Result<noko_session::GitAttemptRecord, noko_session::GitLineageError> {
-        if request.session_id != self.id {
-            return Err(noko_session::GitLineageError::Unresolved);
-        }
-        self.store.git_attempt_for_reentry(request, self.owner)
-    }
-    fn settle_git_attempt(
-        &self,
-        record: &noko_session::GitAttemptRecord,
-        expected: &SessionSnapshot,
-        next: &SessionSnapshot,
-        disposition: &noko_session::GitDisposition,
-    ) -> Result<(), noko_session::GitLineageError> {
-        if record.binding.session_id != self.id {
-            return Err(noko_session::GitLineageError::Unresolved);
-        }
-        self.store
-            .settle_git_attempt(record, self.owner, expected, next, disposition)
-    }
-    fn git_finalization_receipts(
-        &self,
-        session: &SessionId,
-    ) -> Result<Vec<noko_session::GitFinalizationReceipt>, noko_session::GitLineageError> {
-        if session != &self.id {
-            return Err(noko_session::GitLineageError::Unresolved);
-        }
-        self.store.git_finalization_receipts(session, self.owner)
-    }
-}
-impl SessionStore for OwnedStore<'_> {
-    fn git_finalization_store(&self) -> Option<&dyn noko_session::GitFinalizationStore> {
-        Some(self)
-    }
-    fn execution_persistence(&self) -> noko_session::ExecutionPersistence {
-        noko_session::ExecutionPersistence::Durable
-    }
-    fn load(&self, id: &SessionId) -> Result<SessionSnapshot, StoreError> {
-        self.store.load(id)
-    }
-    fn reserve_attempt_proof(
-        &self,
-        session: &SessionId,
-        execution: &noko_session::ExecutionId,
-    ) -> Result<(), StoreError> {
-        if session != &self.id {
-            return Err(StoreError::InvalidId);
-        }
-        self.store
-            .reserve_attempt_proof(session, self.owner, execution)
-    }
-    fn settle_attempt_proof(
-        &self,
-        session: &SessionId,
-        execution: &noko_session::ExecutionId,
-    ) -> Result<(), StoreError> {
-        if session != &self.id {
-            return Err(StoreError::InvalidId);
-        }
-        self.store
-            .settle_attempt_proof(session, self.owner, execution)
-    }
-    fn review_receipt(
-        &self,
-        session: &SessionId,
-        execution: &noko_session::ExecutionId,
-    ) -> Result<Option<noko_session::AcceptedReviewReceipt>, StoreError> {
-        self.store.review_receipt(session, execution)
-    }
-    fn save(&self, snapshot: &SessionSnapshot) -> Result<(), StoreError> {
-        if snapshot.session_id != self.id {
-            return Err(StoreError::InvalidId);
-        }
-        let mut created = self
-            .created
-            .lock()
-            .map_err(|_| StoreError::Backend("execution store lock poisoned".into()))?;
-        if !*created {
-            if snapshot.status != SessionStatus::Created {
-                return Err(StoreError::InvalidHistory(
-                    "first snapshot must be created".into(),
-                ));
-            }
-            self.create_initial(snapshot, None)?;
-            *created = true;
-            Ok(())
-        } else {
-            self.store.save(snapshot)
-        }
-    }
-}
-
-impl OwnedStore<'_> {
-    fn create_initial(
-        &self,
-        snapshot: &SessionSnapshot,
-        generation: Option<&str>,
-    ) -> Result<(), StoreError> {
-        let mut receipt_failure = None;
-        let result = self.store.immediate_transaction(|tx| {
-            if let Some(event) = self.inbound
-                && let Err(error) = noko_store_sqlite::inbound_receipts::claim_inbound_receipt_in(
-                    tx,
-                    &event.origin,
-                    event.workflow_id.as_str(),
-                    &event.receipt,
-                    snapshot.session_id.as_str(),
-                )
-            {
-                receipt_failure = Some(match &error {
-                    StoreError::InvocationConflict => "INBOUND_RECEIPT_DUPLICATE",
-                    StoreError::InvalidId => "INVALID_EXECUTION",
-                    StoreError::InvalidLimit { .. } => "INBOUND_RECEIPT_CAPACITY",
-                    _ => "INBOUND_RECEIPT_UNAVAILABLE",
-                });
-                return Err(error);
-            }
-            if let Some(generation) = generation {
-                noko_store_sqlite::attempt_proof::create_claimed_in(
-                    tx,
-                    snapshot,
-                    self.owner,
-                    self.name,
-                    self.admission,
-                    generation,
-                )
-            } else {
-                noko_store_sqlite::session::create_owned_with_admission_in(
-                    tx,
-                    snapshot,
-                    self.owner,
-                    self.name,
-                    self.admission,
-                )
-            }
-        });
-        if result.is_err() && self.inbound.is_some() {
-            // No initial session committed, so a storage failure is safe to retry.
-            if let Ok(mut failure) = self.receipt_error.lock() {
-                *failure = Some(receipt_failure.unwrap_or("INBOUND_RECEIPT_UNAVAILABLE"));
-            }
-        }
-        result
-    }
-
-    fn save_review(
-        &self,
-        snapshot: &SessionSnapshot,
-        publication: &noko_store_sqlite::session::ReviewPublication<'_>,
-    ) -> Result<(), StoreError> {
-        if snapshot.session_id != self.id {
-            return Err(StoreError::InvalidId);
-        }
-        let created = self
-            .created
-            .lock()
-            .map_err(|_| StoreError::Backend("execution store lock poisoned".into()))?;
-        if !*created {
-            return Err(StoreError::InvalidHistory(
-                "first snapshot must be created".into(),
-            ));
-        }
-        self.store.save_review_publication(snapshot, publication)
-    }
-}
-
-impl noko_session::ReviewPublisher for OwnedStore<'_> {
-    fn save_review_stage(
-        &self,
-        snapshot: &SessionSnapshot,
-        execution: &noko_session::ExecutionId,
-    ) -> Result<(), StoreError> {
-        self.save_review(
-            snapshot,
-            &noko_store_sqlite::session::ReviewPublication::Stage {
-                snapshot,
-                execution,
-            },
-        )
-    }
-    fn check_review_stage(
-        &self,
-        snapshot: &SessionSnapshot,
-        execution: &noko_session::ExecutionId,
-    ) -> Result<bool, StoreError> {
-        noko_session::ReviewPublisher::check_review_stage(self.store, snapshot, execution)
-    }
-    fn save_published_review(
-        &self,
-        snapshot: &SessionSnapshot,
-        execution: &noko_session::ExecutionId,
-        receipt: &noko_session::AcceptedReviewReceipt,
-    ) -> Result<(), StoreError> {
-        self.save_review(
-            snapshot,
-            &noko_store_sqlite::session::ReviewPublication::Receipt {
-                snapshot,
-                execution,
-                receipt,
-            },
-        )
-    }
-}
-
 struct LiveRun {
     owner: String,
     workflow: String,
@@ -379,6 +199,7 @@ pub struct SqliteExecutionProvider {
     locks: Option<Arc<SessionExecutionLockRegistry>>,
     local_routes: bool,
     direct_driver: Option<Arc<super::route_witness::DirectDriverRegistration>>,
+    external_callee_preflight: Option<Arc<dyn ExternalCalleePreflight>>,
 }
 impl SqliteExecutionProvider {
     #[must_use]
@@ -397,7 +218,18 @@ impl SqliteExecutionProvider {
             locks: None,
             local_routes: false,
             direct_driver: None,
+            external_callee_preflight: None,
         }
+    }
+
+    /// Install host-owned request-scoped external callee preparation.
+    #[must_use]
+    pub fn with_external_callee_preflight(
+        mut self,
+        preflight: Arc<dyn ExternalCalleePreflight>,
+    ) -> Self {
+        self.external_callee_preflight = Some(preflight);
+        self
     }
 
     /// Bind the concrete host-owned direct driver used for dispatch evidence.
@@ -421,7 +253,7 @@ impl SqliteExecutionProvider {
         &self,
         workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
-        owner: &str,
+        owner: &AuthenticatedOwner,
     ) -> Result<DispatchDriver, ExecutionRejection> {
         let driver = self.factory.driver_for_owner(workflow, payloads, owner)?;
         if *driver.workflow != *workflow {
@@ -450,7 +282,7 @@ impl SqliteExecutionProvider {
         &self,
         workflow: &ValidatedWorkflow,
         payloads: &NodePayloads,
-        owner: &str,
+        owner: &AuthenticatedOwner,
         event: Option<&super::TrustedInboundEvent>,
         session: &SessionId,
     ) -> Result<DispatchDriver, ExecutionRejection> {
@@ -506,6 +338,30 @@ impl SqliteExecutionProvider {
         let effective = overrides::witness(monitored.bindings());
         driver.monitored = Arc::new(monitored);
         Ok(effective)
+    }
+
+    /// The direct-driver registration for a run whose monitored executor was
+    /// replaced by a validated watchdog override. When the pre-override
+    /// executor was the registered one, the same stable identity is bound to
+    /// the overriding executor for this run only; any other driver stays
+    /// unregistered and keeps the host registration unchanged.
+    fn run_registration(
+        &self,
+        before: &Arc<dyn noko_runner::runner::execution::StepExecutionDriver>,
+        driver: &DispatchDriver,
+    ) -> Option<Arc<super::route_witness::DirectDriverRegistration>> {
+        let registration = self.direct_driver.as_ref()?;
+        if Arc::ptr_eq(before, &registration.driver)
+            && !Arc::ptr_eq(&driver.monitored, &registration.driver)
+        {
+            return super::route_witness::DirectDriverRegistration::new(
+                registration.identity.clone(),
+                driver.monitored.clone(),
+            )
+            .ok()
+            .map(Arc::new);
+        }
+        Some(registration.clone())
     }
 
     /// Enable durable recovery using the host-pinned lock registry shared with GC.
@@ -596,48 +452,28 @@ fn recover_loop_iterations(
     }
 }
 
-fn source_pin_json(pin: &noko_workflow::model::WorkflowSourcePin) -> serde_json::Value {
-    json!({"originId": pin.origin_id, "mutableRegistryDigest": pin.mutable_registry_digest, "definitionRevision": pin.definition_revision})
-}
-
-fn admission_without_source(admission: &serde_json::Value) -> Option<serde_json::Value> {
-    let mut result = admission.clone();
-    if result.get("version")?.as_u64()? == 3 {
-        let source = result.get("workflowSource")?.as_object()?;
-        if source.len() != 3
-            || ["originId", "mutableRegistryDigest", "definitionRevision"]
-                .iter()
-                .any(|key| {
-                    source
-                        .get(*key)
-                        .and_then(|v| v.as_str())
-                        .is_none_or(str::is_empty)
-                })
-        {
-            return None;
-        }
-        let object = result.as_object_mut()?;
-        object.remove("workflowSource");
-        object.insert("version".into(), json!(2));
+#[cfg(feature = "formal-hooks")]
+#[doc(hidden)]
+pub mod formal_hooks {
+    pub fn loop_admission(
+        input: Option<u64>,
+        trusted: u64,
+        max_steps: Option<u64>,
+    ) -> serde_json::Value {
+        super::loop_admission(input, trusted, max_steps)
     }
-    Some(result)
-}
 
-fn validate_source_admission(
-    admission: Option<&serde_json::Value>,
-    trusted: &TrustedWorkflow,
-) -> Result<(), ExecutionRejection> {
-    if admission
-        .and_then(|v| v.get("version"))
-        .and_then(|v| v.as_u64())
-        == Some(3)
-    {
-        let pin = trusted.definition.source_pin().ok_or_else(unavailable)?;
-        if admission.and_then(|v| v.get("workflowSource")) != Some(&source_pin_json(pin)) {
-            return Err(unavailable());
-        }
+    pub fn recover_loop_iterations(
+        metadata: &serde_json::Value,
+        witness: &serde_json::Value,
+        trusted: u64,
+        max_steps: Option<u64>,
+        admission: Option<&serde_json::Value>,
+    ) -> Option<u64> {
+        super::recover_loop_iterations(metadata, witness, trusted, max_steps, admission)
+            .ok()
+            .map(|(value, _)| value)
     }
-    Ok(())
 }
 
 // Version 2 extends the independent admission record; version 1 remains readable.
@@ -693,6 +529,9 @@ fn recover_default_timeout(
 
 #[async_trait]
 impl ExecutionProvider for SqliteExecutionProvider {
+    fn manager_store(&self) -> Option<Arc<SqliteStore>> {
+        Some(Arc::clone(&self.store))
+    }
     async fn workflow_execution(
         &self,
         principal: &ExecutionPrincipal,
@@ -707,12 +546,45 @@ impl ExecutionProvider for SqliteExecutionProvider {
     ) -> Result<ExecuteWorkflowPayload, ExecutionRejection> {
         self.execute_inbound_workflow(principal, input, None).await
     }
+    async fn execute_workflow_with_options(
+        &self,
+        principal: &ExecutionPrincipal,
+        input: ExecuteWorkflowInput,
+        options: ExecuteWorkflowOptionsInput,
+    ) -> Result<ExecuteWorkflowPayload, ExecutionRejection> {
+        self.execute_with_lineage(
+            principal,
+            input,
+            None,
+            LaunchControls::default(),
+            LaunchLineage::root(),
+            options,
+            false,
+        )
+        .await
+    }
     async fn rerun_session(
         &self,
         principal: &ExecutionPrincipal,
         input: RerunSessionInput,
     ) -> Result<SessionMutationPayload, ExecutionRejection> {
-        self.rerun_owned(principal, input).await
+        self.rerun_owned(
+            principal,
+            input,
+            RerunSessionOptionsInput::default(),
+            false,
+            None,
+        )
+        .await
+    }
+    async fn rerun_session_with_options(
+        &self,
+        principal: &ExecutionPrincipal,
+        input: RerunSessionInput,
+        options: RerunSessionOptionsInput,
+    ) -> Result<SessionMutationPayload, ExecutionRejection> {
+        self.rerun_owned(principal, input, options, false, None)
+            .await
     }
     async fn resume_session(
         &self,
@@ -721,23 +593,21 @@ impl ExecutionProvider for SqliteExecutionProvider {
     ) -> Result<SessionMutationPayload, ExecutionRejection> {
         self.resume_owned(principal, input).await
     }
+    async fn resume_session_with_options(
+        &self,
+        principal: &ExecutionPrincipal,
+        input: ResumeSessionInput,
+        options: ResumeSessionOptionsInput,
+    ) -> Result<SessionMutationPayload, ExecutionRejection> {
+        self.resume_with_options_controlled(principal, input, options, LaunchControls::default())
+            .await
+    }
     async fn continue_session(
         &self,
         principal: &ExecutionPrincipal,
         input: ContinueSessionInput,
     ) -> Result<ControlPlaneResult, ExecutionRejection> {
-        // Upstream continuation delegates to resume; input is not applied to session state.
-        let result = self
-            .resume_owned(
-                principal,
-                ResumeSessionInput {
-                    workflow_id: input.workflow_id,
-                    session_id: input.session_id,
-                    manager_session_id: None,
-                },
-            )
-            .await?;
-        Ok(result.result)
+        self.continue_owned(principal, input).await
     }
     async fn stop_session(
         &self,
@@ -754,7 +624,7 @@ impl ExecutionProvider for SqliteExecutionProvider {
             .map_err(|_| reject("SESSION_NOT_RUNNING", "Session is not running"))?;
         let owned = self
             .store
-            .try_load_owned_snapshot(&id, &principal.id)
+            .try_load_owned_snapshot(&id, principal.id())
             .map_err(|_| reject("EXECUTION_READ_FAILED", "Unable to read workflow execution"))?;
         let Some((_, snapshot)) = owned else {
             return Err(reject("SESSION_NOT_RUNNING", "Session is not running"));
@@ -762,28 +632,42 @@ impl ExecutionProvider for SqliteExecutionProvider {
         if snapshot.workflow_id.as_str() != input.workflow_id {
             return Err(reject("SESSION_NOT_RUNNING", "Session is not running"));
         }
-        let (mut completion, destination) = {
+        let live = {
             let runs = self
                 .runs
                 .try_lock()
                 .map_err(|_| reject("EXECUTION_FAILED", "Execution registry unavailable"))?;
+            let destinations = self
+                .rerun_destinations
+                .lock()
+                .map_err(|_| reject("EXECUTION_FAILED", "Execution registry unavailable"))?;
+            let source = destinations.iter().find_map(|(source, destination)| {
+                (destination == &input.session_id).then_some(source)
+            });
             let run = runs
                 .get(&input.session_id)
-                .filter(|run| run.owner == principal.id && run.workflow == input.workflow_id)
-                .ok_or_else(|| reject("SESSION_NOT_RUNNING", "Session is not running"))?;
-            if run.cancel.is_cancelled() {
-                return Err(reject("SESSION_NOT_RUNNING", "Session is not running"));
+                .or_else(|| source.and_then(|source| runs.get(source)))
+                .filter(|run| run.owner == principal.id() && run.workflow == input.workflow_id);
+            match run {
+                Some(run) if run.cancel.is_cancelled() => {
+                    return Err(reject("SESSION_NOT_RUNNING", "Session is not running"));
+                }
+                Some(run) => {
+                    run.cancel.cancel();
+                    Some((
+                        run.completion.clone(),
+                        destinations
+                            .get(&input.session_id)
+                            .cloned()
+                            .unwrap_or_else(|| input.session_id.clone()),
+                    ))
+                }
+                None => None,
             }
-            run.cancel.cancel();
-            (
-                run.completion.clone(),
-                self.rerun_destinations
-                    .lock()
-                    .map_err(|_| reject("EXECUTION_FAILED", "Execution registry unavailable"))?
-                    .get(&input.session_id)
-                    .cloned()
-                    .unwrap_or_else(|| input.session_id.clone()),
-            )
+        };
+        // Nothing here drives it: end a run a stopped process left running.
+        let Some((mut completion, destination)) = live else {
+            return self.cancel_orphaned(principal, &id).await;
         };
         while !*completion.borrow_and_update() {
             completion
@@ -795,7 +679,7 @@ impl ExecutionProvider for SqliteExecutionProvider {
             .map_err(|_| reject("EXECUTION_FAILED", "Workflow execution failed"))?;
         let (_, snapshot) = self
             .store
-            .try_load_owned_snapshot(&destination_id, &principal.id)
+            .try_load_owned_snapshot(&destination_id, principal.id())
             .map_err(|_| reject("EXECUTION_FAILED", "Workflow execution failed"))?
             .filter(|(_, snapshot)| {
                 snapshot.workflow_id.as_str() == input.workflow_id && snapshot.status.is_terminal()
@@ -826,89 +710,15 @@ impl ExecutionProvider for SqliteExecutionProvider {
     }
 }
 
+#[path = "launch/owned_store.rs"]
+mod owned_store;
+use owned_store::OwnedStore;
+#[path = "launch/orphan.rs"]
+mod orphan;
+
 #[cfg(all(test, unix))]
 #[path = "launch_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-mod loop_override_tests {
-    use super::*;
-
-    #[test]
-    fn durable_loop_config_checks_both_markers_and_trusted_default() {
-        let config = json!({"version": 1, "input": 2, "trusted": 3});
-        let metadata = json!({"_nokoLoopOverrideVersion": config});
-        let witness = json!({"loopOverride": config, "maxLoopIterations": 2});
-        let admission = loop_admission(Some(2), 3, Some(5));
-        let check = |metadata: &_, witness: &_, trusted, steps, admission| {
-            recover_loop_iterations(metadata, witness, trusted, steps, admission)
-        };
-        assert_eq!(
-            check(&metadata, &witness, 3, Some(5), Some(&admission))
-                .unwrap()
-                .0,
-            2
-        );
-        assert!(check(&json!({}), &witness, 3, Some(5), Some(&admission)).is_err());
-        assert!(check(&metadata, &json!({}), 3, Some(5), Some(&admission)).is_err());
-        assert!(check(&metadata, &witness, 4, Some(5), Some(&admission)).is_err());
-        assert!(check(&metadata, &witness, 3, Some(6), Some(&admission)).is_err());
-        assert!(check(&metadata, &witness, 3, Some(5), None).is_err());
-        assert_eq!(check(&json!({}), &json!({}), 0, None, None).unwrap().0, 0);
-        assert!(check(&json!({}), &json!({}), 3, Some(5), Some(&admission)).is_err());
-        let edited = json!({"version": 1, "input": 1, "trusted": 3});
-        let metadata = json!({"_nokoLoopOverrideVersion": edited});
-        let witness = json!({"loopOverride": edited, "maxLoopIterations": 1});
-        assert!(check(&metadata, &witness, 3, Some(5), Some(&admission)).is_err());
-    }
-    #[test]
-    fn durable_timeout_admission_rejects_coordinated_metadata_changes() {
-        let admission = timeout_admission(None, 3, Some(5), Some(45));
-        let metadata = json!({"_nokoDefaultTimeoutVersion": 1});
-        let witness = json!({"defaultTimeoutMs": 45});
-        assert_eq!(
-            recover_default_timeout(&metadata, &witness, Some(&admission)).unwrap(),
-            Some(45)
-        );
-        assert!(recover_default_timeout(&json!({}), &json!({}), Some(&admission)).is_err());
-        assert!(
-            recover_default_timeout(
-                &metadata,
-                &json!({"defaultTimeoutMs": 46}),
-                Some(&admission)
-            )
-            .is_err()
-        );
-        assert_eq!(
-            recover_default_timeout(
-                &json!({}),
-                &json!({}),
-                Some(&loop_admission(None, 3, Some(5)))
-            )
-            .unwrap(),
-            None
-        );
-        assert_eq!(
-            recover_default_timeout(&json!({}), &json!({}), None).unwrap(),
-            None
-        );
-        let empty = timeout_admission(None, 3, Some(5), None);
-        assert_eq!(
-            recover_default_timeout(&metadata, &json!({"defaultTimeoutMs": null}), Some(&empty))
-                .unwrap(),
-            None
-        );
-        for invalid in [json!(0), json!(2147483648_i64), json!(-1), json!("45")] {
-            let mut altered = admission.clone();
-            altered["defaultTimeoutMs"] = invalid.clone();
-            assert!(
-                recover_default_timeout(
-                    &metadata,
-                    &json!({"defaultTimeoutMs": invalid}),
-                    Some(&altered)
-                )
-                .is_err()
-            );
-        }
-    }
-}
+mod loop_override_tests;

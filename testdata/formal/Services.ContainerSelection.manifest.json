@@ -1,0 +1,16 @@
+{
+  "module": "Services.ContainerSelection",
+  "seeds": {
+    "resolve": "56b6dcee0b947de55590159bc8f6d010"
+  },
+  "counts": {
+    "resolve": 200
+  },
+  "vectorsSha256": "e854274d5c8b02e9122722b7e13663db6a39123f3c64d0a056d742b6bc447a76",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/services_platform/container_selection.rs": "c948e309e17d62a3f6a2a19651e50ecb61d514a982005bf6982261de44c1eea7",
+    "formal/NokoSpec/Services/ContainerSelection.lean": "2a9f322bf05b6724b32e781bbc24f90471b915cae707e9735446aa229563039b",
+    "formal/Oracle/Groups/ServicesPlatform/Codecs/ContainerSelection.lean": "3637af282fc229df12293bfe0fa225444fa14aa9245a7ed3aa73320b7027d42b",
+    "formal/Oracle/Groups/ServicesPlatform/ContainerSelection.lean": "52631b800ad29e07f819f2cb0fcecb2dc039abab25aee55b7a759804472cbf98"
+  }
+}

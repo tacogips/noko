@@ -1,0 +1,48 @@
+{
+  "module": "Plugins.Google.MarketingServicePolicy",
+  "seeds": {
+    "admobAllows": "623cae0dc73955a60150d91b9a48f810",
+    "apiKeysErrorCode": "8522f2b1dbae07dde32b57fd942bbebe",
+    "applyBillingPlan": "5d6851e54cc12aacd9a3ebff7f83dff4",
+    "canApplyCampaign": "ce4fab894b413c13178a4d2848beb836",
+    "canPoll": "04bb857724bcf57e4a2854e0e5eb5d8e",
+    "linkCompleted": "7d343ec97f12a73840de210aecdb4d80",
+    "marketingLinkedCrates": "30a727aa6a822933a667b0c934bf4087",
+    "marketingNetworkCalls": "0ad45821c3af11a435a157dc956c6bec",
+    "marketingTierCrate": "31310a235a3fdfbe4daa7efb4fa2211a",
+    "marketingValidateOnly": "336e19a020b1c72539c91a08dce0a993",
+    "maxCampaignBudgetMicros": "f0fe2d7d1b7b14f892550c20cee83682",
+    "pollNextSleep": "fb0e5ac20db3aaff8a0d41ac6ebedb93",
+    "serviceAllows": "be571cee361d8113d0e58366ef940712",
+    "serviceLinkedCrates": "e48196d50469b0e1efea4d148477fe23",
+    "serviceTierCrate": "66eb92eb9dec1ced5a09a847668ad9d2",
+    "stepLink": "6fc6d5db87cc518560b6eeab9b5576a7",
+    "validQuotaOverride": "781acb48fa1464764cc920fdeb86a1cd"
+  },
+  "counts": {
+    "admobAllows": 3,
+    "apiKeysErrorCode": 261,
+    "applyBillingPlan": 262,
+    "canApplyCampaign": 263,
+    "canPoll": 256,
+    "linkCompleted": 24,
+    "marketingLinkedCrates": 4,
+    "marketingNetworkCalls": 3,
+    "marketingTierCrate": 4,
+    "marketingValidateOnly": 3,
+    "maxCampaignBudgetMicros": 1,
+    "pollNextSleep": 289,
+    "serviceAllows": 20,
+    "serviceLinkedCrates": 5,
+    "serviceTierCrate": 5,
+    "stepLink": 48,
+    "validQuotaOverride": 257
+  },
+  "vectorsSha256": "724c58e8230188cb8dbb72d527ac4b853f02fcdd19913ea5c5637f9ed3fcfd17",
+  "inputs": {
+    "crates/tooling/noko-formal-harness/src/gen/plugins_gp/marketing_service_policy.rs": "4c71dbb32e5a3b5755abe8fd21a924a9f86f1b29a13c2241ff55a9b2c8a9d36d",
+    "formal/NokoSpec/Plugins/Google/MarketingServicePolicy.lean": "2121bc8eafd5c5e7de9b1cc5a72c21dbd46f09e6a2c96796542cd64e0f7f711d",
+    "formal/Oracle/Groups/PluginsGP/Codecs/MarketingServicePolicy.lean": "bb82e7a8f2591459abcdba8d5a88a5b749980a4b2eec508aa7d9cc9fdd6c9b6e",
+    "formal/Oracle/Groups/PluginsGP/MarketingServicePolicy.lean": "062dcdf6037dbfd04d63d379f8c8089d5ce40276c6290154b2095b024ebff1cf"
+  }
+}
