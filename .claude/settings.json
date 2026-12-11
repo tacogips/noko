@@ -17,18 +17,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "cargo fmt"
-          }
-        ]
-      }
-    ],
-    "SubagentStop": [
-      {
-        "matcher": "",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "cargo fmt"
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/fmt-changed.sh",
+            "timeout": 15
           }
         ]
       }
