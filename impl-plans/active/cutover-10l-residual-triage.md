@@ -160,6 +160,67 @@ command's exit status and log path under `tmp/cutover-10-p10-repair/IMPL-10L/`.
 After the formal gate, record `formal/.lake/build/bin/noko-oracle` (SHA-256, or
 "rebuilt" or "unchanged") in the progress log.
 
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 2)
+
+Blocker: `legacy_riela_headers_are_not_honored` fails repeatably (feature-off,
+`tmp/cutover-10-p10-repair/IMPL-10L/legacy_riela_headers_are_not_honored-off-retry3-2.log`,
+panic at `crates/services/noko-server/src/tests.rs:204`, where the test expects `.err()`
+but the call returns `Ok`). Two design documents disagree:
+`design-docs/specs/design-server-cli-bots-ask.md:162` accepts the legacy alias, while
+`design-docs/specs/design-riela-cleanbreak-audit-checklist.md:99` (P6-06) says the
+`x-riela-*` headers were dropped.
+
+Decision (contract precedence, no redesign):
+
+1. The governing contract is the normative spec
+   `design-docs/specs/design-server-cli-bots-ask.md` section 3 ("constant-time
+   equality on `X-Noko-CSRF` (accepting legacy `X-Riela-CSRF` alias on wire
+   interop)"). It is reinforced by the ratified decision D-P11-RIELA-COMPAT in
+   `impl-plans/records/p7-decisions.md:408`: artifacts and clients written for Riela
+   must keep working. Production code follows this contract and cites it:
+   `crates/services/noko-server/src/lib.rs:362` (`admit`, comment
+   "D-P11-RIELA-COMPAT"). The checklist line is an audit-status record; for the CSRF
+   and profile headers, D-P11-RIELA-COMPAT supersedes it.
+2. Removing the alias from `admit` would be a protocol change. The cutover design's
+   non-goals forbid that, and it would break D-P11-RIELA-COMPAT. Therefore
+   `crates/services/noko-server/src/lib.rs` stays **read-only** and unchanged.
+3. Disposition row "Any other repeatable failure: find the root cause and fix it"
+   applies. The root cause is a stale test that asserts the superseded clean-break
+   behavior. Under "Fix scope", this plan may correct that test in
+   `crates/services/noko-server/src/tests.rs` (already in `writePaths`; no manifest
+   change). Record the reason in the progress log.
+
+Required test contract (replaces the body of `legacy_riela_headers_are_not_honored`;
+rename it to `legacy_riela_headers_are_accepted_as_aliases`, and record the old and
+new names in the disposition table). Use the existing helpers in the same file
+(`headers()`, `config()`, `admit`); production values come from `config()`
+(origin `http://localhost:8787`, CSRF `csrf-test`):
+
+- POST `/graphql` with the correct origin, `application/json` and `x-riela-csrf: csrf-test` (no `x-noko-csrf`) -> `Ok`, and `admitted.browser == true`.
+- Same, but `x-riela-csrf: wrong` -> `Err` with code `invalid_csrf`.
+- Both `x-noko-csrf: csrf-test` and `x-riela-csrf: csrf-test` -> `Err` with code `invalid_csrf` (no conflicting alias).
+- Both `x-noko-profile` and `x-riela-profile` -> `Err` with code `invalid_profile`.
+- Duplicate `x-riela-csrf` values -> `Err` with code `invalid_csrf`.
+- Each of `x-riela-csrf` and `x-riela-profile` alone on `GET /overview` -> `Ok` with `browser == true`. Keep the existing `x-noko-csrf` and `x-noko-profile` loop unchanged.
+
+Forbidden: editing `lib.rs` or any other production file; editing either design
+document; weakening `duplicate_security_headers_rejected` or any other test; deleting
+the test instead of correcting it.
+
+Verification for this item, run in both lanes:
+`CARGO_BUILD_JOBS=4 CARGO_TERM_QUIET=true mise exec -- cargo nextest run --profile low-mem --locked --offline -p noko-server -E 'test(legacy_riela_headers_are_accepted_as_aliases) | test(duplicate_security_headers_rejected)'`.
+For the on lane, add `-p noko-desktop` and wrap the filter in `package(noko-server) & (...)`.
+Expected: exit 0 with both tests executed. Then run
+`CARGO_BUILD_JOBS=4 CARGO_TERM_QUIET=true mise exec -- cargo clippy --locked --offline -p noko-server --all-targets -- -D warnings`
+and expect exit 0.
+
+Owner note (not a task here): the checklist line P6-06 in
+`design-docs/specs/design-riela-cleanbreak-audit-checklist.md:99` overstates the header
+drop. Report it in the final summary for an owner doc correction.
+
+Resume: after this item, finish the remaining TASK-1 and TASK-3 lanes and the formal
+gate (round 1 amendment), with perf_budgets recorded as open.
+
 ## Done criteria
 
 - [ ] The progress log has a table: package, test, off-lane log, on-lane log, load average, disposition
@@ -168,3 +229,24 @@ After the formal gate, record `formal/.lake/build/bin/noko-oracle` (SHA-256, or
 - [ ] `formal:test` exits 0, or every failing test has a logged disposition
 - [x] `perf_budgets` is recorded as open with its reason
 - [x] No load-flake test or timeout was edited
+
+### Redispatch 2026-12-12: fixture repair and design conflict
+
+Log paths below are under `tmp/cutover-10-p10-repair/IMPL-10L/`; each log records host load and exit. All listed passing test runs executed one test.
+
+| Test | Off lane | On lane | Disposition |
+|---|---|---|---|
+| registered_web_collect_dispatches_authored_synthetic_request | `task2-web-off.log` exit 0 (prior attempt) | `task2-web-on-retry2.log` exit 0 | Both lanes passed; no edit |
+| official_web_collect_uses_catalog_authority_and_authenticated_action | `official_web_collect_uses_catalog_authority_and_authenticated_action-off-retry2-1.log` exit 0 | `official_web_collect_uses_catalog_authority_and_authenticated_action-on-retry2-1.log` exit 0 | Both lanes passed; no edit |
+| download_dispatch_fetches_native_file_without_notion_credentials | `download-fixed-off.log` exit 0 | `download-fixed-on.log` exit 0 | Deterministic fixture guard defect fixed; initial `download_dispatch_fetches_native_file_without_notion_credentials-off-retry2-{1,2}.log` exit 100 |
+| find_child_page_dispatches_paginated_authenticated_requests | `find_child_page_dispatches_paginated_authenticated_requests-off-retry3-1.log` exit 0 | `find_child_page_dispatches_paginated_authenticated_requests-on-retry3-1.log` exit 0 | Passed after fixture repair |
+| run_apple_admitted_fake_cli_reaches_container_launch | `run_apple_admitted_fake_cli_reaches_container_launch-off-retry3-1.log` exit 0 | `run_apple_admitted_fake_cli_reaches_container_launch-on-retry3-1.log` exit 0 | Both lanes passed; no edit |
+| legacy_riela_headers_are_not_honored | `legacy_riela_headers_are_not_honored-off-retry3-{1,2}.log` exit 100 | Not run | Open: repeatable failure; conflicting design references require reconciliation |
+| All remaining TASK-1 and TASK-3 tests | Not run | Not run | Open; stopped at design conflict |
+| perf_budgets | Not run | Not run | Open pending `design-docs/user-qa/pending-cutover-performance-evidence.md` |
+
+The Notion test-only destination now uses `Transport::loopback_fixture`; production retains `Transport::new`. Source before SHA-256 `c373dadd8007744578b3900fba0816b73698e013c5c101f7f409e0fb501b4a76`, after `9afa8ed8800e2bc307e58e1db37aca8c8ef413e96c4021f7e17443a820932168`. Clippy `notion-clippy-retry2.log` exited 0.
+
+Blocker: `design-docs/specs/design-server-cli-bots-ask.md:162` accepts legacy CSRF headers, while `design-docs/specs/design-riela-cleanbreak-audit-checklist.md:99` says legacy headers were removed. `crates/services/noko-server/src/lib.rs` currently accepts them, contradicting the unchanged test at `crates/services/noko-server/src/tests.rs:195`. Resolve which contract owns these headers before changing assertions or production behavior; production is outside this plan's write paths. A provisional test change was restored exactly; its logs `legacy-fixed-{off,on}.log` are superseded and do not close the original test.
+
+Formal gate not run. Before any formal build, oracle SHA-256 was `7012f4255ba0ffd88bfc31308098dcf6f38cd402c052e7e2c6092cd74962a492`; `formal/.lake` was not changed by this worker. Remaining work: resolve the blocker, complete the listed isolated lanes, run `NOKO_FORMAL_ORACLE=1 mise run formal:test`, and record the final oracle hash. Serial review, shared documentation and commit remain downstream.

@@ -69,6 +69,10 @@
       {
         "decision": "Amendment 2026-12-12 round 1: authorize formal/.lake as an IMPL-10L write path and artifact root for generated formal:oracle-build output; mise.toml stays read-only; record IMPL-10A..IMPL-10K as acceptedDependencies so only IMPL-10L is redispatched.",
         "rationale": "Blocked plan IMPL-10L (blocked-wave-scope-or-contract): formal:test depends on formal:oracle-build, which runs lake build and writes formal/.lake/, previously owned only by IMPL-10J. IMPL-10J completed in wave 1 and IMPL-10L depends on it, so no two plans in the same wave own formal/.lake. The plan amendment (impl-plans/active/cutover-10l-residual-triage.md, Amendment 2026-12-12) forbids deleting, cleaning or hand-editing formal/.lake or authored formal/ files, forbids editing mise.toml or bypassing formal:oracle-build, and requires recording the noko-oracle SHA-256 (or rebuilt/unchanged) in the progress log before resuming."
+      },
+      {
+        "decision": "Amendment 2026-12-12 round 2: keep the x-riela-csrf and x-riela-profile alias acceptance in crates/services/noko-server/src/lib.rs (read-only, no production change) under D-P11-RIELA-COMPAT; IMPL-10L corrects the stale test legacy_riela_headers_are_not_honored in crates/services/noko-server/src/tests.rs to assert the pinned accept and reject cases recorded in the plan amendment.",
+        "rationale": "Blocked plan IMPL-10L (blocked-wave-scope-or-contract): design-docs/specs/design-server-cli-bots-ask.md:162 and impl-plans/records/p7-decisions.md D-P11-RIELA-COMPAT require the legacy aliases, and merge 1ff8369 deliberately kept them in lib.rs while retaining the clean-break test added by ca00bd8, so the test contradicts the ratified decision rather than exposing a regression. design-docs/specs/design-riela-cleanbreak-audit-checklist.md:99 is stale and is left as an owner document correction. tests.rs is already an IMPL-10L write path; manifest ownership, plan IDs and acceptedDependencies (IMPL-10A..IMPL-10K) are unchanged. This is the final amendment round (2 of 2); see impl-plans/active/cutover-10l-residual-triage.md, Amendment 2026-12-12 round 2."
       }
     ],
     "intentionalTradeoffs": [
@@ -215,7 +219,10 @@
         "CARGO_BUILD_JOBS=4 CARGO_TERM_QUIET=true mise exec -- cargo nextest run --profile low-mem --locked --offline -p noko-formal-harness -E 'binary(tier1) & test(replay_available_vectors)'",
         "CARGO_BUILD_JOBS=4 CARGO_TERM_QUIET=true mise exec -- cargo nextest run --profile low-mem --locked --offline -p noko-formal-harness -p noko-desktop -E 'package(noko-formal-harness) & binary(tier1) & test(replay_available_vectors)'",
         "NOKO_FORMAL_ORACLE=1 mise run formal:test",
-        "CARGO_BUILD_JOBS=4 CARGO_TERM_QUIET=true mise exec -- cargo clippy --locked --offline -p <edited crate> --all-targets -- -D warnings"
+        "CARGO_BUILD_JOBS=4 CARGO_TERM_QUIET=true mise exec -- cargo clippy --locked --offline -p <edited crate> --all-targets -- -D warnings",
+        "CARGO_BUILD_JOBS=4 CARGO_TERM_QUIET=true mise exec -- cargo nextest run --profile low-mem --locked --offline -p noko-server -E 'test(legacy_riela_headers_are_accepted_as_aliases) | test(duplicate_security_headers_rejected)'",
+        "CARGO_BUILD_JOBS=4 CARGO_TERM_QUIET=true mise exec -- cargo nextest run --profile low-mem --locked --offline -p noko-server -p noko-desktop -E 'package(noko-server) & (test(legacy_riela_headers_are_accepted_as_aliases) | test(duplicate_security_headers_rejected))'",
+        "CARGO_BUILD_JOBS=4 CARGO_TERM_QUIET=true mise exec -- cargo clippy --locked --offline -p noko-server --all-targets -- -D warnings"
       ]
     }
   ]
