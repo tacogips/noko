@@ -1,9 +1,10 @@
 # IMPL-11 Closeout Implementation Plan
 
-**Status**: In Progress
+**Status**: Completed
+Deferred to 1.1: voice segment-publication hook, operator remote end-to-end, plugin signing (D-OWNER-1.0-RESOLUTIONS item 3 / D-P11-IMPL11-CARRY); TRUSTB TTY/process-group/SIGINT and TRUST-EXEC terminal product path, storage server/media pre-dispatch and cancellation, persona authority, native restart reattachment, operator ownership and per-profile socket isolation (architect design-note deferrals under D-P11-IMPL11-CARRY, accepted in D-P11-IMPL11-ACCEPT, covered by D-OWNER-1-0-SIGNOFF); all Lima/Linux product-path verification (D-OWNER-LINUX-DEFER).
 **Design Reference**: [CLI specification](../../design-docs/specs/command.md), [workflow runner](../../design-docs/specs/design-workflow-runner.md)
 **Created**: 2026-12-04
-**Last Updated**: 2026-12-07
+**Last Updated**: 2026-12-11
 
 ## Scope
 
@@ -13,15 +14,15 @@ Close the deferred parity ledger after implementing and verifying the required c
 
 | Task | Status | Dependencies |
 |------|--------|--------------|
-| Carry-over implementation and regression tests | In progress | Slice evidence and architect decisions |
-| Catalog, specification and inventory reconciliation | In progress | Verified shipped behavior |
-| Full verification and parity closeout | Pending | Carry-over implementation |
+| Carry-over implementation and regression tests | Completed (1.1 deferrals listed under Status) | Slice evidence and architect decisions |
+| Catalog, specification and inventory reconciliation | Completed | Verified shipped behavior |
+| Full verification and parity closeout | Completed | Carry-over implementation |
 
 ## Completion Criteria
 
-- [ ] All required carry-over findings resolved and tested
-- [ ] Inventory, ledger, catalog and specifications reflect verified contracts
-- [ ] Workspace and parity gates pass with complete logs
+- [ ] All required carry-over findings resolved and tested (deferred to 1.1: D-OWNER-1.0-RESOLUTIONS item 3, D-P11-IMPL11-CARRY/D-P11-IMPL11-ACCEPT, D-OWNER-LINUX-DEFER -- the non-deferred items are resolved: manager terminal replay/retry, shared-workspace annotation, nested cycle/depth, CSRF bearer, Seatbelt product denial (target/IMPL-07/evidence/P11-E5F-IMPL11/items.md FIXED+TEST); standalone linked plugins (P11-CLOSE-RUNPLUGIN accepted); takeover retry (D-P11-TAKEOVER-RETRY CLOSED); instance identity/paths/dotenv/save ordering (P11-CLOSE-INSTANCE, D-P11-APIKEY-RECOVERY); fanout changeTracking (crates/core/noko-runner/src/runner/execution/change_tracking.rs, tests/fanout_change_tracking.rs, D-P11-RIELA-FANOUT-ACCEPT); remaining items are the 1.1 deferrals listed under Status)
+- [x] Inventory, ledger, catalog and specifications reflect verified contracts (evidence: P11-FX-PARITY-FINAL approved (impl-plans/records/p7-decisions.md:1527) with dispositions in testdata/parity/differences/p11-fx-parity-final.toml; catalog rows surface:storage.container / surface:voice.listen in testdata/parity/inventory/features.toml map to feat-impl11-* scenarios; noko-parity ledger_parse/coverage_negative tests pass in the final workspace run; residual coverage rows ratified by D-P11-PARITY-CLOSE and D-OWNER-1-0-SIGNOFF)
+- [x] Workspace and parity gates pass with complete logs (evidence: D-FINAL-HEAD-NEXTEST 8827/8827, target/IMPL-07/evidence/FINAL-HEAD/nextest-workspace.log EXIT_STATUS=0; parity run 1796899154136421000-47328 in target/IMPL-07/evidence/P11-E6-SIGNOFF/parity-run-macos-3.log; parity:coverage residual rows owner-ratified per D-P11-E6-ACCEPT and D-OWNER-1-0-SIGNOFF)
 
 ## Progress Log
 
@@ -169,3 +170,7 @@ Final repair checks: six-package formatting and strict all-target clippy passed 
 ### Security review repair: 2026-12-07
 
 Restored Origin, CSRF and JSON checks for all browser mutations, including bearer requests; native bearer and invalid bearer with cookie are covered. Focused server and CLI tests passed in `target/IMPL-07/evidence/P11-E5F-IMPL11/csrf-gate-repair-nextest.log` and formatting passed in `csrf-gate-repair-fmt.log` (EXIT_STATUS=0). The earlier six-package, fmt, clippy and architecture passes predate this repair; fresh final-source checks subsequently passed: `csrf-gate-full-nextest-rerun.log` (2,017 passed, 10 skipped), `csrf-gate-repair-clippy.log`, and `csrf-gate-repair-archtest.log` (all EXIT_STATUS=0). An earlier full run failed one cache test, which passed in isolation and in the full rerun; its initial cause is unknown. Cleanup passed in `csrf-gate-final-cleanup.log`. See `items.md` for dispositions and cleanup.
+
+### Session: 2026-12-11 (bookkeeping reconciliation)
+
+Reconciled the completion criteria against p7-decisions.md and the slice evidence. DONE 2, DEFERRED-1.1 1 (carry-over criterion; the non-deferred carry-overs are resolved, the rest are ruling-covered 1.1 deferrals), OPEN 0. CLOSE itself was closed by D-P11-CLOSE-SPLIT; its follow-ups landed in P11-CLOSE-RUNPLUGIN/TAKEOVER/INSTANCE, P11-E5F-IMPL11 (D-P11-IMPL11-ACCEPT), P11-FX-RIELA-FANOUT and P11-FX-PARITY-FINAL. Status set to Completed.

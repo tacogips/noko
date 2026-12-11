@@ -1,9 +1,9 @@
 # Phase 7 Native Tasks (`monja`) and Knowledge (`kaiba`) Stores Implementation Plan
 
-**Status**: In Progress
+**Status**: Completed
 **Design Reference**: [design-bot-drone-orchestration.md](../../design-docs/specs/design-bot-drone-orchestration.md) (§§1.1, 1.3, 4.4, 5, 6.1, 8, 10), [decisions.md](../../design-docs/specs/decisions.md) (`D17`, `D19`, `D21`, `D25`, `D29`)
 **Created**: 2026-12-01
-**Last Updated**: 2026-12-05
+**Last Updated**: 2026-12-11
 
 ---
 
@@ -166,16 +166,16 @@ pub trait KnowledgeStore: Send + Sync {
 
 ## Completion Criteria
 
-- [ ] `noko-tasks` and `noko-knowledge` crates compile under `unsafe_code = "forbid"` with zero `std::env` usage.
+- [x] `noko-tasks` and `noko-knowledge` crates compile under `unsafe_code = "forbid"` with zero `std::env` usage. (evidence: 2026-12-11 fix: validate_git_bundle_delta takes the quarantine parent from the caller; TaskDroneHost::bundle_quarantine_root defaults to fail-closed; `grep std::env crates/services/noko-tasks/src` is empty; evidence/TASKS-ENV-FIX logs: clippy, nextest -p noko-tasks -p noko-orchestrator -p noko-archtest 390/390)
 - [x] Tree acyclicity and 20-location cap tests pass (`P7-02/nextest.log`).
 - [x] Knowledge provenance and distillation tests pass (`P7-03/nextest.log`, `P7-03b/nextest.log`).
 - [x] Tantivy, CJK bigram analyzer and PageRank retrieval tests pass (`P7-12/nextest.log`, `P7-12b/noko-search-nextest.log`, `P7-12c/noko-search-nextest.log`).
-- [ ] Confirm the full `chat-log` immutability criterion against task-specific evidence.
+- [x] Confirm the full `chat-log` immutability criterion against task-specific evidence. (evidence: noko-knowledge tests/chatlog_distill.rs `chat_log_is_immutable_via_api` (upsert/delete with human override -> Protected), `chat_log_is_immutable_via_raw_sql` (UPDATE/DELETE/INSERT OR REPLACE/tag insert rejected), `chat_log_archive_is_idempotent_by_thread`, `distill_skips_system_and_read_only_notes`; workspace nextest 8827/8827 on final HEAD 4931d43, impl-plans/records/p7-decisions.md:1772 D-FINAL-HEAD-NEXTEST)
 - [x] Workspace clippy and nextest pass (`target/IMPL-07/evidence/P7-90-FIX1/workspace-clippy.log` and `workspace-nextest-retry.log`; nextest reports 65 skipped).
 
 ## Related Plans
 
-- **Next**: `impl-plans/active/p7-bot-drone-orchestration.md`
+- **Next**: `impl-plans/completed/p7-bot-drone-orchestration.md`
 - **Depends On**: `p0-foundation-sqlite-process.md`, `p4-memory-history.md`
 
 ## P7-12 Search Progress Log
@@ -233,3 +233,11 @@ Cancellation and unblocking remove stale merge intents transactionally; the inte
 ### Session: 2026-12-05 — P7-BD9B-MERGE cancellation fencing
 
 Superseding the preceding cancellation approach, status transitions now reject cancellation or unblocking while an intent exists. The integrator coordinates intent creation, cancellation and recovery with the topic lock, recording an already-landed candidate as merged before allowing further transitions. TK2-D29 remains in progress pending production orchestration and outbox authority.
+
+### Session: 2026-12-11 (bookkeeping reconciliation)
+
+Reconciled every unchecked criterion. Code is identical to final HEAD 4931d43 (workspace nextest 8827/8827, D-FINAL-HEAD-NEXTEST).
+
+- DONE (1): chat-log immutability (API and raw-SQL tests).
+- OPEN (1) resolved the same day: the quarantine root is now passed in by the caller (evidence/TASKS-ENV-FIX).
+- SUPERSEDED: 0. DEFERRED: 0. TK2-D29 production orchestration is covered by the BD9 1.1 deferral in `p7-bot-drone-orchestration.md`.

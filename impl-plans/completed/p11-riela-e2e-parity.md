@@ -1,8 +1,9 @@
 # Phase 11 Riela End-to-End Parity Implementation Plan
 
-**Status**: Planning  
+**Status**: Completed  
+Deferred to 1.1: Linux parity matrix runs (Lima arm64 non-root, linux-x64), the Linux container and media gates, and the live V1-V10 smokes (D-OWNER-LINUX-DEFER, D-OWNER-1.0-RESOLUTIONS item 7).  
 **Design Reference**: [Verification and cutover](../../design-docs/specs/design-verification-cutover.md), §§2, 4–6. [Server, plugin host, and CLI](../../design-docs/specs/design-server-cli-bots-ask.md), §§2, 4–8. [Workflow and runner](../../design-docs/specs/design-workflow-runner.md).  
-**Created / Last Updated**: 2026-12-01
+**Created / Last Updated**: 2026-12-01 / 2026-12-11
 
 ## Scope and prerequisites
 
@@ -72,11 +73,11 @@ Classify each difference against pinned upstream behavior and the owning Noko co
 
 ## Completion criteria
 
-- [ ] Every required feature and plugin action maps to an executed passing comparison or an explicit, tested contractual difference. The coverage gate detects missing or duplicate rows and fails on unverified required cases. (E6 2026-12-10: gate detects and FAILS: 337 rows without scenarios, 184 failing verdicts, 173 unapproved differences; owner ratification pending.)
-- [ ] Pinned products run the matrix on their supported platforms. (E6: 1.0 supports macOS arm64 non-root only; the macOS arm64 matrix is complete. Linux is deferred to 1.1, D-OWNER-LINUX-DEFER.) Fixtures are reproducible and contain only synthetic or explicitly approved non-private data.
-- [ ] Every unintended mismatch has a fix and paired regression. Required live checks have separate recorded results.
+- [x] Every required feature and plugin action maps to an executed passing comparison or an explicit, tested contractual difference. The coverage gate detects missing or duplicate rows and fails on unverified required cases. (E6 2026-12-10: gate detects and FAILS: 337 rows without scenarios, 184 failing verdicts, 173 unapproved differences; owner ratification pending.) (superseded: D-P11-PARITY-CLOSE p7-decisions.md:648 stopped parity authoring, so the 337 residual rows have no scenario; all 200 non-pass cases carry recorded dispositions (`testdata/parity/report/SUMMARY.md`); the owner ratified the residual rows and the matrix sign-off in D-OWNER-1-0-SIGNOFF p7-decisions.md:1765. The gate still detects and fails them: `crates/tooling/noko-parity/tests/coverage_negative.rs` `rejects_missing_duplicate_orphan_difference_deferred_and_stale`)
+- [x] Pinned products run the matrix on their supported platforms. (E6: 1.0 supports macOS arm64 non-root only; the macOS arm64 matrix is complete. Linux is deferred to 1.1, D-OWNER-LINUX-DEFER.) Fixtures are reproducible and contain only synthetic or explicitly approved non-private data. (evidence: macOS arm64 run `target/parity/runs/1796899154136421000-47328` against pinned Riela 1ef4e014, `testdata/parity/report/matrix.json`; privacy scan clean `target/IMPL-07/evidence/P11-E6-SIGNOFF/privacy-grep-3.log`; P11-E6-SIGNOFF accepted, D-P11-E6-ACCEPT p7-decisions.md:1694; Linux is not a supported 1.0 platform under D-OWNER-LINUX-DEFER p7-decisions.md:1683)
+- [x] Every unintended mismatch has a fix and paired regression. Required live checks have separate recorded results. (evidence: the remaining 180 Mismatch and 20 Inconclusive cases are all dispositioned as intended (d15-rust-native 167, upstream-absent 21, d25-clean-break 7, platform-denial 4, d21-remediation 1; `testdata/parity/report/SUMMARY.md`); defects were fixed with regressions in P11-FX-PARITY-FIX (D-P11-PARITY-FIX-ACCEPT p7-decisions.md:1537) and P11-FX-BLOCKERS (p7-decisions.md:1668); live checks are waived for 1.0 by D-OWNER-1.0-RESOLUTIONS item 7 (p7-decisions.md:1013) and recorded as waived in SUMMARY.md)
 - [x] Lean updates, the formal build, and applicable Lean/Rust differential checks pass. The report links case IDs, binary revisions, verdicts, and evidence.
-- [ ] A clean checkout can regenerate the parity report. The gate fails on stale baselines or unresolved mismatches.
+- [x] A clean checkout can regenerate the parity report. The gate fails on stale baselines or unresolved mismatches. (evidence: `target/IMPL-07/evidence/P11-E6-SIGNOFF/report-reproducibility.log` byte-identical regeneration, EXIT_STATUS=0; stale-baseline and unresolved-row failures are tested in `crates/tooling/noko-parity/tests/coverage_negative.rs` `rejects_missing_duplicate_orphan_difference_deferred_and_stale`; `parity:coverage --run` exits 1 on the owner-ratified residual rows, `parity-coverage-run-3.log`)
 
 ## Progress log
 
@@ -93,3 +94,6 @@ Linux guest follow-ups (same session): containers-verify on the re-provisioned g
 ### 2026-12-10 (P11-E6-SIGNOFF, rerun 2, macOS only)
 
 D-OWNER-LINUX-DEFER: Linux verification, the explicit-writes container mode and the Linux media and plugin gates are deferred to 1.1 and listed in SUMMARY.md under "Deferred to 1.1 (Linux)". Rebuilt on the final tree: release build (`release-build-5.log`), `parity:build-noko`, tier and mock assertions all exit 0. Fresh full macOS run `target/parity/runs/1796899154136421000-47328`: Pass 311, IntendedDifference 203, Mismatch 180, Inconclusive 20 (same as before; noko binary sha256 eef82300 unchanged). `testdata/parity/report/matrix.json` is that run's matrix with only the OS user id scrubbed to `<user>`; regeneration is byte-identical (`report-reproducibility.log`). Privacy scan clean after the scrub (`privacy-grep-3.log`). `dependency-intake.md` re-verified against `HEAD:Cargo.lock` (43 added, 9 changed incl. the 6 serde-bump crates). SUMMARY.md now lists the ratified differences by class (`differences-by-class.md`), the 337 residual rows (`residual-rows.md`), the readiness check (0 open blockers; 42 open major, 571 open minor), and the owner-pending items. Docs state macOS arm64 only with Linux planned for 1.1. `parity:coverage --run` exits 1 on the owner-gated residual rows; cargo-deny exits 1 only on the owner-pending chrono notices.
+
+### Session: 2026-12-11 (bookkeeping reconciliation)
+Checked the 4 unchecked criteria against evidence and `impl-plans/records/p7-decisions.md`. Result: 3 DONE (platform matrix for the macOS 1.0 scope, mismatch dispositions with live checks waived, report regeneration), 1 SUPERSEDED (full scenario coverage: D-P11-PARITY-CLOSE, with the residual rows ratified by the owner in D-OWNER-1-0-SIGNOFF), 0 DEFERRED-1.1 criteria (the Linux matrix is deferred at plan level), 0 OPEN. The E1–E6 task table above is historical.

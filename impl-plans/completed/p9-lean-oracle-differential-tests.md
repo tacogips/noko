@@ -1,8 +1,9 @@
 # Phase 9 Lean Oracle and Differential Tests Implementation Plan
 
-**Status**: In Progress  
+**Status**: Completed  
+Deferred to 1.1: O4 opt-in Aeneas kernel extraction and its optional gate (D-P9-AENEAS-DEFER; Aeneas tool limits, post-1.0 track).  
 **Design Reference**: `design-docs/specs/design-verification-cutover.md` §§4, 7; `design-docs/specs/design-lean-verification.md`; D15 and D21  
-**Created / Last Updated**: 2026-11-28
+**Created / Last Updated**: 2026-11-28 / 2026-12-11
 
 ## Scope and dependencies
 
@@ -83,13 +84,13 @@ NOKO_FORMAL_AENEAS=1 mise run formal:aeneas
 
 ## Completion criteria
 
-- [ ] O1–O3 cover the applicable modeled functions, audit checks, vector floor and staleness; required differential and migration tests pass.
-- [ ] O4 optional boundary and O5 six fixture scenarios satisfy the matrix.
-- [ ] O6 required CI gates pass; optional gate passes when explicitly enabled.
+- [x] O1–O3 cover the applicable modeled functions, audit checks, vector floor and staleness; required differential and migration tests pass. (evidence: `target/IMPL-07/evidence/P11-FX-GATES/formal-verify-r5.log` VERIFY-SUMMARY coverage_missing_modules=none audit_violations=none manifest_stale=false registry_drift=false EXIT_STATUS=0; live oracle `formal-test-ci-r5.log` (`NOKO_FORMAL_CASES=1000`) 260/260 passed; storediff divergences ratified in D-P11-GATES-DIV-RATIFY p7-decisions.md:1642; P9-O3-CLOSE accepted (lane accepted list); final lake build EXIT 0 in `target/IMPL-07/evidence/FINAL-HEAD/lake.log`)
+- [ ] O4 optional boundary and O5 six fixture scenarios satisfy the matrix. (evidence for O5: `testdata/golden/interop/{a-session,b-resume,c-registry,d-history,e-package,f-filecompat}` replayed by `crates/tooling/noko-formal-harness/tests/interop_*.rs` (registry phase replays `registry_recovers_*` no longer ignored), `crates/core/noko-store-sqlite/tests/riela_gen13.rs`, `crates/core/noko-runner/src/runner/execution/tests/riela_resume.rs`; P9-O5-C accepted p7-decisions.md:668) (deferred to 1.1: O4 Aeneas extraction is an opt-in post-1.0 track, D-P9-AENEAS-DEFER p7-decisions.md:651 and P9-O4-B p7-decisions.md:653)
+- [ ] O6 required CI gates pass; optional gate passes when explicitly enabled. (required gates done, see sub-items) (deferred to 1.1: the optional Aeneas gate, D-P9-AENEAS-DEFER p7-decisions.md:651)
   - [x] Matrix inventory and formal CI tasks are present.
   - [x] Integrity self-test rejects injected placeholders, scanner error, executable replacement and axiom dependency (`target/IMPL-07/evidence/P9-O6/integrity-selftest.log`).
-  - [ ] Formal coverage, live differential, standard test, harness, clippy and architecture checks pass (`target/IMPL-07/evidence/P9-O6/`).
-  - [ ] Opted-in Aeneas extraction passes (`target/IMPL-07/evidence/P9-O6/aeneas.log`).
+  - [x] Formal coverage, live differential, standard test, harness, clippy and architecture checks pass (`target/IMPL-07/evidence/P9-O6/`). (evidence: `target/IMPL-07/evidence/P11-FX-GATES/formal-verify-r5.log` and `formal-test-ci-r5.log` EXIT 0; `target/IMPL-07/evidence/FINAL-HEAD/{clippy,archtest,lake}.log` EXIT 0 (D-FINAL-HEAD-GATES p7-decisions.md:1763); workspace nextest 8827/8827, which includes noko-formal-harness (D-FINAL-HEAD-NEXTEST p7-decisions.md:1772))
+  - [ ] Opted-in Aeneas extraction passes (`target/IMPL-07/evidence/P9-O6/aeneas.log`). (deferred to 1.1: Aeneas cannot translate the noko_fsafe str-pattern/FnOnce signatures; the bridge stays opt-in and post-1.0, D-P9-AENEAS-DEFER p7-decisions.md:651, P9-O4-B p7-decisions.md:653)
 
 ## Progress Log
 
@@ -138,3 +139,6 @@ matrix tests (`harness-direct.log`), and strict clippy passed (`clippy-direct.lo
 in `crates/plugins/instagram/core/src/transport.rs`, outside this slice. The
 standard and formal CI test task retries still fail in the shared wrapper setup
 with the `quote` compilation error; see `test.log` and `formal-test-ci.log`.
+
+### Session: 2026-12-11 (bookkeeping reconciliation)
+Checked the 5 unchecked criteria against code, evidence and `impl-plans/records/p7-decisions.md`. Result: 2 DONE (O1–O3; O6 required gates), 0 SUPERSEDED, 3 DEFERRED-1.1 (O4/O5 parent, which is deferred only for O4 Aeneas while O5 is done; the O6 parent for its optional gate; the opted-in Aeneas sub-item), 0 OPEN. The O1–O6 task table above is historical.

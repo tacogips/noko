@@ -11,7 +11,7 @@ use crate::{
 };
 
 /// The Phase 8 desktop cask is outside cutover acceptance:
-/// `impl-plans/active/p10-cutover-verification.md:83`.
+/// `impl-plans/completed/p10-cutover-verification.md:83`.
 const PHASE_8_EXEMPT_BINARY: &str = "noko-app";
 
 /// Counts obtained from the actual release catalog and workspace.

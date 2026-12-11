@@ -1,9 +1,10 @@
 # Phase 7 Bot-Drone Orchestration and Knowledge Bot Implementation Plan
 
-**Status**: In Progress
+**Status**: Completed (core BD1-BD8; BD9a-c library complete, production enablement deferred)
+**Deferred to 1.1**: BD9 autonomous pools production enablement and the remaining BD9a-c test/Lean-replay coverage (D-P7-BD9-DEFER, D-OWNER-1.0-RESOLUTIONS item 2; enabled pools return AUTONOMY_NOT_AVAILABLE in 1.0)
 **Design Reference**: [design-bot-drone-orchestration.md](../../design-docs/specs/design-bot-drone-orchestration.md) (§§1–8, 10), [design-node-stall-recovery.md](../../design-docs/specs/design-node-stall-recovery.md), [decisions.md](../../design-docs/specs/decisions.md) (`D17`, `D18`, `D19`, `D21`, `D24`, `D25`, `D26`, `D27`, `D29`)
 **Created**: 2026-12-01
-**Last Updated**: 2026-12-05
+**Last Updated**: 2026-12-11
 
 ---
 
@@ -212,15 +213,15 @@ task-store operations, rather than methods on `AutonomousTaskScheduler`.
 
 ## Completion Criteria
 
-- [ ] `noko-orchestrator` and `noko-modelcatalog` compile under `unsafe_code = "forbid"` with zero `std::env` usage.
-- [ ] Unit/integration tests verify D18 stall escalation, single-resolution answers, `DroneOutputRef` isolation, 3-tier resolution, worktree isolation, and MainBot -> KnowledgeBot handoff.
-- [ ] Lean 4 model `Services/BotDroneLifecycle.lean` and `Services/AutonomousTaskPool.lean` invariants match runtime state transitions.
-- [ ] `BD9a`–`BD9c` tests verify `InProgress`+`PendingReview`+`ApprovedForMerge`+`VerifyingIntegration` hierarchical conflict-zone locking, `active_count < current_slots <= effective_max`, per-provider 429 backoff, `retire_after_tasks` rotation, heartbeat lease renewal & `OutboxDrainToken`-gated reaping, stale-epoch & `reviewed_sha` fencing, `StaleBase` rebase retries vs. `Blocked` poison-pill cap, red-branch revert on post-merge regression, and `approved = false` + `approve_proposed` on Discovery-created tasks.
+- [x] `noko-orchestrator` and `noko-modelcatalog` compile under `unsafe_code = "forbid"` with zero `std::env` usage. (evidence: both Cargo.toml use `[lints] workspace = true` with root `unsafe_code = "forbid"` (Cargo.toml:74-75); grep finds no `std::env` in either crate's src; strict workspace clippy and noko-archtest EnvIsolation pass, impl-plans/records/p7-decisions.md:1763 D-FINAL-HEAD-GATES)
+- [x] Unit/integration tests verify D18 stall escalation, single-resolution answers, `DroneOutputRef` isolation, 3-tier resolution, worktree isolation, and MainBot -> KnowledgeBot handoff. (evidence: noko-orchestrator tests/monitor.rs `stall_exhausted_terminates_attempt_and_escalates`, `answer_resolves_once_and_forwards`; tests/state_store.rs `escalation_resolves_once_atomic`; tests/control.rs `approve_reject_single_resolution`; tests/lean_vectors.rs `lean_bd_vectors_output_authorization`, tests/send_pipeline.rs `main_context_contains_only_receipts`, tests/router.rs `router_prompt_excludes_output_bodies`; tests/resolver.rs `registered_preferred_over_archetype`, `archetype_used_when_no_registered_match`, `generated_only_when_route_requests_and_persona_allows`; tests/worktree.rs `worktree_isolated_from_user_checkout`, root tests/orchestration_e2e.rs `e2e_concurrent_mutating_drones_distinct_worktrees`; tests/knowledge_bot.rs `main_handoff_returns_ref_only`, tests/send_pipeline.rs `question_routes_to_knowledge_handoff`, tests/orchestration_e2e.rs `e2e_question_handoff_then_research_close_distills`; workspace nextest 8827/8827 on final HEAD 4931d43, impl-plans/records/p7-decisions.md:1772 D-FINAL-HEAD-NEXTEST)
+- [ ] Lean 4 model `Services/BotDroneLifecycle.lean` and `Services/AutonomousTaskPool.lean` invariants match runtime state transitions. (deferred to 1.1: D-P7-BD9-DEFER (impl-plans/records/p7-decisions.md:956) confirmed by D-OWNER-1.0-RESOLUTIONS item 2 (impl-plans/records/p7-decisions.md:1013); enabled pools return AUTONOMY_NOT_AVAILABLE in 1.0; BotDroneLifecycle part is done: noko-orchestrator tests/lean_vectors.rs `lean_bd_vectors_*` and lake build EXIT 0 in target/IMPL-07/evidence/FINAL-HEAD/lake.log; the AutonomousTaskPool functions are recorded as `pendingW10Replay` residuals in formal/Oracle/Exclusions.lean:18ff citing D-P7-BD9-DEFER)
+- [ ] `BD9a`–`BD9c` tests verify `InProgress`+`PendingReview`+`ApprovedForMerge`+`VerifyingIntegration` hierarchical conflict-zone locking, `active_count < current_slots <= effective_max`, per-provider 429 backoff, `retire_after_tasks` rotation, heartbeat lease renewal & `OutboxDrainToken`-gated reaping, stale-epoch & `reviewed_sha` fencing, `StaleBase` rebase retries vs. `Blocked` poison-pill cap, red-branch revert on post-merge regression, and `approved = false` + `approve_proposed` on Discovery-created tasks. (deferred to 1.1: D-P7-BD9-DEFER (impl-plans/records/p7-decisions.md:956) confirmed by D-OWNER-1.0-RESOLUTIONS item 2 (impl-plans/records/p7-decisions.md:1013); enabled pools return AUTONOMY_NOT_AVAILABLE in 1.0; library tests exist (noko-tasks tests/autonomous.rs `empty_conflict_zones_lock_whole_repo_in_both_directions`, `lease_expiry_renewal_fencing_and_compensation`, `merge_rejects_stale_epoch`, `stale_base_preserves_approved_and_merge_failures`, `merge_failures_retry_then_block_at_cap`, `retirement_and_max_tasks_gate_claims`, `discovery_is_unapproved_and_structurally_deduplicated`; noko-orchestrator tests/merge_git.rs `failed_post_merge_gate_reverts_and_marks_integration_red`), but no test found for per-provider 429 backoff or the adaptive slot invariant)
 
 ## Related Plans
 
-- **Previous**: `impl-plans/active/p7-tasks-knowledge-stores.md`
-- **Next**: `impl-plans/active/p7-tailcat-mesh-delegation.md`, `impl-plans/completed/p7-cli-noko-root.md`
+- **Previous**: `impl-plans/completed/p7-tasks-knowledge-stores.md`
+- **Next**: `impl-plans/completed/p7-tailcat-mesh-delegation.md`, `impl-plans/completed/p7-cli-noko-root.md`
 - **Depends On**: `p7-tasks-knowledge-stores.md`, `p4-runner-core.md`, `p4-node-stall-recovery.md`
 
 ## 2026-12-02 evidence reconciliation
@@ -703,10 +704,18 @@ BD9a–BD9c remain IN_PROGRESS. The acceptance reader recognizes direct-dispatch
 
 BD9a–BD9c are library complete, production enablement deferred (D-P7-BD9-DEFER). Remaining production work from the H3-R review:
 
-- [ ] Connect a production worker host to the direct-dispatch ledger, recover owned work after restart, enforce reserved token budgets through launch, and test an over-budget synthetic ACP worker.
-- [ ] Route worker completion through `submitForReview` with a validated bundle and fenced completion/result producers; wire topic outboxes and the live drain-before-reap lifecycle, with production-host end-to-end coverage.
-- [ ] Wire the read-only reviewer host and test synthetic ACP workspace-write denial.
-- [ ] Wire discovery with the resolved pool policy and test that policy with synthetic ACP.
-- [ ] Construct production runtimes and enable configured pools after the preceding work is complete.
+- [ ] Connect a production worker host to the direct-dispatch ledger, recover owned work after restart, enforce reserved token budgets through launch, and test an over-budget synthetic ACP worker. (deferred to 1.1: D-P7-BD9-DEFER (impl-plans/records/p7-decisions.md:956) confirmed by D-OWNER-1.0-RESOLUTIONS item 2 (impl-plans/records/p7-decisions.md:1013); enabled pools return AUTONOMY_NOT_AVAILABLE in 1.0)
+- [ ] Route worker completion through `submitForReview` with a validated bundle and fenced completion/result producers; wire topic outboxes and the live drain-before-reap lifecycle, with production-host end-to-end coverage. (deferred to 1.1: D-P7-BD9-DEFER (impl-plans/records/p7-decisions.md:956) confirmed by D-OWNER-1.0-RESOLUTIONS item 2 (impl-plans/records/p7-decisions.md:1013); enabled pools return AUTONOMY_NOT_AVAILABLE in 1.0)
+- [ ] Wire the read-only reviewer host and test synthetic ACP workspace-write denial. (deferred to 1.1: D-P7-BD9-DEFER (impl-plans/records/p7-decisions.md:956) confirmed by D-OWNER-1.0-RESOLUTIONS item 2 (impl-plans/records/p7-decisions.md:1013); enabled pools return AUTONOMY_NOT_AVAILABLE in 1.0)
+- [ ] Wire discovery with the resolved pool policy and test that policy with synthetic ACP. (deferred to 1.1: D-P7-BD9-DEFER (impl-plans/records/p7-decisions.md:956) confirmed by D-OWNER-1.0-RESOLUTIONS item 2 (impl-plans/records/p7-decisions.md:1013); enabled pools return AUTONOMY_NOT_AVAILABLE in 1.0)
+- [ ] Construct production runtimes and enable configured pools after the preceding work is complete. (deferred to 1.1: D-P7-BD9-DEFER (impl-plans/records/p7-decisions.md:956) confirmed by D-OWNER-1.0-RESOLUTIONS item 2 (impl-plans/records/p7-decisions.md:1013); enabled pools return AUTONOMY_NOT_AVAILABLE in 1.0)
 
 Read-only execution fails closed outside macOS. The read-only executable-list restriction and inability to reconstruct submissions entering rework before receipt migration remain limitations.
+
+### Session: 2026-12-11 (bookkeeping reconciliation)
+
+Reconciled every unchecked criterion against code, tests and `impl-plans/records/p7-decisions.md`. The tree is code-identical to final HEAD 4931d43, where workspace nextest passed 8827/8827 (D-FINAL-HEAD-NEXTEST) and fmt, strict clippy, archtest and lake build passed (D-FINAL-HEAD-GATES).
+
+- DONE (2): crate lint/env criterion; D18/single-resolution/DroneOutputRef/3-tier/worktree/KnowledgeBot handoff test criterion.
+- DEFERRED to 1.1 (7): Lean AutonomousTaskPool runtime correspondence (BotDroneLifecycle part done); BD9a-c test criterion (library tests exist in noko-tasks tests/autonomous.rs and noko-orchestrator tests/task_pool.rs, merge_git.rs for zone locking, lease renewal/fencing, drain tokens, stale epoch, reviewed_sha, StaleBase, block caps, revert, approve_proposed; no test found for per-provider 429 backoff or the adaptive `active_count < current_slots <= effective_max` invariant); the five H3-R production-host items.
+- SUPERSEDED: 0. OPEN: 0.

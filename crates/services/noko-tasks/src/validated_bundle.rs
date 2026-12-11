@@ -28,10 +28,15 @@ impl ValidatedBundle {
 }
 
 /// Verify a GitBundleDelta and its advertised commit before constructing a proof.
+///
+/// The bundle is copied and verified inside a fresh quarantine directory created
+/// under `quarantine_parent`, which the caller supplies (library code does not
+/// consult the process environment for scratch locations).
 pub fn validate_git_bundle_delta(
     bundle: &Path,
     head_sha: &str,
     integration_base: &Path,
+    quarantine_parent: &Path,
     item: &crate::WorkItemId,
     epoch: u64,
 ) -> Result<ValidatedBundle, crate::TaskError> {
@@ -41,7 +46,7 @@ pub fn validate_git_bundle_delta(
     if !matches!(head_sha.len(), 40 | 64) || !head_sha.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(invalid("invalid bundle head"));
     }
-    let root = std::env::temp_dir().join(format!("noko-bundle-{}", uuid::Uuid::now_v7()));
+    let root = quarantine_parent.join(format!("noko-bundle-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir(&root).map_err(|_| invalid("cannot create bundle quarantine"))?;
     let result = (|| {
         const LIMIT: u64 = 256 * 1024 * 1024;

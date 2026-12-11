@@ -1112,7 +1112,7 @@ origin = "vemna"
 category = "official_plugin"
 disposition = "ported"
 rust_targets = ["bins/noko-pdf", "bins/noko-pdf-reader", "crates/plugins/pdf"]
-plan_ref = "impl-plans/active/p11-plugin-pdf.md"
+plan_ref = "impl-plans/completed/p11-plugin-pdf.md"
 test_evidence = ["noko-pdf::cli full_operations_preserve_input"]
 
 # note: Phase 11 owner; targeted-nextest.log.
@@ -1122,7 +1122,7 @@ origin = "vemna"
 category = "official_plugin"
 disposition = "ported"
 rust_targets = ["bins/noko-pdf", "crates/plugins/pdf"]
-plan_ref = "impl-plans/active/p11-plugin-pdf.md"
+plan_ref = "impl-plans/completed/p11-plugin-pdf.md"
 test_evidence = ["noko-pdf::cli full_operations_preserve_input"]
 
 # note: Phase 11 owner; targeted-nextest.log.
@@ -1132,5 +1132,5 @@ origin = "vemna"
 category = "official_plugin"
 disposition = "ported"
 rust_targets = ["bins/noko-pdf-reader", "crates/plugins/pdf"]
-plan_ref = "impl-plans/active/p11-plugin-pdf.md"
+plan_ref = "impl-plans/completed/p11-plugin-pdf.md"
 test_evidence = ["noko-pdf-reader::cli reader_commands_and_worker_limits"]

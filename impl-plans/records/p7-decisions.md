@@ -1770,3 +1770,12 @@ Accepted: the out-of-write-set noko-work orphan.rs call, and synthetic test host
   - Still pending: Linux verification, deferred to 1.1 (D-OWNER-LINUX-DEFER).
   - The owner also approved deleting ~/builds (73 GB of stale Rust build-dirs). It was populated by an inherited CARGO_BUILD_BUILD_DIR=~/builds/... environment variable; the configured shared build dir is ~/.builds (linked to the external SSD).
 - D-FINAL-HEAD-NEXTEST (2026-12-11): workspace nextest --locked on committed HEAD 4931d43 (clean tree): 8827/8827 passed, 84 skipped, EXIT_STATUS=0 (evidence/FINAL-HEAD/nextest-workspace.log, 1602s).
+
+- D-PLAN-RECONCILE (2026-12-11, architect): plan bookkeeping reconciled for the goal scope (Phase 7 extensions, Phases 9, 10 and 11).
+  - About 140 stale unchecked criteria across 18 plans were classified with evidence: done (code, tests or decision lines), superseded (D25, D-P11-PARITY-CLOSE) or deferred to 1.1 (D-OWNER-LINUX-DEFER, D-P7-BD9-DEFER, D-P9-AENEAS-DEFER, D-P11-IMPL11-CARRY, all covered by the owner's D-OWNER-1-0-SIGNOFF).
+  - Two genuine gaps were closed:
+    - noko-tasks read std::env::temp_dir() for the bundle quarantine. validate_git_bundle_delta now takes the quarantine parent from the caller, and TaskDroneHost::bundle_quarantine_root() fails closed by default. Evidence: TASKS-ENV-FIX (clippy; nextest -p noko-tasks -p noko-orchestrator -p noko-archtest 390/390; noko autonomy 13/13).
+    - The README index and the plan archive. All 18 plans were moved to impl-plans/completed/, and the cited paths in testdata/audit, bijection.rs and the design doc were rewritten. Evidence: PLAN-ARCHIVE (nextest -p noko-audit -p noko-release-units -p noko-archtest -p noko-formal-harness 405/405).
+  - Notes for the owner:
+    - testdata/audit/signoff.toml (owner, date, revision, matrix_sha256) is still blank. It is the owner's attestation, so it is left for the owner to fill in.
+    - The fr10 final-review plans stay in active/ as the record of the packaged final-review run.

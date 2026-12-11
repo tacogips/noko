@@ -31,6 +31,10 @@ impl TaskDroneHost for TaskHostAcceptanceAdapter {
         self.host.integration_base()
     }
 
+    fn bundle_quarantine_root(&self) -> Result<PathBuf, SchedulerError> {
+        self.host.bundle_quarantine_root()
+    }
+
     fn validate_review_bundle<'a>(
         &'a self,
         bundle: &'a Path,

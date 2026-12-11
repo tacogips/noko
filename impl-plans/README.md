@@ -74,18 +74,18 @@ Large features are split into multiple related plans with cross-references.
 | [p5-work-runtime.md](active/p5-work-runtime.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-work-pkg-registry.md` (#2, #7.1) | 2026-11-28 |
 | [p5-dirtxn-retention.md](active/p5-dirtxn-retention.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-work-pkg-registry.md` (#3, #4, #7.2, #7.3) | 2026-11-28 |
 | [p5-pkg-registry.md](active/p5-pkg-registry.md) | Planning (Gated by D17 & D21) | `design-docs/specs/design-work-pkg-registry.md` (#5, #6, #7.4) | 2026-11-28 |
-| [p7-bots-pairing.md](active/p7-bots-pairing.md) | E90 carry-overs in progress; gate pending | `design-docs/specs/design-bot-drone-orchestration.md` | 2026-12-04 |
-| [p7-tasks-knowledge-stores.md](active/p7-tasks-knowledge-stores.md) | Core delivered; extension criteria awaiting evidence | `design-docs/specs/design-bot-drone-orchestration.md` (§§1.1, 1.3, 4.4, 6.1) | 2026-12-01 |
-| [p7-bot-drone-orchestration.md](active/p7-bot-drone-orchestration.md) | Extension criteria awaiting evidence | `design-docs/specs/design-bot-drone-orchestration.md` (§§1–6, 8, 10) | 2026-12-01 |
-| [p7-tailcat-mesh-delegation.md](active/p7-tailcat-mesh-delegation.md) | Extension criteria awaiting evidence | `design-docs/specs/design-distributed-tailcat-p2p.md`, `design-docs/specs/design-bot-drone-orchestration.md` (§7–§8) | 2026-12-01 |
+| [p7-bots-pairing.md](completed/p7-bots-pairing.md) | Completed 2026-12-11 (see plan for 1.1 deferrals) | `design-docs/specs/design-bot-drone-orchestration.md` | 2026-12-04 |
+| [p7-tasks-knowledge-stores.md](completed/p7-tasks-knowledge-stores.md) | Completed 2026-12-11 (see plan for 1.1 deferrals) | `design-docs/specs/design-bot-drone-orchestration.md` (§§1.1, 1.3, 4.4, 6.1) | 2026-12-01 |
+| [p7-bot-drone-orchestration.md](completed/p7-bot-drone-orchestration.md) | Completed 2026-12-11 (see plan for 1.1 deferrals) | `design-docs/specs/design-bot-drone-orchestration.md` (§§1–6, 8, 10) | 2026-12-01 |
+| [p7-tailcat-mesh-delegation.md](completed/p7-tailcat-mesh-delegation.md) | Completed 2026-12-11 (see plan for 1.1 deferrals) | `design-docs/specs/design-distributed-tailcat-p2p.md`, `design-docs/specs/design-bot-drone-orchestration.md` (§7–§8) | 2026-12-01 |
 | [p8-gpui-shell-navigation.md](active/p8-gpui-shell-navigation.md) | Deferred (separate desktop project) | `design-docs/specs/design-gpui-desktop.md` (§2–§4.1, §6–§8), `design-docs/specs/design-verification-cutover.md` (§2.2.2, §2.6) | 2026-11-28 |
 | [p8-gpui-workflow-watchdog-views.md](active/p8-gpui-workflow-watchdog-views.md) | Deferred (separate desktop project) | `design-docs/specs/design-gpui-desktop.md` (§4.2–§4.3, §4.6, §6–§8), `design-docs/specs/decisions.md` (D18) | 2026-11-28 |
 | [p8-gpui-plugins-agents-packaging.md](active/p8-gpui-plugins-agents-packaging.md) | Deferred (separate desktop project) | `design-docs/specs/design-gpui-desktop.md` (§4.4–§4.5, §4.7–§4.8, §5–§8), `design-docs/specs/decisions.md` (D12, D14, D16, D20) | 2026-11-28 |
-| [p9-lean-oracle-differential-tests.md](active/p9-lean-oracle-differential-tests.md) | In Progress | `design-docs/specs/design-verification-cutover.md` (§4, §7), `design-docs/specs/design-lean-verification.md` | 2026-11-28 |
-| [p10-cutover-verification.md](active/p10-cutover-verification.md) | Ready (Gated by GATE-0) | `design-docs/specs/design-verification-cutover.md` (§3–§7), `design-docs/specs/decisions.md` (D12, D14–D21) | 2026-11-28 |
-| [p11-plugin-pdf.md](active/p11-plugin-pdf.md) | Ready | `design-docs/specs/design-plugin-pdf.md` | 2026-12-03 |
-| [p11-openrouter-decisions-agents.md](active/p11-openrouter-decisions-agents.md) | In Progress | D33–D35; OpenCode ACP and pi RPC | 2026-12-03 |
-| [p11-riela-e2e-parity.md](active/p11-riela-e2e-parity.md) | Planning (after CLI/plugin closeout and applicable Phases 9–10) | Verification and cutover (§§2, 4–6), Server and plugin host (§§2, 4–8) | 2026-12-01 |
+| [p9-lean-oracle-differential-tests.md](completed/p9-lean-oracle-differential-tests.md) | Completed 2026-12-11 (see plan for 1.1 deferrals) | `design-docs/specs/design-verification-cutover.md` (§4, §7), `design-docs/specs/design-lean-verification.md` | 2026-11-28 |
+| [p10-cutover-verification.md](completed/p10-cutover-verification.md) | Completed 2026-12-11 (see plan for 1.1 deferrals) | `design-docs/specs/design-verification-cutover.md` (§3–§7), `design-docs/specs/decisions.md` (D12, D14–D21) | 2026-11-28 |
+| [p11-plugin-pdf.md](completed/p11-plugin-pdf.md) | Completed 2026-12-11 (see plan for 1.1 deferrals) | `design-docs/specs/design-plugin-pdf.md` | 2026-12-03 |
+| [p11-openrouter-decisions-agents.md](completed/p11-openrouter-decisions-agents.md) | Completed 2026-12-11 (see plan for 1.1 deferrals) | D33–D35; OpenCode ACP and pi RPC | 2026-12-03 |
+| [p11-riela-e2e-parity.md](completed/p11-riela-e2e-parity.md) | Completed 2026-12-11 (see plan for 1.1 deferrals) | Verification and cutover (§§2, 4–6), Server and plugin host (§§2, 4–8) | 2026-12-01 |
 
 ## Completed Plans
 
@@ -248,10 +248,10 @@ This inventory includes historical and dispatch files; their presence in `active
 - [p1-acp-protocol.md](active/p1-acp-protocol.md)
 - [p1-gatewaykit-graphql.md](active/p1-gatewaykit-graphql.md)
 - [p1-oauth-googleauth.md](active/p1-oauth-googleauth.md)
-- [p10-cutover-verification.md](active/p10-cutover-verification.md)
-- [p11-openrouter-decisions-agents.md](active/p11-openrouter-decisions-agents.md)
-- [p11-plugin-pdf.md](active/p11-plugin-pdf.md)
-- [p11-riela-e2e-parity.md](active/p11-riela-e2e-parity.md)
+- [p10-cutover-verification.md](completed/p10-cutover-verification.md)
+- [p11-openrouter-decisions-agents.md](completed/p11-openrouter-decisions-agents.md)
+- [p11-plugin-pdf.md](completed/p11-plugin-pdf.md)
+- [p11-riela-e2e-parity.md](completed/p11-riela-e2e-parity.md)
 - [p2-01-workspace-core-contracts.md](active/p2-01-workspace-core-contracts.md)
 - [p2-02-routing-policy.md](active/p2-02-routing-policy.md)
 - [p2-03-proc-lineexchange.md](active/p2-03-proc-lineexchange.md)
@@ -352,14 +352,14 @@ This inventory includes historical and dispatch files; their presence in `active
 - [p6-sandbox-publicweb.md](active/p6-sandbox-publicweb.md)
 - [p6-server-http-graphql.md](active/p6-server-http-graphql.md)
 - [p7-ask-routing.md](active/p7-ask-routing.md)
-- [p7-bot-drone-orchestration.md](active/p7-bot-drone-orchestration.md)
-- [p7-bots-pairing.md](active/p7-bots-pairing.md)
-- [p7-tailcat-mesh-delegation.md](active/p7-tailcat-mesh-delegation.md)
-- [p7-tasks-knowledge-stores.md](active/p7-tasks-knowledge-stores.md)
+- [p7-bot-drone-orchestration.md](completed/p7-bot-drone-orchestration.md)
+- [p7-bots-pairing.md](completed/p7-bots-pairing.md)
+- [p7-tailcat-mesh-delegation.md](completed/p7-tailcat-mesh-delegation.md)
+- [p7-tasks-knowledge-stores.md](completed/p7-tasks-knowledge-stores.md)
 - [p8-gpui-plugins-agents-packaging.md](active/p8-gpui-plugins-agents-packaging.md)
 - [p8-gpui-shell-navigation.md](active/p8-gpui-shell-navigation.md)
 - [p8-gpui-workflow-watchdog-views.md](active/p8-gpui-workflow-watchdog-views.md)
-- [p9-lean-oracle-differential-tests.md](active/p9-lean-oracle-differential-tests.md)
+- [p9-lean-oracle-differential-tests.md](completed/p9-lean-oracle-differential-tests.md)
 - [plan-wave-2-acp-tool-kit-aiagents-dispatch.json](active/plan-wave-2-acp-tool-kit-aiagents-dispatch.json)
 - [plan-wave-4-plugins-social-web-apple-dispatch.json](active/plan-wave-4-plugins-social-web-apple-dispatch.json)
 - [plan-wave5-workflow-runner-watchdog-dispatch.json](active/plan-wave5-workflow-runner-watchdog-dispatch.json)

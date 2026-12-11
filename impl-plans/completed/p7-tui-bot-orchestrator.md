@@ -1,9 +1,10 @@
 # Phase 7 TUI Bot Execution Mode & ACP Delegating Orchestrator Implementation Plan
 
-**Status**: In Progress (Phase 7 `IMPL-07` extension waves, alongside `p7-bot-drone-orchestration.md` `BD8` and before `IMPL-09`)
+**Status**: Completed (TUI1-TUI6)
+**Deferred to 1.1**: W10 Lean-to-Rust replay for `Services/TuiBotOrchestrator.lean` (D-P7-BD9-DEFER, D-OWNER-1.0-RESOLUTIONS item 2)
 **Design Reference**: [design-tui-bot-orchestrator.md](../../design-docs/specs/design-tui-bot-orchestrator.md), [design-bot-drone-orchestration.md](../../design-docs/specs/design-bot-drone-orchestration.md), [design-aiagents-acp.md](../../design-docs/specs/design-aiagents-acp.md), [decisions.md](../../design-docs/specs/decisions.md) (`D18`, `D20`, `D24`, `D25`, `D26`, `D27`, `D28`)
 **Created**: 2026-12-02
-**Last Updated**: 2026-12-02
+**Last Updated**: 2026-12-11
 
 ---
 
@@ -89,10 +90,10 @@ pub enum HarnessHandoffPlan {
 
 ## Completion Criteria
 
-- [ ] `crates/tui/noko-tui` compiles under `unsafe_code = "forbid"` with zero `std::env` usage and zero Layer 3 plugin crate dependencies.
-- [ ] All 8 GUI-parity views operate via keyboard navigation and bounded async event streams.
-- [ ] Unit/integration tests verify zero-LLM control bypass while LLM busy, single-resolution escalation cards, live ACP delta resume, expired-session fallback, unredacted handoff rejection, and monotonic `D24` policy intersection.
-- [ ] Lean 4 model `Services/TuiBotOrchestrator.lean` invariants compile cleanly under `mise run formal:verify` and match runtime transitions.
+- [x] `crates/tui/noko-tui` compiles under `unsafe_code = "forbid"` with zero `std::env` usage and zero Layer 3 plugin crate dependencies. (evidence: crates/tui/noko-tui/Cargo.toml `[lints] workspace = true` with root `unsafe_code = "forbid"`; grep finds no `std::env` in src; `cargo tree -p noko-tui -e normal` lists no crate under crates/plugins; strict clippy and archtest pass, impl-plans/records/p7-decisions.md:1763 D-FINAL-HEAD-GATES)
+- [x] All 8 GUI-parity views operate via keyboard navigation and bounded async event streams. (evidence: 8 view modules in crates/tui/noko-tui/src/views/; keys 1-8 select views at src/shell.rs:285 and :386; input stream is `mpsc::sync_channel(256)` at src/app.rs:284; tests src/app_tests.rs `navigation_renders_injected_host_snapshots`, `navigation_renders_workflow_and_plugin_snapshots`, tests/scaffold.rs `deterministic_controls_and_palette_are_keyboard_driven`, src/app_tests.rs `uuid_cancel_reaches_bounded_host_queue`)
+- [x] Unit/integration tests verify zero-LLM control bypass while LLM busy, single-resolution escalation cards, live ACP delta resume, expired-session fallback, unredacted handoff rejection, and monotonic `D24` policy intersection. (evidence: noko-tui tests/busy_turn_control.rs `running_app_delivers_control_while_agent_turn_is_busy`; tests/tui3_views.rs `needs_you_attempt_fence_is_atomic_and_backpressure_allows_retry`; src/delegator/tests.rs `six_mock_harnesses_reuse_exact_delta_and_expire` (ResumeNativeDelta then FreshSessionWithSummary after expire), `unsafe_redaction_and_drone_references_are_isolated` (RedactionFailed), `fencing_failures_and_monotonic_caps` (effective caps == host.intersect(topic)); tests/running_acp_handoff.rs `running_app_and_mock_host_can_handoff_drone_reference_over_acp`; workspace nextest 8827/8827 on final HEAD 4931d43, impl-plans/records/p7-decisions.md:1772 D-FINAL-HEAD-NEXTEST)
+- [ ] Lean 4 model `Services/TuiBotOrchestrator.lean` invariants compile cleanly under `mise run formal:verify` and match runtime transitions. (deferred to 1.1: D-P7-BD9-DEFER / D-OWNER-1.0-RESOLUTIONS item 2 (impl-plans/records/p7-decisions.md:956, :1013); the model compiles with zero `sorry` (lake build EXIT 0, target/IMPL-07/evidence/FINAL-HEAD/lake.log) and `switchHarness` matches the delegator (P7-TUI5 acceptance, impl-plans/records/p7-decisions.md:853), but dispatchTuiCommand, isUrgentControlCommand, resolveExecutionMode, submitTuiCardResolution, switchHarness and upsertBinding are `pendingW10Replay` residuals in formal/Oracle/Exclusions.lean citing that deferral)
 
 ## Related Plans
 
@@ -196,3 +197,11 @@ pub enum HarnessHandoffPlan {
 **R3 second review repair (2026-12-06)**: TUI1–TUI6 remain IN_PROGRESS. Added a dispatcher-level redacted handoff test, conservative plugin record tiers, shared CLI/TUI pinned launch policy, and owner-key-gated catalog installation with digest checks. Production ACP registration and lifecycle wiring remain pending across the executor and serve ownership boundary described in the R3 handoff evidence. Workflow-node, standalone serve, and GraphQL plugin launch policy enforcement remain pending with their owners. Approval-zone fallback and live monitor interval changes remain pending. Final verification for this repair is recorded in the R3 evidence directory.
 
 **R3 second review repair verification**: Package formatting and strict Clippy passed (exit 0); locked offline serialized nextest passed 1,345 tests with 7 skipped (exit 0). Complete command and exit logs are `final-repair9-fmt.log`, `final-repair9-clippy.log`, and `final-repair9-nextest.log` under `target/IMPL-07/evidence/P7-TUI6-R3/`. The isolated build directory was removed. These checks do not close the production integration gaps above.
+
+### Session: 2026-12-11 (bookkeeping reconciliation)
+
+Reconciled every unchecked criterion. Code is identical to final HEAD 4931d43 (workspace nextest 8827/8827, D-FINAL-HEAD-NEXTEST; fmt, clippy, archtest, lake build EXIT 0, D-FINAL-HEAD-GATES). The earlier IN_PROGRESS session notes were superseded by P7-TUI6-R1/R2/R3, P7-BD9-H4 (D26 handoff registration) and P11-FX-AREAS-A.
+
+- DONE (3): crate lint/env/dependency criterion; 8 keyboard-navigable views with bounded streams; control bypass, single-resolution card, ACP delta resume, expiry fallback, redaction rejection and D24 intersection tests.
+- DEFERRED to 1.1 (1): Lean runtime-transition replay (W10 `pendingW10Replay` residuals).
+- SUPERSEDED: 0. OPEN: 0.

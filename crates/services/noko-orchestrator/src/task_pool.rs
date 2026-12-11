@@ -61,6 +61,12 @@ pub struct DroneDispatchError {
 /// was not accepted; other errors leave the pending claim intact for recovery.
 /// Dispatch returns after acceptance without waiting for heartbeat or completion.
 pub trait TaskDroneHost: Send + Sync {
+    /// Private directory under which review bundles are quarantined for verification.
+    fn bundle_quarantine_root(&self) -> Result<std::path::PathBuf, SchedulerError> {
+        Err(SchedulerError::Host(
+            "bundle quarantine root is unavailable".into(),
+        ))
+    }
     /// Repository containing the authoritative integration base objects.
     fn integration_base(&self) -> Result<std::path::PathBuf, SchedulerError> {
         Err(SchedulerError::Host(
@@ -426,11 +432,19 @@ impl AutonomousTaskScheduler for PullTaskScheduler {
     ) -> BoxFuture<'a, Result<(), SchedulerError>> {
         Box::pin(async move {
             let base = self.host.integration_base()?;
+            let quarantine = self.host.bundle_quarantine_root()?;
             let bundle_path = bundle.to_owned();
             let head = head_sha.to_owned();
             let item = *task;
             let proof = tokio::task::spawn_blocking(move || {
-                noko_tasks::validate_git_bundle_delta(&bundle_path, &head, &base, &item, epoch)
+                noko_tasks::validate_git_bundle_delta(
+                    &bundle_path,
+                    &head,
+                    &base,
+                    &quarantine,
+                    &item,
+                    epoch,
+                )
             })
             .await
             .map_err(|e| SchedulerError::Host(format!("bundle validation task failed: {e}")))??;

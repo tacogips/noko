@@ -1,9 +1,9 @@
 # Phase 7 Tailcat Node-Bot Mesh and Unidirectional Delegation Implementation Plan
 
-**Status**: Ready
+**Status**: Completed (GitRemoteRef synchronization remains deferred to IMPL-11 as P7-ED1)
 **Design Reference**: [design-distributed-tailcat-p2p.md](../../design-docs/specs/design-distributed-tailcat-p2p.md), [design-bot-drone-orchestration.md](../../design-docs/specs/design-bot-drone-orchestration.md) (§7–§8, §10), [decisions.md](../../design-docs/specs/decisions.md) (`D17`, `D19`, `D21`, `D22`, `D24`, `D25`)
 **Created**: 2026-12-01
-**Last Updated**: 2026-12-01
+**Last Updated**: 2026-12-11
 
 ---
 
@@ -116,13 +116,13 @@ pub trait NodeMeshService: Send + Sync {
 
 ## Completion Criteria
 
-- [ ] `noko-mesh` compiles under `unsafe_code = "forbid"` with zero `std::env` usage.
-- [ ] In-memory/loopback Yamux integration tests verify epoch fencing, control-stream non-starvation under artifact load, unidirectional role rejection, optimistic reservation + spillover on `Rejected::Overloaded`, and `PreSyncedCheckout` / `GitBundleDelta` round-trip.
-- [ ] Extended Lean 4 theorems (`Protocol/TailcatBotMesh.lean` or `Protocol/MeshDelegation.lean`) pass `cd formal && lake build` with zero `sorry`.
+- [x] `noko-mesh` compiles under `unsafe_code = "forbid"` with zero `std::env` usage. (evidence: crates/services/noko-mesh/Cargo.toml `[lints] workspace = true` with root `unsafe_code = "forbid"`; grep finds no `std::env` in crates/services/noko-mesh/src; strict clippy and archtest pass, impl-plans/records/p7-decisions.md:1763 D-FINAL-HEAD-GATES)
+- [x] In-memory/loopback Yamux integration tests verify epoch fencing, control-stream non-starvation under artifact load, unidirectional role rejection, optimistic reservation + spillover on `Rejected::Overloaded`, and `PreSyncedCheckout` / `GitBundleDelta` round-trip. (evidence: noko-mesh tests/handshake.rs `stale_epoch_rejected`, `epoch_upgrade_fences_old_session`, `sub_to_sub_pair_rejected`, `unenrolled_and_mismatched_claimed_roles_are_rejected`; tests/transport.rs `new_connection_hello_fences_old_connection`, `control_not_starved_by_saturated_artifact`, `artifact_purpose_obeys_same_role_policy_as_rpc`; tests/bundle.rs `bundle_from_sub_role_rejected`, `stale_epoch_bundle_discarded`; tests/scheduler.rs `reservations_prevent_burst_overcommit`, `reservations_are_atomic_across_connections`, `exclude_list_supports_spillover`; tests/support/delegate_main_placement.rs `spillover_only_after_confirmed_reject` (Overloaded); tests/delegate_sub.rs Overloaded admission; tests/sync.rs `bundle_delta_roundtrip_returns_branch`, `presynced_uses_worktree_not_checkout`; P7-E90-B mesh nextest 233 passed, target/IMPL-07/evidence/P7-E90-B/verify-mesh-nextest-retry.log; workspace nextest 8827/8827 on final HEAD 4931d43, impl-plans/records/p7-decisions.md:1772 D-FINAL-HEAD-NEXTEST)
+- [x] Extended Lean 4 theorems (`Protocol/TailcatBotMesh.lean` or `Protocol/MeshDelegation.lean`) pass `cd formal && lake build` with zero `sorry`. (evidence: both files exist and are imported by formal/NokoSpec/Protocol.lean; grep finds 0 `sorry`; lake build EXIT_STATUS=0 in target/IMPL-07/evidence/FINAL-HEAD/lake.log; mesh Lean vectors replayed in noko-mesh tests/lean_vectors_*.rs)
 
 ## Related Plans
 
-- **Previous**: `impl-plans/active/p7-bot-drone-orchestration.md`
+- **Previous**: `impl-plans/completed/p7-bot-drone-orchestration.md`
 - **Next**: `impl-plans/completed/p7-cli-noko-root.md`
 - **Depends On**: `p7-bot-drone-orchestration.md`, `p2-aiagents-agent-cli-embed.md`, `p6-sandbox-publicweb.md`
 
@@ -153,3 +153,10 @@ Final targeted checks passed: mesh nextest 233 passed and 1 skipped (`verify-mes
 ## P7-E90-GATE progress (2026-12-04)
 
 The quiescent gate checks passed, including workspace build, strict Clippy, locked offline nextest, extension and merge-gate tests, Hakari, audit, architecture, static checks, and both 20-run stress checks. Formal verification and formal registry, manifest, and replay checks passed after scoped coverage exclusions; see `target/IMPL-07/P7-E90/formal-review-repair-final.log` and `formal-registry-manifest-replay-verified.log`. Evidence and remaining follow-ups are recorded in `target/IMPL-07/nonblocking.md`; this gate does not complete outstanding feature or cross-platform parity work.
+
+### Session: 2026-12-11 (bookkeeping reconciliation)
+
+Reconciled every unchecked criterion. Code is identical to final HEAD 4931d43 (workspace nextest 8827/8827, D-FINAL-HEAD-NEXTEST; lake build EXIT 0, D-FINAL-HEAD-GATES).
+
+- DONE (3): crate lint/env criterion; loopback Yamux/epoch/starvation/role/spillover/sync round-trip tests; mesh Lean theorems with zero `sorry`.
+- SUPERSEDED: 0. DEFERRED: 0. OPEN: 0. The M1-M7 table statuses (NOT_STARTED) are stale; the work landed in P7-E14..E52 and P7-E90-B.

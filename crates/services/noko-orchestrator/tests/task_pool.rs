@@ -25,6 +25,9 @@ impl TaskDroneHost for Host {
     fn integration_base(&self) -> Result<std::path::PathBuf, SchedulerError> {
         Ok(bundle::fixture().0.parent().unwrap().to_path_buf())
     }
+    fn bundle_quarantine_root(&self) -> Result<std::path::PathBuf, SchedulerError> {
+        Ok(std::env::temp_dir())
+    }
     fn validate_review_bundle<'a>(
         &'a self,
         bundle: &'a std::path::Path,
@@ -449,6 +452,9 @@ struct SlowHost {
 impl TaskDroneHost for SlowHost {
     fn integration_base(&self) -> Result<std::path::PathBuf, SchedulerError> {
         Ok(bundle::fixture().0.parent().unwrap().to_path_buf())
+    }
+    fn bundle_quarantine_root(&self) -> Result<std::path::PathBuf, SchedulerError> {
+        Ok(std::env::temp_dir())
     }
     fn validate_review_bundle<'a>(
         &'a self,

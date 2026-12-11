@@ -4387,15 +4387,15 @@ severity = "minor"
 status = "open"
 
 # target/IMPL-07/nonblocking.md:368 [2026-12-03 batch: PDF-CORE, APPLE-GQL, APPLE-NATIVE-PERM, APPLE-NOTIFIER]
-# rest docs: backtick the upstream path in impl-plans/active/p11-rest.md:71 (full source item: rest docs: backtick the upstream path in impl-plans/active/p11-rest.md:71; docs-check.sh:20 uses  gateway  and misses compounds like WrikeGateway (use a case-insensitive substring match with a quoted-upstream-path allowlist); tighten the RowsConsole.swift citation to 441-482; cite the specialist flag definitions, not their usages (2026-12-03).)
-# reconcile 2026-12-10 (severity minor): doc wording in impl-plans/active/p11-rest.md:71; doc hygiene
+# rest docs: backtick the upstream path in impl-plans/completed/p11-rest.md:71 (full source item: rest docs: backtick the upstream path in impl-plans/completed/p11-rest.md:71; docs-check.sh:20 uses  gateway  and misses compounds like WrikeGateway (use a case-insensitive substring match with a quoted-upstream-path allowlist); tighten the RowsConsole.swift citation to 441-482; cite the specialist flag definitions, not their usages (2026-12-03).)
+# reconcile 2026-12-10 (severity minor): doc wording in impl-plans/completed/p11-rest.md:71; doc hygiene
 [[gap]]
 id = "GAP-BATCH20261203-52"
 severity = "minor"
 status = "open"
 
 # target/IMPL-07/nonblocking.md:368 [2026-12-03 batch: PDF-CORE, APPLE-GQL, APPLE-NATIVE-PERM, APPLE-NOTIFIER]
-# docs-check.sh:20 uses  gateway  and misses compounds like WrikeGateway (use a case-insensitive substring match with a quoted-upstream-path allowlist) (full source item: rest docs: backtick the upstream path in impl-plans/active/p11-rest.md:71; docs-check.sh:20 uses  gateway  and misses compounds like WrikeGateway (use a case-insensitive substring match with a quoted-upstream-path allowlist); tighten the RowsConsole.swift citation to 441-482; cite the specialist flag definitions, not their usages (2026-12-03).)
+# docs-check.sh:20 uses  gateway  and misses compounds like WrikeGateway (use a case-insensitive substring match with a quoted-upstream-path allowlist) (full source item: rest docs: backtick the upstream path in impl-plans/completed/p11-rest.md:71; docs-check.sh:20 uses  gateway  and misses compounds like WrikeGateway (use a case-insensitive substring match with a quoted-upstream-path allowlist); tighten the RowsConsole.swift citation to 441-482; cite the specialist flag definitions, not their usages (2026-12-03).)
 # reconcile 2026-12-10 (severity minor): docs-check.sh not found in tree; doc-hygiene script item superseded by P10 gates
 [[gap]]
 id = "GAP-BATCH20261203-53"
@@ -4403,7 +4403,7 @@ severity = "minor"
 status = "open"
 
 # target/IMPL-07/nonblocking.md:368 [2026-12-03 batch: PDF-CORE, APPLE-GQL, APPLE-NATIVE-PERM, APPLE-NOTIFIER]
-# tighten the RowsConsole.swift citation to 441-482 (full source item: rest docs: backtick the upstream path in impl-plans/active/p11-rest.md:71; docs-check.sh:20 uses  gateway  and misses compounds like WrikeGateway (use a case-insensitive substring match with a quoted-upstream-path allowlist); tighten the RowsConsole.swift citation to 441-482; cite the specialist flag definitions, not their usages (2026-12-03).)
+# tighten the RowsConsole.swift citation to 441-482 (full source item: rest docs: backtick the upstream path in impl-plans/completed/p11-rest.md:71; docs-check.sh:20 uses  gateway  and misses compounds like WrikeGateway (use a case-insensitive substring match with a quoted-upstream-path allowlist); tighten the RowsConsole.swift citation to 441-482; cite the specialist flag definitions, not their usages (2026-12-03).)
 # reconcile 2026-12-10 (severity minor): doc citation range; design-docs/specs/design-p11-rest-dispositions.md uses 440-485 not 441-482; doc hygiene
 [[gap]]
 id = "GAP-BATCH20261203-54"
@@ -4411,7 +4411,7 @@ severity = "minor"
 status = "open"
 
 # target/IMPL-07/nonblocking.md:368 [2026-12-03 batch: PDF-CORE, APPLE-GQL, APPLE-NATIVE-PERM, APPLE-NOTIFIER]
-# cite the specialist flag definitions, not their usages (2026-12-03). (full source item: rest docs: backtick the upstream path in impl-plans/active/p11-rest.md:71; docs-check.sh:20 uses  gateway  and misses compounds like WrikeGateway (use a case-insensitive substring match with a quoted-upstream-path allowlist); tighten the RowsConsole.swift citation to 441-482; cite the specialist flag definitions, not their usages (2026-12-03).)
+# cite the specialist flag definitions, not their usages (2026-12-03). (full source item: rest docs: backtick the upstream path in impl-plans/completed/p11-rest.md:71; docs-check.sh:20 uses  gateway  and misses compounds like WrikeGateway (use a case-insensitive substring match with a quoted-upstream-path allowlist); tighten the RowsConsole.swift citation to 441-482; cite the specialist flag definitions, not their usages (2026-12-03).)
 # reconcile 2026-12-10 (severity minor): doc citation hygiene
 [[gap]]
 id = "GAP-BATCH20261203-55"
@@ -4451,7 +4451,7 @@ severity = "major"
 status = "open"
 
 # target/IMPL-07/nonblocking.md:370 [2026-12-03 batch: PDF-CORE, APPLE-GQL, APPLE-NATIVE-PERM, APPLE-NOTIFIER]
-# pdf (after RELEASE-DOCS): MAX_REQUEST_BYTES (pdf/cli/src/lib.rs:155) hard-codes 128 MiB and 64 (full source item: pdf (after RELEASE-DOCS): MAX_REQUEST_BYTES (pdf/cli/src/lib.rs:155) hard-codes 128 MiB and 64; derive it from Limits::default() and MAX_MERGE_INPUTS_CAP, and test against the derived value. The plan overview rows for BINS and RELEASE-DOCS (impl-plans/active/p11-plugin-pdf.md) are stale; fix them in the final doc sweep (2026-12-03).)
+# pdf (after RELEASE-DOCS): MAX_REQUEST_BYTES (pdf/cli/src/lib.rs:155) hard-codes 128 MiB and 64 (full source item: pdf (after RELEASE-DOCS): MAX_REQUEST_BYTES (pdf/cli/src/lib.rs:155) hard-codes 128 MiB and 64; derive it from Limits::default() and MAX_MERGE_INPUTS_CAP, and test against the derived value. The plan overview rows for BINS and RELEASE-DOCS (impl-plans/completed/p11-plugin-pdf.md) are stale; fix them in the final doc sweep (2026-12-03).)
 # reconcile 2026-12-10 (severity minor): crates/plugins/pdf/cli/src/lib.rs:159 still hard-codes 128 MiB and 64; hygiene
 [[gap]]
 id = "GAP-BATCH20261203-60"
@@ -4459,16 +4459,16 @@ severity = "minor"
 status = "open"
 
 # target/IMPL-07/nonblocking.md:370 [2026-12-03 batch: PDF-CORE, APPLE-GQL, APPLE-NATIVE-PERM, APPLE-NOTIFIER]
-# derive it from Limits::default() and MAX_MERGE_INPUTS_CAP, and test against the derived value. The plan overview rows for BINS and RELEASE-DOCS (impl-plans/active/p11-plugin-pdf.md) are stale (full source item: pdf (after RELEASE-DOCS): MAX_REQUEST_BYTES (pdf/cli/src/lib.rs:155) hard-codes 128 MiB and 64; derive it from Limits::default() and MAX_MERGE_INPUTS_CAP, and test against the derived value. The plan overview rows for BINS and RELEASE-DOCS (impl-plans/active/p11-plugin-pdf.md) are stale; fix them in the final doc sweep (2026-12-03).)
-# reconcile 2026-12-10 (severity minor): test-only: derived-value test not done; impl-plans/active/p11-plugin-pdf.md:22 RELEASE-DOCS still NOT_STARTED; doc hygiene
+# derive it from Limits::default() and MAX_MERGE_INPUTS_CAP, and test against the derived value. The plan overview rows for BINS and RELEASE-DOCS (impl-plans/completed/p11-plugin-pdf.md) are stale (full source item: pdf (after RELEASE-DOCS): MAX_REQUEST_BYTES (pdf/cli/src/lib.rs:155) hard-codes 128 MiB and 64; derive it from Limits::default() and MAX_MERGE_INPUTS_CAP, and test against the derived value. The plan overview rows for BINS and RELEASE-DOCS (impl-plans/completed/p11-plugin-pdf.md) are stale; fix them in the final doc sweep (2026-12-03).)
+# reconcile 2026-12-10 (severity minor): test-only: derived-value test not done; impl-plans/completed/p11-plugin-pdf.md:22 RELEASE-DOCS still NOT_STARTED; doc hygiene
 [[gap]]
 id = "GAP-BATCH20261203-61"
 severity = "minor"
 status = "open"
 
 # target/IMPL-07/nonblocking.md:370 [2026-12-03 batch: PDF-CORE, APPLE-GQL, APPLE-NATIVE-PERM, APPLE-NOTIFIER]
-# fix them in the final doc sweep (2026-12-03). (full source item: pdf (after RELEASE-DOCS): MAX_REQUEST_BYTES (pdf/cli/src/lib.rs:155) hard-codes 128 MiB and 64; derive it from Limits::default() and MAX_MERGE_INPUTS_CAP, and test against the derived value. The plan overview rows for BINS and RELEASE-DOCS (impl-plans/active/p11-plugin-pdf.md) are stale; fix them in the final doc sweep (2026-12-03).)
-# reconcile 2026-12-10 (severity minor): impl-plans/active/p11-plugin-pdf.md:20-23 rows stale; doc sweep process item
+# fix them in the final doc sweep (2026-12-03). (full source item: pdf (after RELEASE-DOCS): MAX_REQUEST_BYTES (pdf/cli/src/lib.rs:155) hard-codes 128 MiB and 64; derive it from Limits::default() and MAX_MERGE_INPUTS_CAP, and test against the derived value. The plan overview rows for BINS and RELEASE-DOCS (impl-plans/completed/p11-plugin-pdf.md) are stale; fix them in the final doc sweep (2026-12-03).)
+# reconcile 2026-12-10 (severity minor): impl-plans/completed/p11-plugin-pdf.md:20-23 rows stale; doc sweep process item
 [[gap]]
 id = "GAP-BATCH20261203-62"
 severity = "minor"

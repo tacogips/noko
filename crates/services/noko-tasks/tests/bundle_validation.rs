@@ -12,12 +12,26 @@ fn verified_bundle_produces_proof_and_wrong_head_is_rejected() {
         "0".repeat(40)
     };
     assert!(
-        noko_tasks::validate_git_bundle_delta(path, &wrong, path.parent().unwrap(), &item, 1)
-            .is_err()
+        noko_tasks::validate_git_bundle_delta(
+            path,
+            &wrong,
+            path.parent().unwrap(),
+            &std::env::temp_dir(),
+            &item,
+            1
+        )
+        .is_err()
     );
     assert!(
-        noko_tasks::validate_git_bundle_delta(path, "bare-head", path.parent().unwrap(), &item, 1)
-            .is_err()
+        noko_tasks::validate_git_bundle_delta(
+            path,
+            "bare-head",
+            path.parent().unwrap(),
+            &std::env::temp_dir(),
+            &item,
+            1
+        )
+        .is_err()
     );
 }
 
@@ -68,6 +82,7 @@ fn validates_delta_with_prerequisite_in_integration_base() {
             &path,
             &head,
             &root.path().join("base.git"),
+            &std::env::temp_dir(),
             &item,
             1
         )

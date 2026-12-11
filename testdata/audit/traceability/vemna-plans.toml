@@ -219,7 +219,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "ported"
 rust_targets = ["crates/services/noko-bot/src/memory.rs"]
-plan_ref = "impl-plans/active/p7-bots-pairing.md"
+plan_ref = "impl-plans/completed/p7-bots-pairing.md"
 test_evidence = ["noko-bot::memory memory_roundtrip_and_audit", "noko-bot::memory memory_entry_and_total_limits"]
 
 [[row]]
@@ -3275,7 +3275,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-audit/"]
-plan_ref = "impl-plans/active/p10-cutover-verification.md"
+plan_ref = "impl-plans/completed/p10-cutover-verification.md"
 test_evidence = ["noko-audit::audit_success audit_detects_removed_voice_and_host_rows_in_synthetic_ledger"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3286,7 +3286,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-audit/"]
-plan_ref = "impl-plans/active/p10-cutover-verification.md"
+plan_ref = "impl-plans/completed/p10-cutover-verification.md"
 test_evidence = ["noko-audit::ledger_io cli_exit_codes_and_gate_logs"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3297,7 +3297,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-audit/"]
-plan_ref = "impl-plans/active/p10-cutover-verification.md"
+plan_ref = "impl-plans/completed/p10-cutover-verification.md"
 test_evidence = ["noko-audit::theorem_correspondence theorem_manifest_matches_lean"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3308,7 +3308,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-audit/"]
-plan_ref = "impl-plans/active/p10-cutover-verification.md"
+plan_ref = "impl-plans/completed/p10-cutover-verification.md"
 test_evidence = ["noko-audit::live_ledger committed_ledger_is_not_run"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3319,7 +3319,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-audit/"]
-plan_ref = "impl-plans/active/p10-cutover-verification.md"
+plan_ref = "impl-plans/completed/p10-cutover-verification.md"
 test_evidence = ["noko-audit::ledger_io cli_exit_codes_and_gate_logs"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3330,7 +3330,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-audit/"]
-plan_ref = "impl-plans/active/p10-cutover-verification.md"
+plan_ref = "impl-plans/completed/p10-cutover-verification.md"
 test_evidence = ["noko-audit::ledger_io cli_exit_codes_and_gate_logs"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3341,7 +3341,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-audit/"]
-plan_ref = "impl-plans/active/p10-cutover-verification.md"
+plan_ref = "impl-plans/completed/p10-cutover-verification.md"
 test_evidence = ["noko-audit::ledger_io cli_exit_codes_and_gate_logs"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3352,7 +3352,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-release-units/"]
-plan_ref = "impl-plans/active/p10-cutover-verification.md"
+plan_ref = "impl-plans/completed/p10-cutover-verification.md"
 test_evidence = ["noko-release-units::px_docs detects_missing_and_extra_pages"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3363,7 +3363,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-audit/"]
-plan_ref = "impl-plans/active/p10-cutover-verification.md"
+plan_ref = "impl-plans/completed/p10-cutover-verification.md"
 test_evidence = ["noko-audit::audit_success audit_detects_removed_voice_and_host_rows_in_synthetic_ledger"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3462,7 +3462,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-parity/"]
-plan_ref = "impl-plans/active/p9-lean-oracle-differential-tests.md"
+plan_ref = "impl-plans/completed/p9-lean-oracle-differential-tests.md"
 test_evidence = ["noko-parity::runner_fake_product bounded_run_signals_and_records_distinct_exit_class"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3473,7 +3473,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-parity/"]
-plan_ref = "impl-plans/active/p9-lean-oracle-differential-tests.md"
+plan_ref = "impl-plans/completed/p9-lean-oracle-differential-tests.md"
 test_evidence = ["noko-parity::compare comparator_applies_declared_ledger_terms_to_real_evidence"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3484,7 +3484,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-parity/"]
-plan_ref = "impl-plans/active/p9-lean-oracle-differential-tests.md"
+plan_ref = "impl-plans/completed/p9-lean-oracle-differential-tests.md"
 test_evidence = ["noko-parity::ledger_parse ledgers_parse_and_have_unique_ids_and_decisions"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3495,7 +3495,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-parity/"]
-plan_ref = "impl-plans/active/p9-lean-oracle-differential-tests.md"
+plan_ref = "impl-plans/completed/p9-lean-oracle-differential-tests.md"
 test_evidence = ["noko-parity::coverage_filters area_selection_scopes_overlay_errors_and_counts_all_rows"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3506,7 +3506,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-bot/"]
-plan_ref = "impl-plans/active/p7-bot-drone-orchestration.md"
+plan_ref = "impl-plans/completed/p7-bot-drone-orchestration.md"
 test_evidence = ["noko-bot::activity activity_text_redacted"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3517,7 +3517,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-bot/"]
-plan_ref = "impl-plans/active/p7-bot-drone-orchestration.md"
+plan_ref = "impl-plans/completed/p7-bot-drone-orchestration.md"
 test_evidence = ["noko-bot::board board_total_order_laws"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3528,7 +3528,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-bot/"]
-plan_ref = "impl-plans/active/p7-bot-drone-orchestration.md"
+plan_ref = "impl-plans/completed/p7-bot-drone-orchestration.md"
 test_evidence = ["noko-bot::store_slug delete_running_requires_force"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3539,7 +3539,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-bot/"]
-plan_ref = "impl-plans/active/p7-bot-drone-orchestration.md"
+plan_ref = "impl-plans/completed/p7-bot-drone-orchestration.md"
 test_evidence = ["noko-bot::ids bot_ids_roundtrip_and_reject_invalid"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3550,7 +3550,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-bot/"]
-plan_ref = "impl-plans/active/p7-bot-drone-orchestration.md"
+plan_ref = "impl-plans/completed/p7-bot-drone-orchestration.md"
 test_evidence = ["noko-bot::jobs catch_up_at_most_30_oldest_first"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3561,7 +3561,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-bot/"]
-plan_ref = "impl-plans/active/p7-bot-drone-orchestration.md"
+plan_ref = "impl-plans/completed/p7-bot-drone-orchestration.md"
 test_evidence = ["noko-bot::requests concurrent_resolve_single_winner"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3572,7 +3572,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-modelcatalog/"]
-plan_ref = "impl-plans/active/p7-bot-drone-orchestration.md"
+plan_ref = "impl-plans/completed/p7-bot-drone-orchestration.md"
 test_evidence = ["noko-modelcatalog::merge merge_is_deterministic_under_permutation"]
 
 # Legacy flat bot command family superseded by D25; see design-docs/specs/command.md.
@@ -3725,7 +3725,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/services/noko-bot/"]
-plan_ref = "impl-plans/active/p7-bot-drone-orchestration.md"
+plan_ref = "impl-plans/completed/p7-bot-drone-orchestration.md"
 test_evidence = ["noko-bot::store_slug delete_running_requires_force"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3769,7 +3769,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-audit/"]
-plan_ref = "impl-plans/active/p10-cutover-verification.md"
+plan_ref = "impl-plans/completed/p10-cutover-verification.md"
 test_evidence = ["noko-audit::ledger_io cli_exit_codes_and_gate_logs"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3868,7 +3868,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-release-units/"]
-plan_ref = "impl-plans/active/p10-cutover-verification.md"
+plan_ref = "impl-plans/completed/p10-cutover-verification.md"
 test_evidence = ["noko-release-units::px_docs detects_missing_and_extra_pages"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3923,7 +3923,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-parity/"]
-plan_ref = "impl-plans/active/p11-riela-e2e-parity.md"
+plan_ref = "impl-plans/completed/p11-riela-e2e-parity.md"
 test_evidence = ["noko-parity::ledger_parse ledgers_parse_and_have_unique_ids_and_decisions"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3934,7 +3934,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-parity/"]
-plan_ref = "impl-plans/active/p11-riela-e2e-parity.md"
+plan_ref = "impl-plans/completed/p11-riela-e2e-parity.md"
 test_evidence = ["noko-parity::ledger_parse ledgers_parse_and_have_unique_ids_and_decisions"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3945,7 +3945,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-parity/"]
-plan_ref = "impl-plans/active/p11-riela-e2e-parity.md"
+plan_ref = "impl-plans/completed/p11-riela-e2e-parity.md"
 test_evidence = ["noko-parity::ledger_parse ledgers_parse_and_have_unique_ids_and_decisions"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3956,7 +3956,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-parity/"]
-plan_ref = "impl-plans/active/p11-riela-e2e-parity.md"
+plan_ref = "impl-plans/completed/p11-riela-e2e-parity.md"
 test_evidence = ["noko-parity::ledger_parse ledgers_parse_and_have_unique_ids_and_decisions"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3967,7 +3967,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-parity/"]
-plan_ref = "impl-plans/active/p11-riela-e2e-parity.md"
+plan_ref = "impl-plans/completed/p11-riela-e2e-parity.md"
 test_evidence = ["noko-parity::ledger_parse ledgers_parse_and_have_unique_ids_and_decisions"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3978,7 +3978,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-parity/"]
-plan_ref = "impl-plans/active/p11-riela-e2e-parity.md"
+plan_ref = "impl-plans/completed/p11-riela-e2e-parity.md"
 test_evidence = ["noko-parity::ledger_parse ledgers_parse_and_have_unique_ids_and_decisions"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -3989,7 +3989,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-parity/"]
-plan_ref = "impl-plans/active/p11-riela-e2e-parity.md"
+plan_ref = "impl-plans/completed/p11-riela-e2e-parity.md"
 test_evidence = ["noko-parity::ledger_parse ledgers_parse_and_have_unique_ids_and_decisions"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -4000,7 +4000,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-audit/"]
-plan_ref = "impl-plans/active/p10-cutover-verification.md"
+plan_ref = "impl-plans/completed/p10-cutover-verification.md"
 test_evidence = ["noko-audit::ledger_io cli_exit_codes_and_gate_logs"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -4022,7 +4022,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-audit/"]
-plan_ref = "impl-plans/active/p10-cutover-verification.md"
+plan_ref = "impl-plans/completed/p10-cutover-verification.md"
 test_evidence = ["noko-audit::ledger_io cli_exit_codes_and_gate_logs"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -4033,7 +4033,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-audit/"]
-plan_ref = "impl-plans/active/p9-lean-oracle-differential-tests.md"
+plan_ref = "impl-plans/completed/p9-lean-oracle-differential-tests.md"
 test_evidence = ["noko-audit::theorem_correspondence theorem_manifest_matches_lean"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -4055,7 +4055,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-audit/"]
-plan_ref = "impl-plans/active/p10-cutover-verification.md"
+plan_ref = "impl-plans/completed/p10-cutover-verification.md"
 test_evidence = ["noko-audit::ledger_io cli_exit_codes_and_gate_logs"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows
@@ -4066,7 +4066,7 @@ origin = "vemna"
 category = "subsystem"
 disposition = "replaced"
 rust_targets = ["crates/tooling/noko-parity/"]
-plan_ref = "impl-plans/active/p11-riela-e2e-parity.md"
+plan_ref = "impl-plans/completed/p11-riela-e2e-parity.md"
 test_evidence = ["noko-parity::ledger_parse ledgers_parse_and_have_unique_ids_and_decisions"]
 
 # Plan container (D-P10-VEMNA-PLAN-ROWS); features traced by vemna-feature rows

@@ -1,9 +1,9 @@
 # Phase 7 Bot Primitives, Model Catalog and Scope Policy
 
-**Status**: Ready
+**Status**: Completed (B3/B4/B6 superseded by D25; archive move to `impl-plans/completed/` pending)
 **Design Reference**: [Server and CLI design §§6–7, 9, 11–12](../../design-docs/specs/design-server-cli-bots-ask.md), [decisions D1–D25](../../design-docs/specs/decisions.md), [bot-drone orchestration](../../design-docs/specs/design-bot-drone-orchestration.md), [Tailcat P2P mesh](../../design-docs/specs/design-distributed-tailcat-p2p.md)
 **Created**: 2026-11-28  
-**Last Updated**: 2026-12-02
+**Last Updated**: 2026-12-11
 
 > **D25 Scope Trim**: Under binding ruling **D25**, legacy `riela` `rp1.` pairing (`noko-pairing` B3/B4) and paired-remote GraphQL forwarding (`noko-remote` B6) are **superseded and pruned** in favor of Tailcat peer authentication and unidirectional Main-to-Sub delegation (`design-distributed-tailcat-p2p.md` + `design-bot-drone-orchestration.md`). Implement ONLY the reusable building blocks: `noko-modelcatalog` (`B2`), `ScopePolicy` (`B5`), and their tests (`B7`). B1 belongs to the Phase 7 extension waves (formerly IMPL-12), not core.
 
@@ -88,10 +88,10 @@ cd formal && lake env lean -DwarningAsError=true NokoSpec/Services/ServerAuthSan
 ## Completion criteria
 
 - [x] B2 catalog and B5 retained scope policy are implemented and tested (P7-04, P7-09 and P7-11g evidence below).
-- [ ] Verify remaining B7 fault-test coverage and B1 extension delivery.
-- [ ] Test matrix, SDL bijection, cross-process fault and crash tests pass.
+- [x] Verify remaining B7 fault-test coverage and B1 extension delivery. (evidence: B1 delivered in crates/services/noko-bot/src/{store,activity,board,memory,jobs,suggestions,requests}.rs with tests/{store_slug,activity,board,memory,jobs,suggestions,requests}.rs; B7 fault tests in noko-bot tests/cross_process.rs `cross_process_journal_sequences_unique`, `cross_process_request_resolves_once`, `cross_process_job_runs_once`, `killed_writer_leaves_consistent_db`; P7-E90-A bot nextest 50 passed, target/IMPL-07/evidence/P7-E90-A/check-agent-bot-nextest-repair.log)
+- [x] Test matrix, SDL bijection, cross-process fault and crash tests pass. (evidence: noko-graphql tests/retained_scope_policy.rs `every_profile_field_has_scope` (SDL roots -> scope and policy roots -> scope), `no_superseded_root_in_any_profile`, `unknown_root_denied`, `multi_root_document_denied_if_any_insufficient`; noko-bot tests/cross_process.rs incl. SIGKILL crash test `killed_writer_leaves_consistent_db`; noko-modelcatalog tests/instance_validation.rs; workspace nextest 8827/8827 on final HEAD 4931d43, impl-plans/records/p7-decisions.md:1772 D-FINAL-HEAD-NEXTEST)
 - [x] Workspace clippy and nextest pass (`target/IMPL-07/evidence/P7-90-FIX1/workspace-clippy.log` and `workspace-nextest-retry.log`; 65 tests skipped); retained scope Lean evidence is in `target/IMPL-07/evidence/P7-09/`.
-- [ ] Archive after remaining criteria are established.
+- [ ] Archive after remaining criteria are established. (administrative only: all implementation criteria are now established; the move to impl-plans/completed/ was intentionally not performed in the 2026-12-11 bookkeeping pass)
 
 ## Progress log
 
@@ -119,3 +119,11 @@ Activity retention and field bounds, injected-clock waits, job ordering, board a
 ## P7-E90-GATE progress (2026-12-04)
 
 The quiescent gate checks passed, including workspace build, strict Clippy, locked offline nextest, extension and merge-gate tests, Hakari, audit, architecture, static checks, and both 20-run stress checks. Formal verification and formal registry, manifest, and replay checks passed after scoped coverage exclusions; see `target/IMPL-07/P7-E90/formal-review-repair-final.log` and `formal-registry-manifest-replay-verified.log`. Evidence and remaining follow-ups are recorded in `target/IMPL-07/nonblocking.md`; this gate does not complete outstanding feature or cross-platform parity work.
+
+### Session: 2026-12-11 (bookkeeping reconciliation)
+
+Reconciled every unchecked criterion. Code is identical to final HEAD 4931d43 (workspace nextest 8827/8827, D-FINAL-HEAD-NEXTEST).
+
+- DONE (2): B1 delivery and B7 fault coverage (noko-bot crate and tests/cross_process.rs); test matrix, SDL scope coverage and crash tests.
+- Administrative (1): the archive criterion is left unchecked because this pass does not move files; no implementation work remains.
+- SUPERSEDED: 0 checkboxes (B3/B4/B6 were already marked SUPERSEDED (D25) in the task table). DEFERRED: 0. OPEN: 0.

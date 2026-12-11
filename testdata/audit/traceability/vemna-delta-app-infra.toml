@@ -333,7 +333,7 @@ category = "workflow_feature"
 # Replaced by the Noko bot memory store and its audited change history.
 disposition = "replaced"
 rust_targets = ["crates/services/noko-bot/src/memory.rs"]
-plan_ref = "impl-plans/active/p7-bots-pairing.md"
+plan_ref = "impl-plans/completed/p7-bots-pairing.md"
 test_evidence = ["noko-bot::memory memory_roundtrip_and_audit", "noko-bot::memory only_user_or_correction_changes_instructions", "noko-bot::memory memory_stale_revision_rejected"]
 
 [[row]]
@@ -416,7 +416,7 @@ origin = "vemna"
 category = "workflow_feature"
 disposition = "ported"
 rust_targets = ["crates/services/noko-modelcatalog/src/manifest.rs", "crates/services/noko-modelcatalog/src/merge.rs", "crates/services/noko-modelcatalog/src/registry.rs"]
-plan_ref = "impl-plans/active/p7-bots-pairing.md"
+plan_ref = "impl-plans/completed/p7-bots-pairing.md"
 test_evidence = ["noko-modelcatalog::merge merge_order_and_reported_wins", "noko-modelcatalog::merge model_unknown_diagnostic", "noko-modelcatalog::registry_probe save_remove_roundtrip_0600"]
 
 [[row]]
@@ -426,7 +426,7 @@ category = "workflow_feature"
 # The retained local operations use scoped typed providers; D25 removes remote forwarding.
 disposition = "replaced"
 rust_targets = ["crates/services/noko-graphql/src/providers.rs"]
-plan_ref = "impl-plans/active/p7-bots-pairing.md"
+plan_ref = "impl-plans/completed/p7-bots-pairing.md"
 test_evidence = ["noko-graphql::providers_graphql operations_enforce_scope_and_forward_trusted_principal"]
 
 [[row]]

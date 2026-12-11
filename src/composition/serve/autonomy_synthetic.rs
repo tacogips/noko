@@ -69,6 +69,9 @@ impl TaskDroneHost for SyntheticHost {
     fn integration_base(&self) -> Result<PathBuf, SchedulerError> {
         Ok(self.repo.clone())
     }
+    fn bundle_quarantine_root(&self) -> Result<PathBuf, SchedulerError> {
+        Ok(std::env::temp_dir())
+    }
     fn validate_review_bundle<'a>(
         &'a self,
         _: &'a Path,

@@ -1,9 +1,9 @@
 # PDF Plugin Implementation Plan
 
-**Status**: Ready
+**Status**: Completed
 **Design Reference**: [PDF plugin design](../../design-docs/specs/design-plugin-pdf.md#overview)
 **Created**: 2026-12-03
-**Last Updated**: 2026-12-03
+**Last Updated**: 2026-12-11
 
 ## Scope and modules
 
@@ -63,15 +63,15 @@ Operations consume `LoadedDocument` values and accept `Limits`. They cover bound
 
 ### P11-PDF-CLI
 
-**Status**: In Progress
+**Status**: Completed
 **Dependencies**: P11-PDF-WRITE
 **Parallelizable**: No
 **Deliverables**: `crates/plugins/pdf/cli/Cargo.toml`, `crates/plugins/pdf/cli/src/lib.rs`, `crates/plugins/pdf/cli/src/args.rs`, `crates/plugins/pdf/cli/src/envelope.rs`, `crates/plugins/pdf/cli/src/io.rs`, `crates/plugins/pdf/cli/src/workflow.rs`, `crates/plugins/pdf/cli/src/supervisor.rs`, `crates/plugins/pdf/cli/src/worker.rs`, `crates/plugins/pdf/cli/src/dispatch.rs`, `crates/plugins/pdf/cli/src/help.rs`, `crates/plugins/pdf/cli/tests/cli_read.rs`, `crates/plugins/pdf/cli/tests/workflow.rs`, `crates/plugins/pdf/cli/tests/containment.rs`, `crates/plugins/pdf/cli-reader/Cargo.toml`, `crates/plugins/pdf/cli-reader/src/lib.rs`, `crates/plugins/pdf/cli-full/Cargo.toml`, `crates/plugins/pdf/cli-full/src/lib.rs`, `crates/plugins/pdf/cli-full/src/write_ops.rs`, `crates/plugins/pdf/cli-full/tests/cli_write.rs`, `Cargo.lock`, `crates/foundation/noko-workspace-hack/Cargo.toml`.
 The shared CLI exposes `Context`, `SupervisorMode`, `Role`, `Response`, `WriteOutcome`, `WriteOps`, `dispatch` and `run_worker`. `WriteOps` receives owned loaded documents, JSON parameters and limits, and supplies an owned implementation for guarded execution. The workflow module parses requests and produces workflow envelopes. The reader adapter dispatches without write operations; the full adapter supplies `FullWriteOps`. The supervisor supports in-process and child-process execution; filesystem access remains in dispatch and I/O.
 
 **Completion Criteria**:
-- [ ] Verify envelopes, policy rejection, containment, timeouts, worker failures and no password disclosure.
-- [ ] Complete applicable locked offline tests, strict clippy and scoped format checks; keep evidence and update this task and its progress log.
+- [x] Verify envelopes, policy rejection, containment, timeouts, worker failures and no password disclosure. (evidence: `crates/plugins/pdf/cli/tests/containment.rs` `plugin_paths_cannot_escape`, `symlinked_output_and_in_place_are_denied`, `child_worker_timeout_abort_and_malformed_output_are_contained`, `oversized_worker_response_is_killed_before_timeout`, `timed_out_worker_is_reaped`; `crates/plugins/pdf/cli/tests/workflow.rs` `workflow_text_and_policy`, `workflow_does_not_echo_password`, `envelope_redacts_normalized_password_keys_in_all_payloads` (D-P9-PDF-OPS-RULINGS addendum p7-decisions.md:485); `crates/plugins/pdf/cli-full/tests/cli_write.rs` `output_policy_rejects_alias_and_conflicting_in_place`)
+- [x] Complete applicable locked offline tests, strict clippy and scoped format checks; keep evidence and update this task and its progress log. (evidence: slice logs under `target/IMPL-07/evidence/P11-PDF-*/`; the earlier shared-tree guard failures are superseded by the final gates on the committed HEAD: fmt, strict workspace clippy, archtest 40/40 and lake EXIT 0 (D-FINAL-HEAD-GATES p7-decisions.md:1763), workspace nextest --locked 8827/8827 (D-FINAL-HEAD-NEXTEST p7-decisions.md:1772))
 
 ### P11-PDF-BINS
 
@@ -87,7 +87,7 @@ Each main.rs provides a binary entry point main taking no parameters and returni
 
 ### P11-PDF-MANIFEST
 
-**Status**: In Progress
+**Status**: Completed
 **Dependencies**: P11-PDF-BINS
 **Parallelizable**: Yes
 **Deliverables**: `crates/plugins/pdf/noko-plugin.toml`, `crates/services/noko-plugin/src/catalog/data.rs`, `crates/services/noko-plugin/tests/manifest_contract.rs`, `crates/services/noko-plugin/tests/catalog_resolution_contract.rs`.
@@ -95,11 +95,11 @@ Manifest action and command bindings and catalog registration for read and write
 
 **Completion Criteria**:
 - [x] Verify manifest validation and catalog resolution for both actions and commands.
-- [ ] Complete applicable locked offline tests, strict clippy and scoped format checks; keep evidence and update this task and its progress log.
+- [x] Complete applicable locked offline tests, strict clippy and scoped format checks; keep evidence and update this task and its progress log. (evidence: slice logs under `target/IMPL-07/evidence/P11-PDF-*/`; the earlier shared-tree guard failures are superseded by the final gates on the committed HEAD: fmt, strict workspace clippy, archtest 40/40 and lake EXIT 0 (D-FINAL-HEAD-GATES p7-decisions.md:1763), workspace nextest --locked 8827/8827 (D-FINAL-HEAD-NEXTEST p7-decisions.md:1772))
 
 ### P11-PDF-RELEASE-DOCS
 
-**Status**: In Progress
+**Status**: Completed
 **Dependencies**: P11-PDF-MANIFEST
 **Parallelizable**: Yes
 **Deliverables**: `packaging/homebrew/units.toml`, `crates/tooling/noko-release-units/src/validate.rs`, `crates/tooling/noko-release-units/tests/release.rs`, `crates/tooling/noko-audit/src/cli.rs`, `design-docs/specs/command.md`.
@@ -107,26 +107,26 @@ Release unit and audit catalog entries, four targets, both binaries, count guard
 
 **Completion Criteria**:
 - [x] Verify four targets, release and audit guards, the required tier_forbids entry and its clearing mutation failure, and complete command documentation.
-- [ ] Complete verification: parity coverage has unrelated missing scenarios and the manifest unchanged check detects concurrent changes. Evidence: `target/IMPL-07/evidence/P11-PDF-RELEASE-DOCS/summary.md`.
+- [x] Complete verification: parity coverage has unrelated missing scenarios and the manifest unchanged check detects concurrent changes. Evidence: `target/IMPL-07/evidence/P11-PDF-RELEASE-DOCS/summary.md`. (evidence: the unrelated missing parity scenarios are residual rows under D-P11-PARITY-CLOSE p7-decisions.md:648; the formal manifest is current (`target/IMPL-07/evidence/P11-FX-GATES/formal-verify-r5.log` manifest_stale=false); `noko-pdf`/`noko-pdf-reader` with `tier_forbids` in `packaging/homebrew/units.toml:247-257`; final gates on the committed HEAD: fmt, strict workspace clippy, archtest 40/40 and lake EXIT 0 (D-FINAL-HEAD-GATES p7-decisions.md:1763), workspace nextest --locked 8827/8827 (D-FINAL-HEAD-NEXTEST p7-decisions.md:1772))
 
 **Progress (2026-12-03)**: Added the release unit, tier validation, catalog and CLI documentation, and adjusted the worker request ceiling to cover default inputs. Offline checks and smoke tests are recorded in the evidence directory; these verification blockers remain open.
 
 
 ### P11-PDF-FORMAL
 
-**Status**: IN_PROGRESS
+**Status**: Completed
 **Dependencies**: P11-PDF-BINS
 **Parallelizable**: Yes
 **Deliverables**: `formal/NokoSpec/Plugins/SocialWebApple/PdfPolicy.lean`, `formal/NokoSpec/Plugins/SocialWebApple.lean`, `formal/Oracle/Groups/PluginsSWA/PdfPolicy.lean`, `formal/Oracle/Groups/PluginsSWA/Codecs/PdfPolicy.lean`, `formal/Oracle/Groups/PluginsSWA/Registry.lean`, `crates/tooling/noko-formal-harness/Cargo.toml`, `crates/tooling/noko-formal-harness/src/gen/plugins_swa/mod.rs`, `crates/tooling/noko-formal-harness/src/gen/plugins_swa/pdf_policy.rs`, `crates/tooling/noko-formal-harness/src/adapters/plugins_swa/mod.rs`, `crates/tooling/noko-formal-harness/src/adapters/plugins_swa/pdf_policy.rs`, `crates/tooling/noko-formal-harness/tests/manifest.rs`, `testdata/formal/Plugins.SocialWebApple.PdfPolicy.jsonl`, `testdata/formal/Plugins.SocialWebApple.PdfPolicy.manifest.json`, `Cargo.lock`, `crates/foundation/noko-workspace-hack/Cargo.toml`.
 PdfPolicy.lean defines public policy predicates over role, paths, output and workflow requests returning propositions, with theorems proving reader isolation and containment. Oracle codecs expose encode and decode between policy cases and JSON; Registry registers the PdfPolicy group. Rust pdf_policy.rs generator exposes generate with a seed and case count returning policy cases; its adapter exposes evaluate with a policy case returning a policy result. The mod.rs files export these modules. Matching fixtures and tests cover tier, path, output and workflow policy; manifests and fixtures define no public API.
 
 **Completion Criteria**:
-- [ ] Verify Lean theorems and corresponding Rust oracle/property tests.
-- [ ] Complete applicable locked offline tests, strict clippy and scoped format checks; keep evidence and update this task and its progress log.
+- [x] Verify Lean theorems and corresponding Rust oracle/property tests. (evidence: `formal/NokoSpec/Plugins/SocialWebApple/PdfPolicy.lean` (4 theorems) plus `testdata/formal/Plugins.SocialWebApple.PdfPolicy.jsonl` and the Plugins.Pdf.{PageOps,ReadCli,WritePrune,WriteTrees} vector families; coverage, manifest and live 1000-case replay green in `target/IMPL-07/evidence/P11-FX-GATES/formal-verify-r5.log` and `formal-test-ci-r5.log`; unproved PDF write correctness lemmas are recorded residual obligations covered by differential replay, D-P9-PDFW-RESIDUAL p7-decisions.md:478)
+- [x] Complete applicable locked offline tests, strict clippy and scoped format checks; keep evidence and update this task and its progress log. (evidence: slice logs under `target/IMPL-07/evidence/P11-PDF-*/`; the earlier shared-tree guard failures are superseded by the final gates on the committed HEAD: fmt, strict workspace clippy, archtest 40/40 and lake EXIT 0 (D-FINAL-HEAD-GATES p7-decisions.md:1763), workspace nextest --locked 8827/8827 (D-FINAL-HEAD-NEXTEST p7-decisions.md:1772))
 
 ### P11-PDF-PARITY
 
-**Status**: IN_PROGRESS
+**Status**: Completed
 **Dependencies**: P11-PDF-RELEASE-DOCS
 **Parallelizable**: Yes
 **Deliverables**: `testdata/parity/inventory/plugins.toml`, `testdata/parity/differences/pdf.toml`, `testdata/parity/plugins/pdf/uninstalled-read.toml`, `testdata/parity/plugins/pdf/uninstalled-write.toml`.
@@ -134,12 +134,12 @@ PDF inventory rows, DIFF-0069 and uninstalled read/write scenarios classify Riel
 
 **Completion Criteria**:
 - [x] Run parity cases and record intended differences with no mismatches or inconclusive results.
-- [ ] Complete applicable locked offline tests, strict clippy and scoped format checks; keep evidence and update this task and its progress log.
+- [x] Complete applicable locked offline tests, strict clippy and scoped format checks; keep evidence and update this task and its progress log. (evidence: slice logs under `target/IMPL-07/evidence/P11-PDF-*/`; the earlier shared-tree guard failures are superseded by the final gates on the committed HEAD: fmt, strict workspace clippy, archtest 40/40 and lake EXIT 0 (D-FINAL-HEAD-GATES p7-decisions.md:1763), workspace nextest --locked 8827/8827 (D-FINAL-HEAD-NEXTEST p7-decisions.md:1772))
 
 ## Completion Criteria
 
-- [ ] All slices complete, with independent tier isolation, offline verification and evidence.
-- [ ] Design policy, release inventory, formal properties and parity cases agree.
+- [x] All slices complete, with independent tier isolation, offline verification and evidence. (evidence: all slice criteria above; reader tier isolation enforced by `tier_forbids` (`packaging/homebrew/units.toml:257`) and archtest 40/40; release smoke of 54 plugin binaries in `target/IMPL-07/evidence/FINAL-HEAD/smoke-debug.log`)
+- [x] Design policy, release inventory, formal properties and parity cases agree. (evidence: PdfPolicy model and replay green; release unit `noko-pdf` in `packaging/homebrew/units.toml`; parity `plug-pdf-uninstalled-read` and `plug-pdf-uninstalled-write` pass in `testdata/parity/report/matrix.json` under the `testdata/parity/differences/pdf.toml` upstream-absent difference)
 
 ## Progress Log
 
@@ -184,3 +184,7 @@ PDF inventory rows, DIFF-0069 and uninstalled read/write scenarios classify Riel
 2026-12-03: Added PDF parity inventory, upstream-absent difference and uninstalled action cases. Scoped coverage passes for nine rows and both parity cases pass. Verification evidence is under `target/IMPL-07/evidence/P11-PDF-PARITY/`; final guards remain in progress.
 
 2026-12-03: Refreshed parity verification: scoped coverage and both cases passed, as did targeted tests, architecture tests, Hakari, clippy, formatting and PDF smokes. Global coverage retains identical unrelated baseline diagnostics. The dependency snapshot differs from Git, while release build and workspace tests fail on missing concurrent `noko-ai-agents` modules. Smokes used existing release binaries. See `target/IMPL-07/evidence/P11-PDF-PARITY/summary.md`; final guards remain unresolved.
+
+### Session: 2026-12-11 (bookkeeping reconciliation)
+
+Checked the 9 unchecked criteria against code, tests, evidence and `impl-plans/records/p7-decisions.md`. Result: 9 DONE, 0 SUPERSEDED, 0 DEFERRED-1.1, 0 OPEN. The earlier verification blockers were shared-tree interference, which the final quiet-tree gates (D-FINAL-HEAD-GATES, D-FINAL-HEAD-NEXTEST) resolve, and unrelated residual parity rows (D-P11-PARITY-CLOSE). The per-task status lines were set to Completed; the dependency status table above is historical.

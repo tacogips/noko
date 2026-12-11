@@ -37,7 +37,7 @@ category = "workflow_feature"
 # Direct OpenRouter Decisions implementation; cited tests cover request and response behavior.
 disposition = "ported"
 rust_targets = ["crates/ai-agents/noko-ai-agents/src/utilities/openrouter_decisions/mod.rs"]
-plan_ref = "impl-plans/active/p11-openrouter-decisions-agents.md"
+plan_ref = "impl-plans/completed/p11-openrouter-decisions-agents.md"
 test_evidence = ["noko-ai-agents::openrouter_decisions_wire contract_seed_answers_decode_and_refusal_fails_closed", "noko-ai-agents::openrouter_decisions_wire protocol_rejects_invalid_answers_and_citations"]
 
 [[row]]

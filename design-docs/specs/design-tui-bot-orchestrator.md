@@ -147,4 +147,4 @@ The formal Lean 4 model proves (zero `sorry`/`admit`, `-DwarningAsError=true`):
 - [design-bot-drone-orchestration.md](design-bot-drone-orchestration.md)
 - [design-gpui-desktop.md](design-gpui-desktop.md)
 - [design-aiagents-acp.md](design-aiagents-acp.md)
-- [p7-tui-bot-orchestrator.md](../../impl-plans/active/p7-tui-bot-orchestrator.md)
+- [p7-tui-bot-orchestrator.md](../../impl-plans/completed/p7-tui-bot-orchestrator.md)

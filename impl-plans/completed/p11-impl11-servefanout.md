@@ -1,9 +1,9 @@
 # Serve External Fanout Implementation Plan
 
-**Status**: In Progress  
+**Status**: Completed  
 **Design Reference**: [External fanout](../../design-docs/specs/design-workflow-runner.md#fanout), `target/IMPL-07/p7-decisions.md` D-P11-IMPL11, and `target/IMPL-07/evidence/P11-IMPL11-DESIGN/`  
 **Created**: 2026-12-04  
-**Last Updated**: 2026-12-04
+**Last Updated**: 2026-12-11
 
 ## Tasks
 
@@ -13,6 +13,13 @@
 | Coverage | GraphQL and CLI integration tests | Owner success, foreign denial, nested pins, resume drift, authenticated live serve |
 | Parity | Serve GraphQL fixture and difference overlay | Run the requested case against the prebuilt reference |
 | Verification | Evidence logs | Required tests, lint, formatting, architecture, parity, and size checks complete |
+
+## Completion Criteria (reconciled from the task table, 2026-12-11)
+
+- [x] Principal-bound execution: preflight reachable external callees before admission, bind resolver to the request principal, wrap instance runs. (evidence: `with_external_callee_preflight` crates/services/noko-graphql/src/execution/launch.rs:227; test `external_fanout_preflight_receives_principal_and_rejects_before_driver` (crates/services/noko-graphql/tests/execution_external_fanout.rs:83); `external_callee_prepares_drivers_for_nested_chain` (src/composition/execution/tests/external_callee_tests.rs:550))
+- [x] Coverage: owner success, foreign denial, nested pins, resume drift, authenticated live serve. (evidence: tests/cli_serve_external_fanout.rs `cli_serve_external_fanout_launches_with_authenticated_token`, `cli_serve_external_fanout_nested_pins`; src/composition/execution_factory_fanout_tests.rs `execution_factory_external_callee_resume_fences_drift` now un-ignored and runs the unchanged control plus drift (P11-E5F-CORE external-route recording); Rust integration tests accepted as 1.0 evidence for DIFF-IMPL11-SERVEFANOUT by D-P11-BUCKET-A-RULINGS)
+- [x] Parity: run the requested case against the reference. (evidence: feat-impl11-servefanout-graphql-launch executed in parity run 1796899154136421000-47328 (target/IMPL-07/evidence/P11-E6-SIGNOFF/parity-run-macos-3.log); project-scope host-owner-only difference ratified as DIFF-0049 / DIFF-P11-FINAL-FANOUT-SCOPE under the D-P11-NESTED addendum REVISED (14:30))
+- [x] Verification: required tests, lint, formatting, architecture, parity and size checks complete. (evidence: D-FINAL-HEAD-NEXTEST 8827/8827 (target/IMPL-07/evidence/FINAL-HEAD/nextest-workspace.log, EXIT_STATUS=0) plus the final fmt/clippy/archtest/lake gates)
 
 ## Progress Log
 
@@ -128,3 +135,7 @@ strict clippy, package formatting, architecture tests, and touched-file size
 checks passed. The filtered Noko tests failed on the native-state lifecycle test,
 and Hakari verification reported workspace feature unification discrepancies.
 Complete command logs and exit statuses are in the continuation evidence directory.
+
+### Session: 2026-12-11 (bookkeeping reconciliation)
+
+Added a reconciled completion-criteria list derived from the task table. DONE 4, SUPERSEDED 0, DEFERRED-1.1 0, OPEN 0. Per-project principal grants remain a future feature (D-P11-NESTED addendum REVISED), not a criterion of this plan. The earlier ignored recovery regression and concurrent-build blockers are superseded by the un-ignored test and the final gates. Status set to Completed.

@@ -1,9 +1,10 @@
 # Phase 10 Cutover Verification Implementation Plan
 
-**Status**: In Progress  
+**Status**: Completed  
+Deferred to 1.1: Linux platform verification, including root/non-root runs, the Linux container gate and the exit-125 isolation cases (D-OWNER-LINUX-DEFER).  
 **Design Reference**: `design-docs/specs/design-verification-cutover.md` §§3–7; `design-docs/specs/decisions.md` D12, D14–D21  
 **Created**: 2026-11-28  
-**Last Updated**: 2026-12-06
+**Last Updated**: 2026-12-11
 
 ## Scope and dependencies
 
@@ -132,9 +133,9 @@ mise run check
 
 ## Completion criteria
 
-- [ ] C1–C2 independent source extraction and complete ledgers pass, including all five negative regressions.
-- [ ] C3–C4 surface, policy, release, conformance, container and documentation gates pass.
-- [ ] C5–C6 platform, security, live and formal evidence and owner sign-off complete.
+- [x] C1–C2 independent source extraction and complete ledgers pass, including all five negative regressions. (evidence: `crates/tooling/noko-audit/` (`extract_required_ids`, `audit`); negative tests `crates/tooling/noko-audit/tests/ledger_negative.rs` `missing_voice_devices`, `missing_machine_apikey`, `duplicate_row_across_fragments`, `missing_p2`, `missing_wave2_defect_still_required`, plus duplicate defect, invalid waiver, open blocker, pending drift, failed gates, malformed inventory and missing tree; `target/IMPL-07/evidence/P10-GAP-RECONCILE/report.json` missing_ids=0, missing_defect_ids=0, duplicates/invalid=0, pending_drift=0; the last 3 open blockers fixed per D-P11-BLOCKERS-ACCEPT, p7-decisions.md:1668; P10-C2-NEG accepted p7-decisions.md:851; workspace nextest 8827/8827 D-FINAL-HEAD-NEXTEST p7-decisions.md:1772)
+- [ ] C3–C4 surface, policy, release, conformance, container and documentation gates pass. (evidence for the macOS 1.0 scope: P10-C3-CLI-POLICY, P10-C3-SURFACE-CONTRACTS, P10-C3-RELEASE-BIJECTION, P10-C3-POLICY-SCAN, P10-C4-EXAMPLES, P10-C4-DOCS-UNITS and P10-C4-PXDOCS accepted (p7-decisions.md:670-689); archtest 40/40 and px-docs passing in `target/IMPL-07/evidence/FINAL-HEAD/archtest.log` and D-P11-GATES-TIMEOUT p7-decisions.md:1639) (deferred to 1.1: the container gate (containers-verify, exit-125 isolation cases) was accepted only as pending-environment (P10-C4-CONTAINERS, p7-decisions.md:697) and all Linux container verification is deferred by D-OWNER-LINUX-DEFER, p7-decisions.md:1683)
+- [ ] C5–C6 platform, security, live and formal evidence and owner sign-off complete. (evidence for the macOS 1.0 scope: P10-C5-MACOS-PLATFORM (p7-decisions.md:839), final fmt/clippy/archtest/lake on HEAD (D-FINAL-HEAD-GATES p7-decisions.md:1763) and nextest 8827/8827 (p7-decisions.md:1772); P10-C6-THEOREM-TRACE-R maps all 12 theorems (p7-decisions.md:781); P10-C6-MATRIX (p7-decisions.md:857); cargo-audit 0 vulnerabilities and the chrono/chrono-tz notices plus gitleaks allowlist accepted, with owner 1.0 sign-off, in D-OWNER-1-0-SIGNOFF p7-decisions.md:1765; V1-V10 live smokes waived by D-OWNER-1.0-RESOLUTIONS item 7, p7-decisions.md:1013. Note: `testdata/audit/signoff.toml` is still blank; the sign-off exists only in the decision record) (deferred to 1.1: Linux arm64/x64 and root/non-root platform runs (D-OWNER-LINUX-DEFER, p7-decisions.md:1683))
 
 ## Progress Log
 
@@ -145,3 +146,6 @@ Plan authored for Phase 10; implementation and release verification remain futur
 C2–C6 have implementation evidence in progress; final current-revision gate results and owner sign-off remain pending. The cutover runner records per-gate evidence and fails closed when evidence is missing or stale.
 
 The 2026-12-06 cutover run failed: the shared build cache produced E0463 errors, ledger omissions remain, formal coverage is incomplete, the Lima guest lock was held, and security and live evidence remain outstanding. See `target/IMPL-07/evidence/P10-C6-MATRIX/matrix-report.txt` and `findings.md`. Focused matrix, Lean-vector and theorem tests passed in an isolated build; this does not establish cutover readiness.
+
+### Session: 2026-12-11 (bookkeeping reconciliation)
+Checked the 3 unchecked criteria against code, evidence and `impl-plans/records/p7-decisions.md`. Result: 1 DONE (C1–C2), 0 SUPERSEDED, 2 DEFERRED-1.1 (the Linux container gate in C3–C4 and Linux platform runs in C5–C6; the macOS 1.0 parts of both are done), 0 OPEN. The owner signed off on 1.0 for macOS arm64 (D-OWNER-1-0-SIGNOFF). `testdata/audit/signoff.toml` is still blank, so `noko-audit matrix` cannot report a recorded sign-off. The C1–C6 task table above is historical.

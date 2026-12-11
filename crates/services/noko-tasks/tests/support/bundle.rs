@@ -40,6 +40,13 @@ pub fn fixture() -> (&'static Path, &'static str) {
 }
 pub fn proof(item: &noko_tasks::WorkItemId, epoch: u64) -> noko_tasks::ValidatedBundle {
     let (bundle, head) = fixture();
-    noko_tasks::validate_git_bundle_delta(bundle, head, bundle.parent().unwrap(), item, epoch)
-        .unwrap()
+    noko_tasks::validate_git_bundle_delta(
+        bundle,
+        head,
+        bundle.parent().unwrap(),
+        &std::env::temp_dir(),
+        item,
+        epoch,
+    )
+    .unwrap()
 }

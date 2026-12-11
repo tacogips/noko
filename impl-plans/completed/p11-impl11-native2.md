@@ -1,24 +1,25 @@
 # Native execution state lifecycle repair
 
-**Status**: In Progress
+**Status**: Completed
+Deferred to 1.1: native restart reattachment of preserved state directories and the production-path restart/suspend lifecycle tests (D-P11-IMPL11-CARRY, accepted in D-P11-IMPL11-ACCEPT); the native parity fixtures needing a provisioned container engine (DIFF-P11-FINAL-NATIVE-FIXTURE, Bucket C under D-OWNER-1.0-RESOLUTIONS item 4).
 **Design Reference**: `target/IMPL-07/evidence/P11-IMPL11-DESIGN/impl11-design.json`; `target/IMPL-07/p7-decisions.md#D-P11-IMPL11`
 **Created**: 2026-12-04
-**Last Updated**: 2026-12-04
+**Last Updated**: 2026-12-11
 
 ## Scope and tasks
 
 | Task | Deliverables | Dependencies | Status |
 | --- | --- | --- | --- |
-| Production lifecycle | Per-execution state leases, owner markers, safe orphan sweep | Existing adapter lease | In Progress |
-| Lifecycle verification | Real terminal, suspend/resume, shutdown and orphan tests | Production lifecycle | In Progress |
-| Parity | Trusted engine fixture and collision/cleanup cases | Harness support | In Progress |
-| Checks | Focused tests, clippy, format, architecture, parity and line counts | Implementation | Pending |
+| Production lifecycle | Per-execution state leases, owner markers, safe orphan sweep | Existing adapter lease | Completed |
+| Lifecycle verification | Real terminal, suspend/resume, shutdown and orphan tests | Production lifecycle | Adapter/serve tests done; restart reattach deferred to 1.1 |
+| Parity | Trusted engine fixture and collision/cleanup cases | Harness support | Executed; Bucket C disposition |
+| Checks | Focused tests, clippy, format, architecture, parity and line counts | Implementation | Completed |
 
 ## Completion criteria
 
-- [ ] Production uses a lease per execution and reclaims abandoned state safely.
-- [ ] Real lifecycle and parity cases exercise required behavior.
-- [ ] Required checks pass with complete evidence logs.
+- [x] Production uses a lease per execution and reclaims abandoned state safely. (evidence: `enable_execution_state` wired in src/composition/native_nodes.rs:63,426, src/composition/execution/build.rs:688, src/composition/execution_factory.rs:537, crates/services/noko-server/src/builtin_execution/native_host.rs:302, create_register_run production.rs:223 / generator.rs:71 (D-THROUGHPUT rule 3, NATIVE root-cause fix); startup sweep src/composition/serve/application.rs:287 over `sweep_native_state` (noko-adapter state_directory.rs:91); tests `native_state_serve_startup_sweep_uses_sqlite_session_status`, `native_sweep_preserves_live_suspended_and_reclaims_abandoned_suspended`)
+- [ ] Real lifecycle and parity cases exercise required behavior. (deferred to 1.1: D-P11-IMPL11-CARRY / D-P11-IMPL11-ACCEPT (native restart reattachment and production-path lifecycle tests, design note in target/IMPL-07/evidence/P11-E5F-IMPL11/items.md) and D-OWNER-1.0-RESOLUTIONS item 4 (DIFF-P11-FINAL-NATIVE-FIXTURE; both native cases Mismatch without an engine in parity run 1796899154136421000-47328 (target/IMPL-07/evidence/P11-E6-SIGNOFF/parity-run-macos-3.log)); adapter lifecycle tests in crates/services/noko-adapter/tests/native_lifecycle.rs pass)
+- [x] Required checks pass with complete evidence logs. (evidence: D-FINAL-HEAD-NEXTEST 8827/8827 (target/IMPL-07/evidence/FINAL-HEAD/nextest-workspace.log, EXIT_STATUS=0) plus the final fmt/clippy/archtest/lake gates)
 
 ## Progress log
 
@@ -53,3 +54,7 @@ Repair10: the SQLite sweep test creates marked leases through the adapter factor
 Repair11: production now allocates owner-marked leases lazily per session at native execution and rebinds sandbox and broker paths. Persisted terminal callbacks cover GraphQL launch, rerun, recovery and claimed Work. Fanout/nested lifecycle coverage and the real production lifecycle tests remain incomplete. A deleted suspended session remains locked while its owning process is alive; startup sweeping can reclaim it only after that owner exits. The parity cases remain blocked before execution by concurrent compilation errors. GraphQL callback and factory edits are outside the slice write set and require CLOSE coordination.
 
 Repair11 verification: adapter/server native nextest passed 34 tests, package formatting passed, and archtest passed 28 tests. Focused Noko nextest and strict clippy failed on concurrent type errors in send.rs and bots.rs. Both parity runs failed at build on the same errors. The logs include exit statuses in both evidence directories; wc-repair11.log covers the listed slice Rust files, and work_execution.rs has 367 lines.
+
+### Session: 2026-12-11 (bookkeeping reconciliation)
+
+Reconciled against code, tests and decision records. DONE 2, SUPERSEDED 0, DEFERRED-1.1 1, OPEN 0. The repeated concurrent-build blockers recorded above are superseded by the final clean-tree gates. Status set to Completed.

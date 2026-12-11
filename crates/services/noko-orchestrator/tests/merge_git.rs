@@ -420,8 +420,15 @@ fn approve_in_store(
         &repo,
         &["bundle", "create", bundle.to_str().unwrap(), &reference],
     );
-    let proof =
-        noko_tasks::validate_git_bundle_delta(&bundle, reviewed, &repo, &item.id, epoch).unwrap();
+    let proof = noko_tasks::validate_git_bundle_delta(
+        &bundle,
+        reviewed,
+        &repo,
+        &std::env::temp_dir(),
+        &item.id,
+        epoch,
+    )
+    .unwrap();
     store
         .submit_for_review(&item.id, "worker", epoch, proof)
         .unwrap();
