@@ -85,18 +85,6 @@ rust = ["audiocmd.rs:listener_existing_bytes", "audiocmd.rs:create_audio_dir"]
 slice = "P9-PLUGLEAN-APPLEB"
 
 [[crate]]
-path = "crates/plugins/apple/cli-reader"
-package = "noko-plugin-apple-cli-reader"
-class = "C"
-status = "exempt"
-modules = []
-entries = []
-rust = []
-slice = "P9-PLUGLEAN-APPLEB"
-category = "reexport"
-reason = "Reexports the existing reader command surface without adding decisions."
-
-[[crate]]
 path = "crates/plugins/apple/clock"
 package = "noko-plugin-apple-clock"
 class = "B"
@@ -799,18 +787,6 @@ rust = ["lib.rs:reader_ops", "lib.rs:writer_ops", "lib.rs:deleter_ops"]
 slice = "P9-PLUGLEAN-META"
 
 [[crate]]
-path = "crates/plugins/meta-marketing/cli-broker"
-package = "noko-plugin-meta-cli-broker"
-class = "C"
-status = "exempt"
-modules = []
-entries = []
-rust = []
-slice = "P9-PLUGLEAN-META"
-category = "binWiring"
-reason = "Composes executable command wiring and delegates behavior to domain crates."
-
-[[crate]]
 path = "crates/plugins/meta-marketing/cli-deleter"
 package = "noko-plugin-meta-cli-deleter"
 class = "B"
@@ -971,18 +947,6 @@ rust = []
 slice = "P9-PLUGLEAN-PDFOPS"
 category = "binWiring"
 reason = "Composes executable command wiring and delegates behavior to domain crates."
-
-[[crate]]
-path = "crates/plugins/pdf/cli-reader"
-package = "noko-plugin-pdf-cli-reader"
-class = "C"
-status = "exempt"
-modules = []
-entries = []
-rust = []
-slice = "P9-PLUGLEAN-PDFOPS"
-category = "reexport"
-reason = "Reexports the existing PDF reader command surface without adding decisions."
 
 [[crate]]
 path = "crates/plugins/pdf/core"
@@ -1147,18 +1111,6 @@ modules = ["NokoSpec.Plugins.Storage.S3Backend"]
 entries = ["Plugins.Storage.S3Backend/upstreamConditions"]
 rust = ["lib.rs:conditions"]
 slice = "P9-PLUGLEAN-S3B"
-
-[[crate]]
-path = "crates/plugins/s3/cli"
-package = "noko-plugin-s3-cli"
-class = "C"
-status = "exempt"
-modules = []
-entries = []
-rust = []
-slice = "P9-PLUGLEAN-S3A"
-category = "binWiring"
-reason = "Composes executable command wiring and delegates behavior to domain crates."
 
 [[crate]]
 path = "crates/plugins/s3/config"

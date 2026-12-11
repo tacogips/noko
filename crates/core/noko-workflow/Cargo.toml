@@ -10,7 +10,6 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-noko-clock = { path = "../../foundation/noko-clock" }
 noko-cron = { path = "../../foundation/noko-cron" }
 noko-routine = { path = "../../foundation/noko-routine" }
 noko-jsengine = { path = "../../foundation/noko-jsengine" }

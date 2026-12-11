@@ -60,11 +60,17 @@ impl SqliteExecutionProvider {
         }
         let id = SessionId::new(&input.session_id).map_err(|_| unavailable())?;
         let lock = self.acquire_lock(id.as_str()).await?;
-        let loaded = self
-            .store
-            .load_owned_snapshot_with_admission(&id, principal.id())
-            .map_err(|_| unavailable())?
-            .ok_or_else(unavailable)?;
+        let load_store = Arc::clone(&self.store);
+        let load_id = id.clone();
+        let load_owner = principal.id().to_owned();
+        let (lock, loaded) = crate::offload::offload(unavailable, move || {
+            let loaded = load_store
+                .load_owned_snapshot_with_admission(&load_id, &load_owner)
+                .map_err(|_| unavailable())?
+                .ok_or_else(unavailable)?;
+            Ok((lock, loaded))
+        })
+        .await?;
         let name = loaded.workflow_name;
         let snapshot = loaded.snapshot;
         let admission = loaded.admission;
@@ -83,15 +89,26 @@ impl SqliteExecutionProvider {
         }
         // A host-bound inbound grant cannot be reconstructed after a restart.
         // Settle a proven undispatched session instead of attempting an unbound reply.
-        if snapshot.executions.is_empty()
+        let (lock, failed) = if snapshot.executions.is_empty()
             && matches!(
                 snapshot.status,
                 SessionStatus::Created | SessionStatus::Running
-            )
-            && let Ok(failed) = self
-                .store
-                .fail_undispatched_inbound(&id, principal.id(), &name)
-        {
+            ) {
+            let fail_store = Arc::clone(&self.store);
+            let fail_id = id.clone();
+            let fail_owner = principal.id().to_owned();
+            let fail_name = name.clone();
+            let (lock, result) = crate::offload::offload(unavailable, move || {
+                let result =
+                    fail_store.fail_undispatched_inbound(&fail_id, &fail_owner, &fail_name);
+                Ok((lock, result))
+            })
+            .await?;
+            (lock, result.ok())
+        } else {
+            (lock, None)
+        };
+        if let Some(failed) = failed {
             return Ok(SessionMutationPayload {
                 result: ControlPlaneResult {
                     accepted: true,

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
-use noko_plugin_s3_cli::{CliDeps, CliError};
+mod cli;
+
+use cli::{CliDeps, CliError};
 use noko_plugin_s3_config::{BackendConfig, S3Config};
 use noko_plugin_s3_core::Backend;
 use std::sync::Arc;
@@ -71,7 +73,7 @@ async fn main() {
         }
         signal.cancel();
     });
-    let code = noko_plugin_s3_cli::run(&args, &env, &Production, cancel).await;
+    let code = cli::run(&args, &env, &Production, cancel).await;
     task.abort();
     std::process::exit(code);
 }

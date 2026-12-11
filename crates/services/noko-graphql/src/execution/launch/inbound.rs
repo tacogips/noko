@@ -270,7 +270,14 @@ impl SqliteExecutionProvider {
             return Err(reject("INVALID_EXECUTION", "Entry step not found"));
         }
         if let Some(id) = &lineage.session_id {
-            match self.store.load(id) {
+            let store = Arc::clone(&self.store);
+            let id = id.clone();
+            let result = crate::offload::offload(
+                || reject("EXECUTION_FAILED", "Unable to check session"),
+                move || Ok(store.load(&id)),
+            )
+            .await?;
+            match result {
                 Ok(_) => return Err(reject("SESSION_CONFLICT", "Session already exists")),
                 Err(StoreError::NotFound) => {}
                 Err(_) => return Err(reject("EXECUTION_FAILED", "Unable to check session")),

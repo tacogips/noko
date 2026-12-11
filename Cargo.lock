@@ -5302,7 +5302,6 @@ name = "noko-app-core"
 version = "0.1.0"
 dependencies = [
  "libc",
- "noko-clock",
  "noko-flock",
  "noko-fsafe",
  "noko-orchestrator",
@@ -5339,14 +5338,19 @@ dependencies = [
 name = "noko-apple-reader"
 version = "0.1.0"
 dependencies = [
- "noko-plugin-apple-cli-reader",
+ "noko-plugin-apple-cli",
+ "noko-plugin-apple-config",
+ "noko-plugin-apple-core",
+ "noko-plugin-apple-filestore",
+ "noko-plugin-apple-gql",
  "noko-plugin-apple-native",
  "noko-plugin-apple-notifier-helper",
+ "noko-plugin-apple-read",
+ "noko-plugin-apple-schema",
  "noko-workspace-hack",
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-util",
  "wiremock",
 ]
 
@@ -5411,7 +5415,6 @@ dependencies = [
  "noko-redact",
  "noko-retry",
  "noko-workspace-hack",
- "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -5463,7 +5466,6 @@ dependencies = [
 name = "noko-dirtxn"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "noko-flock",
  "noko-fsafe",
  "noko-workspace-hack",
@@ -5473,7 +5475,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "tokio-util",
  "uuid",
 ]
 
@@ -5490,7 +5491,6 @@ dependencies = [
  "noko-workspace-hack",
  "proptest",
  "ring",
- "rustix 1.1.6",
  "serde",
  "serde_json",
  "tempfile",
@@ -6623,15 +6623,12 @@ dependencies = [
 name = "noko-loop"
 version = "0.1.0"
 dependencies = [
- "chrono",
- "noko-clock",
  "noko-session",
  "noko-workflow",
  "noko-workspace-hack",
  "proptest",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6658,7 +6655,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio-util",
- "uuid",
 ]
 
 [[package]]
@@ -6737,15 +6733,11 @@ dependencies = [
 name = "noko-meta-marketing-trusted-head-broker"
 version = "0.1.0"
 dependencies = [
- "noko-flock",
- "noko-fsafe",
- "noko-plugin-meta-cli-broker",
  "noko-plugin-meta-trustedhead",
  "noko-workspace-hack",
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -6844,7 +6836,6 @@ dependencies = [
  "rand 0.9.5",
  "rand_core 0.9.5",
  "ring",
- "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -6859,7 +6850,6 @@ name = "noko-observe"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "noko-clock",
  "noko-session",
  "noko-workflow",
  "noko-workspace-hack",
@@ -6934,7 +6924,6 @@ name = "noko-pdf-reader"
 version = "0.1.0"
 dependencies = [
  "noko-plugin-pdf-cli",
- "noko-plugin-pdf-cli-reader",
  "noko-plugin-pdf-core",
  "noko-workspace-hack",
  "serde_json",
@@ -6946,8 +6935,6 @@ name = "noko-pkg"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "chrono",
- "form_urlencoded",
  "http",
  "http-body-util",
  "icu_normalizer",
@@ -7267,50 +7254,6 @@ dependencies = [
  "noko-plugin-apple-read",
  "noko-plugin-apple-schema",
  "noko-plugin-apple-write",
- "noko-tool-kit",
- "noko-workspace-hack",
- "proptest",
- "rand 0.9.5",
- "rand_core 0.9.5",
- "rcgen",
- "regex",
- "ring",
- "rustix 1.1.6",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "subtle",
- "tempfile",
- "tokio",
- "tokio-util",
- "url",
- "uuid",
- "wiremock",
- "zeroize",
-]
-
-[[package]]
-name = "noko-plugin-apple-cli-reader"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "chrono",
- "form_urlencoded",
- "http",
- "http-body-util",
- "httpdate",
- "hyper",
- "hyper-util",
- "libc",
- "noko-plugin-apple-cli",
- "noko-plugin-apple-config",
- "noko-plugin-apple-core",
- "noko-plugin-apple-filestore",
- "noko-plugin-apple-gql",
- "noko-plugin-apple-native",
- "noko-plugin-apple-read",
- "noko-plugin-apple-schema",
  "noko-tool-kit",
  "noko-workspace-hack",
  "proptest",
@@ -9512,42 +9455,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "noko-plugin-meta-cli-broker"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "chrono",
- "form_urlencoded",
- "http",
- "http-body-util",
- "httpdate",
- "hyper",
- "hyper-util",
- "noko-flock",
- "noko-fsafe",
- "noko-plugin-meta-trustedhead",
- "noko-workspace-hack",
- "proptest",
- "rand_core 0.9.5",
- "rcgen",
- "regex",
- "ring",
- "rustix 1.1.6",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "subtle",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "url",
- "uuid",
- "wiremock",
- "zeroize",
-]
-
-[[package]]
 name = "noko-plugin-meta-cli-deleter"
 version = "0.1.0"
 dependencies = [
@@ -10059,15 +9966,6 @@ dependencies = [
  "noko-workspace-hack",
  "serde_json",
  "tempfile",
-]
-
-[[package]]
-name = "noko-plugin-pdf-cli-reader"
-version = "0.1.0"
-dependencies = [
- "noko-plugin-pdf-cli",
- "noko-plugin-pdf-core",
- "noko-workspace-hack",
 ]
 
 [[package]]
@@ -10587,47 +10485,6 @@ dependencies = [
  "url",
  "uuid",
  "webpki-roots",
- "wiremock",
- "zeroize",
-]
-
-[[package]]
-name = "noko-plugin-s3-cli"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "chrono",
- "form_urlencoded",
- "http",
- "http-body-util",
- "httpdate",
- "hyper",
- "hyper-util",
- "libc",
- "noko-buildinfo",
- "noko-plugin-s3-app",
- "noko-plugin-s3-config",
- "noko-plugin-s3-core",
- "noko-plugin-s3-credfile",
- "noko-plugin-s3-server",
- "noko-workspace-hack",
- "proptest",
- "rand 0.9.5",
- "rand_core 0.9.5",
- "rcgen",
- "regex",
- "ring",
- "rustix 1.1.6",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "subtle",
- "tempfile",
- "tokio",
- "tokio-util",
- "url",
- "uuid",
  "wiremock",
  "zeroize",
 ]
@@ -12403,7 +12260,6 @@ dependencies = [
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
- "toml 0.8.23",
  "uuid",
 ]
 
@@ -12545,13 +12401,15 @@ dependencies = [
 name = "noko-s3"
 version = "0.1.0"
 dependencies = [
+ "noko-buildinfo",
+ "noko-plugin-s3-app",
  "noko-plugin-s3-backend-posix",
  "noko-plugin-s3-backend-smb",
  "noko-plugin-s3-backend-upstream",
- "noko-plugin-s3-cli",
  "noko-plugin-s3-config",
  "noko-plugin-s3-core",
  "noko-plugin-s3-credfile",
+ "noko-plugin-s3-server",
  "noko-workspace-hack",
  "serde_json",
  "tempfile",
@@ -12682,7 +12540,6 @@ name = "noko-specialist"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "noko-clock",
  "noko-session",
  "noko-sqlitex",
  "noko-store-sqlite",
@@ -12691,7 +12548,6 @@ dependencies = [
  "proptest",
  "ring",
  "rusqlite",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -12731,7 +12587,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
  "tokio-util",
 ]
 
@@ -12934,11 +12789,8 @@ name = "noko-work"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "noko-clock",
- "noko-fsafe",
  "noko-redact",
  "noko-session",
- "noko-sqlitex",
  "noko-store-sqlite",
  "noko-workflow",
  "noko-workspace-hack",
@@ -12961,7 +12813,6 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "chrono-tz",
- "noko-clock",
  "noko-cron",
  "noko-jsengine",
  "noko-routine",

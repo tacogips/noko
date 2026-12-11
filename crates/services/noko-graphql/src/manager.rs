@@ -80,6 +80,9 @@ struct RetryCommunicationDeliveryPayload {
 fn err(code: &str, message: &str) -> async_graphql::Error {
     async_graphql::Error::new(message).extend_with(|_, e| e.set("code", code))
 }
+fn unavailable() -> async_graphql::Error {
+    err("SESSION_CONTROL_UNAVAILABLE", "Manager store unavailable")
+}
 fn missing() -> async_graphql::Error {
     err("SESSION_NOT_FOUND", "Session not found")
 }
@@ -121,21 +124,25 @@ impl ManagerQuery {
         let Some(manager_id) = manager_session_id else {
             return Ok(None);
         };
-        let Some(id) = store
-            .manager_session(&manager_id, p.id())
-            .map_err(store_error)?
-        else {
-            return Ok(None);
-        };
-        let (_, snapshot) = store
-            .load_owned_snapshot(&id, p.id())
-            .map_err(store_error)?
-            .ok_or_else(missing)?;
-        let messages = store.manager_messages(&id, p.id()).map_err(store_error)?;
-        Ok(Some(ManagerSessionView {
-            session: Json(json!(snapshot)),
-            messages: Json(json!(messages)),
-        }))
+        let owner = p.id().to_owned();
+        crate::offload::offload(unavailable, move || {
+            let Some(id) = store
+                .manager_session(&manager_id, &owner)
+                .map_err(store_error)?
+            else {
+                return Ok(None);
+            };
+            let (_, snapshot) = store
+                .load_owned_snapshot(&id, &owner)
+                .map_err(store_error)?
+                .ok_or_else(missing)?;
+            let messages = store.manager_messages(&id, &owner).map_err(store_error)?;
+            Ok(Some(ManagerSessionView {
+                session: Json(json!(snapshot)),
+                messages: Json(json!(messages)),
+            }))
+        })
+        .await
     }
 }
 struct Op<'a> {
@@ -156,10 +163,17 @@ impl ManagerMutation {
         let p = principal(ctx, crate::Scope::Operate)?;
         let store = store(self.0.as_ref())?;
         let id = SessionId::new(op.execution).map_err(|_| missing())?;
-        let (_, snapshot) = store
-            .load_owned_snapshot(&id, p.id())
-            .map_err(store_error)?
-            .ok_or_else(missing)?;
+        let owner = p.id().to_owned();
+        let load_store = Arc::clone(&store);
+        let load_id = id.clone();
+        let load_owner = owner.clone();
+        let (_, snapshot) = crate::offload::offload(unavailable, move || {
+            load_store
+                .load_owned_snapshot(&load_id, &load_owner)
+                .map_err(store_error)?
+                .ok_or_else(missing)
+        })
+        .await?;
         if snapshot.workflow_id.as_str() != op.workflow {
             return Err(missing());
         }
@@ -197,22 +211,34 @@ impl ManagerMutation {
             created_at: noko_clock::SystemClock.now(),
             transition_condition: None,
         };
-        let publication = ManagerPublication {
-            owner: p.id(),
-            workflow_id: op.workflow,
-            expected: &snapshot,
-            operation: op.operation,
-            idempotency_key: op.key,
-            manager_session_id: op.manager,
-            request: &op.request,
-            message: &message,
-        };
-        let receipt = if let Some((source, failed)) = source {
-            store.requeue_manager_communication(&publication, source, failed)
-        } else {
-            store.publish_manager_message(&publication)
-        }
-        .map_err(store_error)?;
+        let publish_store = Arc::clone(&store);
+        let publish_owner = owner.clone();
+        let workflow = op.workflow.to_owned();
+        let operation = op.operation.to_owned();
+        let key = op.key.map(str::to_owned);
+        let manager = op.manager.map(str::to_owned);
+        let request = op.request.clone();
+        let source = source.map(|(value, failed)| (value.to_owned(), failed));
+        let communication_id = crate::offload::offload(unavailable, move || {
+            let publication = ManagerPublication {
+                owner: &publish_owner,
+                workflow_id: &workflow,
+                expected: &snapshot,
+                operation: &operation,
+                idempotency_key: key.as_deref(),
+                manager_session_id: manager.as_deref(),
+                request: &request,
+                message: &message,
+            };
+            let receipt = if let Some((source, failed)) = source {
+                publish_store.requeue_manager_communication(&publication, &source, failed)
+            } else {
+                publish_store.publish_manager_message(&publication)
+            }
+            .map_err(store_error)?;
+            Ok(receipt.communication_id)
+        })
+        .await?;
         if let Err(error) = self
             .0
             .resume_session(
@@ -225,9 +251,13 @@ impl ManagerMutation {
             )
             .await
         {
-            store
-                .record_manager_delivery_failure(&id, p.id(), &receipt.communication_id)
-                .map_err(store_error)?;
+            let failed_id = communication_id.clone();
+            crate::offload::offload_to_completion(unavailable, move || {
+                store
+                    .record_manager_delivery_failure(&id, &owner, &failed_id)
+                    .map_err(store_error)
+            })
+            .await?;
             return Err(err(
                 &error.code,
                 &format!(
@@ -236,7 +266,7 @@ impl ManagerMutation {
                 ),
             ));
         }
-        Ok(receipt.communication_id)
+        Ok(communication_id)
     }
 }
 #[Object]

@@ -191,7 +191,6 @@ impl Drop for LiveGuard {
 /// Provider composed with trusted catalog, concrete dispatch factory and runtime store.
 pub struct SqliteExecutionProvider {
     store: Arc<SqliteStore>,
-    reader: SqliteExecutionReader,
     factory: Arc<dyn ExecutionFactory>,
     clock: Arc<dyn Clock>,
     runs: Arc<Mutex<HashMap<String, LiveRun>>>,
@@ -209,7 +208,6 @@ impl SqliteExecutionProvider {
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
-            reader: SqliteExecutionReader::new(store.clone()),
             store,
             factory,
             clock,
@@ -537,7 +535,14 @@ impl ExecutionProvider for SqliteExecutionProvider {
         principal: &ExecutionPrincipal,
         id: &str,
     ) -> Result<Option<WorkflowExecutionSummary>, ExecutionRejection> {
-        self.reader.workflow_execution(principal, id)
+        let store = Arc::clone(&self.store);
+        let principal = principal.clone();
+        let id = id.to_owned();
+        crate::offload::offload(
+            || reject("EXECUTION_READ_FAILED", "Unable to read workflow execution"),
+            move || SqliteExecutionReader::new(store).workflow_execution(&principal, &id),
+        )
+        .await
     }
     async fn execute_workflow(
         &self,

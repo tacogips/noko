@@ -20,8 +20,6 @@ noko-workflow = { path = "../noko-workflow" }
 noko-dirtxn = { path = "../noko-dirtxn" }
 noko-registry = { path = "../noko-registry" }
 bytes = { workspace = true }
-chrono = { workspace = true, features = ["serde"] }
-form_urlencoded = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 icu_normalizer = { workspace = true }

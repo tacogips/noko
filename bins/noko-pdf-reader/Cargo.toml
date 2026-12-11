@@ -11,7 +11,6 @@ workspace = true
 
 [dependencies]
 noko-plugin-pdf-cli = { path = "../../crates/plugins/pdf/cli" }
-noko-plugin-pdf-cli-reader = { path = "../../crates/plugins/pdf/cli-reader" }
 noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
 [dev-dependencies]

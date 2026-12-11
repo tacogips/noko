@@ -11,16 +11,20 @@ workspace = true
 
 [dependencies]
 noko-plugin-apple-notifier-helper = { path = "../../crates/plugins/apple/notifier-helper" }
-serde_json = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-tokio-util = { workspace = true }
 noko-workspace-hack = { version = "0.1", path = "../../crates/foundation/noko-workspace-hack" }
 
-noko-plugin-apple-cli-reader = { path = "../../crates/plugins/apple/cli-reader" }
 
 noko-plugin-apple-native = { path = "../../crates/plugins/apple/native" }
+noko-plugin-apple-cli = { path = "../../crates/plugins/apple/cli" }
+noko-plugin-apple-core = { path = "../../crates/plugins/apple/core" }
+noko-plugin-apple-config = { path = "../../crates/plugins/apple/config" }
+noko-plugin-apple-filestore = { path = "../../crates/plugins/apple/filestore" }
+noko-plugin-apple-read = { path = "../../crates/plugins/apple/read" }
 
 [dev-dependencies]
 tempfile = { workspace = true }
 wiremock = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+noko-plugin-apple-schema = { path = "../../crates/plugins/apple/schema" }
+noko-plugin-apple-gql = { path = "../../crates/plugins/apple/gql" }
+serde_json = { workspace = true }

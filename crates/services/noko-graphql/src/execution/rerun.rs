@@ -61,11 +61,17 @@ impl SqliteExecutionProvider {
     ) -> Result<SessionMutationPayload, ExecutionRejection> {
         let source_id = SessionId::new(&input.session_id).map_err(|_| unavailable())?;
         let source_lock = self.acquire_lock(source_id.as_str()).await?;
-        let loaded = self
-            .store
-            .load_owned_snapshot_with_admission(&source_id, principal.id())
-            .map_err(|_| unavailable())?
-            .ok_or_else(unavailable)?;
+        let load_store = Arc::clone(&self.store);
+        let load_id = source_id.clone();
+        let load_owner = principal.id().to_owned();
+        let (source_lock, loaded) = crate::offload::offload(unavailable, move || {
+            let loaded = load_store
+                .load_owned_snapshot_with_admission(&load_id, &load_owner)
+                .map_err(|_| unavailable())?
+                .ok_or_else(unavailable)?;
+            Ok((source_lock, loaded))
+        })
+        .await?;
         let name = loaded.workflow_name;
         let source = loaded.snapshot;
         let admission = loaded.admission;

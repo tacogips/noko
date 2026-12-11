@@ -18,7 +18,6 @@ noko-redact = { path = "../../foundation/noko-redact" }
 noko-retry = { path = "../../foundation/noko-retry" }
 noko-clock = { path = "../../foundation/noko-clock" }
 noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
-serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

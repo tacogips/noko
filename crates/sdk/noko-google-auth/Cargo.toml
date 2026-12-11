@@ -21,7 +21,6 @@ noko-oauth = { path = "../noko-oauth" }
 noko-redact = { path = "../../foundation/noko-redact" }
 noko-tool-kit = { path = "../noko-tool-kit" }
 bytes = { workspace = true }
-chrono = { workspace = true }
 http = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -36,6 +35,7 @@ noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace
 rustix = { workspace = true, features = ["fs", "process"] }
 
 [dev-dependencies]
+chrono = { workspace = true }
 proptest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
