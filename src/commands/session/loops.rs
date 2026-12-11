@@ -15,10 +15,11 @@ fn sorted(mut value: serde_json::Value) -> serde_json::Value {
 }
 
 fn sort_evidence_steps(steps: &mut [serde_json::Value]) {
+    // Sort keys inside each step only; the step array keeps execution order so
+    // the CLI matches the GraphQL loopEvidence view.
     for step in steps.iter_mut() {
         step.sort_all_objects();
     }
-    steps.sort_by_key(serde_json::Value::to_string);
 }
 
 pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, String> {

@@ -188,7 +188,13 @@ fn drone_approve_single_resolution() {
     let definition = serde_json::json!({"nodes":[{"id":"one","kind":"agent","agentSandbox":"workspace-write","agentToolPolicy":{"preset":"none"}}]});
     let sha = ring::digest::digest(
         &ring::digest::SHA256,
-        &serde_json::to_vec(&definition).unwrap(),
+        &serde_json::to_vec(&{
+            // Match the production canonical (key-sorted) definition digest.
+            let mut canonical = definition.clone();
+            canonical.sort_all_objects();
+            canonical
+        })
+        .unwrap(),
     )
     .as_ref()
     .iter()

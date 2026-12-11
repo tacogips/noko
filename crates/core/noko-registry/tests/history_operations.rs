@@ -82,7 +82,10 @@ fn history_operations_pagination_and_restore() {
         .files
         .sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     manifest.bundle_digest = bundle_digest(&manifest.target, &manifest.files).unwrap();
-    let encoded = serde_json::to_vec(&serde_json::to_value(&manifest).unwrap()).unwrap();
+    // Match the production canonical (key-sorted) manifest encoding.
+    let mut encoded = serde_json::to_value(&manifest).unwrap();
+    encoded.sort_all_objects();
+    let encoded = serde_json::to_vec(&encoded).unwrap();
     let snapshot = history.join("snapshots/virtual");
     for (name, bytes) in [
         ("manifest.json", encoded.clone()),
