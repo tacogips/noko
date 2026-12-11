@@ -88,7 +88,7 @@ Replace `pinned_trees()` with a helper that loads the frozen inventory from `tes
 3. `<prefix> cargo nextest run --profile low-mem -p noko-audit --test audit_success --test ledger_io --test ledger_negative` -> all pass (ANU-B-tests.log).
 4. `<prefix> cargo nextest run --profile low-mem -p noko-audit` -> all pass (ANU-B-crate.log). The crate-wide run is justified because the public API changed.
 5. `<prefix> cargo clippy --locked -p noko-audit --all-targets -- -D warnings` -> exit 0 (ANU-B-clippy.log).
-6. `mise exec -- rustfmt --check --edition 2024` on each owned test file -> exit 0.
+6. `mise exec -- rustfmt --check --edition 2024` on each owned test file -> exit 0 (ANU-B-rustfmt.log).
 7. `git grep -n -E 'tacogips/vemna|\.\./vemna|VEMNA_ROOT|tmp/upstream|trees\.json' -- crates/tooling/noko-audit` -> no output.
 
 ## Done criteria
@@ -105,3 +105,20 @@ Replace `pinned_trees()` with a helper that loads the frozen inventory from `tes
 ## Amendment requests
 
 (none)
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 1)
+
+The wave-011 blockers came from `tmp/opus-terra-waves/opus-terra-design-and-implement-review-loop-session-1/wave-011/wave-summary.json`. This amendment only authorizes paths. The design, the contract and the task content are unchanged.
+
+1. **Blocker:** checkpoint amendment for the seed artifacts. **Decision:** ANU-B now owns these exact paths in the manifest `writePaths`. All of them are under the gitignored `target/` and none is ever committed:
+   - `target/CUTOVER-FIX/run3/seed-baseline`: directory, extracted baseline. **artifactRoot.**
+   - `target/CUTOVER-FIX/run3/seed-baseline.tar`: archive. **artifactRoot.**
+   - `target/CUTOVER-FIX/run3/seed-baseline.list`: tar listing, small source file.
+   - `target/CUTOVER-FIX/run3/draft_frozen.py`: uncommitted helper, small source file.
+   - `target/CUTOVER-FIX/run3/tmp`: absolute TMPDIR scratch for cargo and nextest. **artifactRoot.** Create it with `mkdir -p` and do not snapshot it as source.
+   - Verification logs: `ANU-B-export.log`, `ANU-B-frozen-seed.log`, `frozen-seed.log`, `frozen-seed-probe.log`, `ANU-B-workflow-surface.log`, `ANU-B-tests.log`, `ANU-B-crate.log`, `ANU-B-clippy.log` and `ANU-B-rustfmt.log`, all under `target/CUTOVER-FIX/run3/`. Verification step 6 now writes `ANU-B-rustfmt.log`.
+2. **Blocker:** checkpoint amendment for the seed probe. **Decision:** `testdata/audit/traceability/zz-seed-probe.toml` is now an ANU-B writePath. It is created and deleted within verification step 2 and must be absent afterwards (`test ! -e`). It is never staged. ANU-B still must not edit any other file under `testdata/audit/traceability/`.
+3. **Clarification (ANU-R5-003, already in the manifest reviewContext):** in verification step 2, the `git status --porcelain testdata/audit` output also lists `testdata/audit/matrix.toml` as modified. This is the accepted ANU-D change and is expected, not a blocker. Any other entry, or a remaining `zz-seed-probe.toml`, is a failure.
+4. **Unchanged:**
+   - No other plan gains or loses paths. ANU-C (wave 3) may reuse `target/CUTOVER-FIX/run3/tmp` only after ANU-B is accepted, so there is no same-wave clash.
+   - ANU-A and ANU-D remain accepted dependencies.

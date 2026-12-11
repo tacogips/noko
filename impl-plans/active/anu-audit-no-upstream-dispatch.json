@@ -53,6 +53,10 @@
       {
         "decision": "Waves: ANU-A and ANU-D (wave 1), ANU-B (wave 2), ANU-C (wave 3).",
         "rationale": "ANU-B re-fixtures tests on ANU-A's API and creates the frozen file; ANU-C needs both. ANU-D edits only text callers."
+      },
+      {
+        "decision": "Amendment 2026-12-12 round 1: ANU-B gains writePaths for the ea2b038 seed export (seed-baseline, seed-baseline.tar, seed-baseline.list, draft_frozen.py), the TMPDIR scratch target/CUTOVER-FIX/run3/tmp, nine verification logs under target/CUTOVER-FIX/run3/, and the transient testdata/audit/traceability/zz-seed-probe.toml; artifactRoots = seed-baseline, seed-baseline.tar, tmp. Design, shared contract and task content unchanged.",
+        "rationale": "Blocked plan ANU-B (wave-011, blocked-wave-scope-or-contract): resolved gap 1, seed artifacts outside empty artifactRoots/writePaths; resolved gap 2, seed probe outside writePaths/sharedPaths. All new paths except the never-staged probe are under gitignored /target/; ANU-R5-003 clarified (ANU-D matrix.toml modification is expected). ANU-A and ANU-D remain accepted; no other plan's paths change."
       }
     ],
     "intentionalTradeoffs": [
@@ -168,16 +172,43 @@
         "crates/tooling/noko-audit/tests/audit_success.rs",
         "crates/tooling/noko-audit/tests/support/mod.rs",
         "crates/tooling/noko-audit/tests/ledger_negative.rs",
-        "crates/tooling/noko-audit/tests/ledger_io.rs"
+        "crates/tooling/noko-audit/tests/ledger_io.rs",
+        "testdata/audit/traceability/zz-seed-probe.toml",
+        "target/CUTOVER-FIX/run3/seed-baseline",
+        "target/CUTOVER-FIX/run3/seed-baseline.tar",
+        "target/CUTOVER-FIX/run3/seed-baseline.list",
+        "target/CUTOVER-FIX/run3/draft_frozen.py",
+        "target/CUTOVER-FIX/run3/tmp",
+        "target/CUTOVER-FIX/run3/ANU-B-export.log",
+        "target/CUTOVER-FIX/run3/ANU-B-frozen-seed.log",
+        "target/CUTOVER-FIX/run3/frozen-seed.log",
+        "target/CUTOVER-FIX/run3/frozen-seed-probe.log",
+        "target/CUTOVER-FIX/run3/ANU-B-workflow-surface.log",
+        "target/CUTOVER-FIX/run3/ANU-B-tests.log",
+        "target/CUTOVER-FIX/run3/ANU-B-crate.log",
+        "target/CUTOVER-FIX/run3/ANU-B-clippy.log",
+        "target/CUTOVER-FIX/run3/ANU-B-rustfmt.log"
       ],
       "sharedPaths": [],
       "sharedPathNotes": [
         {
           "path": "testdata/audit/traceability/zz-seed-probe.toml",
-          "intendedEdit": "Transient untracked probe fragment created and deleted within ANU-B verification step 2; must not exist after the step and is never committed."
+          "intendedEdit": "Amendment 2026-12-12 round 1: now an ANU-B writePath. Transient untracked probe fragment created and deleted within ANU-B verification step 2; must not exist after the step and is never committed."
+        },
+        {
+          "path": "target/CUTOVER-FIX/run3/seed-baseline",
+          "intendedEdit": "Amendment 2026-12-12 round 1: git archive extraction of ea2b038 seed inputs (gitignored, never committed); artifact root."
+        },
+        {
+          "path": "target/CUTOVER-FIX/run3/tmp",
+          "intendedEdit": "Amendment 2026-12-12 round 1: absolute TMPDIR scratch for cargo/nextest (gitignored); artifact root, contents are not source."
         }
       ],
-      "artifactRoots": [],
+      "artifactRoots": [
+        "target/CUTOVER-FIX/run3/seed-baseline",
+        "target/CUTOVER-FIX/run3/seed-baseline.tar",
+        "target/CUTOVER-FIX/run3/tmp"
+      ],
       "acceptanceCriteria": [
         "testdata/audit/frozen-inventory.toml exists, passes the loader, and the ignored seed equality test passes with all six diffs empty, including the seed probe rerun.",
         "surface_cli keeps all twelve cli:workflow definition <action> IDs and extract_required_ids reports zero unmapped IDs; any unmapped ID is logged as a blocker, never excluded.",
