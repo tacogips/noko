@@ -39,8 +39,9 @@ def modeCodec : Codec.ObjectCodec ExecutionMode := Codec.variant
   (fun x => (match x with | .directRun => "directRun" | .serve => "serve", Json.mkObj []))
   [{kind := "directRun", keys := [], decode := fun _ => pure .directRun}, {kind := "serve", keys := [], decode := fun _ => pure .serve}]
 def roleCodec : Codec.ObjectCodec InstanceRole := Codec.variant
-  (fun x => (match x with | .mainBot => "mainBot" | .knowledgeBot => "knowledgeBot" | .drone => "drone" | .systemSupervisor => "systemSupervisor", Json.mkObj []))
-  [{kind := "mainBot", keys := [], decode := fun _ => pure .mainBot}, {kind := "knowledgeBot", keys := [], decode := fun _ => pure .knowledgeBot}, {kind := "drone", keys := [], decode := fun _ => pure .drone}, {kind := "systemSupervisor", keys := [], decode := fun _ => pure .systemSupervisor}]
+  (fun x => (match x with | .bot => "bot" | .drone => "drone" | .systemSupervisor => "systemSupervisor", Json.mkObj []))
+  -- D30: one Bot per instance; the pre-D30 role names decode to it.
+  [{kind := "bot", keys := [], decode := fun _ => pure .bot}, {kind := "mainBot", keys := [], decode := fun _ => pure .bot}, {kind := "knowledgeBot", keys := [], decode := fun _ => pure .bot}, {kind := "drone", keys := [], decode := fun _ => pure .drone}, {kind := "systemSupervisor", keys := [], decode := fun _ => pure .systemSupervisor}]
 def monitorConfigCodec : Codec.ObjectCodec MonitorConfig := Codec.struct
   [{name := "checkIntervalSeconds", encode := fun x => Codec.encodeU64 x.checkIntervalSeconds}, {name := "maxInterventions", encode := fun x => Codec.encodeU64 x.maxInterventions}, {name := "maxInstanceRestarts", encode := fun x => Codec.encodeU64 x.maxInstanceRestarts}]
   (fun j => do return ⟨← Codec.u64 (← j.getObjVal? "checkIntervalSeconds"), ← Codec.u64 (← j.getObjVal? "maxInterventions"), ← Codec.u64 (← j.getObjVal? "maxInstanceRestarts")⟩)

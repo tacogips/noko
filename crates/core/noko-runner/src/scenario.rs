@@ -78,6 +78,9 @@ impl MonitoredNodeAdapter for ScenarioNodeAdapter {
 
 /// Selection from the scenario, or permission to use the normal backend.
 #[derive(Debug, Clone, PartialEq)]
+// gpui enables serde_json/preserve_order under workspace feature unification,
+// which enlarges `Value`; the variant sizes are not a hot-path concern.
+#[allow(clippy::large_enum_variant)]
 pub enum ScenarioSelection {
     Response(ScenarioResponse),
     Fallback,

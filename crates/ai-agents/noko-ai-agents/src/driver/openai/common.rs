@@ -1,10 +1,14 @@
+use super::endpoint;
+use super::events::parse_event;
+use super::history::{History, PendingTurn};
 use crate::core::{
     AgentError, AgentEvent, CursorApiOptions, SessionConfig, ToolPolicyPreset, TurnInput,
     TurnResult, Usage, Vendor,
 };
 use crate::driver::httpturn::{
-    HttpRequest, MAX_SSE_LINE_BYTES, SSE_IDLE_TIMEOUT, StreamingHttpTransport, TransportFailure,
-    consume_sse, execute_buffered_with_retry, execute_streaming_with_retry, read_error_excerpt,
+    DestinationTransport, HttpRequest, MAX_SSE_LINE_BYTES, SSE_IDLE_TIMEOUT,
+    StreamingHttpTransport, TransportFailure, consume_sse, execute_buffered_with_retry,
+    execute_streaming_with_retry, read_error_excerpt,
 };
 use crate::executor::{BoxFuture, EventSink, Session};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -43,6 +47,8 @@ pub(crate) struct VendorSession {
     clock: Arc<dyn Clock>,
     id: Option<String>,
     worker_max_tokens: Option<u32>,
+    /// Prior turns replayed to the vendors that keep no conversation state.
+    history: History,
 }
 impl VendorSession {
     pub(crate) fn new(
@@ -63,6 +69,7 @@ impl VendorSession {
             clock,
             id,
             worker_max_tokens: None,
+            history: History::default(),
         }
     }
     pub(crate) fn with_worker_max_tokens(mut self, max_tokens: u32) -> Self {
@@ -132,6 +139,7 @@ impl VendorSession {
             .as_deref()
             .unwrap_or(default_base)
             .trim_end_matches('/');
+        let destination = endpoint::admit(base, self.transport.admits_loopback())?;
         let model = input
             .model_override
             .as_deref()
@@ -147,6 +155,7 @@ impl VendorSession {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
+        let mut pending = None;
         let (url, body) = match self.vendor {
             HttpVendor::OpenAi => {
                 auth(&mut headers, &format!("Bearer {key}"))?;
@@ -174,12 +183,7 @@ impl VendorSession {
                 (format!("{base}/responses"), body)
             }
             HttpVendor::Anthropic => {
-                headers.insert(
-                    "x-api-key",
-                    HeaderValue::from_str(key).map_err(|_| {
-                        AgentError::InvalidParams("invalid credential header".into())
-                    })?,
-                );
+                secret_header(&mut headers, "x-api-key", key)?;
                 headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
                 let mut content = vec![json!({"type":"text","text":input.prompt})];
                 for image in &input.images {
@@ -189,7 +193,13 @@ impl VendorSession {
                         .ok_or_else(|| AgentError::InvalidParams("image data required".into()))?;
                     content.push(json!({"type":"image","source":{"type":"base64","media_type":image.mime_type,"data":data}}));
                 }
-                let mut body = json!({"model":model,"messages":[{"role":"user","content":content}],"max_tokens":4096,"stream":true});
+                let text_only = json!({"role":"user","content":[content[0].clone()]});
+                let user = json!({"role":"user","content":content});
+                let mut body = json!({"model":model,"messages":self.history.messages_with(&user),"max_tokens":4096,"stream":true});
+                pending = Some(PendingTurn {
+                    user,
+                    user_text_only: text_only,
+                });
                 if let Some(max) = self.worker_max_tokens {
                     body["max_tokens"] = json!(max);
                 }
@@ -202,11 +212,8 @@ impl VendorSession {
                 (format!("{base}/messages"), body)
             }
             HttpVendor::Gemini => {
-                let mut parts = Vec::new();
-                if let Some(system) = &self.config.system_prompt {
-                    parts.push(json!({"text":system}));
-                }
-                parts.push(json!({"text":input.prompt}));
+                secret_header(&mut headers, "x-goog-api-key", key)?;
+                let mut parts = vec![json!({"text":input.prompt})];
                 for image in &input.images {
                     let data = image
                         .data_base64
@@ -214,7 +221,16 @@ impl VendorSession {
                         .ok_or_else(|| AgentError::InvalidParams("image data required".into()))?;
                     parts.push(json!({"inlineData":{"mimeType":image.mime_type,"data":data}}));
                 }
-                let mut body = json!({"contents":[{"role":"user","parts":parts}]});
+                let text_only = json!({"role":"user","parts":[parts[0].clone()]});
+                let user = json!({"role":"user","parts":parts});
+                let mut body = json!({"contents":self.history.messages_with(&user)});
+                pending = Some(PendingTurn {
+                    user,
+                    user_text_only: text_only,
+                });
+                if let Some(system) = &self.config.system_prompt {
+                    body["systemInstruction"] = json!({"parts":[{"text":system}]});
+                }
                 if let Some(max) = self.worker_max_tokens {
                     body["generationConfig"] = json!({"maxOutputTokens":max});
                 }
@@ -224,13 +240,7 @@ impl VendorSession {
                 let mut url =
                     url::Url::parse(&format!("{base}/models/{model}:streamGenerateContent"))
                         .map_err(|_| AgentError::InvalidParams("invalid Gemini endpoint".into()))?;
-                url.query_pairs_mut()
-                    .append_pair("alt", "sse")
-                    .append_pair("key", key);
-                let encoded_key = url::form_urlencoded::Serializer::new(String::new())
-                    .append_pair("", key)
-                    .finish();
-                redactor.register_secret(encoded_key[1..].to_owned());
+                url.query_pairs_mut().append_pair("alt", "sse");
                 (url.to_string(), body)
             }
             HttpVendor::OpenRouter => {
@@ -243,12 +253,17 @@ impl VendorSession {
                         .ok_or_else(|| AgentError::InvalidParams("image data required".into()))?;
                     content.push(json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{}",image.mime_type,data)}}));
                 }
-                let mut messages = Vec::new();
+                let text_only = json!({"role":"user","content":[content[0].clone()]});
+                let user = json!({"role":"user","content":content});
+                let mut messages = self.history.messages_with(&user);
                 if let Some(system) = &self.config.system_prompt {
-                    messages.push(json!({"role":"system","content":system}));
+                    messages.insert(0, json!({"role":"system","content":system}));
                 }
-                messages.push(json!({"role":"user","content":content}));
-                let mut body = json!({"model":model,"messages":messages,"stream":true,"stream_options":{"include_usage":true}});
+                let mut body = json!({"model":model,"messages":messages,"stream":true,"stream_options":{"include_usage":true},"usage":{"include":true}});
+                pending = Some(PendingTurn {
+                    user,
+                    user_text_only: text_only,
+                });
                 if web {
                     body["plugins"] = json!([{"id":"web"}]);
                 }
@@ -288,9 +303,13 @@ impl VendorSession {
             ),
             timeout: None,
         };
+        let transport = DestinationTransport {
+            inner: self.transport.as_ref(),
+            destination,
+        };
         if self.vendor == HttpVendor::CursorApi {
             let response = execute_buffered_with_retry(
-                self.transport.as_ref(),
+                &transport,
                 req,
                 65_536,
                 false,
@@ -338,7 +357,7 @@ impl VendorSession {
             });
         }
         let response = execute_streaming_with_retry(
-            self.transport.as_ref(),
+            &transport,
             req,
             true,
             self.config.retry,
@@ -422,6 +441,13 @@ impl VendorSession {
         }
         result.map_err(|e| transport_error(e, &redactor))?;
         self.id = id.clone();
+        if let Some(pending) = pending
+            && matches!(stop_reason.as_str(), "end_turn" | "max_tokens")
+            && !text.is_empty()
+        {
+            let reply = assistant_message(self.vendor, &text);
+            self.history.record(pending, reply);
+        }
         Ok(TurnResult {
             result_text: text,
             vendor_session_id: id,
@@ -539,13 +565,29 @@ async fn deliver(
     Ok(())
 }
 
-fn auth(headers: &mut HeaderMap, value: &str) -> Result<(), AgentError> {
-    headers.insert(
-        header::AUTHORIZATION,
-        HeaderValue::from_str(value)
-            .map_err(|_| AgentError::InvalidParams("invalid credential header".into()))?,
-    );
+/// The assistant half of a stored turn, in the vendor's own message shape.
+fn assistant_message(vendor: HttpVendor, text: &str) -> Value {
+    match vendor {
+        HttpVendor::Anthropic => {
+            json!({"role":"assistant","content":[{"type":"text","text":text}]})
+        }
+        HttpVendor::Gemini => json!({"role":"model","parts":[{"text":text}]}),
+        _ => json!({"role":"assistant","content":text}),
+    }
+}
+fn secret_header(
+    headers: &mut HeaderMap,
+    name: &'static str,
+    value: &str,
+) -> Result<(), AgentError> {
+    let mut value = HeaderValue::from_str(value)
+        .map_err(|_| AgentError::InvalidParams("invalid credential header".into()))?;
+    value.set_sensitive(true);
+    headers.insert(name, value);
     Ok(())
+}
+fn auth(headers: &mut HeaderMap, value: &str) -> Result<(), AgentError> {
+    secret_header(headers, "authorization", value)
 }
 fn cursor_options(config: &SessionConfig) -> CursorApiOptions {
     let mut opts = config.cursor_api.clone().unwrap_or_default();
@@ -597,156 +639,6 @@ fn transport_error(error: TransportFailure, redactor: &Redactor) -> AgentError {
             .take(500)
             .collect(),
         unknown_outcome: unknown,
-    }
-}
-fn canonical_stop(vendor: HttpVendor, value: &str) -> Option<&'static str> {
-    match (vendor, value) {
-        (HttpVendor::OpenAi, "completed")
-        | (HttpVendor::Anthropic, "end_turn" | "stop_sequence" | "tool_use")
-        | (HttpVendor::Gemini, "STOP")
-        | (HttpVendor::OpenRouter, "stop" | "tool_calls") => Some("end_turn"),
-        (HttpVendor::OpenAi, "incomplete")
-        | (HttpVendor::Anthropic, "max_tokens")
-        | (HttpVendor::Gemini, "MAX_TOKENS")
-        | (HttpVendor::OpenRouter, "length") => Some("max_tokens"),
-        (HttpVendor::Anthropic, "refusal")
-        | (
-            HttpVendor::Gemini,
-            "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII",
-        )
-        | (HttpVendor::OpenRouter, "content_filter") => Some("refusal"),
-        _ => None,
-    }
-}
-fn parse_event(
-    vendor: HttpVendor,
-    v: &Value,
-    text: &mut String,
-    id: &mut Option<String>,
-    usage: &mut Option<Usage>,
-    stop: &mut String,
-    events: &mut Vec<AgentEvent>,
-) {
-    let kind = v["type"].as_str().unwrap_or("");
-    let mut delta = None;
-    let mut thinking = None;
-    match vendor {
-        HttpVendor::OpenAi => {
-            if let Some(s) = v.pointer("/response/id").and_then(Value::as_str) {
-                *id = Some(s.into());
-            }
-            if kind == "response.output_text.delta" {
-                delta = v["delta"].as_str();
-            }
-            if kind.contains("reasoning") && kind.ends_with(".delta") {
-                thinking = v["delta"].as_str();
-            }
-            if let Some(reason) = v
-                .pointer("/response/status")
-                .and_then(Value::as_str)
-                .and_then(|s| canonical_stop(vendor, s))
-            {
-                *stop = reason.into();
-            }
-        }
-        HttpVendor::Anthropic => {
-            if let Some(s) = v.pointer("/message/id").and_then(Value::as_str) {
-                *id = Some(s.into());
-            }
-            match v.pointer("/delta/type").and_then(Value::as_str) {
-                Some("text_delta") => delta = v.pointer("/delta/text").and_then(Value::as_str),
-                Some("thinking_delta") => {
-                    thinking = v.pointer("/delta/thinking").and_then(Value::as_str)
-                }
-                _ => {}
-            }
-            if let Some(reason) = v
-                .pointer("/delta/stop_reason")
-                .and_then(Value::as_str)
-                .and_then(|s| canonical_stop(vendor, s))
-            {
-                *stop = reason.into();
-            }
-        }
-        HttpVendor::Gemini => {
-            if let Some(parts) = v
-                .pointer("/candidates/0/content/parts")
-                .and_then(Value::as_array)
-            {
-                for part in parts {
-                    if let Some(s) = part["text"].as_str() {
-                        if part["thought"].as_bool() == Some(true) {
-                            events.push(AgentEvent::ThinkingDelta(s.into()));
-                        } else {
-                            text.push_str(s);
-                            events.push(AgentEvent::TextDelta(s.into()));
-                        }
-                    }
-                }
-            }
-            if let Some(reason) = v
-                .pointer("/candidates/0/finishReason")
-                .and_then(Value::as_str)
-                .and_then(|s| canonical_stop(vendor, s))
-            {
-                *stop = reason.into();
-            }
-        }
-        HttpVendor::OpenRouter => {
-            delta = v
-                .pointer("/choices/0/delta/content")
-                .and_then(Value::as_str);
-            thinking = v
-                .pointer("/choices/0/delta/reasoning")
-                .and_then(Value::as_str);
-            if let Some(reason) = v
-                .pointer("/choices/0/finish_reason")
-                .and_then(Value::as_str)
-                .and_then(|s| canonical_stop(vendor, s))
-            {
-                *stop = reason.into();
-            }
-        }
-        HttpVendor::CursorApi => {}
-    }
-    if let Some(s) = delta {
-        text.push_str(s);
-        events.push(AgentEvent::TextDelta(s.into()));
-    }
-    if let Some(s) = thinking {
-        events.push(AgentEvent::ThinkingDelta(s.into()));
-    }
-    let u = match vendor {
-        HttpVendor::OpenAi => v.pointer("/response/usage").or_else(|| v.get("usage")),
-        HttpVendor::Anthropic => v.get("usage").or_else(|| v.pointer("/message/usage")),
-        HttpVendor::Gemini => v.get("usageMetadata"),
-        HttpVendor::OpenRouter => v.get("usage"),
-        HttpVendor::CursorApi => None,
-    };
-    if let Some(u) = u.filter(|u| u.is_object()) {
-        let mut next = usage.clone().unwrap_or_default();
-        next.input_tokens = u["input_tokens"]
-            .as_u64()
-            .or_else(|| u["prompt_tokens"].as_u64())
-            .or_else(|| u["promptTokenCount"].as_u64())
-            .or(next.input_tokens);
-        next.output_tokens = u["output_tokens"]
-            .as_u64()
-            .or_else(|| u["completion_tokens"].as_u64())
-            .or_else(|| u["candidatesTokenCount"].as_u64())
-            .or(next.output_tokens);
-        // OpenAI and OpenRouter spell it total_tokens, Gemini totalTokenCount.
-        // Anthropic reports none.
-        next.total_tokens = u["total_tokens"]
-            .as_u64()
-            .or_else(|| u["totalTokenCount"].as_u64())
-            .or(next.total_tokens);
-        next.cached_input_tokens = u
-            .pointer("/input_tokens_details/cached_tokens")
-            .and_then(Value::as_u64)
-            .or(next.cached_input_tokens);
-        events.push(AgentEvent::Usage(next.clone()));
-        *usage = Some(next);
     }
 }
 impl Session for VendorSession {

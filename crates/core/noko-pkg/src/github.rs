@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use noko_procrun::{CommandSpec, ProcessRunner, RunResult};
+use noko_procrun::{CommandSpec, ProcessRunner, ProcrunError, RunResult};
 use tokio_util::sync::CancellationToken;
 
 /// A validated GitHub repository and optional package directory.
@@ -27,6 +27,8 @@ pub enum GitHubError {
     InvalidRevision,
     #[error("git executable not found")]
     ExecutableNotFound,
+    #[error("git operation cancelled")]
+    Cancelled,
     #[error("git command failed: {0}")]
     Git(String),
     #[error("unsafe or missing package directory")]
@@ -124,12 +126,19 @@ pub struct Checkout {
 }
 
 /// Shared injectable git command seam for checkout and publication.
+///
+/// The caller's token is handed to the runner, which terminates the git process
+/// group when it fires. No further command starts once it has fired.
 pub async fn run_git(
     runner: &dyn ProcessRunner,
     executable: &Path,
     cwd: &Path,
     args: Vec<String>,
+    cancel: &CancellationToken,
 ) -> Result<RunResult, GitHubError> {
+    if cancel.is_cancelled() {
+        return Err(GitHubError::Cancelled);
+    }
     let mut spec = CommandSpec::new(executable);
     spec.args = args;
     spec.dir = Some(cwd.to_path_buf());
@@ -137,9 +146,12 @@ pub async fn run_git(
     spec.stderr_limit = Some(1024 * 1024);
     spec.output_limit = Some(2 * 1024 * 1024);
     let result = runner
-        .run(spec, CancellationToken::new())
+        .run(spec, cancel.clone())
         .await
-        .map_err(|e| GitHubError::Git(e.to_string()))?;
+        .map_err(|e| match e {
+            ProcrunError::Cancelled => GitHubError::Cancelled,
+            other => GitHubError::Git(other.to_string()),
+        })?;
     if result.exit_code != 0 || result.signaled || result.truncated || result.survivors != 0 {
         return Err(GitHubError::Git(
             String::from_utf8_lossy(&result.stderr).into_owned(),
@@ -185,6 +197,7 @@ pub async fn checkout_from_env(
     revision: Option<&str>,
     runner: &dyn ProcessRunner,
     environment: &GitEnvironment,
+    cancel: &CancellationToken,
 ) -> Result<Checkout, GitHubError> {
     let cwd = fs::canonicalize(working_directory)?;
     let executable = git_executable(
@@ -193,7 +206,7 @@ pub async fn checkout_from_env(
         environment.path.clone(),
         &cwd,
     )?;
-    checkout(source, &cwd, revision, runner, &executable).await
+    checkout(source, &cwd, revision, runner, &executable, cancel).await
 }
 
 /// Clone and select a package. The caller removes the returned temporary root.
@@ -203,6 +216,7 @@ pub async fn checkout(
     revision: Option<&str>,
     runner: &dyn ProcessRunner,
     executable: &Path,
+    cancel: &CancellationToken,
 ) -> Result<Checkout, GitHubError> {
     if revision.is_some_and(|s| !valid_revision(s)) {
         return Err(GitHubError::InvalidRevision);
@@ -221,20 +235,38 @@ pub async fn checkout(
     let cwd = fs::canonicalize(working_directory)?;
     let temporary_root = cwd.join(format!("noko-github-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&temporary_root)?;
-    let result = checkout_inner(source, &cwd, &temporary_root, revision, runner, executable).await;
+    let git = Git {
+        runner,
+        executable,
+        cwd: &cwd,
+        cancel,
+    };
+    let result = checkout_inner(source, &git, &temporary_root, revision).await;
     if result.is_err() {
         let _ = fs::remove_dir_all(&temporary_root);
     }
     result
 }
 
+/// One checkout's fixed git invocation context.
+struct Git<'a> {
+    runner: &'a dyn ProcessRunner,
+    executable: &'a Path,
+    cwd: &'a Path,
+    cancel: &'a CancellationToken,
+}
+
+impl Git<'_> {
+    async fn run(&self, args: Vec<String>) -> Result<RunResult, GitHubError> {
+        run_git(self.runner, self.executable, self.cwd, args, self.cancel).await
+    }
+}
+
 async fn checkout_inner(
     source: &GitHubSource,
-    cwd: &Path,
+    git: &Git<'_>,
     temporary_root: &Path,
     revision: Option<&str>,
-    runner: &dyn ProcessRunner,
-    executable: &Path,
 ) -> Result<Checkout, GitHubError> {
     let repository = temporary_root.join("repository");
     let repo = repository
@@ -258,9 +290,7 @@ async fn checkout_inner(
     }
     args.extend([source.clone_url(), repo.clone()]);
     let mut stderr = Vec::new();
-    stderr.push(
-        String::from_utf8_lossy(&run_git(runner, executable, cwd, args).await?.stderr).into_owned(),
-    );
+    stderr.push(String::from_utf8_lossy(&git.run(args).await?.stderr).into_owned());
     if let Some(rev) = revision {
         for action in [
             vec!["fetch", "--quiet", "--depth", "1", "origin", rev],
@@ -268,10 +298,7 @@ async fn checkout_inner(
         ] {
             let mut args = vec!["-C".into(), repo.clone()];
             args.extend(action.into_iter().map(String::from));
-            stderr.push(
-                String::from_utf8_lossy(&run_git(runner, executable, cwd, args).await?.stderr)
-                    .into_owned(),
-            );
+            stderr.push(String::from_utf8_lossy(&git.run(args).await?.stderr).into_owned());
         }
     }
     if let Some(path) = &source.package_path {
@@ -283,18 +310,11 @@ async fn checkout_inner(
             "--".into(),
             path.clone(),
         ];
-        stderr.push(
-            String::from_utf8_lossy(&run_git(runner, executable, cwd, args).await?.stderr)
-                .into_owned(),
-        );
+        stderr.push(String::from_utf8_lossy(&git.run(args).await?.stderr).into_owned());
     }
-    let output = run_git(
-        runner,
-        executable,
-        cwd,
-        vec!["-C".into(), repo, "rev-parse".into(), "HEAD".into()],
-    )
-    .await?;
+    let output = git
+        .run(vec!["-C".into(), repo, "rev-parse".into(), "HEAD".into()])
+        .await?;
     stderr.push(String::from_utf8_lossy(&output.stderr).into_owned());
     let checked = std::str::from_utf8(&output.stdout)
         .map_err(|_| GitHubError::InvalidRevision)?

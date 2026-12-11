@@ -210,21 +210,24 @@ fn expires_and_touches_on_exact_utc_boundaries_with_purpose_binding() {
     assert!(!store.touch(&issued.record.id, max).unwrap());
 }
 
-fn legacy_record(token: &str, id: &str) -> Value {
+fn stored_record(token: &str, id: &str) -> Value {
     json!({
         "digest": digest_hex(token),
-        "record": {"id":id, "name":"Legacy fixture", "purpose":"client", "createdAt":12.25}
+        "record": {"id":id, "name":"Stored fixture", "purpose":"client", "createdAt":12.25}
     })
 }
 
 #[test]
 fn stored_worker_credentials_are_not_client_credentials() {
     let location = Location::new();
-    let token = format!("riela_{}", "W".repeat(43));
-    let mut worker = legacy_record(&token, "legacy-worker");
+    let token = format!("noko_{}", "W".repeat(43));
+    let mut worker = stored_record(&token, "stored-worker");
     worker["record"]["purpose"] = json!("worker");
     worker["record"]["workerID"] = json!("fixture-worker");
-    private_json(&location.legacy(), &json!({"version": 1, "keys": [worker]}));
+    private_json(
+        &location.current(),
+        &json!({"version": 1, "keys": [worker]}),
+    );
     let store = location.store();
     assert!(
         store
@@ -241,90 +244,73 @@ fn stored_worker_credentials_are_not_client_credentials() {
 }
 
 #[test]
-fn legacy_scope_and_clock_are_conservative_and_migration_does_not_modify_legacy() {
+fn stored_scope_clock_and_activation_are_conservative_and_reads_do_not_write() {
     let location = Location::new();
-    let usable = format!("riela_{}", "A".repeat(43));
-    let revoked = format!("riela_{}", "B".repeat(43));
+    let usable = format!("noko_{}", "A".repeat(43));
+    let revoked = format!("noko_{}", "B".repeat(43));
     let pending = format!("noko_{}", "C".repeat(43));
-    let active = legacy_record(&usable, "legacy-active");
-    let mut denied = legacy_record(&revoked, "legacy-revoked");
+    let active = stored_record(&usable, "stored-active");
+    let mut denied = stored_record(&revoked, "stored-revoked");
     denied["record"]["revokedAt"] = json!(15.0);
-    let mut provisional = legacy_record(&pending, "pairing-pending");
+    let mut provisional = stored_record(&pending, "pairing-pending");
     provisional["record"]["activation"] = json!("provisional");
     private_json(
-        &location.legacy(),
+        &location.current(),
         &json!({"version":1,"keys":[active, denied, provisional]}),
     );
-    let legacy = location.legacy().join("api-keys.json");
-    let original = fs::read(&legacy).unwrap();
-    // An existing empty native auth root must not make a legacy verification
-    // leave behind a lock in either directory.
-    noko_fsafe::ensure_private_dir(&location.current(), &Default::default()).unwrap();
+    let file = location.current().join("api-keys.json");
+    let original = fs::read(&file).unwrap();
     let store = location.store();
-    let imported = store
+    let record = store
         .verify(&usable, KeyPurpose::Client, None, now())
         .unwrap()
         .unwrap();
-    assert_eq!(imported.scope, Scope::Read);
+    assert_eq!(record.scope, Scope::Read);
     assert_eq!(
-        imported.created_at,
+        record.created_at,
         "2001-01-01T00:00:12.250Z".parse::<DateTime<Utc>>().unwrap()
     );
-    assert!(
-        store
-            .verify(&revoked, KeyPurpose::Client, None, now())
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        store
-            .verify(&pending, KeyPurpose::Client, None, now())
-            .unwrap()
-            .is_none()
-    );
+    for denied in [&revoked, &pending] {
+        assert!(
+            store
+                .verify(denied, KeyPurpose::Client, None, now())
+                .unwrap()
+                .is_none()
+        );
+    }
     assert_eq!(store.list().unwrap().len(), 3);
-    assert!(!location.legacy().join("api-keys.lock").exists());
+    // Verification of a store without a lock file must not leave one behind.
     assert!(!location.current().join("api-keys.lock").exists());
-    assert_eq!(fs::read(&legacy).unwrap(), original);
     assert!(!store.touch("pairing-pending", now()).unwrap());
-    assert!(!location.current().join("api-keys.json").exists());
+    assert_eq!(fs::read(&file).unwrap(), original);
 
     let issued = store.issue(client(Scope::Admin), now()).unwrap();
-    assert_eq!(fs::read(&legacy).unwrap(), original);
     let reopened = location.store();
     assert_eq!(reopened.list().unwrap().len(), 4);
-    assert!(
-        reopened
-            .verify(&usable, KeyPurpose::Client, None, now())
-            .unwrap()
-            .is_some()
-    );
+    for accepted in [usable.as_str(), issued.token.as_str()] {
+        assert!(
+            reopened
+                .verify(accepted, KeyPurpose::Client, None, now())
+                .unwrap()
+                .is_some()
+        );
+    }
     assert!(
         reopened
             .verify(&pending, KeyPurpose::Client, None, now())
             .unwrap()
             .is_none()
-    );
-    assert!(
-        reopened
-            .verify(&issued.token, KeyPurpose::Client, None, now())
-            .unwrap()
-            .is_some()
     );
 }
 
 #[test]
-fn unsafe_current_file_and_duplicate_digest_do_not_fall_back_or_rewrite() {
+fn unsafe_current_file_and_duplicate_digest_are_rejected_without_rewrite() {
     let location = Location::new();
-    let token = format!("riela_{}", "A".repeat(43));
-    let approved = legacy_record(&token, "approved");
-    private_json(
-        &location.legacy(),
-        &json!({"version":1,"keys":[approved.clone()]}),
-    );
+    let token = format!("noko_{}", "A".repeat(43));
+    let approved = stored_record(&token, "approved");
     private_json(
         &location.current(),
-        &json!({"version":1,"keys":[approved, legacy_record(&token, "duplicate")]}),
+        &json!({"version":1,"keys":[approved.clone(), stored_record(&token, "duplicate")]}),
     );
     let current = location.current().join("api-keys.json");
     let original = fs::read(&current).unwrap();
@@ -345,7 +331,9 @@ fn unsafe_current_file_and_duplicate_digest_do_not_fall_back_or_rewrite() {
     );
 
     fs::remove_file(&current).unwrap();
-    let outside = location.legacy().join("api-keys.json");
+    let elsewhere = location.home.join("elsewhere");
+    private_json(&elsewhere, &json!({"version":1,"keys":[approved]}));
+    let outside = elsewhere.join("api-keys.json");
     fs::hard_link(&outside, &current).unwrap();
     assert_eq!(
         store.verify(&token, KeyPurpose::Client, None, now()),
@@ -360,17 +348,17 @@ fn unsafe_current_file_and_duplicate_digest_do_not_fall_back_or_rewrite() {
 }
 
 #[test]
-fn existing_legacy_shared_lock_observes_a_concurrent_revocation_snapshot() {
+fn existing_shared_lock_observes_a_concurrent_revocation_snapshot() {
     use std::{sync::mpsc, time::Duration};
 
     use noko_flock::{LockFile, LockMode};
 
     let location = Location::new();
-    let token = format!("riela_{}", "A".repeat(43));
-    let record = legacy_record(&token, "approved");
-    let legacy = location.legacy();
-    private_json(&legacy, &json!({"version":1,"keys":[record.clone()]}));
-    let lock_path = legacy.join("api-keys.lock");
+    let token = format!("noko_{}", "A".repeat(43));
+    let record = stored_record(&token, "approved");
+    let current = location.current();
+    private_json(&current, &json!({"version":1,"keys":[record.clone()]}));
+    let lock_path = current.join("api-keys.lock");
     let held = LockFile::open(&lock_path).unwrap();
     held.lock(LockMode::Exclusive).unwrap();
 
@@ -391,7 +379,7 @@ fn existing_legacy_shared_lock_observes_a_concurrent_revocation_snapshot() {
 
     let mut revoked = record;
     revoked["record"]["revokedAt"] = json!(15);
-    private_json(&legacy, &json!({"version":1,"keys":[revoked]}));
+    private_json(&current, &json!({"version":1,"keys":[revoked]}));
     drop(held);
     assert_eq!(
         verified_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -399,14 +387,13 @@ fn existing_legacy_shared_lock_observes_a_concurrent_revocation_snapshot() {
     );
     verifier.join().unwrap();
     assert!(fs::read(&lock_path).unwrap().is_empty());
-    assert!(!location.current().exists());
 }
 
 #[test]
 fn ordinary_key_verifier_rejects_reserved_namespace_even_if_a_digest_exists() {
     let location = Location::new();
     let collision = format!("noko_plg_{}", "A".repeat(39));
-    let key = legacy_record(&collision, "overlap");
+    let key = stored_record(&collision, "overlap");
     private_json(&location.current(), &json!({"version":1,"keys":[key]}));
     assert_eq!(
         location
@@ -414,6 +401,97 @@ fn ordinary_key_verifier_rejects_reserved_namespace_even_if_a_digest_exists() {
             .verify(&collision, KeyPurpose::Client, None, now()),
         Ok(None)
     );
+}
+
+#[test]
+fn riela_directory_store_is_never_read_listed_verified_or_imported() {
+    let location = Location::new();
+    // One token would be acceptable by spelling, so only the location excludes it.
+    let native_spelling = format!("noko_{}", "A".repeat(43));
+    let old_spelling = format!("riela_{}", "B".repeat(43));
+    private_json(
+        &location.legacy(),
+        &json!({"version":1,"keys":[
+            stored_record(&native_spelling, "old-native"),
+            stored_record(&old_spelling, "old-riela"),
+        ]}),
+    );
+    let file = location.legacy().join("api-keys.json");
+    let original = fs::read(&file).unwrap();
+    let store = location.store();
+    for token in [&native_spelling, &old_spelling] {
+        assert_eq!(
+            store.verify(token, KeyPurpose::Client, None, now()),
+            Ok(None)
+        );
+    }
+    assert_eq!(store.list(), Ok(Vec::new()));
+    assert!(!location.current().exists());
+
+    // The first mutations start from an empty store.
+    assert_eq!(store.touch("old-native", now()), Ok(false));
+    assert_eq!(
+        store.revoke("old-native", now()),
+        Err(ApiKeyError::NotFound)
+    );
+    let issued = store.issue(client(Scope::Read), now()).unwrap();
+    assert_eq!(location.store().list(), Ok(vec![issued.record]));
+    for token in [&native_spelling, &old_spelling] {
+        assert_eq!(
+            location
+                .store()
+                .verify(token, KeyPurpose::Client, None, now()),
+            Ok(None)
+        );
+    }
+
+    assert_eq!(fs::read(&file).unwrap(), original);
+    let entries: Vec<_> = fs::read_dir(location.legacy())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, ["api-keys.json"]);
+}
+
+#[test]
+fn unsafe_or_corrupt_riela_directory_store_has_no_effect() {
+    let location = Location::new();
+    private_json(&location.legacy(), &json!("not a key store"));
+    let file = location.legacy().join("api-keys.json");
+    fs::set_permissions(&file, Permissions::from_mode(0o644)).unwrap();
+    let store = location.store();
+    assert_eq!(store.list(), Ok(Vec::new()));
+    let issued = store.issue(client(Scope::Read), now()).unwrap();
+    assert!(
+        store
+            .verify(&issued.token, KeyPurpose::Client, None, now())
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn riela_token_prefix_is_rejected_even_if_its_digest_is_in_the_current_store() {
+    let location = Location::new();
+    let rejected = format!("riela_{}", "A".repeat(43));
+    let control = format!("noko_{}", "A".repeat(43));
+    private_json(
+        &location.current(),
+        &json!({"version":1,"keys":[
+            stored_record(&rejected, "riela-spelled"),
+            stored_record(&control, "control"),
+        ]}),
+    );
+    let store = location.store();
+    assert_eq!(
+        store.verify(&rejected, KeyPurpose::Client, None, now()),
+        Ok(None)
+    );
+    let accepted = store
+        .verify(&control, KeyPurpose::Client, None, now())
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.id, "control");
 }
 
 #[test]

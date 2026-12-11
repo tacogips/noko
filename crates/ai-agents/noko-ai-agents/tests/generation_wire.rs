@@ -3,7 +3,7 @@ use noko_ai_agents::{
     core::*,
     driver::{
         anthropic::AnthropicDriver, cursorapi::CursorApiDriver, gemini::GeminiDriver,
-        httpturn::HttpxTransport, openai::OpenAiDriver, openrouter::OpenRouterDriver,
+        httpturn::LoopbackHttpxTransport, openai::OpenAiDriver, openrouter::OpenRouterDriver,
     },
     executor::*,
 };
@@ -64,7 +64,7 @@ fn config(vendor: Vendor, base: String) -> SessionConfig {
     }
 }
 fn driver(vendor: Vendor) -> Box<dyn Executor> {
-    let transport = Arc::new(HttpxTransport::new());
+    let transport = Arc::new(LoopbackHttpxTransport);
     let clock = Arc::new(SystemClock);
     match vendor {
         Vendor::OpenAi => Box::new(OpenAiDriver::new(transport, clock)),
@@ -128,7 +128,16 @@ async fn exercise(
         Vendor::Gemini => {
             assert_eq!(
                 request.url.query_pairs().collect::<Vec<_>>(),
-                vec![("alt".into(), "sse".into()), ("key".into(), KEY.into())]
+                vec![("alt".into(), "sse".into())]
+            );
+            assert_eq!(
+                request
+                    .headers
+                    .get("x-goog-api-key")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                KEY
             );
             assert!(!request.headers.contains_key("authorization"));
             assert!(!request.headers.contains_key("x-api-key"));
@@ -188,13 +197,13 @@ fn cases() -> Vec<(Vendor, &'static str, Value, &'static str)> {
         (
             Vendor::Gemini,
             "/v1/models/fixture-model:streamGenerateContent",
-            json!({"contents":[{"role":"user","parts":[{"text":"fixture system"},{"text":"fixture prompt"}]}],"tools":[{"google_search":{}}]}),
+            json!({"contents":[{"role":"user","parts":[{"text":"fixture prompt"}]}],"systemInstruction":{"parts":[{"text":"fixture system"}]},"tools":[{"google_search":{}}]}),
             "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"synthetic result\"}]}}]}\n\n",
         ),
         (
             Vendor::OpenRouter,
             "/v1/chat/completions",
-            json!({"model":"fixture-model","messages":[{"role":"system","content":"fixture system"},{"role":"user","content":[{"type":"text","text":"fixture prompt"}]}],"stream":true,"stream_options":{"include_usage":true},"plugins":[{"id":"web"}]}),
+            json!({"model":"fixture-model","messages":[{"role":"system","content":"fixture system"},{"role":"user","content":[{"type":"text","text":"fixture prompt"}]}],"stream":true,"stream_options":{"include_usage":true},"usage":{"include":true},"plugins":[{"id":"web"}]}),
             "data: {\"choices\":[{\"delta\":{\"content\":\"synthetic result\"}}]}\n\n",
         ),
         (

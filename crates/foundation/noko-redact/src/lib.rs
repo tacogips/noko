@@ -2,6 +2,7 @@
 
 mod json;
 mod response;
+mod secret;
 mod stream;
 
 pub use response::RedactionFailure;
@@ -9,15 +10,21 @@ pub use stream::StreamingRedactor;
 
 use std::fmt;
 
+use secret::Secret;
+
 /// Replacement for secret values.
 pub const REDACTED_MARKER: &str = "[REDACTED]";
 /// Default minimum length of a registered secret, in bytes.
 pub const DEFAULT_MIN_SECRET_LEN: usize = 4;
 
 /// Registered secrets used to scrub potentially sensitive output.
+///
+/// Every stored secret, including those held by clones, is overwritten with
+/// zeros when it is dropped. The wipe is best effort: it cannot reach copies
+/// made by the caller or by the operating system.
 #[derive(Clone)]
 pub struct Redactor {
-    secrets: Vec<String>,
+    secrets: Vec<Secret>,
     min_secret_len: usize,
 }
 
@@ -60,15 +67,18 @@ impl Redactor {
 
     /// Registers a nonempty, non-whitespace secret meeting the minimum length.
     pub fn register_secret(&mut self, secret: impl Into<String>) {
-        let secret = secret.into();
-        if secret.len() < self.min_secret_len
-            || secret.trim().is_empty()
-            || self.secrets.contains(&secret)
+        // Wrapped before the checks so that rejected values are wiped too.
+        let secret = Secret::new(secret.into());
+        let value = secret.as_str();
+        if value.len() < self.min_secret_len
+            || value.trim().is_empty()
+            || self.secrets.iter().any(|known| known.as_str() == value)
         {
             return;
         }
         self.secrets.push(secret);
-        self.secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        self.secrets
+            .sort_by_key(|s| std::cmp::Reverse(s.as_str().len()));
     }
 
     /// Registers explicitly supplied environment values without reading the environment.
@@ -81,16 +91,19 @@ impl Redactor {
     /// Registers an explicitly supplied credential, including whitespace-only values.
     /// Empty credentials are ignored because they occur at every position.
     pub fn register_exact_secret(&mut self, secret: impl Into<String>) {
-        let secret = secret.into();
-        if !secret.is_empty() && !self.secrets.contains(&secret) {
+        // Wrapped before the checks so that rejected values are wiped too.
+        let secret = Secret::new(secret.into());
+        let value = secret.as_str();
+        if !value.is_empty() && !self.secrets.iter().any(|known| known.as_str() == value) {
             self.secrets.push(secret);
-            self.secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+            self.secrets
+                .sort_by_key(|s| std::cmp::Reverse(s.as_str().len()));
         }
     }
 
     /// Adds registered secrets from another redactor, retaining this minimum length.
     pub fn include_secrets_from(&mut self, other: &Self) {
-        self.register_env_values(other.secrets.iter().cloned());
+        self.register_env_values(other.secrets.iter().map(|s| s.as_str().to_owned()));
     }
 
     /// Replaces registered secrets in valid UTF-8 text.
@@ -101,44 +114,62 @@ impl Redactor {
     }
 
     /// Replaces registered secrets in arbitrary bytes without decoding the input.
+    ///
+    /// Working memory beyond the output is proportional to the number of
+    /// matches, not to the length of the input.
     #[must_use]
     pub fn redact_bytes(&self, input: &[u8]) -> Vec<u8> {
-        // Reserve matches in descending secret length before emitting replacements.
-        // This prevents an earlier-starting short match from splitting a longer one.
-        let mut buffers: Option<(Vec<bool>, Vec<usize>)> = None;
-        for secret in &self.secrets {
-            let bytes = secret.as_bytes();
-            for (start, window) in input.windows(bytes.len()).enumerate() {
-                let end = start + bytes.len();
-                if window == bytes {
-                    let (occupied, matches) = buffers
-                        .get_or_insert_with(|| (vec![false; input.len()], vec![0; input.len()]));
-                    if !occupied[start..end].iter().any(|taken| *taken) {
-                        occupied[start..end].fill(true);
-                        matches[start] = bytes.len();
-                    }
-                }
-            }
-        }
-        let Some((_, matches)) = buffers else {
-            return input.to_vec();
-        };
         let mut output = Vec::with_capacity(input.len());
         let mut pos = 0;
-        while pos < input.len() {
-            if matches[pos] != 0 {
-                output.extend_from_slice(REDACTED_MARKER.as_bytes());
-                pos += matches[pos];
-            } else {
-                output.push(input[pos]);
-                pos += 1;
+        for (start, end) in self.reserve_matches(input) {
+            output.extend_from_slice(&input[pos..start]);
+            output.extend_from_slice(REDACTED_MARKER.as_bytes());
+            pos = end;
+        }
+        output.extend_from_slice(&input[pos..]);
+        output
+    }
+
+    /// Returns disjoint `start..end` ranges to replace, in ascending order.
+    ///
+    /// Ranges are reserved in descending secret length. This prevents an
+    /// earlier-starting short match from splitting a longer one.
+    fn reserve_matches(&self, input: &[u8]) -> Vec<(usize, usize)> {
+        let mut reserved: Vec<(usize, usize)> = Vec::new();
+        let mut found = Vec::new();
+        for secret in &self.secrets {
+            let needle = secret.as_str().as_bytes();
+            let (mut pos, mut next) = (0, 0);
+            while pos + needle.len() <= input.len() {
+                while reserved.get(next).is_some_and(|&(_, end)| end <= pos) {
+                    next += 1;
+                }
+                let end = pos + needle.len();
+                match reserved.get(next) {
+                    // Every start before `taken_end` overlaps this reservation.
+                    Some(&(start, taken_end)) if start < end => pos = taken_end,
+                    _ if &input[pos..end] == needle => {
+                        found.push((pos, end));
+                        pos = end;
+                    }
+                    _ => pos += 1,
+                }
+            }
+            if !found.is_empty() {
+                // Two sorted, disjoint runs; the stable sort merges them.
+                reserved.append(&mut found);
+                reserved.sort();
             }
         }
-        output
+        reserved
     }
 }
 
 /// Identifies a sensitive key independently of ASCII case, hyphens, and underscores.
+///
+/// The whole normalized name must match. Usage counters and token metadata such
+/// as `max_tokens`, `token_count`, and `token_type` are therefore preserved, as
+/// are pagination fields such as `next_page_token`.
 #[must_use]
 pub fn is_sensitive_key(key: &str) -> bool {
     let normalized: String = key
@@ -158,6 +189,16 @@ pub fn is_sensitive_key(key: &str) -> bool {
             | "privatekey"
             | "clientsecret"
             | "pairingcode"
+            | "accesstoken"
+            | "refreshtoken"
+            | "idtoken"
+            | "xapikey"
+            | "setcookie"
+            | "jwt"
+            | "credentials"
+            | "secretkey"
+            | "passphrase"
+            | "assertion"
     )
 }
 
@@ -169,7 +210,7 @@ mod allocation_tests {
         let mut occupied = vec![false; input.len()];
         let mut matches = vec![0; input.len()];
         for secret in &redactor.secrets {
-            let bytes = secret.as_bytes();
+            let bytes = secret.as_str().as_bytes();
             for (start, window) in input.windows(bytes.len()).enumerate() {
                 let end = start + bytes.len();
                 if window == bytes && !occupied[start..end].iter().any(|taken| *taken) {
@@ -210,3 +251,6 @@ mod allocation_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

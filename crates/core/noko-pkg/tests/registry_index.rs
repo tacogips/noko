@@ -800,6 +800,7 @@ async fn generate_index_plugin_only_binds_publication_identity_and_preserves_las
         &NoPublishTransport,
         &GitEnvironment::default(),
         &NoPublishTransport,
+        &CancellationToken::new(),
     )
     .await
     .unwrap();

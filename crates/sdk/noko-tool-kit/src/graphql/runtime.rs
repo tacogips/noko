@@ -30,8 +30,9 @@ pub trait Resolver: Send + Sync {
 /// Resolvers are keyed by operation kind and name, never by name alone.
 pub type ResolverMap = BTreeMap<(OperationKind, String), Arc<dyn Resolver>>;
 
+/// Executes documents against one tier's catalog. Operations and types outside that
+/// catalog do not exist here, so callers cannot learn their names from any response.
 pub struct Runtime {
-    full_catalog: Catalog,
     authorized_catalog: Catalog,
     resolvers: ResolverMap,
 }
@@ -59,12 +60,28 @@ fn invalid(err: GraphqlError) -> Envelope {
 
 impl Runtime {
     /// Build a runtime requiring only resolvers available to this tier.
+    ///
+    /// `full_catalog` is consulted only here, to check that the authorized operations are a
+    /// subset of it. The authorized catalog must define every type its operations use.
+    ///
+    /// # Errors
+    /// [`KitError::InvalidCatalog`] for an authorized operation that is missing from the
+    /// full catalog or has no resolver.
     pub fn new(
         full_catalog: Catalog,
         authorized_catalog: Catalog,
         resolvers: ResolverMap,
     ) -> Result<Self, KitError> {
         for operation in &authorized_catalog.operations {
+            if full_catalog
+                .operation(operation.kind, &operation.name)
+                .is_none()
+            {
+                return Err(KitError::InvalidCatalog(format!(
+                    "authorized operation '{}' is not in the full catalog",
+                    operation.name
+                )));
+            }
             if operation.kind != OperationKind::Command
                 && !resolvers.contains_key(&(operation.kind, operation.name.clone()))
             {
@@ -75,7 +92,6 @@ impl Runtime {
             }
         }
         Ok(Self {
-            full_catalog,
             authorized_catalog,
             resolvers,
         })
@@ -92,30 +108,8 @@ impl Runtime {
             Ok(document) => document,
             Err(err) => return invalid(err),
         };
-        if let Err(err) = validator::validate(&document, variables, &self.full_catalog) {
+        if let Err(err) = validator::validate(&document, variables, &self.authorized_catalog) {
             return invalid(err);
-        }
-        let denied: Vec<_> = document
-            .fields
-            .iter()
-            .filter(|field| {
-                self.authorized_catalog
-                    .operation(document.kind, &field.name)
-                    .is_none()
-            })
-            .map(|field| {
-                error(
-                    "CAPABILITY_DENIED",
-                    format!(
-                        "root field '{}' is not available to tier '{}'",
-                        field.name, self.authorized_catalog.tier
-                    ),
-                    vec![field.response_key().to_owned()],
-                )
-            })
-            .collect();
-        if !denied.is_empty() {
-            return result(None, denied, 1);
         }
 
         let mut vars = variables.clone();
@@ -131,7 +125,7 @@ impl Runtime {
                 }
             }
             if let Some(value) = vars.remove(&def.name) {
-                match coerce::materialize(value, &def.ty, &self.full_catalog) {
+                match coerce::materialize(value, &def.ty, &self.authorized_catalog) {
                     Ok(value) => {
                         vars.insert(def.name.clone(), value);
                     }
@@ -141,7 +135,10 @@ impl Runtime {
         }
         let mut jobs = Vec::new();
         for field in document.fields {
-            let Some(operation) = self.full_catalog.operation(document.kind, &field.name) else {
+            let Some(operation) = self
+                .authorized_catalog
+                .operation(document.kind, &field.name)
+            else {
                 return invalid(GraphqlError::new("UNKNOWN_FIELD", "unknown operation"));
             };
             let mut arguments = Map::new();
@@ -165,7 +162,7 @@ impl Runtime {
                     .remove(&arg.name)
                     .or_else(|| arg.default_value.clone());
                 if let Some(value) = value {
-                    match coerce::materialize(value, &arg.ty, &self.full_catalog) {
+                    match coerce::materialize(value, &arg.ty, &self.authorized_catalog) {
                         Ok(value) => {
                             arguments.insert(arg.name.clone(), value);
                         }
@@ -299,7 +296,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn same_name_other_kind_denied_before_any_resolver() {
+    async fn same_name_other_kind_is_unknown_and_runs_no_resolver() {
         let counter = Arc::new(AtomicUsize::new(0));
         let mut resolvers: ResolverMap = BTreeMap::new();
         resolvers.insert(
@@ -313,9 +310,9 @@ mod tests {
         )
         .expect("authorized resolver exists");
         let result = runtime.execute("mutation { foo }", &Map::new()).await;
-        assert_eq!(result.exit_code, 1);
+        assert_eq!(result.exit_code, 2);
         assert_eq!(result.data, None);
-        assert_eq!(result.errors[0].code.as_deref(), Some("CAPABILITY_DENIED"));
+        assert_eq!(result.errors[0].code.as_deref(), Some("UNKNOWN_FIELD"));
         assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
     struct Hidden;

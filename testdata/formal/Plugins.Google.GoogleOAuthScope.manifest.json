@@ -18,10 +18,10 @@
     "selectFromGroup": 32,
     "tokenRefreshDue": 200
   },
-  "vectorsSha256": "8cdc465f7d1cf0e4335407a128d13ef214e336eac9a16de01f271a47c39b3093",
+  "vectorsSha256": "04216709067adeb4ad4ad5b0e041fb032bceb7c283dc2f40101a6df6677cd396",
   "inputs": {
     "crates/tooling/noko-formal-harness/src/gen/plugins_gp/google_o_auth_scope.rs": "96e2b7841a87541766fc290fb5392a2a0f71c3082cbadf5a5cbfe9419688e80b",
-    "formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean": "062b67ccd3f99d66d438bcc1f53842ba39996ede0459afcf79f3f4aa5a51a1e8",
+    "formal/NokoSpec/Plugins/Google/GoogleOAuthScope.lean": "2aa3b0872d36984eb149d0788bb4ba5367fa5275d0ce21596f930a0ea927ad10",
     "formal/Oracle/Groups/PluginsGP/Codecs/GoogleOAuthScope.lean": "444a9022b3d92b3367fca95c177a66e42a2e10dfc1656818366f375c5e706f98",
     "formal/Oracle/Groups/PluginsGP/GoogleOAuthScope.lean": "ff6e605588e2585327dfc1d7c037703de9e7db64dead82bd5133734e75be132a"
   }

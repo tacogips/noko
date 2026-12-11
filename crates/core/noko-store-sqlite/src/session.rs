@@ -28,6 +28,10 @@ use std::sync::Mutex;
 /// A snapshot with its optional persisted owner and admission data.
 pub type PersistedSessionRecord = (SessionSnapshot, Option<String>, Option<Value>);
 
+// `workflow_work_cancellation_delete` deliberately leaves `work_attempts` alone.
+// Attempt rows are budget evidence: noko-work's terminal guard fails closed when a
+// prior attempt has no snapshot, and deleting the row would also cascade through
+// noko-work's foreign keys. `payload::delete_family` removes them explicitly.
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS workflow_runtime_snapshots (session_id TEXT PRIMARY KEY, root_session_id TEXT NOT NULL, parent_session_id TEXT, header_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS workflow_serve_admissions (session_id TEXT PRIMARY KEY NOT NULL);
@@ -81,6 +85,7 @@ CREATE TRIGGER IF NOT EXISTS workflow_review_receipt_delete AFTER DELETE ON work
 CREATE TRIGGER IF NOT EXISTS workflow_review_stage_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_review_stages WHERE session_id=OLD.session_id; END;
 CREATE TABLE IF NOT EXISTS work_attempts (session_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS work_cancellations (session_id TEXT PRIMARY KEY, pending INTEGER NOT NULL DEFAULT 0, pending_handover INTEGER NOT NULL DEFAULT 0);
+CREATE TRIGGER IF NOT EXISTS workflow_work_cancellation_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM work_cancellations WHERE session_id=OLD.session_id; END;
 ";
 /// A borrowed, authenticated review write bound to the original snapshot.
 pub enum ReviewPublication<'a> {
@@ -651,34 +656,16 @@ pub(crate) fn save_claimed_authorized(
         .optional()
         .map_err(backend)?
         .unwrap_or((false, false));
+    // Only an absent session may be written fresh. A stored session that fails
+    // verification is evidence of corruption and must never be overwritten.
     let stored = match load(tx, &snap.session_id) {
         Ok(s) => Some(s),
-        Err(StoreError::NotFound | StoreError::DigestMismatch) => None,
+        Err(StoreError::NotFound) => None,
         Err(e) => return Err(e),
-    };
-    let stored_meta = match &stored {
-        Some(snapshot) => Some(meta(snapshot)),
-        None => {
-            let header: Option<String> = conn
-                .query_row(
-                    "SELECT header_json FROM workflow_runtime_snapshots WHERE session_id=?1",
-                    [snap.session_id.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(backend)?;
-            header
-                .map(|json| {
-                    serde_json::from_str::<SessionSnapshot>(&json)
-                        .map(|snapshot| meta(&snapshot))
-                        .map_err(backend)
-                })
-                .transpose()?
-        }
     };
     decide_terminal_write(&TerminalWriteInput {
         has_attempt,
-        stored: stored_meta,
+        stored: stored.as_ref().map(meta),
         incoming: meta(snap),
         pending_cancel,
         pending_handover,
@@ -715,21 +702,34 @@ pub(crate) fn save_claimed_authorized(
             }
         }
     }
-    let prefix = stored
-        .as_ref()
-        .filter(|old| {
-            old.root_session_id == snap.root_session_id
-                && snap.executions.starts_with(&old.executions)
-        })
-        .map_or(0, |old| old.executions.len());
-    if prefix == 0 {
-        conn.execute(
-            "DELETE FROM workflow_runtime_executions WHERE session_id=?1",
-            [snap.session_id.as_str()],
-        )
-        .map_err(backend)?;
+    // Write only the ordinals that differ. A verified stored snapshot owns
+    // exactly ordinals 0..len; without one, orphan rows may still exist.
+    match &stored {
+        None => {
+            conn.execute(
+                "DELETE FROM workflow_runtime_executions WHERE session_id=?1",
+                [snap.session_id.as_str()],
+            )
+            .map_err(backend)?;
+        }
+        Some(old) if old.executions.len() > snap.executions.len() => {
+            conn.execute(
+                "DELETE FROM workflow_runtime_executions WHERE session_id=?1 AND ordinal>=?2",
+                params![snap.session_id.as_str(), snap.executions.len() as i64],
+            )
+            .map_err(backend)?;
+        }
+        Some(_) => {}
     }
-    for (ordinal, execution) in snap.executions.iter().enumerate().skip(prefix) {
+    // A changed root moves every row to a different payload namespace.
+    let reusable = stored
+        .as_ref()
+        .filter(|old| old.root_session_id == snap.root_session_id)
+        .map_or(&[][..], |old| old.executions.as_slice());
+    for (ordinal, execution) in snap.executions.iter().enumerate() {
+        if reusable.get(ordinal) == Some(execution) {
+            continue;
+        }
         let value = serde_json::to_value(execution).map_err(backend)?;
         let bytes = canonical_json(&value).map_err(backend)?;
         let digest = sha256_hex(&bytes);
@@ -739,7 +739,7 @@ pub(crate) fn save_claimed_authorized(
         )
         .map_err(backend)?;
         conn.execute(
-            "INSERT INTO workflow_runtime_executions VALUES(?1,?2,?3,?4)",
+            "INSERT INTO workflow_runtime_executions VALUES(?1,?2,?3,?4) ON CONFLICT(session_id,ordinal) DO UPDATE SET root_session_id=excluded.root_session_id,payload_sha256=excluded.payload_sha256",
             params![
                 snap.session_id.as_str(),
                 ordinal as i64,

@@ -3,15 +3,16 @@
 use std::{
     collections::HashMap,
     future::Future,
+    ops::{Deref, DerefMut},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex as SyncMutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU16, Ordering},
     },
 };
 
 use serde_json::Value;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, mpsc::error::TrySendError};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -62,10 +63,111 @@ pub enum UpdateVersion {
     V2,
 }
 
+/// Updates one subscriber may leave unread before it is disconnected.
+pub const UPDATE_QUEUE_CAPACITY: usize = 8192;
+
+#[derive(Debug)]
+struct Subscriber {
+    sender: mpsc::Sender<Value>,
+    lagged: Arc<AtomicBool>,
+}
+
+impl Subscriber {
+    /// Queue an update without waiting; returns whether to keep the subscriber.
+    ///
+    /// Publishing runs on the connection ingress task, which also delivers call
+    /// responses, so waiting here could deadlock a caller that reads updates
+    /// only after its call returns. Skipping one update would leave a silent
+    /// gap, so a full subscriber is disconnected instead.
+    fn offer(&self, update: &Value) -> bool {
+        match self.sender.try_send(update.clone()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.lagged.store(true, Ordering::Release);
+                false
+            }
+            Err(TrySendError::Closed(_)) => false,
+        }
+    }
+}
+
+type Subscribers = HashMap<String, Vec<Subscriber>>;
+
+/// Never held across an await, and never while another lock is acquired.
+fn lock_subscribers(subscribers: &SyncMutex<Subscribers>) -> MutexGuard<'_, Subscribers> {
+    subscribers.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Drop closed senders for one session, and the session entry once it is empty.
+fn retain_session(
+    subscribers: &mut Subscribers,
+    session_id: &str,
+    keep: impl FnMut(&Subscriber) -> bool,
+) {
+    if let Some(senders) = subscribers.get_mut(session_id) {
+        senders.retain(keep);
+        if senders.is_empty() {
+            subscribers.remove(session_id);
+        }
+    }
+}
+
+/// Updates for one subscribed session; dropping it unregisters the subscription.
+///
+/// Dereferences to the underlying channel receiver. The stream ends early if
+/// more than [`UPDATE_QUEUE_CAPACITY`] updates go unread; see
+/// [`UpdateReceiver::lagged`].
+#[derive(Debug)]
+pub struct UpdateReceiver {
+    receiver: mpsc::Receiver<Value>,
+    lagged: Arc<AtomicBool>,
+    session_id: String,
+    // Weak, so a live receiver does not keep the senders of a dropped hub open.
+    subscribers: Weak<SyncMutex<Subscribers>>,
+}
+
+impl UpdateReceiver {
+    /// Whether this subscription was disconnected for reading too slowly.
+    ///
+    /// Updates queued before the disconnect remain readable.
+    #[must_use]
+    pub fn lagged(&self) -> bool {
+        self.lagged.load(Ordering::Acquire)
+    }
+}
+
+impl Deref for UpdateReceiver {
+    type Target = mpsc::Receiver<Value>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.receiver
+    }
+}
+
+impl DerefMut for UpdateReceiver {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.receiver
+    }
+}
+
+impl Drop for UpdateReceiver {
+    fn drop(&mut self) {
+        // Closing first marks our own sender as removable.
+        self.receiver.close();
+        if let Some(subscribers) = self.subscribers.upgrade() {
+            retain_session(
+                &mut lock_subscribers(&subscribers),
+                &self.session_id,
+                |subscriber| !subscriber.sender.is_closed(),
+            );
+        }
+    }
+}
+
 /// Delivers the global handler before subscribers for each session update.
 pub struct UpdateHub {
     handler: Arc<dyn ClientHandler>,
-    subscribers: Mutex<HashMap<String, Vec<mpsc::UnboundedSender<Value>>>>,
+    subscribers: Arc<SyncMutex<Subscribers>>,
     dispatch: Mutex<()>,
 }
 
@@ -74,20 +176,28 @@ impl UpdateHub {
     pub fn new(handler: Arc<dyn ClientHandler>) -> Self {
         Self {
             handler,
-            subscribers: Mutex::new(HashMap::new()),
+            subscribers: Arc::default(),
             dispatch: Mutex::new(()),
         }
     }
 
-    pub async fn subscribe(&self, session_id: impl Into<String>) -> mpsc::UnboundedReceiver<Value> {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        self.subscribers
-            .lock()
-            .await
-            .entry(session_id.into())
+    pub async fn subscribe(&self, session_id: impl Into<String>) -> UpdateReceiver {
+        let session_id = session_id.into();
+        let (sender, receiver) = mpsc::channel(UPDATE_QUEUE_CAPACITY);
+        let lagged = Arc::new(AtomicBool::new(false));
+        lock_subscribers(&self.subscribers)
+            .entry(session_id.clone())
             .or_default()
-            .push(sender);
-        receiver
+            .push(Subscriber {
+                sender,
+                lagged: Arc::clone(&lagged),
+            });
+        UpdateReceiver {
+            receiver,
+            lagged,
+            session_id,
+            subscribers: Arc::downgrade(&self.subscribers),
+        }
     }
 
     /// Call from the connection ingress loop in wire arrival order.
@@ -97,9 +207,11 @@ impl UpdateHub {
             UpdateVersion::V1 => self.handler.on_session_update_v1(&update).await,
             UpdateVersion::V2 => self.handler.on_session_update_v2(&update).await,
         }
-        if let Some(subscribers) = self.subscribers.lock().await.get_mut(session_id) {
-            subscribers.retain(|sender| sender.send(update.clone()).is_ok());
-        }
+        retain_session(
+            &mut lock_subscribers(&self.subscribers),
+            session_id,
+            |subscriber| subscriber.offer(&update),
+        );
     }
 }
 
@@ -455,6 +567,89 @@ mod tests {
         hub.publish(UpdateVersion::V2, "session", json!(1)).await;
         assert_eq!(receiver.recv().await, Some(json!(1)));
         assert_eq!(*calls.lock().unwrap(), vec!["handler"]);
+    }
+
+    fn session_count(hub: &UpdateHub) -> usize {
+        lock_subscribers(&hub.subscribers).len()
+    }
+
+    fn quiet_hub() -> UpdateHub {
+        UpdateHub::new(Arc::new(Handler(Arc::new(StdMutex::new(Vec::new())))))
+    }
+
+    #[tokio::test]
+    async fn dropping_last_subscriber_removes_session_without_publish() {
+        let hub = quiet_hub();
+        let first = hub.subscribe("session").await;
+        let mut second = hub.subscribe("session").await;
+        let other = hub.subscribe("other").await;
+        assert_eq!(session_count(&hub), 2);
+        drop(first);
+        assert_eq!(lock_subscribers(&hub.subscribers)["session"].len(), 1);
+        hub.publish(UpdateVersion::V2, "session", json!(1)).await;
+        assert_eq!(second.recv().await, Some(json!(1)));
+        drop(second);
+        assert_eq!(session_count(&hub), 1);
+        drop(other);
+        assert_eq!(session_count(&hub), 0);
+        let mut again = hub.subscribe("session").await;
+        hub.publish(UpdateVersion::V2, "session", json!(2)).await;
+        assert_eq!(again.recv().await, Some(json!(2)));
+    }
+
+    #[tokio::test]
+    async fn publish_removes_session_of_explicitly_closed_receiver() {
+        let hub = quiet_hub();
+        let mut receiver = hub.subscribe("session").await;
+        receiver.close();
+        hub.publish(UpdateVersion::V2, "session", json!(1)).await;
+        assert_eq!(session_count(&hub), 0);
+    }
+
+    #[tokio::test]
+    async fn unread_subscriber_is_disconnected_without_blocking_publish() {
+        let hub = quiet_hub();
+        let mut slow = hub.subscribe("session").await;
+        let mut fast = hub.subscribe("session").await;
+        for index in 0..=UPDATE_QUEUE_CAPACITY {
+            hub.publish(UpdateVersion::V2, "session", json!(index))
+                .await;
+            assert_eq!(fast.recv().await, Some(json!(index)));
+        }
+        assert!(slow.lagged());
+        assert!(!fast.lagged());
+        assert_eq!(lock_subscribers(&hub.subscribers)["session"].len(), 1);
+        // The queued prefix is delivered without gaps, then the stream ends.
+        for index in 0..UPDATE_QUEUE_CAPACITY {
+            assert_eq!(slow.recv().await, Some(json!(index)));
+        }
+        assert_eq!(slow.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn dropping_hub_ends_subscriber_streams() {
+        let hub = quiet_hub();
+        let mut receiver = hub.subscribe("session").await;
+        drop(hub);
+        assert_eq!(receiver.recv().await, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_drop_never_removes_a_new_subscriber() {
+        let hub = Arc::new(quiet_hub());
+        for round in 0..500 {
+            let leaving = hub.subscribe("session").await;
+            let joining = Arc::clone(&hub);
+            let join = tokio::spawn(async move { joining.subscribe("session").await });
+            let drop_task = tokio::spawn(async move { drop(leaving) });
+            let mut joined = join.await.unwrap();
+            drop_task.await.unwrap();
+            hub.publish(UpdateVersion::V2, "session", json!(round))
+                .await;
+            assert_eq!(joined.try_recv().ok(), Some(json!(round)));
+            drop(joined);
+            assert_eq!(session_count(&hub), 0);
+        }
     }
 
     struct Initializer {

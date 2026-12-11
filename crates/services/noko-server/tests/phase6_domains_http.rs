@@ -18,12 +18,12 @@ use noko_graphql::{
         WorkflowMutationPayload, WorkflowRegistryEntry, WorkflowRegistryErrorCode,
         WorkflowRegistryProvider, WorkflowTargetInput,
     },
-    routine::{RoutinePrincipal, RoutineProvider},
+    routine::RoutineProvider,
 };
 use noko_plugin::invocation::{InvocationId, PluginInvocationRegistry};
 use noko_server::{
     AuthenticatedPrincipal, ConnectionLimits, HttpApplication, PluginAuthentication,
-    PrincipalSources, ServerAdmission, ServerIdentity, serve,
+    PrincipalSourceError, PrincipalSources, ServerAdmission, ServerIdentity, serve,
 };
 use noko_store_sqlite::{SqliteStore, schema};
 use serde_json::{Value, json};
@@ -166,24 +166,30 @@ impl PrincipalSources for Sources {
     async fn plugin_token(&self, _: &str) -> PluginAuthentication {
         PluginAuthentication::Unrecognized
     }
-    async fn client_token(&self, token: &str) -> Option<AuthenticatedPrincipal> {
+    async fn client_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError> {
         let scope = match token {
             "operate" => Scope::Operate,
             "read" => Scope::Read,
-            _ => return None,
+            _ => return Ok(None),
         };
-        Some(AuthenticatedPrincipal {
+        Ok(Some(AuthenticatedPrincipal {
             id: "fixture".into(),
             scope,
             authoring: false,
-        })
+        }))
     }
-    async fn browser_session(&self, _: &HeaderMap) -> Option<AuthenticatedPrincipal> {
-        Some(AuthenticatedPrincipal {
+    async fn browser_session(
+        &self,
+        _: &HeaderMap,
+    ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError> {
+        Ok(Some(AuthenticatedPrincipal {
             id: "browser".into(),
             scope: Scope::Operate,
             authoring: false,
-        })
+        }))
     }
 }
 
@@ -385,14 +391,20 @@ async fn assembled_profiles_and_http_identity() {
         (HostSurfaceProfile::NokoApp, true, false, true, true),
     ] {
         let graph = build(profile);
-        let response = graph.execute_authenticated(
+        let caller = noko_graphql::GraphqlPrincipal::Host(noko_graphql::HostPrincipal {
+            scope: Scope::Read,
+            registry: RegistryPrincipal {
+                id: "fixture".into(),
+                locally_trusted: false,
+                authoring: false,
+            },
+            authenticated: true,
+            client_credential: true,
+        });
+        let response = graph.execute_as(
             0,
             Request::new("{ query: __type(name: \"Query\") { fields { name } } mutation: __type(name: \"Mutation\") { fields { name } } }"),
-            Scope::Read,
-            RegistryPrincipal { id: "fixture".into(), locally_trusted: false, authoring: false },
-            PluginPrincipal::Host,
-            RoutinePrincipal { scope: Scope::Read, machine: false, authenticated: true },
-            true,
+            caller,
         ).await.unwrap();
         assert!(response.errors.is_empty(), "{:?}", response.errors);
         let data = response.data.into_json().unwrap();

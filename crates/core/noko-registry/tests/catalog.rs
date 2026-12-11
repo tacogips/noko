@@ -197,7 +197,11 @@ fn unavailable_deactivated_and_unverified_workflows_have_distinct_selection_outc
     let mut exact = auto.clone();
     exact.origin_id = Some(high.origin_id.clone());
     for_each_permutation(&mut entries, |entries| {
-        assert_eq!(resolve_workflow(&auto, entries), Ok(&low));
+        // A deactivated winner never exposes its lower-ranked shadow.
+        assert_eq!(
+            resolve_workflow(&auto, entries),
+            Err(ResolveError::WorkflowDeactivated)
+        );
         assert_eq!(
             resolve_workflow(&exact, entries),
             Err(ResolveError::WorkflowDeactivated)
@@ -324,4 +328,38 @@ fn an_undeclared_legacy_alias_has_no_binding() {
         resolve_plugin("riela/test", &["read".into()], &entries),
         Err(ResolveError::NotFound)
     );
+}
+
+#[test]
+fn deactivation_blocks_lower_ranks_but_not_peers_of_the_winning_rank() {
+    use WorkflowRank::{
+        Direct, ProjectAuthored, ProjectPackage, UserAuthored, UserMutable, UserPackage,
+    };
+    let ranks = [
+        ProjectAuthored,
+        UserAuthored,
+        ProjectPackage,
+        UserPackage,
+        UserMutable,
+        Direct,
+    ];
+    let auto = flow_query(WorkflowScope::Auto);
+    for (index, rank) in ranks.iter().enumerate() {
+        let mut entries: Vec<_> = ranks[index..]
+            .iter()
+            .enumerate()
+            .map(|(offset, rank)| workflow(*rank, &format!("origin-{offset}")))
+            .collect();
+        entries[0].active = false;
+        for_each_permutation(&mut entries, |permutation| {
+            assert_eq!(
+                resolve_workflow(&auto, permutation),
+                Err(ResolveError::WorkflowDeactivated),
+                "{rank:?}"
+            );
+        });
+        let peer = workflow(*rank, "peer");
+        entries.push(peer.clone());
+        assert_eq!(resolve_workflow(&auto, &entries), Ok(&peer), "{rank:?}");
+    }
 }

@@ -350,6 +350,9 @@ impl WorkerFailure {
     rename_all = "lowercase",
     rename_all_fields = "camelCase"
 )]
+// gpui enables serde_json/preserve_order under workspace feature unification,
+// which enlarges `Value`; the variant sizes are not a hot-path concern.
+#[allow(clippy::large_enum_variant)]
 pub enum WorkerRecord {
     Event {
         event: Box<WorkerEvent>,

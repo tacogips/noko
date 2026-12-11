@@ -1,6 +1,6 @@
 use crate::{
-    FaultPoint, FileInfo, FileKind, FsafeError, Identity, Root, StatInfo, SyncMode, split_leaf,
-    sys_unix, tree,
+    FaultPoint, FileInfo, FileKind, FsafeError, Identity, MAX_DIRECTORY_DEPTH, Root, StatInfo,
+    SyncMode, split_leaf, sys_unix, tree,
 };
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
 use std::os::fd::OwnedFd;
@@ -190,14 +190,14 @@ impl Root {
     /// Sync regular files and directories bottom-up.
     pub fn sync_tree(&self, rel: &str, mode: SyncMode) -> Result<(), FsafeError> {
         if rel.is_empty() {
-            return sync_dir_tree(self, mode);
+            return sync_dir_tree(self, mode, 0);
         }
         let (p, n) = split_leaf(rel)?;
         let parent = self.open_dir(&p)?;
         let info = parent.stat_at(&n)?.info;
         let fd = opened(&parent, &n, info)?;
         if info.kind == FileKind::Directory {
-            sync_dir_tree(&Root::from_fd(fd, self.hooks.clone())?, mode)
+            sync_dir_tree(&Root::from_fd(fd, self.hooks.clone())?, mode, 0)
         } else {
             sys_unix::sync_fd(&fd, mode, rel)
         }
@@ -215,7 +215,7 @@ impl Root {
         reject_source_ancestor(&source, &destination_parent)?;
         dst_root.mkdir_at(dst_rel, 0o700)?;
         let destination = dst_root.open_dir(dst_rel)?;
-        copy_dir(&source, &destination)?;
+        copy_dir(&source, &destination, "", destination.identity(), 0)?;
         chmod(
             &destination.fd,
             sys_unix::info(&source.fd)?.mode & 0o777,
@@ -225,14 +225,14 @@ impl Root {
     /// Seal a tree for read-only execution.
     pub fn seal_execution_readonly(&self, rel: &str) -> Result<(), FsafeError> {
         if rel.is_empty() {
-            return seal_dir(self);
+            return seal_dir(self, 0);
         }
         let (p, n) = split_leaf(rel)?;
         let parent = self.open_dir(&p)?;
         let info = parent.stat_at(&n)?.info;
         let fd = opened(&parent, &n, info)?;
         if info.kind == FileKind::Directory {
-            seal_dir(&Root::from_fd(fd, self.hooks.clone())?)
+            seal_dir(&Root::from_fd(fd, self.hooks.clone())?, 0)
         } else {
             chmod(&fd, if info.mode & 0o100 != 0 { 0o500 } else { 0o400 }, rel)
         }
@@ -241,15 +241,16 @@ impl Root {
     pub fn remove_sealed_tree(&self, rel: &str) -> Result<(), FsafeError> {
         let (p, n) = split_leaf(rel)?;
         let parent = self.open_dir(&p)?;
-        remove_entry(&parent, &n)
+        remove_entry(&parent, &n, 0)
     }
 }
-fn sync_dir_tree(root: &Root, mode: SyncMode) -> Result<(), FsafeError> {
+fn sync_dir_tree(root: &Root, mode: SyncMode, depth: usize) -> Result<(), FsafeError> {
     for name in tree::entries(root)? {
         let info = root.stat_at(&name)?.info;
         let fd = opened(root, &name, info)?;
         if info.kind == FileKind::Directory {
-            sync_dir_tree(&Root::from_fd(fd, root.hooks.clone())?, mode)?;
+            let next = tree::child_depth(depth)?;
+            sync_dir_tree(&Root::from_fd(fd, root.hooks.clone())?, mode, next)?;
         } else {
             sys_unix::sync_fd(&fd, mode, &name)?;
         }
@@ -269,16 +270,46 @@ fn reject_source_ancestor(source: &Root, destination: &Root) -> Result<(), Fsafe
         current = parent;
     }
 }
-fn copy_dir(src: &Root, dst: &Root) -> Result<(), FsafeError> {
+/// Reopen a destination directory this copy created, refusing a replacement.
+fn reopen_destination(top: &Root, rel: &str, identity: Identity) -> Result<Root, FsafeError> {
+    let directory = top.open_dir(rel)?;
+    if directory.identity() != identity {
+        return Err(FsafeError::IdentityChanged);
+    }
+    Ok(directory)
+}
+/// Copy `src` into the directory `rel` below `top`, which has the given identity.
+///
+/// No destination descriptor is held across recursion, so a level costs one descriptor.
+fn copy_dir(
+    src: &Root,
+    top: &Root,
+    rel: &str,
+    identity: Identity,
+    depth: usize,
+) -> Result<(), FsafeError> {
+    let mut destination = None;
     for name in tree::entries(src)? {
         let info = src.stat_at(&name)?.info;
         let fd = opened(src, &name, info)?;
+        let dst = match destination.take() {
+            Some(directory) => directory,
+            None => reopen_destination(top, rel, identity)?,
+        };
         if info.kind == FileKind::Directory {
+            let next = tree::child_depth(depth)?;
             dst.mkdir_at(&name, 0o700)?;
-            let a = Root::from_fd(fd, src.hooks.clone())?;
-            let b = dst.open_dir(&name)?;
-            copy_dir(&a, &b)?;
-            chmod(&b.fd, info.mode & 0o777, &name)?;
+            let created = dst.open_dir(&name)?.identity();
+            drop(dst);
+            let child_rel = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            let child = Root::from_fd(fd, src.hooks.clone())?;
+            copy_dir(&child, top, &child_rel, created, next)?;
+            let copied = reopen_destination(top, &child_rel, created)?;
+            chmod(&copied.fd, info.mode & 0o777, &name)?;
         } else {
             let out = sys_unix::retry(|| {
                 fs::openat(
@@ -301,16 +332,18 @@ fn copy_dir(src: &Root, dst: &Root) -> Result<(), FsafeError> {
                 source,
             })?;
             chmod(&output, info.mode & 0o777, &name)?;
+            destination = Some(dst);
         }
     }
     Ok(())
 }
-fn seal_dir(root: &Root) -> Result<(), FsafeError> {
+fn seal_dir(root: &Root, depth: usize) -> Result<(), FsafeError> {
     for name in tree::entries(root)? {
         let info = root.stat_at(&name)?.info;
         let fd = opened(root, &name, info)?;
         if info.kind == FileKind::Directory {
-            seal_dir(&Root::from_fd(fd, root.hooks.clone())?)?;
+            let next = tree::child_depth(depth)?;
+            seal_dir(&Root::from_fd(fd, root.hooks.clone())?, next)?;
         } else {
             chmod(
                 &fd,
@@ -321,14 +354,18 @@ fn seal_dir(root: &Root) -> Result<(), FsafeError> {
     }
     chmod(&root.fd, 0o500, "")
 }
-fn remove_entry(parent: &Root, name: &str) -> Result<(), FsafeError> {
+/// Remove `name`, which sits `depth` directory levels below where removal started.
+fn remove_entry(parent: &Root, name: &str, depth: usize) -> Result<(), FsafeError> {
     let info = parent.stat_at(name)?.info;
     let fd = opened(parent, name, info)?;
     if info.kind == FileKind::Directory {
+        if depth > MAX_DIRECTORY_DEPTH {
+            return Err(FsafeError::DepthExceeded);
+        }
         chmod(&fd, 0o700, name)?;
         let child = Root::from_fd(fd, parent.hooks.clone())?;
         for n in tree::entries(&child)? {
-            remove_entry(&child, &n)?;
+            remove_entry(&child, &n, depth + 1)?;
         }
     }
     if parent.stat_at(name)?.info.identity != info.identity {

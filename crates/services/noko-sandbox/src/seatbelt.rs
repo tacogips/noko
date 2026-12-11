@@ -1,5 +1,9 @@
 //! macOS Seatbelt profile rendering and bounded argv-only launch.
 
+mod build_hook;
+
+pub(crate) use build_hook::PinnedBuildHook;
+
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -56,6 +60,13 @@ fn denied(reason: &'static str) -> SandboxError {
 /// Render the narrow Seatbelt policy. The launch path freshly validates the
 /// underlying host bindings before using this profile.
 pub fn render_seatbelt_profile(policy: &ValidatedPolicy) -> Result<String, SandboxError> {
+    render_profile(policy, None)
+}
+
+fn render_profile(
+    policy: &ValidatedPolicy,
+    staged_executable: Option<&Path>,
+) -> Result<String, SandboxError> {
     if !matches!(
         policy.backend(),
         SandboxBackend::Auto | SandboxBackend::Seatbelt
@@ -96,6 +107,9 @@ pub fn render_seatbelt_profile(policy: &ValidatedPolicy) -> Result<String, Sandb
     for path in writes {
         rule(&mut profile, "allow file-read*", "subpath", path)?;
         rule(&mut profile, "allow file-write*", "subpath", path)?;
+        // Writable content is never executable. The last matching rule wins,
+        // so this must follow the general process-exec allow.
+        rule(&mut profile, "deny process-exec", "subpath", path)?;
     }
     for path in SYSTEM_FILES {
         rule(&mut profile, "allow file-read*", "literal", Path::new(path))?;
@@ -122,6 +136,7 @@ pub fn render_seatbelt_profile(policy: &ValidatedPolicy) -> Result<String, Sandb
         socket_rule(
             &mut profile,
             "allow",
+            "literal",
             Path::new("/private/var/run/mDNSResponder"),
         )?;
     }
@@ -129,12 +144,16 @@ pub fn render_seatbelt_profile(policy: &ValidatedPolicy) -> Result<String, Sandb
         let socket = policy
             .plugin_socket()
             .ok_or_else(|| denied("plugin IPC socket is unavailable"))?;
-        socket_rule(&mut profile, "allow", socket)?;
+        socket_rule(&mut profile, "allow", "literal", socket)?;
+    }
+    if let Some(executable) = staged_executable {
+        build_hook::rules(&mut profile, executable, policy.working_dir())?;
     }
     // Retain explicit owner denies even if an allowlisted system path is an ancestor.
     for owner in policy.reserved_owner_paths() {
         rule(&mut profile, "deny file*", "subpath", owner)?;
-        socket_rule(&mut profile, "deny", owner)?;
+        // An owner path may be a directory: deny every socket beneath it too.
+        socket_rule(&mut profile, "deny", "subpath", owner)?;
     }
     Ok(profile)
 }
@@ -149,9 +168,14 @@ fn rule(
     Ok(())
 }
 
-fn socket_rule(profile: &mut String, access: &str, path: &Path) -> Result<(), SandboxError> {
+fn socket_rule(
+    profile: &mut String,
+    access: &str,
+    filter: &str,
+    path: &Path,
+) -> Result<(), SandboxError> {
     profile.push_str(&format!(
-        "({access} network-outbound (local unix-socket (literal {})))\n",
+        "({access} network-outbound (local unix-socket ({filter} {})))\n",
         literal(path)?
     ));
     Ok(())
@@ -250,8 +274,21 @@ async fn run_seatbelt_with_access(
 pub(crate) fn prepare_invocation(
     requested: &SandboxPolicy,
     host: &HostPaths,
+    command: CommandSpec,
+    access: PluginRootAccess,
+) -> Result<(CommandSpec, ValidatedPolicy), SandboxError> {
+    prepare_with_build_hook(requested, host, command, access, None)
+}
+
+/// As [`prepare_invocation`], additionally letting one pinned build executable
+/// run from the writable working directory. Only plugin build staging may pass
+/// `build_hook`.
+pub(crate) fn prepare_with_build_hook(
+    requested: &SandboxPolicy,
+    host: &HostPaths,
     mut command: CommandSpec,
     access: PluginRootAccess,
+    build_hook: Option<PinnedBuildHook<'_>>,
 ) -> Result<(CommandSpec, ValidatedPolicy), SandboxError> {
     if !matches!(
         requested.backend,
@@ -276,7 +313,7 @@ pub(crate) fn prepare_invocation(
             "child working directory conflicts with sandbox policy",
         ));
     }
-    require_program(&command.path, &admitted)?;
+    require_program(&command.path, &admitted, build_hook)?;
     private_directories(&admitted, true)?;
     // Resolve again after setup; never use stale lexical input as a mount path.
     let admitted = validate_with_working_access(requested, host, access)?;
@@ -292,8 +329,8 @@ pub(crate) fn prepare_invocation(
             return Err(denied("Seatbelt mount is unavailable"));
         }
     }
-    require_program(&command.path, &admitted)?;
-    let profile = render_seatbelt_profile(&admitted)?;
+    let staged = require_program(&command.path, &admitted, build_hook)?;
+    let profile = render_profile(&admitted, staged.then_some(command.path.as_path()))?;
     let program = command
         .path
         .to_str()
@@ -332,13 +369,32 @@ fn require_backend() -> Result<(), SandboxError> {
     Ok(())
 }
 
-fn require_program(path: &Path, policy: &ValidatedPolicy) -> Result<(), SandboxError> {
-    let accessible = SYSTEM_READS
-        .iter()
-        .map(Path::new)
-        .chain(policy.read_paths().iter().map(PathBuf::as_path))
-        .chain(policy.write_paths().iter().map(PathBuf::as_path))
-        .any(|root| path.starts_with(root));
+/// Returns whether `path` runs under the pinned staging exception.
+fn require_program(
+    path: &Path,
+    policy: &ValidatedPolicy,
+    build_hook: Option<PinnedBuildHook<'_>>,
+) -> Result<bool, SandboxError> {
+    let staged = match build_hook {
+        Some(hook) => build_hook::admit(path, policy, hook)?,
+        None => false,
+    };
+    // The profile denies exec beneath every writable path, even one that is
+    // also covered by a read root. Fail before launch instead.
+    if !staged
+        && policy
+            .write_paths()
+            .iter()
+            .any(|write| path.starts_with(write))
+    {
+        return Err(denied("child executable is inside a writable sandbox path"));
+    }
+    let accessible = staged
+        || SYSTEM_READS
+            .iter()
+            .map(Path::new)
+            .chain(policy.read_paths().iter().map(PathBuf::as_path))
+            .any(|root| path.starts_with(root));
     if !accessible
         || policy
             .reserved_owner_paths()
@@ -353,7 +409,7 @@ fn require_program(path: &Path, policy: &ValidatedPolicy) -> Result<(), SandboxE
     if info.kind != FileKind::Regular || info.mode & 0o111 == 0 {
         return Err(denied("child executable is unavailable"));
     }
-    Ok(())
+    Ok(staged)
 }
 
 fn path_info(path: &Path) -> Result<FileInfo, SandboxError> {

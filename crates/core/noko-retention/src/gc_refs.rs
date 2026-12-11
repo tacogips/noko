@@ -34,7 +34,6 @@ pub async fn collect_refs(
         "for-each-ref".into(),
         "--format=%(refname)%00%(objectname)".into(),
         "refs/noko/handovers/".into(),
-        "refs/riela/handovers/".into(),
     ];
     let Ok(result) = runner.run(list, cancel.clone()).await else {
         report.unavailable = true;
@@ -89,9 +88,7 @@ fn command(project: &Path, git: &Path, clock: &dyn Clock) -> CommandSpec {
 }
 
 fn task_in_ref(name: &str) -> Option<&str> {
-    let suffix = name
-        .strip_prefix("refs/noko/handovers/")
-        .or_else(|| name.strip_prefix("refs/riela/handovers/"))?;
+    let suffix = name.strip_prefix("refs/noko/handovers/")?;
     let (task, handover) = suffix.split_once('/')?;
     if task.is_empty() || handover.is_empty() || handover.contains('/') {
         return None;

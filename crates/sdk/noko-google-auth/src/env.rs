@@ -13,17 +13,24 @@ pub enum EnvError {
     InvalidPath,
 }
 
-/// An identifier safe for use as a single path component.
+/// An identifier safe for use as a single path component and as an environment variable infix.
+///
+/// Only lowercase ASCII letters, digits and `-` are accepted, so distinct names never share a
+/// variable and never share a directory on a case-insensitive filesystem.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProfileName(String);
 impl ProfileName {
-    /// Validate an ASCII profile identifier.
+    /// Validate a profile identifier.
+    ///
+    /// # Errors
+    /// [`EnvError::InvalidProfile`] for an empty name, more than 128 bytes, or any other
+    /// character, including `_` and uppercase letters.
     pub fn parse(value: &str) -> Result<Self, EnvError> {
         if value.is_empty()
             || value.len() > 128
             || !value
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         {
             return Err(EnvError::InvalidProfile);
         }
@@ -32,6 +39,13 @@ impl ProfileName {
     /// Return the validated value.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+    /// The part of a variable name that binds a value to this profile.
+    pub(crate) fn env_infix(&self) -> String {
+        format!(
+            "CREDENTIAL_{}_",
+            self.0.to_ascii_uppercase().replace('-', "_")
+        )
     }
 }
 
@@ -262,14 +276,7 @@ fn resolve_product_value<'a>(
     suffix: &str,
 ) -> Result<Option<&'a str>, EnvError> {
     let names = product_names(product);
-    let component = profile
-        .map(|p| {
-            format!(
-                "CREDENTIAL_{}_",
-                p.as_str().to_ascii_uppercase().replace('-', "_")
-            )
-        })
-        .unwrap_or_default();
+    let component = profile.map(ProfileName::env_infix).unwrap_or_default();
     let canonical = format!("{}{component}{suffix}", names.canonical_prefix);
     let mut legacy = vec![format!("{}{component}{suffix}", names.legacy_prefix)];
     if matches!(

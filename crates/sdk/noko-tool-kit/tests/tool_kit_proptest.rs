@@ -34,9 +34,9 @@ proptest! {
         }
     }
     #[test]
-    fn forbidden_unbounded_patterns_are_rejected(prefix in "[a-z]{0,30}", suffix in "[a-z]{0,30}", op in prop_oneof![Just('*'), Just('+'), Just('{'), Just('}')]) {
+    fn quantified_literals_are_admitted(prefix in "[a-z]{1,30}", suffix in "[a-z]{0,30}", op in prop_oneof![Just("*"), Just("+"), Just("?"), Just("{1,3}")]) {
         let pattern = format!("{prefix}{op}{suffix}");
-        prop_assert!(validate_search_pattern(&pattern).is_err());
+        prop_assert!(validate_search_pattern(&pattern).is_ok());
     }
     #[test]
     fn diagnostics_keep_only_in_range_values(http in any::<u16>(), provider in any::<u32>()) {

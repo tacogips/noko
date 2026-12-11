@@ -42,7 +42,6 @@ impl AssetLocations {
             paths.push(dir.join("Web"));
             if let Some(parent) = dir.parent() {
                 paths.push(parent.join("share/noko/web"));
-                paths.push(parent.join("share/riela/web"));
             }
         }
         if let Some(dir) = &self.working_dir {

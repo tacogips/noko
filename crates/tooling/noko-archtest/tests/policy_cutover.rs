@@ -42,7 +42,7 @@ fn fixture(extra_package: bool, missing_expected: bool) -> TempDir {
     write(
         root,
         "testdata/audit/policy-allowlist.toml",
-        "[unsafe]\nexpected = ['noko-fsafe', 'noko-flock', 'noko-procrun']\nabsent = ['noko-plugin-apple', 'noko-desktop']\nreason = 'D26'\n",
+        "[unsafe]\nexpected = ['noko-fsafe', 'noko-flock', 'noko-procrun']\nabsent = ['noko-plugin-apple']\nreason = 'D26'\n",
     );
     dir
 }
@@ -111,7 +111,7 @@ fn allowlisted_legacy_word_is_accepted() {
     write(
         root,
         "testdata/audit/policy-allowlist.toml",
-        "[[entries]]\npath = 'src/lib.rs'\nword = 'kaiba'\nreason = 'reject list'\ndecision = 'D26'\n\n[unsafe]\nexpected = ['noko-fsafe', 'noko-flock', 'noko-procrun']\nabsent = ['noko-plugin-apple', 'noko-desktop']\nreason = 'D26'\n",
+        "[[entries]]\npath = 'src/lib.rs'\nword = 'kaiba'\nreason = 'reject list'\ndecision = 'D26'\n\n[unsafe]\nexpected = ['noko-fsafe', 'noko-flock', 'noko-procrun']\nabsent = ['noko-plugin-apple']\nreason = 'D26'\n",
     );
     let violations = check(root);
     assert!(violations.is_empty(), "{violations:#?}");
@@ -142,7 +142,7 @@ fn mismatched_unsafe_policy_is_rejected() {
     write(
         dir.path(),
         path,
-        "[unsafe]\nexpected = ['noko-fsafe', 'noko-flock']\nabsent = ['noko-plugin-apple', 'noko-desktop']\nreason = 'D26'\n",
+        "[unsafe]\nexpected = ['noko-fsafe', 'noko-flock']\nabsent = ['noko-plugin-apple']\nreason = 'D26'\n",
     );
     let violations = check(dir.path());
     assert!(
@@ -185,7 +185,7 @@ fn production_legacy_name_and_stale_exception_are_rejected() {
     write(
         root,
         "testdata/audit/policy-allowlist.toml",
-        "[[entries]]\npath = 'src/missing.rs'\nword = 'monja'\nreason = 'compatibility'\ndecision = 'D26'\n\n[unsafe]\nexpected = ['noko-fsafe', 'noko-flock', 'noko-procrun']\nabsent = ['noko-plugin-apple', 'noko-desktop']\nreason = 'D26'\n",
+        "[[entries]]\npath = 'src/missing.rs'\nword = 'monja'\nreason = 'compatibility'\ndecision = 'D26'\n\n[unsafe]\nexpected = ['noko-fsafe', 'noko-flock', 'noko-procrun']\nabsent = ['noko-plugin-apple']\nreason = 'D26'\n",
     );
     let violations = check(root);
     assert!(

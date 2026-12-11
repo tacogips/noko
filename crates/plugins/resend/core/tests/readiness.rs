@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, StatusCode, Uri, header};
-use noko_plugin_resend_core::transport::{ExecuteError, execute_read_once};
+use noko_plugin_resend_core::transport::{ExecuteError, Network, execute_read_once_on};
 use serde::{Deserialize, de::IgnoredAny};
 use tokio_util::sync::CancellationToken;
 use wiremock::{
@@ -46,7 +46,7 @@ struct DomainList {
     data: Vec<IgnoredAny>,
 }
 
-async fn probe_domains(uri: Uri, api_key: &str) -> Result<(), ProbeError> {
+async fn probe_domains(network: Network, uri: Uri, api_key: &str) -> Result<(), ProbeError> {
     if api_key.is_empty() || !api_key.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(ProbeError::InvalidCredential);
     }
@@ -66,7 +66,7 @@ async fn probe_domains(uri: Uri, api_key: &str) -> Result<(), ProbeError> {
     let _cancel_on_drop = cancel.clone().drop_guard();
     let response = tokio::time::timeout(
         DEADLINE,
-        execute_read_once(request, &cancel, MAX_BODY_BYTES),
+        execute_read_once_on(network, request, &cancel, MAX_BODY_BYTES),
     )
     .await
     .map_err(|_| ProbeError::TimedOut)?
@@ -115,7 +115,10 @@ async fn offline_domain_readiness_checks_invented_paginated_shape() {
         .mount(&server)
         .await;
 
-    assert_eq!(probe_domains(mock_uri(&server), MOCK_KEY).await, Ok(()));
+    assert_eq!(
+        probe_domains(Network::LoopbackFixture, mock_uri(&server), MOCK_KEY).await,
+        Ok(())
+    );
 }
 
 #[tokio::test]
@@ -133,7 +136,7 @@ async fn offline_readiness_never_retries_or_follows_redirects() {
             .await;
 
         assert_eq!(
-            probe_domains(mock_uri(&server), MOCK_KEY).await,
+            probe_domains(Network::LoopbackFixture, mock_uri(&server), MOCK_KEY).await,
             Err(ProbeError::Status(StatusCode::from_u16(status).unwrap()))
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
@@ -161,7 +164,7 @@ async fn offline_readiness_checks_response_shape_and_keeps_body_bounded() {
             .await;
 
         assert_eq!(
-            probe_domains(mock_uri(&server), MOCK_KEY).await,
+            probe_domains(Network::LoopbackFixture, mock_uri(&server), MOCK_KEY).await,
             Err(expected)
         );
     }
@@ -182,7 +185,7 @@ async fn live_resend_readiness_smoke() {
     let uri = LIVE_DOMAINS
         .parse()
         .expect("fixed Resend readiness endpoint");
-    match probe_domains(uri, api_key.as_str()).await {
+    match probe_domains(Network::Public, uri, api_key.as_str()).await {
         Ok(()) => {}
         Err(ProbeError::InvalidCredential) => {
             panic!("NOKO_TEST_RESEND_API_KEY must contain a nonempty API key");

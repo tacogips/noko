@@ -13,7 +13,8 @@ use noko_graphql::{
 };
 use noko_server::{
     AuthenticatedPrincipal, ConnectionLimits, HTTP_MAX_HEADER_BYTES, HttpApplication,
-    PluginAuthentication, PrincipalSources, ServerAdmission, ServerIdentity, bind_address, serve,
+    PluginAuthentication, PrincipalSourceError, PrincipalSources, ServerAdmission, ServerIdentity,
+    bind_address, serve,
 };
 use serde_json::{Value, json};
 use std::{
@@ -55,25 +56,31 @@ impl PrincipalSources for Sources {
         }
     }
 
-    async fn client_token(&self, bearer: &str) -> Option<AuthenticatedPrincipal> {
+    async fn client_token(
+        &self,
+        bearer: &str,
+    ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError> {
         self.client_calls.fetch_add(1, Ordering::Relaxed);
-        (bearer == "read-fixture").then(|| AuthenticatedPrincipal {
+        Ok((bearer == "read-fixture").then(|| AuthenticatedPrincipal {
             id: "client-fixture".into(),
             scope: Scope::Read,
             authoring: false,
-        })
+        }))
     }
 
-    async fn browser_session(&self, headers: &HeaderMap) -> Option<AuthenticatedPrincipal> {
+    async fn browser_session(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError> {
         self.browser_calls.fetch_add(1, Ordering::Relaxed);
-        (headers
+        Ok((headers
             .get(header::COOKIE)
             .is_some_and(|value| value == "session=fixture"))
         .then(|| AuthenticatedPrincipal {
             id: "browser-fixture".into(),
             scope: Scope::Read,
             authoring: false,
-        })
+        }))
     }
 }
 

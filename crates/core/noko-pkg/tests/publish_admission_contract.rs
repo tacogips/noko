@@ -163,6 +163,7 @@ async fn manifestless_dry_run_returns_the_independent_digest_without_writes() {
         &NoTransport,
         &GitEnvironment::default(),
         &NoTransport,
+        &CancellationToken::new(),
     )
     .await
     .unwrap();
@@ -184,6 +185,7 @@ async fn manifestless_live_writes_verified_current_manifest_only_to_distribution
         &NoTransport,
         &GitEnvironment::default(),
         &NoTransport,
+        &CancellationToken::new(),
     )
     .await
     .unwrap();
@@ -282,7 +284,7 @@ async fn remote_mismatch_or_multiple_push_origins_is_sanitized_and_denied_before
         let env = GitEnvironment { noko_git_executable: Some(executable.into_os_string()), ..Default::default() };
         let git = OriginGit { fetch, push, calls: Mutex::new(Vec::new()) };
         let before = snapshot(&fixture.root);
-        let error = publish(&fixture.request, &clock(), &git, &env, &NoTransport).await.unwrap_err();
+        let error = publish(&fixture.request, &clock(), &git, &env, &NoTransport, &CancellationToken::new()).await.unwrap_err();
         assert!(matches!(error, PublishError::DestinationMismatch));
         let shown = format!("{error:?}: {error}");
         assert!(!shown.contains(SECRET_MARKER));
@@ -429,6 +431,7 @@ async fn publication_never_recursively_deletes_independently_changed_trees() {
                 &NoTransport,
                 &GitEnvironment::default(),
                 &NoTransport,
+                &CancellationToken::new(),
             )
             .await
             .unwrap();
@@ -447,7 +450,15 @@ async fn publication_never_recursively_deletes_independently_changed_trees() {
             noko_git_executable: Some(executable.into_os_string()),
             ..Default::default()
         };
-        let result = publish(&fixture.request, &clock(), &runner, &env, &NoTransport).await;
+        let result = publish(
+            &fixture.request,
+            &clock(),
+            &runner,
+            &env,
+            &NoTransport,
+            &CancellationToken::new(),
+        )
+        .await;
         let (path, inode) = runner.affected.into_inner().unwrap().unwrap();
         assert_eq!(
             inode_and_bytes(&path),
@@ -493,7 +504,15 @@ async fn post_push_projection_preserves_leaf_and_staging_substitutions() {
             noko_git_executable: Some(executable.into_os_string()),
             ..Default::default()
         };
-        let result = publish(&fixture.request, &clock(), &runner, &env, &NoTransport).await;
+        let result = publish(
+            &fixture.request,
+            &clock(),
+            &runner,
+            &env,
+            &NoTransport,
+            &CancellationToken::new(),
+        )
+        .await;
         let (path, inode) = runner.affected.into_inner().unwrap().unwrap();
         assert_eq!(
             inode_and_bytes(&path),
@@ -525,6 +544,7 @@ async fn no_force_admission_preserves_a_trusted_record_with_no_package() {
         &NoTransport,
         &GitEnvironment::default(),
         &NoTransport,
+        &CancellationToken::new(),
     )
     .await;
     assert!(matches!(

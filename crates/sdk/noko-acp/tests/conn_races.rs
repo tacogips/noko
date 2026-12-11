@@ -122,10 +122,38 @@ async fn silent_peer_cancellation_finishes_without_closing_connection() {
         _ = &mut call => panic!("call completed before request"),
     }
     cancel.cancel();
-    let result = tokio::time::timeout(Duration::from_secs(1), call)
+    // Bounded by the production cancel grace (`CANCEL_SETTLE_GRACE`, 5s).
+    let result = tokio::time::timeout(Duration::from_secs(10), call)
         .await
         .unwrap();
     assert_eq!(result.unwrap_err().code, -32800);
     caller.notify("still-open", json!({})).unwrap();
     caller.close().await;
+}
+
+/// Exercises the production grace period through the public constructor: a peer
+/// that never answers (and ignores any cancel request) cannot hang the caller.
+#[tokio::test]
+async fn cancelled_call_returns_when_peer_never_answers() {
+    async fn run(dialect: Dialect) {
+        let (a, b) = new_memory_pipe(4);
+        let handler = Arc::new(Handler {
+            admitted: Arc::new(Notify::new()),
+            protocol_error: false,
+        });
+        let caller = Conn::new(Arc::new(a), dialect, handler, None);
+        let cancel = CancellationToken::new();
+        let call = caller.call(&cancel, "wait", json!({}));
+        let drive = async {
+            b.read_line().await.unwrap().unwrap();
+            cancel.cancel();
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(call, drive) })
+                .await
+                .expect("cancelled call hung");
+        assert_eq!(result.unwrap_err().code, -32800);
+        caller.close().await;
+    }
+    tokio::join!(run(Dialect::acp()), run(Dialect::codex_app_server()));
 }

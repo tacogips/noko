@@ -312,7 +312,9 @@ mod composition_mocks {
         routine::RoutineProvider,
     };
     use noko_plugin::invocation::{InvocationId, PluginInvocationRegistry};
-    use noko_server::{AuthenticatedPrincipal, PluginAuthentication, PrincipalSources};
+    use noko_server::{
+        AuthenticatedPrincipal, PluginAuthentication, PrincipalSourceError, PrincipalSources,
+    };
 
     use serde_json::Value;
     use std::sync::{
@@ -449,24 +451,30 @@ mod composition_mocks {
         async fn plugin_token(&self, _: &str) -> PluginAuthentication {
             PluginAuthentication::Unrecognized
         }
-        async fn client_token(&self, token: &str) -> Option<AuthenticatedPrincipal> {
+        async fn client_token(
+            &self,
+            token: &str,
+        ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError> {
             let scope = match token {
                 "operate" => Scope::Operate,
                 "read" => Scope::Read,
-                _ => return None,
+                _ => return Ok(None),
             };
-            Some(AuthenticatedPrincipal {
+            Ok(Some(AuthenticatedPrincipal {
                 id: "fixture".into(),
                 scope,
                 authoring: false,
-            })
+            }))
         }
-        async fn browser_session(&self, _: &HeaderMap) -> Option<AuthenticatedPrincipal> {
-            Some(AuthenticatedPrincipal {
+        async fn browser_session(
+            &self,
+            _: &HeaderMap,
+        ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError> {
+            Ok(Some(AuthenticatedPrincipal {
                 id: "browser".into(),
                 scope: Scope::Operate,
                 authoring: false,
-            })
+            }))
         }
     }
 

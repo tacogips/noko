@@ -744,3 +744,90 @@ fn plugin_manifest_description_wording() {
         RuleId::GatewayBan
     ));
 }
+
+#[test]
+fn lower_layers_may_not_depend_on_app_or_tui() {
+    // `crates/tui` does not exist yet, so the graph is synthetic.
+    for source in [
+        "crates/plugins/example/core",
+        "crates/core/example",
+        "crates/services/example",
+    ] {
+        for target in ["crates/app/target", "crates/tui/target"] {
+            let graph = WorkspaceGraph::new(vec![
+                package("source", source, &["target"]),
+                package("target", target, &[]),
+            ]);
+            // Exactly one report per edge: plugins into app keep their
+            // existing coupling rule.
+            let expected =
+                if source.starts_with("crates/plugins") && target.starts_with("crates/app") {
+                    RuleId::PluginCoupling
+                } else {
+                    RuleId::LayerBoundary
+                };
+            let violations = rules::check_graph(&graph);
+            assert_eq!(violations.len(), 1, "{source} -> {target}: {violations:?}");
+            assert_eq!(violations[0].rule, expected, "{source} -> {target}");
+            assert_eq!(violations[0].path, Path::new(source));
+            assert_eq!(violations[0].message, "source may not depend on target");
+        }
+    }
+}
+
+#[test]
+fn presentation_layers_may_depend_downwards_and_on_each_other() {
+    for (source, target) in [
+        ("crates/app/source", "crates/core/target"),
+        ("crates/app/source", "crates/services/target"),
+        ("crates/tui/source", "crates/app/target"),
+        ("crates/tui/source", "crates/services/target"),
+        ("bins/source", "crates/tui/target"),
+        ("crates/services/source", "crates/core/target"),
+        ("crates/core/source", "crates/application/target"),
+    ] {
+        let graph = WorkspaceGraph::new(vec![
+            package("source", source, &["target"]),
+            package("target", target, &[]),
+        ]);
+        let violations = rules::check_graph(&graph);
+        assert!(
+            !has(&violations, RuleId::LayerBoundary),
+            "{source} -> {target}: {violations:?}"
+        );
+    }
+}
+
+#[test]
+fn the_only_layer_exemption_is_exact_and_still_needed() {
+    let events = "crates/services/noko-events";
+    let app = "crates/app/noko-app-core";
+    for (source, target, exempt) in [
+        (events, app, true),
+        (events, "crates/app/other", false),
+        (events, "crates/tui/noko-app-core", false),
+        ("crates/services/other", app, false),
+        ("crates/core/noko-events", app, false),
+    ] {
+        let graph = WorkspaceGraph::new(vec![
+            package("source", source, &["target"]),
+            package("target", target, &[]),
+        ]);
+        assert_eq!(
+            has(&rules::check_graph(&graph), RuleId::LayerBoundary),
+            !exempt,
+            "{source} -> {target}"
+        );
+    }
+    // Remove the exemption together with the dependency it covers.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap();
+    let graph = WorkspaceGraph::load(root).unwrap();
+    assert!(
+        graph.packages.iter().any(|p| p.path == Path::new(events)
+            && p.dependencies.iter().any(|name| name == "noko-app-core")),
+        "stale layer boundary exemption"
+    );
+}

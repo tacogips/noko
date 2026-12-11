@@ -103,6 +103,12 @@ pub fn verify_signature(input: &VerifyInput<'_>) -> Result<(), VerifyError> {
         Err(VerifyError::InvalidSignature)
     }
 }
+const SCHEMA_READY: &str = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'replay_expires_at')";
+const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS replay (source_id TEXT NOT NULL, replay_id TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(source_id, replay_id))";
+/// Keeps expiry pruning from scanning the whole replay table per delivery.
+const CREATE_EXPIRY_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS replay_expires_at ON replay(expires_at)";
+
 /// Verify and atomically record a replay identity in the shared SQLite store.
 pub fn verify_and_record(
     input: &VerifyInput<'_>,
@@ -156,13 +162,29 @@ pub fn verify_and_record(
         CancellationToken::new(),
     )?;
     db.with_transaction(TransactionBehavior::Immediate, |tx| {
-        tx.execute("CREATE TABLE IF NOT EXISTS replay (source_id TEXT NOT NULL, replay_id TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(source_id, replay_id))", [])?;
+        // The index is created last, so its presence proves the schema is complete.
+        let ready: bool = tx.query_row(SCHEMA_READY, [], |row| row.get(0))?;
+        if !ready {
+            tx.execute(CREATE_TABLE, [])?;
+            tx.execute(CREATE_EXPIRY_INDEX, [])?;
+        }
         tx.execute("DELETE FROM replay WHERE expires_at < ?1", [input.now])?;
-        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM replay WHERE source_id = ?1 AND replay_id = ?2)", (source_id, &replay_id), |row| row.get(0))?;
-        if exists { return Err(VerifyError::ReplayDetected); }
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replay WHERE source_id = ?1 AND replay_id = ?2)",
+            (source_id, &replay_id),
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Err(VerifyError::ReplayDetected);
+        }
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM replay", [], |row| row.get(0))?;
-        if u128::try_from(count).unwrap_or(u128::MAX) >= max_capacity as u128 { return Err(VerifyError::ReplayCacheSaturated); }
-        tx.execute("INSERT INTO replay (source_id, replay_id, expires_at) VALUES (?1, ?2, ?3)", (source_id, &replay_id, expiration))?;
+        if u128::try_from(count).unwrap_or(u128::MAX) >= max_capacity as u128 {
+            return Err(VerifyError::ReplayCacheSaturated);
+        }
+        tx.execute(
+            "INSERT INTO replay (source_id, replay_id, expires_at) VALUES (?1, ?2, ?3)",
+            (source_id, &replay_id, expiration),
+        )?;
         Ok(())
     })
 }
@@ -253,6 +275,49 @@ mod tests {
             Err(VerifyError::ReplayCacheSaturated)
         );
     }
+    /// Schema generation counter and the plan used to prune expired entries.
+    fn schema_state(path: &Path) -> (i64, String) {
+        let db = rusqlite::Connection::open(path).unwrap();
+        let version = db
+            .query_row("PRAGMA schema_version", [], |row| row.get(0))
+            .unwrap();
+        let plan = db
+            .query_row(
+                "EXPLAIN QUERY PLAN DELETE FROM replay WHERE expires_at < 0",
+                [],
+                |row| row.get(3),
+            )
+            .unwrap();
+        (version, plan)
+    }
+
+    #[test]
+    fn expiry_is_indexed_and_schema_is_created_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay.sqlite3");
+        // A store written before the index existed is upgraded in place.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(CREATE_TABLE, [])
+            .unwrap();
+        let msg = SignedMessage {
+            delivery_id: Some("id"),
+            timestamp: 100,
+            body: b"body",
+        };
+        let mac = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, b"secret"),
+            &encode_signed_message(SignatureProfile::SvixV1, &msg).unwrap(),
+        );
+        let sigs = [("v1", mac.as_ref())];
+        let inp = signed(SignatureProfile::SvixV1, msg, &sigs);
+        assert_eq!(verify_and_record(&inp, "a", &path, 20, 10), Ok(()));
+        let (version, plan) = schema_state(&path);
+        assert!(plan.contains("replay_expires_at"), "{plan}");
+        assert_eq!(verify_and_record(&inp, "b", &path, 20, 10), Ok(()));
+        assert_eq!(schema_state(&path).0, version);
+    }
+
     #[test]
     fn corrupt_store_fails_closed() {
         let dir = tempfile::tempdir().unwrap();

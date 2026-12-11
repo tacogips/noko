@@ -107,6 +107,9 @@ pub struct MemoryRecordContext {
 
 /// A successful or failed node outcome to record.
 #[derive(Clone, Debug, PartialEq)]
+// gpui enables serde_json/preserve_order under workspace feature unification,
+// which enlarges `Value`; the variant sizes are not a hot-path concern.
+#[allow(clippy::large_enum_variant)]
 pub enum MemoryOutboxOutcome {
     Succeeded {
         output: Value,

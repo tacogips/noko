@@ -85,7 +85,13 @@ impl InteractiveChild {
             let Some(pid) = self.pid else {
                 return Ok(());
             };
-            crate::proctree::terminate(pid, crate::TerminationProfile::TerminateGroup, grace).await;
+            crate::proctree::terminate(
+                &mut self.child,
+                pid,
+                crate::TerminationProfile::TerminateGroup,
+                grace,
+            )
+            .await;
             self.child.wait().await.map_err(ProcrunError::Io)?;
             crate::proctree::barrier(pid).await?;
             self.pid = None;

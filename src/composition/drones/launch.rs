@@ -640,7 +640,7 @@ async fn forward_event(
             if matches!(
                 outcome,
                 WatchdogOutcome::Rerun
-                    | WatchdogOutcome::HandoverRestart
+                    | WatchdogOutcome::HandoverRestart { .. }
                     | WatchdogOutcome::FailStalled
             ) {
                 *stalled = true;

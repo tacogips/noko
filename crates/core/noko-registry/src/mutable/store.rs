@@ -153,6 +153,9 @@ impl MutableRegistry {
             active,
         )
     }
+    pub(crate) fn temporary_directory(&self) -> &Path {
+        &self.temporary
+    }
     pub(crate) fn origin(&self, name: &str) -> String {
         let locator = self.directory.join(name);
         OriginId::derive(

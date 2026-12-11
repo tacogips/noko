@@ -86,11 +86,7 @@ impl PasskeyService {
                 .iter_mut()
                 .find(|key| !key.revoked && key.id == credential_id)
                 .ok_or(PasskeyError::Unauthorized)?;
-            let expected_handle = key
-                .legacy_user_handle
-                .as_ref()
-                .map_or_else(|| user.id.as_bytes().as_slice(), <[u8; 32]>::as_slice);
-            if response.get_user_unique_id() != Some(expected_handle) {
+            if response.get_user_unique_id() != Some(user.id.as_bytes().as_slice()) {
                 return Err(PasskeyError::Unauthorized);
             }
             let credential: Credential = key.key.clone().into();

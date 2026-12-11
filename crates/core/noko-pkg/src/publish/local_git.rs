@@ -1,15 +1,17 @@
 use std::path::{Path, PathBuf};
 
 use noko_procrun::ProcessRunner;
+use tokio_util::sync::CancellationToken;
 
 use super::{PublishError, PublishRequest};
-use crate::github::{GitEnvironment, git_executable, run_git};
+use crate::github::{GitEnvironment, GitHubError, git_executable, run_git};
 use crate::index::{PublicationRecord, package_filesystem_key};
 
 pub(super) async fn prepare(
     request: &PublishRequest,
     runner: &dyn ProcessRunner,
     environment: &GitEnvironment,
+    cancel: &CancellationToken,
 ) -> Result<PathBuf, PublishError> {
     let branch = &request.branch;
     if branch.is_empty()
@@ -41,6 +43,7 @@ pub(super) async fn prepare(
             "status".into(),
             "--porcelain".into(),
         ],
+        cancel,
     )
     .await?;
     if !status.stdout.is_empty() {
@@ -58,6 +61,7 @@ pub(super) async fn prepare(
             "--quiet".into(),
             format!("refs/heads/{branch}"),
         ],
+        cancel,
     )
     .await
     .is_ok();
@@ -66,7 +70,14 @@ pub(super) async fn prepare(
         args.push("-b".into());
     }
     args.push(branch.clone());
-    run_git(runner, &executable, &request.working_directory, args).await?;
+    run_git(
+        runner,
+        &executable,
+        &request.working_directory,
+        args,
+        cancel,
+    )
+    .await?;
     Ok(executable)
 }
 
@@ -75,6 +86,7 @@ pub(super) async fn finish(
     runner: &dyn ProcessRunner,
     executable: &Path,
     publication: &PublicationRecord,
+    cancel: &CancellationToken,
 ) -> Result<String, PublishError> {
     let checkout = request
         .registry_root
@@ -96,6 +108,7 @@ pub(super) async fn finish(
             format!("registry/{key}.json"),
             "registry-index.json".into(),
         ],
+        cancel,
     )
     .await?;
     run_git(
@@ -111,6 +124,7 @@ pub(super) async fn finish(
             "-m".into(),
             format!("Publish {key}"),
         ],
+        cancel,
     )
     .await?;
     let revision = run_git(
@@ -123,6 +137,7 @@ pub(super) async fn finish(
             "rev-parse".into(),
             "HEAD".into(),
         ],
+        cancel,
     )
     .await?;
     let sha = String::from_utf8(revision.stdout)
@@ -143,10 +158,13 @@ pub(super) async fn finish(
             "--all".into(),
             "origin".into(),
         ],
+        cancel,
     )
     .await;
     let destination = match &origin {
         Ok(output) => std::str::from_utf8(&output.stdout).ok(),
+        // Cancellation is not a missing origin and must not select a fallback.
+        Err(GitHubError::Cancelled) => return Err(GitHubError::Cancelled.into()),
         Err(_) => request.registry_url.as_deref(),
     };
     if let Some(value) = destination {
@@ -170,6 +188,7 @@ pub(super) async fn finish(
                     value.into(),
                     format!("HEAD:refs/heads/{}", request.branch),
                 ],
+                cancel,
             )
             .await?;
         }

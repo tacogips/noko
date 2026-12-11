@@ -24,7 +24,7 @@ pub use serving_admission::formal_hooks;
 
 pub use application::{
     AdditionalRequest, AdditionalRoutes, AuthenticatedPrincipal, BootstrapSource, HttpApplication,
-    PluginAuthentication, PrincipalSources, ServerAdmission,
+    PluginAuthentication, PrincipalSourceError, PrincipalSources, ServerAdmission,
 };
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 pub use identity::{SERVER_ID_HEADER, ServerIdentity, ServerIdentityError};
@@ -359,6 +359,7 @@ pub fn admit<'a>(
         one(headers, "origin").map_err(|_| bad(StatusCode::FORBIDDEN, "invalid_origin"))?;
     let csrf =
         one(headers, "x-noko-csrf").map_err(|_| bad(StatusCode::FORBIDDEN, "invalid_csrf"))?;
+    // Riela browser clients still send the x-riela-* names (D-P11-RIELA-COMPAT).
     let legacy =
         one(headers, "x-riela-csrf").map_err(|_| bad(StatusCode::FORBIDDEN, "invalid_csrf"))?;
     if csrf.is_some() && legacy.is_some() {

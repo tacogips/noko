@@ -1,6 +1,8 @@
 //! Confined subprocess handoff for admitted plugin entries.
 
 mod action;
+#[cfg(all(test, unix))]
+mod authorized_scope_tests;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod authorized_tests;
 mod command;

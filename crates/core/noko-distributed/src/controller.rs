@@ -3,7 +3,7 @@ use crate::{
     artifact::materialize_authorized,
     fence::{self, CompletionDecision, FenceError, StopDecision},
     model::{Job, JobEvent, JobOutcome, JobRequest, JobResult, JobStatus, Lease, LeaseCredentials},
-    store::{SnapshotStore, StoreLock, archive_eligible, validate_capacity},
+    store::{MAX_LEASED_JOBS, SnapshotStore, StoreLock, archive_eligible, validate_capacity},
 };
 use chrono::Duration;
 use noko_clock::Clock;
@@ -459,15 +459,18 @@ impl FileJobController {
             for job in s.jobs.values_mut() {
                 fence::expire(job, now);
             }
-            if s.jobs
+            let leased: Vec<&Job> = s
+                .jobs
                 .values()
-                .filter(|j| {
-                    j.status == JobStatus::Leased
-                        && j.lease.as_ref().is_some_and(|l| l.worker_id == worker_id)
-                })
-                .count()
-                >= reg.capacity as usize
-            {
+                .filter(|j| j.status == JobStatus::Leased)
+                .collect();
+            let held_by_worker = leased
+                .iter()
+                .filter(|j| j.lease.as_ref().is_some_and(|l| l.worker_id == worker_id))
+                .count();
+            // A full store is back-pressure, not an error: leasing one more would
+            // fail `validate_capacity` and stop an otherwise healthy worker.
+            if leased.len() >= MAX_LEASED_JOBS || held_by_worker >= reg.capacity as usize {
                 return Ok(None);
             }
             let mut invalid_expiry = false;

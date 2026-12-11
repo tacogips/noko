@@ -11,7 +11,8 @@ pub(super) fn check(root: &Path, policy: &UnsafePolicy) -> anyhow::Result<Vec<Ar
         "noko-desktop",
     ];
     const EXPECTED: [&str; 3] = ["noko-fsafe", "noko-flock", "noko-procrun"];
-    const ABSENT: [&str; 2] = ["noko-plugin-apple", "noko-desktop"];
+    // noko-desktop is present again (main's GPUI prototype) and inherits forbid.
+    const ABSENT: [&str; 1] = ["noko-plugin-apple"];
     let metadata = cargo_metadata::MetadataCommand::new()
         .manifest_path(root.join("Cargo.toml"))
         .no_deps()

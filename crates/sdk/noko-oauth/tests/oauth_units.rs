@@ -67,7 +67,7 @@ fn codec_examples() {
             },
             QueryItem {
                 key: "plus".into(),
-                value: Some("+".into())
+                value: Some(" ".into())
             }
         ]
     );

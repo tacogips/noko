@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use http::{Method, Request};
+use noko_plugin_resend_core::transport::Network;
 use tokio_util::sync::CancellationToken;
 
 /// A command and its HTTP endpoint. Templates contain positional placeholders.
@@ -40,6 +41,18 @@ pub async fn run(
 
 /// Run with an optional prebuilt upload body.
 pub async fn run_with_body(
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    operations: &[Operation],
+    override_body: Option<(Vec<u8>, String)>,
+) -> Output {
+    run_on(Network::Public, args, env, operations, override_body).await
+}
+
+/// [`run_with_body`] with a code-selected destination class for offline fixtures.
+#[doc(hidden)]
+pub async fn run_on(
+    network: Network,
     args: &[String],
     env: &BTreeMap<String, String>,
     operations: &[Operation],
@@ -242,7 +255,8 @@ pub async fn run_with_body(
         Ok(request) => request,
         Err(_) => return failure("Invalid request"),
     };
-    let response = match noko_plugin_resend_core::transport::execute(
+    let response = match noko_plugin_resend_core::transport::execute_on(
+        network,
         request,
         &cancel,
         8 * 1024 * 1024,

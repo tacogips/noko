@@ -45,3 +45,18 @@ fn partial_and_corrupt_entries_fail_closed() {
     std::fs::write(generation.join("extra"), b"x").unwrap();
     assert!(journal.read().is_err());
 }
+#[test]
+fn read_ignores_staging_directories_without_deleting_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = store(dir.path());
+    let preparing = json!({"phase":"preparing", "verification":null, "diagnostics":[]});
+    journal.append(&preparing, || Ok(())).unwrap();
+    let staging = dir.path().join(".tmp-in-flight");
+    std::fs::create_dir(&staging).unwrap();
+    std::fs::write(staging.join("record.json"), b"partial").unwrap();
+    assert_eq!(journal.read().unwrap(), vec![preparing]);
+    assert_eq!(
+        std::fs::read(staging.join("record.json")).unwrap(),
+        b"partial"
+    );
+}

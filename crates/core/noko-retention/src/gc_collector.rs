@@ -58,59 +58,37 @@ impl Collector {
         cancel: &CancellationToken,
         report: &mut GCReport,
     ) {
-        let mut stores = Vec::new();
-        let mut databases = Vec::new();
-        let mut invalid = false;
-        for name in [".noko", ".riela"] {
-            let path = base.join(name);
-            match std::fs::symlink_metadata(&path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => {
-                    invalid = true;
-                    report.skipped.push(path.display().to_string());
-                    continue;
-                }
-                Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
-                    invalid = true;
-                    report.skipped.push(path.display().to_string());
-                    continue;
-                }
-                Ok(_) => (),
-            }
-            match Root::open(&path, true, None) {
-                Ok(root) => {
-                    let aged = collect_aged(&root, self.cutoff_ns);
-                    report
-                        .removed
-                        .extend(aged.removed.into_iter().map(|p| format!("{name}/{p}")));
-                    report
-                        .skipped
-                        .extend(aged.skipped.into_iter().map(|p| format!("{name}/{p}")));
-                    databases.push(path.join("runtime-message-log.sqlite"));
-                    stores.push((name, root));
-                }
-                Err(_) => {
-                    invalid = true;
-                    report.skipped.push(path.display().to_string());
-                }
+        const STORE: &str = ".noko";
+        let path = base.join(STORE);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => (),
+            Ok(_) | Err(_) => {
+                report.skipped.push(path.display().to_string());
+                return;
             }
         }
-        if invalid || stores.is_empty() {
+        let Ok(root) = Root::open(&path, true, None) else {
+            report.skipped.push(path.display().to_string());
             return;
-        }
-        for (name, root) in &stores {
-            let handovers = collect_handovers(root, &databases);
-            if handovers.database_unavailable {
-                invalid = true;
-            }
-            report
-                .removed
-                .extend(handovers.removed.into_iter().map(|p| format!("{name}/{p}")));
-            report
-                .skipped
-                .extend(handovers.skipped.into_iter().map(|p| format!("{name}/{p}")));
-        }
-        if project && !invalid {
+        };
+        let prefixed = |entry: String| format!("{STORE}/{entry}");
+        let aged = collect_aged(&root, self.cutoff_ns);
+        report
+            .removed
+            .extend(aged.removed.into_iter().map(prefixed));
+        report
+            .skipped
+            .extend(aged.skipped.into_iter().map(prefixed));
+        let databases = [path.join("runtime-message-log.sqlite")];
+        let handovers = collect_handovers(&root, &databases);
+        report
+            .removed
+            .extend(handovers.removed.into_iter().map(prefixed));
+        report
+            .skipped
+            .extend(handovers.skipped.into_iter().map(prefixed));
+        if project && !handovers.database_unavailable {
             let refs = collect_refs(
                 base,
                 &self.git,

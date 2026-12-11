@@ -310,14 +310,7 @@ async fn remove(
     }
     let mut query = client(path, runtime, host, docker_host);
     query.deadline = deadline(Duration::from_secs(5));
-    query.args.extend([
-        "container".into(),
-        "ls".into(),
-        "--all".into(),
-        "--quiet".into(),
-        "--filter".into(),
-        format!("name={id}"),
-    ]);
+    query.args.extend(command::removal_query(runtime, id));
     let result = runner.run(query, CancellationToken::new()).await;
     if result.is_ok_and(|output| {
         output.exit_code == 0

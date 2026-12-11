@@ -105,6 +105,9 @@ pub struct TaskSnapshot {
 
 /// Latest host state, coalesced by the watch channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
+// gpui enables serde_json/preserve_order under workspace feature unification,
+// which enlarges `Value`; the variant sizes are not a hot-path concern.
+#[allow(clippy::large_enum_variant)]
 pub enum HostEvent {
     /// No host snapshot has yet been received.
     Connecting,

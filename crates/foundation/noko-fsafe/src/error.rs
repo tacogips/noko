@@ -25,6 +25,8 @@ pub enum FsafeError {
     HardLinked,
     #[error("file exceeds size limit")]
     TooLarge,
+    #[error("directory tree exceeds depth limit")]
+    DepthExceeded,
     #[error("operation is unsupported")]
     Unsupported,
     #[error("fault injected at {0:?}: {1}")]

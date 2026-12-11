@@ -93,11 +93,21 @@ impl AdditionalRoutes for TuiRoutes {
                 json!({"error":"unauthorized"}),
             ));
         };
-        let Some(principal) = self.principals.client_token(bearer).await else {
-            return Some(response(
-                StatusCode::UNAUTHORIZED,
-                json!({"error":"unauthorized"}),
-            ));
+        let principal = match self.principals.client_token(bearer).await {
+            Ok(Some(principal)) => principal,
+            Ok(None) => {
+                return Some(response(
+                    StatusCode::UNAUTHORIZED,
+                    json!({"error":"unauthorized"}),
+                ));
+            }
+            // The credential could not be checked; this is not a rejection.
+            Err(_) => {
+                return Some(response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error":"api_auth_unavailable"}),
+                ));
+            }
         };
         if !principal.scope.allows(noko_graphql::Scope::Admin) || principal.id.trim().is_empty() {
             return Some(response(
@@ -178,21 +188,27 @@ pub(in crate::composition::serve) mod tests {
         async fn plugin_token(&self, _: &str) -> PluginAuthentication {
             PluginAuthentication::Unrecognized
         }
-        async fn client_token(&self, token: &str) -> Option<AuthenticatedPrincipal> {
+        async fn client_token(
+            &self,
+            token: &str,
+        ) -> Result<Option<AuthenticatedPrincipal>, noko_server::PrincipalSourceError> {
             let scope = match token {
                 "synthetic-token" => noko_graphql::Scope::Admin,
                 "operate-token" => noko_graphql::Scope::Operate,
                 "read-token" => noko_graphql::Scope::Read,
-                _ => return None,
+                _ => return Ok(None),
             };
-            Some(AuthenticatedPrincipal {
+            Ok(Some(AuthenticatedPrincipal {
                 id: "test-client".into(),
                 scope,
                 authoring: false,
-            })
+            }))
         }
-        async fn browser_session(&self, _: &HeaderMap) -> Option<AuthenticatedPrincipal> {
-            None
+        async fn browser_session(
+            &self,
+            _: &HeaderMap,
+        ) -> Result<Option<AuthenticatedPrincipal>, noko_server::PrincipalSourceError> {
+            Ok(None)
         }
     }
     struct Next;

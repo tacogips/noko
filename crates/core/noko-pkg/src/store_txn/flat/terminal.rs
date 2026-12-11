@@ -197,7 +197,8 @@ mod tests {
         };
         let roots = TransactionRoots::new(&scope, &lock, LockSelector::Canonical)
             .with_skill_scope(skill_scope);
-        let skill = project.join("AGENTS.md");
+        fs::create_dir_all(project.join(".agents/skills/rules")).unwrap();
+        let skill = project.join(".agents/skills/rules/AGENTS.md");
         let old = b"standalone authored skill";
         fs::write(&skill, old).unwrap();
         let inode = fs::metadata(&skill).unwrap().ino();
@@ -239,8 +240,8 @@ mod tests {
                 },
                 Target {
                     kind: TargetKind::Skill,
-                    live_path: ".txn-skill/agents/AGENTS.md".into(),
-                    backup_path: format!(".txn-skill/agents/.noko-skill-backup-{id}/AGENTS.md"),
+                    live_path: ".txn-skill/agents/rules".into(),
+                    backup_path: format!(".txn-skill/agents/.noko-skill-backup-{id}/rules"),
                     before_digest: Some(digest(old)),
                     after_digest: Some(digest(b"retired skill stage")),
                 },

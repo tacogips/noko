@@ -130,8 +130,8 @@ fn worker_setup(
     executor.executor = Some(plugin.clone());
     let worker = WorkerLoop {
         controller: controller.clone(),
-        executor,
-        workspace_root: WorkerExecutor::open_workspace(path).unwrap(),
+        executor: Arc::new(executor),
+        workspace_root: Arc::new(WorkerExecutor::open_workspace(path).unwrap()),
         clock,
         worker_id: "worker".into(),
         capacity: 1,
@@ -260,21 +260,23 @@ async fn controller_cancellation_with_trailing_event_acknowledges_stop() {
     let (worker, controller, _, tx) = worker_setup(&path, clock.clone(), 2);
     enqueue(&controller).await;
     let cancel = CancellationToken::new();
-    let task = tokio::spawn(async move { worker.run(cancel).await });
+    let parent = cancel.clone();
+    let task = tokio::spawn(async move { worker.run(parent).await });
     wait_job(&controller, |j| {
         j.status == JobStatus::Leased && j.event_count >= 1
     })
     .await;
     controller.cancel("s/job").await.unwrap();
     tx.send(1).unwrap();
+    let job = wait_job(&controller, |j| j.stopped_at.is_some()).await;
+    assert_eq!(job.status, JobStatus::Cancelled);
+    assert!(!task.is_finished(), "stale lease must not end the worker");
+    cancel.cancel();
     tokio::time::timeout(Duration::from_secs(10), task)
         .await
         .unwrap()
         .unwrap()
-        .unwrap_err();
-    let job = controller.list_jobs().await.unwrap().remove(0);
-    assert_eq!(job.status, JobStatus::Cancelled);
-    assert!(job.stopped_at.is_some());
+        .unwrap();
 }
 
 #[tokio::test]
@@ -285,7 +287,8 @@ async fn controller_cancellation_with_streaming_plugin_acknowledges_stop() {
     let (worker, controller, plugin, tx) = worker_setup(&path, clock, 1);
     enqueue(&controller).await;
     let cancel = CancellationToken::new();
-    let task = tokio::spawn(async move { worker.run(cancel).await });
+    let parent = cancel.clone();
+    let task = tokio::spawn(async move { worker.run(parent).await });
     wait_job(&controller, |j| {
         j.status == JobStatus::Leased && j.event_count >= 1
     })
@@ -299,12 +302,56 @@ async fn controller_cancellation_with_streaming_plugin_acknowledges_stop() {
     tokio::task::yield_now().await;
     drop(guard);
     cancellation.await.unwrap().unwrap();
+    let job = wait_job(&controller, |j| j.stopped_at.is_some()).await;
+    assert_eq!(job.status, JobStatus::Cancelled);
+    assert!(!task.is_finished(), "stale lease must not end the worker");
+    cancel.cancel();
     tokio::time::timeout(Duration::from_secs(10), task)
         .await
         .unwrap()
         .unwrap()
-        .unwrap_err();
-    let job = controller.list_jobs().await.unwrap().remove(0);
-    assert_eq!(job.status, JobStatus::Cancelled);
-    assert!(job.stopped_at.is_some());
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stale_lease_on_one_job_does_not_stop_later_claims() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap();
+    let clock = Arc::new(FakeClock::new(chrono::Utc::now()));
+    let (worker, controller, _, tx) = worker_setup(&path, clock.clone(), 2);
+    enqueue(&controller).await;
+    let cancel = CancellationToken::new();
+    let parent = cancel.clone();
+    let task = tokio::spawn(async move { worker.run(parent).await });
+    wait_job(&controller, |j| {
+        j.status == JobStatus::Leased && j.event_count >= 1
+    })
+    .await;
+    controller.cancel("s/job").await.unwrap();
+    tx.send(1).unwrap();
+    wait_job(&controller, |j| j.stopped_at.is_some()).await;
+    controller.enqueue("s/next", JobRequest::Raw(json!({"kind":"plugin", "pluginId":"noko/read", "workspace":"work", "operationId":"two"}))).await.unwrap();
+    tx.send(2).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !controller
+            .list_jobs()
+            .await
+            .unwrap()
+            .iter()
+            .any(|j| j.id == "s/next" && j.status == JobStatus::Succeeded)
+        {
+            assert!(!task.is_finished(), "worker ended after a stale lease");
+            // Wake the idle claim loop, which sleeps on the injected clock.
+            clock.advance(Duration::from_millis(100));
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

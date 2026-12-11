@@ -537,3 +537,21 @@ fn only_podman_removal_skips_the_stop_timeout() {
         ["rm", "--force", "--volumes", "--time=0", "--", "node"]
     );
 }
+
+#[test]
+fn removal_verification_matches_only_the_exact_container_name() {
+    for (runtime, expected) in [
+        (ContainerRuntime::Docker, "name=^/noko-oci-0a1b$"),
+        // No leading slash: libpod container names do not carry one.
+        (ContainerRuntime::Podman, "name=^noko-oci-0a1b$"),
+    ] {
+        assert_eq!(
+            super::command::removal_query(runtime, "noko-oci-0a1b"),
+            ["container", "ls", "--all", "--quiet", "--filter", expected]
+        );
+    }
+    assert_eq!(
+        super::command::removal_query(ContainerRuntime::Podman, "a.b+c")[5],
+        r"name=^a\.b\+c$"
+    );
+}

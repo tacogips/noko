@@ -1,7 +1,17 @@
 #![forbid(unsafe_code)]
 
+use noko_plugin_resend_core::transport::Network;
+
 /// Execute commands permitted by this tier.
 pub async fn run(
+    args: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+) -> noko_plugin_resend_cli::Output {
+    run_on(Network::Public, args, env).await
+}
+
+async fn run_on(
+    network: Network,
     args: &[String],
     env: &std::collections::BTreeMap<String, String>,
 ) -> noko_plugin_resend_cli::Output {
@@ -93,7 +103,7 @@ pub async fn run(
             });
         }
     }
-    noko_plugin_resend_cli::run_with_body(&args, env, &operations, upload).await
+    noko_plugin_resend_cli::run_on(network, &args, env, &operations, upload).await
 }
 
 const MAX_CSV_BYTES: usize = 16 * 1024 * 1024;
@@ -258,12 +268,18 @@ mod tests {
             ("api-keys", "re_offline_fixture_issued_token"),
             ("webhooks", "whsec_offline_fixture_issued_key"),
         ] {
-            let out = run(&[resource.into(), "create".into()], &env).await;
+            let out = run_on(
+                Network::LoopbackFixture,
+                &[resource.into(), "create".into()],
+                &env,
+            )
+            .await;
             assert_eq!(out.code, 0);
             assert!(out.stdout.contains(issued));
             assert!(!out.stdout.contains("re_offline_fixture_input"));
             assert!(!out.stderr.contains(issued));
-            let out = run(
+            let out = run_on(
+                Network::LoopbackFixture,
                 &[resource.into(), "create".into(), "--redact-issued".into()],
                 &env,
             )
@@ -317,7 +333,7 @@ mod tests {
             "[]",
         ]
         .map(str::to_owned);
-        let out = run(&args, &env).await;
+        let out = run_on(Network::LoopbackFixture, &args, &env).await;
         assert_eq!(out.code, 0);
     }
 }

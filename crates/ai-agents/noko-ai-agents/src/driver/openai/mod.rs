@@ -1,5 +1,8 @@
 //! OpenAI Responses API driver and shared HTTP vendor session machinery.
 mod common;
+mod endpoint;
+mod events;
+mod history;
 use crate::core::{AgentError, SessionConfig};
 use crate::driver::httpturn::StreamingHttpTransport;
 use crate::executor::{BoxFuture, ClientHandle, Executor, Session};

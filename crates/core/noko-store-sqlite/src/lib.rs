@@ -37,6 +37,8 @@ pub use session::{OwnedSnapshotWithAdmission, SqliteStore};
 pub use tx::Tx;
 
 #[cfg(test)]
+mod session_diff_tests;
+#[cfg(test)]
 mod session_tests;
 
 pub mod git_lineage;

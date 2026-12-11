@@ -16,6 +16,9 @@ pub enum FlockError {
     WouldBlock,
     #[error("holder token is invalid")]
     InvalidHolder,
+    /// A holder asked to re-enter its own lock in the other mode; waiting could never succeed.
+    #[error("holder cannot re-enter a lock in a different mode")]
+    ModeConflict,
     #[error("file locking is unsupported")]
     Unsupported,
     #[error(transparent)]

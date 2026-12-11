@@ -23,8 +23,8 @@ impl Redactor {
     pub fn scrub_response(&self, input: &str) -> Result<String, RedactionFailure> {
         let mut patterns = Vec::new();
         for secret in &self.secrets {
-            patterns.push((secret.clone(), true));
-            if let Ok(json) = serde_json::to_string(secret) {
+            patterns.push((secret.as_str().to_owned(), true));
+            if let Ok(json) = serde_json::to_string(secret.as_str()) {
                 patterns.push((json[1..json.len() - 1].to_owned(), false));
             }
         }

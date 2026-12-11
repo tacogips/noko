@@ -1,5 +1,6 @@
 use crate::{
-    FaultPoint, FileInfo, FileKind, FsafeError, Root, TreeEntry, sys_unix, valid_component,
+    FaultPoint, FileInfo, FileKind, FsafeError, MAX_DIRECTORY_DEPTH, Root, TreeEntry, sys_unix,
+    valid_component,
 };
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,13 @@ pub(crate) fn entries(root: &Root) -> Result<Vec<String>, FsafeError> {
         names.sort();
         return Ok(names);
     }
+}
+/// Depth of a child directory of a directory at `depth`, refusing to exceed the limit.
+pub(crate) fn child_depth(depth: usize) -> Result<usize, FsafeError> {
+    if depth >= MAX_DIRECTORY_DEPTH {
+        return Err(FsafeError::DepthExceeded);
+    }
+    Ok(depth + 1)
 }
 fn inspect(root: &Root, name: &str) -> Result<FileInfo, FsafeError> {
     let stat = sys_unix::retry(|| fs::statat(&root.fd, name, AtFlags::SYMLINK_NOFOLLOW))
@@ -62,7 +70,12 @@ fn inspect(root: &Root, name: &str) -> Result<FileInfo, FsafeError> {
 impl Root {
     /// Inventory regular files and directories without traversing symbolic links.
     pub fn inventory(&self) -> Result<Vec<TreeEntry>, FsafeError> {
-        fn walk(root: &Root, prefix: &str, out: &mut Vec<TreeEntry>) -> Result<(), FsafeError> {
+        fn walk(
+            root: &Root,
+            prefix: &str,
+            depth: usize,
+            out: &mut Vec<TreeEntry>,
+        ) -> Result<(), FsafeError> {
             for name in entries(root)? {
                 let rel = if prefix.is_empty() {
                     name.clone()
@@ -83,37 +96,53 @@ impl Root {
                     info,
                 });
                 if info.kind == FileKind::Directory {
+                    let next = child_depth(depth)?;
                     let child = root.open_dir(&name)?;
                     if child.identity() != info.identity {
                         return Err(FsafeError::IdentityChanged);
                     }
-                    walk(&child, &rel, out)?;
+                    walk(&child, &rel, next, out)?;
                 }
             }
             Ok(())
         }
         let mut out = Vec::new();
-        walk(self, "", &mut out)?;
+        walk(self, "", 0, &mut out)?;
         Ok(out)
     }
     /// Inventory at most `limit + 1` entries, skipping individual entries that race.
-    /// Returns `None` when the limit is exceeded, including skipped entries.
+    /// Returns `None` when the limit is exceeded, including skipped entries. A tree that
+    /// is too deep is an error rather than a skipped entry.
     pub fn inventory_bounded(&self, limit: usize) -> Result<Option<Vec<TreeEntry>>, FsafeError> {
         fn walk(
             root: &Root,
             prefix: &str,
+            depth: usize,
             limit: usize,
             out: &mut Vec<TreeEntry>,
             seen: &mut usize,
         ) -> Result<(), FsafeError> {
-            let dir = sys_unix::retry(|| Dir::read_from(&root.fd))
-                .map_err(|e| sys_unix::error("read directory", prefix, e))?;
-            for entry in dir {
-                let entry = entry.map_err(|e| sys_unix::error("read directory", prefix, e))?;
-                let name = entry.file_name();
-                if name.to_bytes() == b"." || name.to_bytes() == b".." {
-                    continue;
+            // Read at most one name past the remaining budget, then close the stream so
+            // that recursion holds only one descriptor per level.
+            let names = {
+                let dir = sys_unix::retry(|| Dir::read_from(&root.fd))
+                    .map_err(|e| sys_unix::error("read directory", prefix, e))?;
+                let remaining = limit.saturating_sub(*seen);
+                let mut names = Vec::new();
+                for entry in dir {
+                    let entry = entry.map_err(|e| sys_unix::error("read directory", prefix, e))?;
+                    let name = entry.file_name();
+                    if name.to_bytes() == b"." || name.to_bytes() == b".." {
+                        continue;
+                    }
+                    names.push(name.to_owned());
+                    if names.len() > remaining {
+                        break;
+                    }
                 }
+                names
+            };
+            for name in names {
                 *seen = seen.saturating_add(1);
                 if *seen > limit {
                     return Ok(());
@@ -149,10 +178,15 @@ impl Root {
                     info,
                 });
                 if info.kind == FileKind::Directory {
+                    let next = child_depth(depth)?;
                     match root.open_dir(name) {
                         Ok(child) if child.identity() == info.identity => {
-                            if let Err(error) = walk(&child, &rel, limit, out, seen) {
-                                eprintln!("file inventory skipped {rel}: {error}");
+                            match walk(&child, &rel, next, limit, out, seen) {
+                                Err(FsafeError::DepthExceeded) => {
+                                    return Err(FsafeError::DepthExceeded);
+                                }
+                                Err(error) => eprintln!("file inventory skipped {rel}: {error}"),
+                                Ok(()) => (),
                             }
                         }
                         Ok(_) => eprintln!("file inventory skipped {rel}: identity changed"),
@@ -167,20 +201,26 @@ impl Root {
         }
         let mut out = Vec::new();
         let mut seen = 0;
-        walk(self, "", limit, &mut out, &mut seen)?;
+        walk(self, "", 0, limit, &mut out, &mut seen)?;
         Ok((seen <= limit).then_some(out))
     }
     /// Remove all children while keeping the pinned directory.
+    ///
+    /// A failure, including [`FsafeError::DepthExceeded`], can leave a partly removed tree.
     pub fn remove_tree_contents(&self) -> Result<(), FsafeError> {
+        self.remove_contents_at(0)
+    }
+    fn remove_contents_at(&self, depth: usize) -> Result<(), FsafeError> {
         for name in entries(self)? {
             let info = inspect(self, &name)?;
             if info.kind == FileKind::Directory {
+                let next = child_depth(depth)?;
                 self.hook(FaultPoint::ChildDirectory, &name)?;
                 let child = self.open_dir(&name)?;
                 if child.identity() != info.identity {
                     return Err(FsafeError::IdentityChanged);
                 }
-                child.remove_tree_contents()?;
+                child.remove_contents_at(next)?;
                 let current = sys_unix::retry(|| {
                     fs::statat(&self.fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
                 })
@@ -212,14 +252,18 @@ impl Root {
     }
     /// Remove write permission recursively from files and directories.
     pub fn seal_readonly(&self) -> Result<(), FsafeError> {
+        self.seal_readonly_at(0)
+    }
+    fn seal_readonly_at(&self, depth: usize) -> Result<(), FsafeError> {
         for name in entries(self)? {
             let info = inspect(self, &name)?;
             if info.kind == FileKind::Directory {
+                let next = child_depth(depth)?;
                 let child = self.open_dir(&name)?;
                 if child.identity() != info.identity {
                     return Err(FsafeError::IdentityChanged);
                 }
-                child.seal_readonly()?;
+                child.seal_readonly_at(next)?;
             } else {
                 let fd = sys_unix::retry(|| {
                     fs::openat(

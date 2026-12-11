@@ -169,7 +169,7 @@ private def recHandler17 (j : Json) : Except String Json := do
 private def recHandler18 (j : Json) : Except String Json := do
   Codec.object ["doc"] j
   return toJson (validateMutation (← decodeDocument (← j.getObjVal? "doc")))
--- Exit classes are specified as invalid=2, denied=1, field errors=1, clean=0;
+-- Exit classes are specified as invalid=2, denied=2 (tier isolation), field errors=1, clean=0;
 -- only the latter two retain data. Concurrency is capped at eight.
 def entries : List OracleEntry := [
   -- Variable contributes 0; object + list + scalar + variable = 1 + 1 + 1 + 0 = 3.

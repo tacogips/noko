@@ -1,14 +1,44 @@
-//! Fail-closed redirect policy for Resend operations.
+//! Fail-closed redirect and destination policy for Resend operations.
 use http::{Method, header::REFERER};
-use noko_httpx::{RedirectPolicy, RedirectRules};
+use noko_httpx::{IpGuard, PublicIpGuard, RedirectPolicy, RedirectRules};
+use std::{net::IpAddr, sync::Arc};
 
-/// Mutations never redirect; authenticated reads use origin-aware stripping.
+/// The only authority an authenticated redirect may name.
+const API_HOST: &str = "api.resend.com";
+
+/// Addresses a dispatch may connect to.
+///
+/// Only code selects this: no environment variable, argument or configuration
+/// file reaches it, and the shipped binaries always use [`Network::Public`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Network {
+    /// Publicly routable addresses only.
+    #[default]
+    Public,
+    /// Loopback only, for offline provider fixtures.
+    LoopbackFixture,
+}
+
+struct LoopbackOnly;
+impl IpGuard for LoopbackOnly {
+    fn validate_ip(&self, ip: IpAddr) -> Result<(), HttpxError> {
+        if ip.is_loopback() {
+            Ok(())
+        } else {
+            Err(HttpxError::SsrfBlocked { ip })
+        }
+    }
+}
+
+/// Mutations never redirect; authenticated reads stay on the Resend origin.
 #[must_use]
 pub fn redirect_policy(method: &Method) -> RedirectPolicy {
     if *method != Method::GET {
         return RedirectPolicy::RefuseRedirects;
     }
     RedirectPolicy::Follow(RedirectRules {
+        hosts: vec![API_HOST.to_owned()],
+        same_host_only: true,
         keep_credentials_on_same_host: true,
         sensitive_headers: vec![REFERER],
         max_redirects: 10,
@@ -18,8 +48,8 @@ pub fn redirect_policy(method: &Method) -> RedirectPolicy {
 
 use bytes::Bytes;
 use http::{Request, StatusCode};
-use noko_httpx::{ClientOptions, HttpDoer, HttpxClient, HttpxError, IpGuard, PublicIpGuard};
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use noko_httpx::{ClientOptions, HttpDoer, HttpxClient, HttpxError};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -49,11 +79,34 @@ pub async fn execute(
     cancel: &CancellationToken,
     max_body: u64,
 ) -> Result<Response, ExecuteError> {
-    execute_with_timeout(request, cancel, max_body, Duration::from_secs(30)).await
+    execute_on(Network::Public, request, cancel, max_body).await
 }
 
-/// Execute with a bounded total deadline.
+/// [`execute`] with a bounded total deadline.
 pub async fn execute_with_timeout(
+    request: Request<Bytes>,
+    cancel: &CancellationToken,
+    max_body: u64,
+    timeout: Duration,
+) -> Result<Response, ExecuteError> {
+    execute_on_with_timeout(Network::Public, request, cancel, max_body, timeout).await
+}
+
+/// [`execute`] with a code-selected destination class.
+#[doc(hidden)]
+pub async fn execute_on(
+    network: Network,
+    request: Request<Bytes>,
+    cancel: &CancellationToken,
+    max_body: u64,
+) -> Result<Response, ExecuteError> {
+    execute_on_with_timeout(network, request, cancel, max_body, Duration::from_secs(30)).await
+}
+
+/// [`execute_on`] with a bounded total deadline.
+#[doc(hidden)]
+pub async fn execute_on_with_timeout(
+    network: Network,
     request: Request<Bytes>,
     cancel: &CancellationToken,
     max_body: u64,
@@ -65,7 +118,10 @@ pub async fn execute_with_timeout(
     );
     let attempts = if retry { crate::retry::MAX_ATTEMPTS } else { 1 };
     let redirect = redirect_policy(request.method());
-    dispatch(request, cancel, max_body, attempts, redirect, timeout).await
+    dispatch(
+        network, request, cancel, max_body, attempts, redirect, timeout,
+    )
+    .await
 }
 
 /// Execute a bodyless GET exactly once, refusing redirects.
@@ -77,10 +133,22 @@ pub async fn execute_read_once(
     cancel: &CancellationToken,
     max_body: u64,
 ) -> Result<Response, ExecuteError> {
+    execute_read_once_on(Network::Public, request, cancel, max_body).await
+}
+
+/// [`execute_read_once`] with a code-selected destination class.
+#[doc(hidden)]
+pub async fn execute_read_once_on(
+    network: Network,
+    request: Request<Bytes>,
+    cancel: &CancellationToken,
+    max_body: u64,
+) -> Result<Response, ExecuteError> {
     if request.method() != Method::GET || !request.body().is_empty() {
         return Err(ExecuteError::InvalidRequest);
     }
     dispatch(
+        network,
         request,
         cancel,
         max_body,
@@ -91,6 +159,10 @@ pub async fn execute_read_once(
     .await
 }
 
+/// The public guard, except that an `http` request whose initial URL is a
+/// literal loopback address may reach exactly that origin. This keeps the
+/// documented `RESEND_BASE_URL` local-mock contract working for the shipped
+/// binaries; redirects and every other address stay public-only.
 struct OriginScopedPublicIpGuard(Option<(IpAddr, u16)>);
 
 fn literal_ip(url: &Url) -> Option<IpAddr> {
@@ -115,6 +187,7 @@ impl IpGuard for OriginScopedPublicIpGuard {
 }
 
 async fn dispatch(
+    network: Network,
     request: Request<Bytes>,
     cancel: &CancellationToken,
     max_body: u64,
@@ -141,11 +214,15 @@ async fn dispatch(
         .zip(initial.port_or_known_default());
     let deadline = tokio::time::Instant::now() + timeout;
     let (parts, body) = request.into_parts();
+    let ip_guard: Arc<dyn IpGuard> = match network {
+        Network::Public => Arc::new(OriginScopedPublicIpGuard(approved)),
+        Network::LoopbackFixture => Arc::new(LoopbackOnly),
+    };
     let client = HttpxClient::new(ClientOptions {
         redirect,
         timeout: Some(timeout),
         header_timeout: Some(timeout),
-        ip_guard: Some(Arc::new(OriginScopedPublicIpGuard(approved))),
+        ip_guard: Some(ip_guard),
         ..ClientOptions::default()
     });
     for attempt in 0..attempts {

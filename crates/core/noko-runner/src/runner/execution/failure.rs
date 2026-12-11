@@ -47,11 +47,9 @@ pub(super) fn settle(
     snapshot.executions[index].failure_kind = Some(error.kind.clone());
     snapshot.executions[index].completed_at = Some(runtime.clock.now());
     if error.kind == FailureKind::Stalled
-        && let Some(restart) = error.rerun_restart
+        && let Some(replacement) = &error.rerun_restart
     {
-        snapshot.executions[index].failure_reason = Some(format!(
-            "stall_recovery:rerun:restart={restart}; attempt stalled; triggering rerun"
-        ));
+        super::recovery::record_replacement(&mut snapshot.executions[index], replacement);
         snapshot.updated_at = runtime.clock.now();
         return persist(&attempt, snapshot, before, false);
     }

@@ -18,11 +18,11 @@ use super::{
     invitations::{self, Invitation},
 };
 
-pub(super) const CREDENTIALS: &str = "credentials.json";
-pub(super) const LOCK: &str = "store.lock";
+const CREDENTIALS: &str = "credentials.json";
+const LOCK: &str = "store.lock";
 const VERSION: u8 = 2;
-pub(super) const FILE_LIMIT: u64 = 4 * 1024 * 1024;
-pub(super) const MAX_USERS: usize = 1024;
+const FILE_LIMIT: u64 = 4 * 1024 * 1024;
+const MAX_USERS: usize = 1024;
 pub(super) const MAX_CREDENTIALS: usize = 32;
 
 const DIRECTORY: OwnerCheck = OwnerCheck {
@@ -30,7 +30,7 @@ const DIRECTORY: OwnerCheck = OwnerCheck {
     require_single_link: false,
     allowed_perm: Some(0o700),
 };
-pub(super) const FILE: OwnerCheck = OwnerCheck {
+const FILE: OwnerCheck = OwnerCheck {
     want_dir: false,
     require_single_link: true,
     allowed_perm: Some(0o600),
@@ -38,7 +38,6 @@ pub(super) const FILE: OwnerCheck = OwnerCheck {
 
 pub(super) struct Store {
     path: PathBuf,
-    legacy: PathBuf,
     origin: String,
 }
 
@@ -85,8 +84,6 @@ pub(super) struct Credential {
     pub(super) revoked: bool,
     pub(super) sign_count: u32,
     pub(super) backup_eligible: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) legacy_user_handle: Option<[u8; 32]>,
 }
 
 impl State {
@@ -139,7 +136,6 @@ impl State {
         let mut users = HashSet::new();
         let mut names = HashSet::new();
         let mut keys = HashSet::new();
-        let mut legacy_handles = HashSet::new();
         if self.users.len() > MAX_USERS {
             return Err(PasskeyError::Capacity);
         }
@@ -152,19 +148,11 @@ impl State {
             {
                 return Err(PasskeyError::StoreUnavailable);
             }
-            let mut legacy_handle = None;
             for credential in &user.credentials {
                 if credential.id != URL_SAFE_NO_PAD.encode(credential.key.cred_id().as_slice())
                     || !keys.insert(&credential.id)
                 {
                     return Err(PasskeyError::StoreUnavailable);
-                }
-                if let Some(handle) = credential.legacy_user_handle {
-                    match legacy_handle {
-                        Some(expected) if expected == handle => {}
-                        None if legacy_handles.insert(handle) => legacy_handle = Some(handle),
-                        _ => return Err(PasskeyError::StoreUnavailable),
-                    }
                 }
             }
         }
@@ -182,20 +170,17 @@ impl Store {
         }
         Ok(Self {
             path: home.join(".noko/web-auth"),
-            legacy: home.join(".riela/web-auth"),
             origin: origin.to_owned(),
         })
     }
 
     pub(super) fn read(&self) -> Result<State, PasskeyError> {
-        if let Some(state) = self.read_path(&self.path)? {
-            return Ok(state);
-        }
-        let legacy = self.read_path(&self.legacy);
-        if let Some(state) = self.read_path(&self.path)? {
-            return Ok(state);
-        }
-        Ok(legacy?.unwrap_or_else(|| self.empty()))
+        let Some(root) = open_root(&self.path)? else {
+            return Ok(self.empty());
+        };
+        let state = self.read_root(&root)?;
+        require_root(&self.path, &root)?;
+        Ok(state.unwrap_or_else(|| self.empty()))
     }
 
     pub(super) fn change<T>(
@@ -210,48 +195,12 @@ impl Store {
             .map_err(|_| PasskeyError::StoreUnavailable)?;
         require_lock(&root, info.identity)?;
 
-        let mut state = match self.read_root(&root)? {
-            Some(state) => state,
-            None => self
-                .read_path(&self.legacy)?
-                .unwrap_or_else(|| self.empty()),
-        };
+        let mut state = self.read_root(&root)?.unwrap_or_else(|| self.empty());
         let (result, changed) = change(&mut state)?;
         if changed {
             self.publish(&root, info.identity, &state.encode()?)?;
         }
         Ok(result)
-    }
-
-    pub(super) fn migrate_legacy(&self) -> Result<super::LegacyMigration, PasskeyError> {
-        use super::migration;
-
-        let legacy = open_root(&self.legacy)?.ok_or(PasskeyError::NotFound)?;
-        let (_legacy_lock, legacy_identity) = migration::lock_legacy(&legacy)?;
-        let bytes = legacy
-            .read_file_checked(CREDENTIALS, FILE_LIMIT, &FILE)
-            .map_err(unavailable)?;
-        let (users, summary) = migration::decode(&bytes, &self.origin)?;
-        let mut state = self.empty();
-        state.users = users;
-        let bytes = state.encode()?;
-
-        create_root(&self.path)?;
-        let root = open_root(&self.path)?.ok_or(PasskeyError::StoreUnavailable)?;
-        let (file, info) = open_lock(&root)?;
-        let lock = LockFile::from_file(file);
-        lock.lock(LockMode::Exclusive)
-            .map_err(|_| PasskeyError::StoreUnavailable)?;
-        require_lock(&root, info.identity)?;
-        match root.stat_at(CREDENTIALS) {
-            Ok(_) => return Err(PasskeyError::MigrationConflict),
-            Err(error) if missing(&error) => {}
-            Err(error) => return Err(unavailable(error)),
-        }
-        require_root(&self.legacy, &legacy)?;
-        require_lock(&legacy, legacy_identity)?;
-        self.publish(&root, info.identity, &bytes)?;
-        Ok(summary)
     }
 
     fn publish(
@@ -275,15 +224,6 @@ impl Store {
         }
     }
 
-    fn read_path(&self, path: &Path) -> Result<Option<State>, PasskeyError> {
-        let Some(root) = open_root(path)? else {
-            return Ok(None);
-        };
-        let state = self.read_root(&root)?;
-        require_root(path, &root)?;
-        Ok(state)
-    }
-
     fn read_root(&self, root: &Root) -> Result<Option<State>, PasskeyError> {
         let bytes = match root.read_file_checked(CREDENTIALS, FILE_LIMIT, &FILE) {
             Ok(bytes) => bytes,
@@ -296,7 +236,7 @@ impl Store {
             return Err(PasskeyError::OriginMismatch);
         }
         if header.version != VERSION {
-            return Err(PasskeyError::MigrationRequired);
+            return Err(PasskeyError::StoreUnavailable);
         }
         let state: State =
             serde_json::from_slice(&bytes).map_err(|_| PasskeyError::StoreUnavailable)?;
@@ -356,10 +296,7 @@ fn open_lock(root: &Root) -> Result<(std::fs::File, noko_fsafe::FileInfo), Passk
     Err(PasskeyError::StoreUnavailable)
 }
 
-pub(super) fn require_lock(
-    root: &Root,
-    identity: noko_fsafe::Identity,
-) -> Result<(), PasskeyError> {
+fn require_lock(root: &Root, identity: noko_fsafe::Identity) -> Result<(), PasskeyError> {
     let info = root.stat_at(LOCK).map_err(unavailable)?.info;
     check_owner_policy(&info, &FILE, current_euid()).map_err(unavailable)?;
     if info.identity != identity {

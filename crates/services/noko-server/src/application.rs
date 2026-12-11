@@ -13,7 +13,8 @@ use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use http_body_util::BodyExt;
 use noko_graphql::{
-    GraphqlError, GraphqlSchema, Scope, registry::RegistryPrincipal, routine::RoutinePrincipal,
+    GraphqlError, GraphqlPrincipal, GraphqlSchema, HostPrincipal, Scope,
+    registry::RegistryPrincipal,
 };
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
@@ -45,22 +46,22 @@ pub struct AuthenticatedPrincipal {
     pub authoring: bool,
 }
 
-struct GraphqlPrincipal {
+/// Host authority for GraphQL. Plugin invocations never pass through here.
+fn host_principal(
     principal: AuthenticatedPrincipal,
     authenticated: bool,
-    machine_authenticated: bool,
-    plugin: noko_graphql::plugin::PluginPrincipal,
-}
-
-impl GraphqlPrincipal {
-    fn authenticated(principal: AuthenticatedPrincipal, machine_authenticated: bool) -> Self {
-        Self {
-            principal,
-            authenticated: true,
-            machine_authenticated,
-            plugin: noko_graphql::plugin::PluginPrincipal::Host,
-        }
-    }
+    client_credential: bool,
+) -> GraphqlPrincipal {
+    GraphqlPrincipal::Host(HostPrincipal {
+        scope: principal.scope,
+        registry: RegistryPrincipal {
+            id: principal.id,
+            locally_trusted: false,
+            authoring: principal.authoring,
+        },
+        authenticated,
+        client_credential,
+    })
 }
 
 /// Result of checking a token against the plugin invocation source.
@@ -72,12 +73,42 @@ pub enum PluginAuthentication {
     Verified(PluginPrincipal),
 }
 
+/// A credential could not be checked, so it is neither accepted nor refused.
+///
+/// Variants carry no storage paths, causes or credential material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PrincipalSourceError {
+    #[error("client credential verification unavailable")]
+    ClientCredentials,
+    #[error("browser session verification unavailable")]
+    BrowserSessions,
+}
+
+impl PrincipalSourceError {
+    fn rejection(self) -> Rejection {
+        let code = match self {
+            Self::ClientCredentials => "api_auth_unavailable",
+            Self::BrowserSessions => "web_auth_unavailable",
+        };
+        Rejection::new(StatusCode::SERVICE_UNAVAILABLE, code)
+    }
+}
+
 /// Authentication sources supplied by the host; no implicit authentication is performed.
+///
+/// `Ok(None)` means the credential is invalid. An error means it could not be checked.
 #[async_trait]
 pub trait PrincipalSources: Send + Sync + 'static {
     async fn plugin_token(&self, bearer: &str) -> PluginAuthentication;
-    async fn client_token(&self, bearer: &str) -> Option<AuthenticatedPrincipal>;
-    async fn browser_session(&self, headers: &HeaderMap) -> Option<AuthenticatedPrincipal>;
+    async fn client_token(
+        &self,
+        bearer: &str,
+    ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError>;
+    async fn browser_session(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError>;
 }
 
 /// Bounded requests handed to an explicitly mounted domain handler.
@@ -343,7 +374,7 @@ impl HttpApplication {
             || plugin.is_some()
             || principal
                 .as_ref()
-                .is_some_and(|principal| principal.authenticated);
+                .is_some_and(GraphqlPrincipal::is_authenticated);
         let identity = authenticated.then_some(&self.identity);
         let payload =
             match timeout_at(connection.deadline, bounded_body(body, admitted.body_limit)).await {
@@ -474,30 +505,20 @@ impl HttpApplication {
         if let Some(token) = admitted.bearer {
             if probe_token_matches(self.probe_token.as_deref(), token, loopback) {
                 *authenticated = true;
-                return Ok(GraphqlPrincipal::authenticated(
+                return Ok(host_principal(
                     AuthenticatedPrincipal {
                         id: "local-probe".to_owned(),
                         scope: Scope::Read,
                         authoring: false,
                     },
                     true,
+                    true,
                 ));
             }
             match self.principals.plugin_token(token).await {
                 PluginAuthentication::Verified(principal) => {
                     *authenticated = true;
-                    return Ok(GraphqlPrincipal {
-                        principal: AuthenticatedPrincipal {
-                            id: "plugin".to_owned(),
-                            scope: Scope::Admin,
-                            authoring: false,
-                        },
-                        authenticated: true,
-                        machine_authenticated: false,
-                        plugin: noko_graphql::plugin::PluginPrincipal::Invocation(
-                            principal.invocation(),
-                        ),
-                    });
+                    return Ok(GraphqlPrincipal::Plugin(principal.invocation()));
                 }
                 PluginAuthentication::Active => {
                     *authenticated = true;
@@ -519,7 +540,8 @@ impl HttpApplication {
                 .principals
                 .client_token(token)
                 .await
-                .map(|principal| GraphqlPrincipal::authenticated(principal, true))
+                .map_err(PrincipalSourceError::rejection)?
+                .map(|principal| host_principal(principal, true, true))
                 .ok_or_else(unauthorized);
         }
         if self.plugin_only {
@@ -530,7 +552,8 @@ impl HttpApplication {
                 .principals
                 .browser_session(headers)
                 .await
-                .map(|principal| GraphqlPrincipal::authenticated(principal, false))
+                .map_err(PrincipalSourceError::rejection)?
+                .map(|principal| host_principal(principal, true, false))
                 .ok_or_else(unauthorized);
         }
         if headers.contains_key(header::COOKIE) {
@@ -538,15 +561,13 @@ impl HttpApplication {
         }
         self.admission
             .anonymous_scope
-            .map(|scope| GraphqlPrincipal {
-                principal: AuthenticatedPrincipal {
+            .map(|scope| {
+                let anonymous = AuthenticatedPrincipal {
                     id: "anonymous".to_owned(),
                     scope,
                     authoring: false,
-                },
-                authenticated: false,
-                machine_authenticated: false,
-                plugin: noko_graphql::plugin::PluginPrincipal::Host,
+                };
+                host_principal(anonymous, false, false)
             })
             .ok_or_else(unauthorized)
     }
@@ -587,6 +608,7 @@ impl HttpApplication {
                     .principals
                     .client_token(token)
                     .await
+                    .map_err(PrincipalSourceError::rejection)?
                     .ok_or_else(unauthorized)?;
                 *authenticated = true;
                 if owner {
@@ -617,23 +639,7 @@ impl HttpApplication {
         };
         match self
             .graphql
-            .execute_authenticated(
-                payload.len(),
-                request,
-                principal.principal.scope,
-                RegistryPrincipal {
-                    id: principal.principal.id,
-                    locally_trusted: false,
-                    authoring: principal.principal.authoring,
-                },
-                principal.plugin,
-                RoutinePrincipal {
-                    scope: principal.principal.scope,
-                    machine: false,
-                    authenticated: principal.machine_authenticated,
-                },
-                principal.authenticated,
-            )
+            .execute_as(payload.len(), request, principal)
             .await
         {
             Ok(response) => match serde_json::to_value(response) {
@@ -768,11 +774,17 @@ mod probe_tests {
         async fn plugin_token(&self, _: &str) -> PluginAuthentication {
             PluginAuthentication::Unrecognized
         }
-        async fn client_token(&self, _: &str) -> Option<AuthenticatedPrincipal> {
-            None
+        async fn client_token(
+            &self,
+            _: &str,
+        ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError> {
+            Ok(None)
         }
-        async fn browser_session(&self, _: &HeaderMap) -> Option<AuthenticatedPrincipal> {
-            None
+        async fn browser_session(
+            &self,
+            _: &HeaderMap,
+        ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError> {
+            Ok(None)
         }
     }
 

@@ -98,6 +98,117 @@ fn sensitive_keys_normalize_case_and_separators() {
 }
 
 #[test]
+fn sensitive_keys_cover_token_cookie_and_credential_variants() {
+    for key in [
+        "access_token",
+        "access-token",
+        "accessToken",
+        "AccessToken",
+        "ACCESS_TOKEN",
+        "refresh_token",
+        "refreshToken",
+        "Refresh-Token",
+        "id_token",
+        "idToken",
+        "ID-TOKEN",
+        "x-api-key",
+        "X-API-Key",
+        "x_api_key",
+        "xApiKey",
+        "set-cookie",
+        "Set-Cookie",
+        "set_cookie",
+        "setCookie",
+        "jwt",
+        "JWT",
+        "credentials",
+        "Credentials",
+        "secret_key",
+        "secret-key",
+        "secretKey",
+        "SECRET_KEY",
+        "passphrase",
+        "passPhrase",
+        "pass_phrase",
+        "assertion",
+        "Assertion",
+    ] {
+        assert!(is_sensitive_key(key), "{key}");
+    }
+}
+
+#[test]
+fn usage_counters_and_token_metadata_are_preserved() {
+    for key in [
+        "token_type",
+        "tokenType",
+        "token_count",
+        "tokenCount",
+        "tokens",
+        "max_tokens",
+        "maxTokens",
+        "max_output_tokens",
+        "max_total_tokens",
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "cache_read_input_tokens",
+        "access_token_expires_in",
+        "next_page_token",
+        "nextPageToken",
+        "assertions",
+        "credential_count",
+    ] {
+        assert!(!is_sensitive_key(key), "{key}");
+    }
+    let usage = json!({"token_type":"Bearer", "max_tokens":512, "usage":{"input_tokens":3, "token_count":9}});
+    assert_eq!(Redactor::new().redact_json(&usage), usage);
+}
+
+fn stream_all(redactor: &Redactor, chunks: &[&str]) -> String {
+    let mut stream = redactor.stream();
+    let mut output: String = chunks.iter().map(|chunk| stream.push(chunk)).collect();
+    output.push_str(&stream.finish());
+    output
+}
+
+#[test]
+fn clean_eof_preserves_a_single_trailing_prefix_byte() {
+    let mut redactor = Redactor::new();
+    redactor.register_secret("secret-token");
+    assert_eq!(stream_all(&redactor, &["status: pass"]), "status: pass");
+    assert_eq!(stream_all(&redactor, &["s"]), "s");
+    assert_eq!(stream_all(&redactor, &["logs", ""]), "logs");
+    assert_eq!(stream_all(&redactor, &["ok se"]), "ok [REDACTED]");
+    assert_eq!(stream_all(&redactor, &["ok s", "e"]), "ok [REDACTED]");
+    assert_eq!(stream_all(&redactor, &["secret-tokens"]), "[REDACTED]s");
+}
+
+#[test]
+fn clean_eof_keeps_the_longest_partial_across_overlapping_secrets() {
+    // The final byte is a one-byte prefix of both secrets, and also ends a
+    // three-byte prefix of the first.
+    let mut repeating = Redactor::new();
+    repeating.register_secret("abab-tail");
+    repeating.register_secret("a-other");
+    assert_eq!(stream_all(&repeating, &["x ab", "a"]), "x [REDACTED]");
+
+    let mut several = Redactor::new();
+    several.register_secret("zzzz");
+    several.register_secret("qrstuv");
+    several.register_secret("vwxyz");
+    // "qrstu" is a long partial of one secret although "z" starts another.
+    assert_eq!(stream_all(&several, &["1 qrs", "tu"]), "1 [REDACTED]");
+    // A complete match keeps its last byte masked even though it also starts
+    // another secret.
+    assert_eq!(stream_all(&several, &["2 qrstuv"]), "2 [REDACTED]");
+    assert_eq!(stream_all(&several, &["3 v"]), "3 v");
+    assert_eq!(stream_all(&several, &["4 vw"]), "4 [REDACTED]");
+}
+
+#[test]
 fn nested_json_redacts_sensitive_values_and_registered_strings() {
     let mut redactor = Redactor::new();
     redactor.register_secret("hidden-value");

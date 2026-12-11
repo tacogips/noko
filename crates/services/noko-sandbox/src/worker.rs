@@ -36,14 +36,12 @@ pub const WORKER_GUEST_REFUSAL_EXIT: i32 = 112;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerCommandName {
     Noko,
-    Riela,
 }
 
 impl WorkerCommandName {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Noko => "__noko-node-worker",
-            Self::Riela => "__riela-node-worker",
         }
     }
 }
@@ -53,7 +51,6 @@ impl TryFrom<&str> for WorkerCommandName {
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         match value {
             "__noko-node-worker" => Ok(Self::Noko),
-            "__riela-node-worker" => Ok(Self::Riela),
             _ => Err(WorkerError::InvalidRequest),
         }
     }

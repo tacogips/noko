@@ -2,7 +2,7 @@
 use noko_plugin_s3_app::{Application, InboundCredentialStore, PaginationKeyRing, TelemetrySink};
 use noko_plugin_s3_config::S3Config;
 use noko_plugin_s3_core::*;
-use noko_plugin_s3_server::S3Server;
+use noko_plugin_s3_server::{ConnectionLimits, S3Server};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -88,9 +88,28 @@ impl Backend for BackendStub {
 fn app(backend: Arc<BackendStub>) -> Arc<Application> {
     app_with_header_limit(backend, 1024)
 }
+fn tls_app(
+    backend: Arc<BackendStub>,
+    cert: &std::path::Path,
+    key: &std::path::Path,
+) -> Arc<Application> {
+    configured_app(backend, 1024, |config| {
+        config.listener.development_plaintext = false;
+        config.listener.tls_cert_path = Some(cert.into());
+        config.listener.tls_key_path = Some(key.into());
+    })
+}
 fn app_with_header_limit(backend: Arc<BackendStub>, max_header_bytes: usize) -> Arc<Application> {
+    configured_app(backend, max_header_bytes, |_| {})
+}
+fn configured_app(
+    backend: Arc<BackendStub>,
+    max_header_bytes: usize,
+    adjust: impl FnOnce(&mut S3Config),
+) -> Arc<Application> {
     let mut config: S3Config = serde_json::from_str(r#"{"listener":{"bindAddr":"127.0.0.1:0","developmentPlaintext":true},"limits":{"maxHeaderBytes":1024,"maxObjectBytes":16,"maxChunkBytes":8,"maxInFlightBytes":32,"maxConcurrentRequests":1,"maxXmlBytes":1024},"addressingStyles":["path"],"health":{"enabled":true},"backend":{"kind":"posix","rootDir":"/tmp/data","layoutPolicy":"managedPrivateLayout","durabilityMode":"strict"}}"#).unwrap();
     config.limits.max_header_bytes = max_header_bytes;
+    adjust(&mut config);
     let keys = PaginationKeyRing {
         active_key_id: "one".into(),
         keys: BTreeMap::from([("one".into(), Zeroizing::new([7; 32]))]),
@@ -183,4 +202,88 @@ async fn excessive_header_count_is_rejected_below_byte_limit() {
     assert!(response.starts_with("HTTP/1.1 431"), "{response}");
     cancel.cancel();
     task.await.unwrap().unwrap();
+}
+
+fn limits(max_connections: usize) -> ConnectionLimits {
+    ConnectionLimits {
+        max_connections,
+        handshake_timeout: std::time::Duration::from_millis(200),
+        header_read_timeout: std::time::Duration::from_millis(200),
+    }
+}
+
+/// Read until the server closes the connection.
+async fn closed_by_server(stream: &mut TcpStream) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    // A reset also counts as closed.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_to_end(&mut bytes),
+    )
+    .await
+    .expect("server must close a stalled connection");
+    bytes
+}
+
+#[tokio::test]
+async fn stalled_header_releases_the_only_connection_slot() {
+    let backend = Arc::new(BackendStub::new());
+    let server = S3Server::bind(app(backend))
+        .await
+        .unwrap()
+        .with_connection_limits(limits(1));
+    let addr = server.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(server.serve(cancel.clone()));
+    let mut stalled = TcpStream::connect(addr).await.unwrap();
+    stalled.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+    let waiting = tokio::spawn(request(
+        addr,
+        "GET /.well-known/s3-gateway/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!waiting.is_finished(), "second peer must wait for a slot");
+    closed_by_server(&mut stalled).await;
+    let response = waiting.await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+}
+
+fn pem(label: &str, der: &[u8]) -> String {
+    use base64::Engine as _;
+    let body = base64::engine::general_purpose::STANDARD.encode(der);
+    format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+}
+
+#[tokio::test]
+async fn silent_tls_peer_is_disconnected() {
+    let dir = tempfile::tempdir().unwrap();
+    let issued = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, pem("CERTIFICATE", issued.cert.der())).unwrap();
+    std::fs::write(&key, pem("PRIVATE KEY", &issued.key_pair.serialize_der())).unwrap();
+    let backend = Arc::new(BackendStub::new());
+    let server = S3Server::bind(tls_app(backend, &cert, &key))
+        .await
+        .unwrap()
+        .with_connection_limits(limits(4));
+    let addr = server.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(server.serve(cancel.clone()));
+    let mut silent = TcpStream::connect(addr).await.unwrap();
+    assert!(closed_by_server(&mut silent).await.is_empty());
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[test]
+fn default_connection_limits_scale_with_request_concurrency() {
+    for (requests, connections) in [(1, 64), (100, 400), (2_000, 4096), (10_000, 10_000)] {
+        assert_eq!(
+            ConnectionLimits::for_concurrency(requests).max_connections,
+            connections
+        );
+    }
 }

@@ -1,5 +1,8 @@
 //! Supervised event sources.
-use crate::{EventDispatcher, EventError, EventRule, sources::registry, validate::ValidatedConfig};
+use crate::{
+    EventDispatcher, EventError, EventRule, sources::registry, supervise::Supervision,
+    validate::ValidatedConfig,
+};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -129,76 +132,27 @@ impl EventServer {
             let deps = deps.clone();
             let receiver = updates.subscribe();
             let initial = initial.clone();
-            let sensitive = matches!(
-                spec,
-                crate::EventSourceSpec::Telegram { .. }
-                    | crate::EventSourceSpec::Slack { .. }
-                    | crate::EventSourceSpec::Discord { .. }
-                    | crate::EventSourceSpec::Matrix { .. }
-                    | crate::EventSourceSpec::Webhooky { .. }
-            );
             supervisor.spawn(
                 &name,
                 noko_app_core::supervisor::RestartPolicy::Never,
                 Arc::new(move || {
-                    let source = source.clone();
-                    let rules = rules.clone();
-                    let dispatcher = dispatcher.clone();
-                    let cancel = cancel.clone();
-                    let spec = spec.clone();
-                    let deps = deps.clone();
-                    let mut receiver = receiver.clone();
-                    let initial = initial.clone();
-                    Box::pin(async move {
-                        let mut source = source;
-                        let mut previous = Some(initial);
-                        loop {
-                            let child = cancel.child_token();
-                            let run = source.clone().run(rules.clone(), dispatcher.clone(), child.clone());
-                            tokio::pin!(run);
-                            tokio::select! {
-                                result = &mut run => {
-                                    if !sensitive || result.is_ok() { return result.map_err(|e| e.to_string()); }
-                                    tokio::select! {
-                                        () = cancel.cancelled() => return Ok(()),
-                                        changed = receiver.changed() => {
-                                            if changed.is_err() { return result.map_err(|e| e.to_string()); }
-                                            let mut values = receiver.borrow_and_update().clone();
-                                            if matches!(spec, crate::EventSourceSpec::Webhooky { .. }) {
-                                                while !environment_affects(&spec, previous.as_deref(), values.as_deref()) {
-                                                    previous = values;
-                                                    tokio::select! {
-                                                        () = cancel.cancelled() => return Ok(()),
-                                                        changed = receiver.changed() => {
-                                                            if changed.is_err() { return result.map_err(|e| e.to_string()); }
-                                                            values = receiver.borrow_and_update().clone();
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            previous = values.clone();
-                                            source = registry::build_with_environment(&spec, deps.clone(), values).map_err(|e| e.to_string())?;
-                                        }
-                                    }
-                                },
-                                () = cancel.cancelled() => { child.cancel(); let _ = run.await; return Ok(()); },
-                                result = async {
-                                    loop {
-                                        receiver.changed().await?;
-                                        let values = receiver.borrow_and_update().clone();
-                                        if environment_affects(&spec, previous.as_deref(), values.as_deref()) { break Ok::<_, tokio::sync::watch::error::RecvError>(values); }
-                                        previous = values;
-                                    }
-                                }, if sensitive => {
-                                    let Ok(values) = result else { return run.await.map_err(|e| e.to_string()); };
-                                    previous = values.clone();
-                                    child.cancel();
-                                    let _ = run.await;
-                                    source = registry::build_with_environment(&spec, deps.clone(), values).map_err(|e| e.to_string())?;
-                                }
-                            }
-                        }
-                    })
+                    let build_spec = spec.clone();
+                    let build_deps = deps.clone();
+                    let supervision = Supervision {
+                        spec: spec.clone(),
+                        rules: rules.clone(),
+                        dispatcher: dispatcher.clone(),
+                        cancel: cancel.clone(),
+                        updates: receiver.clone(),
+                        build: Arc::new(move |values| {
+                            registry::build_with_environment(
+                                &build_spec,
+                                build_deps.clone(),
+                                values,
+                            )
+                        }),
+                    };
+                    Box::pin(supervision.run(source.clone(), Some(initial.clone())))
                 }),
             );
         }
@@ -233,7 +187,7 @@ fn overlay_environment(
     values
 }
 
-fn environment_affects(
+pub(crate) fn environment_affects(
     spec: &crate::EventSourceSpec,
     previous: Option<&std::collections::BTreeMap<String, Option<String>>>,
     next: Option<&std::collections::BTreeMap<String, Option<String>>>,

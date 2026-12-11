@@ -2,6 +2,8 @@ use noko_fsafe::{Container, FsafeError, Root, realpath_longest_prefix};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{fmt::Write, path::Path};
 
+const CONTAINER_PREFIX: &str = "noko-temporary-snapshot-";
+
 /// Owner-only temporary snapshot container. It is preserved unless explicitly closed.
 pub struct Detached {
     container: Container,
@@ -13,7 +15,7 @@ impl Detached {
     /// Create a new snapshot container beneath a resolved temporary directory.
     pub fn create(tmp: &Path) -> Result<Self, FsafeError> {
         let tmp = realpath_longest_prefix(tmp)?;
-        let container = Container::create(&tmp, "noko-temporary-snapshot-")?;
+        let container = Container::create(&tmp, CONTAINER_PREFIX)?;
         container.root().mkdir_at("root", 0o700)?;
         let root = container.root().open_dir("root")?;
         Ok(Self {
@@ -23,18 +25,9 @@ impl Detached {
         })
     }
 
-    /// Open a current or legacy snapshot container with checked owner-only permissions.
+    /// Open a snapshot container with checked owner-only permissions.
     pub fn open(path: &Path) -> Result<Self, FsafeError> {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or(FsafeError::InvalidPath)?;
-        let prefix = if name.starts_with("noko-temporary-snapshot-") {
-            "noko-temporary-snapshot-"
-        } else {
-            "riela-temporary-snapshot-"
-        };
-        let container = Container::open(path, prefix)?;
+        let container = Container::open(path, CONTAINER_PREFIX)?;
         let root = container.root().open_dir("root")?;
         let info = root.stat_at("")?.info;
         if info.uid != noko_fsafe::current_euid() {
@@ -105,10 +98,7 @@ impl Detached {
         }
         let entries = self.root.names_at("")?;
         if entries.iter().any(|name| {
-            name == "active.json"
-                || name == "active.json.sha256"
-                || name == ".noko-transaction"
-                || name == ".riela-transaction"
+            name == "active.json" || name == "active.json.sha256" || name == ".noko-transaction"
         }) {
             return Ok(());
         }

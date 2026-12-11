@@ -173,6 +173,8 @@ async fn responses_and_cancellation_never_replay() {
             status
         );
         assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+        // Only the streaming turn path replays a refusal status.
+        let streamed = if matches!(status, 429 | 503) { 3 } else { 1 };
         let transport = MockTransport::new(DispatchStage::Response, false, Some(status), false);
         assert_eq!(
             execute_streaming_with_retry(
@@ -188,7 +190,7 @@ async fn responses_and_cancellation_never_replay() {
             .status,
             status
         );
-        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), streamed);
     }
     for pre in [false, true] {
         let cancel = CancellationToken::new();

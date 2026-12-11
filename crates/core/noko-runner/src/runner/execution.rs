@@ -17,6 +17,7 @@ mod identity;
 mod local_fanout_rounds;
 mod local_fanout_settlement;
 mod loop_hooks;
+mod recovery;
 pub use driver_contract::{
     CalleeLaunchLimits, GitAttemptFuture, StagedStepOutput, StepExecutionDriver, StepFailure,
 };
@@ -302,22 +303,7 @@ impl WorkflowRunner {
             if let Some(cancelled) = support::start_running(&mut snapshot, runtime, claim)? {
                 return Ok(cancelled);
             }
-            let recovery_count = snapshot
-                .executions
-                .iter()
-                // Neither a stall settlement nor an acknowledged
-                // interruption spends the step budget twice.
-                .filter(|execution| {
-                    crate::stall::resume::settlement(execution).is_some()
-                        || execution
-                            .metadata
-                            .get(noko_session::INTERRUPTION_ACKNOWLEDGEMENT_KEY)
-                            .is_some()
-                })
-                .count();
-            let mut charged =
-                u64::try_from(snapshot.executions.len().saturating_sub(recovery_count))
-                    .unwrap_or(u64::MAX);
+            let mut charged = recovery::charged_executions(&snapshot.executions);
             while snapshot.status != SessionStatus::Failed {
                 if runtime.cancel.is_cancelled() {
                     if let Some(claim) = claim {
@@ -372,28 +358,17 @@ impl WorkflowRunner {
                 {
                     continue;
                 }
-                let is_review = validated
+                let gate = validated
                     .workflow
                     .definition
                     .authored()
                     .loop_metadata
                     .iter()
                     .flat_map(|metadata| &metadata.gates)
-                    .any(|gate| gate.step_id == step_id.as_str());
-                let pending_rerun = match crate::stall::resume::select_resume_action(
-                    &snapshot.executions,
-                    &step_id,
-                ) {
-                    crate::stall::resume::ResumeAction::PendingReplacement {
-                        execution,
-                        settlement: crate::stall::resume::Settlement::Rerun { restart_index },
-                    } => Some((execution.execution_id.clone(), restart_index)),
-                    crate::stall::resume::ResumeAction::PendingReplacement {
-                        settlement: crate::stall::resume::Settlement::Handover { .. },
-                        ..
-                    } => return Err(SequentialRunError::AmbiguousAttempt),
-                    _ => None,
-                };
+                    .find(|gate| gate.step_id == step_id.as_str());
+                let is_review = gate.is_some();
+                let recovery =
+                    recovery::plan(&snapshot.executions, &step_id, running, claim.is_some());
                 if let Some(index) = running {
                     let execution = &snapshot.executions[index];
                     if execution.accepted_output.is_some()
@@ -425,7 +400,7 @@ impl WorkflowRunner {
                     index
                 } else {
                     if running.is_none()
-                        && pending_rerun.is_none()
+                        && recovery.pending.is_none()
                         && charged
                             >= fanout_budget::effective_maximum(validated.budget.maximum, &snapshot)
                     {
@@ -437,7 +412,7 @@ impl WorkflowRunner {
                         fanout_budget::on_budget_exhausted(&mut snapshot, local_child);
                         break;
                     }
-                    if running.is_none() && pending_rerun.is_none() {
+                    if running.is_none() && recovery.pending.is_none() {
                         charged += 1;
                     }
                     let execution_id = if let Some(index) = running {
@@ -448,26 +423,31 @@ impl WorkflowRunner {
                     };
                     if running.is_none() {
                         let mut execution = StepExecution {
-                    execution_id: execution_id.clone(),
-                    step_id: step.step.id.clone(),
-                    node_id: step.step.node_id.clone(),
-                    attempt: 1,
-                    status: ExecutionStatus::Running,
-                    failure_kind: None,
-                    failure_reason: None,
-                    input_snapshot: pending_rerun.as_ref().map_or(Value::Null, |(previous, restart)| {
-                        serde_json::json!({"stallRecovery": {"action": "rerun", "restartIndex": restart, "previousExecutionId": previous.as_str()}})
-                    }),
-                    accepted_output: None,
-                    output_digest: None,
-                    started_at: runtime.clock.now(),
-                    completed_at: None,
-                    tokens: 0,
-                    cost: 0,
-                    duration_ms: 0,
-                    backend: None,
-                    metadata: Value::Object(Default::default()),
-                };
+                            execution_id: execution_id.clone(),
+                            step_id: step.step.id.clone(),
+                            node_id: step.step.node_id.clone(),
+                            attempt: 1,
+                            status: ExecutionStatus::Running,
+                            failure_kind: None,
+                            failure_reason: None,
+                            input_snapshot: recovery
+                                .pending
+                                .as_ref()
+                                .map_or(Value::Null, recovery::PendingReplacement::input_snapshot),
+                            accepted_output: None,
+                            output_digest: None,
+                            started_at: runtime.clock.now(),
+                            completed_at: None,
+                            tokens: 0,
+                            cost: 0,
+                            duration_ms: 0,
+                            backend: None,
+                            // Recorded at creation so later publication comparisons see it.
+                            metadata: gate.map_or_else(
+                                || Value::Object(Default::default()),
+                                |gate| serde_json::json!({"gateId": gate.id}),
+                            ),
+                        };
                         if let (Some((workflow, payloads)), Some(input)) = (
                             history_context.as_ref(),
                             runtime.driver.history_input(step, &snapshot),
@@ -551,7 +531,7 @@ impl WorkflowRunner {
                     } else {
                         None
                     };
-                    if running.is_some() && git_record.is_none() {
+                    if running.is_some() && git_record.is_none() && !recovery.redispatch_handover {
                         return Err(SequentialRunError::AmbiguousAttempt);
                     }
                     if git_record.is_none()
@@ -580,7 +560,7 @@ impl WorkflowRunner {
                             &snapshot,
                             step,
                             &execution_id,
-                            pending_rerun.is_some(),
+                            recovery.pending.is_some(),
                         );
                         let operation = async {
                             if let Some(record) = git_record.as_ref() {

@@ -7,7 +7,7 @@ use crate::{
 use icu_normalizer::{ComposingNormalizer, ComposingNormalizerBorrowed};
 use noko_fsafe::{FileKind, FsafeError, Identity, Root, StatInfo, SyncMode};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::ErrorKind,
     path::{Component, Path, PathBuf},
 };
@@ -87,6 +87,8 @@ pub enum SkillError {
     InvalidName(String),
     #[error("invalid or unsafe skill source: {0}")]
     InvalidSource(String),
+    #[error("duplicate skill declaration for {vendor:?} skill {name}")]
+    DuplicateDeclaration { vendor: SkillVendor, name: String },
     #[error("invalid skill destination: {0:?}")]
     InvalidDestination(PathBuf),
     #[error("conflicting skill projections for {0:?}")]
@@ -112,12 +114,14 @@ pub enum SkillError {
 }
 
 /// Resolve manifest skill declarations and the optional five-vendor directory.
-/// Explicit entries take precedence over matching discovered entries.
+/// Explicit entries take precedence over matching discovered entries, and each
+/// vendor and name pair may be declared explicitly only once.
 pub fn plan_skill_projections(
     package: &Root,
     manifest: &WorkflowManifest,
     scope: SkillScope<'_>,
 ) -> Result<Vec<SkillProjection>, SkillError> {
+    require_unique_declarations(manifest.skills.iter().flatten())?;
     let mut targets = BTreeMap::new();
     for skill in manifest.skills.iter().flatten() {
         add_projection(&mut targets, package, skill, scope)?;
@@ -128,6 +132,30 @@ pub fn plan_skill_projections(
         }
     }
     Ok(targets.into_values().collect())
+}
+
+/// Reject repeated declarations before scope filtering or source reads, so a
+/// later entry can never be silently dropped in favor of an earlier one.
+fn require_unique_declarations<'a>(
+    skills: impl Iterator<Item = &'a Skill>,
+) -> Result<(), SkillError> {
+    let mut declared = BTreeSet::new();
+    for skill in skills {
+        let vendor = match skill.vendor {
+            SkillVendor::Codex => "codex",
+            SkillVendor::Claude => "claude",
+            SkillVendor::Cursor => "cursor",
+            SkillVendor::Agents => "agents",
+            SkillVendor::Gemini => "gemini",
+        };
+        if !declared.insert((vendor, skill.name.as_str())) {
+            return Err(SkillError::DuplicateDeclaration {
+                vendor: skill.vendor,
+                name: skill.name.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn add_projection(
@@ -211,8 +239,19 @@ fn destination(
                 .join(format!("{}.mdc", skill.name)),
             ProjectionKind::File,
         ),
-        SkillVendor::Agents if project => (base.join("AGENTS.md"), ProjectionKind::File),
-        SkillVendor::Gemini if project => (base.join("GEMINI.md"), ProjectionKind::File),
+        // Never the project-root instruction files: those belong to the user.
+        SkillVendor::Agents if project => (
+            base.join(".agents/skills")
+                .join(&skill.name)
+                .join("AGENTS.md"),
+            ProjectionKind::File,
+        ),
+        SkillVendor::Gemini if project => (
+            base.join(".gemini/skills")
+                .join(&skill.name)
+                .join("GEMINI.md"),
+            ProjectionKind::File,
+        ),
         _ => return Ok(None),
     };
     absolute_relative(&path)?;

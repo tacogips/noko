@@ -1,7 +1,8 @@
 use noko_tool_kit::{
     catalog::{Catalog, Operation, OperationKind, TypeRef},
     envelope::{Diagnostics, parse_cli_output},
-    search::validate_search_pattern,
+    error::KitError,
+    search::{MAX_SEARCH_PATTERN_BYTES, validate_search_pattern},
 };
 
 #[test]
@@ -12,13 +13,44 @@ fn type_reference_round_trip_and_invalid_double_non_null() {
     assert!(TypeRef::parse("String\n").is_err());
 }
 #[test]
-fn search_rejects_unsafe_constructs() {
+fn search_accepts_linear_time_regex_syntax() {
     for s in [
-        "a*", "a+", "(a|b)", "(a)?", "(?i)a", "a{2}", "a\\1", "[", "(", "a??",
+        "a*",
+        "a+",
+        "(a|b)",
+        "(a)?",
+        "(?i)a",
+        "a{2}",
+        "a??",
+        "^get.*(User|Group)s?$",
+        "\\w{5}",
+        "[]a]",
+        "abc|def?",
     ] {
-        assert!(validate_search_pattern(s).is_err(), "{s}");
+        assert!(validate_search_pattern(s).is_ok(), "{s}");
     }
-    assert!(validate_search_pattern("abc|def?").is_ok());
+}
+
+#[test]
+fn search_rejects_unsupported_malformed_and_oversized_patterns() {
+    let long = "a".repeat(MAX_SEARCH_PATTERN_BYTES + 1);
+    for s in [
+        "a\\1",
+        "(?=a)",
+        "[",
+        "(",
+        "a)",
+        "a{1000}{1000}",
+        "\\w{1000}",
+        long.as_str(),
+    ] {
+        assert_eq!(
+            validate_search_pattern(s),
+            Err(KitError::InvalidSearchPattern(s.to_owned())),
+            "{s}"
+        );
+    }
+    assert!(validate_search_pattern(&long[1..]).is_ok());
 }
 #[test]
 fn envelope_preserves_data_on_mixed_shapes() {

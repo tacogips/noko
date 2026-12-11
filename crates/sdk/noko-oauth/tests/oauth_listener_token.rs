@@ -95,7 +95,8 @@ async fn loopback_replies_to_invalid_request() {
         max_request_bytes: 1024,
     })
     .await
-    .unwrap();
+    .unwrap()
+    .with_callback_path("/");
     let addr = listener.local_addr().unwrap();
     let client = tokio::spawn(async move {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -292,7 +293,8 @@ async fn listener_boundaries() {
         max_request_bytes: 16,
     })
     .await
-    .unwrap();
+    .unwrap()
+    .with_callback_path("/long/path");
     let addr = listener.local_addr().unwrap();
     let client = tokio::spawn(async move {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -525,7 +527,8 @@ async fn invalid_http_version_is_rejected() {
         max_request_bytes: 128,
     })
     .await
-    .unwrap();
+    .unwrap()
+    .with_callback_path("/");
     let addr = listener.local_addr().unwrap();
     let client = tokio::spawn(async move {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();

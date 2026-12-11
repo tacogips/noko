@@ -213,6 +213,15 @@ impl CliTurnSpec for ClaudeSpec {
                         .push(AgentEvent::ResponseSnapshot(text.into()));
                 }
                 if let Some(u) = value.get("usage") {
+                    // `input_tokens` excludes cache reads and writes; normalize
+                    // to the whole prompt.
+                    let count = |name: &str| u.get(name).and_then(Value::as_u64);
+                    let cache_read = count("cache_read_input_tokens");
+                    let input_tokens = count("input_tokens").map(|fresh| {
+                        fresh
+                            .saturating_add(cache_read.unwrap_or(0))
+                            .saturating_add(count("cache_creation_input_tokens").unwrap_or(0))
+                    });
                     let usage = Usage {
                         context_window: value
                             .get("modelUsage")
@@ -221,11 +230,13 @@ impl CliTurnSpec for ClaudeSpec {
                                 m.values()
                                     .find_map(|v| v.get("contextWindow").and_then(Value::as_u64))
                             }),
-                        input_tokens: u.get("input_tokens").and_then(Value::as_u64),
-                        output_tokens: u.get("output_tokens").and_then(Value::as_u64),
-                        cached_input_tokens: u
-                            .get("cache_read_input_tokens")
-                            .and_then(Value::as_u64),
+                        input_tokens,
+                        output_tokens: count("output_tokens"),
+                        cached_input_tokens: cache_read,
+                        cost_usd: value
+                            .get("total_cost_usd")
+                            .and_then(Value::as_f64)
+                            .filter(|cost| cost.is_finite() && *cost >= 0.0),
                         ..Default::default()
                     };
                     parsed.events.push(AgentEvent::Usage(usage.clone()));

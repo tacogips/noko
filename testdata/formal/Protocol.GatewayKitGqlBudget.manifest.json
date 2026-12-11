@@ -52,11 +52,11 @@
     "runtimeExitCode": 4,
     "validateMutation": 200
   },
-  "vectorsSha256": "cd8d4800a7ea433b6feb3ba4f339fc59a814b357bf51d812640ccc04d0eb0784",
+  "vectorsSha256": "ea4a711d1f27a6e2e06ac5d06b8d4d90132a74514824f2ee7ca9661d0193c76c",
   "inputs": {
     "crates/tooling/noko-formal-harness/src/gen/agents_protocol/gateway_kit_gql_budget.rs": "9acb9c8e17b45efe46920ffaa5eb8a1ba5320d44cc1210c01bd4bd23014930e3",
-    "formal/NokoSpec/Protocol/GatewayKitGqlBudget.lean": "ba9c7cac69e5c1e8e68a770f7b1c66e7c658a65a0069d17d9ac0f84aa398895f",
+    "formal/NokoSpec/Protocol/GatewayKitGqlBudget.lean": "190937a08b71e57d96cff99c31c2a690c21c21eddf57e3a2deb5553285823cf0",
     "formal/Oracle/Groups/AgentsProtocol/Codecs/GatewayKitGqlBudget.lean": "cebdd16f8db351dcd87c5bbb7624976a2b7e67c30110353bc9d786fb8e17ef19",
-    "formal/Oracle/Groups/AgentsProtocol/GatewayKitGqlBudget.lean": "31eb2e9dc5301bb5d8b30a6248eac1d54ce63a5bb5c9d23dd82dd1cd5605b0aa"
+    "formal/Oracle/Groups/AgentsProtocol/GatewayKitGqlBudget.lean": "b2d6c653cc3deb61ca524b1b0575851d044e87f569e5b33e94e54869d5c46e3e"
   }
 }

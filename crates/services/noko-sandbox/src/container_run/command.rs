@@ -404,6 +404,35 @@ pub(super) fn unshared_command(
     Ok(command)
 }
 
+/// Arguments that list exactly the container called `name`.
+///
+/// Engines treat a name filter as an unanchored regular expression. Docker
+/// matches names with their leading slash. Podman names have none, and a Podman
+/// filter that expected one could never match, which would report a surviving
+/// container as removed.
+pub(super) fn removal_query(runtime: ContainerRuntime, name: &str) -> [String; 6] {
+    let mut pattern = String::new();
+    for character in name.chars() {
+        if r"\.+*?()|[]{}^$".contains(character) {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    let slash = if runtime == ContainerRuntime::Docker {
+        "/"
+    } else {
+        ""
+    };
+    [
+        "container".into(),
+        "ls".into(),
+        "--all".into(),
+        "--quiet".into(),
+        "--filter".into(),
+        format!("name=^{slash}{pattern}$"),
+    ]
+}
+
 pub(super) fn local_image_id(output: &[u8], runtime: ContainerRuntime) -> Option<String> {
     let mut fields = std::str::from_utf8(output).ok()?.split_ascii_whitespace();
     let raw = fields.next()?;

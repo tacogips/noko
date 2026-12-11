@@ -1,9 +1,17 @@
 //! Conservative age checks for garbage-collection candidates.
 use noko_fsafe::{FileKind, Root};
 
+/// Deepest directory nesting that is traversed; anything beyond it is retained.
+pub const MAX_DIRECTORY_DEPTH: usize = 128;
+
 /// Return false whenever a descendant cannot be safely inspected or is not old enough.
 /// Symlinks and special files are never followed or considered removable.
+/// Trees nested deeper than [`MAX_DIRECTORY_DEPTH`] are not removable.
 pub fn descendants_are_older(root: &Root, relative_path: &str, cutoff_ns: i128) -> bool {
+    older_within(root, relative_path, cutoff_ns, 0)
+}
+
+fn older_within(root: &Root, relative_path: &str, cutoff_ns: i128, depth: usize) -> bool {
     let Ok(stat) = root.stat_at(relative_path) else {
         return false;
     };
@@ -13,7 +21,7 @@ pub fn descendants_are_older(root: &Root, relative_path: &str, cutoff_ns: i128) 
     match stat.info.kind {
         FileKind::Regular => true,
         FileKind::Directory => {
-            if stat.info.mode & 0o444 == 0 {
+            if depth >= MAX_DIRECTORY_DEPTH || stat.info.mode & 0o444 == 0 {
                 return false;
             }
             let Ok(names) = root.names_at(relative_path) else {
@@ -25,7 +33,7 @@ pub fn descendants_are_older(root: &Root, relative_path: &str, cutoff_ns: i128) 
                 } else {
                     format!("{relative_path}/{name}")
                 };
-                descendants_are_older(root, &path, cutoff_ns)
+                older_within(root, &path, cutoff_ns, depth + 1)
             })
         }
         FileKind::Symlink | FileKind::Special => false,
@@ -62,14 +70,20 @@ pub struct AgedCollectionReport {
 /// Remove eligible aged history snapshots and receipts beneath a pinned store root.
 pub fn collect_aged(root: &Root, cutoff_ns: i128) -> AgedCollectionReport {
     let mut report = AgedCollectionReport::default();
-    scan_history(root, "workflow-history", cutoff_ns, &mut report);
+    scan_history(root, "workflow-history", cutoff_ns, 0, &mut report);
     collect_children(root, "events/receipts", cutoff_ns, &mut report);
     report
 }
 
-fn scan_history(root: &Root, path: &str, cutoff: i128, report: &mut AgedCollectionReport) {
+fn scan_history(
+    root: &Root,
+    path: &str,
+    cutoff: i128,
+    depth: usize,
+    report: &mut AgedCollectionReport,
+) {
     let Ok(stat) = root.stat_at(path) else { return };
-    if stat.info.kind != FileKind::Directory {
+    if stat.info.kind != FileKind::Directory || depth >= MAX_DIRECTORY_DEPTH {
         report.skipped.push(path.to_owned());
         return;
     }
@@ -85,7 +99,7 @@ fn scan_history(root: &Root, path: &str, cutoff: i128, report: &mut AgedCollecti
             .stat_at(&child)
             .is_ok_and(|s| s.info.kind == FileKind::Directory)
         {
-            scan_history(root, &child, cutoff, report);
+            scan_history(root, &child, cutoff, depth + 1, report);
         } else {
             report.skipped.push(child);
         }

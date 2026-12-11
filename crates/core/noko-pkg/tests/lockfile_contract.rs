@@ -50,3 +50,34 @@ fn duplicate_keys_and_bad_version_are_rejected() {
         LockFile::decode(br#"{"lockfileVersion":2,"generatedBy":"noko","packages":{}}"#).is_err()
     );
 }
+
+#[test]
+fn unknown_fields_are_rejected_at_every_lockfile_level() {
+    for source in [CURRENT, LEGACY] {
+        let valid: serde_json::Value = serde_json::from_str(source).unwrap();
+        let plugins = if valid["packages"]["alpha"].get("plugins").is_some() {
+            "plugins"
+        } else {
+            "addons"
+        };
+        let levels = [
+            String::new(),
+            "/packages/alpha".into(),
+            "/packages/alpha/source".into(),
+            format!("/packages/alpha/{plugins}/0"),
+        ];
+        for level in levels {
+            let mut tampered = valid.clone();
+            tampered
+                .pointer_mut(&level)
+                .and_then(serde_json::Value::as_object_mut)
+                .unwrap()
+                .insert("unexpected".into(), true.into());
+            let error = LockFile::decode(&serde_json::to_vec(&tampered).unwrap()).unwrap_err();
+            assert!(
+                error.to_string().contains("unknown field `unexpected`"),
+                "{level:?}: {error}"
+            );
+        }
+    }
+}

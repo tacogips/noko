@@ -1,4 +1,4 @@
-use crate::{FlockError, LockMode};
+use crate::{FlockError, LockMode, registry::FileId};
 use std::{path::Path, time::Duration};
 use tokio_util::sync::CancellationToken;
 /// Unsupported-platform lock file stub.
@@ -7,6 +7,12 @@ pub struct LockFile;
 impl LockFile {
     /// Open a lock file.
     pub fn open(_: &Path) -> Result<Self, FlockError> {
+        Err(FlockError::Unsupported)
+    }
+    pub(crate) fn identity(&self) -> Result<FileId, FlockError> {
+        Err(FlockError::Unsupported)
+    }
+    pub(crate) fn path_identity(_: &Path) -> Result<Option<FileId>, FlockError> {
         Err(FlockError::Unsupported)
     }
     /// Wrap an existing file.

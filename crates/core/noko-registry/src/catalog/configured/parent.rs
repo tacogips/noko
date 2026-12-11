@@ -145,7 +145,15 @@ impl Shared<'_, '_> {
             return Ok(source);
         }
         let parent =
-            select_by_id(entries, id.as_str(), None, scope.is_some()).map_err(|_| fail())?;
+            select_by_id(entries, id.as_str(), None, scope.is_some()).map_err(|error| {
+                if matches!(
+                    error,
+                    CatalogError::Resolve(crate::catalog::ResolveError::WorkflowDeactivated)
+                ) {
+                    self.deactivated.set(true);
+                }
+                fail()
+            })?;
         self.require_active(&parent)?;
         if parent.mutable {
             let snapshot = self
@@ -171,6 +179,7 @@ impl Shared<'_, '_> {
             .is_active(&OriginId(entry.candidate.origin_id.clone()))
             .unwrap_or(false)
         {
+            self.deactivated.set(true);
             return Err(unavailable("parent inactive"));
         }
         Ok(())
@@ -244,6 +253,7 @@ impl Shared<'_, '_> {
             snapshot: None,
             packages: self.packages,
             installed_parent_used: Cell::new(false),
+            deactivated: Cell::new(false),
         }
         .package_root(entry)
         .map_err(|_| fail())
@@ -391,6 +401,7 @@ impl Catalog {
             snapshot: snapshot.as_deref(),
             packages: &packages,
             installed_parent_used: Cell::new(false),
+            deactivated: Cell::new(false),
         }
         .parent_source(&mut lookup, id)?;
         let mut retained = snapshot.into_iter().collect::<Vec<_>>();

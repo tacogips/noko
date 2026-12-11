@@ -2085,7 +2085,7 @@
 {"expected":"data","provenance":"boundary","request":{"args":{"x":{"fields":{},"kind":"fieldErrors"}},"fn":"resultData","id":3,"module":"Protocol.GatewayKitGqlBudget"}}
 {"expected":"0","provenance":"example","request":{"args":{"x":{"fields":{},"kind":"clean"}},"fn":"runtimeExitCode","id":0,"module":"Protocol.GatewayKitGqlBudget"}}
 {"expected":"2","provenance":"example","request":{"args":{"x":{"fields":{},"kind":"invalid"}},"fn":"runtimeExitCode","id":1,"module":"Protocol.GatewayKitGqlBudget"}}
-{"expected":"1","provenance":"boundary","request":{"args":{"x":{"fields":{},"kind":"denied"}},"fn":"runtimeExitCode","id":2,"module":"Protocol.GatewayKitGqlBudget"}}
+{"expected":"2","provenance":"boundary","request":{"args":{"x":{"fields":{},"kind":"denied"}},"fn":"runtimeExitCode","id":2,"module":"Protocol.GatewayKitGqlBudget"}}
 {"expected":"1","provenance":"boundary","request":{"args":{"x":{"fields":{},"kind":"fieldErrors"}},"fn":"runtimeExitCode","id":3,"module":"Protocol.GatewayKitGqlBudget"}}
 {"expected":true,"provenance":"example","request":{"args":{"doc":{"astInputValues":[],"bytes":"0","depth":"0","isMutation":false,"maxContainerEntries":"0","rootFields":[],"selections":"0","suppliedVarValues":[],"tokensWithComments":"0"}},"fn":"validateMutation","id":0,"module":"Protocol.GatewayKitGqlBudget"}}
 {"expected":false,"provenance":"example","request":{"args":{"doc":{"astInputValues":[],"bytes":"0","depth":"0","isMutation":true,"maxContainerEntries":"0","rootFields":[{"name":"a"},{"name":"b"}],"selections":"0","suppliedVarValues":[],"tokensWithComments":"0"}},"fn":"validateMutation","id":1,"module":"Protocol.GatewayKitGqlBudget"}}

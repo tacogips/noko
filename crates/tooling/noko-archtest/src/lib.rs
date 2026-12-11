@@ -24,6 +24,8 @@ pub enum RuleId {
     LegacyNamespace,
     AppleWorkflowPlugin,
     UnsafeExactSet,
+    /// A plugin, core or service package depends on an app or TUI package.
+    LayerBoundary,
 }
 
 /// A rule violation and its location.

@@ -1,4 +1,7 @@
-use crate::{REDACTED_MARKER, Redactor};
+use crate::{REDACTED_MARKER, Redactor, secret::wipe_string};
+
+/// Shortest partial secret, in bytes, that is masked at end of stream.
+const MIN_MASKED_PREFIX_LEN: usize = 2;
 
 /// Incrementally redacts one logical UTF-8 stream.
 ///
@@ -13,9 +16,21 @@ pub struct StreamingRedactor {
     max_len: usize,
 }
 
+impl Drop for StreamingRedactor {
+    fn drop(&mut self) {
+        // The retained suffix may hold part of a secret.
+        wipe_string(&mut self.pending);
+    }
+}
+
 impl StreamingRedactor {
     pub(crate) fn new(redactor: Redactor) -> Self {
-        let max_len = redactor.secrets.iter().map(String::len).max().unwrap_or(0);
+        let max_len = redactor
+            .secrets
+            .iter()
+            .map(|secret| secret.as_str().len())
+            .max()
+            .unwrap_or(0);
         Self {
             redactor,
             pending: String::new(),
@@ -41,12 +56,18 @@ impl StreamingRedactor {
         self.emit(end)
     }
 
-    /// Finishes a stream, masking a final suffix that could be a secret prefix.
+    /// Finishes a stream at a clean end of input.
+    ///
+    /// A final suffix of two or more bytes that begins a registered secret is
+    /// masked. A single trailing byte is not: masking it would corrupt ordinary
+    /// output and reveal the first byte of a secret. Bytes that belong to a
+    /// complete match stay masked.
     #[must_use]
     pub fn finish(mut self) -> String {
         for secret in &self.redactor.secrets {
+            let secret = secret.as_str();
             let max = self.pending.len().min(secret.len().saturating_sub(1));
-            for len in 1..=max {
+            for len in MIN_MASKED_PREFIX_LEN..=max {
                 let start = self.pending.len() - len;
                 if self.pending.as_bytes()[start..] == secret.as_bytes()[..len] {
                     self.masked[start..].fill(true);
@@ -61,7 +82,7 @@ impl StreamingRedactor {
 
     fn mark_matches(&mut self) {
         for secret in &self.redactor.secrets {
-            let bytes = secret.as_bytes();
+            let bytes = secret.as_str().as_bytes();
             for (start, window) in self.pending.as_bytes().windows(bytes.len()).enumerate() {
                 if window == bytes {
                     self.masked[start..start + bytes.len()].fill(true);

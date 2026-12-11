@@ -1,5 +1,10 @@
 #![cfg(unix)]
 
+#[path = "production_principals/credential_failures.rs"]
+mod credential_failures;
+#[path = "production_principals/plugin_isolation.rs"]
+mod plugin_isolation;
+
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
@@ -389,8 +394,19 @@ host_scopes = ["kv:read", "owner:control", "plugin:read", "plugin:run"]
         browser: Option<&str>,
         body: &str,
     ) -> (u16, String) {
+        self.request("POST", path, bearer, browser, body).await
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        browser: Option<&str>,
+        body: &str,
+    ) -> (u16, String) {
         let mut request = Zeroizing::new(format!(
-            "POST {path} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
             body.len()
         ));
         if let Some(bearer) = bearer {

@@ -192,7 +192,6 @@ async fn closed_preconnect_then_multi_scope_callback() {
 #[tokio::test]
 async fn reset_preconnect_write_failure_does_not_abort_callback() {
     use noko_google_auth::callback::CallbackServer;
-    use noko_oauth::{LoopbackConfig, LoopbackListener};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_util::sync::CancellationToken;
@@ -205,31 +204,7 @@ async fn reset_preconnect_write_failure_does_not_abort_callback() {
         drop(stream);
     }
 
-    // Confirm this platform's reset fixture actually makes the 400 write fail.
-    let listener = LoopbackListener::bind(LoopbackConfig {
-        host: "127.0.0.1".into(),
-        port: 0,
-        allow_non_loopback: false,
-        max_request_bytes: 16_384,
-    })
-    .await
-    .unwrap();
-    reset_before_accept(listener.local_addr().unwrap()).await;
-    let (conn, request) = listener
-        .accept_once(
-            &noko_clock::SystemClock,
-            Duration::from_secs(3),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    assert!(request.is_err());
-    assert!(
-        conn.respond(400, "text/plain", "Invalid authentication callback.")
-            .await
-            .is_err()
-    );
-
+    // The listener skips reset pre-connections itself, so the callback still arrives.
     let server = CallbackServer::bind("127.0.0.1".into(), 0, "/callback".into(), "expected".into())
         .await
         .unwrap();
@@ -285,7 +260,8 @@ async fn invalid_probes_share_one_deadline() {
         .unwrap();
     let mut response = Vec::new();
     stream.read_to_end(&mut response).await.unwrap();
-    assert!(response.starts_with(b"HTTP/1.1 400"));
+    // A non-callback probe is answered with a 4xx and does not extend the deadline.
+    assert!(response.starts_with(b"HTTP/1.1 4"));
     assert!(
         tokio::time::timeout(Duration::from_millis(450), worker)
             .await

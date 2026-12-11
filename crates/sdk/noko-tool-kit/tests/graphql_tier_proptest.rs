@@ -44,9 +44,9 @@ proptest! {
         let query = format!("{{ {} }}", selected.iter().enumerate().map(|(i,n)| format!("result{i}: field{n}")).collect::<Vec<_>>().join(" "));
         let executor = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
         let result = executor.block_on(runtime.execute(&query, &Map::new()));
-        prop_assert_eq!(result.exit_code, 1);
+        prop_assert_eq!(result.exit_code, 2);
         prop_assert_eq!(result.data, None);
-        prop_assert!(result.errors.iter().all(|err| err.code.as_deref() == Some("CAPABILITY_DENIED")));
+        prop_assert!(result.errors.iter().all(|err| err.code.as_deref() == Some("UNKNOWN_FIELD")));
         prop_assert!(!result.errors.is_empty());
         prop_assert_eq!(count.load(Ordering::SeqCst), 0);
     }

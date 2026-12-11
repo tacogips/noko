@@ -3,6 +3,8 @@ mod command;
 mod error;
 mod interactive;
 #[cfg(unix)]
+mod lines;
+#[cfg(unix)]
 mod proctree;
 #[cfg(not(unix))]
 mod runner_other;
@@ -12,6 +14,8 @@ mod runner_unix;
 pub use command::{CommandSpec, OutputCallback, RunResult, StreamKind, TerminationProfile};
 pub use error::ProcrunError;
 pub use interactive::InteractiveChild;
+#[cfg(unix)]
+pub use lines::MAX_LINE_BYTES;
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
@@ -143,6 +147,9 @@ pub trait ProcessRunner: Send + Sync {
     }
 
     /// Publish process ownership at spawn when supported by the backend.
+    ///
+    /// Dropping the system runner's future SIGKILLs the child's process group. A
+    /// published owner can still reap the leader and verify the group is gone.
     fn run_with_owner<'a>(
         &'a self,
         spec: CommandSpec,

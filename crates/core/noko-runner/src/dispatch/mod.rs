@@ -18,7 +18,7 @@ use noko_session::{
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::stall::progress::ProgressTracker;
+use crate::stall::{handover::HandoverEnvironment, progress::ProgressTracker};
 
 /// Event kind that carries the vendor conversation to resume after a
 /// successful turn. Its id is durable receipt data, not a live follow-up target.
@@ -128,6 +128,30 @@ pub struct ReceiptedAttemptEventSink {
     pub observer: Option<Arc<dyn BackendEventObserver>>,
 }
 
+impl ReceiptedAttemptEventSink {
+    /// Synchronous liveness publication which precedes all other event work.
+    pub(crate) fn publish_ingress(&self, event: &ObservedBackendEvent) {
+        // The watchdog follows up only on live identities.
+        let live_id = event
+            .backend_session_id
+            .clone()
+            .filter(|_| event.kind != VENDOR_SESSION_EVENT_KIND);
+        self.progress
+            .observe_backend_event(event.is_heartbeat, live_id);
+    }
+
+    /// Receipt persistence followed by observer forwarding.
+    pub(crate) fn deliver(&self, event: ObservedBackendEvent) -> AdapterFuture<'_, ()> {
+        Box::pin(async move {
+            self.receipt.persist(&event).await?;
+            if let Some(observer) = &self.observer {
+                observer.forward(&event).await?;
+            }
+            Ok(())
+        })
+    }
+}
+
 impl AttemptEventSink for ReceiptedAttemptEventSink {
     fn request<'a>(
         &'a self,
@@ -144,20 +168,8 @@ impl AttemptEventSink for ReceiptedAttemptEventSink {
         }
     }
     fn on_event(&self, event: ObservedBackendEvent) -> AdapterFuture<'_, ()> {
-        // The watchdog follows up only on live identities.
-        let live_id = event
-            .backend_session_id
-            .clone()
-            .filter(|_| event.kind != VENDOR_SESSION_EVENT_KIND);
-        self.progress
-            .observe_backend_event(event.is_heartbeat, live_id);
-        Box::pin(async move {
-            self.receipt.persist(&event).await?;
-            if let Some(observer) = &self.observer {
-                observer.forward(&event).await?;
-            }
-            Ok(())
-        })
+        self.publish_ingress(&event);
+        self.deliver(event)
     }
 }
 
@@ -204,6 +216,10 @@ pub trait MonitoredNodeAdapter: Send + Sync {
     /// The run loop of `session` has ended, so anything this adapter kept in
     /// memory for the run (such as reusable vendor conversations) is dropped.
     fn end_session_run(&self, _session: &noko_session::SessionId) {}
+    /// Redaction and workspace context used when a stalled attempt is handed over.
+    fn handover_environment(&self) -> HandoverEnvironment {
+        HandoverEnvironment::default()
+    }
 }
 
 /// Runner-owned standard I/O execution contract.

@@ -35,7 +35,10 @@ pub struct CommandSpec {
     pub stdout_limit: Option<u64>,
     pub stderr_limit: Option<u64>,
     pub output_limit: Option<u64>,
+    /// Receives output line by line, each slice at most `MAX_LINE_BYTES` long and
+    /// no longer than this stream's retention cap or the combined output limit.
     pub on_line: Option<OutputCallback>,
+    /// Receives raw output, never including bytes past `output_limit`.
     pub on_chunk: Option<OutputCallback>,
 }
 impl CommandSpec {

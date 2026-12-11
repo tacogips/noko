@@ -3,6 +3,7 @@ use noko_clock::SystemClock;
 use noko_distributed::{
     controller::{ControllerError, FileJobController},
     model::{JobOutcome, JobRequest, JobResult, JobStatus, LeaseCredentials},
+    store::MAX_LEASED_JOBS,
 };
 use noko_flock::LockRegistry;
 use serde_json::json;
@@ -318,4 +319,57 @@ async fn stale_renewal_persists_expired_lease_as_lost() {
     let persisted: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(persisted["jobs"]["session/a"]["status"], "lost");
+}
+
+#[tokio::test]
+async fn claim_returns_none_while_the_store_lease_cap_is_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let controller = FileJobController::open(
+        dir.path().canonicalize().unwrap().join("jobs.json"),
+        Arc::new(SystemClock),
+        LockRegistry::new(),
+    );
+    let capacity = u32::try_from(MAX_LEASED_JOBS).unwrap() + 8;
+    let incarnation = controller.register("worker", capacity).await.unwrap();
+    for index in 0..=MAX_LEASED_JOBS {
+        controller
+            .enqueue(&format!("session/{index:02}"), JobRequest::Raw(json!({})))
+            .await
+            .unwrap();
+    }
+    let claim = || controller.claim("worker", &incarnation, Duration::minutes(10));
+    let mut claimed = Vec::new();
+    for _ in 0..MAX_LEASED_JOBS {
+        claimed.push(claim().await.unwrap().unwrap());
+    }
+    assert!(claim().await.unwrap().is_none());
+    let queued: Vec<_> = controller
+        .list_jobs()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|job| job.status == JobStatus::Queued)
+        .collect();
+    assert_eq!(queued.len(), 1);
+
+    let finished = claimed.pop().unwrap();
+    let lease = finished.lease.unwrap();
+    controller
+        .complete(
+            &finished.id,
+            &LeaseCredentials {
+                worker_id: lease.worker_id,
+                incarnation: lease.incarnation,
+                token: lease.token,
+            },
+            JobResult {
+                outcome: JobOutcome::Succeeded,
+                output: json!(null),
+                artifacts: vec![],
+                error: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim().await.unwrap().unwrap().id, queued[0].id);
 }

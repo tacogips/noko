@@ -1,6 +1,9 @@
+mod handover;
+
 use super::*;
 mod riela_defaults;
 mod riela_resume;
+use crate::stall::replacement::StallReplacement;
 use noko_clock::FakeClock;
 use noko_session::MemStore;
 use noko_workflow::{
@@ -183,61 +186,6 @@ async fn legacy_pending_output_does_not_gain_a_commitment_on_resume() {
     assert_eq!(driver.dispatches.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
-async fn pending_handover_is_not_dispatched_as_an_ordinary_attempt() {
-    let store = MemStore::new();
-    let driver = Driver {
-        dispatches: AtomicUsize::new(0),
-        fail_publish: AtomicBool::new(true),
-    };
-    let runtime = SequentialRun {
-        store: &store,
-        clock: Arc::new(FakeClock::new(chrono::Utc::now())),
-        driver: &driver,
-        observers: &[],
-        cancel: CancellationToken::new(),
-        default_step_timeout_ms: None,
-    };
-    let runner = WorkflowRunner::default();
-    let payloads = NodePayloads::new();
-    let catalog = PluginCatalog::default();
-    let context = ValidationContext {
-        catalog: &catalog,
-        actions: &[],
-    };
-    let session = SessionId::new("handover-fence").unwrap();
-    assert!(matches!(
-        runner
-            .run_sequential(
-                request(&payloads, false, Some(2)),
-                &context,
-                session.clone(),
-                &runtime
-            )
-            .await,
-        Err(SequentialRunError::Publication(_))
-    ));
-    let mut snapshot = store.load(&session).unwrap();
-    snapshot.executions[0].status = ExecutionStatus::Failed;
-    snapshot.executions[0].failure_kind = Some(FailureKind::Stalled);
-    snapshot.executions[0].failure_reason =
-        Some("stall_recovery:handover:restart=1:nudges=2".into());
-    snapshot.executions[0].accepted_output = None;
-    store.save(&snapshot).unwrap();
-    assert!(matches!(
-        runner
-            .run_sequential(
-                request(&payloads, true, Some(2)),
-                &context,
-                session.clone(),
-                &runtime
-            )
-            .await,
-        Err(SequentialRunError::AmbiguousAttempt)
-    ));
-    assert_eq!(driver.dispatches.load(Ordering::SeqCst), 1);
-    assert_eq!(store.load(&session).unwrap().executions.len(), 1);
-}
-#[tokio::test]
 async fn budget_zero_settles_without_dispatch() {
     let store = MemStore::new();
     let driver = Driver {
@@ -297,7 +245,7 @@ impl StepExecutionDriver for RerunDriver {
                 Err(StepFailure {
                     kind: FailureKind::Stalled,
                     message: "attempt stalled".into(),
-                    rerun_restart: Some(1),
+                    rerun_restart: Some(StallReplacement::Rerun { restart_index: 1 }),
                     teardown: None,
                 })
             } else {
@@ -809,7 +757,7 @@ impl StepExecutionDriver for IdentityDriver {
                 Err(StepFailure {
                     kind: FailureKind::Stalled,
                     message: "retry".into(),
-                    rerun_restart: Some(1),
+                    rerun_restart: Some(StallReplacement::Rerun { restart_index: 1 }),
                     teardown: Some(crate::attempt::TeardownResult::Verified),
                 })
             } else {

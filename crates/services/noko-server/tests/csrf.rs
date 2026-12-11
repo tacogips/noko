@@ -48,18 +48,25 @@ impl noko_server::PrincipalSources for Sources {
     async fn plugin_token(&self, _: &str) -> noko_server::PluginAuthentication {
         noko_server::PluginAuthentication::Unrecognized
     }
-    async fn client_token(&self, token: &str) -> Option<noko_server::AuthenticatedPrincipal> {
-        (token == "fixture-client-token").then(|| noko_server::AuthenticatedPrincipal {
-            id: "client".into(),
-            scope: noko_graphql::Scope::Operate,
-            authoring: false,
-        })
+    async fn client_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<noko_server::AuthenticatedPrincipal>, noko_server::PrincipalSourceError>
+    {
+        Ok(
+            (token == "fixture-client-token").then(|| noko_server::AuthenticatedPrincipal {
+                id: "client".into(),
+                scope: noko_graphql::Scope::Operate,
+                authoring: false,
+            }),
+        )
     }
     async fn browser_session(
         &self,
         headers: &HeaderMap,
-    ) -> Option<noko_server::AuthenticatedPrincipal> {
-        (headers
+    ) -> Result<Option<noko_server::AuthenticatedPrincipal>, noko_server::PrincipalSourceError>
+    {
+        Ok((headers
             .get(header::COOKIE)
             .and_then(|value| value.to_str().ok())
             == Some("noko_session=fixture"))
@@ -67,7 +74,7 @@ impl noko_server::PrincipalSources for Sources {
             id: "browser".into(),
             scope: noko_graphql::Scope::Read,
             authoring: false,
-        })
+        }))
     }
 }
 

@@ -13,6 +13,30 @@ use std::{
 fn under(p: &Package, prefix: &str) -> bool {
     p.path.starts_with(prefix)
 }
+/// Upward edges that predate the layer rule, as exact package paths. This list
+/// must only shrink: `noko-events` hosts its sources on the app supervisor.
+// noko-adapter uses the shared plugin sandbox policy in noko-app-core (1.0);
+// moving that module below the app layer is follow-up work.
+const LAYER_BOUNDARY_EXEMPTIONS: &[(&str, &str)] = &[
+    ("crates/services/noko-events", "crates/app/noko-app-core"),
+    ("crates/services/noko-adapter", "crates/app/noko-app-core"),
+];
+
+/// Whether this edge points from a lower layer up into a presentation layer.
+fn crosses_layer_boundary(p: &Package, dep: &Package) -> bool {
+    if LAYER_BOUNDARY_EXEMPTIONS
+        .iter()
+        .any(|(from, to)| p.path == Path::new(from) && dep.path == Path::new(to))
+    {
+        return false;
+    }
+    ["crates/plugins", "crates/core", "crates/services"]
+        .iter()
+        .any(|lower| under(p, lower))
+        && ["crates/app", "crates/tui"]
+            .iter()
+            .any(|upper| under(dep, upper))
+}
 fn bin_tier(name: &str) -> Option<u8> {
     let suffix = name.rsplit('-').next()?;
     match suffix {
@@ -212,6 +236,13 @@ pub fn check_graph_with_forbids(
             {
                 result.push(violation(
                     RuleId::PluginCoupling,
+                    &p.path,
+                    format!("{} may not depend on {}", p.name, dep.name),
+                ));
+            } else if crosses_layer_boundary(p, dep) {
+                // Plugin edges into the app are already reported as coupling.
+                result.push(violation(
+                    RuleId::LayerBoundary,
                     &p.path,
                     format!("{} may not depend on {}", p.name, dep.name),
                 ));

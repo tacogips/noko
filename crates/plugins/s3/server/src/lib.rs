@@ -4,10 +4,10 @@ use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use noko_plugin_s3_app::Application;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-use std::{convert::Infallible, net::SocketAddr, sync::Arc};
+use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
@@ -23,7 +23,35 @@ pub enum ServerError {
     NonLoopback,
 }
 
+/// Bounds on what unauthenticated peers can hold open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionLimits {
+    /// Connections served at once. Further peers wait in the listen backlog.
+    pub max_connections: usize,
+    /// Time allowed to complete the TLS handshake.
+    pub handshake_timeout: Duration,
+    /// Time allowed to receive a request head, including on an idle
+    /// keep-alive connection.
+    pub header_read_timeout: Duration,
+}
+impl ConnectionLimits {
+    /// Defaults scaled from the request concurrency: four connections per
+    /// request slot, at least 64, and never fewer than the request slots.
+    pub fn for_concurrency(max_concurrent_requests: usize) -> Self {
+        Self {
+            max_connections: max_concurrent_requests
+                .saturating_mul(4)
+                .clamp(64, 4096)
+                .max(max_concurrent_requests)
+                .min(Semaphore::MAX_PERMITS),
+            handshake_timeout: Duration::from_secs(10),
+            header_read_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
 pub struct S3Server {
+    limits: ConnectionLimits,
     listener: TcpListener,
     app: Arc<Application>,
     tls: Option<tokio_rustls::TlsAcceptor>,
@@ -72,6 +100,7 @@ impl S3Server {
         }
         let bytes = Arc::new(Semaphore::new(byte_count));
         Ok(Self {
+            limits: ConnectionLimits::for_concurrency(config.limits.max_concurrent_requests),
             listener,
             app,
             tls,
@@ -79,11 +108,21 @@ impl S3Server {
             bytes,
         })
     }
+    /// Replace the default connection limits. At least one connection is served.
+    #[must_use]
+    pub fn with_connection_limits(mut self, limits: ConnectionLimits) -> Self {
+        self.limits = ConnectionLimits {
+            max_connections: limits.max_connections.clamp(1, Semaphore::MAX_PERMITS),
+            ..limits
+        };
+        self
+    }
     pub fn local_addr(&self) -> Result<SocketAddr, ServerError> {
         Ok(self.listener.local_addr()?)
     }
     pub async fn serve(self, cancel: CancellationToken) -> Result<(), ServerError> {
         let Self {
+            limits,
             listener,
             app,
             tls,
@@ -91,15 +130,32 @@ impl S3Server {
             bytes,
         } = self;
         let mut tasks = JoinSet::new();
+        let connections = Arc::new(Semaphore::new(limits.max_connections));
         let result = loop {
             tokio::select! { biased;
                 () = cancel.cancelled() => break Ok(()),
-                accepted = listener.accept() => match accepted {
+                // A connection slot is held before accepting, so excess peers
+                // create no task. The semaphore is never closed.
+                (permit, accepted) = async {
+                    let permit = connections.clone().acquire_owned().await;
+                    (permit, listener.accept().await)
+                } => match accepted {
                     Ok((stream, _)) => {
                         let app = app.clone(); let tls = tls.clone(); let requests = requests.clone(); let bytes = bytes.clone(); let cancel = cancel.clone();
                         tasks.spawn(async move {
-                            if let Some(tls) = tls { tokio::select! { () = cancel.cancelled() => {}, accepted = tls.accept(stream) => { if let Ok(stream) = accepted { connection(stream, app, requests, bytes, cancel).await; } } } }
-                            else { connection(stream, app, requests, bytes, cancel).await; }
+                            let _permit = permit;
+                            let header_read_timeout = limits.header_read_timeout;
+                            let Some(tls) = tls else {
+                                connection(stream, app, requests, bytes, cancel, header_read_timeout).await;
+                                return;
+                            };
+                            let accepted = tokio::select! {
+                                () = cancel.cancelled() => return,
+                                accepted = tokio::time::timeout(limits.handshake_timeout, tls.accept(stream)) => accepted,
+                            };
+                            if let Ok(Ok(stream)) = accepted {
+                                connection(stream, app, requests, bytes, cancel, header_read_timeout).await;
+                            }
                         });
                     },
                     Err(err) => break Err(ServerError::Listener(err)),
@@ -119,6 +175,7 @@ async fn connection<S>(
     requests: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     cancel: CancellationToken,
+    header_read_timeout: Duration,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -127,6 +184,8 @@ async fn connection<S>(
     let service = service_fn(move |req| handle(req, app.clone(), requests.clone(), bytes.clone()));
     let mut builder = http1::Builder::new();
     builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout)
         .max_headers(count)
         .max_buf_size(max_headers.max(8192));
     let conn = builder.serve_connection(TokioIo::new(stream), service);

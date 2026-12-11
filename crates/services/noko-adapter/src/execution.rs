@@ -251,7 +251,7 @@ impl AgentAdapter {
             if cancel.is_cancelled() {
                 return Err(AdapterError("agent execution cancelled".into()));
             }
-            let meta = &response["_meta"]["agentGateway"];
+            let meta = &response["_meta"][V1_META_KEY];
             // A turn that ends badly has still consumed what it reports.
             if let (Some(ctx), Some(usage)) = (ctx, usage_payload(&meta["usage"])) {
                 ctx.events

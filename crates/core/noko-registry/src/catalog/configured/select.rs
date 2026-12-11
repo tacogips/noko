@@ -47,16 +47,16 @@ pub(super) fn select_by_id(
     origin_id: Option<&str>,
     by_package_name: bool,
 ) -> Result<CatalogEntry, CatalogError> {
-    // An unknown origin at the best active rank makes that rank ambiguous.
-    // Surface the unavailable entry before comparing any origin IDs.
+    // An unknown origin at the best rank makes that rank ambiguous. Surface
+    // the unavailable entry before comparing any origin IDs. Deactivation
+    // does not lower the best rank.
+    let best = entries.iter().map(|entry| entry.candidate.rank).min();
     if origin_id.is_none()
-        && let Some(best) = entries
+        && let Some(unknown) = entries
             .iter()
-            .filter(|entry| entry.candidate.active)
-            .min_by_key(|entry| (entry.candidate.rank, entry.origin_known))
-        && !best.origin_known
+            .find(|entry| Some(entry.candidate.rank) == best && !entry.origin_known)
     {
-        return Ok(best.clone());
+        return Ok(unknown.clone());
     }
     if by_package_name {
         let package =

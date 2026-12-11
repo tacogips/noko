@@ -70,6 +70,15 @@ pub enum MemoryError {
     Query(String),
 }
 
+/// True when the database holds no schema objects and no version stamp.
+fn is_empty_database(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT (SELECT user_version FROM pragma_user_version)=0 AND NOT EXISTS(SELECT 1 FROM sqlite_schema)",
+        [],
+        |row| row.get(0),
+    )
+}
+
 /// Memory databases within a caller-supplied root and clock.
 pub struct MemoryStore<'a> {
     root: PathBuf,
@@ -89,49 +98,49 @@ impl<'a> MemoryStore<'a> {
     }
     fn open(&self, id: &MemoryId, create: bool) -> Result<Option<Connection>, MemoryError> {
         let path = self.path(id);
-        let existing = match std::fs::symlink_metadata(&path) {
-            Ok(_) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error.into()),
-        };
-        if !existing && !create {
-            return Ok(None);
-        }
-        if !existing {
+        if create {
             std::fs::create_dir_all(&self.root)?;
+        } else if let Err(error) = std::fs::symlink_metadata(&path) {
+            return if error.kind() == std::io::ErrorKind::NotFound {
+                Ok(None)
+            } else {
+                Err(error.into())
+            };
         }
+        // Never decide "new" from a filesystem probe: concurrent creators would
+        // disagree with the database. SQLite creates the file; the schema state is
+        // decided below under the write lock.
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        if !existing {
+        if create {
             flags |= OpenFlags::SQLITE_OPEN_CREATE;
         }
         let mut conn = Connection::open_with_flags(&path, flags)?;
         conn.busy_timeout(Duration::from_millis(5_000))?;
-        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if existing && version != 7 && version != 8 {
-            return Err(MemoryError::UnsupportedSchema(version));
-        }
         conn.pragma_update(None, "foreign_keys", true)?;
-        if !existing {
+        // These settings cannot change inside a transaction. They are applied only
+        // to a database that still looks empty, and are harmless if a peer wins.
+        if create && is_empty_database(&conn)? {
             conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
             conn.pragma_update(None, "journal_mode", "DELETE")?;
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            crate::schema::create(&tx)?;
-            tx.commit()?;
         }
-        if existing && version == 7 {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let locked_version: i64 =
-                tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            match locked_version {
-                7 => {
-                    records::schema(&tx)?;
-                    history::migrate(&tx, id.as_str())?;
-                }
-                8 => {}
-                other => return Err(MemoryError::UnsupportedSchema(other)),
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        match version {
+            8 => {}
+            7 => {
+                records::schema(&tx)?;
+                history::migrate(&tx, id.as_str())?;
             }
-            tx.commit()?;
+            0 if is_empty_database(&tx)? => {
+                if !create {
+                    // A peer has created the file but not yet published a schema.
+                    return Ok(None);
+                }
+                crate::schema::create(&tx)?;
+            }
+            other => return Err(MemoryError::UnsupportedSchema(other)),
         }
+        tx.commit()?;
         Ok(Some(conn))
     }
     /// Register metadata for a memory.

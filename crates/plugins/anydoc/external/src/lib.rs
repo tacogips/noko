@@ -3,21 +3,31 @@
 #[cfg(feature = "formal-hooks")]
 pub mod formal_hooks;
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
+use noko_clock::{Clock, SystemClock};
 use noko_fsafe::Container;
 use noko_plugin_anydoc_core::{ErrorKind, Format};
-use noko_procrun::{CommandSpec, ProcessRunner, RunResult, TerminationProfile};
+use noko_procrun::{CommandSpec, ProcessRunner, ProcrunError, RunResult, TerminationProfile};
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 const MAX_INPUT: usize = 256_000_000;
 const MAX_OUTPUT: u64 = 8_000_000;
+/// Default bound on each run of the external executable.
+pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(120);
 
 /// Operator-configured executable. Document paths are never passed to this backend.
 pub struct ExternalEngine<R> {
     binary: PathBuf,
     temporary_directory: PathBuf,
     runner: R,
+    deadline: Duration,
+    /// Set after the first successful `--version` check. Failures are retried.
+    version_checked: OnceCell<()>,
 }
 
 impl<R: ProcessRunner> ExternalEngine<R> {
@@ -34,7 +44,16 @@ impl<R: ProcessRunner> ExternalEngine<R> {
             binary,
             temporary_directory,
             runner,
+            deadline: DEFAULT_DEADLINE,
+            version_checked: OnceCell::new(),
         })
+    }
+
+    /// Replace the bound on each run of the executable.
+    #[must_use]
+    pub fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline;
+        self
     }
 
     fn command(&self) -> CommandSpec {
@@ -49,14 +68,22 @@ impl<R: ProcessRunner> ExternalEngine<R> {
 
     async fn run(
         &self,
-        command: CommandSpec,
+        mut command: CommandSpec,
         cancel: CancellationToken,
     ) -> Result<RunResult, ErrorKind> {
+        let deadline = chrono::Duration::from_std(self.deadline)
+            .ok()
+            .and_then(|limit| SystemClock.now().checked_add_signed(limit))
+            .ok_or(ErrorKind::InvalidArgument)?;
+        command.deadline = Some(deadline);
         let result = self
             .runner
             .run(command, cancel)
             .await
-            .map_err(|_| ErrorKind::Io)?;
+            .map_err(|error| match error {
+                ProcrunError::Timeout => ErrorKind::ResourceLimit,
+                _ => ErrorKind::Io,
+            })?;
         if result.truncated {
             return Err(ErrorKind::ResourceLimit);
         }
@@ -64,6 +91,17 @@ impl<R: ProcessRunner> ExternalEngine<R> {
             return Err(ErrorKind::Io);
         }
         Ok(result)
+    }
+
+    async fn check_version(&self, cancel: CancellationToken) -> Result<(), ErrorKind> {
+        let mut version = self.command();
+        version.args.push("--version".into());
+        let result = self.run(version, cancel).await?;
+        let version_text = std::str::from_utf8(&result.stdout).map_err(|_| ErrorKind::Malformed)?;
+        if !valid_version(version_text) {
+            return Err(ErrorKind::InvalidArgument);
+        }
+        Ok(())
     }
 
     /// Converts previously validated bytes. The caller retains responsibility for its configured input limit.
@@ -76,13 +114,9 @@ impl<R: ProcessRunner> ExternalEngine<R> {
         if input.len() > MAX_INPUT {
             return Err(ErrorKind::ResourceLimit);
         }
-        let mut version = self.command();
-        version.args.push("--version".into());
-        let result = self.run(version, cancel.clone()).await?;
-        let version_text = std::str::from_utf8(&result.stdout).map_err(|_| ErrorKind::Malformed)?;
-        if !valid_version(version_text) {
-            return Err(ErrorKind::InvalidArgument);
-        }
+        self.version_checked
+            .get_or_try_init(|| self.check_version(cancel.clone()))
+            .await?;
 
         let container = Container::create(&self.temporary_directory, "noko-anydoc-")
             .map_err(|_| ErrorKind::Io)?;
@@ -172,7 +206,6 @@ pub fn is_operator_path(path: &Path, allowlist: &[PathBuf]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use noko_procrun::ProcrunError;
     use std::{future::Future, pin::Pin, sync::Mutex};
 
     struct Mock {
@@ -186,6 +219,7 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = Result<RunResult, ProcrunError>> + Send + 'a>> {
             Box::pin(async move {
                 assert!(!spec.inherit_env);
+                assert!(spec.deadline.is_some_and(|d| d > SystemClock.now()));
                 self.seen.lock().unwrap().push(spec.args.clone());
                 if spec.args == ["--version"] {
                     return Ok(RunResult {
@@ -240,6 +274,62 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
         assert_eq!(engine.runner.seen.lock().unwrap().len(), 2);
+        engine
+            .convert(b"validated", Format::Csv, CancellationToken::new())
+            .await
+            .unwrap();
+        let seen = engine.runner.seen.lock().unwrap();
+        let probes = seen.iter().filter(|args| *args == &["--version"]).count();
+        assert_eq!((seen.len(), probes), (3, 1));
+    }
+
+    /// Fails the first probe with a timeout, then reports a bad version.
+    struct Failing(Mutex<Vec<chrono::Duration>>);
+    impl ProcessRunner for Failing {
+        fn run<'a>(
+            &'a self,
+            spec: CommandSpec,
+            _: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<RunResult, ProcrunError>> + Send + 'a>> {
+            Box::pin(async move {
+                let mut seen = self.0.lock().unwrap();
+                seen.push(spec.deadline.unwrap() - SystemClock.now());
+                if seen.len() == 1 {
+                    return Err(ProcrunError::Timeout);
+                }
+                Ok(RunResult {
+                    stdout: b"unexpected".to_vec(),
+                    ..RunResult::default()
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_deadline_applies_and_failed_probes_are_not_cached() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = ExternalEngine::new(
+            "/operator/anydoc".into(),
+            temp.path().into(),
+            Failing(Mutex::new(Vec::new())),
+            &["/operator/anydoc".into()],
+        )
+        .unwrap()
+        .with_deadline(Duration::from_secs(5));
+        for expected in [ErrorKind::ResourceLimit, ErrorKind::InvalidArgument] {
+            assert_eq!(
+                engine
+                    .convert(b"validated", Format::Csv, CancellationToken::new())
+                    .await,
+                Err(expected)
+            );
+        }
+        let seen = engine.runner.0.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen.iter()
+                .all(|left| *left <= chrono::Duration::seconds(5))
+        );
     }
 
     enum FailureMode {

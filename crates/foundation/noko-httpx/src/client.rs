@@ -13,19 +13,15 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use std::{
     future::Future,
+    net::SocketAddr,
     pin::Pin,
-    sync::{Arc, LazyLock},
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::{net::TcpStream, time::timeout};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 use url::Url;
-static DEFAULT_ROOTS: LazyLock<Arc<rustls::RootCertStore>> = LazyLock::new(|| {
-    Arc::new(rustls::RootCertStore::from_iter(
-        webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-    ))
-});
 #[derive(Clone, Default)]
 pub struct ClientOptions {
     pub timeout: Option<Duration>,
@@ -58,6 +54,58 @@ fn transport_error(
 fn invalid(message: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, message)
 }
+/// The Web PKI client configuration, built once per process and shared by every
+/// client that does not supply its own `tls_config`.
+fn default_tls_config() -> Arc<rustls::ClientConfig> {
+    static DEFAULT: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    DEFAULT
+        .get_or_init(|| {
+            let roots =
+                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            )
+        })
+        .clone()
+}
+/// Check every resolved address against the guard. One rejected address rejects
+/// the whole resolution, whatever its position in the list.
+fn validate_addresses(
+    guard: Option<&dyn IpGuard>,
+    url: &Url,
+    addrs: &[SocketAddr],
+) -> Result<(), HttpxError> {
+    if let Some(guard) = guard {
+        for addr in addrs {
+            guard.validate_endpoint_ip(url, addr.ip(), addr.port())?;
+        }
+    }
+    Ok(())
+}
+/// The only path that opens a connection: nothing is dialed until all addresses
+/// have passed validation. The inner result reports the dialing outcome.
+async fn dial_validated<S, F, Fut>(
+    guard: Option<&dyn IpGuard>,
+    url: &Url,
+    addrs: &[SocketAddr],
+    mut dial: F,
+) -> Result<std::io::Result<S>, HttpxError>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = std::io::Result<S>>,
+{
+    validate_addresses(guard, url, addrs)?;
+    let mut last = None;
+    for &addr in addrs {
+        match dial(addr).await {
+            Ok(stream) => return Ok(Ok(stream)),
+            Err(error) => last = Some(error),
+        }
+    }
+    Ok(Err(last.unwrap_or_else(|| invalid("no resolved addresses"))))
+}
 // URL parsing removes an explicitly empty userinfo component. Check the raw
 // authority before resolving a Location so that even `https://@host` fails closed.
 fn location_has_userinfo(location: &str) -> bool {
@@ -74,6 +122,12 @@ fn location_has_userinfo(location: &str) -> bool {
 impl HttpxClient {
     pub fn new(options: ClientOptions) -> Self {
         Self { options }
+    }
+    fn tls_config(&self) -> Arc<rustls::ClientConfig> {
+        self.options
+            .tls_config
+            .clone()
+            .unwrap_or_else(default_tls_config)
     }
     async fn perform(
         &self,
@@ -207,34 +261,16 @@ impl HttpxClient {
             }
         };
         tracker.step(Event::ConnectStart);
-        let mut last = None;
-        let mut stream = None;
-        for addr in addrs {
-            if let Some(guard) = &self.options.ip_guard {
-                guard.validate_endpoint_ip(url, addr.ip(), addr.port())?;
-            }
-            let dial = TcpStream::connect(addr);
-            let result = tokio::select! { _=cancel.cancelled() => return Err(transport_error(tracker, std::io::Error::new(std::io::ErrorKind::Interrupted, "request cancelled"), ErrInfo { is_context: true, is_dns: false })), result=dial => result };
-            match result {
-                Ok(s) => {
-                    stream = Some(s);
-                    break;
-                }
-                Err(e) => last = Some(e),
-            }
-        }
-        let stream = match stream {
-            Some(s) => {
+        let guard = self.options.ip_guard.as_deref();
+        let dialed = tokio::select! { _=cancel.cancelled() => return Err(transport_error(tracker, std::io::Error::new(std::io::ErrorKind::Interrupted, "request cancelled"), ErrInfo { is_context: true, is_dns: false })), result=dial_validated(guard, url, &addrs, TcpStream::connect) => result? };
+        let stream = match dialed {
+            Ok(s) => {
                 tracker.step(Event::ConnectDone(true));
                 s
             }
-            None => {
+            Err(e) => {
                 tracker.step(Event::ConnectDone(false));
-                return Err(transport_error(
-                    tracker,
-                    last.unwrap_or_else(|| invalid("no resolved addresses")),
-                    ErrInfo::default(),
-                ));
+                return Err(transport_error(tracker, e, ErrInfo::default()));
             }
         };
         let uri = if let Some(query) = url.query() {
@@ -263,13 +299,7 @@ impl HttpxClient {
         }
         if url.scheme() == "https" {
             tracker.step(Event::TlsStart);
-            let config = self.options.tls_config.clone().unwrap_or_else(|| {
-                Arc::new(
-                    rustls::ClientConfig::builder()
-                        .with_root_certificates(Arc::clone(&DEFAULT_ROOTS))
-                        .with_no_client_auth(),
-                )
-            });
+            let config = self.tls_config();
             let name = rustls_pki_types::ServerName::try_from(host.to_owned())
                 .map_err(|e| transport_error(tracker, e, ErrInfo::default()))?;
             let tls = tokio::select! { _=cancel.cancelled() => return Err(transport_error(tracker, std::io::Error::new(std::io::ErrorKind::Interrupted, "request cancelled"), ErrInfo { is_context: true, is_dns: false })), result=TlsConnector::from(config).connect(name,stream) => result };
@@ -311,7 +341,9 @@ impl HttpxClient {
             if let Some(duration) = self.options.header_timeout {
                 timeout(duration, sender.send_request(req))
                     .await
-                    .map_err(|_| invalid("response header timeout"))?
+                    .map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "response header timeout")
+                    })?
                     .map_err(std::io::Error::other)
             } else {
                 sender
@@ -366,6 +398,8 @@ impl HttpDoer for HttpxClient {
         })
     }
 }
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 mod endpoint_guard_tests {

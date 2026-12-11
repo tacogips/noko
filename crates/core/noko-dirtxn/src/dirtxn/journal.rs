@@ -71,12 +71,14 @@ impl GenerationJournalStore {
     pub fn new(root: Root) -> Self {
         Self { root }
     }
-    /// Read and validate the whole chain, removing unpublished staging directories.
+    /// Read and validate the whole published chain without modifying storage.
+    ///
+    /// Staging directories are ignored: a reader holds no lock and cannot tell an
+    /// abandoned one from a concurrent writer's.
     pub fn read(&self) -> Result<Vec<Value>, JournalError> {
         let mut records = Vec::new();
         for name in self.root.names_at("")? {
             if name.starts_with(".tmp-") {
-                self.root.remove_sealed_tree(&name)?;
                 continue;
             }
             let dir = self.root.open_dir(&name)?;

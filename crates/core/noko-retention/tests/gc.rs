@@ -1,6 +1,6 @@
 #![cfg(unix)]
 use noko_fsafe::Root;
-use noko_retention::gc::{collect_aged, descendants_are_older};
+use noko_retention::gc::{MAX_DIRECTORY_DEPTH, collect_aged, descendants_are_older};
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 #[test]
@@ -43,4 +43,26 @@ fn collects_aged_entries_without_touching_sessions_or_unsafe_trees() {
     assert!(path.join("sessions/payload").exists());
     assert!(nested.exists());
     std::fs::set_permissions(nested, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn excessive_nesting_is_retained_instead_of_traversed() {
+    let dir = tempfile::tempdir().unwrap();
+    let deep = "d/".repeat(MAX_DIRECTORY_DEPTH + 1);
+    let snapshot = dir.path().join("workflow-history/a/snapshots/deep");
+    std::fs::create_dir_all(snapshot.join(&deep)).unwrap();
+    std::fs::create_dir_all(dir.path().join("workflow-history").join(&deep)).unwrap();
+    std::fs::create_dir_all(dir.path().join("shallow/d/d")).unwrap();
+    let root = Root::open(dir.path(), false, None).unwrap();
+    assert!(descendants_are_older(&root, "shallow", i128::MAX));
+    let report = collect_aged(&root, i128::MAX);
+    assert!(report.removed.is_empty());
+    assert!(report.skipped.iter().any(|p| p.ends_with("snapshots/deep")));
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|p| p.starts_with("workflow-history/d/"))
+    );
+    assert!(snapshot.join(&deep).exists());
 }

@@ -66,5 +66,5 @@ decision = "D26"
 
 [unsafe]
 expected = ["noko-fsafe", "noko-flock", "noko-procrun"]
-absent = ["noko-plugin-apple", "noko-desktop"]
-reason = "Only the three foundation crates use deny; desktop is deferred and Apple bridges use forbid."
+absent = ["noko-plugin-apple"]
+reason = "Only the three foundation crates use deny; the GPUI desktop crate and Apple bridges use forbid."

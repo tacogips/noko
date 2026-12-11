@@ -15,7 +15,7 @@ use noko_graphql::{
 };
 use noko_server::{
     AuthenticatedPrincipal, ConnectionLimits, HttpApplication, PluginAuthentication,
-    PrincipalSources, ServerAdmission, ServerIdentity,
+    PrincipalSourceError, PrincipalSources, ServerAdmission, ServerIdentity,
     passkey_http::PasskeyRoutes,
     passkeys::{
         CreationChallengeResponse, PasskeyService, PublicKeyCredential, RequestChallengeResponse,
@@ -91,10 +91,19 @@ impl SoftwareKey {
     }
 
     fn registration(&self, challenge: &CreationChallengeResponse, flags: u8) -> Value {
+        self.registration_for(challenge, ID, flags)
+    }
+
+    fn registration_for(
+        &self,
+        challenge: &CreationChallengeResponse,
+        credential_id: &[u8],
+        flags: u8,
+    ) -> Value {
         let mut auth_data = authenticator_data(flags, 0);
         auth_data.extend([0; 16]);
-        auth_data.extend(u16::try_from(ID.len()).unwrap().to_be_bytes());
-        auth_data.extend(ID);
+        auth_data.extend(u16::try_from(credential_id.len()).unwrap().to_be_bytes());
+        auth_data.extend(credential_id);
         auth_data.extend(self.cose_key());
         let attestation = cbor(Cbor::Map(vec![
             (Cbor::Text("fmt".into()), Cbor::Text("none".into())),
@@ -102,7 +111,7 @@ impl SoftwareKey {
             (Cbor::Text("authData".into()), Cbor::Bytes(auth_data)),
         ]));
         json!({
-            "id":encode(ID), "rawId":encode(ID), "type":"public-key",
+            "id":encode(credential_id), "rawId":encode(credential_id), "type":"public-key",
             "response":{
                 "attestationObject":encode(&attestation),
                 "clientDataJSON":encode(&client_data("webauthn.create", challenge.public_key.challenge.as_slice()))
@@ -232,11 +241,17 @@ impl PrincipalSources for Sources {
     async fn plugin_token(&self, _: &str) -> PluginAuthentication {
         PluginAuthentication::Unrecognized
     }
-    async fn client_token(&self, _: &str) -> Option<AuthenticatedPrincipal> {
-        None
+    async fn client_token(
+        &self,
+        _: &str,
+    ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError> {
+        Ok(None)
     }
-    async fn browser_session(&self, _: &HeaderMap) -> Option<AuthenticatedPrincipal> {
-        None
+    async fn browser_session(
+        &self,
+        _: &HeaderMap,
+    ) -> Result<Option<AuthenticatedPrincipal>, PrincipalSourceError> {
+        Ok(None)
     }
 }
 async fn call(
@@ -660,76 +675,59 @@ async fn signed_http_lifecycle_and_transport_boundaries() {
 }
 
 #[test]
-fn discoverable_login_verifies_the_second_migrated_user_handle_and_counter() {
-    use base64::engine::general_purpose::STANDARD;
+fn discoverable_login_verifies_the_second_user_handle_and_counter() {
     use noko_server::passkeys::{DiscoverableResult, PasskeyError};
 
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().canonicalize().unwrap();
-    let legacy = home.join(".riela/web-auth");
-    noko_fsafe::ensure_private_dir(&legacy, &Default::default()).unwrap();
-    drop(noko_flock::LockFile::open(&legacy.join("store.lock")).unwrap());
+    let service = PasskeyService::new(&home, ORIGIN).unwrap();
+    let now = "2026-11-30T03:04:05Z".parse().unwrap();
+    let first = service.provision_user("First user").unwrap();
+    let target = service.provision_user("Target user").unwrap();
+    assert_ne!(first.id, target.id);
     let first_key = SoftwareKey::new();
     let target_key = SoftwareKey::new();
-    let first_handle = [17; 32];
-    let target_handle = [19; 32];
-    let legacy_user = |name: &str, key: &SoftwareKey, handle: &[u8], credential_id: &[u8]| {
-        json!({"id":encode(handle),"name":name,"enabled":true,"credentials":[{
-            "id":encode(credential_id),"publicKey":STANDARD.encode(key.cose_key()),
-            "signCount":3,"backupEligible":false,"revoked":false
-        }]})
-    };
-    let state = json!({"version":1,"origin":ORIGIN,"invitations":{},"users":[
-        legacy_user("First legacy user", &first_key, &first_handle, b"first-legacy-credential"),
-        legacy_user("Target legacy user", &target_key, &target_handle, ID),
-    ]});
-    noko_fsafe::write_private(
-        &legacy.join("credentials.json"),
-        &serde_json::to_vec(&state).unwrap(),
-    )
-    .unwrap();
-    PasskeyService::migrate_legacy(&home, ORIGIN).unwrap();
-    let service = PasskeyService::new(&home, ORIGIN).unwrap();
-    let first = service.provision_user("First legacy user").unwrap();
-    let target = service.provision_user("Target legacy user").unwrap();
-    assert_ne!(first.id, target.id);
-    let now = "2026-11-30T03:04:05Z".parse().unwrap();
-    let sign = |data: &[u8]| {
-        target_key
-            .0
-            .sign(&SystemRandom::new(), data)
-            .unwrap()
-            .as_ref()
-            .to_vec()
-    };
-    for (handle, counter) in [
-        (target_handle.as_slice(), 3),
-        (first_handle.as_slice(), 4),
-        (target.id.as_bytes().as_slice(), 4),
+    for (user, key, credential_id) in [
+        (first.id, &first_key, b"first-user-credential".as_slice()),
+        (target.id, &target_key, ID),
     ] {
+        let challenge = service.begin_registration(user, now).unwrap();
+        let response =
+            serde_json::from_value(key.registration_for(&challenge.response, credential_id, 0x45))
+                .unwrap();
+        service
+            .finish_registration(&challenge.ceremony_id, &response, now)
+            .unwrap();
+    }
+    let login = |handle: Uuid, counter: u32| {
         let challenge = service
             .begin_discoverable_authentication(None, now)
             .unwrap();
-        let assertion = signed_assertion(&challenge.response, ID, handle, 0x05, counter, sign);
+        let assertion = target_key.assertion(&challenge.response, handle, 0x05, counter);
+        service.finish_discoverable_authentication(&challenge.ceremony_id, &assertion, now)
+    };
+    // Establish a used counter before probing it.
+    assert!(matches!(
+        login(target.id, 3),
+        Ok(DiscoverableResult::Browser(_))
+    ));
+    for (handle, counter) in [(target.id, 3), (first.id, 4), (Uuid::new_v4(), 4)] {
         assert!(matches!(
-            service.finish_discoverable_authentication(&challenge.ceremony_id, &assertion, now),
+            login(handle, counter),
             Err(PasskeyError::Unauthorized)
         ));
     }
-    let challenge = service
-        .begin_discoverable_authentication(None, now)
-        .unwrap();
-    let assertion = signed_assertion(&challenge.response, ID, &target_handle, 0x05, 4, sign);
-    let DiscoverableResult::Browser(session) = service
-        .finish_discoverable_authentication(&challenge.ceremony_id, &assertion, now)
-        .unwrap()
-    else {
+    let DiscoverableResult::Browser(session) = login(target.id, 4).unwrap() else {
         panic!("discoverable browser login must issue a browser session");
     };
     assert_eq!(session.user_id, target.id);
     assert_eq!(session.credential_id, encode(ID));
     assert_eq!(
         service.is_authenticated(&session.token, now).unwrap(),
-        Some(target)
+        Some(target.clone())
     );
+    assert!(matches!(
+        login(target.id, 4),
+        Err(PasskeyError::Unauthorized)
+    ));
 }

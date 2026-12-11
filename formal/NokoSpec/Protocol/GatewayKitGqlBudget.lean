@@ -212,10 +212,12 @@ theorem result_budget_counts_unselected_and_rejects_nonfinite (value : JsonVal)
 inductive ExecutionResult where
   | invalid | denied | fieldErrors | clean
 
+/-- Tier isolation: a root field outside the authorized catalog does not exist for
+the caller, so it is rejected as invalid (exit 2) and never named as denied. -/
 def runtimeExitCode : ExecutionResult → Nat
-  | .invalid => 2 | .denied => 1 | .fieldErrors => 1 | .clean => 0
+  | .invalid => 2 | .denied => 2 | .fieldErrors => 1 | .clean => 0
 
-theorem exit_code_partition_total : runtimeExitCode .invalid = 2 ∧ runtimeExitCode .denied = 1 ∧
+theorem exit_code_partition_total : runtimeExitCode .invalid = 2 ∧ runtimeExitCode .denied = 2 ∧
     runtimeExitCode .fieldErrors = 1 ∧ runtimeExitCode .clean = 0 := by decide
 
 def activeQueryResolvers (n : Nat) : Nat := min n limitConcurrentQueryResolvers

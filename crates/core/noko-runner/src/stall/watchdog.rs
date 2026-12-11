@@ -16,7 +16,10 @@ pub enum WatchdogOutcome {
     Disabled,
     Cancelled,
     Rerun,
-    HandoverRestart,
+    /// Replace a nudged attempt, reporting its consecutive unanswered nudges.
+    HandoverRestart {
+        nudges: u32,
+    },
     FailStalled,
 }
 
@@ -42,7 +45,7 @@ impl Watchdog<'_> {
             return WatchdogOutcome::Disabled;
         }
         let interval = Duration::from_secs(self.policy.check_interval_seconds);
-        let delivery_timeout = interval.min(Duration::from_secs(self.policy.nudge_grace_seconds));
+        let delivery_timeout = Duration::from_secs(self.policy.nudge_grace_seconds);
         let mut nudges = 0u32;
         let mut last_nudge = self.clock.now();
         let mut baseline: Option<ProgressBaseline> = None;
@@ -78,7 +81,9 @@ impl Watchdog<'_> {
                     baseline = None;
                 }
                 StallAction::Rerun => return WatchdogOutcome::Rerun,
-                StallAction::HandoverRestart => return WatchdogOutcome::HandoverRestart,
+                StallAction::HandoverRestart => {
+                    return WatchdogOutcome::HandoverRestart { nudges };
+                }
                 StallAction::FailStalled => return WatchdogOutcome::FailStalled,
                 StallAction::Nudge => {
                     let (Some(sender), Some(id)) = (
@@ -124,7 +129,7 @@ impl Watchdog<'_> {
                             }
                             StallAction::Rerun => return WatchdogOutcome::Rerun,
                             StallAction::HandoverRestart => {
-                                return WatchdogOutcome::HandoverRestart;
+                                return WatchdogOutcome::HandoverRestart { nudges };
                             }
                             StallAction::FailStalled => return WatchdogOutcome::FailStalled,
                             _ => unreachable!("delivery failure policy returned an invalid action"),
@@ -187,6 +192,65 @@ mod tests {
         };
         cancel.cancel();
         assert_eq!(watchdog.run().await, WatchdogOutcome::Cancelled);
+    }
+    #[tokio::test]
+    async fn follow_up_delivery_is_bounded_by_nudge_grace_not_check_interval() {
+        use noko_session::{AdapterFuture, BackendSessionId};
+        #[derive(Default)]
+        struct Sender(std::sync::Mutex<Option<CancellationToken>>);
+        impl FollowUpSender for Sender {
+            fn send_follow_up<'a>(
+                &'a self,
+                _id: &'a BackendSessionId,
+                _message: &'a str,
+                cancel: CancellationToken,
+            ) -> AdapterFuture<'a, ()> {
+                *self.0.lock().unwrap() = Some(cancel);
+                Box::pin(std::future::pending())
+            }
+        }
+        let clock = Arc::new(FakeClock::new(chrono::Utc::now()));
+        let progress = Arc::new(ProgressTracker::new(clock.clone()));
+        progress.observe_backend_event(true, Some(BackendSessionId::new("backend-1").unwrap()));
+        let mut policy = resolve_stall_recovery(None, None, None, None);
+        policy.enabled = true;
+        policy.check_interval_seconds = 1;
+        policy.stall_threshold_seconds = 1;
+        policy.nudge_grace_seconds = 5;
+        let sender = Sender::default();
+        let watchdog = Watchdog {
+            policy: &policy,
+            clock: clock.clone(),
+            progress,
+            follow_up: Some(&sender),
+            workspace_probe: None,
+            cancel: CancellationToken::new(),
+            handover_restarts: 0,
+        };
+        let run = watchdog.run();
+        tokio::pin!(run);
+        macro_rules! assert_pending {
+            () => {
+                std::future::poll_fn(|cx| {
+                    assert!(run.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await
+            };
+        }
+        assert_pending!();
+        clock.advance(Duration::from_secs(1));
+        assert_pending!();
+        let token = sender.0.lock().unwrap().clone().unwrap();
+        // One check interval into the delivery, then just short of the grace deadline.
+        for seconds in [1, 3] {
+            clock.advance(Duration::from_secs(seconds));
+            assert_pending!();
+            assert!(!token.is_cancelled());
+        }
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(run.await, WatchdogOutcome::Rerun);
+        assert!(token.is_cancelled());
     }
     #[tokio::test]
     async fn workspace_progress_during_failed_delivery_prevents_exhaustion() {

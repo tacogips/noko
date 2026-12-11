@@ -3,6 +3,11 @@
 mod acl;
 mod error;
 
+/// Most directory levels a recursive tree operation descends below the directory it starts
+/// at. Deeper trees fail with [`FsafeError::DepthExceeded`]; the limit bounds the number of
+/// descriptors a walk holds open.
+pub const MAX_DIRECTORY_DEPTH: usize = 128;
+
 /// Whether container creation reached the filesystem mutation boundary.
 #[derive(Debug)]
 pub enum ContainerCreateError {

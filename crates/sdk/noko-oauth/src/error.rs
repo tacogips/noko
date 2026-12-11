@@ -33,8 +33,4 @@ pub enum RequestError {
     InvalidUtf8,
     #[error("request head too large")]
     HeadTooLarge,
-    #[error("incomplete request head")]
-    IncompleteHead,
-    #[error("I/O error: {0}")]
-    Io(String),
 }

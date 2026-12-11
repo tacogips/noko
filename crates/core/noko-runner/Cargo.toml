@@ -33,6 +33,7 @@ noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace
 
 [dev-dependencies]
 noko-memory = { path = "../noko-memory" }
+noko-observe = { path = "../noko-observe" }
 noko-store-sqlite = { path = "../noko-store-sqlite" }
 proptest = { workspace = true }
 tempfile = { workspace = true }

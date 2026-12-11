@@ -113,17 +113,19 @@ fn swift_v4_keys_capabilities_date_and_exact_hidden_alias_round_trip() {
     assert_eq!(command.stdin.as_deref(), Some(input.as_slice()));
     assert!(!command.inherit_env);
     assert!(command.deadline.is_some());
-    let command = prepare_worker_command(
-        CommandSpec::new("/fixture/legacy"),
-        WorkerCommandName::try_from("__riela-node-worker").unwrap(),
-        &request,
-    )
-    .unwrap();
-    assert_eq!(command.args, ["__riela-node-worker"]);
-    assert!(matches!(
-        WorkerCommandName::try_from("node-worker"),
-        Err(WorkerError::InvalidRequest)
-    ));
+    assert_eq!(
+        WorkerCommandName::try_from("__noko-node-worker"),
+        Ok(WorkerCommandName::Noko)
+    );
+    for rejected in ["__riela-node-worker", "node-worker"] {
+        assert!(
+            matches!(
+                WorkerCommandName::try_from(rejected),
+                Err(WorkerError::InvalidRequest)
+            ),
+            "{rejected}"
+        );
+    }
     request.version = 3;
     assert!(matches!(
         encode_worker_request(&request),

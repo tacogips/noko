@@ -65,6 +65,14 @@ impl Session for CliTurnSession {
             for (_, value) in request.extra_env.iter_exposed() {
                 redactor.register_secret(value);
             }
+            // Credentials are scrubbed from stderr and from decoded output. The
+            // output redactor holds only credentials: other child variables such
+            // as identifiers or endpoints may legitimately appear in a reply.
+            let mut credentials = Redactor::new();
+            for value in credential_values(&request, self.config.api_key_env.as_deref()) {
+                redactor.register_secret(value);
+                credentials.register_secret(value);
+            }
             let spec = Arc::clone(&self.spec);
             let accumulate = self.spec.accumulates_text_deltas();
             let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -76,7 +84,10 @@ impl Session for CliTurnSession {
                 &redactor,
                 move |line| {
                     let value = serde_json::from_slice::<Value>(&line).ok();
-                    let parsed = value.map(|value| spec.parse(&value));
+                    let parsed = value.map(|mut value| {
+                        redact_strings(&credentials, &mut value);
+                        spec.parse(&value)
+                    });
                     let tx = tx.clone();
                     Box::pin(async move {
                         if let Some(parsed) = parsed {
@@ -144,6 +155,49 @@ impl Session for CliTurnSession {
     }
 }
 
+/// Values of the child variables that carry credentials.
+fn credential_values<'a>(
+    request: &'a ProcessRequest,
+    api_key_env: Option<&'a str>,
+) -> impl Iterator<Item = &'a str> {
+    request
+        .env
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .chain(request.extra_env.iter_exposed())
+        .filter(move |(name, _)| Some(*name) == api_key_env || is_credential_name(name))
+        .map(|(_, value)| value)
+}
+
+fn is_credential_name(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    [
+        "API_KEY",
+        "APIKEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "ACCESS_KEY",
+        "PRIVATE_KEY",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
+}
+
+/// Redact string values in place, leaving keys and structure for the parser.
+fn redact_strings(redactor: &Redactor, value: &mut Value) {
+    match value {
+        Value::String(text) => *text = redactor.redact_str(text),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| redact_strings(redactor, item)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|item| redact_strings(redactor, item)),
+        _ => {}
+    }
+}
+
 /// Validate a driver and construct the common process request.
 pub fn request(
     config: &SessionConfig,
@@ -196,6 +250,9 @@ fn merge_usage(current: &mut Option<Usage>, incoming: Usage) {
     }
     if incoming.total_tokens.is_some() {
         usage.total_tokens = incoming.total_tokens;
+    }
+    if incoming.reasoning_output_tokens.is_some() {
+        usage.reasoning_output_tokens = incoming.reasoning_output_tokens;
     }
     if incoming.context_used.is_some() {
         usage.context_used = incoming.context_used;

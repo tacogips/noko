@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod runner;
+#[doc(hidden)]
+pub use runner::run_on;
 pub use runner::{Operation, Output, run, run_with_body};
 
 /// A registered command's multi-word CLI name and help text.

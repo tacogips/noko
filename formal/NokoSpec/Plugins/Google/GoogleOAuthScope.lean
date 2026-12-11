@@ -30,35 +30,43 @@ def isWriteScope : OAuthScope → Bool
   | .admobReport | .webmastersReadonly | .youtubeReadonly => false
   | _ => true
 
+/-- Exact scope matrix (`noko-google-auth::product::scopes_for`). Every valid
+pair is listed; an unlisted product/role pair gets no scopes (fail closed). -/
 def requiredScopes (p : GoogleProduct) (r : GoogleRole) (sub : Option MarketingSubProduct) : Option (List OAuthScope) :=
-  match p, sub with
-  | .marketing, none => none
-  | .marketing, some .googleAds => some [.adwords]
-  | .marketing, some .adsense => if r = .reader then some [.adsenseReadonly] else none
-  | .marketing, some .admob =>
-      if r = .reader then some [.admobReadonly, .admobReport]
-      else if r = .writer then some [.admobMonetization] else none
-  | .marketing, some .analyticsData => if r = .reader then some [.analyticsReadonly] else none
-  | .marketing, some .searchConsole => if r = .reader then some [.webmastersReadonly] else none
-  | _, some _ => none
-  | .calendar, none => some [if r = .reader then .calendarEventsReadonly else .calendarEvents, .calendarListReadonly, .calendarFreebusy]
-  | .gmail, none => some (match r with
-      | .reader => [.gmailReadonly]
-      | .draft => [.gmailReadonly, .gmailCompose]
-      | .threads => [.gmailReadonly, .gmailModify, .gmailInsert]
-      | .messageBox => [.gmailFull]
-      | _ => [.gmailReadonly, .gmailCompose, .gmailSend])
-  | .docs, none => some [if r = .reader then .documentsReadonly else .documents]
-  | .sheets, none => some [if r = .reader then .spreadsheetsReadonly else .spreadsheets]
-  | .drive, none => some [if r = .reader then .driveReadonly else .driveFile]
-  | .analytics, none => some (if r = .reader then [.analyticsReadonly, .tagmanagerReadonly]
-      else if r = .admin then [.analytics, .analyticsEdit, .analyticsReadonly, .analyticsManageUsers,
+  match p, r, sub with
+  | .marketing, .reader, some .googleAds | .marketing, .writer, some .googleAds
+  | .marketing, .deleter, some .googleAds | .marketing, .admin, some .googleAds => some [.adwords]
+  | .marketing, .reader, some .adsense => some [.adsenseReadonly]
+  | .marketing, .reader, some .admob => some [.admobReadonly, .admobReport]
+  | .marketing, .writer, some .admob => some [.admobMonetization]
+  | .marketing, .reader, some .analyticsData => some [.analyticsReadonly]
+  | .marketing, .reader, some .searchConsole => some [.webmastersReadonly]
+  | .calendar, .reader, none => some [.calendarEventsReadonly, .calendarListReadonly, .calendarFreebusy]
+  | .calendar, .writer, none => some [.calendarEvents, .calendarListReadonly, .calendarFreebusy]
+  | .gmail, .reader, none => some [.gmailReadonly]
+  | .gmail, .draft, none => some [.gmailReadonly, .gmailCompose]
+  | .gmail, .sender, none => some [.gmailReadonly, .gmailCompose, .gmailSend]
+  | .gmail, .threads, none => some [.gmailReadonly, .gmailModify, .gmailInsert]
+  | .gmail, .messageBox, none => some [.gmailFull]
+  | .docs, .reader, none => some [.documentsReadonly]
+  | .docs, .writer, none => some [.documents]
+  | .sheets, .reader, none => some [.spreadsheetsReadonly]
+  | .sheets, .writer, none => some [.spreadsheets]
+  | .drive, .reader, none => some [.driveReadonly]
+  | .drive, .writer, none => some [.driveFile]
+  | .analytics, .reader, none => some [.analyticsReadonly, .tagmanagerReadonly]
+  | .analytics, .writer, none =>
+      some [.analytics, .analyticsEdit, .tagmanagerEditContainers, .tagmanagerEditContainerVersions, .tagmanagerPublish]
+  | .analytics, .admin, none => some [.analytics, .analyticsEdit, .analyticsReadonly, .analyticsManageUsers,
         .analyticsManageUsersReadonly, .tagmanagerReadonly, .tagmanagerEditContainers,
         .tagmanagerEditContainerVersions, .tagmanagerPublish, .tagmanagerDeleteContainers,
         .tagmanagerManageAccounts, .tagmanagerManageUsers]
-      else [.analytics, .analyticsEdit, .tagmanagerEditContainers, .tagmanagerEditContainerVersions, .tagmanagerPublish])
-  | .ocr, none | .service, none => some [.cloudPlatform]
-  | .youtube, none => some [if r = .reader then .youtubeReadonly else .youtubeForceSsl]
+  | .ocr, .reader, none | .ocr, .writer, none | .ocr, .deleter, none => some [.cloudPlatform]
+  | .service, .reader, none | .service, .writer, none | .service, .deleter, none
+  | .service, .admin, none | .service, .auth, none => some [.cloudPlatform]
+  | .youtube, .reader, none => some [.youtubeReadonly]
+  | .youtube, .writer, none => some [.youtubeForceSsl]
+  | _, _, _ => none
 
 inductive ExternalSource where
   | accessToken | tokenStoreJson | tokenStorePath | serviceAccountJson | serviceAccountPath
@@ -112,7 +120,7 @@ theorem reader_scopes_no_write (p : GoogleProduct)
 
 theorem non_marketing_rejects_sub (p : GoogleProduct) (r : GoogleRole) (s : MarketingSubProduct)
     (h : p ≠ .marketing) : requiredScopes p r (some s) = none := by
-  cases p <;> simp_all [requiredScopes]
+  cases p <;> cases r <;> simp_all [requiredScopes]
 
 theorem marketing_readonly_subs_reject_non_reader (s : MarketingSubProduct) (r : GoogleRole)
     (hs : s ∈ [MarketingSubProduct.adsense, .analyticsData, .searchConsole]) (hr : r ≠ .reader) :

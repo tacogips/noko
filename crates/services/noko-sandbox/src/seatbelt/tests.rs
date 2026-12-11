@@ -1,3 +1,6 @@
+#[cfg(unix)]
+mod build_hook;
+
 use super::*;
 use crate::validate_sandbox_policy;
 use std::{
@@ -109,7 +112,7 @@ fn routes_rules_to_exact_roots_and_safe_literals() {
         literal(&fixture.host.app_root.join("operator")).unwrap()
     )));
     assert!(profile.contains(&format!(
-        "(deny network-outbound (local unix-socket (literal {})))",
+        "(deny network-outbound (local unix-socket (subpath {})))",
         literal(&fixture.host.app_root.join("control.sock")).unwrap()
     )));
     assert!(!profile.contains("(allow file-read*)"));
@@ -212,7 +215,7 @@ fn plugin_egress_preserves_socket_and_owner_denies() {
     let admitted = validate_sandbox_policy(&fixture.policy, &fixture.host).unwrap();
     for owner in admitted.reserved_owner_paths() {
         let path = literal(owner).unwrap();
-        let deny = format!("(deny network-outbound (local unix-socket (literal {path})))");
+        let deny = format!("(deny network-outbound (local unix-socket (subpath {path})))");
         assert!(profile.find(&deny).unwrap() > allow);
         let deny_file = format!("(deny file* (subpath {path}))");
         assert!(profile.find(&deny_file).unwrap() > allow);
@@ -434,7 +437,7 @@ fn general_command_denies_ipc_and_network_and_retains_owner_denies() {
         let path = literal(owner).unwrap();
         assert!(profile.contains(&format!("(deny file* (subpath {path}))")));
         assert!(profile.contains(&format!(
-            "(deny network-outbound (local unix-socket (literal {path})))"
+            "(deny network-outbound (local unix-socket (subpath {path})))"
         )));
     }
 }
@@ -463,4 +466,192 @@ async fn system_curl_reaches_loopback_when_egress_is_allowed() {
         .await;
     assert_eq!(result.stdout, b"ok", "{result:?}");
     server.join().unwrap();
+}
+
+/// The production profile has no broad socket allow, so default deny would hide
+/// an ineffective owner rule. Apply the emitted owner rules on top of an
+/// allow-all profile to prove that they block connects by themselves.
+#[cfg(target_os = "macos")]
+#[test]
+fn real_seatbelt_owner_socket_denies_cover_the_whole_subtree() {
+    use std::{io::ErrorKind, os::unix::net::UnixListener, process::Command};
+
+    let fixture = Fixture::new();
+    let nested = fixture.host.app_root.join("operator/nested");
+    fs::create_dir_all(&nested).unwrap();
+    let denies = fixture
+        .profile()
+        .lines()
+        .filter(|line| line.starts_with("(deny network-outbound (local unix-socket"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!denies.is_empty());
+    let profile = format!("(version 1)\n(allow default)\n{denies}\n");
+    let connect = |path: &Path| {
+        let listener = UnixListener::bind(path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let output = Command::new(BACKEND)
+            .args(["-p", &profile, "/usr/bin/nc", "-U", "-w", "1"])
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let accepted = match listener.accept() {
+            Ok(_) => true,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+            Err(error) => panic!("fixture listener failed: {error}"),
+        };
+        (accepted, output.status.success())
+    };
+    // Control: the harness itself connects outside the reserved owner paths.
+    assert_eq!(
+        connect(&fixture.policy.working_dir.join("w.sock")),
+        (true, true)
+    );
+    for path in [
+        fixture.host.app_root.join("control.sock"),
+        fixture.host.app_root.join("operator/o.sock"),
+        nested.join("n.sock"),
+    ] {
+        assert_eq!(connect(&path), (false, false), "{}", path.display());
+    }
+}
+
+#[test]
+fn every_writable_path_denies_exec_after_the_general_allow() {
+    let mut fixture = Fixture::new();
+    let explicit = fixture.base.join("explicit-write");
+    let read = fixture.base.join("explicit-read");
+    fs::create_dir(&explicit).unwrap();
+    fs::create_dir(&read).unwrap();
+    fixture.policy.write_paths.push(explicit.clone());
+    fixture.policy.read_paths.push(read.clone());
+    let profile = fixture.profile();
+    let allow = profile.find("(allow process-exec)").unwrap();
+    for path in [
+        fixture.host.state_dir.clone(),
+        fixture.host.state_dir.join("home"),
+        fixture.host.state_dir.join("tmp"),
+        fixture.policy.working_dir.clone(),
+        explicit,
+    ] {
+        let deny = format!("(deny process-exec (subpath {}))", literal(&path).unwrap());
+        assert!(profile.find(&deny).unwrap() > allow, "{}", path.display());
+    }
+    assert_eq!(profile.matches("(deny process-exec ").count(), 5);
+    assert!(!profile.contains(&format!(
+        "(deny process-exec (subpath {}))",
+        literal(&read).unwrap()
+    )));
+    assert_eq!(profile.matches("(allow process-exec").count(), 1);
+}
+
+#[test]
+fn read_only_working_directory_has_no_exec_deny() {
+    let fixture = Fixture::new();
+    let admitted = crate::policy::validate_with_working_access(
+        &fixture.policy,
+        &fixture.host,
+        PluginRootAccess::ReadOnly,
+    )
+    .unwrap();
+    let profile = render_seatbelt_profile(&admitted).unwrap();
+    assert!(!profile.contains(&format!(
+        "(deny process-exec (subpath {}))",
+        literal(&fixture.policy.working_dir).unwrap()
+    )));
+    assert!(profile.contains(&format!(
+        "(deny process-exec (subpath {}))",
+        literal(&fixture.host.state_dir).unwrap()
+    )));
+}
+
+#[cfg(unix)]
+fn executable_script(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, "#!/bin/sh\necho invented-script-ran\n").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn programs_under_writable_paths_are_rejected_before_launch() {
+    let mut fixture = Fixture::new();
+    let explicit = fixture.base.join("explicit-write");
+    let read = fixture.base.join("explicit-read");
+    let nested = read.join("nested-write");
+    for path in [&explicit, &read, &nested] {
+        fs::create_dir(path).unwrap();
+    }
+    fixture.policy.write_paths = vec![explicit.clone(), nested.clone()];
+    fixture.policy.read_paths = vec![read.clone()];
+    let admitted = validate_sandbox_policy(&fixture.policy, &fixture.host).unwrap();
+    for directory in [
+        &fixture.host.state_dir,
+        &fixture.policy.working_dir,
+        &explicit,
+        &nested,
+    ] {
+        let program = directory.join("program");
+        executable_script(&program);
+        assert_eq!(
+            require_program(&program, &admitted, None),
+            Err(SandboxError::PolicyBlocked(
+                "child executable is inside a writable sandbox path"
+            )),
+            "{}",
+            program.display()
+        );
+    }
+    let program = read.join("program");
+    executable_script(&program);
+    assert_eq!(require_program(&program, &admitted, None), Ok(false));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn real_seatbelt_denies_exec_from_writable_paths_only() {
+    let mut fixture = Fixture::new();
+    let read = fixture.base.join("explicit-read");
+    let explicit = fixture.base.join("explicit-write");
+    fs::create_dir(&read).unwrap();
+    fs::create_dir(&explicit).unwrap();
+    fixture.policy.read_paths.push(read.clone());
+    fixture.policy.write_paths.push(explicit.clone());
+    let temp = fixture.host.state_dir.join("tmp");
+    // `exec` makes the shell's status reflect the kernel's decision.
+    let exec = "exec \"$1\"";
+
+    let allowed = read.join("script");
+    executable_script(&allowed);
+    let result = fixture
+        .run("/bin/sh", &["-c", exec, "sh", allowed.to_str().unwrap()])
+        .await;
+    assert_eq!(
+        result.exit_code,
+        0,
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout, b"invented-script-ran\n");
+
+    // Create the private temporary directory before placing a script in it.
+    assert!(temp.is_dir());
+    for directory in [
+        fixture.policy.working_dir.clone(),
+        temp,
+        fixture.host.state_dir.join("home"),
+        explicit,
+    ] {
+        let script = directory.join("script");
+        executable_script(&script);
+        let result = fixture
+            .run("/bin/sh", &["-c", exec, "sh", script.to_str().unwrap()])
+            .await;
+        assert_ne!(result.exit_code, 0, "{}", script.display());
+        assert!(result.stdout.is_empty(), "{}", script.display());
+        // The same bytes remain readable: only direct execution is refused.
+        let read = fixture.run("/bin/cat", &[script.to_str().unwrap()]).await;
+        assert_eq!(read.exit_code, 0, "{}", script.display());
+    }
 }

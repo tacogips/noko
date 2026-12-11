@@ -719,6 +719,7 @@ async fn reported_turn_usage_becomes_a_usage_event_and_absent_usage_stays_unknow
         input_tokens,
         output_tokens,
         cached_input_tokens: None,
+        reasoning_output_tokens: None,
         total_tokens: None,
         context_used: None,
         context_window: None,

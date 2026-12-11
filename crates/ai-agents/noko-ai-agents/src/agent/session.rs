@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Wire form of a turn's usage. `totalTokens` is the vendor's total or null.
 fn usage_meta(usage: &Usage) -> Value {
-    json!({"inputTokens":usage.input_tokens,"outputTokens":usage.output_tokens,"cachedInputTokens":usage.cached_input_tokens,"totalTokens":usage.total_tokens,"contextUsed":usage.context_used,"contextWindow":usage.context_window,"costUsd":usage.cost_usd})
+    json!({"inputTokens":usage.input_tokens,"outputTokens":usage.output_tokens,"cachedInputTokens":usage.cached_input_tokens,"reasoningOutputTokens":usage.reasoning_output_tokens,"totalTokens":usage.total_tokens,"contextUsed":usage.context_used,"contextWindow":usage.context_window,"costUsd":usage.cost_usd})
 }
 
 pub(super) struct SessionEntry {

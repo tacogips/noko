@@ -521,6 +521,7 @@ async fn trusted_tls_authenticates_original_host_and_preserves_sni_and_host() {
 }
 
 mod exa;
+mod host;
 #[tokio::test]
 async fn direct_transport_rejects_presented_untrusted_certificate() {
     let certificate = rustls::pki_types::CertificateDer::from(decode(CERT_HEX));

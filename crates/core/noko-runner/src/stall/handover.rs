@@ -1,6 +1,6 @@
 //! Bounded, redacted context for stalled-session handover.
 
-use std::{collections::BTreeMap, future::Future, pin::Pin};
+use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
 use noko_clock::Clock;
 use noko_redact::Redactor;
@@ -21,6 +21,17 @@ pub trait WorkspaceSummaryProvider: Send + Sync {
         clock: &'a dyn Clock,
         cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
+}
+
+/// Host-supplied inputs for redacting and building a handover.
+#[derive(Clone, Default)]
+pub struct HandoverEnvironment {
+    /// Registered secrets scrubbed from evidence and the rendered prompt.
+    pub redactor: Redactor,
+    /// Environment passed to the workspace summary provider.
+    pub environment: BTreeMap<String, String>,
+    /// Optional workspace change summary.
+    pub workspace_summary: Option<Arc<dyn WorkspaceSummaryProvider>>,
 }
 
 /// Context needed to synthesize a stalled attempt's replacement prompt.

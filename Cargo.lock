@@ -12524,6 +12524,7 @@ dependencies = [
  "noko-fsafe",
  "noko-loop",
  "noko-memory",
+ "noko-observe",
  "noko-redact",
  "noko-session",
  "noko-store-sqlite",

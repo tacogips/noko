@@ -1,5 +1,5 @@
 use crate::{
-    core::{AgentError, AgentEvent},
+    core::{AgentError, AgentEvent, Usage},
     executor::{BoxFuture, EventSink},
 };
 use noko_acp::conn::Conn;
@@ -112,6 +112,39 @@ impl StreamBridge {
         Ok(())
     }
 }
+/// Build a `usage_update` carrying only the values the vendor reported.
+fn usage_update(usage: &Usage) -> Option<Value> {
+    let fields = [
+        ("used", usage.context_used.map(Value::from)),
+        ("size", usage.context_window.map(Value::from)),
+        ("inputTokens", usage.input_tokens.map(Value::from)),
+        ("outputTokens", usage.output_tokens.map(Value::from)),
+        (
+            "cachedInputTokens",
+            usage.cached_input_tokens.map(Value::from),
+        ),
+        (
+            "reasoningOutputTokens",
+            usage.reasoning_output_tokens.map(Value::from),
+        ),
+        (
+            "costUsd",
+            usage
+                .cost_usd
+                .filter(|cost| cost.is_finite())
+                .map(Value::from),
+        ),
+    ];
+    let mut update: serde_json::Map<String, Value> = fields
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.to_owned(), value?)))
+        .collect();
+    if update.is_empty() {
+        return None;
+    }
+    update.insert("sessionUpdate".into(), "usage_update".into());
+    Some(Value::Object(update))
+}
 impl EventSink for StreamBridge {
     fn emit(&self, event: AgentEvent) -> BoxFuture<'_, Result<(), AgentError>> {
         Box::pin(async move {
@@ -182,15 +215,13 @@ impl EventSink for StreamBridge {
                         json!({"sessionUpdate":"plan","entries":entries})
                     })
                 }
-                AgentEvent::Usage(usage) => match (usage.context_used, usage.context_window) {
-                    (Some(used), Some(size)) => {
-                        Some(json!({"sessionUpdate":"usage_update","used":used,"size":size}))
-                    }
-                    _ => None,
-                },
-                AgentEvent::Warning(text) => Some(
-                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
-                ),
+                AgentEvent::Usage(usage) => usage_update(&usage),
+                // A warning is operational metadata, never part of the reply.
+                AgentEvent::Warning(text) => Some(if self.v2 {
+                    json!({"sessionUpdate":"notice","severity":"warning","message":text})
+                } else {
+                    json!({"sessionUpdate":"session_info_update","_meta":{"noko/warning":text}})
+                }),
             };
             if let Some(mut update) = update {
                 if self.v2

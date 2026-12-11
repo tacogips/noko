@@ -53,9 +53,12 @@ impl CliTurnSpec for AntigravitySpec {
         }
         args.extend(config.arguments.clone());
         args.push(format!("-p={}", prompt_text(config, input)));
-        let mut req = request(config, Vendor::Antigravity, args, None)?;
-        req.extra_env = Default::default();
-        Ok((req, Redactor::new()))
+        let request = request(config, Vendor::Antigravity, args, None)?;
+        let mut redactor = Redactor::new();
+        for (_, value) in request.extra_env.iter_exposed() {
+            redactor.register_secret(value);
+        }
+        Ok((request, redactor))
     }
     fn parse(&self, value: &Value) -> ParsedLine {
         wire::parse(value)
