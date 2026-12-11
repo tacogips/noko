@@ -16,11 +16,11 @@
     "topoSort": 200,
     "verifyLockReplay": 200
   },
-  "vectorsSha256": "a20b7d414fe577c4579487f849222314feefa57801923b91ee9e700bf7ea92be",
+  "vectorsSha256": "045c8ae8a266b0435b0eb9ae246d82787ad3e1a3464b2a12c52e4548c5b44e14",
   "inputs": {
     "crates/tooling/noko-formal-harness/src/gen/runtime/pkg_registry_resolve.rs": "3cd22de8183280eec9b63fd6af624c0eb046c4e24adf47d244d0c27ff0b89899",
-    "formal/NokoSpec/Runtime/PkgRegistryResolve.lean": "64dd47721bdd81dff296e5a83f3390705367ca419590e795578a3061ff250f9a",
+    "formal/NokoSpec/Runtime/PkgRegistryResolve.lean": "4f2f89394179737f7f89b1b31cd5ff63c57319da2fed1ccccf62030e5ff774bd",
     "formal/Oracle/Groups/Runtime/Codecs/PkgRegistryResolve.lean": "a0bb464e030ea6edebf729d2c3e33ae850a0048171b4da8e30d6f0a9f06dec49",
-    "formal/Oracle/Groups/Runtime/PkgRegistryResolve.lean": "80e4c745962c0c81caadaacb05667fbb65bfd463cd272509a7c45f76df6476db"
+    "formal/Oracle/Groups/Runtime/PkgRegistryResolve.lean": "92c8b2545baac0f838f38c73fd2660f8d562f712ead13c4d6fb16267e589afe1"
   }
 }

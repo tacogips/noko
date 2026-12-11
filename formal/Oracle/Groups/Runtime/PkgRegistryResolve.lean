@@ -159,11 +159,13 @@ def entries : List OracleEntry := [
   ⟨"Runtime.PkgRegistryResolve", "workflowMatches", ``NokoSpec.Runtime.PkgRegistryResolve.workflowMatches, matchesHandler,
     [(obj [("query", queryCodec.encode query), ("candidate", candidateCodec.encode (candidate "a"))], toJson true),
      (obj [("query", queryCodec.encode ⟨.auto, "other", false⟩), ("candidate", candidateCodec.encode (candidate "a"))], toJson false)]⟩,
-  -- No matches means notFound; inactive matches are deactivated; the selected digest must verify; equal ranks choose the smaller origin.
+  -- No matches means notFound; inactive matches are deactivated; the selected digest must verify; equal ranks choose the smaller origin;
+  -- a deactivated best-ranked source shadows a lower-ranked active one.
   ⟨"Runtime.PkgRegistryResolve", "resolveWorkflow", ``NokoSpec.Runtime.PkgRegistryResolve.resolveWorkflow, resolveHandler,
     [(resolveInput [], variant "notFound"), (resolveInput [candidate "a" .deactivated], variant "deactivated"),
      (resolveInput [candidate "a" .active .mismatch], variant "digestMismatch"),
-     (resolveInput [candidate "b", candidate "a"], obj [("kind", s "resolved"), ("fields", obj [("candidate", candidateCodec.encode (candidate "a"))])])]⟩,
+     (resolveInput [candidate "b", candidate "a"], obj [("kind", s "resolved"), ("fields", obj [("candidate", candidateCodec.encode (candidate "a"))])]),
+     (resolveInput [candidate "a" .deactivated, ⟨"b", "flow", .userAuthored, .active, .verified⟩], variant "deactivated")]⟩,
   -- The magic, shape, options and inventory are each prefixed by their lengths.
   ⟨"Runtime.PkgRegistryResolve", "frame", ``NokoSpec.Runtime.PkgRegistryResolve.frame, frameHandler,
     [(frameInput "workflow" (nums []) .null [], sampleFrame),

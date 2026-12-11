@@ -181,9 +181,19 @@ def workflowMatches (q : ResolutionQuery) (c : WorkflowCandidate) : Bool :=
 def chooseWorkflow (a b : WorkflowCandidate) : WorkflowCandidate :=
  if candidateLess b a then b else a
 
+/-- A candidate holds the best (lowest) rank among the matching candidates. -/
+private def bestRanked (matching : List WorkflowCandidate) (c : WorkflowCandidate) : Bool :=
+ matching.all (fun d => c.rank.toNat ≤ d.rank.toNat)
+
+/-- Select a workflow without falling through a deactivated winner.
+
+The best matching rank is fixed before activation is considered, so a
+deactivated source never exposes a lower-ranked shadow; only peers of that
+same rank remain eligible (Rust `noko_registry::catalog::resolve_workflow`). -/
 def resolveWorkflow (q : ResolutionQuery) (cs : List WorkflowCandidate) : ResolveOutcome :=
  let matching := cs.filter (workflowMatches q)
- let eligible := matching.filter (fun c => q.includeDeactivated || c.activation == .active)
+ let eligible := matching.filter
+   (fun c => bestRanked matching c && (q.includeDeactivated || c.activation == .active))
  match eligible with
  | [] => if matching.isEmpty then .notFound else .deactivated
  | first :: rest =>
@@ -215,24 +225,39 @@ private theorem fold_choose_mem (xs : List WorkflowCandidate) (a : WorkflowCandi
       · exact Or.inr (by rw [heq, h]; simp)
     · exact Or.inr (by simp [hmem])
 
-theorem resolveWorkflow_resolved_member (q : ResolutionQuery) (cs : List WorkflowCandidate)
+/-- A resolved workflow is an eligible candidate: it matches the query, holds the
+best matching rank, and is active unless deactivated sources were requested. -/
+private theorem resolveWorkflow_resolved_eligible (q : ResolutionQuery) (cs : List WorkflowCandidate)
     (w : WorkflowCandidate) (h : resolveWorkflow q cs = .resolved w) :
-    w ∈ cs ∧ workflowMatches q w = true := by
+    w ∈ (cs.filter (workflowMatches q)).filter (fun c =>
+      bestRanked (cs.filter (workflowMatches q)) c &&
+        (q.includeDeactivated || c.activation == .active)) := by
   simp only [resolveWorkflow] at h
   split at h
   · split at h <;> contradiction
   · rename_i first rest heq
     split at h
-    · rename_i hd
-      have hw : rest.foldl chooseWorkflow first = w := by injection h
-      have hm : w ∈ first :: rest := by
-        rcases fold_choose_mem rest first with hfirst | hrest
-        · simp [← hw, hfirst]
-        · simp [← hw, hrest]
-      rw [← heq] at hm
-      simp only [List.mem_filter, Bool.or_eq_true, beq_iff_eq] at hm
-      exact ⟨hm.1.1, hm.1.2⟩
+    · have hw : rest.foldl chooseWorkflow first = w := by injection h
+      rw [heq]
+      rcases fold_choose_mem rest first with hfirst | hrest
+      · simp [← hw, hfirst]
+      · simp [← hw, hrest]
     · contradiction
+
+theorem resolveWorkflow_resolved_member (q : ResolutionQuery) (cs : List WorkflowCandidate)
+    (w : WorkflowCandidate) (h : resolveWorkflow q cs = .resolved w) :
+    w ∈ cs ∧ workflowMatches q w = true := by
+  have hm := resolveWorkflow_resolved_eligible q cs w h
+  rw [List.mem_filter, List.mem_filter] at hm
+  exact hm.1
+
+/-- A resolved workflow is active unless the query includes deactivated sources. -/
+theorem resolveWorkflow_resolved_active (q : ResolutionQuery) (cs : List WorkflowCandidate)
+    (w : WorkflowCandidate) (h : resolveWorkflow q cs = .resolved w) :
+    q.includeDeactivated = true ∨ w.activation = .active := by
+  have hm := resolveWorkflow_resolved_eligible q cs w h
+  rw [List.mem_filter, Bool.and_eq_true] at hm
+  simpa only [Bool.or_eq_true, beq_iff_eq] using hm.2.2
 theorem resolveWorkflow_project_confined (q : ResolutionQuery) (cs : List WorkflowCandidate)
     (w : WorkflowCandidate) (hscope : q.scope = .project)
     (h : resolveWorkflow q cs = .resolved w) :
@@ -322,6 +347,14 @@ private def goodUserWorkflow : WorkflowCandidate :=
   ⟨"user", "flow", .userAuthored, .active, .verified⟩
 #guard resolveWorkflow ⟨.auto, "flow", false⟩ [goodUserWorkflow, badProjectWorkflow] == .digestMismatch
 #guard resolveWorkflow ⟨.project, "flow", false⟩ [goodUserWorkflow] == .notFound
+private def deactivatedProjectWorkflow : WorkflowCandidate :=
+  ⟨"project", "flow", .projectAuthored, .deactivated, .verified⟩
+-- A deactivated best-ranked source shadows lower-ranked active sources.
+#guard resolveWorkflow ⟨.auto, "flow", false⟩ [goodUserWorkflow, deactivatedProjectWorkflow] == .deactivated
+#guard resolveWorkflow ⟨.auto, "flow", true⟩ [goodUserWorkflow, deactivatedProjectWorkflow] ==
+  .resolved deactivatedProjectWorkflow
+#guard resolveWorkflow ⟨.user, "flow", false⟩ [goodUserWorkflow, deactivatedProjectWorkflow] ==
+  .resolved goodUserWorkflow
 private def badProjectPlugin : PluginEntry :=
   ⟨"project", .projectPlugin, true, .mismatch, [sampleAction]⟩
 #guard resolvePluginWorkflowId "noko/example" [] [] [userEnabled, badProjectPlugin] == .digestMismatch
@@ -485,35 +518,57 @@ private theorem fold_rank_le_member (xs : List WorkflowCandidate) (a b : Workflo
     · exact Nat.le_trans (fold_rank_le_initial xs (chooseWorkflow a b)) (choose_rank_le a b).2
     · exact ih (chooseWorkflow a c) hb
 
+/-- The winner holds the best rank among every matching candidate, active or
+not: deactivation never lowers the best rank (no shadow fall-through). -/
 theorem resolveWorkflow_precedence_optimal (q : ResolutionQuery) (cs : List WorkflowCandidate)
     (w c : WorkflowCandidate) (h : resolveWorkflow q cs = .resolved w)
-    (hc : c ∈ cs) (hm : workflowMatches q c = true) (ha : c.activation = .active) :
+    (hc : c ∈ cs) (hm : workflowMatches q c = true) :
     w.rank.toNat ≤ c.rank.toNat := by
-  have eligible : c ∈ (cs.filter (workflowMatches q)).filter
-      (fun x => q.includeDeactivated || x.activation == .active) := by
-    simp [hc, hm, ha]
-  simp only [resolveWorkflow] at h
-  split at h
-  · rename_i heq
-    rw [heq] at eligible
-    simp at eligible
-  · rename_i first rest heq
-    split at h
-    · rename_i hd
-      have hw : rest.foldl chooseWorkflow first = w := by injection h
-      rw [heq] at eligible
-      simp only [List.mem_cons] at eligible
-      rcases eligible with rfl | hm
-      · rw [← hw]
-        exact fold_rank_le_initial rest c
-      · rw [← hw]
-        exact fold_rank_le_member rest first c hm
-    · contradiction
+  have he := resolveWorkflow_resolved_eligible q cs w h
+  rw [List.mem_filter, Bool.and_eq_true] at he
+  have hb := he.2.1
+  simp only [bestRanked, List.all_eq_true, decide_eq_true_eq] at hb
+  exact hb c (List.mem_filter.mpr ⟨hc, hm⟩)
+
+/-- When every best-ranked matching candidate is deactivated and deactivated
+sources are not requested, resolution reports deactivation instead of falling
+through to a lower-ranked active candidate. -/
+theorem resolveWorkflow_deactivated_no_fallthrough (q : ResolutionQuery) (cs : List WorkflowCandidate)
+    (c : WorkflowCandidate) (hc : c ∈ cs) (hm : workflowMatches q c = true)
+    (hbest : ∀ d ∈ cs, workflowMatches q d = true → c.rank.toNat ≤ d.rank.toNat)
+    (hpeers : ∀ d ∈ cs, workflowMatches q d = true → d.rank.toNat = c.rank.toNat →
+      d.activation = .deactivated)
+    (hexcl : q.includeDeactivated = false) :
+    resolveWorkflow q cs = .deactivated := by
+  have hnil : (cs.filter (workflowMatches q)).filter (fun d =>
+      bestRanked (cs.filter (workflowMatches q)) d &&
+        (q.includeDeactivated || d.activation == .active)) = [] := by
+    rw [List.filter_eq_nil_iff]
+    intro d hd
+    rw [List.mem_filter] at hd
+    simp only [bestRanked, List.all_eq_true, decide_eq_true_eq, hexcl, Bool.false_or,
+      Bool.and_eq_true, beq_iff_eq, not_and]
+    intro hb hact
+    have hle := hb c (List.mem_filter.mpr ⟨hc, hm⟩)
+    have hge := hbest d hd.1 hd.2
+    have := hpeers d hd.1 hd.2 (Nat.le_antisymm hle hge)
+    rw [hact] at this
+    contradiction
+  have hne : (cs.filter (workflowMatches q)).isEmpty = false := by
+    cases hf : cs.filter (workflowMatches q) with
+    | nil =>
+      have : c ∈ cs.filter (workflowMatches q) := List.mem_filter.mpr ⟨hc, hm⟩
+      rw [hf] at this
+      simp at this
+    | cons _ _ => rfl
+  simp only [resolveWorkflow, hnil, hne]
+  rfl
 
 theorem resolveWorkflow_winner_digest_failure (q : ResolutionQuery) (cs : List WorkflowCandidate)
     (first : WorkflowCandidate) (rest : List WorkflowCandidate)
     (eligible : ((cs.filter (workflowMatches q)).filter
-      (fun c => q.includeDeactivated || c.activation == .active)) = first :: rest)
+      (fun c => bestRanked (cs.filter (workflowMatches q)) c &&
+        (q.includeDeactivated || c.activation == .active))) = first :: rest)
     (unverified : (rest.foldl chooseWorkflow first).digestCheck ≠ .verified) :
     resolveWorkflow q cs = .digestMismatch := by
   simp [resolveWorkflow, eligible, unverified]
@@ -668,10 +723,12 @@ private def finishWorkflow (matching : List WorkflowCandidate) : Option Workflow
 private theorem resolveWorkflow_fold (q : ResolutionQuery) (cs : List WorkflowCandidate) :
     resolveWorkflow q cs = finishWorkflow (cs.filter (workflowMatches q))
       (((cs.filter (workflowMatches q)).filter
-        (fun c => q.includeDeactivated || c.activation == .active)).foldl chooseOption none) := by
+        (fun c => bestRanked (cs.filter (workflowMatches q)) c &&
+          (q.includeDeactivated || c.activation == .active))).foldl chooseOption none) := by
   simp only [resolveWorkflow]
   generalize cs.filter (workflowMatches q) = matching
-  generalize matching.filter (fun c => q.includeDeactivated || c.activation == .active) = eligible
+  generalize matching.filter (fun c => bestRanked matching c &&
+    (q.includeDeactivated || c.activation == .active)) = eligible
   cases eligible with
   | nil => rfl
   | cons first rest => simp only [List.foldl_cons, chooseOption, fold_some, finishWorkflow]
@@ -680,8 +737,19 @@ theorem resolveWorkflow_deterministic (q : ResolutionQuery) (cs ds : List Workfl
     (unique : ∀ x ∈ cs, ∀ y ∈ cs, x.originId = y.originId → x = y) :
     resolveWorkflow q cs = resolveWorkflow q ds := by
   rw [resolveWorkflow_fold, resolveWorkflow_fold]
-  let pred := fun c : WorkflowCandidate => q.includeDeactivated || c.activation == .active
   have pm := perm.filter (workflowMatches q)
+  let pred := fun c : WorkflowCandidate => bestRanked (cs.filter (workflowMatches q)) c &&
+    (q.includeDeactivated || c.activation == .active)
+  have hpred : (fun c : WorkflowCandidate => bestRanked (ds.filter (workflowMatches q)) c &&
+      (q.includeDeactivated || c.activation == .active)) = pred := by
+    funext c
+    have hb : bestRanked (ds.filter (workflowMatches q)) c =
+        bestRanked (cs.filter (workflowMatches q)) c := by
+      apply Bool.eq_iff_iff.mpr
+      simp only [bestRanked, List.all_eq_true, decide_eq_true_eq]
+      exact ⟨fun h d hd => h d (pm.mem_iff.mp hd), fun h d hd => h d (pm.mem_iff.mpr hd)⟩
+    simp only [pred, hb]
+  rw [hpred]
   have pe := pm.filter pred
   have hf : ((cs.filter (workflowMatches q)).filter pred).foldl chooseOption none =
       ((ds.filter (workflowMatches q)).filter pred).foldl chooseOption none := by
