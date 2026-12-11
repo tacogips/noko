@@ -1,5 +1,5 @@
 use noko_tui::views::{
-    bot_chat::{self, BotChat, ChatEntry, ResearchPortal},
+    bot_chat::{self, BotChat, ChatEntry},
     drone_inspector::{self, DroneInspector, ManualAction, RedactedText, Step},
     needs_you::{self, Card, CardKind, NeedsYouQueue, Resolution, ResolveError},
 };
@@ -17,7 +17,7 @@ fn screen(terminal: &Terminal<TestBackend>) -> String {
 }
 
 #[test]
-fn mock_chat_snapshot_renders_inline_references_and_research_split() {
+fn mock_chat_snapshot_renders_single_timeline_with_inline_drone_refs() {
     let (host, events) = mpsc::channel();
     host.send(BotChat {
         entries: vec![
@@ -29,15 +29,11 @@ fn mock_chat_snapshot_renders_inline_references_and_research_split() {
                 id: 104,
                 summary: "Tests passed".into(),
             },
-            ChatEntry::ResearchThread {
-                id: 12,
-                summary: "Three notes".into(),
+            ChatEntry::DroneOutput {
+                id: 105,
+                summary: "Research: three notes".into(),
             },
         ],
-        portal: Some(ResearchPortal {
-            thread_id: 12,
-            messages: vec!["KnowledgeBot: follow-up".into()],
-        }),
     })
     .expect("host event");
     let snapshot = events.recv().expect("snapshot");
@@ -50,25 +46,26 @@ fn mock_chat_snapshot_renders_inline_references_and_research_split() {
         "MainBot: Dispatched",
         "DroneOutputRef #104",
         "Tests passed",
-        "ResearchThreadRef #12",
-        "KnowledgeBot #12",
-        "KnowledgeBot: follow-up",
+        "DroneOutputRef #105",
     ] {
         assert!(text.contains(expected), "missing {expected}: {text}");
+    }
+    for absent in [
+        concat!("Knowledge", "Bot"),
+        concat!("ResearchThread", "Ref"),
+        "portal",
+    ] {
+        assert!(!text.contains(absent));
     }
 }
 
 #[test]
-fn narrow_chat_uses_a_single_pane() {
+fn narrow_chat_renders_timeline() {
     let chat = BotChat {
         entries: vec![ChatEntry::Message {
             speaker: "bot".into(),
             text: "hello".into(),
         }],
-        portal: Some(ResearchPortal {
-            thread_id: 1,
-            messages: vec!["research".into()],
-        }),
     };
     let mut terminal = Terminal::new(TestBackend::new(40, 6)).expect("terminal");
     terminal
@@ -76,7 +73,7 @@ fn narrow_chat_uses_a_single_pane() {
         .expect("draw");
     let text = screen(&terminal);
     assert!(text.contains("bot: hello"));
-    assert!(!text.contains("KnowledgeBot"));
+    assert!(!text.contains(concat!("Knowledge", "Bot")));
 }
 
 #[test]

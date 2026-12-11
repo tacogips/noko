@@ -2,7 +2,7 @@
 
 use noko_orchestrator::{
     ids::{OutputRefId, ThreadRef},
-    knowledge_bot::{ResearchThreadStore, TurnRole},
+    research::{ResearchThreadStore, TurnRole},
 };
 
 /// Text admitted by the host thread producer. Its constructor is private.

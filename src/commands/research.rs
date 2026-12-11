@@ -8,7 +8,7 @@ use noko_orchestrator::{
     db,
     ids::ThreadRef,
     inbox::{Inbox, InboxCommand, InboxStatus},
-    knowledge_bot::ResearchThreadStore,
+    research::ResearchThreadStore,
 };
 use std::{collections::BTreeMap, future::Future, pin::Pin, time::Duration};
 use tokio_util::sync::CancellationToken;

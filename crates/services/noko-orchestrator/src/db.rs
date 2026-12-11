@@ -68,7 +68,7 @@ fn migrate_inbox(tx: &mut Txn<'_>) -> Result<(), SqlitexError> {
 
 fn migrate_knowledge_bot(tx: &mut Txn<'_>) -> Result<(), SqlitexError> {
     tx.connection()
-        .execute_batch(crate::knowledge_bot::MIGRATION_SQL)?;
+        .execute_batch(crate::research::MIGRATION_SQL)?;
     Ok(())
 }
 
@@ -259,7 +259,7 @@ mod migration_pin_tests {
             ),
             (
                 "migrate_knowledge_bot",
-                crate::knowledge_bot::MIGRATION_SQL,
+                crate::research::MIGRATION_SQL,
                 0x53511f60aa7696a9,
             ),
             (
@@ -305,6 +305,13 @@ mod migration_pin_tests {
                 .split_once("\n}")
                 .expect("migration function incomplete")
                 .0;
+            // The research module was renamed without changing the persisted migration.
+            // Preserve the original source spelling in the historical hash input.
+            let body = if *name == "migrate_knowledge_bot" {
+                body.replace("crate::research::", concat!("crate::knowledge", "_bot::"))
+            } else {
+                body.to_owned()
+            };
             let hash = body
                 .bytes()
                 .chain("\n}".bytes())

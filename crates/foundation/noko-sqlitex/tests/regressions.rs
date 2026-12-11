@@ -720,3 +720,90 @@ fn immutable_read_only_accepts_non_utf8_path() {
         42
     );
 }
+
+#[test]
+fn open_and_drop_do_not_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("db");
+    let start = Instant::now();
+    for _ in 0..200 {
+        drop(db(&path));
+    }
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn cancel_during_commit_path_still_rolls_back_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("db");
+    let token = CancellationToken::new();
+    let mut db = Database::open(
+        &path,
+        OpenMode::ReadWriteCreate,
+        &SqliteOptions::default(),
+        token.clone(),
+    )
+    .unwrap();
+    db.connection().execute_batch("CREATE TABLE t(v)").unwrap();
+    let result: Result<(), SqlitexError> =
+        db.with_transaction(TransactionBehavior::Immediate, |tx| {
+            tx.execute("INSERT INTO t VALUES(1)", [])?;
+            token.cancel();
+            Ok(())
+        });
+    assert!(matches!(result, Err(SqlitexError::Cancelled)));
+    let fresh = Connection::open(&path).unwrap();
+    assert_eq!(
+        fresh
+            .query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let raw = db.connection().query_row("WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<1000000000) SELECT sum(x) FROM n", [], |r| r.get::<_, i64>(0));
+    assert!(matches!(
+        SqlitexError::from(raw.unwrap_err()),
+        SqlitexError::Cancelled
+    ));
+}
+
+#[test]
+fn txn_prepare_cached_reuses_and_honors_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = CancellationToken::new();
+    let mut db = Database::open(
+        &dir.path().canonicalize().unwrap().join("db"),
+        OpenMode::ReadWriteCreate,
+        &SqliteOptions::default(),
+        token.clone(),
+    )
+    .unwrap();
+    let result: Result<(), SqlitexError> =
+        db.with_transaction(TransactionBehavior::Immediate, |tx| {
+            for _ in 0..2 {
+                let mut statement = tx.prepare_cached("SELECT 1")?;
+                assert_eq!(statement.query_row([], |row| row.get::<_, i64>(0))?, 1);
+            }
+            token.cancel();
+            assert!(matches!(
+                tx.prepare_cached("SELECT 1"),
+                Err(SqlitexError::Cancelled)
+            ));
+            Ok(())
+        });
+    assert!(matches!(result, Err(SqlitexError::Cancelled)));
+}
+
+#[test]
+fn verify_features_caches_success_but_probe_features_does_not() {
+    let clean = Connection::open_in_memory().unwrap();
+    noko_sqlitex::verify_features(&clean, true, true).unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TEMP TABLE _noko_gen_probe(a INTEGER)")
+        .unwrap();
+    noko_sqlitex::verify_features(&conn, true, true).unwrap();
+    assert!(matches!(
+        noko_sqlitex::probe_features(&conn, true, true),
+        Err(SqlitexError::MissingFeature("generated columns"))
+    ));
+    noko_sqlitex::verify_features(&conn, false, false).unwrap();
+}

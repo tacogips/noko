@@ -68,7 +68,7 @@ pub struct HostGuard {
 }
 
 impl BotHostLease {
-    /// Acquire the host lock, initialize bot identities and recover abandoned claims.
+    /// Acquire the host lock, initialize the single MainBot identity (D38) and recover abandoned claims.
     pub fn try_acquire(app_root: &Path) -> Result<Option<HostGuard>, HostError> {
         let dir = app_root.join("bot");
         noko_fsafe::ensure_private_dir(&dir, &Default::default())?;
@@ -83,7 +83,6 @@ impl BotHostLease {
             clock.clone(),
         );
         let main = bots.ensure_bot(BotKind::Main, "main")?;
-        bots.ensure_bot(BotKind::Knowledge, "knowledge")?;
         let path = dir.join("orchestrator.sqlite");
         // Initialize legacy inbox schemas before beginning the recovery transaction.
         let _inbox = Inbox::new(crate::db::open(&path, clock.as_ref())?, clock.clone())?;
