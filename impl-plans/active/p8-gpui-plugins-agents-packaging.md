@@ -3,7 +3,7 @@
 > Roadmap status: Skipped for Noko. This Phase 8 plan is historical reference for a separate desktop project.
 
 **Status**: Skipped for Noko
-**Design Reference**: `design-docs/specs/design-gpui-desktop.md` §§2, 4.4–4.5, 4.7–4.8, 5–8; `design-docs/specs/design-verification-cutover.md` §§2.2.2, 2.5–2.6; decisions D12, D14, D16, D17, D19–D23
+**Design Reference**: `design-docs/specs/design-gpui-desktop.md` §§2, 4.4–4.5, 4.7–4.8, 5–8; `design-docs/specs/design-gui-visual-system.md` §§5–6 (view styling); `design-docs/specs/design-verification-cutover.md` §§2.2.2, 2.5–2.6; decisions D12, D14, D16, D17, D19–D23
 **Created / Last Updated**: 2026-11-30
 
 ## Scope and dependencies

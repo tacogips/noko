@@ -3,7 +3,7 @@
 > Roadmap status: Skipped for Noko. This Phase 8 plan is historical reference for a separate desktop project.
 
 **Status**: Skipped for Noko
-**Design Reference**: `design-docs/specs/design-gpui-desktop.md` §§2–4.1, 6–8; `design-docs/specs/design-verification-cutover.md` §§2.2.2, 2.6; decisions D12, D14, D17, D19, D20, D21  
+**Design Reference**: `design-docs/specs/design-gpui-desktop.md` §§2–4.1, 6–8; `design-docs/specs/design-gui-visual-system.md` §§2–3, 6–7 (tokens, top-bar pill navigation, `theme/` and `pill_nav.rs`); `design-docs/specs/design-verification-cutover.md` §§2.2.2, 2.6; decisions D12, D14, D17, D19, D20, D21  
 **Created / Last Updated**: 2026-11-28
 
 Historical implementation detail follows. This plan owns the shell, UI-free host seams, retained web host and importer. Views and packaging are owned by `p8-gpui-workflow-watchdog-views.md` and `p8-gpui-plugins-agents-packaging.md`; server primitives are coordinated with `p6-server-http-graphql.md`.

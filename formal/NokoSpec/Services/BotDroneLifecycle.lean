@@ -246,10 +246,9 @@ inductive ExecutionMode where
   | serve
   deriving DecidableEq, Repr
 
-/-- Role of a workflow instance in the supervision hierarchy. -/
+/-- Role of a workflow instance in the supervision hierarchy (`D30`: 1 Bot per Noko instance). -/
 inductive InstanceRole where
-  | mainBot
-  | knowledgeBot
+  | bot
   | drone
   | systemSupervisor
   deriving DecidableEq, Repr

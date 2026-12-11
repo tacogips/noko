@@ -36,40 +36,34 @@ Per binding owner ruling **D25** ([decisions.md](decisions.md)), this architectu
 | `noko run <workflow> [flags]` | Executes a specific workflow definition directly (clean top-level replacement for direct workflow invocation, analogous in role to `riela exec` without carrying over legacy flags). | Workflow development, CI/automation, debugging, and deterministic runs where the caller explicitly chooses the workflow. |
 | `noko send <instruction> [flags]` | Sends a natural-language instruction or question to the machine's **Main Bot**. | Everyday interactive work: the Main Bot resolves the **Topic**, locates or generates an appropriate workflow, places it on a local or remote node, spawns a **Drone**, monitors it, and delivers results back to the user. |
 
-### 1.3 Entity Hierarchy and Three-Bot Separation
+### 1.3 Entity Hierarchy — Single Bot Per Noko Instance (`D30`)
 
-*(Terminology note: "Bot" and "Drone" draw their mental model from Martha Wells' *The Murderbot Diaries* — autonomous, persona-driven Bots supervising lightweight, scoped Drones over a live feed.)*
+*(Terminology note: "Bot" and "Drone" draw their mental model from Martha Wells' *The Murderbot Diaries* — an autonomous, persona-driven Bot supervising lightweight, scoped Drones over a live feed.)*
 
-Every `noko` control-plane machine separates **orchestration**, **knowledge/research**, and **machine-to-machine mesh communication** into three distinct Bot roles:
+Per binding owner ruling **`D30`**, every `noko` instance runs **exactly 1 human-facing Bot** (dropping the earlier two-bot split between a separate `Main Bot` and `Knowledge / Research Bot`):
 
-1. **Main Bot (`OrchestratorBot`, Human-Facing — 1 active per control-plane machine)**:
+1. **Bot (`MainBot`, Human-Facing — exactly 1 per `noko` instance)**:
    - Realized as a long-lived **workflow instance** (dogfooding `noko`'s workflow runtime rather than hard-coding orchestration logic).
-   - Maintains a configurable **Persona** and a **single logical session** backed by `noko-memory`.
-   - **Never performs heavy execution directly** (coding, building, web research, or deep Q&A). Its job is task orchestration, `monja`-style hierarchical kanban task tracking, workflow selection/generation, placement, Drone supervision, and user escalation.
-   - Hands off questions and research requests to the **Knowledge / Research Bot**.
-   - Organizes all state, memory partitions, tasks, and active Drones by **Topic** (e.g., `topic:noko`).
-2. **Knowledge / Research Bot (`KnowledgeBot` / `ResearchBot`, Human-Facing — 1 active per control-plane machine)**:
-   - Dedicated knowledge manager and research lead. Takes conversational initiative (主導権) whenever the user asks a question or requests investigation (either handed off from the Main Bot or invoked directly).
-   - Performs RAG over **`kaiba`-model knowledge** (notes, ontology tags, FTS5 + personalized PageRank graph expansion) and **`monja`-model hierarchical tasks**, and spawns read-only **Research Drones** when deeper codebase/web investigation is required.
-   - Archives raw research chat transcripts into `kaiba`'s **`chat-log` category** and distills/organizes findings into structured **knowledge categories**.
-3. **Node Bot (`MeshBot` / `SubBot`, Machine-to-Machine — 1 active per node)**:
+   - Maintains a single configurable **Persona** and a **single logical session** backed by `noko-memory`, partitioned by **Topic** (e.g., `topic:noko`).
+   - Owns BOTH task/workflow orchestration (`noko send`, `monja`-style hierarchical kanban task tracking, workflow selection/generation, placement, Drone supervision, and user escalation) AND Q&A/knowledge/research (`noko research`, hybrid RAG over `kaiba` knowledge + `monja` tasks, `chat-log` archival, and category distillation).
+   - **Never performs heavy execution or deep investigation directly**: delegates mutating/execution work to **Execution Drones** and deep codebase/web investigation to **Read-Only Research Drones**, delivering full payloads directly via `DroneOutputRef` so the Bot's own LLM context stays compact and isolated from prompt injection.
+2. **Node Bot (`MeshBot` / `SubBot`, Machine-to-Machine Transport Peer — 1 per mesh node)**:
    - Built directly on the epoch-fenced **Representative Bot** protocol in [design-distributed-tailcat-p2p.md](design-distributed-tailcat-p2p.md).
-   - Never interacts with humans directly.
+   - Never interacts with humans directly (strictly internal Tailcat + Yamux + JSON-RPC 2.0 transport).
    - Advertises machine load, active Drone count, AI agent subscription quota headroom, installed toolchains, and local workflow catalog digests to peer nodes, and executes delegated Drones received from an authorized Main Node.
-4. **Topic (`topic:<slug>`)**:
+3. **Topic (`topic:<slug>`)**:
    - First-class organizational unit representing a git repository (`topic:noko`), a project (`topic:q4-launch`), or a general domain (`topic:general`), mapped onto the top-level hierarchy of the `monja`-style work-item tree.
    - Scopes memory (`topic-<id>`), default workspace paths, sandbox policies (`D24`), and delegation eligibility.
-5. **Drone (Child-Bot)**:
-   - An isolated workflow execution spawned by the Main Bot (execution Drones) or Knowledge Bot (read-only research Drones) under a specific `Topic` (locally or on a delegated Sub-Node).
+4. **Drone (Child Workflow Execution)**:
+   - An isolated workflow execution spawned by the Bot — either an **Execution Drone** (mutating or read-only task run) or a **Read-Only Research Drone** (deep codebase/web investigation) — under a specific `Topic` (locally or on a delegated Sub-Node).
    - Paired 1:1 with an asynchronous background monitor (`DroneMonitorTask`).
 
 ```mermaid
 flowchart TD
     USER["User (CLI: noko send / noko research / GPUI: noko-app)"]
 
-    subgraph MAIN_NODE["Main Node (e.g. macOS Laptop)"]
-        MB["Main Bot (Orchestrator Workflow + Persona + Memory)"]
-        KB["Knowledge / Research Bot (RAG + Research + Distillation)"]
+    subgraph MAIN_NODE["Main Node (Single Bot per Noko Instance)"]
+        MB["Bot (Single Per-Instance Workflow + Persona + Memory + RAG)"]
         MONJA["Task Store (monja Hierarchical Kanban Tree)"]
         KAIBA["Knowledge Store (kaiba Notes + Ontology + chat-log + FTS5/Graph)"]
         T1["Topic: topic:noko (Git Repo)"]
@@ -85,16 +79,14 @@ flowchart TD
         M2_SUB["Local D18 Stall Watchdog"]
     end
 
-    USER -- "noko send (tasks / questions)" --> MB
-    USER <-- "Direct chat OR click embedded portal card" --> KB
-    MB -- "Handoff Q&A + embed portal card" --> KB
-    MB --> MONJA
+    USER <-- "noko send / noko research / GPUI" --> MB
+    MB <--> MONJA
+    MB <--> KAIBA
     MB --> T1
-    KB <--> KAIBA
-    KB --> MONJA
-    KB --> D_RES
+    MB --> D_RES
     D_RES --- M1
-    M1 -- "Progress / Escalation" --> KB
+    M1 -- "Progress / Escalation" --> MB
+    D_RES -. "Direct Research Output (DroneOutputRef)" .-> USER
     MB -- "Delegate (Unidirectional)" --> NB_MAIN
     NB_MAIN <== "Tailcat + Yamux + JSON-RPC 2.0" ==> NB_SUB
     NB_SUB --> D2
@@ -102,7 +94,7 @@ flowchart TD
     M2_SUB -- "Progress / Escalation / Result" --> NB_SUB
     M2 --- NB_MAIN
     M2 -- "Timeout / Disconnect / Escalation" --> MB
-    D2 -. "Artifact / Direct Result Stream" .-> USER
+    D2 -. "Artifact / Direct Result Stream (DroneOutputRef)" .-> USER
 ```
 
 ---
@@ -144,12 +136,11 @@ noko run <workflow> [--variables <json|@file>] [--working-dir <dir>] [--output t
 # Send an instruction (topic auto-inferred from git repo / cwd, or explicitly specified)
 noko send "Run full cargo nextest and fix any clippy warnings" --topic noko
 
-# Ask a question via Main Bot (auto-handed off to Knowledge / Research Bot)
+# Ask a question via the single per-instance Bot (runs kaiba/monja RAG or spawns a read-only Research Drone)
 noko send "Which crates depend on noko-httpx?" --topic noko
 
-# Invoke Knowledge / Research Bot directly (bypasses Main Bot)
+# Explicit read-only research shorthand routed through the same per-instance Bot
 noko research "How does noko-httpx enforce SSRF protection?" --topic noko
-noko send --bot research "Summarize our recent architecture decisions on D25" --topic noko
 
 # Fire-and-forget asynchronous dispatch (returns drone_id immediately; monitor in GUI or CLI)
 noko send "Refactor the parser module and run benchmarks" --topic noko --detach
@@ -271,10 +262,10 @@ pub struct DroneCompletionReceipt {
 
 - **CLI (`noko send`)**: Subscribes to `output_ref` (authorized against caller and Topic scope) and streams the Drone's Markdown/text/JSON payload directly to stdout.
 - **GPUI (`noko-app`)**: Renders the `output_ref` card inline in the Bot's conversation timeline under the Drone's Topic badge, clearly attributed to the Drone (`via drone #104 · rust-test-triage`).
-- **Strict Bot Context Isolation**: Only the strictly typed `DroneCompletionReceipt` (zero untrusted free-text summary, never the raw `output_ref` body) enters the Main Bot's LLM conversation history. If the user asks to summarize or follow up on a Drone artifact, the Main Bot routes `previous_output_refs` to an isolated **Knowledge / Research Bot** or follow-up **Drone** — never ingesting untrusted output into the privileged Main Bot prompt.
+- **Strict Bot Context Isolation**: Only the strictly typed `DroneCompletionReceipt` (zero untrusted free-text summary, never the raw `output_ref` body) enters the Bot's LLM conversation history. If the user asks to summarize or follow up on a Drone artifact, the Bot routes `previous_output_refs` to an isolated read-only **Research Drone** or follow-up **Execution Drone** — never ingesting untrusted output into the privileged Bot prompt.
 - **Resolved-Launch Approval Binding**: Policy and user-approval checks run on the **fully resolved `LaunchPlan`** (equally covering registered workflows, archetype parameters, and generated workflows), binding any approval to the immutable SHA-256 digest of `(workflow_digest, resolved_params, workspace_snapshot, executor, effective_d24_policy)` so parameter or resolution drift invalidates approval.
 
-### 4.4 Knowledge / Research Bot, `kaiba` Knowledge Model, `monja` Hierarchical Kanban & Embedded Portal UI
+### 4.4 `kaiba` Knowledge Model, `monja` Hierarchical Kanban & Read-Only Research Drones (`D30`)
 
 #### Native Adoption of `kaiba` and `monja` Data Models (Distinct from Excluded `riela` Shims)
 
@@ -289,47 +280,37 @@ While `D1`-`D13` excluded legacy `riela`'s external `kaiba/*` plugin shims and `
    - **Persistent Pure-Rust Search Engine (`tantivy` + `lindera`) + Agentic Search + Optional Jev Filter/Reranker**:
      1. **Stage 1 — Local Candidate Recall (`tantivy` + `lindera`)**: Because both `kaiba` and `monja` are ported natively into Rust, `noko` uses an embedded **`tantivy` + `lindera`** (Japanese morphological tokenization) search engine, persisting index segments on disk via `MmapDirectory` (`~/.noko/search-index/`, `0700`, with an incremental SQLite sync watermark so restarts open instantaneously with zero re-indexing; SQLite remains the source of truth for delta catch-up or schema-upgrade rebuilds) — fused with ontology tag/class filtering and personalized PageRank graph expansion (`note-retrieval-fusion`).
      2. **Stage 2 — Optional Jev Relevance Filter & Reranker (TypeSafe AI)**: An opt-in `RelevanceFilter` stage (`--jev-filter` / `retrieval.jev.enabled = true`) calls TypeSafe AI's **Jev** classification/decision engine (`Noul` binary relevance probability `[0, 1]` or `Score` rubric over `noko-httpx` with credentials via `kinko` / composition-root `EnvMap`, redacted snippets, bounded candidate cap `<= 50`, and explicit timeout) to discard irrelevant false positives and rerank hits by calibrated utility before passing context to the generative LLM. Offline or when disabled, retrieval runs purely locally on Stage 1.
-     3. **Stage 3 — Agentic Search Loop**: `KnowledgeBot` and Research Drones perform bounded multi-step agentic search (issuing `noko search` / `retrieve` calls, following `kaiba` note links and `monja` work-item hierarchies, refining queries, and compressing results via optional Jev filtering) under strict round and byte budgets.
-   - **Unified CLI & Tool Access for Bots and Drones**: Search and read/write operations over `kaiba` knowledge and `monja` tasks are exposed both as `noko` CLI commands (`noko search`, `noko knowledge ...`, `noko task ...`) and as structured tools available to `MainBot`, `KnowledgeBot`, and **each Drone** (gated by capability/sandbox policy — read-only Drones receive read-only search/show access; authorized Bots/Drones may create tasks, comments, or distilled notes).
+     3. **Stage 3 — Agentic Search Loop**: The per-instance Bot and read-only Research Drones perform bounded multi-step agentic search (issuing `noko search` / `retrieve` calls, following `kaiba` note links and `monja` work-item hierarchies, refining queries, and compressing results via optional Jev filtering) under strict round and byte budgets.
+   - **Unified CLI & Tool Access for Bot and Drones**: Search and read/write operations over `kaiba` knowledge and `monja` tasks are exposed both as `noko` CLI commands (`noko search`, `noko knowledge ...`, `noko task ...`) and as structured tools available to the **Bot** and **each Drone** (gated by capability/sandbox policy — read-only Drones receive read-only search/show access; authorized Bot/Drones may create tasks, comments, or distilled notes).
    - **Boundary with `noko-memory`**: `noko-memory` holds short-to-medium-term operational Bot state (Persona directives, rolling `BotSessionEpoch` handover snapshots, active Drone receipts). The `kaiba`-model Knowledge Store holds durable, searchable, category-organized long-term knowledge and archived chat transcripts.
 
-#### Research Handoff, Embedded Portal UI (小窓), and Knowledge Distillation
+#### Research Flow and Two-Stage `kaiba` Knowledge Distillation (`D30`)
 
-When a user sends a question or research request to the **Main Bot** (or invokes the **Knowledge / Research Bot** directly via `noko research` / GPUI):
+When a user sends a question or research request to the **Bot** (`noko send`, `noko research`, or GPUI/TUI):
 
 ```mermaid
 sequenceDiagram
-    participant U as User (GPUI / CLI)
-    participant MB as Main Bot (Orchestrator)
-    participant KB as Knowledge / Research Bot
+    participant U as User (GPUI / TUI / CLI)
+    participant B as Bot (Single Per-Instance)
     participant STORE as kaiba (Knowledge) + monja (Tasks)
     participant DR as Research Drone (Read-Only)
 
-    U->>MB: Question / research request
-    MB->>KB: Handoff (topic, query) -> ResearchThreadRef
-    MB-->>U: Reply with compact Embedded Portal Card (小窓) bound to ResearchThreadRef
-    KB->>STORE: Hybrid RAG (tantivy + lindera + PageRank over kaiba & monja)
+    U->>B: Question / research request
+    B->>STORE: Hybrid RAG (tantivy + lindera + PageRank over kaiba & monja)
     opt Deeper codebase or web investigation needed
-        KB->>DR: Spawn read-only Research Drone
-        DR-->>KB: Findings + DroneOutputRef
+        B->>DR: Spawn read-only Research Drone
+        DR-->>U: Stream direct findings via DroneOutputRef
+        DR-->>B: Compact DroneCompletionReceipt + output_ref
     end
-    KB-->>U: Stream answer into Embedded Portal Card
-    U->>KB: Click portal card -> focus Research Bot chat (KB holds initiative)
-    U->>KB: Follow-up questions ("Compare option B", "Check crate X")
-    KB->>STORE: Archive raw transcript -> kaiba [chat-log] category
-    KB->>STORE: Distill & link structured summary -> kaiba [knowledge category]
-    opt User decides to act on findings
-        KB->>MB: "Create Task & Hand Back" (monja work item + kaiba note link)
-    end
+    B-->>U: Reply in the same Bot thread (with inline DroneOutputRef card if spawned)
+    B->>STORE: Archive raw research exchange -> kaiba [chat-log] category
+    B->>STORE: Distill & link structured summary -> kaiba [knowledge category]
 ```
 
-- **Embedded Portal Card (小窓) in GPUI (`noko-app`)**:
-  - Inside the Main Bot's chat timeline, the Main Bot does **not** duplicate the Research Bot's full answer or pull it into its own context. Instead, it renders a compact **Embedded Research Portal Card** bound to `ResearchThreadRef` showing status (`Searching kaiba/monja`, `Running Research Drone #108`, or answer preview).
-  - Clicking the card opens/focuses the **Knowledge / Research Bot Chat Pane** (side-by-side split or expandable modal/drawer) directly on that thread, giving the Knowledge Bot full conversational initiative (主導権) for multi-turn follow-ups.
-  - A one-click **"Create Task / Hand to Main Bot"** action in the Research Pane creates a `monja` work item linked to the `kaiba` note and routes execution back to the Main Bot.
+- **Single Thread UX (`D30`)**: Questions, research results, and execution tasks all stay in the single per-instance Bot's Topic-scoped timeline—no second bot identity, no inter-bot handoff, and no split portal card. Deep research payloads stream directly from read-only Research Drones via `DroneOutputRef`.
 - **Two-Stage `kaiba` Archival and Distillation**:
-  1. **Raw Transcript Archival (`chat-log` category)**: Every Research Bot conversation is automatically saved as a provenance-tagged note in `kaiba`'s `chat-log` category (tagged with `topic:<slug>` and linked to any Research Drone artifacts).
-  2. **Category Distillation**: At thread completion (or via periodic upkeep), the Knowledge Bot distills durable findings into the appropriate `kaiba` knowledge categories (updating existing notes or creating linked category notes with backlinks to the raw `chat-log` source), avoiding duplicate noise in RAG retrieval.
+  1. **Raw Transcript Archival (`chat-log` category)**: Research exchanges are saved as provenance-tagged notes in `kaiba`'s `chat-log` category (tagged with `topic:<slug>` and linked to any Research Drone artifacts).
+  2. **Category Distillation**: At thread completion (or via periodic upkeep), the Bot distills durable findings into the appropriate `kaiba` knowledge categories (updating existing notes or creating linked category notes with backlinks to the raw `chat-log` source), avoiding duplicate noise in RAG retrieval.
 
 ---
 
@@ -390,7 +371,7 @@ Rather than forcing users to hand-wire complex multi-agent DAGs, `noko` exposes 
 
 ### Workflow-Instance Supervision, Intervention & Handover Restart for Bots and Drones (`D27`, `serve`-Only)
 
-Because `Main Bot`, `Knowledge Bot`, and Drones all execute as `noko` workflow instances under `noko serve`, instance-level supervision applies uniformly across **both Bots and Drones** in **`serve` mode only** (direct `noko run` executions NEVER spawn Monitor Workflow Instances and rely solely on built-in `D18` node stall recovery) and prevents mid-flight triage from concentrating on the single `Main Bot` LLM session:
+Because the per-instance `Bot` and Drones all execute as `noko` workflow instances under `noko serve`, instance-level supervision applies uniformly across **both the Bot and Drones** in **`serve` mode only** (direct `noko run` executions NEVER spawn Monitor Workflow Instances and rely solely on built-in `D18` node stall recovery) and prevents mid-flight triage from concentrating on the single `Bot` LLM session:
 
 - **Execution Mode Gate**: Active **only** when running under `noko serve` (`ExecutionMode::Serve`). Direct CLI runs (`ExecutionMode::DirectRun` / `noko run`) unconditionally reject or skip monitor-instance attachment.
 - **Lifecycle Loop**: On top of the mandatory zero-LLM Rust baseline (`DroneMonitorTask` / Bot Daemon Watchdog), a heavy or long-running `serve`-managed workflow instance may attach an opt-in **Monitor Workflow Instance** that:
@@ -564,7 +545,7 @@ Before moving this design into a binding Decision (`D26+`) and formal Lean 4 spe
 
 The following concerns were identified during architectural review and must be resolved before finalizing the formal specification and implementation plans:
 
-- [ ] **Follow-up UX with invisible `DroneOutputRef` (Execution Drones)**: While Q&A/research follow-ups are now handled directly by the **Knowledge / Research Bot** via the Embedded Portal Card (Section 4.4), execution Drones spawned by the Main Bot still hide full payloads from the Main Bot. Design a Drone-to-Drone handoff mechanism (`previous_output_refs: Vec<DroneOutputRef>`) so follow-up execution Drones can read prior Drone artifacts directly without polluting the Main Bot's context.
+- [ ] **Follow-up UX with invisible `DroneOutputRef` (Execution & Research Drones)**: Because Drones hide full payloads from the single per-instance Bot to prevent context bloat and prompt injection, follow-up Drones use `previous_output_refs: Vec<DroneOutputRef>` to read prior Drone artifacts directly without polluting the Bot's context.
 - [ ] **`kaiba` knowledge distillation deduplication and `kaiba`/`monja` native Rust schema alignment**: Define the exact native `noko-store` SQLite schema subset ported from `kaiba` (`note-store.erd.jsonl`: libraries, notebooks, notes, ontology tags, links, FTS5/PageRank index, `chat-log` vs. knowledge categories) and `monja` (unified hierarchical work-item tree, multi-location, kanban views, threaded comments), plus deduplication rules so automatic distillation from `chat-log` into knowledge categories updates existing notes rather than creating noisy duplicates.
 - [ ] **Main Bot concurrency bottleneck and laptop sleep/wake SPOF**: A single Main Bot LLM session risks head-of-line blocking urgent `drone answer` / `drone cancel` / status actions behind slow workflow-generation turns, and remote Sub-Nodes lose their escalation target if the Main machine sleeps. Split the Main Bot into a deterministic non-LLM Rust control plane + async LLM routing queue, and define Sub-Node durable outbox buffering (`design-distributed-tailcat-p2p.md`) and offline escalation timeouts.
 - [ ] **Dynamic workflow generation latency and brittleness**: Generating a full `workflow.json` DAG from scratch for every unmatched ad-hoc instruction adds latency and validation-retry risk. Specify a 3-tier resolution order: (1) registered workflow match, (2) pre-validated built-in parameterized archetype Drones (`drone/readonly-qa`, `drone/code-task`, `drone/web-research`), and (3) full dynamic DAG generation only for novel multi-stage pipelines.

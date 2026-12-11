@@ -3,7 +3,7 @@
 > Roadmap status: Skipped for Noko. This Phase 8 plan is historical reference for a separate desktop project.
 
 **Status**: Skipped for Noko
-**Design Reference**: `design-docs/specs/design-gpui-desktop.md` §§4.2–4.3, 4.6, 6–8; `design-docs/specs/design-verification-cutover.md` §§2.2.2, 2.6; decisions D17, D18, D19, D21  
+**Design Reference**: `design-docs/specs/design-gpui-desktop.md` §§4.2–4.3, 4.6, 6–8; `design-docs/specs/design-gui-visual-system.md` §§4–7 (Bento `OpsDeck`, chart primitives, Live Cards, view styling); `design-docs/specs/design-verification-cutover.md` §§2.2.2, 2.6; decisions D17, D18, D19, D21  
 **Created / Last Updated**: 2026-11-28
 
 Implement native GPUI entities and views after GATE-0. Shell, host actor and routing are owned by `p8-gpui-shell-navigation.md`; runner policy and recovery are coordinated with `p4-node-stall-recovery.md`. Plugins, Bots, Ask and packaging remain in `p8-gpui-plugins-agents-packaging.md`. UI projects state and submits commands; the runner owns recovery admission and side effects.

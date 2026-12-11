@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/foundation/*", "crates/foundation/noko-workspace-hack", "crates/sdk/*", "crates/ai-agents/*", "crates/core/*", "crates/services/noko-sandbox", "crates/services/noko-plugin", "crates/services/noko-publicweb", "crates/services/noko-graphql", "crates/services/noko-server", "crates/services/noko-hook", "crates/services/noko-telemetry", "crates/services/noko-adapter", "crates/tooling/*", "crates/plugins/*/*", "bins/*"]
+members = ["crates/foundation/*", "crates/foundation/noko-workspace-hack", "crates/sdk/*", "crates/ai-agents/*", "crates/core/*", "crates/services/noko-sandbox", "crates/services/noko-plugin", "crates/services/noko-publicweb", "crates/services/noko-graphql", "crates/services/noko-server", "crates/services/noko-hook", "crates/services/noko-telemetry", "crates/services/noko-adapter", "crates/desktop/*", "crates/tooling/*", "crates/plugins/*/*", "bins/*"]
 default-members = [
     ".",
     "crates/foundation/noko-buildinfo",
@@ -70,6 +70,7 @@ icu_normalizer = { version = "=2.3.0" }
 miniz_oxide = { version = "=0.8.9" }
 subtle = { version = "=2.6.1" }
 form_urlencoded = { version = "=1.2.3" }
+gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
 httpdate = { version = "=1.0.3" }
 boa_engine = { version = "=0.22.0" }
 chrono-tz = { version = "=0.10.4" }
@@ -120,7 +121,7 @@ thiserror = { version = "=2.0.21" }
 tokio = { version = "=1.54.1" }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "=0.7.20" }
-toml = { version = "=0.8.2" }
+toml = { version = "=0.8.23" }
 tower = { version = "=0.5.3" }
 url = { version = "=2.5.9" }
 uuid = { version = "=1.29.3" }

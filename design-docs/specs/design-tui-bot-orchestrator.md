@@ -4,7 +4,7 @@ This document specifies **`noko tui`** (binding owner decision `D28` in [decisio
 
 **Related Specifications**:
 - [decisions.md](decisions.md) — Binding owner rulings (`D1`–`D29`), especially `D18`, `D20`, `D24`, `D25`, `D26`, `D27`, `D28`, `D29`
-- [design-bot-drone-orchestration.md](design-bot-drone-orchestration.md) — Three-Bot hierarchy, `Topic`, `DroneOutputRef`, `kaiba`/`monja`, `D27` `serve`-only monitors, and Tailcat mesh delegation
+- [design-bot-drone-orchestration.md](design-bot-drone-orchestration.md) — Single per-instance Bot (`D30`), `Topic`, `DroneOutputRef`, `kaiba`/`monja`, `D27` `serve`-only monitors, and Tailcat mesh delegation
 - [design-aiagents-acp.md](design-aiagents-acp.md) — `noko-acp` protocol and `noko-ai-agents` harness drivers
 - [design-gpui-desktop.md](design-gpui-desktop.md) — `noko-app-core` host bridge and GUI view inventory
 - [design-node-stall-recovery.md](design-node-stall-recovery.md) — `D18` Node Stall Watchdog and guarded manual recovery admission
@@ -43,7 +43,7 @@ flowchart LR
     TUI["crates/tui/noko-tui (Layer 6b: ratatui + crossterm, unsafe_code = forbid)"]
     BRIDGE["Bounded Channels: mpsc HostCommand (cap 256) + 33ms Coalesced HostEvent"]
     CORE["crates/app/noko-app-core (Layer 6a: EmbeddedServe or RemoteClient)"]
-    ORCH["crates/services/noko-orchestrator (MainBot, KnowledgeBot, Drones, D27 Monitor)"]
+    ORCH["crates/services/noko-orchestrator (Bot, Drones, Research Drones, D27 Monitor)"]
     ACP["noko-acp + noko-ai-agents (Claude Code, Codex, Gemini, Cursor, OpenCode)"]
 
     CLI --> TUI
@@ -73,8 +73,8 @@ flowchart LR
 | [4] Workflows        |  +-[DroneOutputRef #104 (Direct Delivery)]----------+ |
 | [5] Tasks & Kaiba    |  | cargo nextest: 341 passed, 0 failed              | |
 | [6] Plugins (herdr)  |  +--------------------------------------------------+ |
-| [7] ACP & Mesh       |  +-[ResearchThreadRef #12 (Press 'p' for Portal)]---+ |
-| [8] Settings         |  | KnowledgeBot: 3 notes matched in kaiba           | |
+| [7] ACP & Mesh       |  +-[DroneOutputRef #12 · Read-Only Research Drone]--+ |
+| [8] Settings         |  | Research Drone: 3 notes matched in kaiba         | |
 | -------------------- |  +--------------------------------------------------+ |
 | TOPICS / DRONES      |                                                       |
 | v topic:noko         |                                                       |
@@ -90,7 +90,7 @@ flowchart LR
 
 | Key | TUI View (`TuiView`) | Parity Coverage with GUI (`noko-app`) & Bot-Drone Spec |
 |---|---|---|
-| `1` | `BotChat` | `MainBot` conversation timeline, inline `DroneOutputRef` direct-delivery cards, `ResearchThreadRef` portal cards (`p` opens split `KnowledgeBot` pane with full conversational initiative). |
+| `1` | `BotChat` | Single per-instance `Bot` (`D30`) conversation timeline with inline `DroneOutputRef` direct-delivery cards for both execution and read-only research Drones. |
 | `2` | `DroneInspector` | Live workflow DAG/step list, streaming redacted stdout/ACP activity tail, `D18` Node Stall Watchdog telemetry & guarded manual `Nudge`/`HandoverRestart`/`Cancel` (runner-authoritative), and `D27` anomaly-triggered Monitor Workflow Instance status. |
 | `3` | `NeedsYouQueue` | Pending `QuestionRequested`, `PermissionRequested`, `ResolvedLaunchPlan` approval cards, `D29` `Proposed` discovery-task approval cards (assigning `conflict_zones` + approval class), and `Blocked` / `StalledBacklog` escalations with single-resolution atomic lock and live timeout countdown. |
 | `4` | `Workflows` | Workflow catalog search/filter (`scope`, `provenance`, `activation`), validation badges, digest, variable launcher, and version history diff/restore. |

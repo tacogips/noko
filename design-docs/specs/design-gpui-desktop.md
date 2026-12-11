@@ -453,6 +453,8 @@ Wired via `formal/NokoSpec/Desktop.lean` and `formal/NokoSpec.lean`. Compiles cl
 
 ## 7. Phase 8 Implementation Plan Partitioning
 
+Visual design (tokens, top-bar pill navigation, Bento `OpsDeck` grammar, `canvas()` chart primitives, Live Cards, per-view styling) is specified in [design-gui-visual-system.md](design-gui-visual-system.md); `p8-gpui-shell-navigation.md` owns `theme/` and `components/pill_nav.rs`, `p8-gpui-workflow-watchdog-views.md` owns `components/{bento_card,charts}.rs`, `theme/aura.rs` and `views/ops_deck.rs`, and every view plan applies its §5 adaptation.
+
 | Plan File (`impl-plans/active/`) | Crate(s) / Deliverables | Lean 4 Spec Reference |
 |---|---|---|
 | `p8-gpui-shell-navigation.md` | `crates/desktop/noko-desktop` shell, Tokio `RuntimeBridge`, `WorkspaceShell`, retained `noko-app-core::host_web` (loopback HTTP/GraphQL listener, browser CSRF/Host/Origin/profile auth, machine API-key GraphQL, configuration GraphQL chain, disjoint `/api/v1` app-host routes), `p8-app-instance-importer` default-profile bootstrap & importers, qualified `DesktopRoute` (`remote` + `source_id`/`configuration_id` + `#/runs/<id>[?remote=]`), `DesktopConnectionMode` (`LocalHost` vs `DirectServer`), `ProfileName` safe component contract, `MenuController`, `fit_window`, macOS/Linux tray & owner-ready activation policy, `bins/noko-app` | `Desktop.GpuiStateMachine` |
@@ -481,6 +483,7 @@ All clarifications and desktop defect dispositions are recorded inline here (no 
 - [decisions.md](decisions.md) — Binding owner decisions `D1`-`D21`
 - [architecture.md](architecture.md) — Layered workspace crates, `noko-app-core`, and GPUI desktop architecture (§3.7)
 - [command.md](command.md) — `noko plugin` CLI (§4.3), `noko-app` launch flags (§7), and `noko-app` Homebrew cask (§5)
+- [design-gui-visual-system.md](design-gui-visual-system.md) — Binding visual language for `noko-desktop`: Luminous Porcelain tokens, pill navigation, Bento `OpsDeck`, Live Cards, and per-view adaptation
 - [design-node-stall-recovery.md](design-node-stall-recovery.md) — D18 Node Stall Watchdog semantics and events
 - [design-verification-cutover.md](design-verification-cutover.md) — 100% traceability audit, D21 remediation ledger, and cutover verification
 - Read-only reference sources: `/Users/taco/gits/tacogips/vemna/design-docs/references/riela-source/{app-web.md,delta-53f3a229.md}` and `/Users/taco/gits/tacogips/riela/{Sources/RielaApp,Sources/RielaAppSupport,web}`
