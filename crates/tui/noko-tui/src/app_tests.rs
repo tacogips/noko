@@ -228,7 +228,6 @@ fn navigation_renders_injected_host_snapshots() {
             speaker: "bot".into(),
             text: "snapshot text".into(),
         }],
-        portal: None,
     });
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
     app.draw(&mut terminal).expect("draw");

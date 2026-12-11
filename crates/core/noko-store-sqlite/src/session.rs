@@ -34,6 +34,8 @@ pub type PersistedSessionRecord = (SessionSnapshot, Option<String>, Option<Value
 // noko-work's foreign keys. `payload::delete_family` removes them explicitly.
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS workflow_runtime_snapshots (session_id TEXT PRIMARY KEY, root_session_id TEXT NOT NULL, parent_session_id TEXT, header_json TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS workflow_runtime_snapshots_by_parent ON workflow_runtime_snapshots(parent_session_id);
+CREATE INDEX IF NOT EXISTS workflow_runtime_snapshots_by_root ON workflow_runtime_snapshots(root_session_id);
 CREATE TABLE IF NOT EXISTS workflow_serve_admissions (session_id TEXT PRIMARY KEY NOT NULL);
 CREATE TRIGGER IF NOT EXISTS workflow_serve_admissions_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_serve_admissions WHERE session_id=OLD.session_id; END;
 CREATE TABLE IF NOT EXISTS workflow_monitor_authority (
@@ -55,8 +57,10 @@ CREATE TABLE IF NOT EXISTS workflow_monitor_escalations (
 );
 CREATE TRIGGER IF NOT EXISTS workflow_monitor_escalations_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_monitor_escalations WHERE session_id=OLD.session_id; END;
 CREATE TABLE IF NOT EXISTS workflow_runtime_executions (session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, root_session_id TEXT NOT NULL, payload_sha256 TEXT NOT NULL, PRIMARY KEY(session_id,ordinal));
+CREATE INDEX IF NOT EXISTS workflow_runtime_executions_by_payload ON workflow_runtime_executions(root_session_id, payload_sha256);
 CREATE TABLE IF NOT EXISTS workflow_runtime_payloads (root_session_id TEXT NOT NULL, sha256 TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(root_session_id,sha256));
 CREATE TABLE IF NOT EXISTS workflow_runtime_payload_refs (root_session_id TEXT NOT NULL, parent_sha256 TEXT NOT NULL, child_sha256 TEXT NOT NULL, PRIMARY KEY(root_session_id,parent_sha256,child_sha256));
+CREATE INDEX IF NOT EXISTS workflow_runtime_payload_refs_by_child ON workflow_runtime_payload_refs(root_session_id, child_sha256);
 CREATE TABLE IF NOT EXISTS workflow_execution_owners (session_id TEXT PRIMARY KEY, owner TEXT NOT NULL, workflow_name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS workflow_execution_admissions (
     session_id TEXT PRIMARY KEY NOT NULL REFERENCES workflow_execution_owners(session_id) ON DELETE CASCADE,
@@ -153,6 +157,7 @@ impl SqliteStore {
     /// Wrap a connection that has passed schema admission and migration.
     #[must_use]
     pub fn from_database(conn: noko_sqlitex::Database) -> Self {
+        conn.connection().set_prepared_statement_cache_capacity(64);
         Self {
             conn: Mutex::new(conn),
         }
@@ -453,7 +458,7 @@ impl SnapshotLoader for SqliteStore {
         self.transaction(|tx| {
             let mut stmt = tx
                 .connection()
-                .prepare(
+                .prepare_cached(
                     "SELECT session_id FROM workflow_runtime_snapshots WHERE parent_session_id=?1",
                 )
                 .map_err(backend)?;
@@ -684,7 +689,7 @@ pub(crate) fn save_claimed_authorized(
         serde_json::json!(snap.executions.len()),
     );
     let json = serde_json::to_string(&header).map_err(backend)?;
-    conn.execute("INSERT INTO workflow_runtime_snapshots VALUES(?1,?2,?3,?4) ON CONFLICT(session_id) DO UPDATE SET root_session_id=excluded.root_session_id,parent_session_id=excluded.parent_session_id,header_json=excluded.header_json", params![snap.session_id.as_str(), snap.root_session_id.as_str(), snap.parent_session_id.as_ref().map(SessionId::as_str), json]).map_err(backend)?;
+    conn.prepare_cached("INSERT INTO workflow_runtime_snapshots VALUES(?1,?2,?3,?4) ON CONFLICT(session_id) DO UPDATE SET root_session_id=excluded.root_session_id,parent_session_id=excluded.parent_session_id,header_json=excluded.header_json").map_err(backend)?.execute(params![snap.session_id.as_str(), snap.root_session_id.as_str(), snap.parent_session_id.as_ref().map(SessionId::as_str), json]).map_err(backend)?;
     if snap.status.is_terminal() {
         conn.execute("UPDATE workflow_inbound_receipt_state SET terminal_at=COALESCE(terminal_at, unixepoch()), outcome=CASE WHEN outcome='pending' THEN 'no_effect' ELSE outcome END WHERE session_id=?1", [snap.session_id.as_str()]).map_err(backend)?;
         if snap.status != noko_session::SessionStatus::Completed {
@@ -733,21 +738,21 @@ pub(crate) fn save_claimed_authorized(
         let value = serde_json::to_value(execution).map_err(backend)?;
         let bytes = canonical_json(&value).map_err(backend)?;
         let digest = sha256_hex(&bytes);
-        conn.execute(
-            "INSERT OR IGNORE INTO workflow_runtime_payloads VALUES(?1,?2,?3)",
-            params![snap.root_session_id.as_str(), digest, bytes],
-        )
-        .map_err(backend)?;
-        conn.execute(
+        conn.prepare_cached("INSERT OR IGNORE INTO workflow_runtime_payloads VALUES(?1,?2,?3)")
+            .map_err(backend)?
+            .execute(params![snap.root_session_id.as_str(), digest, bytes])
+            .map_err(backend)?;
+        conn.prepare_cached(
             "INSERT INTO workflow_runtime_executions VALUES(?1,?2,?3,?4) ON CONFLICT(session_id,ordinal) DO UPDATE SET root_session_id=excluded.root_session_id,payload_sha256=excluded.payload_sha256",
-            params![
+        )
+        .map_err(backend)?
+        .execute(params![
                 snap.session_id.as_str(),
                 ordinal as i64,
                 snap.root_session_id.as_str(),
                 digest
-            ],
-        )
-        .map_err(backend)?;
+            ])
+            .map_err(backend)?;
     }
     crate::payload::release_root(tx, snap.root_session_id.as_str())?;
     if let Some(publication) = publication {
@@ -787,11 +792,9 @@ pub(crate) fn save_claimed_authorized(
 pub fn load(tx: &Tx<'_>, id: &SessionId) -> Result<SessionSnapshot, StoreError> {
     let conn = tx.connection();
     let json: String = conn
-        .query_row(
-            "SELECT header_json FROM workflow_runtime_snapshots WHERE session_id=?1",
-            [id.as_str()],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT header_json FROM workflow_runtime_snapshots WHERE session_id=?1")
+        .map_err(backend)?
+        .query_row([id.as_str()], |r| r.get(0))
         .optional()
         .map_err(backend)?
         .ok_or(StoreError::NotFound)?;
@@ -805,7 +808,7 @@ pub fn load(tx: &Tx<'_>, id: &SessionId) -> Result<SessionSnapshot, StoreError> 
         .and_then(serde_json::Value::as_str)
         .ok_or(StoreError::DigestMismatch)?
         .to_owned();
-    let mut stmt = conn.prepare("SELECT e.ordinal,e.payload_sha256,p.payload FROM workflow_runtime_executions e LEFT JOIN workflow_runtime_payloads p ON p.root_session_id=e.root_session_id AND p.sha256=e.payload_sha256 WHERE e.session_id=?1 ORDER BY e.ordinal").map_err(backend)?;
+    let mut stmt = conn.prepare_cached("SELECT e.ordinal,e.payload_sha256,p.payload FROM workflow_runtime_executions e LEFT JOIN workflow_runtime_payloads p ON p.root_session_id=e.root_session_id AND p.sha256=e.payload_sha256 WHERE e.session_id=?1 ORDER BY e.ordinal").map_err(backend)?;
     let mut rows = stmt.query([id.as_str()]).map_err(backend)?;
     let mut values = Vec::new();
     while let Some(row) = rows.next().map_err(backend)? {

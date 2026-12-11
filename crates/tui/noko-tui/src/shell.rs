@@ -195,7 +195,6 @@ pub(crate) struct Shell {
     pub chat: BotChat,
     pub inspector: DroneInspector,
     pub needs_you: NeedsYouQueue,
-    pub portal_open: bool,
     pub workflows: Vec<crate::views::workflows::Workflow>,
     pub workflow_diffs: Vec<crate::views::workflows::Diff>,
     pub workflow_index: usize,
@@ -384,7 +383,6 @@ impl Shell {
                 self.input.push('/');
             }
             KeyCode::Char(c @ '1'..='8') => self.view = c as usize - '1' as usize,
-            KeyCode::Char('p') if self.view == 0 => self.portal_open ^= true,
             KeyCode::Char('[') if self.view == 3 => {
                 self.workflow_index = self.workflow_index.saturating_sub(1);
                 self.scroll = 0;

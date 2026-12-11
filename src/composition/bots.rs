@@ -311,7 +311,7 @@ async fn run(
     let catalog =
         super::drones::CompositionWorkflowCatalog::new(ctx.cwd.clone(), ctx.app_root.clone());
     let threads = Arc::new(
-        noko_orchestrator::knowledge_bot::ResearchThreadStore::new(
+        noko_orchestrator::research::ResearchThreadStore::new(
             odb()?,
             clock.clone(),
             ctx.redactor(),
@@ -319,7 +319,7 @@ async fn run(
         .map_err(other)?,
     );
     // Research runs use a dedicated supervisor so MainBot may retain its own
-    // mutable supervisor while a knowledge turn awaits its drone.
+    // mutable supervisor while a research turn awaits its drone.
     let research_supervisor = DroneSupervisor::new(
         DroneStore::new(odb()?, clock.clone(), ctx.redactor()),
         OutputStore::open_with_clock(&ctx.app_root, odb()?, clock.clone()).map_err(other)?,
@@ -328,13 +328,13 @@ async fn run(
         alert_sender,
         clock.clone(),
     );
-    let research_drones = noko_orchestrator::knowledge_bot::ResearchDrones::new(
+    let research_drones = noko_orchestrator::research::ResearchDrones::new(
         research_supervisor,
         OutputStore::open_with_clock(&ctx.app_root, odb()?, clock.clone()).map_err(other)?,
         Default::default(),
         Default::default(),
     );
-    let knowledge = noko_orchestrator::knowledge_bot::KnowledgeBot {
+    let research = noko_orchestrator::research::ResearchEngine {
         threads: &threads,
         search: &search,
         tasks: &tasks,
@@ -394,7 +394,7 @@ async fn run(
         turns: turns.as_ref(),
         pending: Default::default(),
         catalog: &catalog,
-        knowledge: &knowledge,
+        research: &research,
         outputs: &outputs,
         drones: &drones,
         placement: placement.as_ref(),
@@ -533,7 +533,7 @@ async fn run(
                     }
                 };
                 let result = match chosen {
-                    Ok(topic) => knowledge.ask(*thread, &topic, question, std::slice::from_ref(&topic)).await.map(|turn| serde_json::json!({"thread_ref": turn.thread_ref, "answer_markdown": turn.answer_markdown, "citations": turn.citations, "drone_refs": turn.drone_refs})).map_err(|e| e.to_string()),
+                    Ok(topic) => research.ask(*thread, &topic, question, std::slice::from_ref(&topic)).await.map(|turn| serde_json::json!({"thread_ref": turn.thread_ref, "answer_markdown": turn.answer_markdown, "citations": turn.citations, "drone_refs": turn.drone_refs})).map_err(|e| e.to_string()),
                     Err(e) => Err(e),
                 };
                 match result {
@@ -560,7 +560,7 @@ async fn run(
                 continue;
             }
             if let InboxCommand::ResearchPromote { thread, title } = &entry.command {
-                match noko_orchestrator::knowledge_bot::promote(
+                match noko_orchestrator::research::promote(
                     &threads,
                     &*knowledge_store,
                     &tasks,
@@ -665,7 +665,7 @@ async fn run(
     }
     drop(main);
     drop(supervisor);
-    drop(knowledge);
+    drop(research);
     drop(research_drones);
     while let Some(batch) = batch_rx.recv().await {
         for alert in batch {

@@ -139,4 +139,4 @@ number_id!(EventSeq, i64, "i64", |v: i64| v >= 1);
 number_id!(EpochNo, u64, "u64", |_: u64| true);
 string_id!(MemoryPartition, |v: &str| v == "bot-main"
     || v.strip_prefix("topic-").is_some_and(slug));
-simple_enum!(BotKind { Main => "main", Knowledge => "knowledge" });
+simple_enum!(BotKind { Main => "main" });

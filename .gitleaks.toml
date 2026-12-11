@@ -34,3 +34,23 @@ condition = "AND"
 regexTarget = "secret"
 paths = ['''^testdata/parity/expected/[^/]+\.riela\.json$''']
 regexes = ['''^[a-fA-F0-9]{64}$''']
+
+[[allowlists]]
+description = "Parity case and feature identifiers (kebab-case IDs), not credentials"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^testdata/parity/differences/[^/]+\.toml$''',
+  '''^testdata/parity/inventory/map/[^/]+\.toml$''',
+]
+
+[[allowlists]]
+description = "Public OpenPGP signing-key fingerprint recorded for FFmpeg source provenance"
+targetRules = ["generic-api-key"]
+paths = ['''^containers/noko-media-ffmpeg/SOURCES\.toml$''']
+regexTarget = "line"
+regexes = ['''^signing_key_fingerprint\s*=''']
+
+[[allowlists]]
+description = "Historical plan prose naming a Rust identifier (commit 193b713), not a credential"
+targetRules = ["generic-api-key"]
+paths = ['''^impl-plans/(active|completed)/p1-04a-noko-fsafe-acl\.md$''']

@@ -167,7 +167,7 @@ pub struct MainBot<'a> {
     pub turns: &'a dyn crate::launcher::TurnRunner,
     pub pending: std::collections::HashMap<crate::ids::ProposalId, PendingLaunch>,
     pub catalog: &'a dyn crate::launcher::WorkflowCatalogPort,
-    pub knowledge: &'a crate::knowledge_bot::KnowledgeBot<'a>,
+    pub research: &'a crate::research::ResearchEngine<'a>,
     pub outputs: &'a OutputStore,
     pub drones: &'a crate::state::DroneStore,
     pub placement: &'a dyn PlacementPort,
@@ -242,13 +242,13 @@ impl MainBot<'_> {
             });
         }
         if let Some(thread_ref) = self
-            .knowledge
+            .research
             .threads
             .handoff_for_dispatch(drone_id)
             .map_err(|e| SendError::Other(e.to_string()))?
         {
             let thread = self
-                .knowledge
+                .research
                 .threads
                 .get(thread_ref)
                 .map_err(|e| SendError::Other(e.to_string()))?
@@ -306,7 +306,7 @@ impl MainBot<'_> {
             .is_some_and(|route| route.kind == RouteKind::Question)
         {
             let thread_ref = self
-                .knowledge
+                .research
                 .threads
                 .create_handoff(drone_id, &topic.id, &request.instruction)
                 .map_err(|e| SendError::Other(e.to_string()))?;

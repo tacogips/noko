@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/foundation/*", "crates/foundation/noko-workspace-hack", "crates/sdk/*", "crates/ai-agents/*", "crates/core/*", "crates/services/noko-sandbox", "crates/services/noko-plugin", "crates/services/noko-publicweb", "crates/services/noko-graphql", "crates/services/noko-server", "crates/services/noko-hook", "crates/services/noko-telemetry", "crates/services/noko-adapter", "crates/tooling/*", "crates/plugins/*/*", "bins/*", "crates/desktop/*", "crates/app/*", "crates/tui/*", "crates/services/noko-events", "crates/services/noko-chat", "crates/services/noko-tasks", "crates/services/noko-knowledge", "crates/services/noko-search", "crates/services/noko-modelcatalog", "crates/services/noko-bot", "crates/services/noko-orchestrator", "crates/services/noko-mesh"]
+members = ["crates/foundation/*", "crates/foundation/noko-workspace-hack", "crates/sdk/*", "crates/ai-agents/*", "crates/core/*", "crates/services/noko-sandbox", "crates/services/noko-plugin", "crates/services/noko-publicweb", "crates/services/noko-graphql", "crates/services/noko-server", "crates/services/noko-hook", "crates/services/noko-telemetry", "crates/services/noko-adapter", "crates/tooling/*", "crates/plugins/*/*", "bins/*", "crates/app/*", "crates/tui/*", "crates/desktop/*", "crates/services/noko-events", "crates/services/noko-chat", "crates/services/noko-tasks", "crates/services/noko-knowledge", "crates/services/noko-search", "crates/services/noko-modelcatalog", "crates/services/noko-bot", "crates/services/noko-orchestrator", "crates/services/noko-mesh"]
 default-members = [
     ".",
     "crates/foundation/noko-buildinfo",
@@ -96,7 +96,7 @@ fancy-regex = { version = "=0.20.2" }
 regex = { version = "=1.13.2" }
 regex-syntax = { version = "=0.8.12" }
 ring = { version = "=0.17.14" }
-rusqlite = { version = "=0.43.0", features = ["bundled", "modern_sqlite", "backup", "functions", "vtab", "serialize"] }
+rusqlite = { version = "=0.43.0", features = ["bundled", "modern_sqlite", "backup", "functions", "vtab", "serialize", "hooks"] }
 sqlite-plugin = { version = "=0.11.0", default-features = false, features = ["static"] }
 bindgen = { version = "=0.72.1", default-features = false, features = ["runtime"] }
 nix = { version = "=0.28.0", default-features = false, features = ["fs"] }

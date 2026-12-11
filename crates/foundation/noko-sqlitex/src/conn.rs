@@ -1,4 +1,4 @@
-use crate::{OpenMode, SqliteOptions, SqlitexError, cancel::CancelWatcher, probe_features};
+use crate::{OpenMode, SqliteOptions, SqlitexError, cancel::CancelWatcher, verify_features};
 use rusqlite::{Connection, OpenFlags, Params, Row, Statement, Transaction, TransactionBehavior};
 use std::{
     path::Path,
@@ -45,6 +45,13 @@ impl Txn<'_> {
         check_cancel(&self.cancel)?;
         self.inner
             .prepare(sql)
+            .map_err(|e| map_error(e, &self.cancel))
+    }
+    /// Prepares a cached statement after checking for cancellation.
+    pub fn prepare_cached(&self, sql: &str) -> Result<rusqlite::CachedStatement<'_>, SqlitexError> {
+        check_cancel(&self.cancel)?;
+        self.inner
+            .prepare_cached(sql)
             .map_err(|e| map_error(e, &self.cancel))
     }
 }
@@ -160,7 +167,8 @@ impl Database {
             self.conn.pragma_update(None, "synchronous", "NORMAL")?;
         }
         install_busy_handler(&mut self.conn, opts, &self.cancel)?;
-        probe_features(&self.conn, opts.require_jsonb, opts.require_fts5)?;
+        check_cancel(&self.cancel)?;
+        verify_features(&self.conn, opts.require_jsonb, opts.require_fts5)?;
         if let Some(hook) = &opts.after_open {
             hook(&self.conn)?;
         }
@@ -227,6 +235,7 @@ impl Database {
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
+    /// Callers must not replace the progress or busy handler, as doing so disables cancellation.
     pub fn connection_mut(&mut self) -> &mut Connection {
         &mut self.conn
     }
@@ -248,6 +257,12 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), SqlitexError> {
     } else {
         Ok(())
     }
+}
+
+fn busy_backoff(count: i32, remaining: Duration) -> Duration {
+    Duration::from_millis(1_u64 << count.clamp(0, 5))
+        .min(Duration::from_millis(25))
+        .min(remaining)
 }
 
 fn install_busy_handler(
@@ -273,7 +288,7 @@ fn install_busy_handler(
         if remaining.is_zero() {
             return false;
         }
-        thread::sleep(Duration::from_millis(25).min(remaining));
+        thread::sleep(busy_backoff(count, remaining));
         !cancel.is_cancelled()
     }))?;
     Ok(())
@@ -343,5 +358,26 @@ fn admit(conn: &Connection, max: u32, cancel: &CancellationToken) -> Result<(), 
         })
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_backoff_sequence() {
+        let delays: Vec<_> = (0..=7)
+            .map(|count| busy_backoff(count, Duration::from_secs(1)).as_millis())
+            .collect();
+        assert_eq!(delays, [1, 2, 4, 8, 16, 25, 25, 25]);
+        assert_eq!(
+            busy_backoff(4, Duration::from_millis(3)),
+            Duration::from_millis(3)
+        );
+        assert_eq!(
+            busy_backoff(-1, Duration::from_secs(1)),
+            Duration::from_millis(1)
+        );
     }
 }

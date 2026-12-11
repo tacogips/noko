@@ -113,7 +113,7 @@ async fn socket_handoff_delivers_canonical_redacted_content() {
     let clock = Arc::new(noko_clock::SystemClock);
     let db =
         noko_orchestrator::db::open(&root.join("bot/orchestrator.sqlite"), clock.as_ref()).unwrap();
-    let store = noko_orchestrator::knowledge_bot::ResearchThreadStore::new(
+    let store = noko_orchestrator::research::ResearchThreadStore::new(
         db,
         clock,
         noko_redact::Redactor::new(),
@@ -123,7 +123,7 @@ async fn socket_handoff_delivers_canonical_redacted_content() {
     store
         .append(
             thread,
-            noko_orchestrator::knowledge_bot::TurnRole::User,
+            noko_orchestrator::research::TurnRole::User,
             "hello synthetic-secret",
             &[],
             None,
@@ -235,7 +235,7 @@ for line in sys.stdin:
     let clock = Arc::new(noko_clock::SystemClock);
     let db =
         noko_orchestrator::db::open(&root.join("bot/orchestrator.sqlite"), clock.as_ref()).unwrap();
-    let store = noko_orchestrator::knowledge_bot::ResearchThreadStore::new(
+    let store = noko_orchestrator::research::ResearchThreadStore::new(
         db,
         clock.clone(),
         noko_redact::Redactor::new(),
@@ -247,7 +247,7 @@ for line in sys.stdin:
     store
         .append(
             thread,
-            noko_orchestrator::knowledge_bot::TurnRole::User,
+            noko_orchestrator::research::TurnRole::User,
             "hello synthetic-secret",
             &[],
             None,

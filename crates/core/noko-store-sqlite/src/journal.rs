@@ -17,32 +17,39 @@ CREATE TRIGGER IF NOT EXISTS workflow_local_fanout_delete AFTER DELETE ON workfl
 CREATE TABLE IF NOT EXISTS workflow_local_fanout_children (
   invocation_key TEXT PRIMARY KEY, parent_session_id TEXT NOT NULL, initial_json TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS workflow_local_fanout_children_by_parent ON workflow_local_fanout_children(parent_session_id);
 CREATE TRIGGER IF NOT EXISTS workflow_local_fanout_children_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_local_fanout_children WHERE parent_session_id=OLD.session_id; END;
 CREATE TABLE IF NOT EXISTS workflow_local_fanout_child_claims (
   child_session_id TEXT PRIMARY KEY, parent_session_id TEXT NOT NULL,
   parent_owner TEXT NOT NULL, parent_generation TEXT NOT NULL, parent_execution TEXT NOT NULL,
   child_generation TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS workflow_local_fanout_child_claims_by_parent ON workflow_local_fanout_child_claims(parent_session_id);
 CREATE TRIGGER IF NOT EXISTS workflow_local_fanout_child_claims_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_local_fanout_child_claims WHERE child_session_id=OLD.session_id OR parent_session_id=OLD.session_id; END;
 CREATE TABLE IF NOT EXISTS workflow_local_fanout_branches (
   invocation_key TEXT PRIMARY KEY, parent_session_id TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS workflow_local_fanout_branches_by_parent ON workflow_local_fanout_branches(parent_session_id);
 CREATE TRIGGER IF NOT EXISTS workflow_local_fanout_branch_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_local_fanout_branches WHERE parent_session_id=OLD.session_id; END;
 CREATE TABLE IF NOT EXISTS workflow_fanout_joins (
   workflow_id TEXT NOT NULL, parent_session_id TEXT NOT NULL, source_execution_id TEXT NOT NULL,
   group_id TEXT NOT NULL, wave_json TEXT NOT NULL, join_json TEXT,
   PRIMARY KEY(workflow_id, parent_session_id, source_execution_id, group_id)
 );
+CREATE INDEX IF NOT EXISTS workflow_fanout_joins_by_parent ON workflow_fanout_joins(parent_session_id);
 CREATE TRIGGER IF NOT EXISTS workflow_fanout_join_delete AFTER DELETE ON workflow_runtime_snapshots BEGIN DELETE FROM workflow_fanout_joins WHERE parent_session_id=OLD.session_id; END;
 CREATE TABLE IF NOT EXISTS workflow_nested_invocations (
   invocation_key TEXT PRIMARY KEY, parent_session_id TEXT NOT NULL,
   child_session_id TEXT NOT NULL, entry_json TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS workflow_nested_invocations_by_parent ON workflow_nested_invocations(parent_session_id, invocation_key);
+CREATE INDEX IF NOT EXISTS workflow_nested_invocations_by_child ON workflow_nested_invocations(child_session_id);
 CREATE TABLE IF NOT EXISTS workflow_nested_invocation_refs (
   invocation_key TEXT NOT NULL, root_session_id TEXT NOT NULL,
   payload_sha256 TEXT NOT NULL, role TEXT NOT NULL,
   PRIMARY KEY(invocation_key, role)
 );
+CREATE INDEX IF NOT EXISTS workflow_nested_invocation_refs_by_payload ON workflow_nested_invocation_refs(root_session_id, payload_sha256);
 ";
 
 fn backend(error: impl std::fmt::Display) -> StoreError {
@@ -246,7 +253,7 @@ pub fn list_by_parent(
     tx: &Tx<'_>,
     parent: &SessionId,
 ) -> Result<Vec<NestedInvocation>, StoreError> {
-    let mut stmt = tx.connection().prepare("SELECT entry_json FROM workflow_nested_invocations WHERE parent_session_id=?1 ORDER BY invocation_key").map_err(backend)?;
+    let mut stmt = tx.connection().prepare_cached("SELECT entry_json FROM workflow_nested_invocations WHERE parent_session_id=?1 ORDER BY invocation_key").map_err(backend)?;
     let rows = stmt
         .query_map([parent.as_str()], |row| row.get::<_, String>(0))
         .map_err(backend)?;
@@ -259,7 +266,7 @@ pub fn list_child_session_ids(
     tx: &Tx<'_>,
     parent: &SessionId,
 ) -> Result<Vec<SessionId>, StoreError> {
-    let mut stmt = tx.connection().prepare("SELECT DISTINCT child_session_id FROM workflow_nested_invocations WHERE parent_session_id=?1 ORDER BY child_session_id").map_err(backend)?;
+    let mut stmt = tx.connection().prepare_cached("SELECT DISTINCT child_session_id FROM workflow_nested_invocations WHERE parent_session_id=?1 ORDER BY child_session_id").map_err(backend)?;
     let rows = stmt
         .query_map([parent.as_str()], |row| row.get::<_, String>(0))
         .map_err(backend)?;

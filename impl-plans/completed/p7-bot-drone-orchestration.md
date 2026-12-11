@@ -2,7 +2,7 @@
 
 **Status**: Completed (core BD1-BD8; BD9a-c library complete, production enablement deferred)
 **Deferred to 1.1**: BD9 autonomous pools production enablement and the remaining BD9a-c test/Lean-replay coverage (D-P7-BD9-DEFER, D-OWNER-1.0-RESOLUTIONS item 2; enabled pools return AUTONOMY_NOT_AVAILABLE in 1.0)
-**Design Reference**: [design-bot-drone-orchestration.md](../../design-docs/specs/design-bot-drone-orchestration.md) (§§1–8, 10), [design-node-stall-recovery.md](../../design-docs/specs/design-node-stall-recovery.md), [decisions.md](../../design-docs/specs/decisions.md) (`D17`, `D18`, `D19`, `D21`, `D24`, `D25`, `D26`, `D27`, `D29`, `D30`)
+**Design Reference**: [design-bot-drone-orchestration.md](../../design-docs/specs/design-bot-drone-orchestration.md) (§§1–8, 10), [design-node-stall-recovery.md](../../design-docs/specs/design-node-stall-recovery.md), [decisions.md](../../design-docs/specs/decisions.md) (`D17`, `D18`, `D19`, `D21`, `D24`, `D25`, `D26`, `D27`, `D29`, `D38`)
 **Created**: 2026-12-01
 **Last Updated**: 2026-12-11
 
@@ -13,7 +13,7 @@
 **Source**: `design-docs/specs/design-bot-drone-orchestration.md` (§§1.3, 4, 5, 6)
 
 ### Summary
-Implement the **Single-Bot-Per-Instance (`D30`)** orchestration layer (replacing legacy `noko-ask`, flat multi-bot records, and the retired `MainBot`/`KnowledgeBot` two-bot split per `D25`/`D30`):
+Implement the **Single-Bot-Per-Instance (`D38`)** orchestration layer (replacing legacy `noko-ask`, flat multi-bot records, and the retired `MainBot`/`KnowledgeBot` two-bot split per `D25`/`D38`):
 - **Per-Instance `Bot` (`MainBot`)**: Exactly 1 human-facing Bot per `noko` instance, realized as a workflow instance with Persona and rolling `BotSessionEpoch` over 3-tier `noko-memory`. Split into a deterministic non-LLM Rust control plane (answers, cancels, status, direct output streaming) + async LLM routing queue handling both task orchestration (`noko send`) and knowledge/research (`noko research`, `kaiba` RAG, `monja` tasks).
 - **Execution & Read-Only Research Drones (`DroneMonitorTask`)**: 3-tier workflow resolution (Registered -> Parameterized Archetype -> Governed Dynamic Generation), read-only Research Drones with `kaiba` `chat-log` archival & category distillation, `DroneOutputRef` zero-context-bloat delivery + Drone-to-Drone `previous_output_refs` handoff, isolated git worktree execution for mutating Drones, and per-Drone Tokio `JoinSet` monitors unified with D18 stall recovery and alert coalescing.
 
@@ -31,7 +31,7 @@ Implement the **Single-Bot-Per-Instance (`D30`)** orchestration layer (replacing
 | BD2 (P7-E21) | Per-Drone async `DroneMonitorTask` (`JoinSet`), D18 integration, escalation & coalescer | BD1, `noko-runner`, `noko-observe` | No | NOT_STARTED |
 | BD3 (P7-E20) | 3-tier workflow resolver (Registered -> Archetype -> Governed Dynamic Gen + D24 gate) | `noko-workflow`, `noko-registry`, `noko-sandbox` | Yes | NOT_STARTED |
 | BD4 (P7-E30/P7-E40/P7-E45) | `MainBot` control plane + async LLM router + Persona + rolling `BotSessionEpoch` | BD1–BD3, `noko-memory`, `noko-tasks` | No | NOT_STARTED |
-| BD5 (P7-E31/P7-E41) | Read-only Research Drones, `kaiba`/`monja` RAG tooling & distillation (owned by single per-instance Bot per `D30`) | BD1–BD2, `noko-knowledge`, `noko-tasks` | Yes | NOT_STARTED |
+| BD5 (P7-E31/P7-E41) | Read-only Research Drones, `kaiba`/`monja` RAG tooling & distillation (owned by single per-instance Bot per `D38`) | BD1–BD2, `noko-knowledge`, `noko-tasks` | Yes | NOT_STARTED |
 | BD6 (P7-E13) | Isolated git worktree manager for concurrent mutating `GitRepo` Drones | `noko-procrun`, `noko-fsafe` | Yes | NOT_STARTED |
 | BD7 (P7-E52) | `noko-modelcatalog` (retained from legacy plan) & end-to-end orchestration tests | BD4–BD6 | No | NOT_STARTED |
 | BD8 | `serve`-only ephemeral Monitor Workflow Instance (`D27`, configurable interval default 15m, session intervention, handover restart with redacted logs, auto-cleanup & recreation on forced resume) — final wave | BD2, BD4 | Yes | DONE |
@@ -105,7 +105,7 @@ pub enum ResolvedDroneWorkflow {
 }
 ```
 
-### 3. Single Per-Instance Bot Control Plane (`D30`)
+### 3. Single Per-Instance Bot Control Plane (`D38`)
 
 ```rust
 pub enum SendOutcome {

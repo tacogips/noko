@@ -67,13 +67,7 @@ pub(crate) fn draw<B: Backend>(
                 body[0],
             );
             match shell.view {
-                0 => {
-                    let mut chat = shell.chat.clone();
-                    if !shell.portal_open {
-                        chat.portal = None;
-                    }
-                    crate::views::bot_chat::render(frame, body[1], &chat);
-                }
+                0 => crate::views::bot_chat::render(frame, body[1], &shell.chat),
                 1 => match &shell.host_drones {
                     Some(snapshot) => {
                         let mut lines = snapshot

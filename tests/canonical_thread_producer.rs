@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use noko_orchestrator::{
     db,
-    knowledge_bot::{ResearchThreadStore, TurnRole},
+    research::{ResearchThreadStore, TurnRole},
 };
 use noko_redact::Redactor;
 use noko_tui::{

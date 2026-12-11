@@ -95,7 +95,7 @@ fn second_host_gets_none() {
 }
 
 #[test]
-fn bots_ensured_on_acquire() {
+fn only_main_bot_ensured_on_acquire() {
     let root = tempfile::tempdir().unwrap();
     let root_path = root.path().canonicalize().unwrap();
     let _host = BotHostLease::try_acquire(root_path.as_path())
@@ -104,9 +104,43 @@ fn bots_ensured_on_acquire() {
     let clock = Arc::new(SystemClock);
     let db = noko_bot::schema::open(&root_path.as_path().join("bot/bot.sqlite"), clock.as_ref())
         .unwrap();
+    let count: i64 = db
+        .connection()
+        .query_row("SELECT COUNT(*) FROM bots", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
     let bots = SqliteBotStore::new(db, clock);
     assert!(bots.get_by_kind(BotKind::Main).unwrap().is_some());
-    assert!(bots.get_by_kind(BotKind::Knowledge).unwrap().is_some());
+}
+
+#[test]
+fn legacy_knowledge_bot_row_does_not_block_acquire() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    let path = root_path.join("bot/bot.sqlite");
+    let clock = Arc::new(SystemClock);
+    let db = noko_bot::schema::open(&path, clock.as_ref()).unwrap();
+    let legacy_id = uuid::Uuid::now_v7().to_string();
+    db.connection().execute(
+        "INSERT INTO bots(id,kind,slug,persona_name,paused,created_at) VALUES (?1,'knowledge','knowledge','knowledge',0,0)",
+        [&legacy_id],
+    ).unwrap();
+    drop(db);
+    let _host = BotHostLease::try_acquire(&root_path).unwrap().unwrap();
+    let db = noko_bot::schema::open(&path, clock.as_ref()).unwrap();
+    let count: i64 = db.connection().query_row(
+        "SELECT COUNT(*) FROM bots WHERE id=?1 AND kind='knowledge' AND slug='knowledge' AND persona_name='knowledge' AND paused=0 AND created_at=0",
+        [&legacy_id], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(count, 1);
+    let bots = SqliteBotStore::new(db, clock.clone());
+    let main = bots.get_by_kind(BotKind::Main).unwrap().unwrap();
+    let epochs = SqliteEpochStore::new(
+        noko_bot::schema::open(&path, clock.as_ref()).unwrap(),
+        clock,
+        Redactor::new(),
+    );
+    assert!(epochs.current(main.id).unwrap().is_some());
 }
 
 #[test]

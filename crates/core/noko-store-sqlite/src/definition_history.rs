@@ -87,7 +87,7 @@ pub fn audit_records(
         return Err(invalid("audit limit exceeds maximum"));
     }
     ensure_lifecycle(tx)?;
-    let mut statement = tx.connection().prepare(
+    let mut statement = tx.connection().prepare_cached(
         "SELECT a.id, a.version_id, a.actor, a.reason, a.operation, a.created_at, EXISTS(SELECT 1 FROM definition_version_owners o WHERE o.version_id=a.version_id AND o.name=a.name) FROM definition_audit a WHERE a.name=?1 ORDER BY a.id DESC LIMIT ?2"
     ).map_err(db)?;
     let rows = statement
@@ -182,7 +182,7 @@ pub fn remove_owned_versions(
         }
         let mut stmt = tx
             .connection()
-            .prepare("SELECT id FROM definition_versions")
+            .prepare_cached("SELECT id FROM definition_versions")
             .map_err(db)?;
         let all = stmt
             .query_map([], |row| row.get::<_, i64>(0))
@@ -216,7 +216,7 @@ pub fn history_with_redo(tx: &Tx<'_>, name: &str) -> Result<(Vec<VersionId>, usi
 pub fn pinned_for(tx: &Tx<'_>, name: &str) -> Result<BTreeSet<VersionId>, StoreError> {
     let mut stmt = tx
         .connection()
-        .prepare("SELECT DISTINCT version_id FROM definition_pins")
+        .prepare_cached("SELECT DISTINCT version_id FROM definition_pins")
         .map_err(db)?;
     let ids = stmt
         .query_map([], |row| row.get::<_, i64>(0))
@@ -352,7 +352,9 @@ fn associate(tx: &Tx<'_>, name: &str, version: VersionId) -> Result<(), StoreErr
 fn verified_redo(tx: &Tx<'_>, name: &str) -> Result<Vec<VersionId>, StoreError> {
     let mut stmt = tx
         .connection()
-        .prepare("SELECT version_id FROM definition_redo WHERE name=?1 ORDER BY position DESC")
+        .prepare_cached(
+            "SELECT version_id FROM definition_redo WHERE name=?1 ORDER BY position DESC",
+        )
         .map_err(db)?;
     let ids = stmt
         .query_map([name], |row| row.get::<_, i64>(0))
@@ -702,7 +704,7 @@ pub fn diff(tx: &Tx<'_>, left: VersionId, right: VersionId) -> Result<Vec<JsonCh
 fn bump_all_revisions(tx: &Tx<'_>) -> Result<(), StoreError> {
     let mut stmt = tx
         .connection()
-        .prepare("SELECT name FROM definition_heads")
+        .prepare_cached("SELECT name FROM definition_heads")
         .map_err(db)?;
     let names = stmt
         .query_map([], |row| row.get::<_, String>(0))
@@ -767,7 +769,7 @@ fn retain_versions_inner(tx: &Tx<'_>, requested: &[VersionId]) -> Result<usize, 
         "SELECT version_id FROM definition_pins",
         "SELECT version_id FROM definition_source_baselines",
     ] {
-        let mut stmt = conn.prepare(sql).map_err(db)?;
+        let mut stmt = conn.prepare_cached(sql).map_err(db)?;
         let rows = stmt.query_map([], |r| r.get::<_, i64>(0)).map_err(db)?;
         for row in rows {
             keep.insert(row.map_err(db)?);
@@ -777,7 +779,7 @@ fn retain_versions_inner(tx: &Tx<'_>, requested: &[VersionId]) -> Result<usize, 
         reconstruct(tx, *id)?;
     }
     let mut stmt = conn
-        .prepare("SELECT id,parent_id FROM definition_versions")
+        .prepare_cached("SELECT id,parent_id FROM definition_versions")
         .map_err(db)?;
     let rows = stmt
         .query_map([], |r| {
@@ -835,7 +837,7 @@ fn retain_versions_inner(tx: &Tx<'_>, requested: &[VersionId]) -> Result<usize, 
 pub fn apply_retention(tx: &Tx<'_>, count: usize) -> Result<usize, StoreError> {
     let mut stmt = tx
         .connection()
-        .prepare("SELECT id FROM definition_versions ORDER BY id DESC LIMIT ?1")
+        .prepare_cached("SELECT id FROM definition_versions ORDER BY id DESC LIMIT ?1")
         .map_err(db)?;
     let limit = i64::try_from(count).map_err(db)?;
     let ids = stmt

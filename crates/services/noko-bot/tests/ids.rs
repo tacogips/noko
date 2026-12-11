@@ -19,10 +19,9 @@ fn bot_ids_roundtrip_and_reject_invalid() {
         assert!(s.parse::<MemoryPartition>().is_err());
     }
     assert!(serde_json::from_str::<MemoryPartition>("\"topic--bad\"").is_err());
-    assert_eq!(
-        "knowledge".parse::<BotKind>().unwrap().to_string(),
-        "knowledge"
-    );
+    assert_eq!("main".parse::<BotKind>().unwrap().to_string(), "main");
+    assert!("knowledge".parse::<BotKind>().is_err());
+    assert!(serde_json::from_str::<BotKind>("\"knowledge\"").is_err());
     assert!(
         "00000000-0000-7000-0000-000000000000"
             .parse::<BotId>()

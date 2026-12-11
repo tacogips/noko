@@ -49,7 +49,7 @@ pub enum AskError {
 }
 
 /// Retrieval, redaction and answer generation over the local stores.
-pub struct KnowledgeBot<'a> {
+pub struct ResearchEngine<'a> {
     pub threads: &'a ResearchThreadStore,
     pub search: &'a SearchIndex,
     pub tasks: &'a dyn TaskStore,
@@ -58,7 +58,7 @@ pub struct KnowledgeBot<'a> {
     pub redactor: Redactor,
     pub drones: Option<&'a ResearchDrones>,
 }
-impl KnowledgeBot<'_> {
+impl ResearchEngine<'_> {
     /// Create a handoff reference without generating an answer.
     pub fn handoff(&self, topic: &TopicId, question: &str) -> Result<ThreadRef, AskError> {
         let thread = self.threads.create(topic)?;
