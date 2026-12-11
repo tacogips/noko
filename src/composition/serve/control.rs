@@ -110,7 +110,7 @@ async fn connection_observed<F, Fut, O>(
         };
         let task = dispatch(line);
         tokio::pin!(task);
-        let response = loop {
+        let mut response = loop {
             let limit = (MAX_LINE - buffered.len()).min(chunk.len());
             tokio::select! {
                 () = cancel.cancelled() => return,
@@ -127,6 +127,7 @@ async fn connection_observed<F, Fut, O>(
                 },
             }
         };
+        response.sort_all_objects();
         let mut bytes = match serde_json::to_vec(&response) {
             Ok(bytes) => bytes,
             Err(_) => return,

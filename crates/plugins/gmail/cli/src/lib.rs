@@ -308,7 +308,10 @@ where
         Ok(runtime) => runtime,
         Err(_) => return (6, "Could not initialize Gmail operations".into()),
     };
-    let result = runtime.execute(&source, prepared.variables()).await;
+    let mut result = runtime.execute(&source, prepared.variables()).await;
+    if let Some(data) = &mut result.data {
+        data.sort_all_objects();
+    }
     let status = u8::try_from(result.exit_code).unwrap_or(6);
     match serde_json::to_string(&result) {
         Ok(output) => scrub_output(&output, status, &redactor),

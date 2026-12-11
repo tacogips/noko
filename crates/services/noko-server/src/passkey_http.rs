@@ -386,7 +386,8 @@ fn reply(value: Value) -> Response {
 fn failure(status: StatusCode, code: &str) -> Response {
     response(status, json!({"error":{"code":code,"message":code}}))
 }
-fn response(status: StatusCode, value: Value) -> Response {
+fn response(status: StatusCode, mut value: Value) -> Response {
+    value.sort_all_objects();
     let mut response = Response::new(Body::from(value.to_string()));
     *response.status_mut() = status;
     response.headers_mut().insert(

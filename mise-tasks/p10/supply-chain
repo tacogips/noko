@@ -5,7 +5,7 @@ status=0
 CARGO_TERM_QUIET=true mise run audit || status=1
 # Apply the release-units triage table's acceptance rules to every deny ignore.
 CARGO_TERM_QUIET=true python3 - <<'PY' || status=1
-import datetime, json, re, subprocess, sys
+import datetime, json, re, shutil, subprocess, sys, tempfile
 
 def fail(message):
     print('triage: ' + message, file=sys.stderr)
@@ -34,8 +34,15 @@ try:
             rows.append(cells)
     if not header:
         fail('triage header missing')
-    result = subprocess.run(['cargo', 'audit', '--json', '--no-fetch'], capture_output=True, text=True)
+    lockfile = os.path.abspath('Cargo.lock')
+    cargo = shutil.which('cargo')
+    if not cargo:
+        fail('cargo executable not found')
+    with tempfile.TemporaryDirectory() as directory:
+        result = subprocess.run([cargo, 'audit', '--json', '--no-fetch', '--file', lockfile], cwd=directory, capture_output=True, text=True)
     audit = json.loads(result.stdout)
+    if 'settings' not in audit or audit['settings'].get('ignore') != []:
+        fail('audit settings missing or ignore list is non-empty')
     if audit.get('error') or audit.get('errors'):
         fail('audit scanner error')
     vulnerabilities = audit['vulnerabilities']['list']

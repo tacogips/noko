@@ -100,7 +100,8 @@ impl GenerationJournalStore {
             if sidecar != format!("{}\n", hash(&bytes)).as_bytes() {
                 return Err(JournalError::Invalid);
             }
-            let record: Value = serde_json::from_slice(&bytes)?;
+            let mut record: Value = serde_json::from_slice(&bytes)?;
+            record.sort_all_objects();
             let (text, current_phase) = phase(&record).ok_or(JournalError::Invalid)?;
             if serde_json::to_vec(&record)? != bytes
                 || name != format!("{:08}-{text}", records.len() + 1)
@@ -138,7 +139,9 @@ impl GenerationJournalStore {
         {
             return Err(JournalError::Invalid);
         }
-        let bytes = serde_json::to_vec(record)?;
+        let mut canonical = record.clone();
+        canonical.sort_all_objects();
+        let bytes = serde_json::to_vec(&canonical)?;
         let temporary = format!(".tmp-{}", uuid::Uuid::new_v4());
         self.root.mkdir_at(&temporary, 0o755)?;
         let stage = self.root.open_dir(&temporary)?;
@@ -161,5 +164,27 @@ impl GenerationJournalStore {
             .rename_exclusive(&temporary, &format!("{:08}-{name}", chain.len() + 1))?;
         self.root.sync_dir(SyncMode::StandardFsync)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+    #[test]
+    fn journal_record_uses_feature_off_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::open(&dir.path().canonicalize().unwrap(), true, None).unwrap();
+        let store = GenerationJournalStore::new(root);
+        let value: Value = serde_json::from_str(
+            r#"{"phase":"preparing","verification":null,"diagnostics":[],"nested":{"z":1,"a":2}}"#,
+        )
+        .unwrap();
+        store.append(&value, || Ok(())).unwrap();
+        let bytes = std::fs::read(dir.path().join("00000001-preparing/record.json")).unwrap();
+        assert_eq!(
+            bytes,
+            br#"{"diagnostics":[],"nested":{"a":2,"z":1},"phase":"preparing","verification":null}"#
+        );
+        assert_eq!(store.read().unwrap(), vec![value]);
     }
 }

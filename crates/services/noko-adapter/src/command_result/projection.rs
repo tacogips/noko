@@ -1,7 +1,14 @@
 use noko_session::outputschema::{ValidationStatus, ValidatorOptions, validate_output};
 use serde_json::{Map, Value, json};
 
-pub(super) fn project(value: &Value, schema: &Value, depth: usize) -> Option<Value> {
+/// Project `value` and encode it with sorted keys.
+pub(super) fn project_text(value: &Value, schema: &Value) -> Option<String> {
+    let mut selected = project(value, schema, 0)?;
+    selected.sort_all_objects();
+    serde_json::to_string(&selected).ok()
+}
+
+fn project(value: &Value, schema: &Value, depth: usize) -> Option<Value> {
     if depth > 16 {
         return None;
     }
@@ -43,4 +50,21 @@ pub(super) fn project(value: &Value, schema: &Value, depth: usize) -> Option<Val
     .ok()?
         == ValidationStatus::Accepted)
         .then_some(selected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_text_has_sorted_keys() {
+        let schema = json!({"type": "object", "properties": {
+            "z": {"type": "integer"},
+            "a": {"type": "object", "properties": {"y": {"type": "integer"}, "b": {"type": "integer"}}}
+        }});
+        assert_eq!(
+            project_text(&json!({"z": 1, "a": {"y": 2, "b": 3}}), &schema).unwrap(),
+            r#"{"a":{"b":3,"y":2},"z":1}"#
+        );
+    }
 }

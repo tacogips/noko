@@ -118,12 +118,17 @@ pub fn scan(args: &[String]) -> Result<Arguments, &'static str> {
 
 /// Construct the common success envelope.
 pub fn success(data: serde_json::Value, paging: Option<serde_json::Value>) -> serde_json::Value {
-    serde_json::json!({"ok": true, "data": data, "paging": paging})
+    sorted(serde_json::json!({"ok": true, "data": data, "paging": paging}))
 }
 
 /// Construct the common error envelope.
 pub fn error(code: &str, message: &str) -> serde_json::Value {
-    serde_json::json!({"ok": false, "error": {"code": code, "message": message}})
+    sorted(serde_json::json!({"ok": false, "error": {"code": code, "message": message}}))
+}
+
+fn sorted(mut value: serde_json::Value) -> serde_json::Value {
+    value.sort_all_objects();
+    value
 }
 
 /// Read and validate configuration, using only the supplied environment map.
@@ -207,6 +212,17 @@ pub async fn resolve_secret(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn envelopes_print_sorted_keys() {
+        assert_eq!(
+            success(serde_json::json!({"z": 1, "a": {"y": 2, "b": 3}}), None).to_string(),
+            r#"{"data":{"a":{"b":3,"y":2},"z":1},"ok":true,"paging":null}"#
+        );
+        assert_eq!(
+            error("CODE", "text").to_string(),
+            r#"{"error":{"code":"CODE","message":"text"},"ok":false}"#
+        );
+    }
     #[test]
     fn scanner_rejects_duplicate_and_unsafe_options() {
         let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();

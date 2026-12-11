@@ -89,7 +89,11 @@ fn bounded_seen_date_fixtures(v: &Value) -> Result<Value, AdapterError> {
     let remaining = state["seen"]
         .as_object()
         .ok_or_else(|| AdapterError::Rust("seen state is not an object".into()))?;
-    Ok(json!(remaining.keys().collect::<Vec<_>>()))
+    let mut keys: Vec<_> = remaining.keys().collect();
+    // Sort explicitly so the replay does not depend on serde_json map ordering
+    // (preserve_order is unified in when GPUI crates share the build).
+    keys.sort_unstable();
+    Ok(json!(keys))
 }
 
 // Restrict replay to unique lowercase ASCII keys and entries without dates;
@@ -117,7 +121,11 @@ fn bounded_seen_no_dates(v: &Value) -> Result<Value, AdapterError> {
     let remaining = state["seen"]
         .as_object()
         .ok_or_else(|| AdapterError::Rust("seen state is not an object".into()))?;
-    Ok(json!(remaining.keys().collect::<Vec<_>>()))
+    let mut keys: Vec<_> = remaining.keys().collect();
+    // Sort explicitly so the replay does not depend on serde_json map ordering
+    // (preserve_order is unified in when GPUI crates share the build).
+    keys.sort_unstable();
+    Ok(json!(keys))
 }
 
 fn authorize(v: &Value) -> Result<Value, AdapterError> {

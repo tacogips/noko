@@ -6,6 +6,12 @@ use noko_registry::{
 };
 use std::{collections::BTreeSet, fmt::Write, path::PathBuf, sync::Mutex};
 
+fn sorted_json_bytes(value: &serde_json::Value) -> Result<Vec<u8>, serde_json::Error> {
+    let mut sorted = value.clone();
+    sorted.sort_all_objects();
+    serde_json::to_vec(&sorted)
+}
+
 /// Workflow discovery using the same catalog roots and selection rules as local runs.
 pub struct CompositionWorkflowCatalog {
     catalog: Catalog,
@@ -85,7 +91,7 @@ impl CompositionWorkflowCatalog {
             return None;
         }
         let definition = serde_json::to_value(bundle.workflow).ok()?;
-        let bytes = serde_json::to_vec(&definition).ok()?;
+        let bytes = sorted_json_bytes(&definition).ok()?;
         let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
         let mut hash = String::with_capacity(64);
         for byte in digest.as_ref() {
@@ -212,6 +218,8 @@ fn materialize_bound_agents(
             .create_new(true)
             .open(directory.join(&filename))
             .map_err(|e| e.to_string())?;
+        let mut agent = serde_json::Value::Object(agent);
+        agent.sort_all_objects();
         serde_json::to_writer(file, &agent).map_err(|e| e.to_string())?;
         *node = serde_json::json!({"id": id, "nodeFile": filename});
     }
@@ -226,3 +234,33 @@ pub mod readonly_host;
 mod turn;
 pub mod worker;
 pub use turn::{CompositionTurnRunner, parse_turn_output};
+
+#[cfg(test)]
+mod sorted_json_bytes_tests {
+    #[test]
+    fn materialized_agent_bytes_sort_nested_objects() {
+        let temp = tempfile::tempdir().unwrap();
+        let definition: serde_json::Value =
+            serde_json::from_str(r#"{"nodes":[{"id":"n","kind":"agent","config":{"z":1,"a":2}}]}"#)
+                .unwrap();
+        let payloads = noko_workflow::validate::NodePayloads::from([(
+            noko_workflow::model::NodeId::new("n").unwrap(),
+            serde_json::json!({}),
+        )]);
+        super::materialize_bound_agents(temp.path(), &definition, &payloads, None).unwrap();
+        assert_eq!(
+            std::fs::read(temp.path().join("bound-agent-0.json")).unwrap(),
+            br#"{"config":{"a":2,"z":1},"nodeType":"agent"}"#
+        );
+    }
+
+    #[test]
+    fn sorted_json_bytes_sort_nested_objects() {
+        let value: serde_json::Value =
+            serde_json::from_str(r#"{"z":{"b":1,"a":2},"a":0}"#).unwrap();
+        assert_eq!(
+            super::sorted_json_bytes(&value).unwrap(),
+            br#"{"a":0,"z":{"a":2,"b":1}}"#
+        );
+    }
+}

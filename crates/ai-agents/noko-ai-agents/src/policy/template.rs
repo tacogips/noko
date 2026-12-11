@@ -48,7 +48,11 @@ pub fn resolve_arguments(
             let end = tail.find("}}").unwrap_or(tail.len());
             match value {
                 Value::String(text) => rendered.push_str(text),
-                _ => rendered.push_str(&value.to_string()),
+                _ => {
+                    let mut value = (**value).clone();
+                    value.sort_all_objects();
+                    rendered.push_str(&value.to_string());
+                }
             }
             remaining = &tail[end + 2..];
         }

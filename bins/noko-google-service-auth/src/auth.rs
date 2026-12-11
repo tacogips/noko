@@ -105,7 +105,9 @@ impl<B: BrowserOpener> TierHandler for AuthHandler<B> {
                             Some((ExternalSource::AccessToken, _)) => ("ACCESS_TOKEN", "CUSTOM"),
                             None => ("STORED_CREDENTIAL", "FILE"),
                         };
-                    return Ok(serde_json::json!({"status":"ok", "credentialType":kind, "persistenceBackend":backend}).to_string());
+                    let mut value = serde_json::json!({"status":"ok", "credentialType":kind, "persistenceBackend":backend});
+                    value.sort_all_objects();
+                    return Ok(value.to_string());
                 }
                 "refresh" => {
                     cli::access_token_with_oauth(

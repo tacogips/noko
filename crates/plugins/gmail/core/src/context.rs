@@ -262,7 +262,8 @@ impl GmailCallContext {
         body: Option<Value>,
     ) -> Result<Value, GmailCallError> {
         let bytes = match body {
-            Some(value) => {
+            Some(mut value) => {
+                value.sort_all_objects();
                 serde_json::to_vec(&value).map_err(|_| GmailCallError::InvalidArgument)?
             }
             None => Vec::new(),
@@ -394,3 +395,33 @@ fn decode(response: GmailResponse) -> Result<Value, GmailCallError> {
 #[cfg(test)]
 #[path = "context_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod json_order_tests {
+    use super::*;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    #[tokio::test]
+    async fn gmail_mutation_sorts_nested_wire_bytes() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let context = GmailCallContext::with_api_base(
+            GmailHttpClient::with_loopback(Duration::from_secs(5), &server.uri()),
+            "synthetic-token".into(),
+            CancellationToken::new(),
+            0,
+            Url::parse(API_BASE).unwrap(),
+        );
+        let body = serde_json::json!({"z":[{"z":1,"a":2}],"a":3});
+        context
+            .mutate_json(Method::POST, &GmailPath::new("drafts").unwrap(), Some(body))
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].body, br#"{"a":3,"z":[{"a":2,"z":1}]}"#);
+    }
+}

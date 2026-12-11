@@ -183,6 +183,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn index_scope_uses_feature_off_digest() {
+        let options = json!({"url":"https://example.com/", "index":{"linkPattern":{"z":1,"a":2}}});
+        assert_eq!(
+            index_scope(&options).unwrap(),
+            "f594d7802a7b03039fb375f18e72c093eba7350cb8fc93e06725e454fb6028c1"
+        );
+    }
+
+    #[test]
     fn compact_state_requires_index_and_preserves_state_and_context() {
         assert!(
             CollectConfig::parse(
@@ -287,7 +296,7 @@ fn index_scope(options: &Value) -> Result<String, CollectError> {
         .get("pageOptions")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let scope = json!({
+    let mut scope = json!({
         "kind": "index", "url": options["url"],
         "timezone": options.get("timezone").unwrap_or(&json!("UTC")),
         "maximum": options.get("maximumItems").unwrap_or(&json!(20)),
@@ -306,6 +315,7 @@ fn index_scope(options: &Value) -> Result<String, CollectError> {
             "metadataOnly": index.get("metadataOnly").unwrap_or(&json!(false)),
             "publicationJSONLDType": index.get("publicationJSONLDType").unwrap_or(&Value::Null)}
     });
+    scope.sort_all_objects();
     let encoded =
         serde_json::to_vec(&scope).map_err(|_| CollectError::InvalidInput("invalid scope"))?;
     let hash = ring::digest::digest(&ring::digest::SHA256, &encoded);

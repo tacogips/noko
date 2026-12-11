@@ -620,3 +620,29 @@ fn private_credential_scan_fails_closed_on_excessive_nesting() {
     output.payload.insert("nested".into(), nested);
     assert!(!privacy::credential_free(&output, &[credential]));
 }
+
+#[test]
+fn embedded_json_is_sorted_and_typed_fields_keep_their_order() {
+    let unsorted = r#"{"z":1,"a":{"y":2,"b":[{"d":3,"c":4}]}}"#;
+    let sorted = r#"{"a":{"b":[{"c":4,"d":3}],"y":2},"z":1}"#;
+    let request = |json: &str, output: &str, node: &str| {
+        format!(
+            r#"{{"version":4,"capabilities":["validation-rejection"],"input":{{"node":{{"id":"fixture","model":"fixture-model","output":{{"jsonSchema":{json},{output}}},{node}}},"promptText":"invented","arguments":{json},"mergedVariables":{json},"agentEnvironment":{{}},"executionIndex":1,"output":{json},"mcpServers":[]}},"supervisorMode":false}}"#
+        )
+    };
+    let input = request(unsorted, r#""zz":1,"aa":2"#, r#""yy":1,"bb":2"#);
+    let expected = request(sorted, r#""aa":2,"zz":1"#, r#""bb":2,"yy":1"#);
+    let encoded = encode_worker_request(&read_worker_request(input.as_bytes()).unwrap()).unwrap();
+    assert_eq!(String::from_utf8(encoded).unwrap(), format!("{expected}\n"));
+
+    for template in [
+        r#"{"version":2,"kind":"event","event":{"provider":"p","eventType":"e","isDelta":false,"usage":JSON,"metadata":JSON,"activity":JSON}}"#,
+        r#"{"version":2,"kind":"result","output":{"provider":"p","model":"m","promptText":"","completionPassed":true,"when":{"always":true},"payload":JSON,"usage":{"providerRaw":JSON}}}"#,
+    ] {
+        let record = decode_record(template.replace("JSON", unsorted).as_bytes(), false).unwrap();
+        assert_eq!(
+            String::from_utf8(encode_record(&record).unwrap()).unwrap(),
+            format!("{}\n", template.replace("JSON", sorted))
+        );
+    }
+}

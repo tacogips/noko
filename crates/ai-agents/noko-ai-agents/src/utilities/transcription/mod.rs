@@ -232,7 +232,9 @@ async fn transcribe_inner(
                 "x-goog-api-key",
                 HeaderValue::from_str(key).map_err(|_| fail(-32602, "invalid credential"))?,
             );
-            let body = serde_json::json!({"contents":[{"parts":[{"inline_data":{"mime_type":req.mime_type,"data":STANDARD.encode(&bytes)}},{"text":instruction}]}]}).to_string().into_bytes();
+            let mut body = serde_json::json!({"contents":[{"parts":[{"inline_data":{"mime_type":req.mime_type,"data":STANDARD.encode(&bytes)}},{"text":instruction}]}]});
+            body.sort_all_objects();
+            let body = body.to_string().into_bytes();
             (
                 format!("models/{model}:generateContent"),
                 "application/json".into(),
@@ -240,7 +242,9 @@ async fn transcribe_inner(
             )
         }
         _ => {
-            let body = serde_json::json!({"model":model,"messages":[{"role":"user","content":[{"type":"text","text":instruction},{"type":"input_audio","input_audio":{"data":STANDARD.encode(&bytes),"format":format}}]}]}).to_string().into_bytes();
+            let mut body = serde_json::json!({"model":model,"messages":[{"role":"user","content":[{"type":"text","text":instruction},{"type":"input_audio","input_audio":{"data":STANDARD.encode(&bytes),"format":format}}]}]});
+            body.sort_all_objects();
+            let body = body.to_string().into_bytes();
             ("chat/completions".into(), "application/json".into(), body)
         }
     };

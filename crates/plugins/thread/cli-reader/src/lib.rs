@@ -95,7 +95,8 @@ async fn run_with_target(args: &[String], env: &EnvMap, target: Target) -> Resul
                     return Err("invalid Threads input".into());
                 }
             }
-            let value = local::webhook_parse(&data).map_err(|e| e.to_string())?;
+            let mut value = local::webhook_parse(&data).map_err(|e| e.to_string())?;
+            value.sort_all_objects();
             safe_json(
                 &serde_json::to_vec(&value).map_err(|_| "invalid Threads input")?,
                 &secret_values,

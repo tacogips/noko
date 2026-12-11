@@ -478,7 +478,9 @@ impl PluginCommand {
                         noko_plugin::registry::PluginSource::Installed => "installed",
                         noko_plugin::registry::PluginSource::Linked => "linked",
                     };
-                    rows.push(serde_json::json!({"name": record.id().to_string(), "version": plugin.manifest().version().to_string(), "state": if record.enabled() { "enabled" } else { "disabled" }, "source": source}));
+                    let mut row = serde_json::json!({"name": record.id().to_string(), "version": plugin.manifest().version().to_string(), "state": if record.enabled() { "enabled" } else { "disabled" }, "source": source});
+                    row.sort_all_objects();
+                    rows.push(row);
                 }
                 println!(
                     "{}",

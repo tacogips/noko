@@ -192,12 +192,18 @@ fn browser_gate_requires_exact_origin_csrf_and_json() {
     );
 }
 #[test]
-fn legacy_riela_headers_are_not_honored() {
-    // A legacy token cannot satisfy the CSRF gate.
+fn legacy_riela_headers_are_accepted_as_aliases() {
     let mut h = headers();
     h.insert("origin", HeaderValue::from_static("http://localhost:8787"));
     h.insert("content-type", HeaderValue::from_static("application/json"));
     h.insert("x-riela-csrf", HeaderValue::from_static("csrf-test"));
+    assert!(
+        admit(&config(), &Method::POST, "/graphql", &h, 0)
+            .unwrap()
+            .browser
+    );
+
+    h.insert("x-riela-csrf", HeaderValue::from_static("wrong"));
     assert_eq!(
         admit(&config(), &Method::POST, "/graphql", &h, 0)
             .err()
@@ -205,18 +211,43 @@ fn legacy_riela_headers_are_not_honored() {
             .code,
         "invalid_csrf"
     );
-    // Nor does it conflict with, or override, the current header.
+    h.insert("x-riela-csrf", HeaderValue::from_static("csrf-test"));
     h.insert("x-noko-csrf", HeaderValue::from_static("csrf-test"));
-    h.insert("x-riela-csrf", HeaderValue::from_static("wrong"));
-    h.append("x-riela-profile", HeaderValue::from_static("one"));
-    h.append("x-riela-profile", HeaderValue::from_static("two"));
-    assert!(admit(&config(), &Method::POST, "/graphql", &h, 0).is_ok());
-    // Legacy headers alone do not mark a request as coming from a browser.
+    assert_eq!(
+        admit(&config(), &Method::POST, "/graphql", &h, 0)
+            .err()
+            .unwrap()
+            .code,
+        "invalid_csrf"
+    );
+
+    h.remove("x-noko-csrf");
+    h.insert("x-noko-profile", HeaderValue::from_static("one"));
+    h.insert("x-riela-profile", HeaderValue::from_static("one"));
+    assert_eq!(
+        admit(&config(), &Method::POST, "/graphql", &h, 0)
+            .err()
+            .unwrap()
+            .code,
+        "invalid_profile"
+    );
+
+    h.remove("x-noko-profile");
+    h.remove("x-riela-profile");
+    h.append("x-riela-csrf", HeaderValue::from_static("csrf-test"));
+    assert_eq!(
+        admit(&config(), &Method::POST, "/graphql", &h, 0)
+            .err()
+            .unwrap()
+            .code,
+        "invalid_csrf"
+    );
+
     for name in ["x-riela-csrf", "x-riela-profile"] {
         let mut h = headers();
         h.insert(name, HeaderValue::from_static("csrf-test"));
-        let admitted = admit(&config(), &Method::POST, "/graphql", &h, 0).unwrap();
-        assert!(!admitted.browser, "{name}");
+        let admitted = admit(&config(), &Method::GET, "/overview", &h, 0).unwrap();
+        assert!(admitted.browser, "{name}");
     }
     for name in ["x-noko-csrf", "x-noko-profile"] {
         let mut h = headers();

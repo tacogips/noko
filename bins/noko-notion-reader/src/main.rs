@@ -52,7 +52,15 @@ async fn read_direct(
     };
     #[cfg(not(test))]
     let _ = destination;
-    let response = Transport::new()
+    #[cfg(test)]
+    let transport = if destination.loopback.is_some() {
+        Transport::loopback_fixture()
+    } else {
+        Transport::new()
+    };
+    #[cfg(not(test))]
+    let transport = Transport::new();
+    let response = transport
         .execute(request, &CancellationToken::new(), DEFAULT_MAX_BODY_BYTES)
         .await
         .map_err(|_| "provider request failed".to_owned())?;

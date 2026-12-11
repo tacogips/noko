@@ -417,8 +417,10 @@ impl Invocation for Definition {
                             .get("reason")
                             .map_or("CLI definition operation", String::as_str);
                         let reason_encoded = self.values.get("evidence").map(|evidence| {
-                            serde_json::json!({"reason": reason_value, "evidence": evidence})
-                                .to_string()
+                            let mut reason =
+                                serde_json::json!({"reason": reason_value, "evidence": evidence});
+                            reason.sort_all_objects();
+                            reason.to_string()
                         });
                         let reason = reason_encoded.as_deref().unwrap_or(reason_value);
                         let version = self.values.get("version").map(String::as_str);
@@ -683,6 +685,7 @@ impl Invocation for Definition {
                     {
                         object.insert("dryRun".into(), true.into());
                     }
+                    value.sort_all_objects();
                     if self.values.get("output").is_some_and(|v| v == "json") {
                         println!("{value}");
                     } else if self.values.get("output").is_some_and(|v| v == "table") {

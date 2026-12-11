@@ -11,7 +11,9 @@ use super::{PublishError, PublishMode, PublishRequest};
 use crate::{index::PublicationRecord, loop_readiness::Issue};
 
 fn json_bytes(value: &Value) -> Result<Vec<u8>, PublishError> {
-    let mut bytes = serde_json::to_vec_pretty(value)?;
+    let mut value = value.clone();
+    value.sort_all_objects();
+    let mut bytes = serde_json::to_vec_pretty(&value)?;
     bytes.push(b'\n');
     Ok(bytes)
 }
@@ -283,3 +285,15 @@ pub(super) fn set_transport_outcome(
 
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(test)]
+mod canonical_projection_tests {
+    #[test]
+    fn sorts_nested_objects_and_retains_newline() {
+        let value = serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":0}"#).unwrap();
+        assert_eq!(
+            super::json_bytes(&value).unwrap(),
+            b"{\n  \"a\": 0,\n  \"z\": {\n    \"a\": 2,\n    \"z\": 1\n  }\n}\n"
+        );
+    }
+}

@@ -169,7 +169,9 @@ impl Invocation for Command {
                     "list" => {
                         let topics = store.list_topics()?;
                         if self.json {
-                            println!("{}", serde_json::json!({"topics": topics}));
+                            let mut value = serde_json::json!({"topics": topics});
+                            value.sort_all_objects();
+                            println!("{value}");
                         } else {
                             for t in topics {
                                 println!("{}", t.id);

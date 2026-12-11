@@ -163,8 +163,9 @@ pub async fn rest_with_context(
     } else {
         redactor.scrub_response(&body)?
     };
-    let output = serde_json::json!({"status": response.status().as_u16(), "headers": headers,
+    let mut output = serde_json::json!({"status": response.status().as_u16(), "headers": headers,
         "body": body});
+    output.sort_all_objects();
     let json = serde_json::to_string(&output)
         .map_err(|_| RestError::Input("REST response failed".into()))?;
     let clean = redactor.scrub_json_response(&json)?;

@@ -283,7 +283,9 @@ impl MeshCommand {
                 _ => {
                     let rows = peers()?;
                     if self.opts.get("output").is_some_and(|value| value == "json") {
-                        println!("{}", json!({"peers": rows}));
+                        let mut value = json!({"peers": rows});
+                        value.sort_all_objects();
+                        println!("{value}");
                     } else {
                         for peer in rows {
                             println!("{}", peer);
@@ -361,9 +363,13 @@ impl MeshCommand {
 
 fn print_value(value: &Value, output: Option<&String>, key: &str) {
     if output.is_some_and(|s| s == "json") {
-        println!("{}", json!({key: value}));
+        let mut value = json!({key: value});
+        value.sort_all_objects();
+        println!("{value}");
     } else if let Some(items) = value.as_array() {
         for item in items {
+            let mut item = item.clone();
+            item.sort_all_objects();
             println!("{item}");
         }
     }

@@ -189,7 +189,9 @@ fn record_projection(records: &[noko_memory::store::records::MemoryRecord]) -> V
     let text = records
         .iter()
         .map(|r| {
-            let payload = truncate(payload_text(&r.payload, 0), 500);
+            let mut payload = r.payload.clone();
+            payload.sort_all_objects();
+            let payload = truncate(payload_text(&payload, 0), 500);
             let node = r
                 .node_id
                 .as_ref()
@@ -560,5 +562,29 @@ impl BuiltinWorkflow for MemoryBuiltinWorkflow<'_> {
             };
             Ok(NodeOutcome { output })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_text_has_sorted_keys() {
+        let record = noko_memory::store::records::MemoryRecord {
+            record_id: 1,
+            memory_id: "m".into(),
+            workflow_id: "w".into(),
+            node_id: None,
+            registered_at: "t".into(),
+            tags: Vec::new(),
+            related_record_ids: Vec::new(),
+            files: Vec::new(),
+            payload: json!({"z": 1, "a": {"y": 2, "b": 3}}),
+        };
+        assert_eq!(
+            record_projection(&[record])["recordsText"],
+            r#"#1 t {"a":{"b":3,"y":2},"z":1}"#
+        );
     }
 }

@@ -63,7 +63,8 @@ impl Detached {
     /// Persist a canonical JSON record and its SHA-256 sidecar.
     pub fn write_record<T: Serialize>(&self, name: &str, value: &T) -> Result<(), FsafeError> {
         self.container.require_identity()?;
-        let value = serde_json::to_value(value).map_err(|_| FsafeError::InvalidPath)?;
+        let mut value = serde_json::to_value(value).map_err(|_| FsafeError::InvalidPath)?;
+        value.sort_all_objects();
         let bytes = serde_json::to_vec(&value).map_err(|_| FsafeError::InvalidPath)?;
         let sidecar = digest(&bytes);
         self.root.write_atomic(name, &bytes, 0o600)?;
@@ -83,8 +84,9 @@ impl Detached {
         if sidecar != digest(&bytes).as_bytes() {
             return Err(FsafeError::InvalidPath);
         }
-        let json: serde_json::Value =
+        let mut json: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| FsafeError::InvalidPath)?;
+        json.sort_all_objects();
         if serde_json::to_vec(&json).map_err(|_| FsafeError::InvalidPath)? != bytes {
             return Err(FsafeError::InvalidPath);
         }
@@ -113,4 +115,28 @@ fn digest(bytes: &[u8]) -> String {
     }
     out.push('\n');
     out
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+    #[test]
+    fn detached_record_uses_feature_off_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let detached = Detached::create(dir.path()).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":3}"#).unwrap();
+        detached.write_record("data.json", &value).unwrap();
+        assert_eq!(
+            detached.root().read_file("data.json", 1024).unwrap(),
+            br#"{"a":3,"z":{"a":2,"z":1}}"#
+        );
+        assert_eq!(
+            detached
+                .read_record::<serde_json::Value>("data.json", 1024)
+                .unwrap(),
+            value
+        );
+        detached.close().unwrap();
+    }
 }

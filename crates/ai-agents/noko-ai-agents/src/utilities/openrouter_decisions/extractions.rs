@@ -144,13 +144,20 @@ pub fn validate_spans(state: &str, result: &ExtractionResult) -> Result<(), Answ
 
 /// Send an extraction request using the shared Decisions transport and retry policy.
 pub async fn extract(
-    req: ExtractionRequest,
+    mut req: ExtractionRequest,
     config: &ClientConfig,
     transport: &dyn StreamingHttpTransport,
     clock: &dyn Clock,
     cancel: &CancellationToken,
 ) -> Result<ExtractionResult, DecisionsError> {
     validate_extraction(&req).map_err(DecisionsError::InvalidRequest)?;
+    // Request bytes must not depend on `serde_json/preserve_order`.
+    for field in req.fields.values_mut() {
+        let (Field::Text { instructions } | Field::List { instructions, .. }) = field;
+        if let Some(instructions) = instructions {
+            instructions.sort_all_objects();
+        }
+    }
     let body = client::post(&req, "extractions", config, transport, clock, cancel).await?;
     decode_extraction_response(&body, &req)
 }

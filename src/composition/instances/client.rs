@@ -78,8 +78,9 @@ async fn request_io(
     if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("invalid operator token".into());
     }
-    let mut payload = serde_json::to_vec(&json!({"token": token, "op": op, "args": args}))
-        .map_err(|error| error.to_string())?;
+    let mut request = json!({"token": token, "op": op, "args": args});
+    request.sort_all_objects();
+    let mut payload = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
     payload.push(b'\n');
     stream
         .write_all(&payload)

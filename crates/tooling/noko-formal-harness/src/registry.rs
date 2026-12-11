@@ -102,7 +102,8 @@ impl RegistrySnapshot {
     pub fn write(&self, path: &Path) -> Result<(), RegistryError> {
         self.validate()?;
         // Entry maps sort keys while the root retains its established field order.
-        let entries = serde_json::to_value(&self.entries)?;
+        let mut entries = serde_json::to_value(&self.entries)?;
+        entries.sort_all_objects();
         let entries = serde_json::to_string_pretty(&entries)?;
         let indented = entries.replace('\n', "\n  ");
         let content = format!(
@@ -147,6 +148,9 @@ mod tests {
         snapshot.write(&path).unwrap();
         assert_eq!(first, std::fs::read(&path).unwrap());
         assert_eq!(RegistrySnapshot::load(&path).unwrap(), snapshot);
-        assert_eq!(first.last(), Some(&b'\n'));
+        assert_eq!(
+            first,
+            b"{\n  \"version\": 1,\n  \"entries\": [\n    {\n      \"args\": [\n        \"a\"\n      ],\n      \"examples\": 1,\n      \"fn\": \"f\",\n      \"group\": \"Group\",\n      \"module\": \"Group.Module\"\n    }\n  ]\n}\n"
+        );
     }
 }

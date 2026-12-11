@@ -156,7 +156,7 @@ impl VendorSession {
             HeaderValue::from_static("application/json"),
         );
         let mut pending = None;
-        let (url, body) = match self.vendor {
+        let (url, mut body) = match self.vendor {
             HttpVendor::OpenAi => {
                 auth(&mut headers, &format!("Bearer {key}"))?;
                 let mut content = vec![json!({"type":"input_text","text":input.prompt})];
@@ -294,6 +294,7 @@ impl VendorSession {
                 (format!("{base}/agents"), body)
             }
         };
+        body.sort_all_objects();
         let req = HttpRequest {
             method: Method::POST,
             url,

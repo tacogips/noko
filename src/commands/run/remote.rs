@@ -106,7 +106,9 @@ pub(super) async fn run(
     };
     let stall = &args.stall;
     let stall_json = (stall != &Default::default()).then(|| json!({"enabled":stall.enabled,"checkIntervalSeconds":stall.check_interval_seconds,"stallThresholdSeconds":stall.stall_threshold_seconds,"nudgeGraceSeconds":stall.nudge_grace_seconds,"strategy":stall.strategy.map(|s| match s { noko_workflow::model::StallStrategy::Nudge => "NUDGE", noko_workflow::model::StallStrategy::Rerun => "RERUN" }),"nudgePrompt":stall.nudge_prompt,"maxNudges":stall.max_nudges,"maxHandoverRestarts":stall.max_handover_restarts}));
-    let body = json!({"query":"mutation Run($input: ExecuteWorkflowInput!, $options: ExecuteWorkflowOptionsInput) { executeWorkflow(input: $input, options: $options) { sessionId status exitCode } }", "variables":{"input":{"workflowName":args.workflow_ref,"topic":args.topic,"runtimeVariables":variables,"nodePatch":args.node_patch,"maxSteps":args.max_steps,"maxConcurrency":args.max_concurrency,"maxLoopIterations":args.max_loop_iterations,"disableDefaultLoopGuard":args.disable_default_loop_guard.then_some(true),"defaultTimeoutMs":args.default_timeout_ms,"stallRecovery":stall_json},"options":{"entryStep":args.entry_step}}}).to_string().into_bytes();
+    let mut body = json!({"query":"mutation Run($input: ExecuteWorkflowInput!, $options: ExecuteWorkflowOptionsInput) { executeWorkflow(input: $input, options: $options) { sessionId status exitCode } }", "variables":{"input":{"workflowName":args.workflow_ref,"topic":args.topic,"runtimeVariables":variables,"nodePatch":args.node_patch,"maxSteps":args.max_steps,"maxConcurrency":args.max_concurrency,"maxLoopIterations":args.max_loop_iterations,"disableDefaultLoopGuard":args.disable_default_loop_guard.then_some(true),"defaultTimeoutMs":args.default_timeout_ms,"stallRecovery":stall_json},"options":{"entryStep":args.entry_step}}});
+    body.sort_all_objects();
+    let body = body.to_string().into_bytes();
     let client = HttpxClient::new(client_options(args.timeout_ms));
     let request = client.post_json(
         JsonPost {
@@ -120,10 +122,9 @@ pub(super) async fn run(
     let timed_out = || {
         eprintln!("timed_out: server-side run continues");
         if args.output.as_deref() == Some("json") {
-            println!(
-                "{}",
-                json!({"sessionId":null,"status":"timed_out","exitCode":1})
-            );
+            let mut output = json!({"sessionId":null,"status":"timed_out","exitCode":1});
+            output.sort_all_objects();
+            println!("{output}");
         } else {
             println!("timed_out");
         }

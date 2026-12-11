@@ -167,8 +167,11 @@ pub fn mutation_request(
         }
     }
     let body = match spec.body_arg {
-        Some(key) => serde_json::to_vec(args.get(key).ok_or("mutation body is required")?)
-            .map_err(|_| "invalid mutation body")?,
+        Some(key) => {
+            let mut value = args.get(key).ok_or("mutation body is required")?.clone();
+            value.sort_all_objects();
+            serde_json::to_vec(&value).map_err(|_| "invalid mutation body")?
+        }
         None => Vec::new(),
     };
     let mut auth = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
@@ -277,5 +280,22 @@ pub fn register_writer_resolvers(
                 cancel: cancel.clone(),
             }),
         );
+    }
+}
+
+#[cfg(test)]
+mod json_order_tests {
+    use super::*;
+    #[test]
+    fn mutation_request_sorts_nested_wire_bytes() {
+        let spec = MUTATIONS
+            .iter()
+            .find(|s| s.field == "gaCreateAudience")
+            .unwrap();
+        let args =
+            serde_json::json!({"parent":"properties/123", "body":{"z":[{"z":1,"a":2}],"a":3}});
+        let token = SecretValue::new("synthetic-token".into());
+        let request = mutation_request(spec, args.as_object().unwrap(), &token).unwrap();
+        assert_eq!(request.body().as_ref(), br#"{"a":3,"z":[{"a":2,"z":1}]}"#);
     }
 }

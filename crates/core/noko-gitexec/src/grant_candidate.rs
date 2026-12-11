@@ -108,7 +108,7 @@ impl CommitGrantCandidate {
         }
         let repository = self.repository.to_str().ok_or(GrantCandidateError)?;
         let common_dir = self.common_dir.to_str().ok_or(GrantCandidateError)?;
-        let value = serde_json::json!({
+        let mut value = serde_json::json!({
             "domain": "noko/git-commit-host-grant-v1", "base": base,
             "owner": self.owner, "origin": self.origin, "workflow": self.workflow,
             "repository": repository, "common_dir": common_dir,
@@ -116,6 +116,7 @@ impl CommitGrantCandidate {
             "max_message_bytes": self.max_message_bytes,
             "timeout_nanos": self.timeout.as_nanos().to_string(),
         });
+        value.sort_all_objects();
         let bytes = serde_json::to_vec(&value).map_err(|_| GrantCandidateError)?;
         Ok(crate::commit::digest(&bytes))
     }
@@ -232,6 +233,10 @@ mod tests {
         .unwrap();
         let base = "a".repeat(64);
         assert_eq!(first.limits(), (2048, 4096, Duration::from_secs(30)));
+        assert_eq!(
+            first.bind_capability_digest(&base).unwrap(),
+            "c144c89b4564f38d9312a6f78bf4b8f2eb5722cb5eba8eb8fdd67a438c1bd619"
+        );
         assert_ne!(
             first.bind_capability_digest(&base).unwrap(),
             changed.bind_capability_digest(&base).unwrap()

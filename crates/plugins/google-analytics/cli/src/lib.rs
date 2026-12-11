@@ -200,7 +200,10 @@ where
                 Ok(runtime) => runtime,
                 Err(_) => return (70, "Unable to initialize the operation catalog.".into()),
             };
-            let result = runtime.execute(&source, prepared.variables()).await;
+            let mut result = runtime.execute(&source, prepared.variables()).await;
+            if let Some(data) = &mut result.data {
+                data.sort_all_objects();
+            }
             let status = result.exit_code;
             match serde_json::to_string(&result) {
                 Ok(output) => (status, output),
@@ -235,5 +238,73 @@ mod redaction_tests {
                 proptest::prop_assert!(super::scrub_output(&bare, &env).is_err());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod output_order_tests {
+    use super::*;
+    use noko_tool_kit::{
+        catalog::{Operation, OperationKind, TypeRef},
+        graphql::{Resolver, ResolverFuture, ResolverMap},
+    };
+    use std::sync::Arc;
+
+    struct UnsortedResolver;
+
+    impl Resolver for UnsortedResolver {
+        fn resolve(&self, _: Map<String, Value>) -> ResolverFuture<'_> {
+            Box::pin(async { Ok(serde_json::from_str(r#"{"z":1,"a":{"z":2,"a":3}}"#).unwrap()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn response_data_uses_feature_off_key_order() {
+        let catalog = Catalog {
+            provider: "analytics".into(),
+            tier: "writer".into(),
+            types: vec![],
+            operations: vec![Operation {
+                name: "gaCreateProperty".into(),
+                kind: OperationKind::Mutation,
+                description: None,
+                args: vec![],
+                result_type: Some(TypeRef::Named("String".into())),
+            }],
+        };
+        let mut env = noko_tool_kit::EnvMap::new();
+        env.insert(
+            "NOKO_GOOGLE_ANALYTICS_ACCESS_TOKEN".into(),
+            "synthetic-token".into(),
+        );
+        let scopes = noko_google_auth::product::scopes_for(
+            noko_google_auth::product::GoogleProduct::Analytics,
+            noko_google_auth::product::GoogleRole::Writer,
+            None,
+        )
+        .unwrap();
+        env.insert(
+            "NOKO_GOOGLE_ANALYTICS_GRANTED_SCOPES".into(),
+            scopes.join(" "),
+        );
+        let args = vec![
+            "graphql".into(),
+            "query".into(),
+            "mutation { gaCreateProperty }".into(),
+        ];
+        let (status, output) = run(&args, &env, catalog, Tier::Writer, "1.0", |_| {
+            let mut resolvers = ResolverMap::new();
+            resolvers.insert(
+                (OperationKind::Mutation, "gaCreateProperty".into()),
+                Arc::new(UnsortedResolver),
+            );
+            resolvers
+        })
+        .await;
+        assert_eq!(status, 0, "{output}");
+        assert!(
+            output.contains(r#""data":{"gaCreateProperty":{"a":{"a":3,"z":2},"z":1}}"#),
+            "{output}"
+        );
     }
 }

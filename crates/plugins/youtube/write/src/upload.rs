@@ -31,10 +31,10 @@ pub async fn upload_video(
         return Err(MutationError::InvalidRequest);
     }
     verify_channel(client, token, scope, upload.expected_channel, cancel).await?;
-    let body = serde_json::to_vec(
-        &serde_json::json!({"snippet":{"title":upload.title,"description":upload.description}}),
-    )
-    .map_err(|_| MutationError::InvalidRequest)?;
+    let mut value =
+        serde_json::json!({"snippet":{"title":upload.title,"description":upload.description}});
+    value.sort_all_objects();
+    let body = serde_json::to_vec(&value).map_err(|_| MutationError::InvalidRequest)?;
     let request = Request::post(
         "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet",
     )

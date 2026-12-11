@@ -374,7 +374,7 @@ pub fn generate(root: &Path, oracle: &Path) -> Result<(), String> {
         dir.join("session.manifest.json"),
         format!(
             "{}\n",
-            serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?
+            crate::storediff::transcript::manifest_json(manifest).map_err(|e| e.to_string())?
         ),
     )
     .map_err(|e| e.to_string())?;

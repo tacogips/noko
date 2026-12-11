@@ -107,9 +107,27 @@ amendment requests.
 
 ## Done criteria
 
-- [ ] `cutover_bijection` passes, including the new fixture test
-- [ ] `mise run p10:supply-chain` exits 0, or its refusal is recorded as unverified
-- [ ] `.cargo/audit.toml` and `deny.toml` byte-identical to HEAD
-- [ ] Section 3.3 has exactly two advisory rows
-- [ ] The D-CUTOVER-JSON-ORDER entry is in `p7-decisions.md`
-- [ ] Clippy clean
+- [x] `cutover_bijection` passes, including the new fixture test
+- [x] `mise run p10:supply-chain` exits 0, or its refusal is recorded as unverified
+- [x] `.cargo/audit.toml` and `deny.toml` byte-identical to HEAD
+- [x] Section 3.3 has exactly two advisory rows
+- [x] The D-CUTOVER-JSON-ORDER entry is in `p7-decisions.md`
+- [x] Clippy clean
+
+### Session: 2026-12-12 — IMPL-10K implementation
+
+Changed file hashes (SHA-256, before → after):
+- `crates/tooling/noko-release-units/src/bijection.rs`: `6ef79bde08fc5a6c4496a980bcb28aefd707728e882f872bc04ac12c03311918` → `67aff7baaf384ad6c8680db5c1d68408dc70890c43e98322947cb88174252d7e`; Only exempt missing noko-app directory.
+- `crates/tooling/noko-release-units/tests/cutover_bijection.rs`: `5905189587fce8b4b24a52031e1775e19d4c5259758d10035824b69661dbb606` → `a63c829424ffaf7fedbe4c29ac07e2836a967a8e218a5ac6040882ae94958964`; Update live count and test missing exempt directory.
+- `mise-tasks/p10/supply-chain`: `9490e04be3bea811a8f4eb4fb0e350582e92a68ff05792b2a3a38db23556067b` → `5dfc03eb0667565aa80172ddc401e014f420325a58517513f777ce6c3066e840`; Run unsuppressed audit from empty temporary directory and fail closed on ignores.
+- `design-docs/specs/dependencies.md`: `f04caec4b4915531fa15a93c139df43247e71cb9b3625ecf501cf21e30564b6b` → `d861b166d59d7f1e97c60104fc81716a072a8b30371edd215dc002b4dc31ad41`; Replace triage placeholder with the two owner-approved entries.
+- `impl-plans/records/p7-decisions.md`: `9c2a5e7d50ac6b72346bb02a50075f39f66e0047c0c495b5659b0b81b435b5cb` → `cddb5684adc0746ded513bee9389637356a07945d25cd9d37acb2782ebb506f4`; Record accepted JSON ordering decision.
+
+Verification on the shared moving tree (complete logs under `tmp/cutover-10-p10-repair/IMPL-10K/`):
+- `nextest.log`: cutover_bijection 9 passed, exit 0.
+- `supply-chain.log`: two accepted advisory exceptions, exit 0.
+- `ignore-negative.log`: injected non-empty ignore rejected, expected exit 1.
+- `clippy.log`: release-units clippy exit 0.
+- `suppressions.log`: suppression files match HEAD, exit 0.
+
+No amendment requests. Formal review, serial reconciliation and local commit remain downstream.

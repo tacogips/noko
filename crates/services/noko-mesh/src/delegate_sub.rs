@@ -354,7 +354,7 @@ impl SubTaskStore {
     ) -> Result<AnswerResult, SqlitexError> {
         let attempt = i64::try_from(attempt).map_err(|_| rusqlite::Error::InvalidQuery)?;
         let answer_json =
-            serde_json::to_string(answer).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            answer_delivery::answer_json(answer).map_err(|_| rusqlite::Error::InvalidQuery)?;
         self.db.with_transaction(TransactionBehavior::Immediate, |tx| {
             let c = tx.connection();
             let current: Option<i64> = c.query_row("SELECT attempt_id FROM sub_tasks WHERE task_id=?1", [task], |r| r.get(0)).optional()?;
@@ -649,9 +649,10 @@ pub async fn handle_sub_signal(
             }
         }
         DroneSignal::Escalation { request_id, kind } => {
-            let kind = ctx
+            let mut kind = ctx
                 .redactor
                 .redact_json(&serde_json::to_value(kind).map_err(io::Error::other)?);
+            kind.sort_all_objects();
             let request = crate::rpc::EscalateParams {
                 task_id: ctx.task.into(),
                 attempt_id: ctx.attempt,

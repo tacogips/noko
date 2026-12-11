@@ -97,7 +97,8 @@ impl PinnedRecordCleanup {
             return Err(CleanupError::NoActionAmbiguous);
         }
         let record = self.root.read_file(&self.record, 1024 * 1024)?;
-        let value: serde_json::Value = serde_json::from_slice(&record)?;
+        let mut value: serde_json::Value = serde_json::from_slice(&record)?;
+        value.sort_all_objects();
         if serde_json::to_vec(&value)? != record
             || sha256(&record) != read_digest(&self.root, &self.sidecar)?
         {
@@ -143,5 +144,39 @@ impl PinnedRecordCleanup {
         self.root.unlink_at(&self.sidecar)?;
         self.root.sync_dir(SyncMode::StandardFsync)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+    #[test]
+    fn marker_requires_feature_off_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::open(&dir.path().canonicalize().unwrap(), true, None).unwrap();
+        let bytes = br#"{"a":{"a":2,"z":1},"z":3}"#;
+        root.write_atomic("active.json", bytes, 0o600).unwrap();
+        root.write_atomic(
+            "active.json.sha256",
+            format!("{}\n", sha256(bytes)).as_bytes(),
+            0o600,
+        )
+        .unwrap();
+        let marker = PinnedRecordCleanup::new(root, "active.json").unwrap();
+        assert_eq!(marker.read_canonical().unwrap(), bytes);
+        let noncanonical = br#"{"z":3,"a":{"z":1,"a":2}}"#;
+        marker
+            .root
+            .write_atomic("active.json", noncanonical, 0o600)
+            .unwrap();
+        marker
+            .root
+            .write_atomic(
+                "active.json.sha256",
+                format!("{}\n", sha256(noncanonical)).as_bytes(),
+                0o600,
+            )
+            .unwrap();
+        assert!(marker.read_canonical().is_err());
     }
 }

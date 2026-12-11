@@ -1,6 +1,6 @@
 # CUTOVER-10J: Formal Registry Snapshot and Harness
 
-**Status**: Ready
+**Status**: In Progress
 **Plan ID**: IMPL-10J
 **Design Reference**: design-docs/specs/design-verification-cutover.md, sections 5.2.1, 5.2.4, 5.2.5
 **Depends on**: none
@@ -110,12 +110,27 @@ amendment requests.
 | Session | Work done | Evidence |
 |---|---|---|
 | 2026-12-11 | Plan created | - |
+| 2026-12-12 | Implemented scoped ordering and registry repair; all assigned gates passed on the shared tree. | `tmp/cutover-10-p10-repair/IMPL-10J/` (per-edit snapshots, hashes and complete logs); formal review and serial reconciliation remain downstream. |
+
+### Candidate classification
+
+| Candidate | Class | Reason and action |
+|---|---|---|
+| `registry.rs` write | Integrity | Snapshot bytes; recursively sorted entries and literal-byte assertion. |
+| `storediff/specialist.rs` outbox and modeled snapshots | Integrity | JSON text compared in snapshots; sorted before serialization. |
+| `storediff/transcript.rs`, `session.rs`, `specialist.rs`, `specialist/lease_replay.rs` capture manifests | Integrity | Persisted capture bytes; shared sorted serializer and fixed-byte nested-key assertion. |
+| `storediff/transcript.rs` work operation | Integrity | Embedded decision Value in typed transcript; sorted without changing typed field order. |
+| `manifest.rs` | Out | State is an ordered map. |
+| `storediff/work.rs`, `migration.rs` | Out | Typed fixture records or values parsed and compared structurally. |
+| `live.rs`, `interop/registry.rs`, `interop/provenance.rs` | Out | Diagnostics, dispatch, or digest readers. |
+
+Per-edit preimages and intent records, including hashes, are in the evidence directory. The registry generator changed only `resolveWorkflow` examples from 4 to 5; the manifest was regenerated afterward. `off-final2.log` and `on-final2.log` each report 9 passed; `oracle-tests-final2.log` reports 6 passed; `formal-verify-final2.log` reports the live registry test passed, no audit violations, and exit 0; `clippy-final2.log` reports exit 0. The first clippy attempt found test modules before production items; they were moved and the final gates rerun. These runs occurred on the shared moving tree; final stable-tree verification belongs to serial reconciliation. No amendment requests.
 
 ## Done criteria
 
-- [ ] `registry.json` differs from HEAD in exactly one line
-- [ ] `manifest.sha256.json` regenerated; manifest tests pass
-- [ ] `lease_transcript_replays_without_oracle` passes in both lanes
-- [ ] `live_registry_matches_snapshot` passes with the oracle enabled
-- [ ] `formal:verify` exits 0
-- [ ] Clippy clean
+- [x] `registry.json` differs from HEAD in exactly one line
+- [x] `manifest.sha256.json` regenerated; manifest tests pass
+- [x] `lease_transcript_replays_without_oracle` passes in both lanes
+- [x] `live_registry_matches_snapshot` passes with the oracle enabled
+- [x] `formal:verify` exits 0
+- [x] Clippy clean

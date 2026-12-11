@@ -209,14 +209,13 @@ impl Invocation for Voice {
                                 } else {
                                     20.0 * (f64::from(peak) / 32768.0).log10()
                                 };
-                                serde_json::to_writer(
-                                    &mut out,
-                                    &serde_json::json!({
-                                        "path": path,
-                                        "durationMs": segment.len() / 16,
-                                        "peakDb": peak_db,
-                                    }),
-                                )?;
+                                let mut value = serde_json::json!({
+                                    "path": path,
+                                    "durationMs": segment.len() / 16,
+                                    "peakDb": peak_db,
+                                });
+                                value.sort_all_objects();
+                                serde_json::to_writer(&mut out, &value)?;
                                 writeln!(out)?;
                                 out.flush()?;
                             }

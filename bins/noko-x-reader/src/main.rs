@@ -125,22 +125,18 @@ async fn main() {
         Ok(Some(command)) => match stream::run(command).await {
             Ok(()) => return,
             Err(outcome) => {
-                eprintln!("{}", outcome.output);
+                eprintln!("{}", output_text(outcome.output, false));
                 std::process::exit(outcome.code);
             }
         },
         Err(outcome) => {
-            eprintln!("{}", outcome.output);
+            eprintln!("{}", output_text(outcome.output, false));
             std::process::exit(outcome.code);
         }
         Ok(None) => {}
     }
     let (result, pretty) = dispatch_command(&args).await;
-    let serialized = if pretty && result.code == 0 {
-        format!("{:#}", result.output)
-    } else {
-        result.output.to_string()
-    };
+    let serialized = output_text(result.output, pretty && result.code == 0);
     let token = bearer_token();
     let output = match scrub_output(&serialized, token.as_ref().map(Secret::expose)) {
         Ok(output) => output,
@@ -155,6 +151,16 @@ async fn main() {
         eprintln!("{output}");
     }
     std::process::exit(result.code);
+}
+
+/// JSON output with sorted keys.
+fn output_text(mut value: serde_json::Value, pretty: bool) -> String {
+    value.sort_all_objects();
+    if pretty {
+        format!("{value:#}")
+    } else {
+        value.to_string()
+    }
 }
 
 fn scrub_output(

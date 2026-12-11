@@ -29,15 +29,14 @@ impl Invocation for MissingTarget {
             } else {
                 "a target"
             };
-            println!(
-                "{}",
-                serde_json::json!({
-                    "command": self.action,
-                    "error": format!("graphql {} requires {target}", self.action),
-                    "exitCode": 1,
-                    "scope": "graphql"
-                })
-            );
+            let mut output = serde_json::json!({
+                "command": self.action,
+                "error": format!("graphql {} requires {target}", self.action),
+                "exitCode": 1,
+                "scope": "graphql"
+            });
+            output.sort_all_objects();
+            println!("{output}");
             ExitStatus::Failure
         })
     }

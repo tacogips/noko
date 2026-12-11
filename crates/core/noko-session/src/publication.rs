@@ -86,7 +86,9 @@ impl Publisher for StagedPublisher<'_> {
         {
             return Err(PublicationError::Rejected);
         }
-        let bytes = serde_json::to_vec(&routed)
+        let mut stage = routed.clone();
+        stage.sort_all_objects();
+        let bytes = serde_json::to_vec(&stage)
             .map_err(|error| PublicationError::Staging(error.to_string()))?;
         self.root
             .write_atomic(&candidate.stage_path, &bytes, 0o600)
@@ -143,6 +145,35 @@ mod tests {
         ) -> Result<Publication, PublicationError> {
             self.commit_publication(value)
         }
+    }
+    #[test]
+    fn staged_output_matches_feature_off_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::open(dir.path(), false, None).unwrap();
+        let hooks = Hooks {
+            commits: Cell::new(0),
+        };
+        let publisher = StagedPublisher {
+            root: &root,
+            reconciler: &hooks,
+            branch_evaluator: &hooks,
+            decider: &hooks,
+            pre_commit: &hooks,
+            committer: &hooks,
+            options: ValidatorOptions::default(),
+        };
+        let candidate = Candidate {
+            value: serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":3}"#).unwrap(),
+            schema: json!({"type":"object"}),
+            completion_passed: true,
+            stage_path: "stage".into(),
+            nested: false,
+        };
+        publisher.publish(&candidate).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("stage")).unwrap(),
+            br#"{"a":3,"z":{"a":2,"z":1}}"#
+        );
     }
     #[test]
     fn over_budget_fast_match_never_stages_or_commits() {

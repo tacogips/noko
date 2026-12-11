@@ -87,7 +87,9 @@ impl Transport {
         }
         let data = if let Some(body) = body {
             builder = builder.header(http::header::CONTENT_TYPE, "application/json");
-            serde_json::to_vec(body).map_err(|e| self.safe_error(&e))?
+            let mut body = body.clone();
+            body.sort_all_objects();
+            serde_json::to_vec(&body).map_err(|e| self.safe_error(&e))?
         } else {
             Vec::new()
         };
@@ -255,6 +257,20 @@ fn recognized_platform_error(body: &[u8]) -> Option<crate::PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn request_body_uses_feature_off_json_bytes() {
+        let transport = Transport::new(
+            "https://example.test",
+            SecretString::new("synthetic-token".into()),
+        )
+        .unwrap();
+        let body: Value = serde_json::from_str(r#"{"z":{"y":1,"a":2},"a":0}"#).unwrap();
+        let request = transport
+            .request(Method::POST, &transport.base, None, Some(&body))
+            .unwrap();
+        assert_eq!(request.body().as_ref(), br#"{"a":0,"z":{"a":2,"y":1}}"#);
+    }
+
     #[test]
     fn safe_error_redacts_token_in_url() {
         let transport = Transport::new(

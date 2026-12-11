@@ -13,6 +13,11 @@ fn text(value: Option<String>, limit: usize, truncated: &mut bool) -> Value {
 fn serialized(value: &impl serde::Serialize) -> Option<String> {
     serde_json::to_string(value).ok()
 }
+fn serialized_value(value: &Value) -> Option<String> {
+    let mut value = value.clone();
+    value.sort_all_objects();
+    serde_json::to_string(&value).ok()
+}
 fn entry(e: &StepExecution, max_chars: usize) -> Value {
     let mut truncated = false;
     let mut result = json!({
@@ -23,9 +28,9 @@ fn entry(e: &StepExecution, max_chars: usize) -> Value {
         "status": text(serialized(&e.status).and_then(|s| serde_json::from_str::<String>(&s).ok()), max_chars, &mut truncated),
         "failureKind": text(e.failure_kind.as_ref().and_then(serialized).and_then(|s| serde_json::from_str::<String>(&s).ok()), max_chars, &mut truncated),
         "failureReason": text(e.failure_reason.clone(), max_chars, &mut truncated),
-        "inputSnapshot": text((!e.input_snapshot.is_null()).then(|| serialized(&e.input_snapshot)).flatten(), max_chars, &mut truncated),
-        "acceptedOutput": text(e.accepted_output.as_ref().and_then(serialized), max_chars, &mut truncated),
-        "usage": text((e.tokens != 0 || e.cost != 0 || e.duration_ms != 0).then(|| serialized(&json!({"tokens": e.tokens, "cost": e.cost, "durationMs": e.duration_ms}))).flatten(), max_chars, &mut truncated),
+        "inputSnapshot": text((!e.input_snapshot.is_null()).then(|| serialized_value(&e.input_snapshot)).flatten(), max_chars, &mut truncated),
+        "acceptedOutput": text(e.accepted_output.as_ref().and_then(serialized_value), max_chars, &mut truncated),
+        "usage": text((e.tokens != 0 || e.cost != 0 || e.duration_ms != 0).then(|| serialized_value(&json!({"tokens": e.tokens, "cost": e.cost, "durationMs": e.duration_ms}))).flatten(), max_chars, &mut truncated),
     });
     if truncated {
         result["truncated"] = Value::Bool(true);

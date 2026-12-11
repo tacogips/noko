@@ -36,7 +36,7 @@ impl MemoryStore<'_> {
         {
             return Err(invalid());
         }
-        let encoded = value.map(serde_json::to_string).transpose()?;
+        let encoded = value.map(super::records::canonical_payload).transpose()?;
         if encoded.as_ref().is_some_and(|v| v.len() > 256 * 1024) {
             return Err(invalid());
         }
@@ -139,5 +139,41 @@ impl MemoryStore<'_> {
         };
         tx.commit()?;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+    #[test]
+    fn queue_replay_preserves_feature_off_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let clock = noko_clock::SystemClock;
+        let store = MemoryStore::new(&root, &clock);
+        let id = MemoryId::new("memory").unwrap();
+        let value: Value = serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":3}"#).unwrap();
+        assert_eq!(
+            store
+                .durable_queue(&id, "flow", None, "tag", "enqueue", "request", Some(&value))
+                .unwrap()["status"],
+            "enqueued"
+        );
+        let conn = store.open(&id, false).unwrap().unwrap();
+        let persisted: String = conn
+            .query_row("SELECT data FROM durable_queue_items", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(persisted, r#"{"a":3,"z":{"a":2,"z":1}}"#);
+        drop(conn);
+        assert_eq!(
+            store
+                .durable_queue(&id, "flow", None, "tag", "enqueue", "request", Some(&value))
+                .unwrap()["status"],
+            "duplicate"
+        );
+        let claimed = store
+            .durable_queue(&id, "flow", None, "tag", "consume", "claim", None)
+            .unwrap();
+        assert_eq!(claimed["value"], value);
     }
 }

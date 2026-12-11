@@ -126,8 +126,88 @@ amendment requests.
 
 ## Done criteria
 
-- [ ] Both stage checks call the one `matches` helper; no other stage comparison remains
-- [ ] Every row of the test table has a passing test in both lanes
-- [ ] `session.rs` and all touched files are under 1,000 lines
-- [ ] Every TASK-3 candidate has a classification row in the progress log
-- [ ] Clippy clean
+- [x] Both stage checks call the one `matches` helper; no other stage comparison remains
+- [x] Every row of the test table has a passing test in both lanes
+- [x] `session.rs` and all touched files are under 1,000 lines
+- [x] Every TASK-3 candidate has a classification row in the progress log
+- [x] Clippy clean
+
+
+### Implementation session: 2026-12-12
+
+Stage encoding now sorts its three embedded values while preserving typed field
+order. Stage matching checks raw JSON spelling, rejects duplicate keys and only
+permits object-member reordering inside those values. The existing SQL conflict
+predicate remains unchanged. Definition-apply payload commitments and local
+fanout reservation/receipt integrity bytes now sort embedded values. Added fixed
+byte/digest, reject-shape, reopen/retry, and interrupted-runner tests.
+
+Candidate classifications (original plan line numbers):
+
+| Candidate | Classification | Reason and action |
+|---|---|---|
+| `manager_control.rs:237` | Out | Queue record parsed before use. |
+| `local_fanout.rs:165,307` | Integrity | Reservation bytes compared; sorted metadata. |
+| `local_fanout.rs:313` | Out | Snapshot and wave re-parsed. |
+| `local_fanout.rs:474` | Integrity | Terminal receipt bytes compared; sorted output. |
+| `local_fanout_deps.rs:166` | Out | Constrained terminal receipt has no output. |
+| `local_fanout_admission.rs:112` | Out | Initial snapshot re-parsed. |
+| `definition_apply.rs:166,306` | Out | Typed records re-parsed and compared by value. |
+| `definition_apply/local.rs:153` | Out | Typed intent re-parsed and compared by value. |
+| `session.rs:691,778` | Out | Header re-parsed; receipt typed. |
+| `session/admission.rs:17` | Out | Admission re-parsed; byte count only used for size. |
+| `session/budget.rs:62` | Out | Header re-parsed. |
+| `routine.rs:191,216,256,291` | Out | Stored records re-parsed. |
+| `journal.rs:98,126,282` | Out | Stored records re-parsed. |
+| `git_lineage.rs:381` | Out | Fully typed payload. |
+
+Wrapper inspection found existing `canonical_json` use for fanout bytes, session
+witness/payload and manager control requests; local fanout identity tuples are
+scalar-only. No amendment request identified in that sweep.
+
+Edit intentions, before snapshots and before/after hashes are retained under
+`tmp/cutover-10-p10-repair/IMPL-10A/intent-*.txt` and `*-edit-*.sha256`.
+The first feature-off review-stage run exited 100 because the new integration
+fixture lacked accepted output and a pending route; corrected the fixture. Its
+log is `tmp/cutover-10-p10-repair/IMPL-10A/review-stage-off.log`.
+Pre-revision verification completed with exit status 0 for each command; logs
+are under `tmp/cutover-10-p10-repair/IMPL-10A/`:
+
+| Gate | Result | Log |
+|---|---|---|
+| Review stage, feature off | 3 passed | `final-review-off.log` |
+| Review stage, feature on | 3 passed | `final-review-on.log` |
+| Definition-apply integration, feature off | 8 passed | `final-definition-off.log` |
+| Definition-apply integration, feature on | 8 passed | `final-definition-on.log` |
+| Runner review findings, feature off | 3 passed | `final-runner-off.log` |
+| Runner review findings, feature on | 3 passed | `final-runner-on.log` |
+| Store crate, feature off | 192 passed | `final-store-all.log` |
+| Fixed-byte and digest tests, feature on | 2 passed | `final-fixed-bytes-on.log` |
+| Store and runner clippy | passed | `final-clippy.log` |
+
+All touched Rust files are below 1,000 lines. Independent review and final
+workflow reconciliation remain pending.
+
+
+### Test-integrity revisions
+
+TI-1 changes the local-operator regression to use nested unsorted context and
+proposal values with independent literal feature-off SHA-256 commitments. TI-2
+uses full literal stage rows with a fixed timestamp, and independently tests
+canonical bytes and legacy nested ordering in all three embedded values.
+Existing rejection and no-rewrite assertions remain. Prior test logs predate
+these revisions; the following fresh verification all exited 0 (logs are under
+`tmp/cutover-10-p10-repair/IMPL-10A/`):
+
+| Gate | Result | Log |
+|---|---|---|
+| Local operator, feature off | 1 passed | `revision-operator-off.log` |
+| Local operator, feature on | 1 passed | `revision-operator-on.log` |
+| Review stage, feature off | 4 passed | `revision-review-off.log` |
+| Review stage, feature on | 4 passed | `revision-review-on.log` |
+| Store and runner clippy | passed | `revision-clippy.log` |
+Per-edit intentions, snapshots and hashes use the `ti-*` prefix under
+`tmp/cutover-10-p10-repair/IMPL-10A/`.
+
+Final post-revision full store crate verification exited 0: 193 tests passed,
+zero failed. Log: `tmp/cutover-10-p10-repair/IMPL-10A/revision-store-all.log`.

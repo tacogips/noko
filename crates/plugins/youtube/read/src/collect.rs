@@ -368,6 +368,7 @@ async fn collect_at(
     if opt.exclude_live || opt.max_duration_seconds.is_some() {
         result["excluded"] = json!({"count": excluded_live.len()+excluded_duration.len(), "live":excluded_live,"duration":excluded_duration});
     }
+    result.sort_all_objects();
     let output = serde_json::to_vec(&result).map_err(|_| ReadError::InvalidRequest)?;
     if output.len() > COLLECT_PAYLOAD_LIMIT {
         return Err(ReadError::InvalidRequest);
@@ -608,11 +609,15 @@ mod tests {
             &YouTubeTransport::default(),
             &server.uri(),
             "synthetic",
-            br#"{"options":{"videos":["https://youtu.be/abcvideo001","missing0001"],"channels":["UCtest"]}}"#,
+            br#"{"options":{"videos":["https://youtu.be/abcvideo001","missing0001"],"channels":["UCtest"]},"context":{"z":1,"a":{"y":2,"b":3}}}"#,
             &CancellationToken::new(),
         )
         .await
         .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            r#"{"context":{"a":{"b":3,"y":2},"z":1},"failures":[{"message":"YouTube channel lookup failed","stage":"channel","target":"UCtest"},{"message":"Video was not returned; it may be private or deleted","stage":"videos","target":"missing0001"}],"requests":2,"videos":[{"channelId":null,"channelTitle":null,"defaultAudioLanguage":null,"description":null,"durationSeconds":null,"id":"abcvideo001","liveBroadcastContent":null,"publishedAt":null,"sources":["video"],"tags":[],"thumbnailUrl":null,"title":"example","url":"https://www.youtube.com/watch?v=abcvideo001"}]}"#
+        );
         let result: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(result["videos"][0]["id"], "abcvideo001");
         assert_eq!(result["failures"].as_array().unwrap().len(), 2);

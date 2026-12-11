@@ -89,6 +89,8 @@ impl CreatePostRequest<'_> {
                     json!({"entity_type":"SPOILER","offset":range.offset,"length":range.length}),
                 );
             }
+            let mut entities = Value::Array(entities);
+            entities.sort_all_objects();
             result.insert(
                 "text_entities".into(),
                 serde_json::to_string(&entities).map_err(|_| InvalidInput)?,
@@ -123,6 +125,8 @@ impl CreatePostRequest<'_> {
                 }
                 attachment.insert("text_with_styling_info".into(), Value::Array(ranges));
             }
+            let mut attachment = Value::Object(attachment);
+            attachment.sort_all_objects();
             result.insert(
                 "text_attachment".into(),
                 serde_json::to_string(&attachment).map_err(|_| InvalidInput)?,
@@ -133,10 +137,9 @@ impl CreatePostRequest<'_> {
                 .get("gif-provider")
                 .filter(|s| !s.is_empty())
                 .ok_or(InvalidInput)?;
-            result.insert(
-                "gif_attachment".into(),
-                json!({"gif_id":id,"provider":provider}).to_string(),
-            );
+            let mut attachment = json!({"gif_id":id,"provider":provider});
+            attachment.sort_all_objects();
+            result.insert("gif_attachment".into(), attachment.to_string());
         }
         if let Some(raw) = o.get("poll-options") {
             let values: Vec<_> = raw.split(',').collect();
@@ -150,7 +153,9 @@ impl CreatePostRequest<'_> {
             {
                 poll.insert(name.into(), json!(value));
             }
-            result.insert("poll_attachment".into(), Value::Object(poll).to_string());
+            let mut poll = Value::Object(poll);
+            poll.sort_all_objects();
+            result.insert("poll_attachment".into(), poll.to_string());
         }
         Ok(result)
     }

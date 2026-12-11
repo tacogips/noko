@@ -94,7 +94,10 @@ fn state(tx: &Transaction<'_>, id: i64, expected: i64) -> Result<i64, MemoryErro
 fn apply(tx: &Transaction<'_>, record: &MemoryRecord) -> Result<(), MemoryError> {
     tx.execute(
         "UPDATE memory_entries SET data=?1 WHERE id=?2",
-        params![serde_json::to_string(&record.payload)?, record.record_id],
+        params![
+            super::records::canonical_payload(&record.payload)?,
+            record.record_id
+        ],
     )?;
     tx.execute(
         "UPDATE memory_record_details SET tags=?1,related_ids=?2,files=?3 WHERE entry_id=?4",
@@ -108,7 +111,7 @@ fn apply(tx: &Transaction<'_>, record: &MemoryRecord) -> Result<(), MemoryError>
     super::snapshot::record_updated(
         tx,
         record.record_id,
-        &serde_json::to_string(&record.payload)?,
+        &super::records::canonical_payload(&record.payload)?,
         true,
     )?;
     Ok(())
@@ -301,5 +304,62 @@ impl MemoryStore<'_> {
         expected_head_version: i64,
     ) -> Result<RecordVersion, MemoryError> {
         self.move_version(id, record_id, expected_head_version, false)
+    }
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+    use crate::store::records::RecordInput;
+
+    #[test]
+    fn history_restore_persists_feature_off_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let clock = noko_clock::SystemClock;
+        let store = MemoryStore::new(&root, &clock);
+        let id = MemoryId::new("memory").unwrap();
+        let mut input = RecordInput {
+            node_id: None,
+            tags: vec!["tag".into()],
+            related_record_ids: vec![],
+            files: None,
+            payload: serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":3}"#).unwrap(),
+        };
+        let record = store.save_record(&id, "flow", &input).unwrap();
+        store
+            .snapshot(
+                &id,
+                "flow",
+                None,
+                "tag",
+                1000,
+                super::super::snapshot::SnapshotAction::Load,
+            )
+            .unwrap()
+            .snapshot
+            .unwrap();
+        input.payload = serde_json::json!(0);
+        store
+            .update_record(&id, "flow", None, record.record_id, &input)
+            .unwrap();
+        store.restore_version(&id, record.record_id, 1, 2).unwrap();
+        let conn = store.open(&id, false).unwrap().unwrap();
+        let data: String = conn
+            .query_row(
+                "SELECT data FROM memory_entries WHERE id=?1",
+                [record.record_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(data, r#"{"a":3,"z":{"a":2,"z":1}}"#);
+        let snapshot_data: String = conn
+            .query_row(
+                "SELECT data FROM snapshot_versions WHERE record_id=?1 ORDER BY version DESC LIMIT 1",
+                [record.record_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(snapshot_data, data);
     }
 }

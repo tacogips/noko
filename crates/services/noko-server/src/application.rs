@@ -743,7 +743,8 @@ fn json_with_identity(
     json_response(status, value, route)
 }
 
-fn json_response(status: StatusCode, value: Value, route: Option<Route>) -> Response {
+fn json_response(status: StatusCode, mut value: Value, route: Option<Route>) -> Response {
+    value.sort_all_objects();
     let mut response = Response::new(Body::from(value.to_string()));
     *response.status_mut() = status;
     response.headers_mut().insert(

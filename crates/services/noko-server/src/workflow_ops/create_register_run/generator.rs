@@ -85,7 +85,8 @@ impl Generator for NativeGenerator {
                 teardown_timeout: std::time::Duration::ZERO,
                 events: Arc::new(Sink),
             };
-            let input = serde_json::json!({"instruction":"Return only a JSON workflow definition with exactly the requested id, one agent node, and valid steps.", "id":id, "prompt":prompt});
+            let mut input = serde_json::json!({"instruction":"Return only a JSON workflow definition with exactly the requested id, one agent node, and valid steps.", "id":id, "prompt":prompt});
+            input.sort_all_objects();
             let stdin = serde_json::to_string(&input).map_err(|_| failure())?;
             if stdin.len() > MAX_RESULT {
                 return Err(failure());

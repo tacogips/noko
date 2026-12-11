@@ -220,6 +220,9 @@ async fn run_writer(args: &[String]) -> Outcome {
                     body.insert("media".into(), json!({"media_ids":media_ids}));
                 }
                 if let Some(credentials) = &oauth1 {
+                    if let Some(body) = &mut request.body {
+                        body.sort_all_objects();
+                    }
                     let body = match serde_json::to_vec(&request.body) {
                         Ok(body) => body,
                         Err(_) => return error(10, "INTERNAL_ERROR"),
@@ -279,6 +282,9 @@ async fn run_writer(args: &[String]) -> Outcome {
                 }
             }
             let response = if let Some(credentials) = &oauth1 {
+                if let Some(body) = &mut request.body {
+                    body.sort_all_objects();
+                }
                 let body = match serde_json::to_vec(&request.body) {
                     Ok(body) => body,
                     Err(_) => return error(10, "INTERNAL_ERROR"),
@@ -426,7 +432,8 @@ async fn main() {
         );
         return;
     }
-    let result = run_writer(&args).await;
+    let mut result = run_writer(&args).await;
+    result.output.sort_all_objects();
     let secrets = output_credentials(&args);
     let output = match scrub_output(&result.output.to_string(), &secrets) {
         Ok(output) => output,

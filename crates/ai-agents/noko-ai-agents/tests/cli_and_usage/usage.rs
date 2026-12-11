@@ -47,8 +47,7 @@ async fn claude_usage_queries_stdio_and_classifies_windows() {
     let (_dir, executable) = mock_script(
         r#"
 IFS= read -r request
-case "$request" in *'"type":"control_request"'*) ;; *) exit 4;; esac
-case "$request" in *'"subtype":"get_usage"'*) ;; *) exit 4;; esac
+[ "$request" = '{"request":{"subtype":"get_usage"},"request_id":"usage","type":"control_request"}' ] || exit 4
 printf '%s\n' '{"type":"control_response","response":{"windows":[{"minutes":300,"utilization":30,"resetsAt":"2026-01-02T00:00:00Z"},{"minutes":10080,"utilization":100,"resetsAt":"2026-01-03T00:00:00Z"},{"minutes":60,"utilization":12,"resetsAt":"2026-01-01T00:00:00Z"}]}}'
 "#,
     );

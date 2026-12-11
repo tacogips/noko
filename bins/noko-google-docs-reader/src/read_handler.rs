@@ -254,9 +254,10 @@ where
         )
         .await
         .map_err(read_error)?;
-        let output =
-            serde_json::json!({"pages": pages.values, "nextPageToken": pages.next_page_token})
-                .to_string();
+        let mut output =
+            serde_json::json!({"pages": pages.values, "nextPageToken": pages.next_page_token});
+        output.sort_all_objects();
+        let output = output.to_string();
         return scrub_provider_output(&output, credential).map_err(|_| "REDACTION_FAILURE".into());
     }
     let request = authenticated_request(operation, &ids, &query, body.as_ref(), credential)

@@ -188,7 +188,9 @@ where
     if let Some(secret) = secret {
         builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {secret}"));
     }
-    let request = builder.body(Bytes::from(serde_json::to_vec(body)?))?;
+    let mut body = body.clone();
+    body.sort_all_objects();
+    let request = builder.body(Bytes::from(serde_json::to_vec(&body)?))?;
     let response = send(endpoint, request, 8 * 1024 * 1024).await?;
     if !response.status().is_success() {
         return Err(std::io::Error::other("LLM HTTP request failed").into());
@@ -200,9 +202,10 @@ where
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .ok_or_else(|| std::io::Error::other("LLM HTTP response has no content"))?;
-    let value = extract_json_payload(content).ok_or_else(|| {
+    let mut value = extract_json_payload(content).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, "LLM returned no JSON")
     })?;
+    value.sort_all_objects();
     if let Some(secret) = secret {
         let mut redactor = noko_redact::Redactor::with_min_secret_len(1);
         redactor.register_exact_secret(secret);

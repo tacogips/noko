@@ -2,7 +2,7 @@
 use super::Command;
 use crate::composition::Composition;
 use noko_memory::cache::{
-    CacheError, CachePolicy, CacheProtection, CachePut, CacheReference, CacheStore,
+    CacheError, CachePolicy, CacheProtection, CachePut, CacheReference, CacheResult, CacheStore,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -33,6 +33,17 @@ fn emit(value: &impl Serialize) -> Result<(), String> {
         serde_json::to_string(value).map_err(super::runtime_error)?
     );
     Ok(())
+}
+fn sort_result_payloads(result: &mut CacheResult) {
+    for lookup in &mut result.results {
+        if let Some(payload) = lookup
+            .entry
+            .as_mut()
+            .and_then(|entry| entry.payload.as_mut())
+        {
+            payload.sort_all_objects();
+        }
+    }
 }
 fn references(cmd: &Command) -> Result<Vec<CacheReference>, String> {
     if let Some(path) = cmd.value("entries-file") {
@@ -125,7 +136,9 @@ pub(super) fn run(cmd: &Command, ctx: &Composition) -> Result<(), String> {
                 max_bytes: number(cmd, "max-bytes", 268_435_456)?,
             };
             let stats = store.configure(id, policy, now).map_err(cache_error)?;
-            emit(&serde_json::json!({"deletedCount": 0, "results": [], "stats": stats}))
+            let mut value = serde_json::json!({"deletedCount": 0, "results": [], "stats": stats});
+            value.sort_all_objects();
+            emit(&value)
         }
         "put" => {
             if cmd.value("request-file").is_some() {
@@ -158,18 +171,18 @@ pub(super) fn run(cmd: &Command, ctx: &Composition) -> Result<(), String> {
             } else {
                 vec![required(cmd, "key")?.into()]
             };
-            emit(
-                &store
-                    .get(
-                        id,
-                        scope()?,
-                        &keys,
-                        now,
-                        number(cmd, "max-output-bytes", 67_108_864)?,
-                        cmd.operation == "get",
-                    )
-                    .map_err(cache_error)?,
-            )
+            let mut result = store
+                .get(
+                    id,
+                    scope()?,
+                    &keys,
+                    now,
+                    number(cmd, "max-output-bytes", 67_108_864)?,
+                    cmd.operation == "get",
+                )
+                .map_err(cache_error)?;
+            sort_result_payloads(&mut result);
+            emit(&result)
         }
         "delete" => emit(
             &store
@@ -202,8 +215,37 @@ pub(super) fn run(cmd: &Command, ctx: &Composition) -> Result<(), String> {
         }
         "prune" => {
             let stats = store.prune(id, now).map_err(cache_error)?;
-            emit(&serde_json::json!({"deletedCount": 0, "results": [], "stats": stats}))
+            let mut value = serde_json::json!({"deletedCount": 0, "results": [], "stats": stats});
+            value.sort_all_objects();
+            emit(&value)
         }
         _ => Err("unknown cache operation".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_get_sorts_payload_without_reordering_typed_fields() {
+        let mut result: CacheResult = serde_json::from_str(
+            r#"{
+            "results":[{"key":"k","status":"hit","entry":{"key":"k","scope":"s",
+              "revision":"r","fetchedAt":"t","expiresAt":"t",
+              "payload":{"z":0,"a":{"z":1,"a":2}},"byteCount":1,"protectFromEviction":false}}],
+            "deletedCount":0,"stats":{"entryCount":1,"byteCount":1,"expiredCount":0,
+              "evictedCount":0,"protectedByteCount":0,"policy":{"ttlSeconds":1,"maxBytes":1}}
+        }"#,
+        )
+        .unwrap();
+        sort_result_payloads(&mut result);
+        let encoded = serde_json::to_string(&result).unwrap();
+        assert!(
+            encoded.starts_with(
+                r#"{"results":[{"key":"k","status":"hit","entry":{"key":"k","scope":"s"#
+            )
+        );
+        assert!(encoded.contains(r#""payload":{"a":{"a":2,"z":1},"z":0}"#));
     }
 }

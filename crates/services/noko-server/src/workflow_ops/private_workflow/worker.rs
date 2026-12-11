@@ -196,7 +196,7 @@ pub async fn serve_private_workflow_worker(
             result = execute(request, cancel.clone()) => result,
         }
     };
-    let reply = match outcome {
+    let mut reply = match outcome {
         PrivateWorkerOutcome::Result { model: _, payload } => {
             let model = expected_model;
             json!({"version":3,"capabilities":caps,"kind":"result","output":{"provider":"noko","model":model,"promptText":"","completionPassed":true,"when":{"always":true},"payload":payload}})
@@ -205,6 +205,7 @@ pub async fn serve_private_workflow_worker(
             json!({"version":3,"capabilities":caps,"kind":"failure","failure":{"code":code,"message":"ephemeral agent execution failed"}})
         }
     };
+    reply.sort_all_objects();
     serde_json::to_writer(&mut output, &reply)?;
     output.write_all(b"\n")?;
     Ok(())

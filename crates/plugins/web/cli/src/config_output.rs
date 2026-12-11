@@ -21,7 +21,9 @@ pub fn scrub_output(
         redactor.register_exact_secret(secret);
     }
     register_environment(env, &mut redactor);
-    let json = serde_json::to_string(value).map_err(|_| RedactionFailure)?;
+    let mut value = value.clone();
+    value.sort_all_objects();
+    let json = serde_json::to_string(&value).map_err(|_| RedactionFailure)?;
     redactor.scrub_json_response(&json)
 }
 
@@ -73,7 +75,8 @@ pub(crate) fn scrub(
     let mut redactor = Redactor::with_min_secret_len(1);
     collect(value, &mut redactor);
     register_environment(env, &mut redactor);
-    let filtered = redactor.redact_json(value);
+    let mut filtered = redactor.redact_json(value);
+    filtered.sort_all_objects();
     let json = serde_json::to_string(&filtered).map_err(|_| RedactionFailure)?;
     let safe = redactor.scrub_json_response(&json)?;
     serde_json::from_str(&safe).map_err(|_| RedactionFailure)

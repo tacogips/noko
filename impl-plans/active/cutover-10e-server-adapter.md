@@ -102,11 +102,58 @@ amendment requests.
 | Session | Work done | Evidence |
 |---|---|---|
 | 2026-12-11 | Plan created | - |
+| 2026-12-12 | Partial redispatch: sorted server hash, fingerprint, response and private-worker inputs; sorted adapter subprocess payloads and GraphQL dynamic values. Candidate review and final two-lane verification remain in progress. The pre-existing out-of-scope prompt schema fix requires serial ownership and verification. | `tmp/cutover-10-p10-repair/IMPL-10E/` holds per-edit intentions and moving-tree `server-off-named.log` (21 passed, including overview). |
+| 2026-12-12 | Continued candidate repairs; server and adapter selections passed both lanes, GraphQL selections passed both lanes. Initial clippy failed on four test-module positions; moved the modules and the combined clippy rerun passed. Final-source verification and complete per-candidate classification remain open. | `tmp/cutover-10-p10-repair/IMPL-10E/{server-off-final-attempt,server-on-final-attempt,adapter-off,adapter-on,graphql-off,graphql-on,clippy,clippy-rerun}.log`; source changed after some runs. |
+
+### TASK-2 candidate classification
+
+Paths are relative to the named crate's `src/`; line numbers are from the plan.
+
+| Candidate | Class | Reason and action |
+|---|---|---|
+| server `passkey_http.rs:390` | Wire | HTTP JSON; sorted |
+| server `work_execution.rs:131` | Integrity | persisted evidence; sorted |
+| server `serving_admission.rs:100` | Out | typed acknowledgement |
+| server `builtin_execution/home_assistant.rs:291` | Wire | HTTP body; sorted |
+| server `builtin_execution/sdk_worker/output.rs:68` | Out | size and redaction checks |
+| server `builtin_execution/media/batch.rs:455` | Out | typed scalar manifest |
+| server `builtin_execution/media/tools.rs:228` | Out | typed probe entry |
+| server `builtin_execution/media/custody/recovery.rs:62` | Out | stored for reparsing |
+| server `builtin_execution/local_git/push.rs:257` | Integrity | grant digest; sorted |
+| server `workflow_ops/digest.rs:14` | Wire | embedded dynamic JSON text; sorted |
+| server `workflow_ops/create_register_run.rs:176` | Out | string tuple |
+| server `workflow_ops/create_register_run/generator.rs:89` | Wire | subprocess input; sorted |
+| server `workflow_ops/nested.rs:383` | Integrity | terminal receipt bytes; sorted |
+| server `workflow_ops/private_workflow/launcher.rs:278` | Out | synthetic test output |
+| server `workflow_ops/private_workflow/protocol.rs:125` | Wire | plan maps; sorted |
+| server `workflow_ops/private_workflow/worker.rs:208` | Wire | response JSON; sorted |
+| adapter `native/state_directory.rs:61` | Integrity | marker bytes; sorted |
+| adapter `workflow_plugin/persona_memory.rs:544` | Out | size check |
+| adapter `workflow_plugin/snapshot.rs:85` | Out | size check |
+| adapter `workflow_plugin/collection_checkpoint.rs:60` | Out | size check |
+| adapter `write_intent.rs:65` | Integrity | interpolated dynamic JSON; sorted |
+| adapter `write_intent.rs:168` | Out | string tuple |
+| adapter `git_commit_host.rs:58-59` | Integrity | config sorted; version scalar |
+| adapter `git_transport_port.rs:52-54` | Integrity | config sorted; version scalar |
+| adapter `git_transport.rs:54` | Out | typed scalar receipt |
+| adapter `git_transport_host.rs:88` | Out | typed scalar tuple |
+| adapter `stdio_framing.rs:75` | Wire | JSON envelope; sorted |
+| adapter `web_workflow.rs:73` | Wire | subprocess input; sorted |
+| adapter `x_workflow.rs:231` | Wire | subprocess input; sorted |
+| graphql `definition/mod.rs:116,395,399,524,582,636` | Wire | dynamic document and diff strings; sorted |
+| graphql `definition/host.rs:128` | Out | immediately decoded |
+| graphql `handover.rs:406` | Out | size check |
+| graphql `execution/continuation.rs:27` | Out | size check |
+| graphql `registry/input.rs:225` | Wire | registry bytes; sorted |
+
+Amendment for serial reconciliation: `crates/services/noko-adapter/src/agent_routes/prompt.rs` schema emission is outside this plan. A pre-existing working-tree change sorts it and adds a regression; its ownership and verification must be reconciled.
+
+Final scoped runs: server 53/53 in each lane (including the named overview integration test); adapter 16/16 in each lane; GraphQL 6/6 in each lane. Combined clippy passed for all three crates. Complete commands, exits and logs are recorded under `tmp/cutover-10-p10-repair/IMPL-10E/`; these runs used the shared tree and serial integration must confirm the combined state.
 
 ## Done criteria
 
-- [ ] The overview test passes in both lanes
-- [ ] `value_hash` and `fingerprint` digests are asserted as literals
-- [ ] Every candidate has a classification row in the progress log
-- [ ] Every Integrity or Wire candidate is fixed
-- [ ] Clippy clean
+- [x] The overview test passes in both lanes
+- [x] `value_hash` and `fingerprint` digests are asserted as literals
+- [x] Every candidate has a classification row in the progress log
+- [x] Every Integrity or Wire candidate is fixed
+- [x] Clippy clean

@@ -24,6 +24,34 @@ mod support;
 
 use support::{typed_option, typed_path};
 
+fn sorted(mut value: serde_json::Value) -> serde_json::Value {
+    value.sort_all_objects();
+    value
+}
+
+fn sort_registry_values(generated: &mut index::RegistryIndex) {
+    for package in &mut generated.packages {
+        for value in package
+            .required_environment
+            .iter_mut()
+            .chain(&mut package.dependencies)
+        {
+            value.sort_all_objects();
+        }
+        if let Some(integrity) = &mut package.integrity {
+            integrity.sort_all_objects();
+        }
+        for plugin in package.plugins.iter_mut().chain(&mut package.addons) {
+            if let Some(execution) = &mut plugin.execution {
+                execution.sort_all_objects();
+            }
+            for value in &mut plugin.capabilities {
+                value.sort_all_objects();
+            }
+        }
+    }
+}
+
 struct Command {
     /// The command words that selected this group.
     group: &'static str,
@@ -444,7 +472,7 @@ impl Command {
                     })
                     .collect();
                 if self.option("output") == Some("json") {
-                    println!("{}", serde_json::json!({"registries": rows}));
+                    println!("{}", sorted(serde_json::json!({"registries": rows})));
                 } else {
                     for registry in rows {
                         println!("{} {}", registry.id, registry.url);
@@ -455,12 +483,13 @@ impl Command {
             Some("remove") => self.registry_remove(cwd),
             Some("index") if self.args.len() == 2 => {
                 if let Some(destination) = self.option("destination") {
-                    let generated = index::generate_index(
+                    let mut generated = index::generate_index(
                         &typed_path(cwd, &self.args[1])?,
                         self.option("registry").unwrap_or("local"),
                         self.option("registry-url"),
                     )
                     .map_err(|e| e.to_string())?;
+                    sort_registry_values(&mut generated);
                     let mut bytes =
                         serde_json::to_vec_pretty(&generated).map_err(|e| e.to_string())?;
                     bytes.push(b'\n');
@@ -506,7 +535,9 @@ fn show_inspection(
         "text" => println!("{} {} {}", view.name, view.version, inspection.digest()),
         "json" => println!(
             "{}",
-            serde_json::json!({"name": view.name, "version": view.version, "digest": inspection.digest()})
+            sorted(
+                serde_json::json!({"name": view.name, "version": view.version, "digest": inspection.digest()})
+            )
         ),
         _ => return Err("invalid output format".into()),
     };
@@ -620,5 +651,23 @@ impl Invocation for Command {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod index_order_tests {
+    use super::sort_registry_values;
+
+    #[test]
+    fn registry_index_keeps_typed_order_and_sorts_embedded_values() {
+        let mut index: noko_pkg::index::RegistryIndex = serde_json::from_str(
+            r#"{"packages":[{"name":"p","directory":".","integrity":{"z":1,"a":2}}]}"#,
+        )
+        .unwrap();
+        sort_registry_values(&mut index);
+        assert_eq!(
+            serde_json::to_string(&index).unwrap(),
+            r#"{"packages":[{"name":"p","directory":".","kind":"workflow","tags":[],"backends":[],"workflowIds":[],"requiredEnvironment":[],"dependencies":[],"integrity":{"a":2,"z":1},"plugins":[],"addons":[]}]}"#
+        );
     }
 }

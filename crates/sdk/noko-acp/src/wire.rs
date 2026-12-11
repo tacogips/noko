@@ -225,8 +225,7 @@ pub fn parse_message(dialect: Dialect, bytes: &[u8]) -> WireMessage {
 }
 /// Encodes one frame without its newline.
 ///
-/// Object keys come out sorted at every depth because `serde_json::Map` is a
-/// `BTreeMap` (the `preserve_order` feature is not enabled).
+/// Object keys are explicitly sorted at every depth before serialization.
 pub fn encode_message(
     dialect: Dialect,
     message: &WireMessage,
@@ -264,7 +263,9 @@ pub fn encode_message(
         }
         WireMessage::DropUnaddressedError => return serde_json::to_vec(&Value::Null),
     }
-    serde_json::to_vec(&Value::Object(obj))
+    let mut frame = Value::Object(obj);
+    frame.sort_all_objects();
+    serde_json::to_vec(&frame)
 }
 
 #[cfg(test)]

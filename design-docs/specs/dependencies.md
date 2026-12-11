@@ -101,7 +101,8 @@ This document defines the Rust crate selection for the **noko** workspace (`D15`
 
 | Crate | Advisory | Reachable | Action | Reason | Review Date |
 |-------|----------|-----------|--------|--------|-------------|
-| (none recorded yet; populated once Phase 0 workspace crates and `Cargo.lock` are audited via `mise run audit`) | - | - | - | - | - |
+| chrono 0.4.45 | RUSTSEC-2026-0543 | yes | accept | unmaintained notice with no upgrade; `jiff` migration in 1.1 | 2027-03-07 |
+| chrono-tz 0.10.4 | RUSTSEC-2026-0555 | yes | accept | unmaintained notice with no upgrade; `jiff` migration in 1.1 | 2027-03-07 |
 
 ---
 

@@ -156,7 +156,9 @@ pub fn report_request(
         .get("request")
         .filter(|value| value.is_object())
         .ok_or("report request must be an object")?;
-    let body = serde_json::to_vec(body).map_err(|_| "invalid report request")?;
+    let mut body = body.clone();
+    body.sort_all_objects();
+    let body = serde_json::to_vec(&body).map_err(|_| "invalid report request")?;
     let mut auth = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
         .map_err(|_| "invalid access token")?;
     auth.set_sensitive(true);
@@ -228,6 +230,23 @@ mod tests {
         Mock, MockServer, ResponseTemplate,
         matchers::{body_json, header, method, path},
     };
+    #[test]
+    fn report_request_sorts_nested_json_wire_bytes() {
+        let args = json!({
+            "property": "properties/123",
+            "request": {"z": [{"z": 1, "a": 2}], "a": {"z": 3, "a": 4}}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let token = SecretValue::new("synthetic-token".into());
+        let request = report_request("gaRunReport", &args, &token).unwrap();
+        assert_eq!(
+            request.body().as_ref(),
+            br#"{"a":{"a":4,"z":3},"z":[{"a":2,"z":1}]}"#
+        );
+    }
+
     #[tokio::test]
     async fn every_report_route_sends_validated_resource_and_json() {
         let server = MockServer::start().await;

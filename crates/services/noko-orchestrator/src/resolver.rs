@@ -24,7 +24,7 @@ pub struct ResolvedDroneWorkflow {
     pub caps: WorkflowCaps,
 }
 fn checked(definition: Value, origin: WorkflowOrigin) -> Result<ResolvedDroneWorkflow, String> {
-    let bytes = serde_json::to_vec(&definition).map_err(|e| e.to_string())?;
+    let bytes = canonical_definition_bytes(&definition).map_err(|e| e.to_string())?;
     crate::archetypes::validate_definition(&bytes).map_err(|e| format!("invalid workflow: {e}"))?;
     let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
     use std::fmt::Write;
@@ -39,6 +39,11 @@ fn checked(definition: Value, origin: WorkflowOrigin) -> Result<ResolvedDroneWor
         sha256,
         caps,
     })
+}
+pub(crate) fn canonical_definition_bytes(definition: &Value) -> Result<Vec<u8>, serde_json::Error> {
+    let mut definition = definition.clone();
+    definition.sort_all_objects();
+    serde_json::to_vec(&definition)
 }
 /// Validate a fully bound workflow before constructing a launch plan.
 pub fn validate_bound_definition(definition: &Value) -> Result<(), String> {
@@ -308,5 +313,26 @@ pub fn effective_policy(
         allowed_executables: allowed,
         denied_executables: denied,
         max_tier,
+    }
+}
+
+#[cfg(test)]
+mod canonical_definition_tests {
+    #[test]
+    fn nested_definition_digest_uses_feature_off_order() {
+        let definition: serde_json::Value =
+            serde_json::from_str(r#"{"z":0,"a":{"z":2,"a":1}}"#).unwrap();
+        let bytes = super::canonical_definition_bytes(&definition).unwrap();
+        assert_eq!(bytes, br#"{"a":{"a":1,"z":2},"z":0}"#);
+        let hash = ring::digest::digest(&ring::digest::SHA256, &bytes);
+        let actual: String = hash
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            actual,
+            "46d53c4304435e89baf03454d66a45c7f4114424fdada811fb91bb68d1bfd12c"
+        );
     }
 }

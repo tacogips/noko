@@ -1,12 +1,26 @@
-
 use super::*;
 fn args(values: &[&str]) -> Vec<String> {
     values.iter().map(|s| (*s).to_owned()).collect()
 }
 #[test]
 fn flag_shaped_values_are_rejected_for_all_valued_options() {
-    for flag in ["--api-version", "--timeout", "--poll-interval", "--location", "--profile", "--file", "--mime-type", "--body", "--param", "--query"] {
-        assert_eq!(parse_options(&args(&[flag, "--other"])).err().as_deref(), Some("option requires a value"), "{flag}");
+    for flag in [
+        "--api-version",
+        "--timeout",
+        "--poll-interval",
+        "--location",
+        "--profile",
+        "--file",
+        "--mime-type",
+        "--body",
+        "--param",
+        "--query",
+    ] {
+        assert_eq!(
+            parse_options(&args(&[flag, "--other"])).err().as_deref(),
+            Some("option requires a value"),
+            "{flag}"
+        );
     }
 }
 #[test]
@@ -122,8 +136,46 @@ async fn mocked_provider_response_is_redacted_at_output_boundary() {
         "{}",
         &authorization,
         std::time::Duration::from_secs(3),
-    ).await.unwrap();
+    )
+    .await
+    .unwrap();
     let output = scrub_output(&text, "synthetic-token").unwrap();
     assert!(!output.contains("synthetic-token"));
     assert!(output.contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn next_page_request_body_is_sent_with_sorted_keys() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let body = next_page_body(
+        r#"{"zone":1,"filter":{"y":[{"d":1,"c":2}],"b":3}}"#,
+        "next".into(),
+    )
+    .unwrap();
+    send_request(
+        Executable::Reader,
+        "projects.locations.processors.dataset.listDocuments",
+        &OcrTransport::default(),
+        &CancellationToken::new(),
+        &http::Method::POST,
+        &server.uri(),
+        &[],
+        &body,
+        &http::HeaderValue::from_static("Bearer synthetic-token"),
+        std::time::Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    let sent = server.received_requests().await.unwrap();
+    assert_eq!(
+        std::str::from_utf8(&sent[0].body).unwrap(),
+        r#"{"filter":{"b":3,"y":[{"c":2,"d":1}]},"pageToken":"next","zone":1}"#
+    );
+    assert!(next_page_body("[]", "next".into()).is_err());
 }

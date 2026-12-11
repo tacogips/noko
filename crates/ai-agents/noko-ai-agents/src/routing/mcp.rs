@@ -51,8 +51,9 @@ pub fn claude_mcp_config_args(servers: &[McpServer]) -> Result<Vec<String>, Agen
             json!({"command": server.command, "args": server.args, "env": env}),
         );
     }
-    let text = serde_json::to_string(&json!({"mcpServers": entries}))
-        .map_err(|e| AgentError::Internal(e.to_string()))?;
+    let mut config = json!({"mcpServers": entries});
+    config.sort_all_objects();
+    let text = serde_json::to_string(&config).map_err(|e| AgentError::Internal(e.to_string()))?;
     Ok(vec!["--mcp-config".into(), text])
 }
 fn key(name: &str) -> String {

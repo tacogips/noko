@@ -43,6 +43,7 @@ impl Command {
         copy_init_tree(&directory, staging.path())?;
         let mut value = serde_json::json!({"name":name,"version":"0.1.0","workflowDirectory":workflow,
             "integrity":{"algorithm":"sha256","format":"noko-pkg-sha256-v1","digest":format!("sha256:{}", "0".repeat(64))}});
+        value.sort_all_objects();
         std::fs::write(
             staging.path().join("noko-package.json"),
             serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?,
@@ -59,7 +60,10 @@ impl Command {
         }
         match self.option("output").unwrap_or("text") {
             "text" => println!("{}", directory.display()),
-            "json" => println!("{}", serde_json::json!({"directory":directory,"name":name})),
+            "json" => println!(
+                "{}",
+                super::sorted(serde_json::json!({"directory":directory,"name":name}))
+            ),
             _ => return Err("invalid output format".into()),
         }
         Ok(())
@@ -205,7 +209,7 @@ impl Command {
             ),
             "json" => {
                 let rows: Vec<_> = records.iter().map(|r| &r.package).collect();
-                println!("{}", serde_json::json!({"packages": rows}));
+                println!("{}", super::sorted(serde_json::json!({"packages": rows})));
             }
             _ => return Err("invalid output format".into()),
         }
@@ -290,12 +294,14 @@ impl Command {
         match self.option("output").unwrap_or("text") {
             "json" if empty_list => println!(
                 "{}",
-                serde_json::json!({"command": "list", "dryRun": false, "message": "no packages found", "packages": [], "scope": self.group})
+                super::sorted(
+                    serde_json::json!({"command": "list", "dryRun": false, "message": "no packages found", "packages": [], "scope": self.group})
+                )
             ),
             "text" if empty_list => println!("no packages found"),
             "json" => {
                 let packages: Vec<_> = entries.iter().map(|(_, entry)| entry).collect();
-                let value = serde_json::json!({"packages": packages});
+                let value = super::sorted(serde_json::json!({"packages": packages}));
                 println!(
                     "{}",
                     serde_json::to_string(&value).map_err(|e| e.to_string())?
@@ -429,7 +435,7 @@ impl Command {
                 }
                 "Registry" => {
                     let digest = entry.source.archive_digest.as_deref().ok_or("locked archive digest is missing")?;
-                    let bytes = serde_json::to_vec(&serde_json::json!({"packages":[{"name":entry.name,"directory":".","archiveURL":reference,"archiveSHA256":digest}]})).map_err(|e| e.to_string())?;
+                    let bytes = serde_json::to_vec(&super::sorted(serde_json::json!({"packages":[{"name":entry.name,"directory":".","archiveURL":reference,"archiveSHA256":digest}]}))).map_err(|e| e.to_string())?;
                     let http = search::registry_http_client();
                     let downloader = materialize::registry::HttpArchiveDownloader::new(&http);
                     materialize::registry(&bytes, &entry.name, base, &downloader, &CancellationToken::new(), Some(entry)).await

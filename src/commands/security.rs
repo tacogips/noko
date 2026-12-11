@@ -118,7 +118,11 @@ impl Auth {
             "users" => {
                 let users = service.users()?;
                 if self.json != Some(false) {
-                    let users: Vec<_> = users.iter().map(|user| serde_json::json!({"id": user.id.to_string(), "name": user.name, "enabled": user.enabled})).collect();
+                    let users: Vec<_> = users.iter().map(|user| {
+                        let mut value = serde_json::json!({"id": user.id.to_string(), "name": user.name, "enabled": user.enabled});
+                        value.sort_all_objects();
+                        value
+                    }).collect();
                     if self.json == Some(true) {
                         println!("{}", serde_json::json!({"users": users}));
                     } else if users.is_empty() {

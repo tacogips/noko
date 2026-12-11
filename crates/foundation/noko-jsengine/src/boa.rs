@@ -59,7 +59,12 @@ impl JsFilterEngine for BoaFilterEngine {
         runtime.set_recursion_limit(
             usize::try_from(self.limits.max_instructions.min(512)).unwrap_or(512),
         );
-        for (key, value) in vars {
+        let mut sorted_vars = Value::Object(vars.clone());
+        sorted_vars.sort_all_objects();
+        let Value::Object(sorted_vars) = sorted_vars else {
+            unreachable!()
+        };
+        for (key, value) in &sorted_vars {
             let value = JsValue::from_json(value, &mut ctx)
                 .map_err(|e| JsError::UnsupportedValue(e.to_string()))?;
             ctx.register_global_property(JsString::from(key.as_str()), value, Attribute::all())
@@ -103,5 +108,22 @@ impl JsFilterEngine for BoaFilterEngine {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+    #[test]
+    fn object_keys_match_feature_off_order() {
+        let vars: Value = serde_json::from_str(r#"{"obj":{"z":{"z":1,"a":2},"a":3}}"#).unwrap();
+        let result = BoaFilterEngine::default()
+            .eval_bool(
+                "Object.keys(obj).join(',') === 'a,z' && Object.keys(obj.z).join(',') === 'a,z'",
+                vars.as_object().unwrap(),
+                CancellationToken::new(),
+            )
+            .unwrap();
+        assert!(result);
     }
 }

@@ -15,6 +15,14 @@ use ring::digest::{Context, SHA256};
 use std::num::NonZeroU32;
 use tokio_util::sync::CancellationToken;
 
+fn canonical_config(
+    config: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut config = serde_json::to_value(config)?;
+    config.sort_all_objects();
+    serde_json::to_vec(&config)
+}
+
 fn failure(message: impl Into<String>) -> StepFailure {
     StepFailure::from(message.into())
 }
@@ -83,7 +91,7 @@ pub(super) fn request(
     }
     let metadata = authored(kind)?;
     let mut digest = Context::new(&SHA256);
-    let config = serde_json::to_vec(&metadata.config).map_err(|e| failure(e.to_string()))?;
+    let config = canonical_config(metadata.config).map_err(|e| failure(e.to_string()))?;
     let version = serde_json::to_vec(&metadata.version).map_err(|e| failure(e.to_string()))?;
     for part in [
         route.as_str().as_bytes(),
@@ -242,4 +250,19 @@ pub(super) async fn execute(
         .output
         .validate_in_session(step, snapshot, outcome.output)?;
     Ok((staged, outcome.disposition))
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+    #[test]
+    fn config_matches_feature_off_bytes() {
+        let value: serde_json::Value =
+            serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":3}"#).unwrap();
+        assert_eq!(
+            canonical_config(value.as_object()).unwrap(),
+            br#"{"a":3,"z":{"a":2,"z":1}}"#
+        );
+        assert_eq!(canonical_config(None).unwrap(), b"null");
+    }
 }

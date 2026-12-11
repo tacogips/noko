@@ -147,7 +147,19 @@ pub(super) async fn run(
         api_key_env: values.get("api-key-env").cloned(),
         base_url: values.get("base-url").cloned(),
     };
-    match typesafe::evaluate(request, transport.as_ref(), &cancel).await {
+    let result = typesafe::evaluate(request, transport.as_ref(), &cancel)
+        .await
+        .map(|mut result| {
+            for answer in result.answers.values_mut() {
+                if let typesafe::Answer::Score { legend, .. } = answer {
+                    for value in legend.values_mut() {
+                        value.sort_all_objects();
+                    }
+                }
+            }
+            result
+        });
+    match result {
         Ok(result) => match serde_json::to_string(&result) {
             Ok(output) => {
                 let _ = io.stdout.write_all(format!("{output}\n").as_bytes()).await;

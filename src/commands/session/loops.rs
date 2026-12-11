@@ -9,6 +9,18 @@ use std::path::Path;
 
 mod promote_capture;
 
+fn sorted(mut value: serde_json::Value) -> serde_json::Value {
+    value.sort_all_objects();
+    value
+}
+
+fn sort_evidence_steps(steps: &mut [serde_json::Value]) {
+    for step in steps.iter_mut() {
+        step.sort_all_objects();
+    }
+    steps.sort_by_key(serde_json::Value::to_string);
+}
+
 pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, String> {
     if command.action == "promote" {
         use crate::composition::execution::resolve;
@@ -48,7 +60,9 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
         let warnings = noko_pkg::loop_readiness::loop_notification_warnings(Some(&metadata));
         println!(
             "{}",
-            serde_json::json!({"ready": issues.is_empty(), "issues": issues, "warnings": warnings})
+            sorted(
+                serde_json::json!({"ready": issues.is_empty(), "issues": issues, "warnings": warnings})
+            )
         );
         return Ok(if issues.is_empty() {
             ExitStatus::Success
@@ -68,7 +82,8 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
                     .clone(),
             )
             .map_err(|e| e.to_string())?;
-            let snapshot = store.store.load(&id).map_err(|e| e.to_string())?;
+            let mut snapshot = store.store.load(&id).map_err(|e| e.to_string())?;
+            super::inspect::sort_snapshot_values(&mut snapshot);
             if command.action == "status" {
                 println!(
                     "{}",
@@ -77,7 +92,8 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
                 return Ok(ExitStatus::Success);
             }
             if command.action == "evidence" {
-                let evidence = noko_loop::supporting::project_evidence(&snapshot, &[]);
+                let mut evidence = noko_loop::supporting::project_evidence(&snapshot, &[]);
+                sort_evidence_steps(&mut evidence.steps);
                 println!(
                     "{}",
                     serde_json::to_string(&evidence).map_err(|e| e.to_string())?
@@ -89,7 +105,7 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
                 Err(error) if error == super::gates::POLICY_PENDING => {
                     println!(
                         "{}",
-                        serde_json::json!({"status": "pending", "reason": error})
+                        sorted(serde_json::json!({"status": "pending", "reason": error}))
                     );
                     return Ok(ExitStatus::Failure);
                 }
@@ -184,6 +200,8 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
                 }) {
                     continue;
                 }
+                let mut snapshot = snapshot;
+                super::inspect::sort_snapshot_values(&mut snapshot);
                 entries.push((snapshot, gates));
             }
             entries.sort_by_key(|(snapshot, _)| std::cmp::Reverse(snapshot.created_at));
@@ -197,7 +215,9 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
             if command.action == "stats" {
                 println!(
                     "{}",
-                    serde_json::json!({"sessions": entries.len(), "gates": entries.iter().map(|(_, gates)| gates.len()).sum::<usize>()})
+                    sorted(
+                        serde_json::json!({"sessions": entries.len(), "gates": entries.iter().map(|(_, gates)| gates.len()).sum::<usize>()})
+                    )
                 );
             } else if command.value("output") == Some("table") {
                 println!("SESSION\tWORKFLOW\tSTATUS\tGATES");
@@ -231,7 +251,7 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
                         "blockingFindingCount": gates.iter().map(|gate| gate.blocking_findings.len()).sum::<usize>()
                     })
                 }).collect();
-                println!("{}", serde_json::json!({"sessions": sessions}));
+                println!("{}", sorted(serde_json::json!({"sessions": sessions})));
             } else {
                 println!(
                     "{}",
@@ -243,5 +263,24 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
         "baseline" | "baseline set" | "baseline show" | "baseline clear" | "regress" | "diff"
         | "findings" => super::baseline::run(command, &store),
         _ => Err(format!("loop {} is not yet available", command.action)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sort_evidence_steps;
+    use serde_json::json;
+
+    #[test]
+    fn evidence_steps_keep_feature_off_bytes_and_order() {
+        let mut steps = vec![
+            json!({"stepId": "a", "executionId": "z", "status": "completed"}),
+            json!({"stepId": "z", "executionId": "a", "status": "completed"}),
+        ];
+        sort_evidence_steps(&mut steps);
+        assert_eq!(
+            serde_json::to_string(&steps).unwrap(),
+            r#"[{"executionId":"a","status":"completed","stepId":"z"},{"executionId":"z","status":"completed","stepId":"a"}]"#
+        );
     }
 }

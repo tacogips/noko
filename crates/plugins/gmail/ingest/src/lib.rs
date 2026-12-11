@@ -169,12 +169,14 @@ pub fn plan_ingest_mutation(
     }
     if bytes.len() <= JSON_LIMIT {
         metadata.insert("raw".into(), Value::String(URL_SAFE_NO_PAD.encode(&bytes)));
+        let mut body = json!(metadata);
+        body.sort_all_objects();
         return Ok(IngestPlan {
             action,
             query,
             upload: false,
             content_type: "application/json".into(),
-            body: json!(metadata).to_string().into_bytes(),
+            body: body.to_string().into_bytes(),
             metadata: None,
         });
     }
@@ -253,6 +255,20 @@ pub fn register_ingest_resolvers_with_reader(
                 ctx: Arc::clone(&ctx),
                 reader: reader.clone(),
             }),
+        );
+    }
+}
+
+#[cfg(test)]
+mod json_order_tests {
+    use super::*;
+    #[test]
+    fn ingest_plan_sorts_wire_bytes() {
+        let args = json!({"threadId":"thread", "labelIds":["label"], "raw":"WAoK"});
+        let plan = plan_ingest_mutation("insertMessage", args.as_object().unwrap(), None).unwrap();
+        assert_eq!(
+            plan.body,
+            br#"{"labelIds":["label"],"raw":"WAoK","threadId":"thread"}"#
         );
     }
 }

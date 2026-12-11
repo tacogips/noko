@@ -255,8 +255,7 @@ impl CommandResultHost {
                     let selected = match schema {
                         Some(schema) => serde_json::from_str::<Value>(&s)
                             .ok()
-                            .and_then(|v| projection::project(&v, schema, 0))
-                            .and_then(|v| serde_json::to_string(&v).ok()),
+                            .and_then(|v| projection::project_text(&v, schema)),
                         None => Some(s),
                     };
                     match selected {

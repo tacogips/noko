@@ -52,7 +52,9 @@ pub(super) async fn run(
             .and_then(|v| v.get("routines"))
             .and_then(serde_json::Value::as_array)
             .ok_or("routine list response missing routines")?;
-        println!("{}", serde_json::json!({"records": routines}));
+        let mut output = serde_json::json!({"records": routines});
+        output.sort_all_objects();
+        println!("{output}");
     } else {
         let mut output = serde_json::to_value(&response).map_err(|e| e.to_string())?;
         if matches!(status, ExitStatus::Success) && command.action != "list" {
@@ -68,8 +70,30 @@ pub(super) async fn run(
         }
         println!(
             "{}",
-            serde_json::to_string(&output).map_err(|e| e.to_string())?
+            routine_output_json(output).map_err(|e| e.to_string())?
         );
     }
     Ok(status)
+}
+
+fn routine_output_json(mut output: serde_json::Value) -> Result<String, serde_json::Error> {
+    output.sort_all_objects();
+    serde_json::to_string(&output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::routine_output_json;
+
+    #[test]
+    fn routine_output_sorts_nested_objects() {
+        let value = serde_json::from_str(
+            r#"{"target":"r","data":{"createRoutine":{"routine":{"routineId":"r","name":"n"},"accepted":true}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            routine_output_json(value).unwrap(),
+            r#"{"data":{"createRoutine":{"accepted":true,"routine":{"name":"n","routineId":"r"}}},"target":"r"}"#
+        );
+    }
 }

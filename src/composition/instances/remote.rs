@@ -123,7 +123,9 @@ pub(crate) async fn request(
         "environment.reload" => ("mutation", "environmentReload"),
         _ => return Err("operation is unavailable remotely".into()),
     };
-    let body = json!({"query": format!("{kind}($input: JSON!) {{ {field}(input: $input) }}"), "variables": {"input": args}}).to_string().into_bytes();
+    let mut body = json!({"query": format!("{kind}($input: JSON!) {{ {field}(input: $input) }}"), "variables": {"input": args}});
+    body.sort_all_objects();
+    let body = body.to_string().into_bytes();
     let client = HttpxClient::new(ClientOptions {
         timeout: operation_timeout(op, args),
         redirect: RedirectPolicy::RefuseRedirects,

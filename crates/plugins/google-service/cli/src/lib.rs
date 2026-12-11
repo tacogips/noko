@@ -138,7 +138,10 @@ pub async fn access_token_with_oauth(
         .await
         .map_err(|error| {
             if let Some(detail) = error.envelope_detail() {
-                serde_json::json!({"error":{"code":"AUTH_REQUIRED","details":detail}}).to_string()
+                let mut value =
+                    serde_json::json!({"error":{"code":"AUTH_REQUIRED","details":detail}});
+                value.sort_all_objects();
+                value.to_string()
             } else {
                 "Authentication required".to_owned()
             }
@@ -246,8 +249,9 @@ fn process_response(
             "Provider rejected request"
         });
     }
-    let value: serde_json::Value =
+    let mut value: serde_json::Value =
         serde_json::from_slice(body).map_err(|_| response_error("Invalid provider response"))?;
+    value.sort_all_objects();
     let serialized =
         serde_json::to_string(&value).map_err(|_| response_error("Invalid provider response"))?;
     scrub_token(&serialized, token)
@@ -622,6 +626,14 @@ mod tests {
                 assert_eq!(scrub_token(&output, token).unwrap(), output);
             }
         }
+    }
+
+    #[test]
+    fn provider_response_sorts_nested_json_bytes() {
+        let body = br#"{"z":{"y":1,"a":2},"a":[{"z":3,"a":4}]}"#;
+        let output = process_response(http::StatusCode::OK, Ok(body), "unrelated-token", false)
+            .expect("valid provider response");
+        assert_eq!(output, r#"{"a":[{"a":4,"z":3}],"z":{"a":2,"y":1}}"#);
     }
 
     #[test]

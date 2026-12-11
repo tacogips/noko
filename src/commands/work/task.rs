@@ -9,6 +9,11 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+fn sorted(mut value: serde_json::Value) -> serde_json::Value {
+    value.sort_all_objects();
+    value
+}
+
 mod claimed;
 mod local;
 mod remote;
@@ -173,7 +178,7 @@ impl Invocation for TaskCommand {
                                     })
                                 })
                                 .collect();
-                            println!("{}", serde_json::json!({"handovers": handovers}));
+                            println!("{}", sorted(serde_json::json!({"handovers": handovers})));
                         } else {
                             for row in rows {
                                 println!(
@@ -280,7 +285,7 @@ fn read_tasks(
                     .collect::<Result<Vec<_>, _>>();
                 return match tasks {
                     Ok(tasks) => {
-                        println!("{}", serde_json::json!({"tasks": tasks}));
+                        println!("{}", sorted(serde_json::json!({"tasks": tasks})));
                         ExitStatus::Success
                     }
                     Err(error) => {
@@ -313,7 +318,7 @@ fn preview(root: &std::path::Path, id: &str) -> ExitStatus {
                 .map_err(|e| e.to_string())
         });
     match result {
-        Ok(Some(task)) => match serde_json::to_string(&task) {
+        Ok(Some(task)) => match preview_json(task) {
             Ok(value) => {
                 println!("{value}");
                 ExitStatus::Success
@@ -331,5 +336,44 @@ fn preview(root: &std::path::Path, id: &str) -> ExitStatus {
             eprintln!("{error}");
             ExitStatus::Failure
         }
+    }
+}
+
+fn preview_json(mut task: noko_work::task::Task) -> Result<String, serde_json::Error> {
+    if let Some(noko_work::model::TaskPlan::TemporaryWorkflow { temporary_workflow }) =
+        &mut task.plan
+    {
+        temporary_workflow.definition.sort_all_objects();
+    }
+    serde_json::to_string(&task)
+}
+
+#[cfg(test)]
+mod preview_json_tests {
+    use super::preview_json;
+    use noko_work::{
+        ids::{IntentId, TaskId},
+        model::{TaskPlan, TemporaryWorkflowPlan},
+        task::Task,
+    };
+
+    #[test]
+    fn preview_keeps_typed_order_and_sorts_nested_definition() {
+        let mut task = Task::new(
+            TaskId::new("task").unwrap(),
+            IntentId::new("intent").unwrap(),
+            "title".into(),
+            "instruction".into(),
+        );
+        task.plan = Some(TaskPlan::TemporaryWorkflow {
+            temporary_workflow: TemporaryWorkflowPlan {
+                name: "workflow".into(),
+                definition: serde_json::from_str(r#"{"z":{"y":1,"a":2},"a":0}"#).unwrap(),
+            },
+        });
+        let output = preview_json(task).unwrap();
+        assert!(output.starts_with(
+            r#"{"id":"task","intentId":"intent","dependsOn":[],"title":"title","instruction":"instruction","plan":{"kind":"temporaryWorkflow","temporaryWorkflow":{"name":"workflow","definition":{"a":0,"z":{"a":2,"y":1}}}}"#
+        ));
     }
 }

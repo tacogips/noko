@@ -144,6 +144,7 @@ pub fn safe_json(
         }
         clean(&mut value);
     }
+    value.sort_all_objects();
     let output = serde_json::to_string_pretty(&value).map_err(|_| SafeJsonError::InvalidInput)?;
     let refs = secrets.iter().map(String::as_str).collect::<Vec<_>>();
     let output = if allow_tokens {

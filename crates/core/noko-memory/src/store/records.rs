@@ -5,6 +5,12 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub(super) fn canonical_payload(value: &Value) -> Result<String, serde_json::Error> {
+    let mut value = value.clone();
+    value.sort_all_objects();
+    serde_json::to_string(&value)
+}
+
 /// A durable workflow memory record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -131,7 +137,7 @@ impl MemoryStore<'_> {
         let timestamp = self.clock.now().to_rfc3339();
         tx.execute(
             "INSERT INTO memory_entries(workflow_id,data) VALUES(?1,?2)",
-            params![workflow, serde_json::to_string(&input.payload)?],
+            params![workflow, canonical_payload(&input.payload)?],
         )?;
         let record_id = tx.last_insert_rowid();
         let files = input.files.clone().unwrap_or_default();
@@ -188,7 +194,7 @@ impl MemoryStore<'_> {
         };
         tx.execute(
             "UPDATE memory_entries SET data=?1 WHERE id=?2",
-            params![serde_json::to_string(&input.payload)?, record_id],
+            params![canonical_payload(&input.payload)?, record_id],
         )?;
         tx.execute(
             "UPDATE memory_record_details SET tags=?1,related_ids=?2,files=?3 WHERE entry_id=?4",
@@ -205,7 +211,7 @@ impl MemoryStore<'_> {
         super::snapshot::record_updated(
             &tx,
             record_id,
-            &serde_json::to_string(&input.payload)?,
+            &canonical_payload(&input.payload)?,
             metadata_changed,
         )?;
         let record = MemoryRecord {
@@ -469,5 +475,18 @@ mod tests {
                 "{details:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+    #[test]
+    fn payload_matches_feature_off_bytes() {
+        let value: Value = serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":3}"#).unwrap();
+        assert_eq!(
+            canonical_payload(&value).unwrap(),
+            r#"{"a":3,"z":{"a":2,"z":1}}"#
+        );
     }
 }

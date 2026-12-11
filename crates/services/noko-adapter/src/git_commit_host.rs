@@ -55,7 +55,11 @@ fn denied() -> AdapterError {
     AdapterError("Git finalization unauthorized".into())
 }
 fn base_digest(authored: PluginAuthoredContext<'_>) -> Result<String, AdapterError> {
-    let config = serde_json::to_vec(&authored.config).map_err(|_| denied())?;
+    let mut config = authored.config.cloned().map(serde_json::Value::Object);
+    if let Some(value) = &mut config {
+        value.sort_all_objects();
+    }
+    let config = serde_json::to_vec(&config).map_err(|_| denied())?;
     let version = serde_json::to_vec(&authored.version).map_err(|_| denied())?;
     let mut hash = Context::new(&SHA256);
     for part in [b"commit".as_slice(), version.as_slice(), config.as_slice()] {
@@ -258,3 +262,22 @@ impl GitCommitPort for GitCommitHost {
 #[cfg(all(test, unix))]
 #[path = "git_commit_host_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod ordering_tests {
+    use super::*;
+
+    #[test]
+    fn commit_base_digest_sorts_nested_config() {
+        let config: serde_json::Value =
+            serde_json::from_str(r#"{"z":3,"a":{"z":1,"a":2}}"#).unwrap();
+        let authored = PluginAuthoredContext {
+            version: Some("1"),
+            config: config.as_object(),
+        };
+        assert_eq!(
+            base_digest(authored).unwrap(),
+            "0d195981597f73f659a3d6ce18e71fd1c386fb956fad1a5ab1a9abd1ce526f38"
+        );
+    }
+}

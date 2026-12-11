@@ -43,7 +43,10 @@ impl noko_plugin_gmarketing_cli::TierHandler for Handler {
                     confirmation,
                 )
                 .await
-                .map(|v| v.to_string())
+                .map(|mut v| {
+                    v.sort_all_objects();
+                    v.to_string()
+                })
                 .map_err(|e| e.to_string());
             }
             if args.len() >= 4
@@ -60,7 +63,10 @@ impl noko_plugin_gmarketing_cli::TierHandler for Handler {
                     required(&flags, "--app")?,
                     required(&flags, "--name")?,
                 )
-                .map(|v| v.to_string())
+                .map(|mut v| {
+                    v.sort_all_objects();
+                    v.to_string()
+                })
                 .map_err(|e| e.to_string());
             }
             Err("Unknown writer command".into())

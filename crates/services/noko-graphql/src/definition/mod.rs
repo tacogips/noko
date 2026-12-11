@@ -20,6 +20,12 @@ use serde_json::Value;
 
 use crate::Scope;
 
+fn sorted_json(value: &Value) -> serde_json::Result<String> {
+    let mut value = value.clone();
+    value.sort_all_objects();
+    serde_json::to_string(&value)
+}
+
 /// Authenticated identity and authority, inserted by the host into request data.
 #[derive(Clone)]
 pub struct DefinitionPrincipal {
@@ -113,7 +119,7 @@ impl DefinitionProvider {
         Ok(DefinitionVersion {
             version_id: version.to_string(),
             revision: i32::try_from(revision).map_err(|_| "revision_out_of_range")?,
-            document_json: serde_json::to_string(&value).map_err(|_| "projection_failed")?,
+            document_json: sorted_json(&value).map_err(|_| "projection_failed")?,
         })
     }
 }
@@ -391,14 +397,8 @@ fn diff_values(
                 "replace"
             }
             .into(),
-            before: before
-                .map(serde_json::to_string)
-                .transpose()
-                .map_err(internal)?,
-            after: after
-                .map(serde_json::to_string)
-                .transpose()
-                .map_err(internal)?,
+            before: before.map(sorted_json).transpose().map_err(internal)?,
+            after: after.map(sorted_json).transpose().map_err(internal)?,
         });
     }
     Ok(())
@@ -521,7 +521,7 @@ impl DefinitionMutation {
                 version: DefinitionVersion {
                     version_id: result.current.id,
                     revision: *result_revision.get().ok_or("definition_unavailable")?,
-                    document_json: serde_json::to_string(&projected).map_err(internal)?,
+                    document_json: sorted_json(&projected).map_err(internal)?,
                 },
             });
         }
@@ -578,7 +578,7 @@ impl DefinitionMutation {
                 version: DefinitionVersion {
                     version_id: edited.current.id,
                     revision: *result_revision.get().ok_or("definition_unavailable")?,
-                    document_json: serde_json::to_string(&value).map_err(internal)?,
+                    document_json: sorted_json(&value).map_err(internal)?,
                 },
             });
         }
@@ -633,7 +633,7 @@ impl DefinitionMutation {
             version: DefinitionVersion {
                 version_id: id.to_string(),
                 revision: i32::try_from(revision).map_err(|_| "revision_out_of_range")?,
-                document_json: serde_json::to_string(&projected).map_err(internal)?,
+                document_json: sorted_json(&projected).map_err(internal)?,
             },
         })
     }
@@ -892,3 +892,16 @@ mod tests;
 
 #[cfg(all(test, unix))]
 mod source_tests;
+
+#[cfg(test)]
+mod sorted_json_tests {
+    #[test]
+    fn nested_objects_use_feature_off_bytes() {
+        let value: serde_json::Value =
+            serde_json::from_str(r#"{"z":3,"a":{"z":1,"b":2}}"#).unwrap();
+        assert_eq!(
+            super::sorted_json(&value).unwrap(),
+            r#"{"a":{"b":2,"z":1},"z":3}"#
+        );
+    }
+}

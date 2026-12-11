@@ -253,13 +253,14 @@ impl Invocation for Validate {
                 }
                 Err(issues) => {
                     if self.output == "json" {
-                        println!(
-                            "{}",
-                            serde_json::json!({"valid":false,"diagnostics":issues})
-                        );
+                        let mut output = serde_json::json!({"valid":false,"diagnostics":issues});
+                        output.sort_all_objects();
+                        println!("{output}");
                     } else if self.output == "jsonl" {
                         for issue in issues {
-                            println!("{}", serde_json::json!(issue));
+                            let mut output = serde_json::json!(issue);
+                            output.sort_all_objects();
+                            println!("{output}");
                         }
                     } else {
                         for issue in issues {

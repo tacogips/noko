@@ -331,7 +331,7 @@ impl ServeLifecycle {
         }
         let state_root = noko_fsafe::Root::open(&ctx.home.join(".noko"), true, None)
             .map_err(|e| e.to_string())?;
-        let state_bytes = serde_json::to_vec(&serde_json::json!({
+        let state_bytes = web_state_bytes(serde_json::json!({
             "host": bound.ip().to_string(),
             "port": bound.port(),
             "pid": std::process::id(),
@@ -409,6 +409,11 @@ fn lock_web_state(root: &noko_fsafe::Root) -> Result<noko_flock::LockFile, Strin
     Ok(lock)
 }
 
+fn web_state_bytes(mut value: serde_json::Value) -> Result<Vec<u8>, serde_json::Error> {
+    value.sort_all_objects();
+    serde_json::to_vec(&value)
+}
+
 fn remove_own_web_state(root: &noko_fsafe::Root, expected: &[u8]) -> Result<(), String> {
     let _lock = lock_web_state(root)?;
     match root.read_file("serve-web.json", 16 * 1024) {
@@ -423,6 +428,16 @@ fn remove_own_web_state(root: &noko_fsafe::Root, expected: &[u8]) -> Result<(), 
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn web_state_bytes_sort_nested_objects() {
+        let value: serde_json::Value =
+            serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":0}"#).unwrap();
+        assert_eq!(
+            web_state_bytes(value).unwrap(),
+            br#"{"a":0,"z":{"a":2,"z":1}}"#
+        );
+    }
 
     fn context(home: std::path::PathBuf) -> Composition {
         Composition {

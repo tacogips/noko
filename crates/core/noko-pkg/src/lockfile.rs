@@ -141,7 +141,8 @@ impl LockFile {
             entry.dependencies.sort();
             entry.plugins.sort();
         }
-        let value = serde_json::to_value(current)?;
+        let mut value = serde_json::to_value(current)?;
+        value.sort_all_objects();
         Ok(serde_json::to_vec(&value)?)
     }
 }

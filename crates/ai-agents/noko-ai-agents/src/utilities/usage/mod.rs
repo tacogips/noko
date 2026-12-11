@@ -103,8 +103,9 @@ async fn claude_usage(
     let mut exchange = LineExchange::spawn(request, clock, noko_redact::Redactor::new())
         .await
         .map_err(process_error)?;
-    let query =
+    let mut query =
         json!({"type":"control_request", "request_id":"usage", "request":{"subtype":"get_usage"}});
+    query.sort_all_objects();
     let result = async {
         exchange
             .write_line(query.to_string().as_bytes(), cancel)

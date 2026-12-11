@@ -14,7 +14,11 @@ pub(crate) fn encode(admission: &Value) -> Result<Vec<u8>, StoreError> {
     if !is_valid(admission) {
         return Err(invalid());
     }
-    let bytes = serde_json::to_vec(admission).map_err(|_| invalid())?;
+    // Stored text is matched by json_extract in SQL, so its key order must not
+    // depend on `serde_json/preserve_order`.
+    let mut admission = admission.clone();
+    admission.sort_all_objects();
+    let bytes = serde_json::to_vec(&admission).map_err(|_| invalid())?;
     if bytes.len() > MAX_ADMISSION_BYTES {
         return Err(invalid());
     }
@@ -97,4 +101,16 @@ fn within_depth(value: &Value, remaining: usize) -> bool {
 
 fn invalid() -> StoreError {
     StoreError::InvalidHistory("invalid execution admission record".into())
+}
+
+#[cfg(test)]
+mod order_tests {
+    #[test]
+    fn encoded_admission_has_sorted_keys() {
+        let admission = serde_json::json!({"z": 1, "a": {"y": 2, "b": 3}});
+        assert_eq!(
+            super::encode(&admission).unwrap(),
+            br#"{"a":{"b":3,"y":2},"z":1}"#
+        );
+    }
 }

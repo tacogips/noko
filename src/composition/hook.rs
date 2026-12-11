@@ -33,7 +33,7 @@ impl Sink for HookSink {
             Vendor::Cursor => "cursor",
             Vendor::Gemini => "gemini",
         };
-        let value = json!({
+        let mut value = json!({
             "vendor": vendor,
             "event": capture.event,
             "session_id": capture.session_id,
@@ -47,6 +47,7 @@ impl Sink for HookSink {
             },
             "payload": capture.payload,
         });
+        value.sort_all_objects();
         let mut bytes = serde_json::to_vec(&value).map_err(|_| HookError::Sink)?;
         bytes.push(b'\n');
         let parent = self.path.parent().ok_or(HookError::Sink)?;

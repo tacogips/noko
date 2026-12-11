@@ -96,10 +96,9 @@ pub(super) async fn execute(
                     }
                 }
             };
-            println!(
-                "{}",
-                json!({"taskId": id, "handoverId": status.handover_id.as_deref().unwrap_or(handover), "status": status.status.code()})
-            );
+            let mut output = json!({"taskId": id, "handoverId": status.handover_id.as_deref().unwrap_or(handover), "status": status.status.code()});
+            output.sort_all_objects();
+            println!("{output}");
             if flags.contains("once") {
                 return status.status;
             }

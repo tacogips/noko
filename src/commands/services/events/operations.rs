@@ -284,6 +284,7 @@ fn schedules(
             .as_object_mut()
             .ok_or("invalid schedule")?
             .insert("paused".into(), Value::Bool(true));
+        original.sort_all_objects();
         serde_json::to_writer_pretty(&mut tmp, &original).map_err(|e| e.to_string())?;
         tmp.as_file().sync_all().map_err(|e| e.to_string())?;
         tmp.persist(root.join("events.json"))

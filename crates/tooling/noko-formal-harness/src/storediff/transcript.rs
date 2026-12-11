@@ -100,6 +100,18 @@ pub fn replay<O, S: StoreAdapter<Op = O>>(
     Ok(())
 }
 
+pub(super) fn manifest_json(mut manifest: serde_json::Value) -> Result<String, serde_json::Error> {
+    manifest.sort_all_objects();
+    serde_json::to_string_pretty(&manifest)
+}
+
+fn sort_work_op(mut op: super::work::Op) -> super::work::Op {
+    if let super::work::Op::ApplyDecision { decision, .. } = &mut op {
+        decision.sort_all_objects();
+    }
+    op
+}
+
 pub(super) fn generate_work(root: &Path, oracle: &Path) -> Result<(), String> {
     use super::{
         op::{RelOracle, StoreAdapter},
@@ -292,6 +304,7 @@ pub(super) fn generate_work(root: &Path, oracle: &Path) -> Result<(), String> {
                 None
             };
             let states_diverged = store_snapshot != oracle_snapshot;
+            let op = sort_work_op(op);
             steps.push(super::transcript::Step {
                 op,
                 error: expected.err(),
@@ -316,11 +329,33 @@ pub(super) fn generate_work(root: &Path, oracle: &Path) -> Result<(), String> {
     std::fs::write(directory.join("work.jsonl"), lines).map_err(|e| e.to_string())?;
     std::fs::write(
         directory.join("work.manifest.json"),
-        format!(
-            "{}\n",
-            serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?
-        ),
+        format!("{}\n", manifest_json(manifest).map_err(|e| e.to_string())?),
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod ordering_tests {
+    use super::super::work::Op;
+    use super::sort_work_op;
+
+    #[test]
+    fn capture_manifest_json_sorts_nested_keys() {
+        let manifest = serde_json::json!({"z": {"z": 2, "a": 1}, "a": 0});
+        assert_eq!(
+            super::manifest_json(manifest).unwrap(),
+            "{\n  \"a\": 0,\n  \"z\": {\n    \"a\": 1,\n    \"z\": 2\n  }\n}"
+        );
+    }
+
+    #[test]
+    fn work_op_preserves_typed_order_and_sorts_embedded_decision() {
+        let decision = serde_json::json!({"z": {"z": 2, "a": 1}, "a": 0});
+        let op = sort_work_op(Op::ApplyDecision { id: 1, decision });
+        assert_eq!(
+            serde_json::to_string(&op).unwrap(),
+            r#"{"op":"apply_decision","id":1,"decision":{"a":0,"z":{"a":1,"z":2}}}"#
+        );
+    }
 }

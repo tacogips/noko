@@ -129,7 +129,8 @@ where
             OAuthClientConfig::Installed { .. } => "installed",
             OAuthClientConfig::Web { .. } => "web",
         };
-        let output = serde_json::json!({"ok": true, "registrationScope":"LOCAL_EXISTING_CLIENT", "product":format!("{product:?}").to_ascii_lowercase(), "clientKind":kind, "clientPath":client_path, "callbackConfigurationPath":callback_path});
+        let mut output = serde_json::json!({"ok": true, "registrationScope":"LOCAL_EXISTING_CLIENT", "product":format!("{product:?}").to_ascii_lowercase(), "clientKind":kind, "clientPath":client_path, "callbackConfigurationPath":callback_path});
+        output.sort_all_objects();
         Ok(Preparation::Handled(noko_tool_kit::RunResult {
             stdout: format!("{output}\n").into_bytes(),
             stderr: vec![],

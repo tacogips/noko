@@ -62,7 +62,11 @@ fn render(value: &Value, input: &Value, depth: usize) -> Result<Value, AdapterEr
                 match value {
                     Value::Null => (),
                     Value::String(s) => output.push_str(s),
-                    _ => output.push_str(&value.to_string()),
+                    _ => {
+                        let mut value = value.clone();
+                        value.sort_all_objects();
+                        output.push_str(&value.to_string());
+                    }
                 }
                 rest = &tail[end + 2..];
             }
@@ -82,6 +86,7 @@ fn render(value: &Value, input: &Value, depth: usize) -> Result<Value, AdapterEr
         _ => Ok(value.clone()),
     }
 }
+
 fn keys(value: &Value, expected: &[&str]) -> bool {
     value
         .as_object()
@@ -221,5 +226,19 @@ impl WriteIntentBuiltinWorkflow<'_> {
             };
             Ok(NodeOutcome { output })
         })
+    }
+}
+
+#[cfg(test)]
+mod ordering_tests {
+    use super::*;
+
+    #[test]
+    fn interpolated_json_uses_feature_off_order() {
+        let input: Value = serde_json::from_str(r#"{"item":{"z":1,"a":{"z":2,"a":3}}}"#).unwrap();
+        assert_eq!(
+            render(&Value::String("item={{input.item}}".into()), &input, 0).unwrap(),
+            Value::String("item={\"a\":{\"a\":3,\"z\":2},\"z\":1}".into())
+        );
     }
 }

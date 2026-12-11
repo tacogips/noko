@@ -40,8 +40,10 @@ pub async fn insert_caption(
     )
     .await?;
     let boundary = format!("noko-{}", uuid::Uuid::new_v4());
-    let metadata = serde_json::to_vec(&serde_json::json!({"snippet":{"videoId":caption.video_id,"name":caption.name,"language":caption.language}}))
-        .map_err(|_| MutationError::InvalidRequest)?;
+    let mut metadata_value = serde_json::json!({"snippet":{"videoId":caption.video_id,"name":caption.name,"language":caption.language}});
+    metadata_value.sort_all_objects();
+    let metadata =
+        serde_json::to_vec(&metadata_value).map_err(|_| MutationError::InvalidRequest)?;
     let mut body = format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n")
         .into_bytes();
     body.extend_from_slice(&metadata);

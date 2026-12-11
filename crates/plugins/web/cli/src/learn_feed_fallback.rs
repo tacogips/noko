@@ -46,7 +46,8 @@ pub(crate) async fn learn_feed_with_fetch(
         }
     }
     let count = items.len();
-    let rules = serde_json::json!({"kind":"feed", "source_url":source, "feed_url":feed_url.as_str(), "hints":hints, "schema":schema});
+    let mut rules = serde_json::json!({"kind":"feed", "source_url":source, "feed_url":feed_url.as_str(), "hints":hints, "schema":schema});
+    rules.sort_all_objects();
     super::prepare_store(path)?;
     let mut store = noko_plugin_web_store::StrategyStore::open(path).map_err(|e| e.to_string())?;
     let version = store
@@ -150,6 +151,34 @@ pub(crate) fn feed_prompt_candidates(base: &url::Url, text: &str) -> Result<Stri
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn stored_feed_rules_have_sorted_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("strategies.db");
+        let feed = r#"<rss version="2.0"><channel><title>t</title><link>https://example.test/</link><description>d</description><item><title>i</title><link>https://example.test/i</link></item></channel></rss>"#;
+        super::learn_feed_with_fetch(
+            "source",
+            &path,
+            5,
+            None,
+            Some(serde_json::json!({"type": "object", "additionalProperties": true})),
+            feed,
+            url::Url::parse("https://example.test/feed").unwrap(),
+            async |_| Err("no fetch expected".into()),
+        )
+        .await
+        .unwrap();
+        let store = noko_plugin_web_store::StrategyStore::open(&path).unwrap();
+        assert_eq!(
+            store.get("source").unwrap().unwrap().rules,
+            r#"{"feed_url":"https://example.test/feed","hints":null,"kind":"feed","schema":{"additionalProperties":true,"type":"object"},"source_url":"source"}"#
+        );
+    }
+
     #[tokio::test]
     async fn feed_candidates_are_fetched_in_document_order() {
         use noko_plugin_web_core::{ssrf::ExecContext, transport::send_standalone};

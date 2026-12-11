@@ -633,7 +633,8 @@ fn read_optional(root: &PinnedRoot, name: &str) -> Result<Option<Vec<u8>>, Routi
 }
 fn encode(value: Option<Value>) -> Result<Option<Vec<u8>>, RoutineServiceError> {
     value
-        .map(|value| {
+        .map(|mut value| {
+            value.sort_all_objects();
             serde_json::to_vec_pretty(&value).map_err(|e| RoutineServiceError(e.to_string()))
         })
         .transpose()
@@ -644,4 +645,16 @@ fn set_enabled(value: &mut Value, enabled: bool) -> Result<(), RoutineServiceErr
         .ok_or_else(|| RoutineServiceError("event file is not an object".into()))?
         .insert("enabled".into(), Value::Bool(enabled));
     Ok(())
+}
+
+#[cfg(test)]
+mod canonical_routine_tests {
+    #[test]
+    fn sorts_nested_event_objects() {
+        let value = serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":0}"#).unwrap();
+        assert_eq!(
+            super::encode(Some(value)).unwrap().unwrap(),
+            b"{\n  \"a\": 0,\n  \"z\": {\n    \"a\": 2,\n    \"z\": 1\n  }\n}"
+        );
+    }
 }

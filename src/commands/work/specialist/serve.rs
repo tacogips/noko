@@ -92,7 +92,7 @@ async fn fixture_pass(
         if processed >= limit {
             break;
         }
-        let payload = serde_json::to_string(&event.payload).map_err(|e| e.to_string())?;
+        let payload = super::sorted_payload(event.payload.clone());
         let created = store
             .immediate(|tx| {
                 let created = store.ingest_request_tx(
@@ -335,7 +335,7 @@ async fn live_service(
         let mut accepted = Vec::new();
         MatrixIntake { auth, transport }.poll_and_accept(store, |tx, event| {
             let recipient = noko_specialist::transport_store::Recipient { account_id: event.principal.account_id.clone(), actor_id: event.principal.actor_id.clone(), room_id: event.principal.room_id.clone(), thread_id: event.principal.thread_id.clone().unwrap_or_default() };
-            let payload = serde_json::json!({"body": event.body, "route":event.route}).to_string();
+            let payload = super::sorted_payload(serde_json::json!({"body": event.body, "route":event.route}));
             let created = noko_specialist::transport_store::ingest_principal_request_tx(tx, &event.request_id, &recipient, event.route, &event.source_event_id, payload.as_bytes(), chrono::Utc::now())?;
             if !created { accepted.push(event.source_event_id.clone()); return Ok(()); }
             let principal = status_reply::deterministic_id(&[&recipient.account_id, &recipient.actor_id, &recipient.room_id, &recipient.thread_id]);

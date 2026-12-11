@@ -61,7 +61,7 @@ impl Invocation {
     /// The invocation envelope as one newline-terminated JSON record. Node
     /// memory and loop policy are not offered to standard I/O nodes.
     pub(crate) fn line(&self, kind: StdioKind) -> Result<Vec<u8>, String> {
-        let envelope = serde_json::json!({
+        let mut envelope = serde_json::json!({
             "workflowId": self.workflow_id,
             "workflowExecutionId": self.workflow_execution_id,
             "stepId": self.step_id,
@@ -72,6 +72,7 @@ impl Invocation {
             "input": self.input,
             "availableMemories": [],
         });
+        envelope.sort_all_objects();
         let mut line = serde_json::to_vec(&envelope)
             .map_err(|_| "failed to encode stdio node input".to_owned())?;
         line.push(b'\n');
@@ -270,6 +271,19 @@ mod tests {
         assert_eq!(
             parse(0, stdout, "").unwrap(),
             Some(json!({"[REDACTED]":["[REDACTED]",{"v":"a [REDACTED]"}],"n":7}))
+        );
+    }
+
+    #[test]
+    fn invocation_wire_sorts_nested_values() {
+        let nested: Value = serde_json::from_str(r#"{"z":1,"a":{"z":2,"a":3}}"#).unwrap();
+        let invocation = Invocation {
+            input: nested.as_object().unwrap().clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            invocation.line(StdioKind::Command).unwrap().as_slice(),
+            &b"{\"availableMemories\":[],\"executionIndex\":0,\"input\":{\"a\":{\"a\":3,\"z\":2},\"z\":1},\"nodeId\":\"\",\"nodeType\":\"command\",\"stepId\":\"\",\"variables\":{},\"workflowExecutionId\":\"\",\"workflowId\":\"\"}\n"[..]
         );
     }
 

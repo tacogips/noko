@@ -102,7 +102,9 @@ pub(super) async fn devices(path: &Path, cancel: CancellationToken) -> io::Resul
             .get("default")
             .and_then(|v| v.as_bool())
             .ok_or_else(|| invalid("invalid voice device default"))?;
-        lines.push(serde_json::json!({"uid":uid,"name":name,"isDefault":default}).to_string());
+        let mut value = serde_json::json!({"uid":uid,"name":name,"isDefault":default});
+        value.sort_all_objects();
+        lines.push(value.to_string());
     }
     Ok(lines.join("\n"))
 }

@@ -380,7 +380,9 @@ impl EvidenceStore {
         &self,
         observations: Vec<Value>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let data = serde_json::to_vec(&json!({"observations": observations}))?;
+        let mut value = json!({"observations": observations});
+        value.sort_all_objects();
+        let data = serde_json::to_vec(&value)?;
         self.directory
             .write_atomic(OBSERVATIONS_FILE, &data, 0o600)?;
         Ok(())
@@ -408,4 +410,19 @@ pub fn reduce_failure_description(evidence: &Value) -> Option<String> {
         parts.push(format!("(+{} more)", count - 1));
     }
     Some(parts.join(" "))
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+
+    #[test]
+    fn observations_persist_sorted_nested_bytes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let store = EvidenceStore::open(workspace.path(), "0123abcd").unwrap();
+        let observation = serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":3}"#).unwrap();
+        store.persist_observations(vec![observation]).unwrap();
+        let bytes = std::fs::read(store.directory_path.join(OBSERVATIONS_FILE)).unwrap();
+        assert_eq!(bytes, br#"{"observations":[{"a":3,"z":{"a":2,"z":1}}]}"#);
+    }
 }

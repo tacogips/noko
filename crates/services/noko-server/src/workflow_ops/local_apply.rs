@@ -203,16 +203,14 @@ fn apply_local_impl(
         let proposer = matching[0].source_step_execution_id.to_string();
         let derived = format!(
             "cs-{}",
-            &apply_dispatch::hash(
-                &serde_json::to_vec(&json!([
-                    request.source_session_id,
-                    proposer,
-                    intent.context_sha256,
-                    intent.proposal_sha256,
-                    source.definition_revision
-                ]))
-                .map_err(|_| E::Unauthorized)?
-            )[..32]
+            &apply_dispatch::value_hash(&json!([
+                request.source_session_id,
+                proposer,
+                intent.context_sha256,
+                intent.proposal_sha256,
+                source.definition_revision
+            ]))
+            .map_err(|_| E::Unauthorized)?[..32]
         );
         if request.change_set_id.is_some_and(|id| id != derived) {
             return Err(E::ChangeSetMismatch);
@@ -308,16 +306,14 @@ fn apply_local_impl(
     let proposal_id = pending.proposer_execution.to_string();
     let change_set_id = format!(
         "cs-{}",
-        &apply_dispatch::hash(
-            &serde_json::to_vec(&json!([
-                request.source_session_id,
-                pending.proposer_execution,
-                context_sha256,
-                proposal_sha256,
-                source.definition_revision
-            ]))
-            .map_err(|_| E::Unauthorized)?
-        )[..32]
+        &apply_dispatch::value_hash(&json!([
+            request.source_session_id,
+            pending.proposer_execution,
+            context_sha256,
+            proposal_sha256,
+            source.definition_revision
+        ]))
+        .map_err(|_| E::Unauthorized)?[..32]
     );
     if request.change_set_id.is_some_and(|id| id != change_set_id) {
         return Err(E::ChangeSetMismatch);

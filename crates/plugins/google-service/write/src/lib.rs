@@ -209,8 +209,9 @@ pub fn build_request(op: WriteOperation<'_>, token: &str) -> Result<Request<Byte
         .method(method)
         .uri(url)
         .header(http::header::AUTHORIZATION, format!("Bearer {token}"));
-    let bytes = if let Some(value) = body {
+    let bytes = if let Some(mut value) = body {
         builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+        value.sort_all_objects();
         serde_json::to_vec(&value).map_err(|_| RequestError::Build)?
     } else {
         Vec::new()
@@ -278,5 +279,23 @@ mod tests {
             "/v1beta1/projects/123/services/compute.googleapis.com/consumerQuotaMetrics/compute.googleapis.com%2Fcpus/limits/%2Fproject%2Fregion/consumerOverrides"
         );
         assert!(build_request(make(-2), "token").is_err());
+    }
+}
+
+#[cfg(test)]
+mod json_order_tests {
+    use super::*;
+    #[test]
+    fn service_request_sorts_nested_wire_bytes() {
+        let body = serde_json::json!({"z":[{"z":1,"a":2}],"a":3});
+        let request = build_request(
+            WriteOperation::ProjectCreate {
+                body,
+                billing_account: None,
+            },
+            "synthetic",
+        )
+        .unwrap();
+        assert_eq!(request.body().as_ref(), br#"{"a":3,"z":[{"a":2,"z":1}]}"#);
     }
 }

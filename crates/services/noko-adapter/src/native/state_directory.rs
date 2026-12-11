@@ -58,10 +58,11 @@ pub fn create_native_state_lease(
             noko_fsafe::ensure_private_dir(&path.join(name), &Default::default())
                 .map_err(|e| e.to_string())?;
         }
-        let marker = serde_json::to_vec(&serde_json::json!({
+        let mut marker = serde_json::json!({
             "sessionId": session.as_str(), "executionId": execution.as_str()
-        }))
-        .map_err(|e| e.to_string())?;
+        });
+        marker.sort_all_objects();
+        let marker = serde_json::to_vec(&marker).map_err(|e| e.to_string())?;
         noko_fsafe::write_private(&path.join("owner.json"), &marker).map_err(|e| e.to_string())?;
         Ok(StateDirectory {
             path: path.clone(),
@@ -172,6 +173,10 @@ mod tests {
         let lifecycle = Arc::new(NativeLifecycle::default());
         let (path, mut lease) =
             create_native_state_lease(&base_path, &session, &execution, lifecycle).unwrap();
+        assert_eq!(
+            fs::read(path.join("owner.json")).unwrap().as_slice(),
+            &br#"{"executionId":"execution-1","sessionId":"session-1"}"#[..]
+        );
         let marker: serde_json::Value =
             serde_json::from_slice(&fs::read(path.join("owner.json")).unwrap()).unwrap();
         assert_eq!(marker["sessionId"], session.as_str());

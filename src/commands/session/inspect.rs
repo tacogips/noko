@@ -6,6 +6,26 @@ use crate::{
 use noko_session::{SessionId, SessionStore};
 use std::path::Path;
 
+fn sorted(mut value: serde_json::Value) -> serde_json::Value {
+    value.sort_all_objects();
+    value
+}
+
+pub(super) fn sort_snapshot_values(snapshot: &mut noko_session::SessionSnapshot) {
+    snapshot.variables.sort_all_objects();
+    snapshot.metadata.sort_all_objects();
+    for execution in &mut snapshot.executions {
+        execution.input_snapshot.sort_all_objects();
+        if let Some(output) = &mut execution.accepted_output {
+            output.sort_all_objects();
+        }
+        execution.metadata.sort_all_objects();
+    }
+    for message in &mut snapshot.messages {
+        message.payload.sort_all_objects();
+    }
+}
+
 pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, String> {
     if command.top != TopLevel::Session {
         return Err(format!("loop {} is not yet available", command.action));
@@ -35,6 +55,9 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
                 .map_err(|e| e.to_string())?
                 .unwrap_or(10);
             sessions.truncate(if command.action == "latest" { 1 } else { limit });
+            for snapshot in &mut sessions {
+                sort_snapshot_values(snapshot);
+            }
             if command.value("output") == Some("table") {
                 println!("SESSION\tWORKFLOW\tSTATUS");
                 for session in &sessions {
@@ -44,7 +67,7 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
                     );
                 }
             } else if command.action == "latest" && command.value("output") == Some("json") {
-                println!("{}", serde_json::json!(sessions.first()));
+                println!("{}", sorted(serde_json::json!(sessions.first())));
             } else {
                 println!(
                     "{}",
@@ -160,7 +183,7 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
                     Ok(_) => (),
                     Err(_) => reason = "locked or retired".into(),
                 }
-                candidates.push(serde_json::json!({"sessionId": snapshot.session_id, "applied": applied, "reason": reason}));
+                candidates.push(sorted(serde_json::json!({"sessionId": snapshot.session_id, "applied": applied, "reason": reason})));
             }
             if command.value("output") == Some("text") {
                 for candidate in &candidates {
@@ -208,7 +231,7 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
             let entries: Vec<_> = sessions.iter().map(|snapshot| {
                 let progress = noko_observe::summarize_snapshot(snapshot, now);
                 let stale = age.is_some_and(|seconds| progress.latest_backend_event_age_ms.is_none_or(|ms| ms > seconds.saturating_mul(1000) as u64));
-                serde_json::json!({"sessionId": snapshot.session_id, "workflowId": snapshot.workflow_id, "stale": stale, "progress": progress})
+                sorted(serde_json::json!({"sessionId": snapshot.session_id, "workflowId": snapshot.workflow_id, "stale": stale, "progress": progress}))
             }).collect();
             if command.value("output") == Some("text") {
                 for entry in &entries {
@@ -244,7 +267,7 @@ pub(super) fn run(command: &Command, ctx: &Composition) -> Result<ExitStatus, St
                 _ => serde_json::to_value(snapshot),
             }
             .map_err(|e| e.to_string())?;
-            println!("{value}");
+            println!("{}", sorted(value));
         }
         _ => return Err(format!("session {} is not yet available", command.action)),
     }

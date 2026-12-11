@@ -222,6 +222,28 @@ use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompat
 type MeshStream = Compat<yamux::Stream>;
 type OpenReply = oneshot::Sender<io::Result<MeshStream>>;
 type InboundStream = (MeshStream, StreamClass, StreamPermit);
+
+fn encode_request(mut message: rpc::Request) -> io::Result<Vec<u8>> {
+    message.params.sort_all_objects();
+    serde_json::to_vec(&message).map_err(io::Error::other)
+}
+
+fn encode_notification(mut message: rpc::Notification) -> io::Result<Vec<u8>> {
+    message.params.sort_all_objects();
+    serde_json::to_vec(&message).map_err(io::Error::other)
+}
+
+fn encode_response(mut message: rpc::Response) -> io::Result<Vec<u8>> {
+    match &mut message.body {
+        ResponseBody::Result { result } => result.sort_all_objects(),
+        ResponseBody::Error { error } => {
+            if let Some(data) = &mut error.data {
+                data.sort_all_objects();
+            }
+        }
+    }
+    serde_json::to_vec(&message).map_err(io::Error::other)
+}
 /// Request metadata delivered to a mesh handler.
 pub struct InboundCtx {
     /// Opaque identity shared by streams on this authenticated connection.
@@ -496,7 +518,7 @@ impl MeshConnection {
                 method: method.as_str().into(),
                 params,
             };
-            let frame = serde_json::to_vec(&message).map_err(io::Error::other)?;
+            let frame = encode_request(message)?;
             self.write_scheduled(&mut stream, class, &frame).await?;
             let response = read_frame(
                 &mut stream,
@@ -542,12 +564,11 @@ impl MeshConnection {
         tokio::time::timeout(self.limits.control_write_timeout, async {
             let class = rpc::method_stream_class(method);
             let mut stream = self.open_stream(class).await?;
-            let frame = serde_json::to_vec(&rpc::Notification {
+            let frame = encode_notification(rpc::Notification {
                 jsonrpc: "2.0".into(),
                 method: method.as_str().into(),
                 params,
-            })
-            .map_err(io::Error::other)?;
+            })?;
             self.write_scheduled(&mut stream, class, &frame).await?;
             stream.shutdown().await
         })
@@ -617,7 +638,7 @@ impl MeshConnection {
                     },
                 },
             };
-            let bytes = serde_json::to_vec(&response).map_err(io::Error::other)?;
+            let bytes = encode_response(response)?;
             self.write_scheduled(stream, class, &bytes).await?;
         }
         stream.shutdown().await
@@ -869,7 +890,7 @@ impl MeshConnection {
                 id,
                 body,
             };
-            let bytes = serde_json::to_vec(&response).map_err(io::Error::other)?;
+            let bytes = encode_response(response)?;
             self.write_scheduled(&mut stream, class, &bytes).await?;
         }
         stream.shutdown().await
@@ -878,3 +899,54 @@ impl MeshConnection {
 #[cfg(test)]
 #[path = "transport_driver_tests.rs"]
 mod driver_tests;
+
+#[cfg(test)]
+mod json_order_tests {
+    use super::*;
+
+    #[test]
+    fn rpc_embedded_values_use_feature_off_bytes() {
+        let value: Value = serde_json::from_str(r#"{"z":{"z":1,"a":2},"a":0}"#).unwrap();
+        let request = rpc::Request {
+            jsonrpc: "2.0".into(),
+            id: 1,
+            method: "m".into(),
+            params: value.clone(),
+        };
+        assert_eq!(
+            encode_request(request).unwrap(),
+            br#"{"jsonrpc":"2.0","id":1,"method":"m","params":{"a":0,"z":{"a":2,"z":1}}}"#
+        );
+        let notification = rpc::Notification {
+            jsonrpc: "2.0".into(),
+            method: "m".into(),
+            params: value.clone(),
+        };
+        assert_eq!(
+            encode_notification(notification).unwrap(),
+            br#"{"jsonrpc":"2.0","method":"m","params":{"a":0,"z":{"a":2,"z":1}}}"#
+        );
+        let response = rpc::Response {
+            jsonrpc: "2.0".into(),
+            id: 1,
+            body: ResponseBody::Result {
+                result: value.clone(),
+            },
+        };
+        assert_eq!(
+            encode_response(response).unwrap(),
+            br#"{"jsonrpc":"2.0","id":1,"result":{"a":0,"z":{"a":2,"z":1}}}"#
+        );
+        let error = RpcError {
+            code: -1,
+            message: "error".into(),
+            data: Some(value),
+        };
+        let response = rpc::Response {
+            jsonrpc: "2.0".into(),
+            id: 1,
+            body: ResponseBody::Error { error },
+        };
+        assert_eq!(encode_response(response).unwrap(), br#"{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"error","data":{"a":0,"z":{"a":2,"z":1}}}}"#);
+    }
+}

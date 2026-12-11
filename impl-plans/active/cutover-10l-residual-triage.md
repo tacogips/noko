@@ -250,3 +250,46 @@ The Notion test-only destination now uses `Transport::loopback_fixture`; product
 Blocker: `design-docs/specs/design-server-cli-bots-ask.md:162` accepts legacy CSRF headers, while `design-docs/specs/design-riela-cleanbreak-audit-checklist.md:99` says legacy headers were removed. `crates/services/noko-server/src/lib.rs` currently accepts them, contradicting the unchanged test at `crates/services/noko-server/src/tests.rs:195`. Resolve which contract owns these headers before changing assertions or production behavior; production is outside this plan's write paths. A provisional test change was restored exactly; its logs `legacy-fixed-{off,on}.log` are superseded and do not close the original test.
 
 Formal gate not run. Before any formal build, oracle SHA-256 was `7012f4255ba0ffd88bfc31308098dcf6f38cd402c052e7e2c6092cd74962a492`; `formal/.lake` was not changed by this worker. Remaining work: resolve the blocker, complete the listed isolated lanes, run `NOKO_FORMAL_ORACLE=1 mise run formal:test`, and record the final oracle hash. Serial review, shared documentation and commit remain downstream.
+
+### Redispatch round 2: alias contract and tier1 ownership blocker
+
+The previous legacy-header conflict is resolved by the round 2 amendment. Renamed `legacy_riela_headers_are_not_honored` to `legacy_riela_headers_are_accepted_as_aliases` and implemented all six pinned accept/reject cases without changing production. Both lanes ran two tests successfully; server clippy passed. Prior Notion fixture repair and its passing lanes remain unchanged.
+
+The following logs are under `tmp/cutover-10-p10-repair/IMPL-10L/`. Each isolated run records its exact command and load; each passing test invocation executed its selected test(s).
+
+| Log | Exit | Load averages |
+|---|---:|---|
+| `round2-actual_stream_limits_enforced-off-1.log` | 0 | 7.72 8.24 8.11 |
+| `round2-actual_stream_limits_enforced-on-1.log` | 0 | 8.28 8.29 8.13 |
+| `round2-an_unsettled_gate_call_records_its_review_receipt-off-1.log` | 0 | 8.92 9.07 7.59 |
+| `round2-an_unsettled_gate_call_records_its_review_receipt-on-1.log` | 0 | 8.56 9.42 7.91 |
+| `round2-captured_history_chunks_and_bundle_digest_replay-on-1.log` | 0 | 9.38 8.20 6.99 |
+| `round2-ephemeral_host_runs_send_to_completion-off-1.log` | 0 | 5.83 7.75 7.89 |
+| `round2-ephemeral_host_runs_send_to_completion-on-1.log` | 0 | 7.15 8.07 8.02 |
+| `round2-interop-off.log` | 0 | 3.22 4.10 5.34 |
+| `round2-overlapping_regions_charge_one_shared_work_budget-off-1.log` | 0 | 6.96 8.38 8.25 |
+| `round2-overlapping_regions_charge_one_shared_work_budget-on-1.log` | 0 | 7.60 8.49 8.29 |
+| `round2-oversized_stdout_fails_closed_and_reaps_session-off-1.log` | 0 | 9.90 8.71 8.29 |
+| `round2-oversized_stdout_fails_closed_and_reaps_session-on-1.log` | 0 | 11.01 9.10 8.44 |
+| `round2-replay_available_vectors-off-1.log` | 0 | 7.08 8.37 8.25 |
+| `round2-replay_available_vectors-on-1.log` | 100 | 10.77 8.79 8.40 |
+| `round2-replay_available_vectors-on-2.log` | 100 | 9.62 8.61 8.35 |
+| `round2-resume_publishes_the_call_of_a_staged_review_gate-off-1.log` | 0 | 8.96 9.58 8.16 |
+| `round2-resume_publishes_the_call_of_a_staged_review_gate-on-1.log` | 0 | 7.65 9.52 8.33 |
+| `round2-serve_starts_enabled_topic_and_joins_on_cancellation-off-1.log` | 0 | 6.09 8.79 8.20 |
+| `round2-serve_starts_enabled_topic_and_joins_on_cancellation-on-1.log` | 0 | 5.52 8.00 7.96 |
+| `round2-server-clippy.log` | 0 | 8.93 8.02 6.89 |
+| `round2-server-off.log` | 0 | 15.23 7.89 6.68 |
+| `round2-server-on.log` | 0 | 10.63 7.94 6.78 |
+| `round2-slow_dispatch_does_not_block_heartbeat_or_submission-off-1.log` | 0 | 9.30 8.91 8.40 |
+| `round2-slow_dispatch_does_not_block_heartbeat_or_submission-on-1.log` | 0 | 9.51 8.98 8.44 |
+| `round2-stalled_artifact_finish_times_out_and_releases_priority_gate-off-1.log` | 0 | 8.46 8.80 8.39 |
+| `round2-stalled_artifact_finish_times_out_and_releases_priority_gate-on-1.log` | 0 | 7.45 8.55 8.31 |
+| `round2-synthetic_port_reaches_discovery_and_rejects_forgery-off-1.log` | 0 | 10.63 9.02 7.41 |
+| `round2-synthetic_port_reaches_discovery_and_rejects_forgery-on-1.log` | 0 | 9.97 9.17 7.54 |
+
+All TASK-1 tests passed in both lanes. All TASK-3 tests except tier1 passed in both lanes and are closed as load flakes. Tier1 passed feature-off but failed feature-on twice: both failures report `Plugins.Web.Collect/boundedSeenNoDates` vector ordering mismatches. It is open as a feature-on JSON-order defect, not a load flake.
+
+**Amendment request:** `crates/tooling/noko-formal-harness/src/adapters/plugins_web/collect.rs`, `bounded_seen_no_dates`, emits `remaining.keys()` in map iteration order. With `serde_json/preserve_order`, this produces insertion order rather than the sorted model result. The adjacent dated-fixture projection has the same pattern and needs inspection. This path is outside IMPL-10L writePaths. Assign the adapter repair and focused reversed-key/truncation regression to an authorized owner, then rerun both tier1 lanes and the required formal gate. Do not modify goldens or weaken vectors.
+
+`NOKO_FORMAL_ORACLE=1 mise run formal:test` was not run because the confirmed out-of-scope tier1 defect blocks the plan. Oracle hash before the gate remains `7012f4255ba0ffd88bfc31308098dcf6f38cd402c052e7e2c6092cd74962a492`; no oracle build was run in this redispatch. `perf_budgets` remains open pending `design-docs/user-qa/pending-cutover-performance-evidence.md`. The stale checklist at `design-docs/specs/design-riela-cleanbreak-audit-checklist.md:99` remains an owner documentation correction.

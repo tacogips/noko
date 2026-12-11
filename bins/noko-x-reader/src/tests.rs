@@ -624,3 +624,13 @@ fn non_stream_output_scrubs_bearer_echo_and_fails_closed() {
         Err(noko_redact::RedactionFailure)
     );
 }
+
+#[test]
+fn output_text_has_sorted_keys() {
+    let value = || json!({"z": 1, "a": {"y": 2, "b": 3}});
+    assert_eq!(output_text(value(), false), r#"{"a":{"b":3,"y":2},"z":1}"#);
+    assert_eq!(
+        output_text(value(), true),
+        "{\n  \"a\": {\n    \"b\": 3,\n    \"y\": 2\n  },\n  \"z\": 1\n}"
+    );
+}

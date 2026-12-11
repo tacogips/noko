@@ -152,7 +152,10 @@ pub fn run(
                 DiscoveryVersion::V1beta3
             };
             let methods = catalog(version)?;
-            let entries: Vec<_> = methods.iter().map(|m| serde_json::json!({"id": m.id, "httpMethod": m.http_method, "path": m.path, "capability": format!("{:?}", m.capability).to_lowercase()})).collect();
+            let mut entries: Vec<_> = methods.iter().map(|m| serde_json::json!({"id": m.id, "httpMethod": m.http_method, "path": m.path, "capability": format!("{:?}", m.capability).to_lowercase()})).collect();
+            for entry in &mut entries {
+                entry.sort_all_objects();
+            }
             serde_json::to_string(&entries).map_err(|_| "cannot serialize methods".into())
         }
         Command::Auth(options) => dispatcher.dispatch(Executable::Full, "auth", &options),

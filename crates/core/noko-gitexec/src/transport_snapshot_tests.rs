@@ -133,7 +133,7 @@ fn snapshot_checks_evidence_destination_head_and_tracking() {
         attempt: 1,
         capability_digest: "capability".into(),
     };
-    let key = crate::commit::digest(&serde_json::to_vec(&serde_json::json!({"repository": binding.repository, "workflowExecutionId": binding.workflow_execution_id, "stepExecutionId": binding.step_execution_id, "attempt": binding.attempt, "renderedInputDigest": input_digest})).unwrap());
+    let key = crate::commit::key(&binding, &input_digest).unwrap();
     let journal = CommitJournal {
         schema_version: 2,
         binding,

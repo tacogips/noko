@@ -100,6 +100,8 @@ async fn run(command: Command) -> Result<(), String> {
             .map_err(|e| e.to_string()),
         _ => return Err("Invalid command".to_owned()),
     }?;
+    let mut result = result;
+    result.sort_all_objects();
     println!("{result}");
     Ok(())
 }

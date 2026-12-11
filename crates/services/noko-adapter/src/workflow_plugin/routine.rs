@@ -294,7 +294,11 @@ fn render(template: &str, input: &Value) -> Result<String, AdapterError> {
                 match value {
                     Value::Null => {}
                     Value::String(s) => output.push_str(s),
-                    _ => output.push_str(&value.to_string()),
+                    _ => {
+                        let mut value = value.clone();
+                        value.sort_all_objects();
+                        output.push_str(&value.to_string());
+                    }
                 }
             }
         }
@@ -655,6 +659,13 @@ impl BuiltinWorkflow for RoutineBuiltinWorkflow<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rendered_json_has_sorted_keys() {
+        assert_eq!(
+            render("{{ v }}", &json!({"v": {"z": 1, "a": {"y": 2, "b": 3}}})).unwrap(),
+            r#"{"a":{"b":3,"y":2},"z":1}"#
+        );
+    }
     #[test]
     fn store_error_path_is_redacted() {
         struct FailingStore;

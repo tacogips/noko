@@ -1789,3 +1789,5 @@ Accepted: the out-of-write-set noko-work orphan.rs call, and synthetic test host
   - perf: over budget only under host load (load average 118, then 10-21, from concurrent Riela runs). A direct measurement of `noko --help` is median 7.0 ms and p95 10.1 ms against a 19 ms budget, so it is not a regression; rerun on a quiet host.
   - macos, supply-chain and audit-check: blocked only on the owner-approved chrono advisory ignore (RUSTSEC-2026-0543 and 0555, expiring 2027-03-07).
   - gitleaks: blocked only on the owner-approved allowlist. Both changes go in owner-edited files (.cargo/audit.toml, deny.toml, .gitleaks.toml).
+
+- D-CUTOVER-JSON-ORDER (2026-12-11, owner): canonical, digest and wire JSON bytes are identical with and without `serde_json/preserve_order`, matching the existing feature-off bytes. Encoders explicitly sort embedded JSON objects; GPUI prototype crates must never be removed or excluded. The review-stage legacy ordering tolerance is the only exception. See design-verification-cutover.md §5.2.1.

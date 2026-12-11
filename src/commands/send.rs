@@ -20,6 +20,11 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+fn sorted(mut value: serde_json::Value) -> serde_json::Value {
+    value.sort_all_objects();
+    value
+}
+
 struct Command {
     instruction: String,
     flags: BTreeMap<String, String>,
@@ -211,9 +216,12 @@ impl Command {
             if flag("output").unwrap_or("text") == "text" {
                 print!("{}", answer["answer_markdown"].as_str().unwrap_or_default());
             } else if flag("output") == Some("jsonl") {
-                println!("{}", serde_json::json!({"type":"research", "data":answer}));
+                println!(
+                    "{}",
+                    sorted(serde_json::json!({"type":"research", "data":answer}))
+                );
             } else {
-                println!("{answer}");
+                println!("{}", sorted(answer));
             }
             return Ok(());
         }
@@ -229,7 +237,10 @@ impl Command {
             return Ok(());
         }
         if output == "jsonl" {
-            println!("{}", serde_json::json!({"type":"routing", "data": result}));
+            println!(
+                "{}",
+                sorted(serde_json::json!({"type":"routing", "data": result}))
+            );
         } else {
             eprintln!("Drone: {id}");
         }
@@ -253,7 +264,9 @@ impl Command {
                 if output == "jsonl" {
                     println!(
                         "{}",
-                        serde_json::json!({"type":"progress", "drone_id":id, "state":record.state})
+                        sorted(
+                            serde_json::json!({"type":"progress", "drone_id":id, "state":record.state})
+                        )
                     );
                 } else if output == "text" {
                     eprintln!("Progress: {:?}", record.state);
@@ -333,17 +346,24 @@ impl Command {
                     match output {
                         "json" => println!(
                             "{}",
-                            serde_json::json!({"drone_id":id,"output":String::from_utf8_lossy(&body)})
+                            sorted(
+                                serde_json::json!({"drone_id":id,"output":String::from_utf8_lossy(&body)})
+                            )
                         ),
                         "jsonl" => println!(
                             "{}",
-                            serde_json::json!({"type":"output","body":String::from_utf8_lossy(&body)})
+                            sorted(
+                                serde_json::json!({"type":"output","body":String::from_utf8_lossy(&body)})
+                            )
                         ),
                         _ => {}
                     }
                 }
                 if output == "jsonl" {
-                    println!("{}", serde_json::json!({"type":"completed", "drone_id":id}));
+                    println!(
+                        "{}",
+                        sorted(serde_json::json!({"type":"completed", "drone_id":id}))
+                    );
                 }
                 if let Some(host) = owned_host.take() {
                     host.join().await.map_err(|e| e.to_string())?;
@@ -360,7 +380,9 @@ impl Command {
                     if output == "jsonl" {
                         println!(
                             "{}",
-                            serde_json::json!({"type":"escalation", "drone_id":id, "request_id":request, "kind":escalation.kind})
+                            sorted(
+                                serde_json::json!({"type":"escalation", "drone_id":id, "request_id":request, "kind":escalation.kind})
+                            )
                         );
                     }
                     eprintln!("Escalation: {:?}", escalation.kind);
@@ -433,7 +455,9 @@ impl Invocation for Command {
                     if self.flags.get("output").is_some_and(|v| v == "jsonl") {
                         println!(
                             "{}",
-                            serde_json::json!({"type":"error", "message":ctx.redactor().redact_str(&e)})
+                            sorted(
+                                serde_json::json!({"type":"error", "message":ctx.redactor().redact_str(&e)})
+                            )
                         );
                     }
                     eprintln!("{}", ctx.redactor().redact_str(&e));
@@ -508,14 +532,33 @@ fn print_detached(
         noko_orchestrator::state::Placement::Local => "local".to_owned(),
         noko_orchestrator::state::Placement::Remote { env_id } => env_id,
     };
-    let receipt = serde_json::json!({"bot_id":bot.id, "topic":result["topic"], "drone_id":id, "placement_node":node});
+    let receipt = sorted(
+        serde_json::json!({"bot_id":bot.id, "topic":result["topic"], "drone_id":id, "placement_node":node}),
+    );
     match output {
         "json" => println!("{receipt}"),
-        "jsonl" => println!("{}", serde_json::json!({"type":"detached", "data":receipt})),
+        "jsonl" => println!(
+            "{}",
+            sorted(serde_json::json!({"type":"detached", "data":receipt}))
+        ),
         _ => println!(
             "bot_id: {}\ntopic: {}\ndrone_id: {}\nplacement_node: {}",
             bot.id, drone.topic, id, node
         ),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sorted;
+
+    #[test]
+    fn send_wire_values_sort_nested_objects() {
+        let value = serde_json::json!({"type": "routing", "data": {"z": 1, "a": {"z": 2, "a": 3}}});
+        assert_eq!(
+            sorted(value).to_string(),
+            r#"{"data":{"a":{"a":3,"z":2},"z":1},"type":"routing"}"#
+        );
+    }
 }

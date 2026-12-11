@@ -264,7 +264,9 @@ impl Invocation for Command {
             }
             if self.json {
                 let values: Vec<_> = rows.iter().enumerate().map(|(i,r)| serde_json::json!({"rank":i+1,"doc_key":r.id,"title":r.title,"snippet":r.snippet})).collect();
-                println!("{}", serde_json::json!({"results": values}));
+                let mut output = serde_json::json!({"results": values});
+                output.sort_all_objects();
+                println!("{output}");
             } else {
                 for (i, r) in rows.iter().enumerate() {
                     println!(

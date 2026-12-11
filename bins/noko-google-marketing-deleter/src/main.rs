@@ -49,7 +49,10 @@ impl noko_plugin_gmarketing_cli::TierHandler for Handler {
                     .and_then(Option::as_deref),
             )
             .await
-            .map(|v| v.to_string())
+            .map(|mut v| {
+                v.sort_all_objects();
+                v.to_string()
+            })
             .map_err(|e| e.to_string())
         })
     }

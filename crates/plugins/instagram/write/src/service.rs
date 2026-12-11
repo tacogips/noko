@@ -362,6 +362,7 @@ impl WriterService {
                 | Operation::SenderAction
                 | Operation::UploadAttachment
         );
+        payload.sort_all_objects();
         let object = payload.as_object().ok_or("INPUT_INVALID")?;
         let body = if messaging {
             serde_json::to_vec(&payload).map_err(|_| "INPUT_INVALID")?

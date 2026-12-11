@@ -288,7 +288,9 @@ impl WriteOperation {
         }
         let bytes = if let Some(value) = selected {
             validate_json(value).map_err(|_| WriteError::InvalidRequest)?;
-            let bytes = serde_json::to_vec(value).map_err(|_| WriteError::InvalidRequest)?;
+            let mut value = value.clone();
+            value.sort_all_objects();
+            let bytes = serde_json::to_vec(&value).map_err(|_| WriteError::InvalidRequest)?;
             if bytes.len() > MAX_REQUEST_BYTES {
                 return Err(WriteError::InputTooLarge);
             }
@@ -370,5 +372,18 @@ impl WriteOperation {
             }
         }
         Ok((method, url, bytes))
+    }
+}
+
+#[cfg(test)]
+mod json_order_tests {
+    use super::*;
+    #[test]
+    fn write_request_sorts_nested_wire_bytes() {
+        let body = json!({"z":[{"z":1,"a":2}],"a":3});
+        let (_, _, bytes) = WriteOperation::DocumentCreate
+            .request(&[], &[], Some(&body))
+            .unwrap();
+        assert_eq!(bytes.as_ref(), br#"{"a":3,"z":[{"a":2,"z":1}]}"#);
     }
 }

@@ -111,6 +111,7 @@ pub(crate) fn redact_passwords(value: &mut Value) -> Result<(), noko_redact::Red
     for secret in secrets {
         redactor.register_secret(secret);
     }
+    candidate.sort_all_objects();
     let serialized =
         serde_json::to_string(&candidate).map_err(|_| noko_redact::RedactionFailure)?;
     let output = redactor.scrub_json_response(&serialized)?;

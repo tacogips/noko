@@ -213,7 +213,9 @@ impl Invocation for Command {
                             print_data(&models[0], self.output.as_deref() == Some("json"))?;
                         } else {
                             if self.output.as_deref() == Some("json") {
-                                print_data(&serde_json::json!({"models": models}), true)?;
+                                let mut value = serde_json::json!({"models": models});
+                                value.sort_all_objects();
+                                print_data(&value, true)?;
                             } else {
                                 print_data(&models, false)?;
                             }
@@ -222,7 +224,9 @@ impl Invocation for Command {
                     (TopLevel::Provider, "list") => {
                         let providers = registry.list()?;
                         if self.output.as_deref() == Some("json") {
-                            print_data(&serde_json::json!({"providers": providers}), true)?
+                            let mut value = serde_json::json!({"providers": providers});
+                            value.sort_all_objects();
+                            print_data(&value, true)?
                         } else {
                             print_data(&providers, false)?
                         }

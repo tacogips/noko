@@ -212,10 +212,16 @@ async fn dispatch(tier: Executable, method_id: &str, options: &[String]) -> Resu
     let mut url = format!("https://{host}/{}", path.trim_start_matches('/'));
     #[cfg(feature = "loopback-test")]
     if let Ok(origin) = std::env::var("NOKO_GOCR_TEST_LOOPBACK") {
-        let parsed = noko_httpx::validate_endpoint(&origin).map_err(|_| "invalid loopback origin")?;
-        if parsed.scheme() != "http" || parsed.host_str() != Some("127.0.0.1")
-            || !parsed.username().is_empty() || parsed.password().is_some()
-            || parsed.query().is_some() || parsed.fragment().is_some() || parsed.path() != "/" {
+        let parsed =
+            noko_httpx::validate_endpoint(&origin).map_err(|_| "invalid loopback origin")?;
+        if parsed.scheme() != "http"
+            || parsed.host_str() != Some("127.0.0.1")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || parsed.path() != "/"
+        {
             return Err("invalid loopback origin".into());
         }
         url = format!("{origin}/{}", path.trim_start_matches('/'));
@@ -255,10 +261,12 @@ async fn dispatch(tier: Executable, method_id: &str, options: &[String]) -> Resu
                 Some(serde_json::Value::String(value)) => value.clone(),
                 _ => return Err("invalid page token".into()),
             };
+            let mut page = page;
+            page.sort_all_objects();
             pages.push(page);
             if next.is_empty() {
-                let output = serde_json::to_string(&pages)
-                    .map_err(|_| "invalid provider response")?;
+                let output =
+                    serde_json::to_string(&pages).map_err(|_| "invalid provider response")?;
                 return scrub_output(&output, token.expose_secret())
                     .map_err(|_| redaction_error(token.expose_secret()));
             }
@@ -269,13 +277,7 @@ async fn dispatch(tier: Executable, method_id: &str, options: &[String]) -> Resu
                 return Err("repeated page token".into());
             }
             if body_token {
-                let mut value: serde_json::Value =
-                    serde_json::from_str(&body).map_err(|_| "invalid body")?;
-                value
-                    .as_object_mut()
-                    .ok_or("invalid body")?
-                    .insert("pageToken".into(), next.into());
-                body = serde_json::to_string(&value).map_err(|_| "invalid body")?;
+                body = next_page_body(&body, next)?;
             } else {
                 query.retain(|(key, _)| key != "pageToken");
                 query.push(("pageToken".into(), next));
@@ -382,7 +384,20 @@ async fn dispatch(tier: Executable, method_id: &str, options: &[String]) -> Resu
         options.timeout,
     )
     .await
-    .and_then(|output| scrub_output(&output, token.expose_secret()).map_err(|_| redaction_error(token.expose_secret())))
+    .and_then(|output| {
+        scrub_output(&output, token.expose_secret())
+            .map_err(|_| redaction_error(token.expose_secret()))
+    })
+}
+
+fn next_page_body(body: &str, token: String) -> Result<String, String> {
+    let mut value: serde_json::Value = serde_json::from_str(body).map_err(|_| "invalid body")?;
+    value
+        .as_object_mut()
+        .ok_or("invalid body")?
+        .insert("pageToken".into(), token.into());
+    value.sort_all_objects();
+    serde_json::to_string(&value).map_err(|_| "invalid body".into())
 }
 
 fn redaction_error(token: &str) -> String {
@@ -583,33 +598,34 @@ fn main() {
                         .and_then(serde_json::Value::as_bool)
                 })
                 .unwrap_or(false);
-            let (code, exit, safe_message) =
-                if message == "redaction failed" {
-                    ("REDACTION_FAILURE", 2, "Unable to safely render output")
-                } else if message == "invalid loopback origin" {
-                    ("invalid_argument", 2, "Invalid loopback origin")
-                } else if message.contains("unavailable") || message.contains("denied") {
-                    ("CAPABILITY_DENIED", 5, "Capability denied")
-                } else if message.contains("authentication") {
-                    ("AUTH_REQUIRED", 4, "Authentication required")
-                } else if message.contains("operation failed") {
-                    ("operation_failed", 5, "Operation failed")
-                } else if message.contains("deadline") {
-                    ("operation_timeout", 6, "Operation timed out")
-                } else if unknown
-                    || message.contains("provider")
-                    || message.contains("transport")
-                    || message.contains("request timed out")
-                {
-                    ("provider", 4, "Request failed")
-                } else {
-                    ("invalid_argument", 2, "Invalid request")
-                };
+            let (code, exit, safe_message) = if message == "redaction failed" {
+                ("REDACTION_FAILURE", 2, "Unable to safely render output")
+            } else if message == "invalid loopback origin" {
+                ("invalid_argument", 2, "Invalid loopback origin")
+            } else if message.contains("unavailable") || message.contains("denied") {
+                ("CAPABILITY_DENIED", 5, "Capability denied")
+            } else if message.contains("authentication") {
+                ("AUTH_REQUIRED", 4, "Authentication required")
+            } else if message.contains("operation failed") {
+                ("operation_failed", 5, "Operation failed")
+            } else if message.contains("deadline") {
+                ("operation_timeout", 6, "Operation timed out")
+            } else if unknown
+                || message.contains("provider")
+                || message.contains("transport")
+                || message.contains("request timed out")
+            {
+                ("provider", 4, "Request failed")
+            } else {
+                ("invalid_argument", 2, "Invalid request")
+            };
             let mut error = serde_json::json!({"code":code,"message":safe_message,"exitCode":exit});
             if unknown {
                 error["outcomeUnknown"] = true.into();
             }
-            eprintln!("{}", serde_json::json!({"ok":false,"error":error}));
+            let mut output = serde_json::json!({"ok":false,"error":error});
+            output.sort_all_objects();
+            eprintln!("{output}");
             std::process::exit(exit);
         }
     }

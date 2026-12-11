@@ -16,6 +16,11 @@ use noko_specialist::{
 use std::{collections::BTreeMap, future::Future, path::Path, pin::Pin};
 use tokio_util::sync::CancellationToken;
 
+fn sorted_payload(mut value: serde_json::Value) -> String {
+    value.sort_all_objects();
+    value.to_string()
+}
+
 struct LeafHelp {
     action: String,
     options: Vec<&'static str>,
@@ -185,7 +190,8 @@ impl Invocation for Command {
     ) -> Pin<Box<dyn Future<Output = ExitStatus> + Send + 'a>> {
         Box::pin(async move {
             match self.run(ctx, cancel).await {
-                Ok(value) => {
+                Ok(mut value) => {
+                    value.sort_all_objects();
                     println!("{value}");
                     ExitStatus::Success
                 }
@@ -284,7 +290,9 @@ impl Command {
                     self.options.get("variables").map_or("{}", String::as_str),
                 )
                 .map_err(|e| format!("invalid variables JSON: {e}"))?;
-                let payload = serde_json::json!({"workflow": workflow, "specialistConfig": config, "variables": variables}).to_string();
+                let payload = sorted_payload(
+                    serde_json::json!({"workflow": workflow, "specialistConfig": config, "variables": variables}),
+                );
                 let id = self.id.as_deref().ok_or("missing request id")?;
                 let created = store
                     .immediate(|tx| {
@@ -357,4 +365,13 @@ fn open_store(root: &Path) -> Result<noko_store_sqlite::SqliteStore, String> {
 pub(super) fn help() -> &'static str {
     "Usage: noko specialist <catalog|catalog-refresh|submit|status|cancel|execute|reconcile|smoke|serve> [options]\nServe: --transport-config --workflow --specialist-config --variables --once --cursor --limit --mock-scenario --state-root --working-dir\nReconcile: --event-id --expected-generation --remote-receipt-id --task-id --request-id --expected-version --outcome --evidence --state-root --working-dir
 --limit applies to mock scenarios only."
+}
+
+#[cfg(test)]
+mod sorted_payload_tests {
+    #[test]
+    fn sorted_payload_has_stable_nested_bytes() {
+        let value = serde_json::from_str(r#"{"z":{"b":1,"a":2},"a":0}"#).unwrap();
+        assert_eq!(super::sorted_payload(value), r#"{"a":0,"z":{"a":2,"b":1}}"#);
+    }
 }

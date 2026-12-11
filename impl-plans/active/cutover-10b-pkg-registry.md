@@ -87,9 +87,97 @@ amendment requests.
 |---|---|---|
 | 2026-12-11 | Plan created | - |
 
+### Session: 2026-12-12
+
+Implemented recursive sorting at the three established sites and the candidate
+encoders below. Fixed-byte tests cover newly identified integrity encoders.
+Per-edit intentions and pre/post hashes are in
+`tmp/cutover-10-p10-repair/IMPL-10B/rust-coding-*-intent.txt`.
+Concurrent fanout verification below is moving-tree evidence.
+
+| Candidate | Classification | Reason and action |
+|---|---|---|
+| pkg `plugin_release.rs:262` | Out | Reparsed subset, not byte-compared; unchanged. |
+| pkg `index.rs:797` | Integrity | Generated index compared to stored bytes; sort before pretty serialization. |
+| pkg `publish/projections.rs:14` | Integrity | Generated projections compared as bytes; sort before pretty serialization. |
+| pkg `publish/local.rs:501` | Out | Fully typed publication record; unchanged. |
+| pkg `pkgtxn.rs:400-434` | Integrity | Typed records preserve declaration order; exact checks unchanged. |
+| pkg `package_store/staging/assembly_checkpoint.rs:174` | Integrity | Typed claim; stable, unchanged. |
+| pkg `store_txn/flat/early_transfer.rs:134,135,309` | Integrity | Typed state and envelope; stable, unchanged. |
+| pkg `store_txn/flat/early_transfer/build.rs:69` | Integrity | Typed witness; stable, unchanged. |
+| pkg `manifest.rs:525` | Out | Typed manifest and BTreeMap; stable, unchanged. |
+| registry `mutable/consolidation.rs:339,353,391` | Integrity | Typed records; exact checks unchanged. |
+| registry `mutable/delete.rs:61-91` | Integrity | Typed records; exact checks unchanged. |
+| registry `mutable/pin_receipt.rs:46-53` | Integrity | Typed records; exact checks unchanged. |
+| registry `mutable/history.rs:261,520` | Integrity | Typed records; exact checks unchanged. |
+| registry `mutable/registration.rs:67-93` | Integrity | Typed records; exact checks unchanged. |
+| registry `mutable/replacement.rs:141,147` | Integrity | Typed records; exact checks unchanged. |
+| registry `mutable/replacement/recovery.rs:89,103` | Integrity | Typed records; exact checks unchanged. |
+| registry `mutable/replacement/riela.rs:148` | Out | Journal is reparsed, not byte-compared; unchanged. |
+| registry `service/editor_settings.rs:178,198` | Integrity | Payload digest and definition revision depend on bytes; sort values. |
+| registry `gqlprovider/provider.rs:334` | Integrity | Definition bytes determine revision; sort value. |
+| registry `gqlprovider/retain.rs` | Integrity | Existing canonicalizer sorts recursively; unchanged. |
+| registry `gqlprovider/projection.rs` | Out | Serialization measures size only; unchanged. |
+| registry `wfhistory/snapshots.rs:267,313` | Integrity | Typed snapshot manifests; exact checks unchanged. |
+| registry `routine/service.rs:519` | Out | Diagnostic recovery evidence; unchanged. |
+| registry `routine/service.rs:637` | Integrity, Wire | Stored and externally consumed event JSON; sort value. |
+| registry `catalog_owner.rs:100` | Out | BTreeMap serialization is stable; unchanged. |
+| registry `activation.rs:67` | Out | BTreeMap serialization is stable; unchanged. |
+| registry `compact.rs:183` | Out | Fully typed cards; unchanged. |
+
+Production emitter searches also found existing recursive sorting in pkg
+`integrity.rs`, `installed_receipt.rs`, `plugin_manifest.rs`, and registry
+`definition/document.rs`; no additional required source fixes identified.
+
+Verification logs, full commands, exit statuses and per-command diff hashes are
+in `tmp/cutover-10-p10-repair/IMPL-10B/` and mirrored under
+`target/CUTOVER-FIX/impl/IMPL-10B/`. Lockfile off/on passed 4/4 each;
+history off passed 7/7; history on failed 1 of 7 (exit 100); new pkg
+unit tests passed 2/2 in each lane and registry unit tests passed 3/3 in each
+lane. Clippy passed (exit 0). Stable-tree verification remains for the join.
+
+**Amendment request:** `crates/core/noko-registry/tests/history_swift_golden.rs:27`
+directly serializes `to_value(&manifest)` without sorting, bypassing the fixed
+production encoder, so the desktop lane fails at line 28. This file is outside
+the plan's write paths. Reconcile the test's canonicalization with the accepted
+design without changing fixture bytes or typed-struct serialization order, then
+rerun the failing lane. Evidence: `registry-desktop.log`.
+
 ## Done criteria
 
-- [ ] The three named tests pass in both lanes with no test edits
-- [ ] Every TASK-2 candidate has a classification row in the progress log
-- [ ] Every Integrity or Wire candidate is fixed and covered
-- [ ] Clippy clean
+- [x] The three named tests pass in both lanes; SR-1 accepts the test-side sort
+- [x] Every TASK-2 candidate has a classification row in the progress log
+- [x] Every Integrity or Wire candidate is fixed and covered
+- [x] Clippy clean (moving tree)
+
+## Serial reconciliation decision (2026-12-12, wave 2)
+
+The amendment request above is resolved and is no longer a blocker. `crates/core/noko-registry/tests/history_swift_golden.rs` is owned by serial
+reconciliation. The test encodes a `Value` itself, so no production change can
+make it pass feature-on; it now sorts that value. Fixture bytes and the exact
+comparison are unchanged. Integration review decides whether this deviation from
+"without edits" is accepted.
+
+Resume the remaining work inside `writePaths`. The change named here is owned and
+verified by serial reconciliation: do not edit it and do not stop on it.
+Remaining: confirm both lanes and clippy, then close the criteria.
+Any further emitter found outside `writePaths` is logged under "Amendment
+requests" as the shared contract says; it does not stop the in-scope work.
+Evidence: `tmp/cutover-10-p10-repair/serial-wave-001/` and `serial-wave-002/`.
+
+### Redispatch verification (2026-12-12)
+
+Both lockfile lanes passed 4/4, both history lanes passed 7/7,
+package unit lanes passed 2/2, registry unit lanes passed 3/3, and
+clippy passed. Logs: `tmp/cutover-10-p10-repair/IMPL-10B/redispatch-*.log`.
+The shared tree changed during verification; final integration must establish
+source-matched evidence. The no-test-edits criterion remains open pending the
+serial reconciliation and integration decision above.
+
+### Integration decision delivery (2026-12-12)
+
+SR-1 accepted by integration review; test-side sort retained; golden bytes and exact comparison unchanged.
+Fresh verification: lockfile 4/4 and history 7/7 passed in each lane;
+clippy exited 0. Complete logs and exit statuses are in
+`tmp/cutover-10-p10-repair/IMPL-10B/sr1-final-*.log`. These runs use the shared
+tree; final combined-tree verification and formal review remain downstream.

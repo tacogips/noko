@@ -264,7 +264,7 @@ pub fn run_worker(stdin: &[u8], ops: Option<&dyn WriteOps>) -> (Vec<u8>, u8) {
             )
         })
     })();
-    let (response, code) = match result {
+    let (mut response, code) = match result {
         Ok(outcome) => (
             WorkerResponse {
                 ok: true,
@@ -294,6 +294,7 @@ pub fn run_worker(stdin: &[u8], ops: Option<&dyn WriteOps>) -> (Vec<u8>, u8) {
             noko_plugin_pdf_core::exit_code(err.kind),
         ),
     };
+    response.result.sort_all_objects();
     match serde_json::to_vec(&response) {
         Ok(bytes) => (bytes, code),
         Err(_) => (
