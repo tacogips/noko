@@ -207,6 +207,15 @@ mod tests {
         }
     }
 
+    /// Copies a captured registry and recreates the empty `.registry-state`
+    /// directories that git cannot store in the committed fixture.
+    fn copy_capture(source: &std::path::Path, destination: &std::path::Path) {
+        copy_tree(source, destination);
+        for dir in ["locks", "transactions", "staging", "backups"] {
+            std::fs::create_dir_all(destination.join(".registry-state").join(dir)).unwrap();
+        }
+    }
+
     #[test]
     fn recovers_captured_phases_and_preserves_unauthenticated_published_backup() {
         let captures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -220,7 +229,7 @@ mod tests {
         ] {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().canonicalize().unwrap().join("registry");
-            copy_tree(&captures.join(phase).join("interrupted"), &path);
+            copy_capture(&captures.join(phase).join("interrupted"), &path);
             let owner = super::super::MutableRegistry::new(path.clone(), temp.path().to_owned());
             let registry = noko_fsafe::Root::open(&path, true, None).unwrap();
             let state = registry.open_dir(".registry-state").unwrap();
@@ -300,7 +309,7 @@ mod tests {
             .join("../../../testdata/golden/interop/c-registry/prepared/interrupted");
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().canonicalize().unwrap().join("registry");
-        copy_tree(&capture, &path);
+        copy_capture(&capture, &path);
         let state_path = path.join(".registry-state");
         for dir in ["transactions", "staging", "backups"] {
             std::fs::set_permissions(state_path.join(dir), std::fs::Permissions::from_mode(0o700))
