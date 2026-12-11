@@ -72,6 +72,7 @@ required = true
 
 [[area.gate]]
 id = "containers"
+waiver_ref = "D37"
 command = "mise run p10:containers"
 evidence = ["containers.log"]
 required = true
@@ -87,6 +88,7 @@ required = true
 
 [[area.gate]]
 id = "linux-user"
+waiver_ref = "D37"
 command = "mise exec -- cargo nextest run --workspace --locked --offline --no-fail-fast"
 evidence = ["linux-user.log"]
 required = true
@@ -100,6 +102,7 @@ waiver_ref = "D-OWNER-PLATFORM-MATRIX"
 
 [[area.gate]]
 id = "linux-x64"
+waiver_ref = "D37"
 # Owner decision or a real runner command and evidence are still required.
 command = "linux-x64"
 evidence = ["linux-x64.log"]

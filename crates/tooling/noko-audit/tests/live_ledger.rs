@@ -206,22 +206,27 @@ fn conflicting_status_and_result_fail() {
     assert!(report(&rows, Path::new(".")).ready);
 }
 #[test]
-fn committed_ledger_is_not_run() {
+fn committed_ledger_is_not_run_or_waived() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let ledger: LiveLedger = toml::from_str(
         &fs::read_to_string(root.join("testdata/audit/live-evidence.toml")).unwrap(),
     )
     .unwrap();
+    let decisions = fs::read_to_string(root.join("impl-plans/records/p7-decisions.md")).unwrap();
     let report = validate_live(
         &ledger.case,
         &LiveDecisions {
-            text: "",
+            text: &decisions,
             root: &root,
         },
     );
-    assert!(!report.ready);
+    // The committed ledger never claims an owner-run pass; each case is either
+    // not run or waived by a recorded numbered owner decision (D37 for 1.0).
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    assert_eq!(report.not_run.len(), 10);
+    assert_eq!(ledger.case.len(), 10);
+    let waived = ledger.case.iter().filter(|c| c.status == "waived").count();
+    assert_eq!(waived + report.not_run.len(), 10);
+    assert_eq!(report.ready, report.not_run.is_empty());
 }
 #[test]
 fn runner_refuses_without_opt_in() {

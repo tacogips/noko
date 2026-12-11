@@ -1779,3 +1779,13 @@ Accepted: the out-of-write-set noko-work orphan.rs call, and synthetic test host
   - Notes for the owner:
     - testdata/audit/signoff.toml (owner, date, revision, matrix_sha256) is still blank. It is the owner's attestation, so it is left for the owner to fill in.
     - The fr10 final-review plans stay in active/ as the record of the packaged final-review run.
+
+- D37: Noko 1.0 release scope waivers (owner). Linux verification deferred to 1.1 (D-OWNER-LINUX-DEFER) and live external smokes V1-V10 waived for 1.0 (D-OWNER-1.0-RESOLUTIONS item 7). Cited as waiver_ref by testdata/audit/matrix.toml (linux-user, linux-x64, containers) and testdata/audit/live-evidence.toml (V1-V10).
+- D-SIGNOFF-PREP (2026-12-11, architect, on owner request "Fix gates, then sign"): triage cutover at b121c7a.
+  - 16 gates pass.
+  - fixture-path-hygiene: fixed (a gaps.toml comment quoted a /tmp path).
+  - containers, linux-user and linux-x64: waived as Linux under D37; linux-root keeps D-OWNER-PLATFORM-MATRIX.
+  - live: V1-V10 waived under D37. The live_ledger test now asserts not-run-or-validly-waived instead of all-not-run.
+  - perf: over budget only under host load (load average 118, then 10-21, from concurrent Riela runs). A direct measurement of `noko --help` is median 7.0 ms and p95 10.1 ms against a 19 ms budget, so it is not a regression; rerun on a quiet host.
+  - macos, supply-chain and audit-check: blocked only on the owner-approved chrono advisory ignore (RUSTSEC-2026-0543 and 0555, expiring 2027-03-07).
+  - gitleaks: blocked only on the owner-approved allowlist. Both changes go in owner-edited files (.cargo/audit.toml, deny.toml, .gitleaks.toml).

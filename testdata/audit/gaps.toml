@@ -1456,7 +1456,7 @@ status = "open"
 
 # target/IMPL-07/nonblocking.md:93 [MEDIA-7f (approved; real engines pass rootful podman, rootless podman, rootful docker; rootless docker waived IMPL-11) -> P7-H media]
 # parameterize evidence dir/guest prefix (full source item: media:smoke-lima writes transfer log itself; run-linux-unit.sh builds its own binary; parameterize evidence dir/guest prefix; capture original guest provisioning output.)
-# reconcile 2026-12-10 (severity minor): mise.toml media:smoke-lima hardcodes evidence=target/IMPL-07/evidence/MEDIA-7f and guest=/tmp/noko-media-7e-$$; hygiene
+# reconcile 2026-12-10 (severity minor): mise.toml media:smoke-lima hardcodes evidence=target/IMPL-07/evidence/MEDIA-7f and guest=<TMP>/noko-media-7e-$$; hygiene
 [[gap]]
 id = "GAP-MEDIA7F-05"
 severity = "minor"
