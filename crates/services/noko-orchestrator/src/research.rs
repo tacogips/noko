@@ -1,4 +1,4 @@
-//! Persistent research conversations.
+//! MainBot-owned research engine: persistent research threads, read-only Research Drones and promotion (D38).
 
 mod drone;
 mod promote;
@@ -6,7 +6,7 @@ mod rag;
 mod thread;
 pub use drone::ResearchDrones;
 pub use promote::{PromoteError, promote};
-pub use rag::{AskError, KnowledgeBot, ResearchTurn};
+pub use rag::{AskError, ResearchEngine, ResearchTurn};
 pub use thread::{
     ResearchThread, ResearchThreadStore, ResearchTurnRecord, ThreadClosedHook, ThreadError,
     ThreadStatus, TurnRole,

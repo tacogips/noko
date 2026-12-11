@@ -413,7 +413,7 @@ mod tests {
             clock.as_ref(),
         )
         .unwrap();
-        let store = noko_orchestrator::knowledge_bot::ResearchThreadStore::new(
+        let store = noko_orchestrator::research::ResearchThreadStore::new(
             db,
             clock,
             noko_redact::Redactor::new(),
@@ -423,7 +423,7 @@ mod tests {
         store
             .append(
                 id,
-                noko_orchestrator::knowledge_bot::TurnRole::User,
+                noko_orchestrator::research::TurnRole::User,
                 "hello synthetic-secret",
                 &[],
                 None,
@@ -480,7 +480,7 @@ mod tests {
             clock.as_ref(),
         )
         .unwrap();
-        let store = noko_orchestrator::knowledge_bot::ResearchThreadStore::new(
+        let store = noko_orchestrator::research::ResearchThreadStore::new(
             db,
             clock,
             noko_redact::Redactor::new(),
@@ -492,7 +492,7 @@ mod tests {
         store
             .append(
                 first,
-                noko_orchestrator::knowledge_bot::TurnRole::User,
+                noko_orchestrator::research::TurnRole::User,
                 "hello synthetic-secret",
                 &[],
                 None,
@@ -607,7 +607,7 @@ mod tests {
         .unwrap();
         let redactor = noko_redact::Redactor::new();
         let store =
-            noko_orchestrator::knowledge_bot::ResearchThreadStore::new(db, clock, redactor.clone())
+            noko_orchestrator::research::ResearchThreadStore::new(db, clock, redactor.clone())
                 .unwrap();
         let id = store.create(&"topic:example".parse().unwrap()).unwrap();
         let thread = CanonicalThread::read(&store, id).unwrap();
@@ -659,7 +659,7 @@ mod tests {
         .unwrap();
         let redactor = noko_redact::Redactor::new();
         let store =
-            noko_orchestrator::knowledge_bot::ResearchThreadStore::new(db, clock, redactor.clone())
+            noko_orchestrator::research::ResearchThreadStore::new(db, clock, redactor.clone())
                 .unwrap();
         let topic = "topic:example".parse().unwrap();
         let first = store.create(&topic).unwrap();
@@ -667,7 +667,7 @@ mod tests {
         store
             .append(
                 first,
-                noko_orchestrator::knowledge_bot::TurnRole::User,
+                noko_orchestrator::research::TurnRole::User,
                 "first transcript",
                 &[],
                 None,
@@ -676,7 +676,7 @@ mod tests {
         store
             .append(
                 second,
-                noko_orchestrator::knowledge_bot::TurnRole::User,
+                noko_orchestrator::research::TurnRole::User,
                 "different transcript",
                 &[],
                 None,

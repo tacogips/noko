@@ -1,9 +1,12 @@
-use crate::{OpenMode, SqliteOptions, SqlitexError, probe_features};
+use crate::{OpenMode, SqliteOptions, SqlitexError, verify_features};
 use rusqlite::{Connection, OpenFlags, Params, Row, Statement, Transaction, TransactionBehavior};
 use std::{
     path::Path,
-    sync::{Arc, Condvar, Mutex},
-    thread::{self, JoinHandle},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -11,8 +14,7 @@ use tokio_util::sync::CancellationToken;
 pub struct Database {
     conn: Connection,
     cancel: CancellationToken,
-    stop: Arc<(Mutex<bool>, Condvar)>,
-    watcher: Option<JoinHandle<()>>,
+    finishing: Arc<AtomicBool>,
 }
 pub struct Txn<'conn> {
     pub(crate) inner: Transaction<'conn>,
@@ -47,6 +49,29 @@ impl Txn<'_> {
         self.inner
             .prepare(sql)
             .map_err(|e| map_error(e, &self.cancel))
+    }
+    /// Prepares a cached statement after checking for cancellation.
+    pub fn prepare_cached(&self, sql: &str) -> Result<rusqlite::CachedStatement<'_>, SqlitexError> {
+        check_cancel(&self.cancel)?;
+        self.inner
+            .prepare_cached(sql)
+            .map_err(|e| map_error(e, &self.cancel))
+    }
+}
+const PROGRESS_OPS: i32 = 1_000;
+
+struct Finishing<'a>(&'a AtomicBool);
+
+impl<'a> Finishing<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for Finishing<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 impl Database {
@@ -88,7 +113,7 @@ impl Database {
         if writable && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = match mode {
+        let mut conn = match mode {
             OpenMode::ReadWriteCreate => {
                 Connection::open_with_flags(path, rw | OpenFlags::SQLITE_OPEN_CREATE)?
             }
@@ -123,30 +148,17 @@ impl Database {
         if !writable && let Some(max) = opts.max_supported_version {
             admit(&conn, max, &cancel)?;
         }
-        let stop = Arc::new((Mutex::new(false), Condvar::new()));
-        let watcher_stop = Arc::clone(&stop);
-        let watcher_cancel = cancel.clone();
-        let interrupt = conn.get_interrupt_handle();
-        let watcher = thread::spawn(move || {
-            let (lock, cv) = &*watcher_stop;
-            let Ok(mut done) = lock.lock() else {
-                return;
-            };
-            while !*done {
-                if watcher_cancel.is_cancelled() {
-                    interrupt.interrupt();
-                }
-                let Ok((next, _)) = cv.wait_timeout(done, Duration::from_millis(10)) else {
-                    return;
-                };
-                done = next;
-            }
-        });
+        let finishing = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&finishing);
+        let token = cancel.clone();
+        conn.progress_handler(
+            PROGRESS_OPS,
+            Some(move || !flag.load(Ordering::Acquire) && token.is_cancelled()),
+        )?;
         let mut db = Self {
             conn,
             cancel,
-            stop,
-            watcher: Some(watcher),
+            finishing,
         };
         db.initialize(opts, writable, !existing)?;
         Ok(db)
@@ -187,7 +199,8 @@ impl Database {
             }
         }
         install_busy_handler(&mut self.conn, opts, &self.cancel)?;
-        probe_features(&self.conn, opts.require_jsonb, opts.require_fts5)?;
+        check_cancel(&self.cancel)?;
+        verify_features(&self.conn, opts.require_jsonb, opts.require_fts5)?;
         if let Some(hook) = &opts.after_open {
             hook(&self.conn)?;
         }
@@ -208,17 +221,14 @@ impl Database {
             cancel: self.cancel.clone(),
         };
         let result = f(&mut wrapper);
-        // Hold the same mutex used by the watcher so no interrupt can overlap rollback.
-        let guard = self.stop.0.lock().unwrap_or_else(|e| e.into_inner());
+        let _finishing = Finishing::new(&self.finishing);
         match result {
             Err(error) => {
                 let _ = wrapper.inner.rollback();
-                drop(guard);
                 Err(error)
             }
             Ok(_value) if self.cancel.is_cancelled() => {
                 let _ = wrapper.inner.rollback();
-                drop(guard);
                 Err(SqlitexError::Cancelled.into())
             }
             Ok(value) => {
@@ -226,7 +236,6 @@ impl Database {
                     .inner
                     .commit()
                     .map_err(|e| E::from(map_error(e, &self.cancel)))?;
-                drop(guard);
                 Ok(value)
             }
         }
@@ -257,23 +266,12 @@ impl Database {
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
+    /// Callers must not replace the progress or busy handler, as doing so disables cancellation.
     pub fn connection_mut(&mut self) -> &mut Connection {
         &mut self.conn
     }
     pub fn interrupt_handle(&self) -> rusqlite::InterruptHandle {
         self.conn.get_interrupt_handle()
-    }
-}
-impl Drop for Database {
-    fn drop(&mut self) {
-        let (lock, cv) = &*self.stop;
-        if let Ok(mut done) = lock.lock() {
-            *done = true;
-            cv.notify_one();
-        }
-        if let Some(handle) = self.watcher.take() {
-            let _ = handle.join();
-        }
     }
 }
 
@@ -291,6 +289,12 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), SqlitexError> {
     } else {
         Ok(())
     }
+}
+
+fn busy_backoff(count: i32, remaining: Duration) -> Duration {
+    Duration::from_millis(1_u64 << count.clamp(0, 5))
+        .min(Duration::from_millis(25))
+        .min(remaining)
 }
 
 fn install_busy_handler(
@@ -316,7 +320,7 @@ fn install_busy_handler(
         if remaining.is_zero() {
             return false;
         }
-        thread::sleep(Duration::from_millis(25).min(remaining));
+        thread::sleep(busy_backoff(count, remaining));
         !cancel.is_cancelled()
     }))?;
     Ok(())
@@ -386,5 +390,26 @@ fn admit(conn: &Connection, max: u32, cancel: &CancellationToken) -> Result<(), 
         })
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_backoff_sequence() {
+        let delays: Vec<_> = (0..=7)
+            .map(|count| busy_backoff(count, Duration::from_secs(1)).as_millis())
+            .collect();
+        assert_eq!(delays, [1, 2, 4, 8, 16, 25, 25, 25]);
+        assert_eq!(
+            busy_backoff(4, Duration::from_millis(3)),
+            Duration::from_millis(3)
+        );
+        assert_eq!(
+            busy_backoff(-1, Duration::from_secs(1)),
+            Duration::from_millis(1)
+        );
     }
 }

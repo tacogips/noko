@@ -1,4 +1,4 @@
-use noko_orchestrator::{db, knowledge_bot::ResearchThreadStore};
+use noko_orchestrator::{db, research::ResearchThreadStore};
 use std::{process::Command, sync::Arc};
 #[test]
 fn research_show_json_schema() {

@@ -13,8 +13,8 @@ use noko_orchestrator::{
     db,
     distill::Distiller,
     ids::ThreadRef,
-    knowledge_bot::{ResearchThreadStore, ThreadClosedHook, TurnRole},
     launcher::{TurnKind, testing::ScriptedTurnRunner},
+    research::{ResearchThreadStore, ThreadClosedHook, TurnRole},
 };
 use noko_redact::Redactor;
 use noko_tasks::TopicId;

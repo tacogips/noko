@@ -2,8 +2,8 @@
 use crate::{
     archetypes::DistillProposals,
     ids::ThreadRef,
-    knowledge_bot::{ResearchThreadStore, ThreadClosedHook, ThreadError, ThreadStatus},
     launcher::{StructuredTurn, TurnKind, TurnRunner},
+    research::{ResearchThreadStore, ThreadClosedHook, ThreadError, ThreadStatus},
 };
 use noko_bot::{
     ids::BotId,

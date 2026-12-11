@@ -26,12 +26,12 @@ fn release_scope(tx: &Tx<'_>, root: Option<&str>) -> Result<u64, StoreError> {
     let conn = tx.connection();
     let mut total = 0_u64;
     loop {
-        let deleted = conn.execute("DELETE FROM workflow_runtime_payloads AS p WHERE (?1 IS NULL OR p.root_session_id=?1) AND NOT EXISTS (SELECT 1 FROM workflow_runtime_executions e WHERE e.root_session_id=p.root_session_id AND e.payload_sha256=p.sha256) AND NOT EXISTS (SELECT 1 FROM workflow_nested_invocation_refs n WHERE n.root_session_id=p.root_session_id AND n.payload_sha256=p.sha256) AND NOT EXISTS (SELECT 1 FROM workflow_runtime_payload_refs r WHERE r.root_session_id=p.root_session_id AND r.child_sha256=p.sha256)", [root]).map_err(backend)?;
+        let deleted = conn.prepare_cached("DELETE FROM workflow_runtime_payloads AS p WHERE (?1 IS NULL OR p.root_session_id=?1) AND NOT EXISTS (SELECT 1 FROM workflow_runtime_executions e WHERE e.root_session_id=p.root_session_id AND e.payload_sha256=p.sha256) AND NOT EXISTS (SELECT 1 FROM workflow_nested_invocation_refs n WHERE n.root_session_id=p.root_session_id AND n.payload_sha256=p.sha256) AND NOT EXISTS (SELECT 1 FROM workflow_runtime_payload_refs r WHERE r.root_session_id=p.root_session_id AND r.child_sha256=p.sha256)").map_err(backend)?.execute([root]).map_err(backend)?;
         total += deleted as u64;
         if deleted == 0 {
             return Ok(total);
         }
-        conn.execute("DELETE FROM workflow_runtime_payload_refs AS r WHERE (?1 IS NULL OR r.root_session_id=?1) AND NOT EXISTS (SELECT 1 FROM workflow_runtime_payloads p WHERE p.root_session_id=r.root_session_id AND p.sha256=r.parent_sha256)", [root]).map_err(backend)?;
+        conn.prepare_cached("DELETE FROM workflow_runtime_payload_refs AS r WHERE (?1 IS NULL OR r.root_session_id=?1) AND NOT EXISTS (SELECT 1 FROM workflow_runtime_payloads p WHERE p.root_session_id=r.root_session_id AND p.sha256=r.parent_sha256)").map_err(backend)?.execute([root]).map_err(backend)?;
     }
 }
 
@@ -49,13 +49,14 @@ pub fn delete_family(tx: &Tx<'_>, ids: &[SessionId]) -> Result<u64, StoreError> 
             Err(e) => return Err(e),
         }
         pinned |= conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM definition_pins WHERE session_id=?1 UNION ALL SELECT 1 FROM workflow_loop_baselines WHERE session_id=?1)")
+            .map_err(backend)?
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM definition_pins WHERE session_id=?1 UNION ALL SELECT 1 FROM workflow_loop_baselines WHERE session_id=?1)",
                 [id.as_str()],
                 |r| r.get::<_, bool>(0),
             )
             .map_err(backend)?;
-        let mut stmt = conn.prepare("SELECT session_id FROM workflow_runtime_snapshots WHERE parent_session_id=?1 UNION SELECT parent_session_id FROM workflow_nested_invocations WHERE child_session_id=?1 UNION SELECT child_session_id FROM workflow_nested_invocations WHERE parent_session_id=?1").map_err(backend)?;
+        let mut stmt = conn.prepare_cached("SELECT session_id FROM workflow_runtime_snapshots WHERE parent_session_id=?1 UNION SELECT parent_session_id FROM workflow_nested_invocations WHERE child_session_id=?1 UNION SELECT child_session_id FROM workflow_nested_invocations WHERE parent_session_id=?1").map_err(backend)?;
         let rows = stmt
             .query_map([id.as_str()], |r| r.get::<_, String>(0))
             .map_err(backend)?;
@@ -72,37 +73,33 @@ pub fn delete_family(tx: &Tx<'_>, ids: &[SessionId]) -> Result<u64, StoreError> 
     })?;
     let mut removed = 0;
     for id in ids {
-        conn.execute("DELETE FROM workflow_nested_invocation_refs WHERE invocation_key IN (SELECT invocation_key FROM workflow_nested_invocations WHERE parent_session_id=?1 OR child_session_id=?1)", [id.as_str()]).map_err(backend)?;
-        conn.execute("DELETE FROM workflow_nested_invocations WHERE parent_session_id=?1 OR child_session_id=?1", [id.as_str()]).map_err(backend)?;
-        conn.execute(
-            "DELETE FROM workflow_runtime_executions WHERE session_id=?1",
-            [id.as_str()],
-        )
-        .map_err(backend)?;
-        conn.execute(
-            "DELETE FROM work_cancellations WHERE session_id=?1",
-            [id.as_str()],
-        )
-        .map_err(backend)?;
-        conn.execute(
-            "DELETE FROM work_attempts WHERE session_id=?1",
-            [id.as_str()],
-        )
-        .map_err(backend)?;
+        conn.prepare_cached("DELETE FROM workflow_nested_invocation_refs WHERE invocation_key IN (SELECT invocation_key FROM workflow_nested_invocations WHERE parent_session_id=?1 OR child_session_id=?1)").map_err(backend)?.execute([id.as_str()]).map_err(backend)?;
+        conn.prepare_cached("DELETE FROM workflow_nested_invocations WHERE parent_session_id=?1 OR child_session_id=?1").map_err(backend)?.execute([id.as_str()]).map_err(backend)?;
+        conn.prepare_cached("DELETE FROM workflow_runtime_executions WHERE session_id=?1")
+            .map_err(backend)?
+            .execute([id.as_str()])
+            .map_err(backend)?;
+        conn.prepare_cached("DELETE FROM work_cancellations WHERE session_id=?1")
+            .map_err(backend)?
+            .execute([id.as_str()])
+            .map_err(backend)?;
+        conn.prepare_cached("DELETE FROM work_attempts WHERE session_id=?1")
+            .map_err(backend)?
+            .execute([id.as_str()])
+            .map_err(backend)?;
         removed += conn
-            .execute(
-                "DELETE FROM workflow_runtime_snapshots WHERE session_id=?1",
-                params![id.as_str()],
-            )
+            .prepare_cached("DELETE FROM workflow_runtime_snapshots WHERE session_id=?1")
+            .map_err(backend)?
+            .execute(params![id.as_str()])
             .map_err(backend)? as u64;
     }
     for id in ids {
         let remaining: bool = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM workflow_runtime_snapshots WHERE root_session_id=?1)",
-                [id.as_str()],
-                |row| row.get(0),
             )
+            .map_err(backend)?
+            .query_row([id.as_str()], |row| row.get(0))
             .map_err(backend)?;
         if !remaining {
             release_root(tx, id.as_str())?;

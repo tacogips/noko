@@ -1,5 +1,25 @@
 use crate::SqlitexError;
 use rusqlite::Connection;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+static VERIFIED: AtomicU8 = AtomicU8::new(0);
+const JSONB: u8 = 1;
+const FTS5: u8 = 2;
+const GENERATED: u8 = 4;
+
+/// Verifies requested features, caching successful checks for the bundled SQLite library.
+pub fn verify_features(conn: &Connection, jsonb: bool, fts5: bool) -> Result<(), SqlitexError> {
+    if !jsonb && !fts5 {
+        return Ok(());
+    }
+    let needed = (if jsonb { JSONB } else { 0 }) | (if fts5 { FTS5 } else { 0 }) | GENERATED;
+    if VERIFIED.load(Ordering::Acquire) & needed == needed {
+        return Ok(());
+    }
+    probe_features(conn, jsonb, fts5)?;
+    VERIFIED.fetch_or(needed, Ordering::Release);
+    Ok(())
+}
 
 pub fn probe_features(conn: &Connection, jsonb: bool, fts5: bool) -> Result<(), SqlitexError> {
     if !jsonb && !fts5 {

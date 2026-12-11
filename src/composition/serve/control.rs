@@ -294,7 +294,7 @@ impl HandoffService {
                 clock.as_ref(),
             )
             .map_err(|_| "HANDOFF_INVALID_THREAD")?;
-            let store = noko_orchestrator::knowledge_bot::ResearchThreadStore::new(
+            let store = noko_orchestrator::research::ResearchThreadStore::new(
                 db,
                 clock,
                 self.redactor.clone(),

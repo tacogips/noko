@@ -145,11 +145,11 @@ async fn run_send_case(case: &str) {
     use noko_orchestrator::{
         approval::ApprovalAuthority,
         db,
-        knowledge_bot::{KnowledgeBot, ResearchThreadStore},
         launcher::{CatalogEntry, WorkflowCatalogPort, testing::ScriptedTurnRunner},
         monitor::DroneSupervisor,
         output_ref::OutputStore,
         persona::Persona,
+        research::{ResearchEngine, ResearchThreadStore},
         router::RoutingQueue,
         send::{GitMetadata, MainBot, SendInstruction, SendOutcome},
         state::DroneStore,
@@ -278,7 +278,7 @@ async fn run_send_case(case: &str) {
     )
     .unwrap();
     let search = noko_search::SearchIndex::open(&root).unwrap();
-    let knowledge = KnowledgeBot {
+    let research = ResearchEngine {
         threads: &threads,
         search: &search,
         tasks: &tasks,
@@ -415,7 +415,7 @@ async fn run_send_case(case: &str) {
         turns: turns.as_ref(),
         pending: HashMap::new(),
         catalog: &TestCatalog,
-        knowledge: &knowledge,
+        research: &research,
         outputs: &outputs,
         drones: &store,
         placement: &LocalOnlyPlacement,

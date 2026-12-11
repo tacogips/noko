@@ -3,8 +3,8 @@ use noko_knowledge::{KnowledgeStore, NoteCategory, Provenance, SqliteKnowledgeSt
 use noko_orchestrator::{
     db,
     ids::ThreadRef,
-    knowledge_bot::{KnowledgeBot, ResearchThreadStore, ThreadClosedHook, ThreadStatus, TurnRole},
     launcher::testing::ScriptedTurnRunner,
+    research::{ResearchEngine, ResearchThreadStore, ThreadClosedHook, ThreadStatus, TurnRole},
 };
 use noko_redact::Redactor;
 use noko_search::SearchIndex;
@@ -82,7 +82,7 @@ async fn research_answer_uses_authorized_topics_only() {
     seed(&knowledge, "topic:other", "# Test\nneedle forbidden");
     search.sync_from_stores(&tasks, &knowledge).unwrap();
     let turns = runner();
-    let bot = KnowledgeBot {
+    let bot = ResearchEngine {
         threads: &threads,
         search: &search,
         tasks: &tasks,
@@ -110,7 +110,7 @@ async fn thread_continuation_appends_turns() {
     let (threads, knowledge, tasks, search) = stores(dir.path(), Redactor::new());
     let turns = runner();
     turns.results.lock().unwrap().push_back(Ok(json!({"answer_markdown":"again", "cited_doc_keys":[], "needs_research_drone":false, "research_plan":""})));
-    let bot = KnowledgeBot {
+    let bot = ResearchEngine {
         threads: &threads,
         search: &search,
         tasks: &tasks,
@@ -189,7 +189,7 @@ async fn turn_snippets_redacted() {
     seed(&knowledge, "topic:alpha", "# Test\nneedle secret-value");
     search.sync_from_stores(&tasks, &knowledge).unwrap();
     let turns = runner();
-    let bot = KnowledgeBot {
+    let bot = ResearchEngine {
         threads: &threads,
         search: &search,
         tasks: &tasks,
@@ -216,7 +216,7 @@ async fn turn_snippets_redacted() {
 fn main_handoff_returns_ref_only() {
     let dir = tempfile::tempdir().unwrap();
     let (threads, knowledge, tasks, search) = stores(dir.path(), Redactor::new());
-    let bot = KnowledgeBot {
+    let bot = ResearchEngine {
         threads: &threads,
         search: &search,
         tasks: &tasks,
@@ -233,7 +233,7 @@ fn main_handoff_returns_ref_only() {
 fn promote_creates_linked_work_item() {
     use noko_orchestrator::{
         inbox::{Inbox, InboxCommand},
-        knowledge_bot::promote,
+        research::promote,
     };
     use noko_tasks::{
         CreateWorkItem, KanbanStatus, TaskStore, TopicConfig, TopicKind, WorkItemKind,
@@ -296,7 +296,7 @@ fn research_fixture(
     path: &std::path::Path,
     count: usize,
 ) -> (
-    noko_orchestrator::knowledge_bot::ResearchDrones,
+    noko_orchestrator::research::ResearchDrones,
     Arc<noko_orchestrator::launcher::testing::ScriptedLauncher>,
     noko_tasks::TopicConfig,
 ) {
@@ -353,7 +353,7 @@ fn research_fixture(
         autonomous_pool: None,
     };
     (
-        noko_orchestrator::knowledge_bot::ResearchDrones::new(
+        noko_orchestrator::research::ResearchDrones::new(
             supervisor,
             outputs,
             Default::default(),
@@ -440,7 +440,7 @@ async fn agentic_rounds_bounded() {
     for _ in 0..3 {
         turns.results.lock().unwrap().push_back(Ok(json!({"answer_markdown":"", "cited_doc_keys":[], "needs_research_drone":true, "research_plan":"find evidence"})));
     }
-    let bot = KnowledgeBot {
+    let bot = ResearchEngine {
         threads: &threads,
         search: &search,
         tasks: &tasks,
@@ -451,7 +451,7 @@ async fn agentic_rounds_bounded() {
     };
     assert!(matches!(
         bot.ask(None, &topic(), "question", &[topic()]).await,
-        Err(noko_orchestrator::knowledge_bot::AskError::RoundLimit)
+        Err(noko_orchestrator::research::AskError::RoundLimit)
     ));
     assert_eq!(turns.inputs.lock().unwrap().len(), 3);
     assert_eq!(launcher.scripts.lock().unwrap().len(), 0);
@@ -504,7 +504,7 @@ async fn drone_output_boundary_masks_secret_prefix() {
     let turns = Arc::new(ScriptedTurnRunner::default());
     turns.results.lock().unwrap().push_back(Ok(json!({"answer_markdown":"", "cited_doc_keys":[], "needs_research_drone":true, "research_plan":"find"})));
     turns.results.lock().unwrap().push_back(Ok(json!({"answer_markdown":"done", "cited_doc_keys":[], "needs_research_drone":false, "research_plan":""})));
-    let bot = KnowledgeBot {
+    let bot = ResearchEngine {
         threads: &threads,
         search: &search,
         tasks: &tasks,
@@ -527,7 +527,7 @@ async fn drone_output_boundary_masks_secret_prefix() {
 async fn handoff_then_ask_records_question_once() {
     let dir = tempfile::tempdir().unwrap();
     let (threads, knowledge, tasks, search) = stores(dir.path(), Redactor::new());
-    let bot = KnowledgeBot {
+    let bot = ResearchEngine {
         threads: &threads,
         search: &search,
         tasks: &tasks,
@@ -552,7 +552,7 @@ async fn failed_new_question_does_not_create_empty_thread() {
     let (threads, knowledge, tasks, search) = stores(dir.path(), Redactor::new());
     let turns = Arc::new(ScriptedTurnRunner::default());
     turns.results.lock().unwrap().push_back(Ok(json!({"answer_markdown":"", "cited_doc_keys":["missing"], "needs_research_drone":false, "research_plan":""})));
-    let bot = KnowledgeBot {
+    let bot = ResearchEngine {
         threads: &threads,
         search: &search,
         tasks: &tasks,

@@ -1,4 +1,4 @@
-//! Synchronous persistence for the two durable bot identities.
+//! Synchronous persistence for the single durable MainBot identity (D38).
 use std::sync::{Arc, Mutex};
 
 use noko_clock::Clock;

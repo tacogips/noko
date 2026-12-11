@@ -366,7 +366,7 @@ pub fn open_with_authority(
             return Err(StoreError::Backend("Riela WAL checkpoint is busy".into()));
         }
     }
-    noko_sqlitex::probe_features(connection, true, false).map_err(backend)?;
+    noko_sqlitex::verify_features(connection, true, false).map_err(backend)?;
     let tx = connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(backend)?;
