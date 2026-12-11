@@ -1761,3 +1761,12 @@ Accepted: the out-of-write-set noko-work orphan.rs call, and synthetic test host
   - P7-H4 item 2 (routine owner self-deactivation) has since landed: authorize_owned_deactivation in noko-graphql routine/mod.rs and noko-server builtin_execution/compose.rs.
   - Accepted as non-blocking and carried to 1.1 or the next quality loop: P7-H4 item 4 (RepositoryIdentity::revalidate caching, a performance item) and item 5 (the git_process_bridge leak report under nextest load; the test spawns no subprocess).
 - D-FINAL-HEAD-GATES (2026-12-11): gates rerun on the committed final HEAD 21a6bda (clean tree): fmt, strict workspace clippy, noko-archtest 40/40 and lake build all EXIT 0 (evidence/FINAL-HEAD/*.log). No .rs, .toml, Cargo.lock or .lean file has changed since f93c369, where workspace nextest passed 8827/8827. Per D-VERIFY-SCOPE the 20-40 minute workspace nextest is not repeated on byte-identical code. The binary smoke uses dev-profile binaries per the owner's release-build rule.
+
+- D-OWNER-1-0-SIGNOFF (owner, 2026-12-11): the owner approved the remaining owner-pending items ("あとはok"):
+  - the gitleaks allowlist snippet (testdata/parity/differences and the inventory/map toml false positives). The scanner suppression files stay owner-edited: the owner applies the snippet to .gitleaks.toml;
+  - acceptance of the cargo-deny chrono/chrono-tz advisories for 1.0;
+  - ratification of the parity residual rows (recorded dispositions) and matrix sign-off;
+  - final Noko 1.0 sign-off (macOS arm64 scope).
+  - Still pending: Linux verification, deferred to 1.1 (D-OWNER-LINUX-DEFER).
+  - The owner also approved deleting ~/builds (73 GB of stale Rust build-dirs). It was populated by an inherited CARGO_BUILD_BUILD_DIR=~/builds/... environment variable; the configured shared build dir is ~/.builds (linked to the external SSD).
+- D-FINAL-HEAD-NEXTEST (2026-12-11): workspace nextest --locked on committed HEAD 4931d43 (clean tree): 8827/8827 passed, 84 skipped, EXIT_STATUS=0 (evidence/FINAL-HEAD/nextest-workspace.log, 1602s).
