@@ -347,9 +347,128 @@ While the mandatory CI/cutover gate relies on Lean 4 proofs + JSONL oracle + `pr
 4. **Automated Surface & Repository Gates (`noko-archtest`, `noko-release-units`, `noko-audit`)**:
    - **CLI / GraphQL / Plugin / Route bijection**: Compares live `noko --help` tree, `async-graphql` SDL, `noko-surface` catalog, `noko-plugin.toml` manifests, and `axum` routes against committed contracts.
    - **Zero forbidden leakage**: Grep/AST gates verify zero `"gateway"` in user-facing CLI/SDL/Homebrew/UI text (`D12`), zero `kaiba`/`monja` in production/example/doc trees, zero Apple workflow plugins (`D16`), zero ambient `std::env` outside `bins/*`, exact `unsafe_code` 5-crate boundary, zero Rust source file `>= 1,000` lines, and strict D20 plugin loose coupling + compile-time tier isolation via `cargo metadata`.
-   - **Release catalog bijection**: Reconciles `packaging/homebrew/units.toml` <-> `bins/*` <-> rendered formulas/cask <-> `crates/plugins/*/noko-plugin.toml` (24 units, 59 binaries, 58 formulas, 1 cask after `W3-AMEND-01`).
+   - **Release catalog bijection**: Reconciles `packaging/homebrew/units.toml` <-> `bins/*` <-> rendered formulas/cask <-> `crates/plugins/*/noko-plugin.toml` (currently 25 units, 61 binaries, 60 formulas, 1 cask; `noko-app` rule in §5.2.2).
    - **Conformance & Containers**: All in-scope `examples/` workflow bundles pass validation + deterministic mock runs; `containers/` images build and pass `exit 125` sandbox isolation checks.
    - **Cross-Platform, Supply-Chain & Privacy**: `cargo build --workspace --locked`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace --locked` green on macOS (`darwin-arm64`) and Linux (`linux-arm64`/`linux-x64`, root and non-root); `mise run audit` (`cargo audit` + `cargo deny`) clean or triaged with finite expiry; `mise run formal:verify` & `NOKO_FORMAL_ORACLE=1` green; `gitleaks` clean; Git Email Privacy Gate verified across all outgoing refs; live-verification rows (`V1`-`V10`, gated behind `NOKO_TEST_LIVE_*` under `kinko exec`) recorded with dated results or explicit owner waivers.
+
+### 5.2 Noko 0.1.0 Cutover Repair Contract (issue `local:noko-cutover-fix/p10-cutover@55efe24`)
+
+Scope: restore the macOS cutover gates broken on `296390a`/`55efe24`. The `noko-audit`/`noko-parity` failures caused by the missing pinned `vemna` tree are an owner decision and are excluded; those tests are not edited, skipped or faked. `crates/desktop/**` and `bins/noko-app/**` are not edited. Evidence: `target/CUTOVER-FIX/run1/*.log`.
+
+#### 5.2.1 JSON byte stability (`D-CUTOVER-JSON-ORDER`, group A)
+
+`gpui` turns on `serde_json/preserve_order`. Any build that includes `noko-desktop` (every `--workspace` build) therefore changes `serde_json::Map` from key-sorted to insertion order. Binding rule, to be recorded in `impl-plans/records/p7-decisions.md`:
+
+> Canonical, digest and wire JSON bytes are identical with and without `preserve_order`, and equal to the bytes the default (feature-off) build emits today.
+
+How to apply it:
+
+1. **Existing idiom only.** Call `serde_json::Value::sort_all_objects()` (already used in `noko-pkg`, `noko-registry`, `noko-session`, `noko-work`, `noko-distributed`) immediately before serializing, or the crate's existing canonicalizer (for example `noko_memory::digest::canonical_json`). No new crate or shared abstraction, and no dependency or feature change.
+2. **Do not sort what is not sorted today.** A typed struct serialized directly emits declaration order in both modes; sorting it would change shipped bytes. For a struct that embeds `Value`/`Map` fields, sort only those embedded values. Code that already goes through `to_value`/`json!` is sorted today and gets a whole-value sort.
+3. **Goldens, fixtures and expected strings do not change.** A golden that differs is a defect in the encoder. No data migration: feature-off bytes, the only shipped ones, stay valid. A sealed record written by a feature-on development build keeps failing closed.
+4. **Never loosen a comparison or integrity check** (digest, checksum, `to_vec(decoded) != bytes`, stored-text equality). Make the bytes stable and keep the exact check. The one exception is the review-stage comparison, which has no digest and also accepts legacy key order under the contract below.
+
+Sites established by reading the code (line numbers at `55efe24`):
+
+| Site | Defect | Required behavior |
+|---|---|---|
+| `crates/sdk/noko-acp/src/wire.rs:230` `encode_message` | Frame relies on sorted `Map`; doc comment says the feature is off | Sort the frame value; correct the comment |
+| `crates/core/noko-pkg/src/lockfile.rs:145` `canonical_bytes` | `to_value` then `to_vec`, unsorted | Sort |
+| `crates/core/noko-registry/src/wfhistory/snapshots/bundle.rs:34` `canonical`; `wfhistory/inventory.rs:201` `bundle_digest` | Manifest bytes and bundle digest change. Also the cause of `noko-formal-harness` `interop_history` | Sort both |
+| `crates/core/noko-store-sqlite/src/session.rs:402,769` review stage | Stage text holds `StepExecution` with three embedded `Value` fields in insertion order; a reloaded session is canonical-sorted, so the text comparison fails: "review stage is not publisher-owned" | Use one stage encoding for the write and for the expected side of both checks: typed field order kept, embedded values sorted (rule 2). Both checks share one comparison; see the review-stage contract below |
+| `crates/core/noko-gitexec/src/transport_snapshot.rs:123`, `host_identity.rs:66` | Digest over `json!` with unsorted keys | Sort; digest equals the feature-off value |
+| `crates/core/noko-store-sqlite/src/definition_apply/local.rs:109-110`; `crates/services/noko-server/src/workflow_ops/apply_dispatch.rs:29` `value_hash` | SHA-256 of an unsorted payload `Value` | Sort at both ends of the commitment |
+| `crates/services/noko-server/src/builtin_execution/media/custody.rs:36` `fingerprint` | Cache identity digest over unsorted `Value` | Sort |
+| `crates/tooling/noko-formal-harness/src/registry.rs` `write`; specialist storediff (`storediff/specialist.rs:436`) | Snapshot generator assumes sorted maps; JSON text stored in a `CanonValue` | Sort; `registry.json` bytes must not depend on the feature |
+| `crates/plugins/youtube/write/src/caption.rs:43` (and `privacy.rs`, `upload.rs`, `subscriptions.rs` in that crate) | Provider request bodies | Sort |
+| `crates/plugins/wrike/core/src/executor.rs:496,579` | `project=` form JSON. `mutations::test_updateproject_with_details` was listed under group E but is this defect | Sort |
+| `crates/services/noko-server/src/overview.rs:71-72`, `application.rs:746` `json_response` | HTTP body order. `overview_is_actual_status_and_unconfigured_is_unavailable` was listed under group E but is this defect | Sort |
+| `src/commands/search.rs:266` | CLI `--output json` hit keys | Sort |
+
+Review-stage contract (`check_review_stage` and the conflict check at `session.rs:770-773`):
+
+- **Write**: new rows use the stage encoding, which equals today's feature-off bytes. A check never rewrites a stored row, including a legacy one.
+- **Accept**: the stored text equals the expected stage encoding, or differs from it **only** in the order of object members, at any depth, inside the embedded `input_snapshot`, `accepted_output` and `metadata` values. The second case is a legacy row from a feature-on build: it must resume without redispatch after a reopen and must not conflict on retry.
+- **Reject** (not-owned, or a conflict): an absent, malformed or incomplete row, a duplicate key at any depth, an extra field, reordered top-level fields, or any other textual difference, including whitespace, number and escape spelling. An unreadable row is a mismatch, not a new error.
+- **Mechanism constraint**: do not decide by `StepExecution` or plain `Value` equality. Both silently drop duplicate keys, and the former also drops extra fields and fills in omitted ones. Compare the raw JSON structure, detecting duplicates before any map is built. The result must not depend on `preserve_order`.
+- **Unchanged**: schema, receipts, transactions, publisher and claimed-session ownership, digests and sealed records.
+
+Regression tests, all in both lanes. The legacy row is literal text with non-sorted embedded keys, stored before the check runs; generating it with the repaired writer would not reproduce the defect.
+
+| Test | Required result |
+|---|---|
+| `noko-store-sqlite`, names containing `review_stage`: legacy row, `check_review_stage` after reopening the store | Owned; stored text unchanged |
+| Same crate: legacy row, then save the same stage again | No conflict; stored text unchanged |
+| Same crate: each reject shape above, against both checks (an absent row applies to `check_review_stage` only) | Not-owned; conflict |
+| Same crate: new stage whose embedded values were built in non-sorted order | Stored text equals the fixed feature-off bytes |
+| `noko-runner` `checked_publisher_receipt_survives_sqlite_reopen_and_replays`, extended so one interrupted review has a legacy stage row before the reopen | Resumes and publishes with no new dispatch; the existing foreign-stage rejection still holds |
+
+Completeness check before editing: enumerate every production (non-test) JSON emitter that can serialize a `Value`, `Map` or `json!` value: direct `serde_json::{to_vec,to_string,to_writer,*_pretty}` and `Value::to_string`/`Display` calls, and serializers reached through wrappers (response types, request-body helpers, typed structs with embedded values). Judge the payload **at every depth**: an array or single-key object that contains or can contain a multi-key object counts, and a dynamic `Value` is assumed to. Classify each one in the implementation plan:
+
+- **Integrity**: bytes are hashed, signed, checksummed, or compared with stored bytes. Fix all of them.
+- **Wire**: bytes leave the process (provider request, HTTP/ACP/mesh response, documented CLI JSON). Fix them, preferably at the shared emitter.
+- **Out of scope**: no order-sensitive map at any depth (fully typed, or every object statically has at most one key); diagnostics; bytes only re-parsed by Noko and never compared. Record, do not edit.
+
+Verification is two lanes for each affected test: `-p <crate>` and `-p <crate> -p noko-desktop`. A passing feature-off lane alone is not evidence, because the defect cannot occur there. An Integrity site with no covering test gets one fixed-bytes or fixed-digest assertion whose expected value comes from the feature-off build.
+
+#### 5.2.2 Release catalog (group B)
+
+`noko-app` is exempt from the source-count check only while `bins/noko-app` does not exist. When the directory exists it is the single source, and the normal rules apply: source count exactly 1 and a directory owned by exactly one unit. Live counts become 25 units, 61 binaries, 60 formulas, 1 cask, **60** `bins/` directories (was 59) and 21 plugin manifests. Tests cover both states: live tree with the directory, and an isolated fixture with it removed, which still reconciles with 59 directories.
+
+#### 5.2.3 Supply chain (group C)
+
+Cause: `deny.toml` ignores `RUSTSEC-2026-0543`/`0555`, but `dependencies.md` §3.3 has no rows for them. Rows alone would then fail as `unreferenced triage`, because the gate's `cargo audit --json` reads `.cargo/audit.toml`, which hides the same two advisories.
+
+- Add the two `accept` rows specified in [dependencies.md](dependencies.md) §3.2, carrying the approval and the `2027-03-07` expiry of `D-OWNER-1.0-RESOLUTIONS` item 6.
+- In `mise-tasks/p10/supply-chain`, run the triage scan **without** audit suppressions: `cargo audit --json --no-fetch --file <repo>/Cargo.lock` from an empty temporary directory. Fail if the report's `settings.ignore` is not empty, so a user-level config cannot hide anything. This strengthens the gate: a vulnerability hidden by `.cargo/audit.toml` now needs a triage row. The preceding `mise run audit` is unchanged.
+- `.cargo/audit.toml` and `deny.toml` are owner-edited and are not changed. Every existing check (exact IDs, reason, expiry, ignore set equal to accepted set, no unmatched vulnerability) stays.
+- Transitive unmaintained notices in the log need no ignore: they are warnings to `cargo audit`, and `cargo deny` reports `advisories ok`.
+- If the unsuppressed scan reports any other vulnerability, stop and ask the owner; do not add an acceptance.
+
+#### 5.2.4 Formal snapshot (group D)
+
+- The `AuditFixture`/`AuditFixturePrivate` errors are expected output: `formal/scripts/audit-fixture.sh` requires both fixtures to fail, and the run ended with `audit_violations=none`.
+- `live_registry_matches_snapshot` is genuine drift, not key order: it compares typed entries, and the formal gates build without `noko-desktop`. Commit `296390a` added a fifth `Runtime.PkgRegistryResolve/resolveWorkflow` example but left `testdata/formal/registry.json` at `examples: 4`.
+- Repair: build the oracle, run `noko-formal-vectors update-registry`, then `update-manifest` (the snapshot is a manifest input). The only accepted `registry.json` change is that count, 4 to 5. Any other difference stops the repair until explained.
+- `tier1 replay_available_vectors` timed out at 600 s during the loaded run; treat it under §5.2.5. Do not raise the timeout.
+
+#### 5.2.5 Remaining failures (group E)
+
+Run each test alone (`CARGO_BUILD_JOBS=4`, `--profile low-mem`) in both lanes. Log every attempt, including failed ones, with command, exit status, log path and host load average. A failure is **repeatable** when the test fails twice in a row in the same lane; rerun once after any first failure. Apply the first matching row:
+
+| Outcome | Disposition |
+|---|---|
+| Repeatable failure feature-on only, with a logged feature-off pass | Group A defect: fix under §5.2.1. Closes when both lanes pass after the fix |
+| Any other repeatable failure | Deterministic: find the root cause and fix it without weakening the test, timeout or budget. Closes when both lanes pass after the fix |
+| No repeatable failure, and at least one logged isolated pass in **each** lane | Closed as load flake. No change |
+| Anything else (mixed results, a lane without a pass, a lane not run) | **Open.** A pass in one lane never closes the other. Rerun until a row above applies; report it as unmet if it stays open |
+
+Starting hypotheses, to be confirmed by those runs:
+
+- **Likely group A**: `noko-runner` `rerun_review_findings` and the two `noko` `cross_workflow::coverage` review-gate tests (review stage, §5.2.1); `noko-adapter` `git_commit_host` (gitexec digests).
+- **Likely load**: `Elapsed`/`Timeout`/deadline panics in `proc_lineexchange`, `codex_driver` session, `bot_host`, `task_pool`, `noko-publicweb` page budget and `tier1`; `autonomy_serve_tests`; mesh `transport` (`WriteZero` instead of `TimedOut`).
+- **Open**: the two web-collect tests (`plugin process failed`), `noko-notion-reader` `wire_tests`, `run_apple_container` positive, `noko-server` `legacy_riela_headers_are_not_honored`.
+
+`perf_budgets` is the exception to the generic command. The benchmark is `#[ignore]`d, so a plain filter skips it, and `mise run p10:perf` builds with `--release`, which this run forbids. Per lane:
+
+- **Binary**: an already available release `noko`, built from the commit under test with that lane's package set (`-p noko`, or `-p noko -p noko-desktop`). Record its path, SHA-256, source revision and build command. A dev binary, or one from another revision (including the baseline `296390a` build), is not evidence.
+- **Run**, with `NOKO_PERF_BIN` and `NOKO_PERF_OUT` set to that lane's binary and its own report path:
+
+  `CARGO_BUILD_JOBS=4 CARGO_TERM_QUIET=true NOKO_PERF_BIN=<bin> NOKO_PERF_OUT=<report> mise exec -- cargo nextest run --profile low-mem --locked --offline -p noko [-p noko-desktop] --run-ignored only -E 'binary(perf_budgets) & test(=performance_budgets)' --test-threads 1`
+
+- **Pass**: the log shows exactly one test executed and passed with exit 0, and the report holds complete observations within the unchanged budgets. A skipped or zero-test run is not a pass.
+- **No suitable binary**: the item stays open and unverified. A fresh release build needs the owner decision in [pending-cutover-performance-evidence.md](../user-qa/pending-cutover-performance-evidence.md).
+
+#### 5.2.6 Acceptance
+
+| Group | Pass condition |
+|---|---|
+| A | Every listed test, plus the group E tests reclassified here, passes in both lanes; goldens unchanged |
+| B | `cargo nextest run -p noko-release-units --test cutover_bijection` passes |
+| C | `mise run p10:supply-chain` exits 0 with `.cargo/audit.toml` and `deny.toml` unchanged |
+| D | `mise run formal:verify` and `NOKO_FORMAL_ORACLE=1 mise run formal:test` pass; the earlier run stopped with 51 of 260 tests unrun, so later failures are possible |
+| E | Each test is closed under §5.2.5: a fix verified in both lanes, or a load flake with a logged isolated pass in each lane. An open item, or `perf_budgets` without valid binaries, does not satisfy this row |
+| All | `cargo fmt --check` and per-crate `cargo clippy --all-targets --locked -- -D warnings` pass; local commit on `fix/cutover-0.1.0` after the Git Email Privacy Gate; no push |
 
 ---
 

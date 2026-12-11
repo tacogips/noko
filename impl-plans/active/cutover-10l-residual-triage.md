@@ -1,0 +1,124 @@
+# CUTOVER-10L: Residual Failure Triage and Cross-Plan Verification
+
+**Status**: Ready
+**Plan ID**: IMPL-10L
+**Design Reference**: design-docs/specs/design-verification-cutover.md, sections 5.2.5, 5.2.6
+**Depends on**: IMPL-10A, IMPL-10B, IMPL-10C, IMPL-10D, IMPL-10E, IMPL-10F, IMPL-10G, IMPL-10H, IMPL-10I, IMPL-10J, IMPL-10K
+**Created**: 2026-12-11
+
+## Intent and context
+
+Second wave. Group E tests failed in a heavily loaded full run; some are load
+flakes, some are JSON order, some are unexplained. Running them before the
+first-wave fixes would waste attempts, so this plan waits for those plans.
+
+**Non-goals**: no change to a load-flake test; no weaker assertion, timeout or
+budget; no `noko-audit` or `noko-parity` work.
+
+## Disposition rule
+
+Run each test alone, in both lanes, when no other cargo job of this run is active.
+Log each attempt, including failures: command, exit status, log path, `uptime`
+load average. Rerun once after any first failure. A failure is **repeatable** when
+it happens twice in a row in one lane. Apply the first matching row:
+
+| Outcome | Disposition |
+|---|---|
+| Repeatable failure feature-on only, with a logged feature-off pass | JSON-order defect: fix under the JSON rule |
+| Any other repeatable failure | Find the root cause and fix it |
+| No repeatable failure and a logged pass in **each** lane | Load flake: close, no change |
+| Anything else | Open: rerun, then report as unmet |
+
+A pass in one lane never closes the other.
+
+## Tasks
+
+### TASK-1: Cross-plan verification (both lanes)
+
+| Package | Test | Fixed by |
+|---|---|---|
+| `noko-formal-harness` | `interop_history` `captured_history_chunks_and_bundle_digest_replay` | 10B |
+| `noko-adapter` | `git_commit_host::tests::synthetic_port_reaches_discovery_and_rejects_forgery` | 10C, 10E |
+| `noko` | `composition::execution::tests::cross_workflow::coverage::an_unsettled_gate_call_records_its_review_receipt` | 10A |
+| `noko` | `...::coverage::resume_publishes_the_call_of_a_staged_review_gate` | 10A |
+
+If a `coverage` test still fails with SESSION_CONTROL_UNAVAILABLE, trace it from
+`crates/services/noko-graphql/src/execution/launch.rs`.
+
+### TASK-2: Unexplained tests (do these first)
+
+| Package | Test | Lead |
+|---|---|---|
+| `noko-adapter` | `registered_web_collect_dispatches_authored_synthetic_request` | "plugin process failed": run the plugin binary directly and read its stderr |
+| `noko-server` | `official_web_collect_uses_catalog_authority_and_authenticated_action` | The same |
+| `noko-notion-reader` | `wire_tests::download_dispatch_fetches_native_file_without_notion_credentials` | `bins/noko-notion-reader/src/wire_tests.rs` |
+| `noko-notion-reader` | `wire_tests::find_child_page_dispatches_paginated_authenticated_requests` | The same |
+| `noko` | `run_apple_container` `positive::run_apple_admitted_fake_cli_reaches_container_launch` | `tests/run_apple_container/positive.rs` |
+| `noko-server` | `legacy_riela_headers_are_not_honored` | `crates/services/noko-server/src/tests.rs` |
+
+### TASK-3: Suspected load flakes
+
+| Package | Test |
+|---|---|
+| `noko` | `serve_starts_enabled_topic_and_joins_on_cancellation` |
+| `noko` | `bot_host` `ephemeral_host_runs_send_to_completion` |
+| `noko-ai-agents` | `proc_lineexchange` `actual_stream_limits_enforced` |
+| `noko-ai-agents` | `codex_driver` `session::oversized_stdout_fails_closed_and_reaps_session` |
+| `noko-orchestrator` | `task_pool` `slow_dispatch_does_not_block_heartbeat_or_submission` |
+| `noko-mesh` | `transport` `stalled_artifact_finish_times_out_and_releases_priority_gate` |
+| `noko-publicweb` | `overlapping_regions_charge_one_shared_work_budget` |
+| `noko-formal-harness` | `tier1` `replay_available_vectors` |
+
+`tier1` keeps its 600 s limit and full case set: never raise, reduce or skip. Its
+lane filter is `binary(tier1) & test(replay_available_vectors)`.
+
+Then run the full formal gate once: `NOKO_FORMAL_ORACLE=1 mise run formal:test`,
+expecting exit 0. It reuses the oracle IMPL-10J built in `formal/.lake`; IMPL-10J
+still owns that path. The earlier run stopped with 51 of 260 tests unrun, so new
+failures are possible; apply the disposition rule to each. If only tests closed as
+load flakes fail, rerun those tests, not the suite.
+
+### TASK-4: `perf_budgets`
+
+Needs a release `noko` built from the commit under test, once per lane. None
+exists and this run forbids `--release`. Do not build one, do not use a dev or
+older binary, and do not count a skipped run as a pass. Record it as open, pending
+`design-docs/user-qa/pending-cutover-performance-evidence.md`.
+
+## Fix scope
+
+`writePaths` holds the test and entry files most likely to carry a root cause. The
+expected outcome for most tests is no edit at all. If the root cause is in another
+production file, log an amendment request with file, symbol, evidence and the
+proposed change; serial reconciliation assigns it. A test may be changed only when
+the test itself is wrong, with the reason in the progress log.
+
+## Verification
+
+The disposition runs are the verification. After a fix: both lanes of that test,
+then clippy for the edited crate.
+
+## Shared Contract (binding, read first)
+
+Follow `impl-plans/active/cutover-10-shared-contract.md`: the JSON rule, worker
+rules, lane commands and invariants. In short: edit only this plan's
+`writePaths`, no git writes, no `cargo fmt`, evidence under
+`target/CUTOVER-FIX/impl/IMPL-10L/`.
+
+## Progress Log
+
+The worker appends the disposition table, file hashes, commands with exit status
+and log path, and amendment requests.
+
+| Session | Work done | Evidence |
+|---|---|---|
+| 2026-12-11 | Plan created | - |
+
+## Done criteria
+
+- [ ] The progress log has a table: package, test, off-lane log, on-lane log, load average, disposition
+- [ ] All TASK-1 tests pass in both lanes, or the remaining cause is recorded
+- [ ] Every TASK-2 and TASK-3 test is closed by a rule row or explicitly reported open
+- [ ] `formal:test` exits 0, or every failing test has a logged disposition
+- [ ] `perf_budgets` is recorded as open with its reason
+- [ ] No load-flake test or timeout was edited
