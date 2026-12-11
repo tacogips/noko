@@ -1754,3 +1754,10 @@ Accepted: the out-of-write-set noko-work orphan.rs call, and synthetic test host
   - QF-09 specialist lane cancellation.
 
 - D-VERIFY-SCOPE amendment (owner, 2026-12-11): release builds run only when actually cutting a release. E2E and smoke tests, gates and binary checks use dev-profile binaries. The goal's final binary check therefore ran on target/debug at f30fa64 (built 07:59-08:16, after the last .rs edit at 06:38): 54/54 binaries OK, and the only non-zero result was the expected negative `s3 check --config /nonexistent` (rc=2), the same as the baseline. Evidence: target/IMPL-07/evidence/FINAL-HEAD/smoke-debug.log. A release rebuild started at 09:00 was stopped.
+
+- D-HARDEN-CLOSE (2026-12-11, architect): explicit closure of the Phase 7 hardening batch.
+  - Approved in their own runs: H1, H2, H5b, H6, P7-ORCH-HARDEN and P7-MESH-HARDEN. H7 was accepted earlier (line 224).
+  - P7-H3's single BLOCKING item (unverified Apple app-root admission on macOS) is now verified at 21a6bda: composition::apple::tests::admission_reads_private_operator_config PASS (evidence/FINAL-HEAD/h3-apple-admission.log).
+  - P7-H4 item 2 (routine owner self-deactivation) has since landed: authorize_owned_deactivation in noko-graphql routine/mod.rs and noko-server builtin_execution/compose.rs.
+  - Accepted as non-blocking and carried to 1.1 or the next quality loop: P7-H4 item 4 (RepositoryIdentity::revalidate caching, a performance item) and item 5 (the git_process_bridge leak report under nextest load; the test spawns no subprocess).
+- D-FINAL-HEAD-GATES (2026-12-11): gates rerun on the committed final HEAD 21a6bda (clean tree): fmt, strict workspace clippy, noko-archtest 40/40 and lake build all EXIT 0 (evidence/FINAL-HEAD/*.log). No .rs, .toml, Cargo.lock or .lean file has changed since f93c369, where workspace nextest passed 8827/8827. Per D-VERIFY-SCOPE the 20-40 minute workspace nextest is not repeated on byte-identical code. The binary smoke uses dev-profile binaries per the owner's release-build rule.
