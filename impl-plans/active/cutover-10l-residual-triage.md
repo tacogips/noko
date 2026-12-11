@@ -73,8 +73,9 @@ If a `coverage` test still fails with SESSION_CONTROL_UNAVAILABLE, trace it from
 lane filter is `binary(tier1) & test(replay_available_vectors)`.
 
 Then run the full formal gate once: `NOKO_FORMAL_ORACLE=1 mise run formal:test`,
-expecting exit 0. It reuses the oracle IMPL-10J built in `formal/.lake`; IMPL-10J
-still owns that path. The earlier run stopped with 51 of 260 tests unrun, so new
+expecting exit 0. Its `formal:oracle-build` dependency runs `lake build` in
+`formal/` and may write `formal/.lake/`. Per the 2026-12-12 amendment below, that
+generated output is an IMPL-10L write path and artifact root for this wave. The earlier run stopped with 51 of 260 tests unrun, so new
 failures are possible; apply the disposition rule to each. If only tests closed as
 load flakes fail, rerun those tests, not the suite.
 
@@ -113,6 +114,51 @@ and log path, and amendment requests.
 | Session | Work done | Evidence |
 |---|---|---|
 | 2026-12-11 | Plan created | - |
+| 2026-12-12 | Began TASK-2; stopped at formal generated-output ownership boundary. No Rust files changed. | `tmp/cutover-10-p10-repair/IMPL-10L/` |
+
+| Package | Test | Off-lane log | On-lane log | Load average | Disposition |
+|---|---|---|---|---|---|
+| noko-adapter | registered_web_collect_dispatches_authored_synthetic_request | `tmp/cutover-10-p10-repair/IMPL-10L/task2-web-off.log` (1 passed, exit 0) | Not run | 4.47, 4.36, 5.05 | Open; both lanes required |
+| All other TASK-1, TASK-2 and TASK-3 tests | As listed above | Not run | Not run | Not recorded | Open |
+| noko | perf_budgets | Not run | Not run | Not recorded | Open: matching release binaries are unavailable and release builds are forbidden; see `design-docs/user-qa/pending-cutover-performance-evidence.md` |
+
+**Amendment request:** `NOKO_FORMAL_ORACLE=1 mise run formal:test` depends on
+`formal:oracle-build`, which invokes `lake build noko-oracle` in `formal/` and
+can write `formal/.lake/`. That directory is owned by IMPL-10J and is not an
+IMPL-10L artifact root or write path. Obtain a checkpoint amendment authorizing
+this generated output, then run the remaining isolated lanes and formal gate.
+The existing oracle binary does not prevent the task dependency from rebuilding.
+Plan file before this entry: SHA-256
+`3513a2836346b85895cd8b64cc94741c715791225b4d6ff7258e16eaedb5cf41`.
+
+## Amendment 2026-12-12 (blocked-wave-scope-or-contract, round 1)
+
+Blocker: `formal:test` depends on `formal:oracle-build` (mise.toml), which runs
+`lake build` in `formal/` and can write `formal/.lake/`. Before this amendment
+that directory belonged only to IMPL-10J.
+
+Decisions:
+
+1. `formal/.lake` is added to the IMPL-10L `writePaths` and `artifactRoots` in the
+   dispatch manifest. It is git-ignored oracle build output: the runtime records a
+   digest and count manifest for it, not its content. IMPL-10J declared the same
+   artifact root in wave 1. IMPL-10J is accepted, and IMPL-10L depends on it, so
+   the two declarations never run in the same wave and no write clash is possible.
+2. Only the `lake build` triggered by `mise run formal:test` (through
+   `formal:oracle-build`) may write `formal/.lake/`. Do not delete, clean or
+   hand-edit anything in `formal/.lake/`. Do not edit any authored file under
+   `formal/` (Lean sources, `lakefile`, `lake-manifest.json`, toolchain).
+3. `mise.toml` is read-only for this plan. It is cited only to show the task
+   dependency. Do not edit it, and do not bypass `formal:oracle-build`.
+4. No contract or design change. The design is unchanged and no other plan's
+   ownership changes.
+
+Resume: run the remaining TASK-1 to TASK-3 lanes, then the formal gate. Begin
+with the feature-on lane of
+`registered_web_collect_dispatches_authored_synthetic_request`. Record each
+command's exit status and log path under `tmp/cutover-10-p10-repair/IMPL-10L/`.
+After the formal gate, record `formal/.lake/build/bin/noko-oracle` (SHA-256, or
+"rebuilt" or "unchanged") in the progress log.
 
 ## Done criteria
 
@@ -120,5 +166,5 @@ and log path, and amendment requests.
 - [ ] All TASK-1 tests pass in both lanes, or the remaining cause is recorded
 - [ ] Every TASK-2 and TASK-3 test is closed by a rule row or explicitly reported open
 - [ ] `formal:test` exits 0, or every failing test has a logged disposition
-- [ ] `perf_budgets` is recorded as open with its reason
-- [ ] No load-flake test or timeout was edited
+- [x] `perf_budgets` is recorded as open with its reason
+- [x] No load-flake test or timeout was edited
