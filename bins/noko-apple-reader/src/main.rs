@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use noko_plugin_apple_cli_reader as cli;
+mod cli;
 use std::{path::PathBuf, sync::Arc};
 
 fn main() -> std::process::ExitCode {

@@ -36,11 +36,17 @@ impl SqliteExecutionProvider {
         }
         let id = SessionId::new(&resume.session_id).map_err(|_| unavailable())?;
         let lock = self.acquire_lock(id.as_str()).await?;
-        let loaded = self
-            .store
-            .load_owned_snapshot_with_admission(&id, principal.id())
-            .map_err(|_| unavailable())?
-            .ok_or_else(unavailable)?;
+        let load_store = Arc::clone(&self.store);
+        let load_id = id.clone();
+        let load_owner = principal.id().to_owned();
+        let (lock, loaded) = crate::offload::offload(unavailable, move || {
+            let loaded = load_store
+                .load_owned_snapshot_with_admission(&load_id, &load_owner)
+                .map_err(|_| unavailable())?
+                .ok_or_else(unavailable)?;
+            Ok((lock, loaded))
+        })
+        .await?;
         let snapshot = loaded.snapshot;
         if snapshot.workflow_id.as_str() != resume.workflow_id {
             return Err(unavailable());
@@ -135,20 +141,29 @@ impl SqliteExecutionProvider {
             created_at: self.clock.now(),
             transition_condition: None,
         };
-        let appended =
-            match self
-                .store
-                .append_continuation_message(&id, principal.id(), &snapshot, &message)
-            {
-                Ok(result) => result,
-                Err(StoreError::InvocationConflict) => {
-                    return Err(reject(
-                        "CONTINUATION_PENDING",
-                        "Another continuation is pending",
-                    ));
-                }
-                Err(_) => return Err(unavailable()),
-            };
+        let append_store = Arc::clone(&self.store);
+        let append_id = id.clone();
+        let append_owner = principal.id().to_owned();
+        let (lock, snapshot, result) = crate::offload::offload(unavailable, move || {
+            let result = append_store.append_continuation_message(
+                &append_id,
+                &append_owner,
+                &snapshot,
+                &message,
+            );
+            Ok((lock, snapshot, result))
+        })
+        .await?;
+        let appended = match result {
+            Ok(result) => result,
+            Err(StoreError::InvocationConflict) => {
+                return Err(reject(
+                    "CONTINUATION_PENDING",
+                    "Another continuation is pending",
+                ));
+            }
+            Err(_) => return Err(unavailable()),
+        };
         if appended == ContinuationAppend::AlreadyPresent && snapshot.status.is_terminal() {
             return Ok(ControlPlaneResult {
                 accepted: true,

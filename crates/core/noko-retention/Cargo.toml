@@ -22,11 +22,11 @@ rusqlite = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-util = { workspace = true }
 noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 noko-workflow = { path = "../noko-workflow" }
 proptest = { workspace = true }
 tempfile = { workspace = true }

@@ -18,11 +18,20 @@ impl SqliteExecutionProvider {
             .acquire_lock(id.as_str())
             .await
             .map_err(|_| not_running())?;
-        let snapshot = self
-            .store
-            .cancel_orphaned_run(id, principal.id(), self.clock.now())
-            .map_err(|_| not_running())?;
-        self.factory.complete_session(id);
+        let store = Arc::clone(&self.store);
+        let factory = Arc::clone(&self.factory);
+        let session_id = id.clone();
+        let owner = principal.id().to_owned();
+        let now = self.clock.now();
+        let snapshot = crate::offload::offload(not_running, move || {
+            let _lock = _lock;
+            let snapshot = store
+                .cancel_orphaned_run(&session_id, &owner, now)
+                .map_err(|_| not_running())?;
+            factory.complete_session(&session_id);
+            Ok(snapshot)
+        })
+        .await?;
         Ok(SessionMutationPayload {
             result: ControlPlaneResult {
                 accepted: true,

@@ -15,12 +15,10 @@ workspace = true
 [dependencies]
 noko-flock = { path = "../../foundation/noko-flock" }
 noko-fsafe = { path = "../../foundation/noko-fsafe" }
-chrono = { workspace = true, features = ["serde"] }
 ring = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio-util = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
 

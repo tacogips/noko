@@ -10,13 +10,10 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-noko-clock = { path = "../../foundation/noko-clock" }
 noko-workflow = { path = "../noko-workflow" }
 noko-session = { path = "../noko-session" }
-chrono = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
 noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
 
 [dev-dependencies]

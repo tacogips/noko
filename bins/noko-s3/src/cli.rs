@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use noko_plugin_s3_app::{Application, TelemetrySink};
 use noko_plugin_s3_config::{ConfigError, S3Config, load_from_path};
 use noko_plugin_s3_core::Backend;
@@ -8,23 +6,15 @@ use noko_plugin_s3_server::S3Server;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
-pub type EnvMap = BTreeMap<String, String>;
+type EnvMap = BTreeMap<String, String>;
 
 /// Production composition is supplied by the executable, never by ambient state.
-pub trait CliDeps {
+pub(crate) trait CliDeps {
     fn backend(&self, config: &S3Config) -> Result<Arc<dyn Backend>, CliError>;
 }
 
-/// Default dependency provider refuses all backend access.
-pub struct DenyBackend;
-impl CliDeps for DenyBackend {
-    fn backend(&self, _: &S3Config) -> Result<Arc<dyn Backend>, CliError> {
-        Err(CliError::Backend)
-    }
-}
-
 #[derive(Debug)]
-pub enum CliError {
+pub(crate) enum CliError {
     Usage,
     MissingConfig,
     InvalidConfig,
@@ -45,7 +35,7 @@ impl std::fmt::Display for CliError {
     }
 }
 
-pub async fn run(
+pub(crate) async fn run(
     args: &[String],
     env: &EnvMap,
     deps: &dyn CliDeps,

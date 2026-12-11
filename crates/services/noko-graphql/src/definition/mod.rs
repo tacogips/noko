@@ -1,6 +1,9 @@
 //! Isolated workflow definition operations backed by transactional history.
 pub mod host;
+mod mutate;
+mod ops;
 pub mod sqlite;
+use mutate::OwnedDefinitionAction;
 use std::sync::{Arc, OnceLock};
 
 use async_graphql::{Context, InputObject, Object, SimpleObject};
@@ -225,6 +228,9 @@ fn version_id(value: &str) -> async_graphql::Result<i64> {
         .filter(|value| *value > 0)
         .ok_or_else(|| "invalid_version".into())
 }
+fn definition_unavailable() -> async_graphql::Error {
+    "definition_unavailable".into()
+}
 fn internal(_: impl std::fmt::Display) -> async_graphql::Error {
     "definition_unavailable".into()
 }
@@ -247,31 +253,11 @@ impl DefinitionQuery {
         if limit > 1000 {
             return Err("invalid_limit".into());
         }
-        let records = self
-            .0
-            .store
-            .transaction(|tx| history::audit_records(tx, &key, limit))
-            .map_err(internal)?;
-        records
-            .into_iter()
-            .map(|record| {
-                let (actor, reason) = self
-                    .0
-                    .authority
-                    .project_audit(&principal, &record.actor, &record.reason)
-                    .ok_or("projection_failed")?;
-                Ok(DefinitionAuditRecord {
-                    audit_id: record.id.to_string(),
-                    workflow_name: workflow_name.clone(),
-                    version_id: record.version_id.to_string(),
-                    operation: record.operation,
-                    actor,
-                    reason,
-                    created_at: record.created_at,
-                    retained: record.retained,
-                })
-            })
-            .collect()
+        let provider = Arc::clone(&self.0);
+        crate::offload::offload(definition_unavailable, move || {
+            provider.history_blocking(principal, key, workflow_name, limit)
+        })
+        .await
     }
     async fn workflow_definition(
         &self,
@@ -285,20 +271,11 @@ impl DefinitionQuery {
             return Err("definition_unavailable".into());
         }
         let wanted = version_id.as_deref().map(version_id_parse).transpose()?;
-        let result = self
-            .0
-            .store
-            .transaction(|tx| {
-                let Some(id) = wanted.or(history::head(tx, &key)?) else {
-                    return Ok(None);
-                };
-                let value = history::reconstruct_for(tx, &key, id)?;
-                Ok(Some((id, history::revision(tx, &key)?, value)))
-            })
-            .map_err(internal)?;
-        result
-            .map(|(id, revision, value)| self.0.output(&principal, id, revision, &value))
-            .transpose()
+        let provider = Arc::clone(&self.0);
+        crate::offload::offload(definition_unavailable, move || {
+            provider.definition_blocking(principal, key, wanted)
+        })
+        .await
     }
     async fn workflow_definition_diff(
         &self,
@@ -315,51 +292,11 @@ impl DefinitionQuery {
         }
         let from = from_version_id.as_deref().map(version_id).transpose()?;
         let to = to_version_id.as_deref().map(version_id).transpose()?;
-        let source_needed = to.is_none() && (against_file.unwrap_or(false) || from.is_none());
-        let (before, saved_after) = self
-            .0
-            .store
-            .transaction(|tx| {
-                let current =
-                    history::head(tx, &key)?.ok_or(noko_session::store::StoreError::NotFound)?;
-                let before = history::reconstruct_for(tx, &key, from.unwrap_or(current))?;
-                let after = if source_needed {
-                    None
-                } else {
-                    Some(history::reconstruct_for(tx, &key, to.unwrap_or(current))?)
-                };
-                Ok((before, after))
-            })
-            .map_err(internal)?;
-        let after = match saved_after {
-            Some(value) => value,
-            None => {
-                let source = self
-                    .0
-                    .authority
-                    .source(&principal, &key)
-                    .ok_or("definition_unavailable")?;
-                let document = Document::from_bundle(&source).map_err(internal)?;
-                let value = serde_json::to_value(document).map_err(internal)?;
-                if !self.0.authority.validate(&key, &value) {
-                    return Err("definition_unavailable".into());
-                }
-                value
-            }
-        };
-        let before = self
-            .0
-            .authority
-            .project(&principal, &before)
-            .ok_or("projection_failed")?;
-        let after = self
-            .0
-            .authority
-            .project(&principal, &after)
-            .ok_or("projection_failed")?;
-        let mut changes = Vec::new();
-        diff_values("", Some(&before), Some(&after), &mut changes)?;
-        Ok(changes)
+        let provider = Arc::clone(&self.0);
+        crate::offload::offload(definition_unavailable, move || {
+            provider.diff_blocking(principal, key, from, to, against_file)
+        })
+        .await
     }
 }
 fn version_id_parse(value: &str) -> async_graphql::Result<i64> {
@@ -404,62 +341,15 @@ fn diff_values(
     Ok(())
 }
 
-fn patch_operations(text: &str) -> async_graphql::Result<Vec<Operation>> {
-    if text.len() > 1024 * 1024 {
-        return Err("invalid_patch".into());
-    }
-    let input: Value = serde_json::from_str(text).map_err(|_| "invalid_patch")?;
-    let rows = input.as_array().ok_or("invalid_patch")?;
-    if rows.len() > 1024 {
-        return Err("invalid_patch".into());
-    }
-    rows.iter()
-        .map(|row| {
-            let object = row.as_object().ok_or("invalid_patch")?;
-            let op = object
-                .get("op")
-                .and_then(Value::as_str)
-                .ok_or("invalid_patch")?;
-            let path = object
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or("invalid_patch")?
-                .to_owned();
-            let value = || {
-                object
-                    .get("value")
-                    .cloned()
-                    .ok_or_else(|| async_graphql::Error::new("invalid_patch"))
-            };
-            match op {
-                "add" if object.len() == 3 => Ok(Operation::Add {
-                    path,
-                    value: value()?,
-                }),
-                "remove" if object.len() == 2 => Ok(Operation::Remove { path }),
-                "replace" if object.len() == 3 => Ok(Operation::Replace {
-                    path,
-                    value: value()?,
-                }),
-                "test" if object.len() == 3 => Ok(Operation::Test {
-                    path,
-                    value: value()?,
-                }),
-                _ => Err("invalid_patch".into()),
-            }
-        })
-        .collect()
-}
-
 impl DefinitionMutation {
-    fn mutate(
+    async fn mutate(
         &self,
         ctx: &Context<'_>,
         workflow_name: &str,
         expected_version: &str,
         revision: i32,
         reason: Option<&str>,
-        action: DefinitionAction<'_>,
+        action: OwnedDefinitionAction,
     ) -> async_graphql::Result<DefinitionNavigationPayload> {
         let (principal, key) = self.0.key(ctx, workflow_name, Scope::Operate)?;
         let expected = version_id(expected_version)?;
@@ -467,184 +357,23 @@ impl DefinitionMutation {
         if reason.trim().is_empty() || reason.len() > 1024 {
             return Err("definition_conflict_or_invalid".into());
         }
-        let result_revision = Arc::new(OnceLock::new());
-        if !matches!(&action, DefinitionAction::Edit(_)) {
-            revision.checked_add(1).ok_or("revision_out_of_range")?;
-            let adapter = sqlite::SqliteDefinitionStore {
-                store: Arc::clone(&self.0.store),
-                name: key.clone(),
-                actor: principal.id.clone(),
-                expected_revision: Some(i64::from(revision)),
-                history_retention: None,
-                result_revision: Some(Arc::clone(&result_revision)),
-            };
-            let snapshot = adapter
-                .load()
-                .map_err(|_| async_graphql::Error::new("definition_unavailable"))?;
-            if snapshot.current.id != expected_version {
-                return Err("definition_conflict_or_invalid".into());
-            }
-            let selected = match &action {
-                DefinitionAction::Restore(target) => adapter
-                    .find_revision(&target.to_string())
-                    .map_err(|_| async_graphql::Error::new("definition_unavailable"))?,
-                DefinitionAction::Undo => snapshot
-                    .cursor
-                    .checked_sub(1)
-                    .and_then(|i| snapshot.history.get(i).cloned()),
-                DefinitionAction::Redo => snapshot
-                    .cursor
-                    .checked_add(1)
-                    .and_then(|i| snapshot.history.get(i).cloned()),
-                DefinitionAction::Edit(_) => None,
-            }
-            .ok_or("definition_conflict_or_invalid")?;
-            if !self.0.authority.validate(&key, &selected.document) {
-                return Err("definition_conflict_or_invalid".into());
-            }
-            let projected = self
-                .0
-                .authority
-                .project(&principal, &selected.document)
-                .ok_or("projection_failed")?;
-            let service = DefinitionService::new(adapter);
-            let result = match action {
-                DefinitionAction::Restore(target) => {
-                    service.restore(expected_version, reason, &target.to_string())
-                }
-                DefinitionAction::Undo => service.undo(expected_version, reason),
-                DefinitionAction::Redo => service.redo(expected_version, reason),
-                DefinitionAction::Edit(_) => unreachable!(),
-            }
-            .map_err(|_| async_graphql::Error::new("definition_conflict_or_invalid"))?;
-            return Ok(DefinitionNavigationPayload {
-                version: DefinitionVersion {
-                    version_id: result.current.id,
-                    revision: *result_revision.get().ok_or("definition_unavailable")?,
-                    document_json: serde_json::to_string(&projected).map_err(internal)?,
-                },
-            });
-        }
-        let adapter = sqlite::SqliteDefinitionStore {
-            store: Arc::clone(&self.0.store),
-            name: key.clone(),
-            actor: principal.id.clone(),
-            expected_revision: Some(i64::from(revision)),
-            history_retention: None,
-            result_revision: Some(Arc::clone(&result_revision)),
-        };
-        let snapshot = adapter
-            .load()
-            .map_err(|_| async_graphql::Error::new("definition_unavailable"))?;
-        if snapshot.current.document.get("formatVersion").is_some() {
-            revision.checked_add(1).ok_or("revision_out_of_range")?;
-            let authority = Arc::clone(&self.0.authority);
-            let resolve_key = key.clone();
-            let resolve_principal = principal.clone();
-            let service = DefinitionService::new(adapter).with_authored_resolver(move |overlay| {
-                let bundle = authority
-                    .overlay(&resolve_key, overlay)
-                    .ok_or(EditError::InvalidInput)?;
-                let document =
-                    Document::from_bundle(&bundle).map_err(|_| EditError::InvalidInput)?;
-                let value = serde_json::to_value(document).map_err(|_| EditError::InvalidInput)?;
-                if !authority.validate(&resolve_key, &value)
-                    || authority.project(&resolve_principal, &value).is_none()
-                {
-                    return Err(EditError::InvalidInput);
-                }
-                Ok(bundle)
-            });
-            let edited = match action {
-                DefinitionAction::Edit(DefinitionEdit::Patch(text)) => {
-                    service.update(expected_version, reason, &patch_operations(text)?)
-                }
-                DefinitionAction::Edit(DefinitionEdit::Prompt {
-                    node_id,
-                    field,
-                    text,
-                }) if field == "prompt" && text.len() <= 1024 * 1024 => {
-                    service.update_node_prompt(expected_version, reason, node_id, text)
-                }
-                _ => return Err("definition_conflict_or_invalid".into()),
-            }
-            .map_err(|_| async_graphql::Error::new("definition_conflict_or_invalid"))?;
-            let value = self
-                .0
-                .authority
-                .project(&principal, &edited.current.document)
-                .ok_or("projection_failed")?;
-            return Ok(DefinitionNavigationPayload {
-                version: DefinitionVersion {
-                    version_id: edited.current.id,
-                    revision: *result_revision.get().ok_or("definition_unavailable")?,
-                    document_json: serde_json::to_string(&value).map_err(internal)?,
-                },
-            });
-        }
-        let result = self
-            .0
-            .store
-            .immediate_transaction(|tx| {
-                history::require_revision(tx, &key, i64::from(revision))?;
-                if revision == i32::MAX {
-                    return Ok(None);
-                }
-                let id = match action {
-                    DefinitionAction::Restore(target) => {
-                        history::restore_if_head(tx, &key, expected, target)?
-                    }
-                    DefinitionAction::Undo => match history::undo_if_head(tx, &key, expected)? {
-                        Some(id) => id,
-                        None => return Ok(None),
-                    },
-                    DefinitionAction::Redo => match history::redo_if_head(tx, &key, expected)? {
-                        Some(id) => id,
-                        None => return Ok(None),
-                    },
-                    DefinitionAction::Edit(edit) => {
-                        if history::head(tx, &key)? != Some(expected) {
-                            return Ok(None);
-                        }
-                        let before = history::reconstruct_for(tx, &key, expected)?;
-                        let Some(after) = self.0.authority.edit(&key, &before, edit) else {
-                            return Ok(None);
-                        };
-                        if !self.0.authority.validate(&key, &after)
-                            || self.0.authority.project(&principal, &after).is_none()
-                        {
-                            return Ok(None);
-                        }
-                        history::commit_if_head(tx, &key, Some(expected), &after)?
-                    }
-                };
-                let value = history::reconstruct_for(tx, &key, id)?;
-                let projected = self.0.authority.project(&principal, &value);
-                if !self.0.authority.validate(&key, &value) || projected.is_none() {
-                    // Return an error so the immediate transaction rolls back.
-                    history::require_revision(tx, &key, -1)?;
-                }
-                Ok(Some((id, history::revision(tx, &key)?, projected)))
-            })
-            .map_err(internal)?;
-        let (id, revision, projected) = result.ok_or("definition_conflict_or_invalid")?;
-        let projected = projected.ok_or("projection_failed")?;
-        Ok(DefinitionNavigationPayload {
-            version: DefinitionVersion {
-                version_id: id.to_string(),
-                revision: i32::try_from(revision).map_err(|_| "revision_out_of_range")?,
-                document_json: serde_json::to_string(&projected).map_err(internal)?,
-            },
+        let reason = reason.to_owned();
+        let expected_version = expected_version.to_owned();
+        let provider = Arc::clone(&self.0);
+        crate::offload::offload(definition_unavailable, move || {
+            provider.mutate_blocking(
+                principal,
+                key,
+                expected,
+                expected_version,
+                revision,
+                reason,
+                action,
+            )
         })
+        .await
     }
 }
-enum DefinitionAction<'a> {
-    Restore(i64),
-    Undo,
-    Redo,
-    Edit(DefinitionEdit<'a>),
-}
-
 #[Object]
 impl DefinitionMutation {
     async fn import_workflow_definition(
@@ -653,92 +382,11 @@ impl DefinitionMutation {
         input: DefinitionImportInput,
     ) -> async_graphql::Result<DefinitionImportPayload> {
         let (principal, key) = self.0.key(ctx, &input.workflow_name, Scope::Operate)?;
-        let bundle = self
-            .0
-            .authority
-            .source(&principal, &key)
-            .ok_or("definition_unavailable")?;
-        let document = Document::from_bundle(&bundle).map_err(internal)?;
-        let source = serde_json::to_value(&document).map_err(internal)?;
-        if !self.0.authority.validate(&key, &source) {
-            return Err("definition_unavailable".into());
-        }
-        let projected_source = self
-            .0
-            .authority
-            .project(&principal, &source)
-            .ok_or("projection_failed")?;
-        let retention = input
-            .history_retention
-            .map(|value| {
-                if (0..=10_000).contains(&value) {
-                    Ok(value as usize)
-                } else {
-                    Err("invalid_retention")
-                }
-            })
-            .transpose()?;
-        let adapter = sqlite::SqliteDefinitionStore {
-            store: Arc::clone(&self.0.store),
-            name: key.clone(),
-            actor: principal.id.clone(),
-            expected_revision: input.expected_revision.map(i64::from),
-            history_retention: retention,
-            result_revision: None,
-        };
-        let service = DefinitionService::new(adapter);
-        let mode = if input.force.unwrap_or(false) {
-            if input.expected_revision.is_none() {
-                return Err("definition_conflict_or_invalid".into());
-            }
-            ImportMode::Force {
-                expected_version_id: input
-                    .expected_version_id
-                    .as_deref()
-                    .ok_or("definition_conflict_or_invalid")?,
-                reason: input
-                    .reason
-                    .as_deref()
-                    .ok_or("definition_conflict_or_invalid")?,
-            }
-        } else {
-            ImportMode::Check
-        };
-        let result = service
-            .import_definition(&document, mode, &principal.id)
-            .map_err(|_| async_graphql::Error::new("definition_unavailable"))?;
-        let current = &result.state.snapshot.current;
-        let projected_current = self
-            .0
-            .authority
-            .project(&principal, &current.document)
-            .ok_or("projection_failed")?;
-        let mut diff = Vec::new();
-        if result.outcome == ImportOutcome::Differs {
-            diff_values(
-                "",
-                Some(&projected_current),
-                Some(&projected_source),
-                &mut diff,
-            )?;
-        }
-        let version = self.0.output(
-            &principal,
-            version_id(&current.id)?,
-            i64::try_from(result.state.generation).map_err(internal)?,
-            &current.document,
-        )?;
-        let outcome = match result.outcome {
-            ImportOutcome::Seeded => "seeded",
-            ImportOutcome::Unchanged => "unchanged",
-            ImportOutcome::Differs => "differs",
-            ImportOutcome::ForceUpdated => "forceUpdated",
-        };
-        Ok(DefinitionImportPayload {
-            outcome: outcome.into(),
-            version,
-            diff,
+        let provider = Arc::clone(&self.0);
+        crate::offload::offload(definition_unavailable, move || {
+            provider.import_blocking(principal, key, input)
         })
+        .await
     }
     async fn export_workflow_definition(
         &self,
@@ -746,67 +394,11 @@ impl DefinitionMutation {
         input: DefinitionExportInput,
     ) -> async_graphql::Result<DefinitionExportPayload> {
         let (principal, key) = self.0.key(ctx, &input.workflow_name, Scope::Operate)?;
-        let adapter = sqlite::SqliteDefinitionStore {
-            store: Arc::clone(&self.0.store),
-            name: key.clone(),
-            actor: principal.id.clone(),
-            expected_revision: None,
-            history_retention: None,
-            result_revision: None,
-        };
-        let service = DefinitionService::new(adapter);
-        let selected = match input.version_id {
-            Some(id) => id,
-            None => self
-                .0
-                .store
-                .transaction(|tx| history::head(tx, &key))
-                .map_err(internal)?
-                .ok_or("definition_unavailable")?
-                .to_string(),
-        };
-        let document = service
-            .show(Some(&selected))
-            .map_err(|_| async_graphql::Error::new("definition_unavailable"))?;
-        let value = serde_json::to_value(document).map_err(internal)?;
-        let projected = self
-            .0
-            .authority
-            .project(&principal, &value)
-            .ok_or("projection_failed")?;
-        let authored = projected
-            .get("authoredFiles")
-            .and_then(Value::as_object)
-            .ok_or("projection_failed")?;
-        let files = authored
-            .iter()
-            .map(|(path, value)| {
-                Ok(DefinitionExportFile {
-                    path: path.clone(),
-                    content: value.as_str().ok_or("projection_failed")?.to_owned(),
-                })
-            })
-            .collect::<async_graphql::Result<Vec<_>>>()?;
-        let wrote_to_source = input.write_to_source.unwrap_or(false);
-        let target = if wrote_to_source {
-            let (source, transaction) = self
-                .0
-                .authority
-                .export_source(&principal, &key)
-                .ok_or("definition_unavailable")?;
-            ExportTarget::ExistingSource {
-                source,
-                overwrite: true,
-                transaction,
-            }
-        } else {
-            ExportTarget::Files
-        };
-        service.export(Some(&selected), target).map_err(internal)?;
-        Ok(DefinitionExportPayload {
-            files,
-            wrote_to_source,
+        let provider = Arc::clone(&self.0);
+        crate::offload::offload(definition_unavailable, move || {
+            provider.export_blocking(principal, key, input)
         })
+        .await
     }
     async fn restore_workflow_definition(
         &self,
@@ -820,8 +412,9 @@ impl DefinitionMutation {
             &input.expected_version_id,
             input.expected_revision,
             input.reason.as_deref(),
-            DefinitionAction::Restore(target),
+            OwnedDefinitionAction::Restore(target),
         )
+        .await
     }
     async fn undo_workflow_definition(
         &self,
@@ -834,8 +427,9 @@ impl DefinitionMutation {
             &input.expected_version_id,
             input.expected_revision,
             input.reason.as_deref(),
-            DefinitionAction::Undo,
+            OwnedDefinitionAction::Undo,
         )
+        .await
     }
     async fn redo_workflow_definition(
         &self,
@@ -848,33 +442,35 @@ impl DefinitionMutation {
             &input.expected_version_id,
             input.expected_revision,
             input.reason.as_deref(),
-            DefinitionAction::Redo,
+            OwnedDefinitionAction::Redo,
         )
+        .await
     }
     async fn update_workflow_definition(
         &self,
         ctx: &Context<'_>,
         input: DefinitionUpdateInput,
     ) -> async_graphql::Result<DefinitionNavigationPayload> {
-        let patch = input.patch_json.as_deref().ok_or("invalid_patch")?;
+        let patch = input.patch_json.ok_or("invalid_patch")?;
         self.mutate(
             ctx,
             &input.workflow_name,
             &input.expected_version_id,
             input.expected_revision,
             input.reason.as_deref(),
-            DefinitionAction::Edit(DefinitionEdit::Patch(patch)),
+            OwnedDefinitionAction::Patch(patch),
         )
+        .await
     }
     async fn update_workflow_definition_prompt(
         &self,
         ctx: &Context<'_>,
         input: DefinitionUpdateInput,
     ) -> async_graphql::Result<DefinitionNavigationPayload> {
-        let edit = DefinitionEdit::Prompt {
-            node_id: input.node_id.as_deref().ok_or("invalid_prompt")?,
-            field: input.field.as_deref().ok_or("invalid_prompt")?,
-            text: input.text.as_deref().ok_or("invalid_prompt")?,
+        let edit = OwnedDefinitionAction::Prompt {
+            node_id: input.node_id.ok_or("invalid_prompt")?,
+            field: input.field.ok_or("invalid_prompt")?,
+            text: input.text.ok_or("invalid_prompt")?,
         };
         self.mutate(
             ctx,
@@ -882,8 +478,9 @@ impl DefinitionMutation {
             &input.expected_version_id,
             input.expected_revision,
             input.reason.as_deref(),
-            DefinitionAction::Edit(edit),
+            edit,
         )
+        .await
     }
 }
 

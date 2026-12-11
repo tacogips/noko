@@ -25,9 +25,6 @@ tokio-util = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 noko-workspace-hack = { version = "0.1", path = "../../foundation/noko-workspace-hack" }
 
-[target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs", "process"] }
-
 [dev-dependencies]
 proptest = { workspace = true }
 tempfile = { workspace = true }

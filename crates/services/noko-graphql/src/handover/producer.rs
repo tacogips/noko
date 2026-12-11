@@ -355,11 +355,16 @@ impl RuntimeEvidencePublisher {
         credential: Option<zeroize::Zeroizing<Vec<u8>>>,
         claim_authority: Option<(&str, &str)>,
     ) -> Result<SessionSnapshot, RuntimePublisherError> {
-        if credential.is_none() {
-            let allowed = self.store.transaction(|tx| {
+        let needs_attempt_check = credential.is_none();
+        let needs_timeout_check = self.direct_driver.is_none() && claim_authority.is_none();
+        let store = Arc::clone(&self.store);
+        let binding = self.binding.clone();
+        crate::offload::offload(|| RuntimePublisherError::Evidence(HandoverErrorCode::Internal), move || {
+        if needs_attempt_check {
+            let allowed = store.transaction(|tx| {
                 tx.connection().query_row(
                     "SELECT NOT EXISTS(SELECT 1 FROM work_attempts a WHERE a.attempt_id=?1 AND (json_extract(a.payload_json, '$.entry.kind')='takeover' OR EXISTS(SELECT 1 FROM work_handover_requests r WHERE r.session_id=a.session_id AND r.consumed=0)))",
-                    [&self.binding.attempt_id],
+                    [&binding.attempt_id],
                     |row| row.get::<_, bool>(0),
                 ).map_err(|_| StoreError::Backend("handover admission unavailable".into()))
             }).map_err(|_| RuntimePublisherError::Evidence(HandoverErrorCode::Unauthorized))?;
@@ -369,9 +374,11 @@ impl RuntimeEvidencePublisher {
                 ));
             }
         }
-        if self.direct_driver.is_none() && claim_authority.is_none() {
-            ensure_timeout_admission(&self.store, &self.binding)?;
+        if needs_timeout_check {
+            ensure_timeout_admission(&store, &binding)?;
         }
+            Ok(())
+        }).await?;
         let driver = self.direct_driver.as_deref().unwrap_or(driver);
         let session = SessionId::new(&self.binding.session_id)
             .map_err(|_| RuntimePublisherError::InvalidSession)?;
